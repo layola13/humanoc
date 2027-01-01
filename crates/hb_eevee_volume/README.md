@@ -20,7 +20,14 @@ headlight beams with analytic SSS test channel), `composite`
 SSS channel weight registered), `shadow_map`
 (per-light 128x128 depth shadow atlas, true outer-cone frustum, cube/body box + floor
 occluders, 3x3 PCF sampled in froxel scatter for
-welcome/car; synthetic keeps analytic sphere), `bloom`
+welcome/car; synthetic keeps analytic sphere),
+`light_probe` (5x3x5 baked irradiance grid sampled
+trilinearly in froxel scatter, welcome; replaces the
+constant ambient term mean-normalised -- same total
+energy, spatial floor-bounce/backdrop/body-colour
+distribution, no direct-light or bloom double count;
+car ambient 0 bakes exact zeros, synthetic constant),
+`bloom`
 (froxel-glow bloom feed: resolve exports the integrated
 in-scatter image alone, soft-threshold bright pass at
 scatter-radiance scale 0.014/knee 0.007 + five-level
@@ -31,9 +38,9 @@ soft rolloff cap 0.012 on the core excess converging
 the linear-core overshoot, ring intensity partly
 restored 2.2 -> 2.35 so coverage/mean recover),
 composited over HDR before tonemap; welcome bright
-43768 core 2460 halo coverage 38777px mean_g 0.002222
-max 0.090932 (legacy linear 0.112840, pre-core
-0.066007) byte_delta 0.695, car bright 1232 core 240
+45332 core 2520 halo coverage 39981px mean_g 0.002283
+max 0.091297 (legacy linear 0.113523, pre-core
+0.066007) byte_delta 0.724, car bright 1232 core 240
 coverage 1371px mean_g 0.000098 max 0.094702 (legacy
 0.153921, pre-core 0.063918) byte_delta 0.078;
 factorial legacy/lincut/rollonly/core-off/glow-off
@@ -45,8 +52,8 @@ diffusion kernel + disk gather + formula-generated
 channel consumed in composite resolve), and the GPU
 compute face: `gpu_plan` (own GLSL for occupancy /
 scatter / integrate / resolve / sss_gather / bloom +
-stage and buffer plan, params 126 floats with bloom
-chain at 118..125), `gpu_spirv` (own SPIR-V 1.0 compute
+stage and buffer plan, params 352 floats with bloom
+chain at 118..125 + light-probe chain 126..352), `gpu_spirv` (own SPIR-V 1.0 compute
 emitter; hb_pc_spirv's GLSL frontend loud-blocks
 compute/SSBO), `gpu_kernels` (five kernel bodies) +
 `gpu_bloom` (bloom halo gather + centre core kernel,
@@ -78,9 +85,11 @@ bloom belongs to the post chain, not double-counted
 here); `VolumeModule::execute`
 still errors (`GPU_BLOCKED`) — GPU execution lives in
 the standalone gpu_main binary, not yet wired back
-into the semantic module; scatter-pass light-probe
-sampling (shadow atlas now executed on analytic
-occluder proxies, not true GLB depth), SSS
+into the semantic module; light-probe grid now
+executed in scatter (welcome; baked from analytic
+proxies, not a captured cubemap/true GI bake; shadow
+atlas likewise analytic occluder proxies, not true
+GLB depth), SSS
 object-id/depth rejection,
 history reprojection execution, 3D-texture froxel
 layout and real-GPU frame rate are not wired/verified

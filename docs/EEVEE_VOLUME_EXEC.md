@@ -480,3 +480,70 @@ gpu_probe 全绿复跑）：
   唯一验收。残余同上：ring gather 非 mip pyramid、
   light-probe/module-execute/temporal 大声 blocked、
   真 GPU 帧率未验。
+
+## volume light-probe 执行（线5，本轮）
+
+攻残余「scatter pass 内 light probe 真采样」：welcome
+froxel scatter 的间接项不再是场景常数 ambient，改采样
+烘焙辐照度探针网格。
+
+**防双计契约**：探针**替换**常数 ambient、从不叠加；
+探针不含直射能量（直射仍只有 shadow atlas × HG 一条
+路）；bloom 喂入仍是 integrated in-scatter 图单独导出
+（scatter-only，panel/scene emissive 归 post/core，
+不双计）。烘焙逐通道均值归一（网格均值因子恰 1），
+总 ambient 能量守恒、只改空间分布。
+
+**形态**：新模块 `src/light_probe.rt`（5×3×5=75 探针，
+覆盖 volume box）+ `src/gpu_light_probe.rt`（SPIR-V
+三线性采样，gpu_kernels 1000 行上限拆分）。烘焙因子 =
+地板反弹（近 floor_y 强）+ 背景梯度（scene_base/slope）
++ cube 代理体色反弹，逐通道归一。SceneDesc.probe_mode：
+welcome=1 网格 / synthetic=0 常数（exec oracle 钉住）/
+car=0（上游 ambient intensity 0，烘焙恰零网格、不
+发明间接光）；未知模式 render/params 双大声。params
+扩 126→352 float（126 mode、127..352 网格 RGB），
+GLSL `probe_sample` 镜像 + 手发 SPIR-V 与 CPU
+`sample_probes` 逐式同权同索引，同一烘焙网格两侧共用。
+
+验证（SwiftShader 软件 Vulkan，非真 GPU、不报帧率，
+854×480 全帧）：
+
+    ocaml -I tools crates/hb_eevee_volume/probe.ml
+    ocaml -I tools crates/hb_eevee_volume/gpu_probe.ml
+
+- selftest 166→**176**（+10 selftest_light_probe：模式
+  登记/均值因子=1 能量守恒/空间变化/确定性/三线性
+  节点精确+盒外 clamp/近 cube 橙色调+地板反弹/
+  car 零网格/params 链+GLSL/SPIR-V sane/孪生量化/
+  坏模式大声）；probe + gpu_probe 全绿（gpu 55 项 ok）。
+- welcome 探针因子 min **0.880620** / max **1.398590** /
+  mean **1.000000**；孪生（网格 − 常数 ambient，
+  preview）max delta **0.000467**、mean delta G
+  **+0.000131**（能量守恒下空间再分布的真量级，
+  froxel 加权均值略升，如实登记不注水）。
+- welcome full GPU=CPU 六位一致：occupied
+  1,240,344 diff 0、meanT 0.924560/0.924561、mean RGB
+  (0.247350,0.230901,0.204040) 双侧同、glow
+  32.7737/32.7738（常数 ambient 时代 32.9406）；
+  bloom 随 scatter 喂入更新：bright 45332、core 2520、
+  halo mean_g GPU=CPU=0.002283、max 0.091299/0.091297
+  （diff 4.1e-6）、cover 39984/39981、byte_delta
+  0.7244；glow-off 仍恰 0（不双计门不变）。
+- 不回退：synthetic shaft/meanT/occupied 不变（模式 0
+  常数 ambient，oracle 钉住）；car 全数字逐位不变
+  （beam 6.7378、mean RGB (0.044052,0.018052,0.020886)、
+  bloom bright 1232/cover 1371）；SSS gather/LUT 不变；
+  sentinel 0。
+- 证据 build/eevee-volume-{welcome,car}-full-gpu.ppm
+  + .txt，只在 build/，不进 preview/台账；bob traced
+  唯一验收。负探针：无 ICD → BLOCKED exit 3 不回退
+  CPU；probe_mode=7 render/bake/params 三处大声。
+
+残余（大声登记，不假修）：探针烘焙自解析代理（地板/
+背景/cube 体色），非捕获场景 cubemap / 真 GI 烘焙；
+探针无方向性（标量辐照度，无 SH 系数）；其余同上
+（module execute GPU_BLOCKED、SSS object-id/depth
+拒绝、temporal reprojection、bloom ring 非 mip
+pyramid、froxel 3D 纹理形态、真 GPU 帧率未验）。
+scatter light-probe 一项残余本轮解除。

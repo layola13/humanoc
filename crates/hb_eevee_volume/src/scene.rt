@@ -1,53 +1,31 @@
-// Scene descriptors + generic CPU froxel renderer
-// (eevee line 5, scene-wiring round). One wiring entry for
-// every scene: a SceneDesc feeds the CPU renderer here and
-// the GPU params buffer (gpu_plan::gpu_params) driving the
-// same five compute kernels; only descriptor values differ
-// between the synthetic fog scene (exec.rt oracle) and the
-// PlayCanvas welcome scene. bob traced stays the sole
-// acceptance truth; frames here never enter preview/.
-//
-// Welcome data provenance (read-only, not modified):
-// examples/playcanvas_welcome/main.rt +
-// playcanvas_welcome.humanoc header: camera (1.1,1.5,5)
-// fov 34 -> target (0,0.5,0), exp2 fog density 0.035,
-// background #263034, two rect-spot softboxes intensity 6
-// range 10 inner/outer cone 40/60 deg, colours teal
-// (0.75,1,0.95) at (-1.9,1.3,-1.8) and warm (1,0.86,0.72)
-// at (2,1.3,-1.5), glow panels emissiveIntensity 3.
-// Welcome DOES have fog (homogeneous exp2, not zero and
-// not volumetric-declared): the froxel channel maps it to
-// a homogeneous density calibrated so transmittance
-// matches exp2 T(d)=exp(-(0.035 d)^2) at d=8 m
-// (sigma = 0.035^2*8 = 0.0098; T=0.9246 both), with the
-// softboxes as scatter sources (shafts/glow) and fog
-// colour in-scatter as ambient source sigma*T_bg, which
-// reproduces the exp2 blend toward background colour.
-// View frame: lookAt basis, positions precomputed into
-// view space; resolve geometry is analytic proxy, NOT
-// bob shading (registered residual). Welcome SSS channel
-// is exactly zero (WELCOME_SSS_CHANNEL). Car carries the
-// true volumetric parameters + analytic SSS test channel.
-// Shadow: welcome/car scatter samples a baked per-light
-// depth shadow atlas (shadow_map.rt, mode 2: cube/body
-// box + floor occluders, true outer-cone frustum, PCF);
-// synthetic keeps the analytic occluder sphere (mode 1,
-// exec-oracle pinned); mode 0 = shadow off twin.
+// Scene descriptors + generic CPU froxel renderer (eevee line 5).
+// One wiring entry: SceneDesc feeds CPU renderer + GPU params
+// (gpu_plan) driving the same kernels; only values differ
+// (synthetic exec-oracle / welcome / car). bob traced sole
+// acceptance; frames never enter preview/.
+// Welcome provenance (read-only): playcanvas_welcome main.rt +
+// .humanoc: camera (1.1,1.5,5) fov 34, exp2 fog 0.035, bg
+// #263034, twin rect-spot softboxes int 6 range 10 cone 40/60,
+// teal (0.75,1,0.95) / warm (1,0.86,0.72), glow gain 3. Fog
+// maps to homogeneous sigma=0.035^2*8=0.0098 (T matches exp2
+// at 8m, 0.9246); softboxes = scatter sources, fog colour =
+// ambient. View-space lookAt positions; resolve = analytic
+// proxy, NOT bob shading (residual). Welcome SSS exactly 0;
+// car = true volumetric params + analytic SSS test channel.
+// Shadow: welcome/car baked depth atlas PCF (mode 2),
+// synthetic analytic sphere (mode 1, oracle), 0 = off twin.
+// Light probe: welcome baked irradiance grid replaces ambient
+// (mode 1, light_probe.rt), synthetic/car constant (mode 0).
 
 use crate::depth::{resolve_range, DepthMapping, RangeInputs};
 use crate::composite::{preview_frame, FrameDesc};
 use crate::exec::{ExecFrame, ExecStats};
 use crate::grid::{FroxelGrid, VolumeSettings};
-use crate::integration::{
-    integrate_column, resolve_pixel, sample_integrated, IntegratedSlice, SliceInput,
-};
+use crate::integration::{integrate_column, resolve_pixel, sample_integrated, IntegratedSlice, SliceInput};
 use crate::occupancy::{Hit, HitList, OccupancyMap};
 use crate::properties::{scattering_source, VolumeProperties, INV_4PI};
-use crate::shadow_map::{
-    bake_atlas, sample_atlas, validate_mode, ShadowAtlas,
-    ShadowOccluders, SHADOW_MODE_ANALYTIC, SHADOW_MODE_ATLAS,
-    SHADOW_MODE_OFF,
-};
+use crate::shadow_map::{bake_atlas, sample_atlas, validate_mode, ShadowAtlas, ShadowOccluders, SHADOW_MODE_ANALYTIC, SHADOW_MODE_ATLAS, SHADOW_MODE_OFF};
+use crate::light_probe::{bake_probes, sample_probes, validate_probe_mode, ProbeBake, ProbeGrid, PROBE_MODE_GRID, PROBE_MODE_OFF};
 use crate::sss_kernel;
 
 pub const WELCOME_FOG_DENSITY_EXP2: f32 = 0.035;
@@ -134,6 +112,10 @@ pub struct SceneDesc {
     /// Shadow path in scatter: 0 off / 1 analytic sphere
     /// / 2 depth shadow atlas (shadow_map modes).
     pub shadow_mode: f32,
+    /// Light-probe path in scatter: 0 constant ambient /
+    /// 1 baked irradiance grid replaces ambient
+    /// (light_probe modes; never adds to it).
+    pub probe_mode: f32,
 }
 
 const NO_LIGHT: LightDesc = LightDesc {
@@ -198,6 +180,7 @@ pub fn synthetic_scene() -> SceneDesc {
         sss_albedo: CAR_SSS_ALBEDO,
         sss_thickness: CAR_SSS_THICKNESS,
         shadow_mode: SHADOW_MODE_ANALYTIC,
+        probe_mode: PROBE_MODE_OFF,
     }
 }
 
@@ -273,6 +256,8 @@ pub fn welcome_scene() -> SceneDesc {
         sss_albedo: CAR_SSS_ALBEDO,
         sss_thickness: CAR_SSS_THICKNESS,
         shadow_mode: SHADOW_MODE_ATLAS,
+        // Fog-colour ambient -> baked probe grid.
+        probe_mode: PROBE_MODE_GRID,
     }
 }
 
@@ -343,6 +328,8 @@ pub fn car_scene() -> SceneDesc {
         sss_albedo: CAR_SSS_ALBEDO,
         sss_thickness: CAR_SSS_THICKNESS,
         shadow_mode: SHADOW_MODE_ATLAS,
+        // Ambient 0 upstream: no probe grid.
+        probe_mode: PROBE_MODE_OFF,
     }
 }
 
@@ -486,9 +473,18 @@ pub fn bake_scene_shadow(s: &SceneDesc) -> ShadowAtlas {
     )
 }
 
+/// Bake the scene light-probe grid from descriptor
+/// proxies. Shared by CPU scatter and the GPU params
+/// upload (gpu_plan), one grid one truth.
+pub fn bake_scene_probe(s: &SceneDesc) -> Result<ProbeGrid, &'static str> {
+    validate_probe_mode(s.probe_mode)?;
+    bake_probes(&ProbeBake { box_min: s.box_min, box_max: s.box_max, floor_y: s.floor_y, floor_dim: s.floor_dim, ambient: s.ambient, scene_base: s.scene_base, scene_slope: s.scene_slope, cube_center: s.cube_center, cube_half: s.cube_half, cube_color: s.cube_color })
+}
+
 fn source_at(
     s: &SceneDesc,
     atlas: &ShadowAtlas,
+    probes: &ProbeGrid,
     props: VolumeProperties,
     p: [f32; 3],
     view_dir: [f32; 3],
@@ -533,9 +529,17 @@ fn source_at(
         }
         li += 1;
     }
+    // Indirect term: probe grid REPLACES constant
+    // ambient (mean-normalised bake, no direct energy,
+    // no bloom double count -- see light_probe.rt).
+    let ambient = if s.probe_mode == PROBE_MODE_GRID {
+        sample_probes(probes, p)
+    } else {
+        s.ambient
+    };
     let mut i = 0usize;
     while i < 3 {
-        src[i] += props.scattering[i] * s.ambient[i] * INV_4PI * light_scale;
+        src[i] += props.scattering[i] * ambient[i] * INV_4PI * light_scale;
         i += 1;
     }
     src
@@ -741,6 +745,7 @@ pub fn render_scene_frame(
     validate_sss(s)?;
     validate_mode(s.shadow_mode)?;
     let atlas = bake_scene_shadow(s);
+    let probes = bake_scene_probe(s)?;
     // Formula-generated SSS transmit LUT, once per frame
     // (composite resolve consumes it on cube/body hits).
     let sss_lut = sss_kernel::generate_transmit_lut();
@@ -799,7 +804,7 @@ pub fn render_scene_frame(
                     );
                     props.validate()?;
                     slices.push(SliceInput {
-                        source: source_at(s, &atlas, props, p, view_dir, light_scale),
+                        source: source_at(s, &atlas, &probes, props, p, view_dir, light_scale),
                         extinction: props.extinction,
                         thickness,
                     });

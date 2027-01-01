@@ -384,6 +384,26 @@ let () =
   in
   convergence "welcome_full" 0.066007 39415.;
   convergence "car_full" 0.063918 1391.;
+  (* Light-probe grid replaces constant ambient (welcome):
+     mean factor 1 = energy preserved, no double count;
+     spatial range real; twin delta measurable but mean
+     shift tiny vs frame mean. *)
+  check "welcome light probe grid energy + twin"
+    (value "welcome_probe_mode" = 1.
+     && near (value "welcome_probe_mean_factor") 1. 1e-5
+     && value "welcome_probe_min_factor" < 0.95
+     && value "welcome_probe_max_factor" > 1.05
+     && value "welcome_probe_twin_max_delta" > 1e-4
+     && abs_float (value "welcome_probe_twin_mean_delta_g")
+        < 0.01 *. value "welcome_mean_g")
+    (Printf.sprintf
+       "factor min %.6f max %.6f mean %.6f twin max %.6f \
+        mean_delta_g %.6f"
+       (value "welcome_probe_min_factor")
+       (value "welcome_probe_max_factor")
+       (value "welcome_probe_mean_factor")
+       (value "welcome_probe_twin_max_delta")
+       (value "welcome_probe_twin_mean_delta_g"));
   (* House rules inside the new crate *)
   let files =
     [ "src/lib.rt"; "src/main.rt"; "src/grid.rt"; "src/depth.rt";
@@ -397,7 +417,8 @@ let () =
       "src/gpu_kernels.rt"; "src/gpu_sys.rt";
       "src/gpu_device.rt"; "src/gpu_run.rt";
       "src/bloom.rt"; "src/gpu_bloom.rt";
-      "src/selftest_bloom.rt";
+      "src/selftest_bloom.rt"; "src/light_probe.rt";
+      "src/gpu_light_probe.rt"; "src/selftest_light_probe.rt";
       "src/gpu_main.rt"; "probe.ml"; "gpu_probe.ml" ]
   in
   List.iter

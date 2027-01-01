@@ -1,0 +1,189 @@
+// Volume light-probe selftests (eevee line 5): mode
+// registration, bake energy preservation (mean factor
+// exactly 1 -- replacement, not addition), spatial
+// variation, trilinear node exactness, car zero grid,
+// params-chain payload, probe-on vs constant-ambient
+// twin quantification, loud bad-mode / bad-bake
+// negative probes. Split file (1000-line cap).
+
+use crate::composite::preview_frame;
+use crate::gpu_kernels::gpu_modules;
+use crate::gpu_plan::{
+    gpu_glsl, gpu_params_frame, GPU_PARAM_FLOATS, PARAM_PROBE_MODE,
+    PARAM_PROBE_VALUES,
+};
+use crate::gpu_spirv::spirv_sane;
+use crate::light_probe::{
+    sample_probes, validate_probe_mode, PROBE_COUNT, PROBE_FLOATS,
+    PROBE_MODE_GRID, PROBE_MODE_OFF,
+};
+use crate::scene::{
+    bake_scene_probe, car_scene, render_scene, synthetic_scene,
+    welcome_scene,
+};
+
+fn near(a: f32, b: f32, eps: f32) -> bool {
+    (a - b).abs() <= eps
+}
+
+pub fn run() -> Result<usize, &'static str> {
+    let mut n = 0usize;
+    let welcome = welcome_scene();
+    let car = car_scene();
+    // Registered modes: welcome grid, synthetic constant
+    // (exec oracle pinned), car off (ambient 0 upstream);
+    // unknown modes loud.
+    if welcome.probe_mode != PROBE_MODE_GRID
+        || synthetic_scene().probe_mode != PROBE_MODE_OFF
+        || car.probe_mode != PROBE_MODE_OFF
+        || validate_probe_mode(2.0).is_ok()
+        || validate_probe_mode(-1.0).is_ok()
+        || validate_probe_mode(PROBE_MODE_GRID).is_err()
+    {
+        return Err("light probe mode registration");
+    }
+    n += 1;
+    // Bake: mean factor 1 (energy preserved, no double
+    // count), real spatial variation both sides of 1.
+    let grid = bake_scene_probe(&welcome)?;
+    if grid.values.len() != PROBE_FLOATS
+        || PROBE_COUNT != 75
+        || !near(grid.mean_factor, 1.0, 1.0e-5)
+        || !(grid.min_factor < 0.95)
+        || !(grid.max_factor > 1.05)
+    {
+        return Err("light probe bake energy/variation");
+    }
+    n += 1;
+    // Determinism: rebake byte-identical.
+    let again = bake_scene_probe(&welcome)?;
+    if again.values != grid.values {
+        return Err("light probe bake determinism");
+    }
+    n += 1;
+    // Trilinear at a grid node returns that probe exactly
+    // (corner node 0), and outside-box clamps to corner.
+    let corner = sample_probes(&grid, welcome.box_min);
+    let outside = sample_probes(&grid, [-100.0, -100.0, -100.0]);
+    if !near(corner[0], grid.values[0], 1.0e-6)
+        || !near(corner[1], grid.values[1], 1.0e-6)
+        || outside != corner
+    {
+        return Err("light probe trilinear node/clamp");
+    }
+    n += 1;
+    // Spatial signal: near-cube sample is orange-tinted
+    // vs far corner (R/G ratio higher), floor sample
+    // brighter than ceiling sample at same x/z.
+    let near_cube = sample_probes(&grid, welcome.cube_center);
+    let far = sample_probes(&grid, welcome.box_max);
+    let floor_s = sample_probes(
+        &grid,
+        [0.0, welcome.floor_y, -5.0],
+    );
+    let ceil_s = sample_probes(
+        &grid,
+        [0.0, welcome.box_max[1], -5.0],
+    );
+    if !(near_cube[0] / near_cube[1] > far[0] / far[1] + 0.02)
+        || !(floor_s[1] > ceil_s[1])
+    {
+        return Err("light probe spatial tint/bounce");
+    }
+    n += 1;
+    // Car ambient exactly 0 bakes an exactly-zero grid:
+    // no indirect light invented.
+    let car_grid = bake_scene_probe(&car)?;
+    let mut k = 0usize;
+    let mut car_zero = true;
+    while k < car_grid.values.len() {
+        if car_grid.values[k] != 0.0 {
+            car_zero = false;
+        }
+        k += 1;
+    }
+    if !car_zero {
+        return Err("light probe car zero grid");
+    }
+    n += 1;
+    // Params chain: mode + grid payload identical to the
+    // CPU bake; GLSL carries probe_sample; SPIR-V sane.
+    let params = gpu_params_frame(
+        &welcome,
+        preview_frame(),
+        0.01,
+        0.5,
+        welcome.sss_channel,
+    )?;
+    if params.len() != GPU_PARAM_FLOATS
+        || GPU_PARAM_FLOATS != PARAM_PROBE_VALUES + PROBE_FLOATS
+        || params[PARAM_PROBE_MODE] != PROBE_MODE_GRID
+        || params[PARAM_PROBE_VALUES] != grid.values[0]
+        || params[GPU_PARAM_FLOATS - 1]
+            != grid.values[PROBE_FLOATS - 1]
+        || !gpu_glsl(1)
+            .ok_or("light probe scatter glsl")?
+            .contains("probe_sample")
+    {
+        return Err("light probe params/glsl chain");
+    }
+    n += 1;
+    let modules = gpu_modules();
+    let mut mi = 0usize;
+    while mi < modules.len() {
+        if !spirv_sane(&modules[mi]) {
+            return Err("light probe spirv sane");
+        }
+        mi += 1;
+    }
+    n += 1;
+    // Twin quantification (preview): probe grid vs
+    // constant ambient -- measurable spatial delta, but
+    // mean stays close (energy preserved, not added).
+    let on = render_scene(&welcome)?;
+    let mut off_desc = welcome;
+    off_desc.probe_mode = PROBE_MODE_OFF;
+    let off = render_scene(&off_desc)?;
+    let mut max_delta = 0.0f32;
+    let mut px = 0usize;
+    while px < on.hdr.len() {
+        let d = (on.hdr[px] - off.hdr[px]).abs();
+        if d > max_delta {
+            max_delta = d;
+        }
+        px += 1;
+    }
+    let mean_delta_g =
+        (on.stats.mean_rgb[1] - off.stats.mean_rgb[1]).abs();
+    if !(max_delta > 1.0e-4)
+        || !(mean_delta_g < 0.01 * off.stats.mean_rgb[1])
+        || on.stats.occupied != off.stats.occupied
+        || !near(
+            on.stats.mean_transmittance,
+            off.stats.mean_transmittance,
+            1.0e-6,
+        )
+    {
+        return Err("light probe twin delta/energy");
+    }
+    n += 1;
+    // Negative probes: bad mode in render + params loud,
+    // never silently constant-ambient.
+    let mut bad = welcome;
+    bad.probe_mode = 7.0;
+    if render_scene(&bad).is_ok()
+        || bake_scene_probe(&bad).is_ok()
+        || gpu_params_frame(
+            &bad,
+            preview_frame(),
+            0.01,
+            0.5,
+            bad.sss_channel,
+        )
+        .is_ok()
+    {
+        return Err("light probe bad mode loud");
+    }
+    n += 1;
+    Ok(n)
+}

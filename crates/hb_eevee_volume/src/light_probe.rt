@@ -1,0 +1,236 @@
+// Volume light-probe (irradiance grid) execution for
+// froxel scatter (eevee line 5). Upstream semantics
+// learned from Blender eevee_volume / light-probe
+// sampling (GPL, reference read-only, no code copied):
+// the scatter pass samples baked indirect irradiance at
+// the froxel centre instead of a scene-constant ambient.
+//
+// Anti-double-count contract (the point of this module):
+// probes REPLACE the constant ambient term, they never
+// add to it, and they carry no direct-light energy --
+// direct spot incident (shadow atlas x HG phase) stays
+// the only direct term, and the bloom feed still exports
+// the integrated in-scatter image alone (scatter-only,
+// panel/scene emissive belongs to post/core). Bake is
+// mean-normalised per channel (grid-mean factor exactly
+// 1), so total ambient energy is preserved and only its
+// spatial distribution changes: floor bounce (stronger
+// near floor_y), backdrop gradient (scene_base/slope),
+// and analytic body-colour bounce near the cube proxy.
+// A scene registering ambient exactly 0 (car, upstream
+// ambient intensity 0) bakes an exactly-zero grid: no
+// indirect light is invented. Synthetic keeps mode OFF
+// (exec.rt oracle pinned, constant ambient); welcome
+// registers ON (its ambient is the exp2 fog colour).
+// Residual: probes bake from analytic proxies, not a
+// captured scene cubemap / true GI bake (loud, docs).
+
+pub const PROBE_MODE_OFF: f32 = 0.0;
+pub const PROBE_MODE_GRID: f32 = 1.0;
+pub const PROBE_NX: usize = 5;
+pub const PROBE_NY: usize = 3;
+pub const PROBE_NZ: usize = 5;
+pub const PROBE_COUNT: usize = PROBE_NX * PROBE_NY * PROBE_NZ;
+/// RGB floats in the baked grid (params-chain payload).
+pub const PROBE_FLOATS: usize = PROBE_COUNT * 3;
+
+pub fn validate_probe_mode(mode: f32) -> Result<(), &'static str> {
+    if mode == PROBE_MODE_OFF || mode == PROBE_MODE_GRID {
+        Ok(())
+    } else {
+        Err("volume light probe mode unknown (0 off / 1 grid)")
+    }
+}
+
+/// Bake inputs: descriptor fields only, no scene import
+/// (scene.rt constructs this; gpu_plan uploads values).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProbeBake {
+    pub box_min: [f32; 3],
+    pub box_max: [f32; 3],
+    pub floor_y: f32,
+    pub floor_dim: f32,
+    pub ambient: [f32; 3],
+    pub scene_base: [f32; 3],
+    pub scene_slope: [f32; 3],
+    pub cube_center: [f32; 3],
+    pub cube_half: f32,
+    pub cube_color: [f32; 3],
+}
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct ProbeGrid {
+    /// Irradiance in ambient units, RGB per probe,
+    /// index ((iz*NY + iy)*NX + ix)*3.
+    pub values: Vec<f32>,
+    pub box_min: [f32; 3],
+    pub box_max: [f32; 3],
+    /// Factor (= value/ambient, or normalised raw factor
+    /// where ambient is 0) range over the grid; mean is
+    /// 1 by construction (energy preservation gate).
+    pub min_factor: f32,
+    pub max_factor: f32,
+    pub mean_factor: f32,
+}
+
+fn clamp01(x: f32) -> f32 {
+    x.max(0.0).min(1.0)
+}
+
+fn probe_pos(b: &ProbeBake, ix: usize, iy: usize, iz: usize) -> [f32; 3] {
+    let t = [
+        ix as f32 / (PROBE_NX - 1) as f32,
+        iy as f32 / (PROBE_NY - 1) as f32,
+        iz as f32 / (PROBE_NZ - 1) as f32,
+    ];
+    let mut p = [0.0f32; 3];
+    let mut i = 0usize;
+    while i < 3 {
+        p[i] = b.box_min[i] + (b.box_max[i] - b.box_min[i]) * t[i];
+        i += 1;
+    }
+    p
+}
+
+/// Raw (pre-normalisation) spatial factor at one probe.
+fn raw_factor(b: &ProbeBake, p: [f32; 3]) -> [f32; 3] {
+    let span_y = (b.box_max[1] - b.box_min[1]).max(1.0e-6);
+    let grad = clamp01((p[1] - b.box_min[1]) / span_y);
+    let bounce = (-(p[1] - b.floor_y).max(0.0) / 2.5).exp();
+    let cube_w = if b.cube_half > 0.0 {
+        let dx = p[0] - b.cube_center[0];
+        let dy = p[1] - b.cube_center[1];
+        let dz = p[2] - b.cube_center[2];
+        let h2 = b.cube_half * b.cube_half;
+        h2 / (dx * dx + dy * dy + dz * dz + h2)
+    } else {
+        0.0
+    };
+    let mut f = [0.0f32; 3];
+    let mut i = 0usize;
+    while i < 3 {
+        let env = b.scene_base[i] + b.scene_slope[i] * grad;
+        f[i] = 0.52 + 0.55 * bounce * b.floor_dim
+            + 0.65 * cube_w * b.cube_color[i]
+            + 2.0 * env;
+        i += 1;
+    }
+    f
+}
+
+pub fn bake_probes(b: &ProbeBake) -> Result<ProbeGrid, &'static str> {
+    let mut i = 0usize;
+    while i < 3 {
+        if !(b.box_max[i] > b.box_min[i])
+            || !b.ambient[i].is_finite()
+            || b.ambient[i] < 0.0
+        {
+            return Err("volume light probe bake inputs invalid");
+        }
+        i += 1;
+    }
+    let mut raw: Vec<f32> = Vec::new();
+    let mut mean = [0.0f32; 3];
+    let mut iz = 0usize;
+    while iz < PROBE_NZ {
+        let mut iy = 0usize;
+        while iy < PROBE_NY {
+            let mut ix = 0usize;
+            while ix < PROBE_NX {
+                let f = raw_factor(b, probe_pos(b, ix, iy, iz));
+                let mut c = 0usize;
+                while c < 3 {
+                    raw.push(f[c]);
+                    mean[c] += f[c];
+                    c += 1;
+                }
+                ix += 1;
+            }
+            iy += 1;
+        }
+        iz += 1;
+    }
+    let mut c = 0usize;
+    while c < 3 {
+        mean[c] /= PROBE_COUNT as f32;
+        if !(mean[c] > 0.0) {
+            return Err("volume light probe bake mean not positive");
+        }
+        c += 1;
+    }
+    let mut values: Vec<f32> = Vec::new();
+    let mut min_factor = 1.0e30f32;
+    let mut max_factor = 0.0f32;
+    let mut sum_factor = 0.0f32;
+    let mut k = 0usize;
+    while k < PROBE_COUNT {
+        let mut ch = 0usize;
+        while ch < 3 {
+            let factor = raw[k * 3 + ch] / mean[ch];
+            values.push(b.ambient[ch] * factor);
+            if factor < min_factor {
+                min_factor = factor;
+            }
+            if factor > max_factor {
+                max_factor = factor;
+            }
+            sum_factor += factor;
+            ch += 1;
+        }
+        k += 1;
+    }
+    Ok(ProbeGrid {
+        values,
+        box_min: b.box_min,
+        box_max: b.box_max,
+        min_factor,
+        max_factor,
+        mean_factor: sum_factor / (PROBE_COUNT * 3) as f32,
+    })
+}
+
+/// Trilinear sample at a froxel centre (clamped to the
+/// grid box). Exact mirror: gpu_light_probe SPIR-V +
+/// gpu_plan GLSL probe_sample, same weights/indexing.
+pub fn sample_probes(grid: &ProbeGrid, p: [f32; 3]) -> [f32; 3] {
+    let dims = [PROBE_NX, PROBE_NY, PROBE_NZ];
+    let mut base = [0usize; 3];
+    let mut frac = [0.0f32; 3];
+    let mut i = 0usize;
+    while i < 3 {
+        let span = (grid.box_max[i] - grid.box_min[i]).max(1.0e-6);
+        let u = clamp01((p[i] - grid.box_min[i]) / span)
+            * (dims[i] - 1) as f32;
+        let i0 = (u.floor() as usize).min(dims[i] - 2);
+        base[i] = i0;
+        frac[i] = clamp01(u - i0 as f32);
+        i += 1;
+    }
+    let mut out = [0.0f32; 3];
+    let mut dz = 0usize;
+    while dz < 2 {
+        let wz = if dz == 0 { 1.0 - frac[2] } else { frac[2] };
+        let mut dy = 0usize;
+        while dy < 2 {
+            let wy = if dy == 0 { 1.0 - frac[1] } else { frac[1] };
+            let mut dx = 0usize;
+            while dx < 2 {
+                let wx = if dx == 0 { 1.0 - frac[0] } else { frac[0] };
+                let w = wx * wy * wz;
+                let idx = (((base[2] + dz) * PROBE_NY + (base[1] + dy))
+                    * PROBE_NX
+                    + (base[0] + dx))
+                    * 3;
+                let mut ch = 0usize;
+                while ch < 3 {
+                    out[ch] += w * grid.values[idx + ch];
+                    ch += 1;
+                }
+                dx += 1;
+            }
+            dy += 1;
+        }
+        dz += 1;
+    }
+    out
+}
