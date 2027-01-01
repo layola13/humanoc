@@ -102,7 +102,9 @@ BLOCKED，不回退 bob、不出假帧；用法错误 exit 2。
 | bevy animated_mesh（texture 线复抽） | pass draws=2 textured=1uv glb_material=1 mean_rgb=[5,5,2] distinct=13（Fox 纹理橙/白斑可见，近黑主因已非纹理：exposure -1.6 + 灯校准 + env IBL 未真采样残余） |
 | bevy asset_repeated_texture（texture 线复抽） | pass draws=63 textured=3boxed mean_rgb=[41,41,41] distinct=19（三档 tscale triplanar 可分） |
 | bevy volumetric_fog | pass draws=1 covered=99.8% mean_rgb=[143,140,130] distinct=29 |
-| pc playcanvas_welcome | **fail class=package**：gpu-scene-export 拒 rig/clips（无包面），未出图、不冒充 |
+| pc playcanvas_welcome | pass（rig/clips 包面落地后）draws=18 covered=80.6% mean_rgb=[23,25,23] distinct=36 rig custom clip=turn t=1.25 bound=15 unbound_static=3 channels_unconsumed=[body:clearcoat] total=592ms |
+| pc playcanvas_depth_of_field | pass draws=52 covered=38.5% mean_rgb=[106,100,93] dof_stated=true（aperture/focus 有包面，thin-lens DOF 未执行计数） |
+| bevy animated_transform | pass draws=2 covered=3.7% mean_rgb=[42,44,45] rig custom clip=orbit t=1.25 bound=2 unbound_static=0 |
 
 全量 pass/fail/blocked 清单以 Action census 为准
 （tools/pc_fast_census.ml + pc-fast-census.yml，
@@ -112,16 +114,20 @@ playcanvas 分支相关路径 push 或 workflow_dispatch
 
 ## 残余（登记，不假修）
 
-- 包导出拒绝面是当前最大 blocked 类：rig/clips、
-  camera aperture 等无 Extract 包面的例在导出段
-  大声拒（welcome/dof/shafts 等），通用入口不
-  绕过、不拿 bind pose 冒充。（emissive 与贴图
-  通道已接通，见上映射。）
 - 贴图残余：JPEG 解码缺失（大声拒）；GLB
   normal/metallicRoughness/occlusion/emissive 图
-  计数未消费；外部 rough/bump/normal 图 exporter
-  仍拒；texCoord!=0 拒；无 mip（minification
+  计数未消费；texCoord!=0 拒；无 mip（minification
   aliasing）；纹理上传未去重（逐 draw 拷贝）。
+- rig/clips/bind/aperture/focus 与材质通道
+  （clearcoat/sheen/sss/aniso/transmission/ior/
+  rough/bump/normal maps）已有 Extract+gpu-scene/2
+  additive 包面，导出不再拒；pc-fast 按 --time
+  求值 custom rig 第一 clip（单骨刚体 bind），
+  channels/DOF 只计数未执行。仍大声拒：fur、
+  named-kind rig pose/cycle、multi-bone bind、
+  mirrored 未声明骨、第一 clip 为 bob builtin
+  cycle；whole-pose auto-weight skinning 未执行，
+  unbound part 静态计数，不拿 bind pose 冒充。
 - env atlas 真字节未上传（cleared-neutral 补偿）；
   阴影未执行（shadow 灯计数）；blend pipeline
   状态未开（opacity uniform 已喂）；double-sided
