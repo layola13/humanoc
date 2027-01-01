@@ -893,3 +893,75 @@ nonbg）；prepass 与 GBuffer 两遍几何（无 early-z
 资产、firefly-Karis/anamorphic 同前登记。
 SwiftShader 是 CPU Vulkan，真 GPU 帧率未验；帧只
 进 build/，不进 preview/台账，bob traced 唯一验收。
+
+## Clearcoat 独立瓣（线 7，2027-01-01 实测）
+
+基线复现（同树 SwiftShader 软件 Vulkan 非真 GPU，
+854×480）：all 71.09 vs bob traced 70.41（+1.0%），
+mean_rgb [70.6,71.5,68.0] vs [70.4,71.4,60.1]
+（B +7.9），分带 delta 顶 y0-80 [-9.6,-14.0,-4.9]、
+y80-160 [-16.6,-20.4,-11.1]、y160-240
+[-10.6,-17.0,-5.4] 不足，底 y400-480
+[+15.2,+20.2,+25.6] 过亮——B 过量集中底带地板，
+不在 body coat；corner [56,64,67] vs [46,65,60]、
+nonbg12 0.526 vs 0.912。
+
+本轮做实 clearcoat 真分离（登记残余「clearcoat
+独立瓣未做」）：此前 body clearcoat=0.6 被折进
+spec closure F0=0.04+0.04·0.6=0.064、与 base
+共用粗糙度 0.25 一瓣。现新 `clearcoat.rt`：
+coat 独立 GGX 瓣（权重取 Extract、coat 粗糙度
+默认 0.1 与 material/core 线一致——Extract 只
+声明 clearcoat 权重、gloss 落点未声明，登记为
+命名默认非拟合；mat 键 clearcoat_roughness 可
+覆盖、未知键仍 loud），F0 0.04。顶点 20→22 f32
+（loc8 aCoat(weight,roughness)，stride 88，
+velocity prepass 同步），GBuffer header.g=coat
+权重、normal.b=coat 粗糙度（10bit 量化），spec
+closure 只留 base F0。combine 直接光第二瓣 +
+hemi indirect coat 项、env 层 coat 独立 atlas
+LOD 瓣、planar/SSR net-delta 与 diffuse (1-F)
+衰减改 total Fresnel F=Fb+Fc(1-Fb)（法线入射
+0.06304 对旧折叠 0.064 连续）。CPU 参考
+clearcoat_spec_factor/clearcoat_fresnel/
+fresnel_total/env_coat_gross 与 GLSL 同式；
+composite hemi/env/planar/resolve 签名带
+coat_weight。GPL 一行不抄。
+
+实测：all 71.09→**70.99 vs bob traced 70.41
+（+1.0%→+0.8%）**，none 63.37→63.23，三槽
+byte reflection **+5.12** / env **+2.21** /
+bloom **+1.04**、线性 +0.0087/+0.0011/+0.0166
+双口径全 >0 未修没，interaction -0.000070；
+mean_rgb [70.4,71.4,68.0] vs bob
+[70.4,71.4,60.1]——R/G 与 bob 齐平、B +7.9
+不变（底带地板项，非 coat）；分带基本不变
+（y80-160 [-16.9,-20.4,-11.0]、y160-240
+[-10.8,-17.3,-5.7]、底 [+15.1,+20.1,+25.6]，
+窄 coat 瓣摊开更少、主体带微降如实登记），
+corner/nonbg12 0.526 不变，distinct 498→510；
+GBuffer coat_px 48735、coat_max 0.600（stats
+门 >1000/0.5..1.0）；env 层 mean
+0.005795→0.006192（coat LOD 瓣真进 env）；
+march/resolve 对拍 resolve_diff_mean 4e-6
+（CPU 镜像带 header.g coat 同步）。mini 场景
+无 coat 材质，combine mean 0.1666/0.1667 不变。
+
+selftest 62→63（coat 权重 0 精确零三面、coat
+粗糙度=base 时与旧折叠项精确等价连续性、窄瓣
+峰值 >2×/尾部更低、total Fresnel 法线
+0.06304/掠射 1/权重 0 精确 base、env coat
+gross >0）；320×180 CPU exec 同轮绿。负向探针：
+未知槽 ssao exit 1、坏 ICD exit 3 BLOCKED 且
+welcome 帧 mtime 不变无假帧。
+
+残余（loud/简化登记）：GGX 仍代表点 area 展宽
+非 LTC 面积积分（下一候选）；coat 粗糙度 0.1
+为命名默认（Extract gloss 未声明、bob coat
+粗糙度未验）；空间抵消未消（顶/主体不足、底带
+地板过亮、B +7.9、corner/nonbg）；mini 场景
+材质无 coat 字段；prepass+GBuffer 两遍几何、
+TAA/jitter、外部 envAtlas 资产、
+firefly-Karis/anamorphic 同前。SwiftShader 是
+CPU Vulkan，真 GPU 帧率未验；帧只进 build/，
+不进 preview/台账，bob traced 唯一验收。
