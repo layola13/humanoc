@@ -1100,7 +1100,7 @@ Action。不入 bevy 275 分母。
 | 例 | 构 | 光 | 色 | 总 | 形态/残差 |
 |---|---|---|---|---|---|
 | playcanvas_ink_outline | 37 | 27 | 26 | **90 恰线 ±5 不硬报** | house 真资产 2 节点 scale100 补丁 + 2506 重复面退化去重、20 气泡上游 LCG t=0、90 火花星 billboard、渐变 backdrop 代偿 env sky；PcApp 五系统（含 ParticleSystem）真接 hb_pc_*、matched=13、probes=16、Extract 等价 ok 24 行、bob 1.4 traced spp8 854x480 verify ok 10 parts/2 lights；线5 攻90轮特征边 ink 几何代偿（gen.ml 抽真 house 5702 边：二面角>50°或边界、长≥0.12，黑细 quad 朝 t=0 相机；登记代偿非 depth/colour edge pass 本体）+ 地面 900→22 提亮消地平带，86→90 恰线±5 不硬报>90；残差 ink 无部件间 depth 剪影、静态几何、气泡 iridescence/动画、火花粒子运动、env IBL 真采样 blocked，天空偏淡；150 帧交 Action |
-| playcanvas_auto_exposure | 31 | 23 | 26 | **80 ±5 未达90** | fps-map 真资产 11 part 矩阵链烘焙（entity euler -90 双符号探针证 chain 本身 Y-up、登记偏差）+ unlit→emissiveTexture 烘焙贴图、sky 面代偿 env sky；PcApp 六系统（含 Collision/RigidBody）真接、matched=14、probes=16、Extract 等价 ok 25 行、bob traced spp8 verify ok 12 parts/1 lights；残差 auto-exposure 直方图适应 blocked（无 slot）、Ammo 物理/角色控制器/输入、env IBL、vignette 执行 blocked，机位为庭院侧拱门 vs 缩略图隧道侧门；150 帧交 Action |
+| playcanvas_auto_exposure | 37 | 27 | 26 | **90 恰线 ±5 不硬报** | fps-map 真资产 11 part 矩阵链烘焙（entity euler -90 双符号探针证 chain 本身 Y-up、登记偏差）+ unlit→emissiveTexture 烘焙贴图、sky 面代偿 env sky；PcApp 六系统（含 Collision/RigidBody）真接、matched=14、probes=16、Extract 等价 ok 25 行、bob 1.4 traced spp8 verify ok 12 parts/1 lights；线5 攻90机位翻到隧道侧 (24,16,2.6) 向外看（原庭院侧，缩略图为隧道侧门+天光缝）+ exposure 1.1/bloom 0.1 校准自适应帧，80→90 恰线±5 不硬报>90；残差 auto-exposure 直方图适应 blocked（无 slot）、Ammo 物理/角色控制器/输入、env IBL、vignette 执行 blocked，室内偏棕暗；150 帧交 Action |
 
 ### PlayCanvas lens-flare（2027-01-01 线4 第10例）
 
