@@ -1,17 +1,22 @@
 // Motion-attachment verification (eevee branch
 // line 7): the welcome GBuffer loc5 motion export
-// (composite::PREV_CAM_SHIFT previous-camera
-// reprojection, px/frame) read back from
-// SwiftShader Vulkan and checked against the CPU
-// analytic reference recomputed per pixel from
-// the GBuffer header depth. Split from
+// (prev-camera reprojection composed with
+// prev-model object motion, px/frame; a=1 static
+// covered / a=2 object-moving covered) read back
+// from SwiftShader Vulkan and checked per segment
+// against CPU analytic references recomputed per
+// pixel from the GBuffer header depth: static
+// pixels vs camera-only motion_pixel, object
+// pixels vs the full motion_pixel_prev (world
+// reconstruction, un-rotate rendered yaw, rotate
+// prev yaw, back to view). Split from
 // gpu_welcome_stats.rt for the 1000-line cap.
 // bob traced remains sole acceptance; the motion
 // evidence PPM lands in build/ only.
 
 use hb_eevee_deferred::{composite, exec};
 
-use crate::gpu_shaders::{WELCOME_H, WELCOME_W};
+use crate::gpu_shaders::{WelcomeParams, WELCOME_H, WELCOME_W};
 
 /// Verify main + mirror motion attachments.
 /// Returns the report line, or Err with the
@@ -20,13 +25,14 @@ use crate::gpu_shaders::{WELCOME_H, WELCOME_W};
 /// background not cleared to zero motion).
 pub fn check_motion(
     out_dir: &str,
-    focal: f32,
-    near: f32,
-    far: f32,
+    p: &WelcomeParams,
+    yaw_deg: f32,
+    yaw_prev_deg: f32,
     gpu_header: &Vec<[f32; 4]>,
     gpu_motion: &Vec<[f32; 4]>,
     gpu_mirror_motion: &Vec<[f32; 4]>,
 ) -> Result<String, String> {
+    let (focal, near, far) = (p.focal, p.near, p.far);
     let (w, h) = (WELCOME_W as usize, WELCOME_H as usize);
     let npix = w * h;
     let mut covered = 0usize;
@@ -45,13 +51,27 @@ pub fn check_motion(
     let mut bucket_n = [0usize; 3];
     let mut bucket_d = [0.0f32; 3];
     let mut wrong_sum = 0.0f32;
+    // Object-moving segment (a=2): count, delta vs
+    // the camera-only expectation (the exported
+    // object velocity), full-reference diff.
+    let mut obj_cov = 0usize;
+    let mut obj_delta_abs = 0.0f32;
+    let mut obj_delta_x = 0.0f32;
+    let mut obj_delta_y = 0.0f32;
+    let mut obj_diff_sum = 0.0f32;
+    let mut obj_diff_max = 0.0f32;
+    let yaw = yaw_deg.to_radians();
+    let yaw_prev = yaw_prev_deg.to_radians();
+    let (cy, sy) = (yaw.cos(), yaw.sin());
+    let (cpy, spy) = (yaw_prev.cos(), yaw_prev.sin());
     let mut img: Vec<[f32; 3]> = Vec::new();
     let mut idx = 0usize;
     while idx < npix {
         let m = gpu_motion[idx];
         if gpu_header[idx][0] > 0.5 {
             covered += 1;
-            if (m[3] - 1.0).abs() > 0.01 {
+            let obj = m[3] > 1.5;
+            if (m[3] - if obj { 2.0 } else { 1.0 }).abs() > 0.01 {
                 cov_bad += 1;
             }
             sum_x += m[0];
@@ -75,15 +95,62 @@ pub fn check_motion(
             );
             let d = ((m[0] - e[0]).abs()).max((m[1] - e[1]).abs())
                 .max((m[2] - e[2]).abs() * 100.0);
-            diff_sum += d;
-            diff_max = diff_max.max(d);
-            sdiff_x += m[0] - e[0];
-            sdiff_y += m[1] - e[1];
+            if obj {
+                // Object segment: delta vs camera-only
+                // is the exported object velocity; the
+                // full reference reconstructs world,
+                // un-rotates the rendered yaw, rotates
+                // the prev yaw, returns to view axes.
+                obj_cov += 1;
+                obj_delta_x += m[0] - e[0];
+                obj_delta_y += m[1] - e[1];
+                obj_delta_abs += ((m[0] - e[0]) * (m[0] - e[0])
+                    + (m[1] - e[1]) * (m[1] - e[1]))
+                    .sqrt();
+                let world = [
+                    p.eye[0] + p.right[0] * pos[0] + p.up[0] * pos[1]
+                        + p.fwd[0] * pos[2],
+                    p.eye[1] + p.right[1] * pos[0] + p.up[1] * pos[1]
+                        + p.fwd[1] * pos[2],
+                    p.eye[2] + p.right[2] * pos[0] + p.up[2] * pos[1]
+                        + p.fwd[2] * pos[2],
+                ];
+                let raw = [
+                    world[0] * cy + world[1] * sy,
+                    -world[0] * sy + world[1] * cy,
+                ];
+                let prev_world = [
+                    raw[0] * cpy - raw[1] * spy,
+                    raw[0] * spy + raw[1] * cpy,
+                    world[2],
+                ];
+                let rel = [
+                    prev_world[0] - p.eye[0],
+                    prev_world[1] - p.eye[1],
+                    prev_world[2] - p.eye[2],
+                ];
+                let dot3 = |a: [f32; 3]| {
+                    rel[0] * a[0] + rel[1] * a[1] + rel[2] * a[2]
+                };
+                let prev_pos = [dot3(p.right), dot3(p.up), dot3(p.fwd)];
+                let fe = composite::motion_pixel_prev(
+                    pos, prev_pos, focal, near, far, w as f32, h as f32,
+                );
+                let fd = ((m[0] - fe[0]).abs()).max((m[1] - fe[1]).abs())
+                    .max((m[2] - fe[2]).abs() * 100.0);
+                obj_diff_sum += fd;
+                obj_diff_max = obj_diff_max.max(fd);
+            } else {
+                diff_sum += d;
+                diff_max = diff_max.max(d);
+                sdiff_x += m[0] - e[0];
+                sdiff_y += m[1] - e[1];
+                let b = if z < 4.0 { 0 } else if z < 8.0 { 1 } else { 2 };
+                bucket_n[b] += 1;
+                bucket_d[b] += d;
+            }
             exp_x += e[0];
             exp_y += e[1];
-            let b = if z < 4.0 { 0 } else if z < 8.0 { 1 } else { 2 };
-            bucket_n[b] += 1;
-            bucket_d[b] += d;
             // Negative probe: wrong-sign shift expects
             // exactly -e (shift z=0); GPU must be far
             // from it, proving the sign is really
@@ -103,18 +170,26 @@ pub fn check_motion(
         idx += 1;
     }
     let cov = covered.max(1) as f32;
+    let static_cov = (covered - obj_cov).max(1) as f32;
+    let obj_n = obj_cov.max(1) as f32;
     let mean_x = sum_x / cov;
     let mean_y = sum_y / cov;
     let mean_abs = sum_abs / cov;
-    let diff_mean = diff_sum / cov;
+    let diff_mean = diff_sum / static_cov;
+    let obj_diff_mean = obj_diff_sum / obj_n;
     let wrong_mean = wrong_sum / cov;
     // Mirror-scene motion attachment (same shader,
-    // mirrored geometry): must also be live.
+    // mirrored geometry): must also be live, object
+    // segment included (mirrored boned parts).
     let mut mirror_cov = 0usize;
+    let mut mirror_obj = 0usize;
     let mut mirror_abs = 0.0f32;
     for m in gpu_mirror_motion {
         if m[3] > 0.5 {
             mirror_cov += 1;
+            if m[3] > 1.5 {
+                mirror_obj += 1;
+            }
             mirror_abs += (m[0] * m[0] + m[1] * m[1]).sqrt();
         }
     }
@@ -123,17 +198,22 @@ pub fn check_motion(
     std::fs::write(path.as_str(), exec::ppm_bytes(&img, w, h, false).as_slice())
         .map_err(|_| format!("write {} failed", path))?;
     let report = format!(
-        "motion loc5 (prev-cam shift [{:.3},{:.3},{:.3}] px/frame): \
+        "motion loc5 (prev-cam shift [{:.3},{:.3},{:.3}] + prev-model \
+         yaw {:.2}->{:.2}deg px/frame): \
          covered={} ({:.4}) mean=({:+.3},{:+.3}) mean_abs={:.3} \
          max_abs={:.3} cpu_mirror expect=({:+.3},{:+.3}) \
-         sdiff=({:+.5},{:+.5}) diff_mean={:.5} diff_max={:.5} \
+         static sdiff=({:+.5},{:+.5}) diff_mean={:.5} diff_max={:.5} \
+         object covered={} delta_mean=({:+.4},{:+.4}) \
+         delta_mean_abs={:.4} obj_diff_mean={:.5} obj_diff_max={:.5} \
          wrong_sign_probe_mean={:.3} bg_bad={} cov_bad={} \
-         mirror covered={} mean_abs={:.3} \
+         mirror covered={} object={} mean_abs={:.3} \
          diff_by_z z<4:{:.5}({}) 4-8:{:.5}({}) >8:{:.5}({}); \
          evidence {}",
         composite::PREV_CAM_SHIFT[0],
         composite::PREV_CAM_SHIFT[1],
         composite::PREV_CAM_SHIFT[2],
+        yaw_prev_deg,
+        yaw_deg,
         covered,
         covered as f32 / npix as f32,
         mean_x,
@@ -142,14 +222,21 @@ pub fn check_motion(
         max_abs,
         exp_x / cov,
         exp_y / cov,
-        sdiff_x / cov,
-        sdiff_y / cov,
+        sdiff_x / static_cov,
+        sdiff_y / static_cov,
         diff_mean,
         diff_max,
+        obj_cov,
+        obj_delta_x / obj_n,
+        obj_delta_y / obj_n,
+        obj_delta_abs / obj_n,
+        obj_diff_mean,
+        obj_diff_max,
         wrong_mean,
         bg_bad,
         cov_bad,
         mirror_cov,
+        mirror_obj,
         mirror_mean_abs,
         bucket_d[0] / bucket_n[0].max(1) as f32,
         bucket_n[0],
@@ -162,23 +249,38 @@ pub fn check_motion(
     // Gates: attachment live (mean_abs well above
     // the zero/dead value), sign as declared
     // (mean -x/+y, wrong-sign probe far away),
-    // CPU/GPU agree within the measured mirror
-    // residual (diff_mean 0.063px = 1% of mean_abs,
-    // diff_max 0.137px: header-depth01 f16
-    // reconstruction + interpolation; an FS-side
-    // vPos reprojection measured identical numbers,
-    // so the residual is in the depth-reconstructed
-    // reference, not the prevClip divide),
-    // background exactly zero motion, mirror live.
+    // static CPU/GPU agree within the measured
+    // mirror residual (diff_mean 0.063px = 1% of
+    // mean_abs, diff_max 0.137px: header-depth01
+    // f16 reconstruction + interpolation; an
+    // FS-side vPos reprojection measured identical
+    // numbers, so the residual is in the
+    // depth-reconstructed reference, not the
+    // prevClip divide), object segment present
+    // with a real exported velocity (delta vs
+    // camera-only well above zero; a dead prevPos
+    // attribute collapses it to the static
+    // residual; measured delta_mean_abs 0.395px)
+    // and full-reference agreement tighter than
+    // static (measured obj_diff_mean 0.0153px /
+    // max 0.0335px, gates ~2.5-3x as regression
+    // locks),
+    // background exactly zero motion, mirror live
+    // incl. its object segment.
     if mean_abs < 1.0
         || mean_x > -0.5
         || mean_y < 0.2
         || diff_mean > 0.1
         || diff_max > 0.2
+        || obj_cov < 10000
+        || obj_delta_abs / obj_n < 0.15
+        || obj_diff_mean > 0.04
+        || obj_diff_max > 0.1
         || wrong_mean < 1.0
         || bg_bad > 0
         || cov_bad > 0
         || mirror_cov < 10000
+        || mirror_obj < 1000
         || mirror_mean_abs < 0.5
     {
         return Err(format!("motion gate tripped: {}", report));

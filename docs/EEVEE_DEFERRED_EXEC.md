@@ -553,3 +553,67 @@ GGX lobe 积分、非镜像预滤 mip 链，稀疏 tap 步距
 firefly-Karis/anamorphic bloom 同前登记。
 SwiftShader 是 CPU Vulkan，真 GPU 帧率未验；帧只
 进 build/，不进 preview/台账，bob traced 唯一验收。
+
+## Motion 物体运动出口（prev-model，线 7，2027-01-01 实测）
+
+残余清单挑项：motion 物体运动（此前只有 prev-cam
+平移，物体运动/prev-model 登记未做）。welcome
+Extract 本有真 clip 数据：clippose turn yaw
+-18°→+18°、clipdecl 5s，boned parts（body/logo/
+eyes 等）即动画主体。本轮真接：场景解析 clippose
+end yaw + clipdecl 时长（boned parts 缺 clip 数据
+大声 BLOCKED，不静默静止），prev-model pose =
+clip yaw 一帧前（30fps 渲染率，
+`composite::prev_yaw_deg` 单源，-18.24°，frame 0
+无前帧故按 clip 自身速度外推一帧，如实登记）；
+顶点布局 16→20 f32 增 prevPos（loc6，boned 按
+prev yaw 旋转、静止件精确重复 pos，镜像场景
+prevPos 同步镜像）+ objFlag（loc7，显式 per-part；
+距离派生版实测 cov_bad=118——转轴附近顶点
+prevPos≈pos——已弃用换显式属性）。VS prevClip =
+prevPos + PREV_CAM_SHIFT（prev-model 与 prev-cam
+复合），FS prev depth01 改走 prev view z（不再是
+当前 z），motion.a 契约扩展：0 背景 / 1 静止覆盖
+/ 2 物体运动覆盖（temporal 消费端的
+disocclusion 标记）。CPU 参考
+`motion_pixel_prev`（prev_pos=pos 精确退化为
+camera-only `motion_pixel`，selftest 钉住）。
+
+实测（SwiftShader 软件 Vulkan 非真 GPU，
+854×480）：covered 330521（0.8063 不变），mean
+(-5.473,+2.264) mean_abs 5.923；static 段
+276748px diff_mean 0.07194 / diff_max 0.13727
+（旧口径含物体像素为 0.06273，物体段剔出后
+static 池以近地板为主、残余略升，如实登记）；
+**object 段 53773px，delta vs camera-only
+mean (+0.3811,+0.0066) delta_mean_abs
+0.3952px/frame**（导出物体速度真非零，死
+prevPos 属性会塌到 static 残余量级），CPU 全
+参考（header depth 重构世界→逆渲染 yaw→prev
+yaw→回 view）obj_diff_mean **0.01526px** /
+obj_diff_max 0.03348，门限按实测 2.5–3× 收紧
+作回归锁（delta≥0.15、obj_diff_mean≤0.04、
+max≤0.1）；wrong-sign 探针 10.984，bg_bad=0
+cov_bad=0，镜像附件 covered 49558 / object
+37056 / mean_abs 6.057。颜色面零回归：
+factorial 与上节逐项一致（byte none 71.76 /
+planar +3.38 / env +1.98 / bloom +1.38 / all
+77.86，线性 +0.0071/+0.0007/+0.0223，三槽双
+口径全 >0；all vs bob traced 76.58 过冲 +1.7%
+不变——motion 不动颜色，不冒充过冲收敛）。
+selftest 56→57（prev_yaw 已知点、静止精确退化、
+物体速度符号/prev depth）；320×180 CPU exec
+同轮绿。负向探针：未知槽 ssao exit 1、坏 ICD
+exit 3 BLOCKED 无假帧。证据
+`build/eevee-deferred-welcome-motion.ppm` 只进
+build/，bob traced 唯一验收。
+
+残余（loud/简化登记）：物体运动仅 clip yaw
+单骨旋转（hop 平移/squash/blink Extract 本就
+BLOCKED、jitter 未做）；TAA/motion-blur 消费端
+仍未接（出口已含 disocclusion 标记）；corner
+色差/nonbg、GGX 镜面能量衰减、外部 envAtlas
+资产、temporal/firefly-Karis/anamorphic bloom
+同前登记。SwiftShader 是 CPU Vulkan，真 GPU
+帧率未验；帧只进 build/，不进 preview/台账，
+bob traced 唯一验收。

@@ -7,8 +7,12 @@
 // POSITION/NORMAL, u32 indices, one primitive), convert
 // to bob z-up scene frame, apply the clip start yaw to
 // boned parts (bob frame 0 pose), transform to view
-// space, and emit the GBuffer vertex buffer (16 f32:
-// pos/normal/albedo/spec/roughness/emissive) plus the
+// space, and emit the GBuffer vertex buffer (20 f32:
+// pos/normal/albedo/spec/roughness/emissive/prevPos/
+// objFlag; prevPos = prev-model pose one clip frame
+// back for the motion export (static parts repeat pos,
+// objFlag 0; boned objFlag 1, explicit because axis
+// vertices have prevPos == pos)) plus the
 // generated-shader constants. Anything malformed or
 // unknown is loud Err, never a partial scene. Own
 // parser: hb_eevee_core's welcome_scene is another
@@ -31,11 +35,12 @@ pub const WELCOME_LIGHT_SCALE: f32 = 0.8;
 
 #[derive(Drop)]
 pub struct WelcomeScene {
-    pub verts: Vec<f32>, // 16 f32 per vertex, view space
+    pub verts: Vec<f32>, // 20 f32 per vertex, view space
     // Planar reflection scene: every part except the
     // floor reflector itself, reflected about the floor
     // plane (world z -> -z, normal z flipped), same
-    // 16 f32 layout / view transform. Rendered through
+    // 20 f32 layout / view transform (prevPos mirrored
+    // too). Rendered through
     // its own GBuffer+combine into the planar layer.
     pub mirror_verts: Vec<f32>,
     pub mirror_triangles: usize,
@@ -45,6 +50,10 @@ pub struct WelcomeScene {
     pub params: WelcomeParams,
     pub camera_desc: String,
     pub yaw_deg: f32,
+    // Prev-model clip yaw (one frame before yaw_deg)
+    // + clip duration, for the motion CPU mirror.
+    pub yaw_prev_deg: f32,
+    pub clip_secs: f32,
 }
 
 #[derive(Drop, Clone)]
@@ -279,6 +288,8 @@ pub fn load_welcome(dir: &str) -> Result<WelcomeScene, String> {
     let mut environment: Option<(String, f32)> = None;
     let mut bloom: Option<f32> = None;
     let mut yaw_deg = 0.0f32;
+    let mut yaw_end_deg: Option<f32> = None;
+    let mut clip_secs: Option<f32> = None;
     let mut parts: Vec<Part> = Vec::new();
     for line in text.lines() {
         let line = line.trim();
@@ -309,12 +320,22 @@ pub fn load_welcome(dir: &str) -> Result<WelcomeScene, String> {
             fog = Some(parse_f32(rest)?);
         } else if let Some(rest) = line.strip_prefix("clippose=") {
             // clip:bone:start_euler:end_euler; frame 0 is
-            // the start pose (bob traced still = frame 0).
+            // the start pose (bob traced still = frame 0);
+            // end yaw + clipdecl duration give the
+            // prev-model pose for object motion.
             let f: Vec<&str> = rest.split(':').collect();
             if f.len() != 4 {
                 return Err(format!("welcome clippose line: {}", line));
             }
             yaw_deg = parse_vec3(f[2])?[2];
+            yaw_end_deg = Some(parse_vec3(f[3])?[2]);
+        } else if let Some(rest) = line.strip_prefix("clipdecl=") {
+            // clip:duration_secs
+            let f: Vec<&str> = rest.split(':').collect();
+            if f.len() != 2 {
+                return Err(format!("welcome clipdecl line: {}", line));
+            }
+            clip_secs = Some(parse_f32(f[1])?);
         } else if let Some(rest) = line.strip_prefix("part=") {
             // name:file:material:color[:bone]
             let f: Vec<&str> = rest.split(':').collect();
@@ -455,6 +476,24 @@ pub fn load_welcome(dir: &str) -> Result<WelcomeScene, String> {
     if parts.is_empty() {
         return Err(String::from("welcome Extract: no parts"));
     }
+    // Object motion needs the true clip: boned parts
+    // without clippose end yaw / clipdecl duration
+    // are loud BLOCKED, never silently static.
+    let boned_parts = parts.iter().filter(|p| p.boned).count();
+    let (yaw_prev_deg, clip_secs) = match (yaw_end_deg, clip_secs) {
+        (Some(end), Some(secs)) if secs > 0.0 => (
+            composite::prev_yaw_deg(yaw_deg, end, secs),
+            secs,
+        ),
+        _ if boned_parts > 0 => {
+            return Err(format!(
+                "BLOCKED welcome object motion: {} boned parts but \
+                 clippose end/clipdecl missing or non-positive",
+                boned_parts
+            ));
+        }
+        _ => (yaw_deg, 0.0),
+    };
     let background = background.unwrap_or([0.05, 0.07, 0.08]);
     let fog = fog.unwrap_or(0.0);
     let fwd = norm(sub(target, eye));
@@ -469,6 +508,8 @@ pub fn load_welcome(dir: &str) -> Result<WelcomeScene, String> {
     };
     let yaw = yaw_deg.to_radians();
     let (cy, sy) = (yaw.cos(), yaw.sin());
+    let yaw_prev = yaw_prev_deg.to_radians();
+    let (cpy, spy) = (yaw_prev.cos(), yaw_prev.sin());
     let mut verts: Vec<f32> = Vec::new();
     let mut mirror_verts: Vec<f32> = Vec::new();
     let mut mirror_triangles = 0usize;
@@ -511,11 +552,23 @@ pub fn load_welcome(dir: &str) -> Result<WelcomeScene, String> {
         let mut t = 0usize;
         while t < indices.len() {
             let vi = indices[t] as usize;
-            let mut p = positions[vi];
+            let raw = positions[vi];
+            let mut p = raw;
             let mut n = normals[vi];
+            // Prev-model position: boned parts at the
+            // clip yaw one frame back, static parts
+            // repeat the current position exactly (the
+            // objFlag is explicit per part: axis
+            // vertices have prevPos == pos).
+            let mut pp = raw;
             if part.boned {
                 p = [p[0] * cy - p[1] * sy, p[0] * sy + p[1] * cy, p[2]];
                 n = [n[0] * cy - n[1] * sy, n[0] * sy + n[1] * cy, n[2]];
+                pp = [
+                    raw[0] * cpy - raw[1] * spy,
+                    raw[0] * spy + raw[1] * cpy,
+                    raw[2],
+                ];
             }
             let albedo = albedo_of(part, p[2]);
             verts.extend_from_slice(&to_view(p));
@@ -524,18 +577,23 @@ pub fn load_welcome(dir: &str) -> Result<WelcomeScene, String> {
             verts.extend_from_slice(&spec);
             verts.push(part.roughness);
             verts.extend_from_slice(&emissive);
+            verts.extend_from_slice(&to_view(pp));
+            verts.push(if part.boned { 1.0 } else { 0.0 });
             if !is_floor {
                 // Reflect about floor plane z=0. Albedo
                 // keeps the unmirrored height ramp (the
                 // gradient is a surface property).
                 let mp = [p[0], p[1], -p[2]];
                 let mn = norm([n[0], n[1], -n[2]]);
+                let mpp = [pp[0], pp[1], -pp[2]];
                 mirror_verts.extend_from_slice(&to_view(mp));
                 mirror_verts.extend_from_slice(&dir_view(mn));
                 mirror_verts.extend_from_slice(&albedo);
                 mirror_verts.extend_from_slice(&spec);
                 mirror_verts.push(part.roughness);
                 mirror_verts.extend_from_slice(&emissive);
+                mirror_verts.extend_from_slice(&to_view(mpp));
+                mirror_verts.push(if part.boned { 1.0 } else { 0.0 });
             }
             t += 1;
         }
@@ -594,5 +652,7 @@ pub fn load_welcome(dir: &str) -> Result<WelcomeScene, String> {
             eye[0], eye[1], eye[2], target[0], target[1], target[2], fov, focal
         ),
         yaw_deg,
+        yaw_prev_deg,
+        clip_secs,
     })
 }
