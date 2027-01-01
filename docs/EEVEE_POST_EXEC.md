@@ -558,11 +558,78 @@ selftest）。clamped_last=0 如实：比率盒宽，
 welcome 链数字逐位不变（上行）。证据 PPM
 eevee-post-gpu-temporal-bloom-{glow,output,cpu}
 只进 build/。负向探针：坏 ICD exit3 BLOCKED
-无 CPU 回退。残余：welcome chain 单帧未启用
-temporal（需渲染器多帧 glow feed + 真 velocity，
-现只有静态零速度真值，启用即须声明来源、
-不模拟）；AgX scene-linear HDR 链仍等 HDR
+无 CPU 回退。残余（下节已接真 velocity +
+velocity-warped feed）：渲染器重渲染多帧
+color 未有；AgX scene-linear HDR 链仍等 HDR
 输入源（bob/deferred 无 HDR 出口）。
+
+## Welcome 多帧 temporal bloom 真 velocity 接线（2027-01-01）
+
+残余「welcome chain 多帧 glow feed/真 velocity
+未接」拆开做实：真 velocity 已有——线7 deferred
+motion attachment 导出（prev-cam 重投影 + prev-
+model clip-yaw object motion，px/frame），
+`velocity_artifact.rt` 解码其 build 产物契约
+（`eevee-deferred-welcome-motion.ppm`，R/G =
+clamp01(m/16+0.5)、B=prev_depth01、背景哨兵
+(128,128,255)，m=当前−上一帧位置，temporal
+mv=−m），与生产方 float stats 对拍；多帧 feed
+由真 velocity 构造并明说形态：
+`frame_{T-k}(y) ≈ traced(y + k·m(y))`，即 bob
+traced welcome 帧沿真速度场逆 warp 出前 7 帧
++ 末帧 traced 原帧——**velocity-warped feed，
+不是渲染器重渲染帧**，disocclusion/明暗变化
+不恢复，渲染器多帧 color 导出仍 BLOCKED
+（deferred 只渲一个姿态）。每帧 glow 走真
+bloom 金字塔（同 welcome profile），GPU
+temporal 累积（history ping-pong 常驻、真
+velocity 只上传一次）vs CPU 执行器，零速与
+错号同 feed 对照；glow-only 累积 +
+ScreenDisplay 合成，double-count 守卫不动，
+temporal 合成 delta/halo 对同 traced 底图
+单帧 screen 合成设门。
+
+编码代价量化：8bit 量化步长 0.0627px；
+|m|≥8px 饱和 55510px = covered 的 16.79%
+（近地板像素为主），解码 mean
+(-5.350,+2.264) vs 生产方 float
+(-5.473,+2.264) 偏差 +0.123px、mean_abs
+5.810 vs 5.923，coverage 0.8063 逐位吻合、
+object_px=53773（a=2 段只在 stats，PPM 不
+携带，如实）。float dump 到位只换解码器。
+
+实测（SwiftShader 软件 Vulkan，854×480，
+119/119 checks、158 draws；CPU selftest
+186→190，+4 velocity 契约断言）：
+
+```
+welcome-temporal: velocity coverage=0.8063 mean=(-5.350,+2.264) mean_abs=5.810 max_abs=8.909 saturated_px=55510 (0.1679) producer covered=330521 mean=(-5.473,+2.264) mean_abs=5.923 object_px=53773
+welcome-temporal: 8f gpu-vs-cpu mae=0.000004 max=0.000485 glow_mean final=0.016495 temporal=0.015975 mae_vs_final_glow true-velocity=0.000858 zero-motion=0.002687 wrong-sign=0.003251 clamped_last=208 reset_last=2128
+welcome-temporal: screen composite temporal mean_delta=0.002943 halo=23167 strong=5122 vs single-frame mean_delta=0.002997 halo=24580 strong=5075
+welcome bloom glow_mean=0.015476 composited mean_delta=0.002938 halo=23989 film mae=0.007501 ratio=1.0180 (unchanged)
+```
+
+判读：真 velocity 重投影 MAE 0.000858 =
+零速拖尾 0.002687 的 32%、错号 0.003251
+的 26%（门 <50% 双对照）——速度场真在
+对齐 history，不是摆设；glow 均值
+0.015975 vs 末帧 0.016495 守恒 97%
+（bloom 没修没）；temporal screen 合成
+mean_delta 0.002943/halo 23167 vs 单帧
+0.002997/24580，halo 足迹保留 94%、无
+core 过剩回潮（double-count 不回归，上行
+welcome 链数字逐位不变）。clamped_last=208
+（比率盒稳态少咬合）、reset 2128（重投影
+出帧边）。证据 PPM 新增
+welcome-post-temporal-{bloom,glow,glow-single}
+只进 build/。负向探针：motion 产物缺失
+loud BLOCKED exit3 无模拟回退、错尺寸/
+stats 不可解析 loud（进 checks）、错号
+对照（上）、坏 ICD exit3。残余：渲染器
+重渲染多帧 color、float velocity dump
+（饱和尾巴 16.79%）、object/static 段
+PPM 不携带；AgX/Filmic scene-linear HDR
+链仍等 HDR 输入源。
 
 ## Blocked（未假装完成）
 
@@ -602,5 +669,7 @@ temporal（需渲染器多帧 glow feed + 真 velocity，
   输入未有（bob/deferred 无 HDR 出口），
   welcome 链 view 启用即 loud BLOCKED；
   Blender OCIO Filmic 精确 LUT/look 配置面未做；
-  temporal bloom 已真执行（上节），但 welcome
-  chain 多帧 glow feed/真 velocity 未接。
+  temporal bloom 已真执行且 welcome 已接真
+  velocity + velocity-warped 多帧 feed（上节），
+  残余渲染器重渲染多帧 color + float velocity
+  dump（8bit 饱和尾巴 16.79%）。

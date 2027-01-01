@@ -1,0 +1,273 @@
+// Deferred velocity build-artifact contract (line6
+// consuming line7 hb_eevee_deferred read-only): the
+// deferred welcome GPU run exports a true motion
+// attachment (prev-camera reprojection composed with
+// prev-model clip-yaw object motion, px/frame) and
+// writes its evidence PPM under build/:
+//
+//   eevee-deferred-welcome-motion.ppm  854x480 P6
+//   eevee-deferred-welcome-stats.txt   motion line
+//
+// Encoding (deferred gpu_motion_stats + exec::
+// ppm_bytes, tonemap=false, byte=round(clamp01(v)
+// *255)): R = clamp01(mx/16+0.5), G = clamp01(
+// my/16+0.5), B = prev_depth01; uncovered pixels
+// are the exact sentinel (128,128,255). m is
+// current-minus-previous screen position in px/
+// frame (deferred composite::motion_pixel_prev:
+// [cx-px, cy-py, prev_depth01]), so the offset
+// INTO the previous frame -- exec_temporal_bloom /
+// exec_taa motion convention -- is mv = -m.
+//
+// Honest limits, quantified in every report: this
+// is an 8-bit evidence encoding, not the float
+// attachment. Quantization step is 16/255 =
+// 0.0627px; |m| >= 8px saturates the byte (the
+// producer stats report max_abs 10.267, so a
+// saturated tail exists and is counted here, never
+// silently trusted); the a=1 static / a=2 object-
+// moving flag is NOT in the PPM (B carries prev
+// depth), so object/static segmentation stays with
+// the producer stats line. A float dump from
+// deferred would replace only this decoder.
+// Frames build/ only; bob traced sole acceptance.
+
+use crate::gbuffer_artifact::{
+    parse_ppm_rgb, GBUFFER_H, GBUFFER_W,
+};
+use crate::params::{post_err, PostResult};
+
+pub const MOTION_PPM_NAME: &'static str =
+    "eevee-deferred-welcome-motion.ppm";
+/// Encoding span: byte covers m in [-8, +8] px.
+pub const MOTION_SPAN_PX: f64 = 16.0;
+
+/// Velocity quantization step of the 8-bit artifact.
+pub fn velocity_quant_step_px() -> f64 {
+    MOTION_SPAN_PX / 255.0
+}
+
+pub fn decode_velocity_byte(b: u8) -> f64 {
+    (b as f64 / 255.0 - 0.5) * MOTION_SPAN_PX
+}
+
+pub fn encode_velocity_byte(m: f64) -> u8 {
+    let v = (m / MOTION_SPAN_PX + 0.5).clamp(0.0, 1.0);
+    (v * 255.0).round() as u8
+}
+
+#[derive(Drop)]
+pub struct VelocityBuffers {
+    pub width: u32,
+    pub height: u32,
+    /// Current-minus-previous position, px/frame.
+    /// Background sentinel decodes to exactly zero.
+    pub velocity: Vec<[f64; 2]>,
+    pub prev_depth01: Vec<f64>,
+    pub covered: Vec<bool>,
+    pub coverage: f64,
+    /// Covered px whose R or G byte saturated
+    /// (0 or 255): |m| >= 8px clipped by encoding.
+    pub saturated_px: u64,
+    pub mean_velocity_covered: [f64; 2],
+    pub mean_abs_covered: f64,
+    pub max_abs_covered: f64,
+}
+
+/// Decode the motion PPM. Exactly the contract size;
+/// any deviation is loud, never reinterpreted.
+pub fn decode_velocity(
+    motion_ppm: &[u8],
+) -> Result<VelocityBuffers, String> {
+    let (w, h, rgb) = parse_ppm_rgb(motion_ppm)?;
+    if w != GBUFFER_W || h != GBUFFER_H {
+        return Err(format!(
+            "velocity artifact: size {}x{}, want {}x{} \
+             contract", w, h, GBUFFER_W, GBUFFER_H));
+    }
+    let n = (GBUFFER_W * GBUFFER_H) as usize;
+    let mut velocity: Vec<[f64; 2]> = Vec::new();
+    let mut prev_depth01: Vec<f64> = Vec::new();
+    let mut covered: Vec<bool> = Vec::new();
+    let mut cov = 0u64;
+    let mut saturated = 0u64;
+    let mut sum = [0.0f64; 2];
+    let mut sum_abs = 0.0f64;
+    let mut max_abs = 0.0f64;
+    let mut i = 0usize;
+    while i < n {
+        let (r, g, b) =
+            (rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]);
+        // Exact background sentinel written by the
+        // producer for uncovered pixels.
+        let is_bg = r == 128 && g == 128 && b == 255;
+        if is_bg {
+            velocity.push([0.0, 0.0]);
+            prev_depth01.push(1.0);
+            covered.push(false);
+        } else {
+            let m = [
+                decode_velocity_byte(r),
+                decode_velocity_byte(g),
+            ];
+            if r == 0 || r == 255 || g == 0 || g == 255 {
+                saturated += 1;
+            }
+            cov += 1;
+            sum[0] += m[0];
+            sum[1] += m[1];
+            let a = (m[0] * m[0] + m[1] * m[1]).sqrt();
+            sum_abs += a;
+            if a > max_abs {
+                max_abs = a;
+            }
+            velocity.push(m);
+            prev_depth01.push(b as f64 / 255.0);
+            covered.push(true);
+        }
+        i += 1;
+    }
+    let covf = cov.max(1) as f64;
+    Ok(VelocityBuffers {
+        width: GBUFFER_W,
+        height: GBUFFER_H,
+        velocity,
+        prev_depth01,
+        covered,
+        coverage: cov as f64 / n as f64,
+        saturated_px: saturated,
+        mean_velocity_covered: [sum[0] / covf, sum[1] / covf],
+        mean_abs_covered: sum_abs / covf,
+        max_abs_covered: max_abs,
+    })
+}
+
+/// Producer motion stats parsed from the deferred
+/// stats text, for cross-checking the decoded field
+/// against the producer's own float-attachment
+/// numbers (coverage / mean / mean_abs). The stats
+/// line also carries object-segment numbers the PPM
+/// cannot express; those stay producer-side.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MotionStats {
+    pub covered: u64,
+    pub mean: [f64; 2],
+    pub mean_abs: f64,
+    pub object_covered: u64,
+}
+
+fn parse_num_after(text: &str, key: &str) -> Option<f64> {
+    let start = text.find(key)? + key.len();
+    let rest = &text[start..];
+    let bytes = rest.as_bytes();
+    let mut end = 0usize;
+    while end < bytes.len()
+        && (bytes[end].is_ascii_digit()
+            || bytes[end] == b'.'
+            || bytes[end] == b'-'
+            || bytes[end] == b'+')
+    {
+        end += 1;
+    }
+    rest[..end].parse().ok()
+}
+
+pub fn parse_motion_stats(text: &str) -> Option<MotionStats> {
+    // Anchor on the motion line so earlier stats
+    // lines (coverage header etc.) cannot match.
+    let line_start = text.find("motion loc5")?;
+    let line = &text[line_start..];
+    let covered = parse_num_after(line, "covered=")?;
+    let mean_x = parse_num_after(line, "mean=(")?;
+    let after_mean = &line[line.find("mean=(")? + 6..];
+    let comma = after_mean.find(',')?;
+    let mean_y = parse_num_after(&after_mean[comma..], ",")?;
+    let mean_abs = parse_num_after(line, "mean_abs=")?;
+    let object = parse_num_after(line, "object covered=")?;
+    Some(MotionStats {
+        covered: covered as u64,
+        mean: [mean_x, mean_y],
+        mean_abs,
+        object_covered: object as u64,
+    })
+}
+
+/// Analytic checks (into selftest): byte roundtrip
+/// within half quant step, saturation clamp, bg
+/// sentinel decode, synthetic artifact coverage /
+/// mean, stats parse, loud wrong size.
+pub fn run_velocity_artifact_checks() -> PostResult<usize> {
+    let check = |cond: bool, msg: &'static str|
+        -> PostResult<usize> {
+        if cond { Ok(1) } else { Err(post_err(msg)) }
+    };
+    let mut n = 0usize;
+    let m = -5.473f64;
+    let back = decode_velocity_byte(encode_velocity_byte(m));
+    n += check(
+        (back - m).abs()
+            <= velocity_quant_step_px() * 0.5 + 1.0e-9
+            && encode_velocity_byte(20.0) == 255
+            && encode_velocity_byte(-20.0) == 0
+            && (decode_velocity_byte(255) - 8.0).abs()
+                < 1.0e-9,
+        "velocity byte roundtrip/saturation")?;
+    // Synthetic full-size artifact: half sentinel bg,
+    // half covered at m=(-4,+2) (prev_depth01 0.1).
+    let npix = (GBUFFER_W * GBUFFER_H) as usize;
+    let mut ppm: Vec<u8> = format!(
+        "P6\n{} {}\n255\n", GBUFFER_W, GBUFFER_H)
+        .into_bytes();
+    let mut i = 0usize;
+    while i < npix {
+        if i % 2 == 0 {
+            ppm.push(encode_velocity_byte(-4.0));
+            ppm.push(encode_velocity_byte(2.0));
+            ppm.push(26);
+        } else {
+            ppm.push(128);
+            ppm.push(128);
+            ppm.push(255);
+        }
+        i += 1;
+    }
+    let vb = match decode_velocity(&ppm[..]) {
+        Ok(v) => v,
+        Err(_) => {
+            return Err(post_err(
+                "velocity synthetic decode failed"))
+        }
+    };
+    n += check(
+        (vb.coverage - 0.5).abs() < 0.001
+            && vb.saturated_px == 0
+            && (vb.mean_velocity_covered[0] + 4.0).abs()
+                < 0.04
+            && (vb.mean_velocity_covered[1] - 2.0).abs()
+                < 0.04
+            && vb.velocity[1] == [0.0, 0.0]
+            && !vb.covered[1] && vb.covered[0],
+        "velocity synthetic coverage/mean/sentinel")?;
+    let st = parse_motion_stats(
+        "coverage header=0.8063 (330521/409920)\n\
+         motion loc5 (prev-cam shift [0.030,0.012,0.000] \
+         + prev-model yaw -18.24->-18.00deg px/frame): \
+         covered=330521 (0.8063) mean=(-5.473,+2.264) \
+         mean_abs=5.923 max_abs=10.267 object \
+         covered=53773 delta_mean=(+0.3811,+0.0066)");
+    n += check(
+        st.map(|s| {
+            s.covered == 330521
+                && (s.mean[0] + 5.473).abs() < 1.0e-9
+                && (s.mean[1] - 2.264).abs() < 1.0e-9
+                && (s.mean_abs - 5.923).abs() < 1.0e-9
+                && s.object_covered == 53773
+        }).unwrap_or(false)
+            && parse_motion_stats("nope").is_none(),
+        "velocity stats parse")?;
+    n += check(
+        decode_velocity(b"P6\n2 2\n255\n123456789012")
+            .is_err(),
+        "velocity wrong-size loud")?;
+    Ok(n)
+}

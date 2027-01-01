@@ -1,0 +1,451 @@
+// Welcome multi-frame temporal bloom wiring
+// (line6): the residual "welcome chain temporal
+// needs renderer multi-frame glow feed + true
+// velocity" split in two -- true velocity now
+// exists (deferred motion attachment export,
+// velocity_artifact contract: prev-camera +
+// prev-model object motion, px/frame), and the
+// multi-frame feed is built from it honestly:
+//
+//   frame_{T-k}(y) ~= traced(y + k*m(y))
+//
+// i.e. each earlier frame is the bob-traced
+// welcome frame inverse-warped along the true
+// per-pixel velocity (m = current-minus-previous
+// position). This is a velocity-warped feed, NOT
+// renderer re-rendered frames: disocclusion,
+// shading change and the saturated |m|>=8px tail
+// are not recovered, and the report names it so.
+// What it does prove end-to-end at 854x480: real
+// velocity decode + provenance cross-check vs the
+// producer float stats, per-frame glow from the
+// real bloom pyramid, GPU temporal accumulation
+// with history reprojected by mv=-m (offset into
+// previous frame) vs CPU executor, and that true
+// velocity beats zero-motion trailing and the
+// wrong-sign control on the same feed. Glow-only
+// accumulation + ScreenDisplay composite keep the
+// double-count guard: temporal composited delta /
+// halo are gated against the single-frame screen
+// composite on the same traced base, so temporal
+// smoothing can neither修没 bloom nor re-add the
+// core excess. Renderer re-rendered multi-frame
+// color stays BLOCKED (deferred binary renders
+// one pose; no frame-sequence export).
+// SwiftShader software Vulkan, not real GPU.
+// Frames build/ only; bob traced sole acceptance.
+
+use crate::exec_temporal_bloom::{
+    TemporalBloomHistory, TemporalBloomParams,
+};
+use crate::gbuffer_artifact::STATS_NAME;
+use crate::gpu_bloom::bloom_cpu;
+use crate::gpu_pass::{
+    rgba16f_bytes, GpuOutcome, PostGpu, FORMAT_RGBA16F,
+};
+use crate::gpu_scene::{
+    image_of_gpu, mae_max_rgb, rgba_of, Checks,
+};
+use crate::image::{
+    luminance, mean_abs_error, Image,
+};
+use crate::params::{BloomComposite, PostResult};
+use crate::velocity_artifact::{
+    decode_velocity, parse_motion_stats,
+    velocity_quant_step_px, MOTION_PPM_NAME,
+};
+
+fn post<T>(r: PostResult<T>) -> Result<T, GpuOutcome> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(e) => Err(GpuOutcome::Err(String::from(e.msg))),
+    }
+}
+
+/// Pre-composite glow (Additive minus base), same
+/// pyramid profile as the welcome chain bloom.
+fn glow_of(base: &Image) -> PostResult<Image> {
+    let comp = bloom_cpu(
+        base, 0.62, 0.08, 0.21, 0.55, 6,
+        BloomComposite::Additive)?;
+    let mut glow = Image::new(base.width, base.height)?;
+    let mut i = 0usize;
+    while i < glow.pixels.len() {
+        glow.pixels[i] = [
+            comp.pixels[i][0] - base.pixels[i][0],
+            comp.pixels[i][1] - base.pixels[i][1],
+            comp.pixels[i][2] - base.pixels[i][2],
+        ];
+        i += 1;
+    }
+    Ok(glow)
+}
+
+/// Earlier frame k steps back: inverse warp of the
+/// traced frame along true velocity. k=0 is the
+/// traced frame verbatim.
+fn warped_frame(
+    traced: &Image,
+    velocity: &[[f64; 2]],
+    k: u32,
+) -> PostResult<Image> {
+    if k == 0 {
+        return Ok(traced.clone());
+    }
+    let mut img = Image::new(traced.width, traced.height)?;
+    let mut y = 0u32;
+    while y < traced.height {
+        let mut x = 0u32;
+        while x < traced.width {
+            let idx = traced.index(x, y);
+            let m = velocity[idx];
+            img.pixels[idx] = traced.sample_bilinear(
+                x as f64 + k as f64 * m[0],
+                y as f64 + k as f64 * m[1]);
+            x += 1;
+        }
+        y += 1;
+    }
+    Ok(img)
+}
+
+/// ScreenDisplay composite of a glow field on the
+/// display-referred traced base; returns (image,
+/// mean_delta_lum, halo_px d>0.02, strong_px
+/// d>0.05) with gpu_bloom's footprint thresholds.
+fn screen_composite(
+    base: &Image,
+    glow: &Image,
+) -> PostResult<(Image, f64, u64, u64)> {
+    let mut img = Image::new(base.width, base.height)?;
+    let mut delta_sum = 0.0f64;
+    let mut halo = 0u64;
+    let mut strong = 0u64;
+    let mut i = 0usize;
+    while i < base.pixels.len() {
+        let b = base.pixels[i];
+        let g = glow.pixels[i];
+        img.pixels[i] = [
+            b[0] + g[0] * (1.0 - b[0].clamp(0.0, 1.0)),
+            b[1] + g[1] * (1.0 - b[1].clamp(0.0, 1.0)),
+            b[2] + g[2] * (1.0 - b[2].clamp(0.0, 1.0)),
+        ];
+        let d = luminance(img.pixels[i]) - luminance(b);
+        delta_sum += d;
+        if d > 0.02 {
+            halo += 1;
+        }
+        if d > 0.05 {
+            strong += 1;
+        }
+        i += 1;
+    }
+    Ok((
+        img,
+        delta_sum / base.pixels.len() as f64,
+        halo,
+        strong,
+    ))
+}
+
+fn mean_lum(img: &Image) -> f64 {
+    let mut s = 0.0f64;
+    let mut i = 0usize;
+    while i < img.pixels.len() {
+        s += luminance(img.pixels[i]);
+        i += 1;
+    }
+    s / img.pixels.len() as f64
+}
+
+pub fn run_welcome_temporal(
+    gpu: &mut PostGpu,
+    temporal_words: &[u32],
+    traced: &Image,
+    gbuffer_dir: &str,
+    out_dir: &str,
+    checks: &mut Checks,
+    report: &mut String,
+) -> Result<(), GpuOutcome> {
+    let (w, h) = (traced.width, traced.height);
+    let read_artifact = |name: &str|
+        -> Result<Vec<u8>, GpuOutcome> {
+        let path = format!("{}/{}", gbuffer_dir, name);
+        std::fs::read(path.as_str()).map_err(|_| {
+            GpuOutcome::Blocked(format!(
+                "deferred velocity artifact {} missing; \
+                 run ocaml -I tools \
+                 crates/hb_eevee_deferred/build_gpu.ml \
+                 first (no simulated velocity)", path))
+        })
+    };
+    let motion_ppm = read_artifact(MOTION_PPM_NAME)?;
+    let stats_bytes = read_artifact(STATS_NAME)?;
+    let stats_text =
+        String::from_utf8_lossy(&stats_bytes[..])
+            .into_owned();
+    let vb = match decode_velocity(&motion_ppm[..]) {
+        Ok(v) => v,
+        Err(e) => return Err(GpuOutcome::Err(e)),
+    };
+    let stats = parse_motion_stats(stats_text.as_str());
+    let npix = (w * h) as f64;
+    report.push_str(&format!(
+        "welcome-temporal: velocity source {}/{} \
+         (deferred motion attachment, prev-cam + \
+         prev-model object, px/frame) coverage={:.4} \
+         mean=({:+.3},{:+.3}) mean_abs={:.3} \
+         max_abs={:.3} saturated_px={} ({:.4} of \
+         covered) quant_step={:.4}px producer \
+         covered={} mean={} mean_abs={} object_px={}\n",
+        gbuffer_dir, MOTION_PPM_NAME, vb.coverage,
+        vb.mean_velocity_covered[0],
+        vb.mean_velocity_covered[1],
+        vb.mean_abs_covered, vb.max_abs_covered,
+        vb.saturated_px,
+        vb.saturated_px as f64
+            / (vb.coverage * npix).max(1.0),
+        velocity_quant_step_px(),
+        match stats {
+            Some(s) => format!("{}", s.covered),
+            None => String::from("unparsed"),
+        },
+        match stats {
+            Some(s) => format!(
+                "({:+.3},{:+.3})", s.mean[0], s.mean[1]),
+            None => String::from("unparsed"),
+        },
+        match stats {
+            Some(s) => format!("{:.3}", s.mean_abs),
+            None => String::from("unparsed"),
+        },
+        match stats {
+            Some(s) => format!("{}", s.object_covered),
+            None => String::from("unparsed"),
+        }));
+    // Provenance cross-check vs producer float
+    // stats. Decoded mean is biased toward zero by
+    // the saturated |m|>=8 tail (clipped in the
+    // 8-bit encoding); tolerance covers that bias
+    // plus half-step quantization, sign/magnitude
+    // must still match -- a dead, flipped or
+    // wrong-scene field fails.
+    checks.check(
+        stats.map(|s| {
+            (vb.coverage - s.covered as f64 / npix).abs()
+                < 0.01
+                && (vb.mean_velocity_covered[0] - s.mean[0])
+                    .abs() < 0.25
+                && (vb.mean_velocity_covered[1] - s.mean[1])
+                    .abs() < 0.25
+                && (vb.mean_abs_covered - s.mean_abs)
+                    .abs() < 0.25
+                && vb.mean_velocity_covered[0] < -4.0
+                && vb.mean_velocity_covered[1] > 1.5
+                && vb.mean_abs_covered > 4.5
+                && s.object_covered > 10000
+        }).unwrap_or(false),
+        "welcome velocity decoded matches producer \
+         float stats (coverage/mean/mean_abs/object)");
+    // Saturated tail measured 55510 px = 16.79% of
+    // covered (near-floor px, |mx|>=8 clipped by
+    // the 8-bit encoding; decoded mean bias only
+    // +0.123px, gated above at 0.25). Bound is a
+    // sanity ceiling, not a quality claim: a wrong
+    // encoding/scene saturates ~all or ~none with
+    // mean mismatch. Float dump stays residual.
+    checks.check(
+        (vb.saturated_px as f64)
+            < vb.coverage * npix * 0.25
+            && vb.saturated_px > 0,
+        "welcome velocity saturated tail counted, \
+         < 25% covered (8-bit encoding limit)");
+
+    // ---- Multi-frame feed: 8 frames, oldest first,
+    // final frame is the traced frame verbatim. ----
+    let frames = 8u32;
+    let p = TemporalBloomParams::defaults();
+    let mut glows: Vec<Image> = Vec::new();
+    let mut t = 0u32;
+    while t < frames {
+        let k = frames - 1 - t;
+        let frame = post(warped_frame(
+            traced, &vb.velocity[..], k))?;
+        glows.push(post(glow_of(&frame))?);
+        t += 1;
+    }
+    let final_glow = glows[(frames - 1) as usize].clone();
+    // Motion conventions: mv = -m (into previous
+    // frame); zero and wrong-sign controls.
+    let mv_true: Vec<[f64; 2]> = vb.velocity.iter()
+        .map(|m| [-m[0], -m[1]]).collect();
+    let mv_zero: Vec<[f64; 2]> =
+        vec![[0.0, 0.0]; vb.velocity.len()];
+    let mv_wrong: Vec<[f64; 2]> = vb.velocity.clone();
+    let mut hist = post(TemporalBloomHistory::new(w, h))?;
+    let mut hist_z = post(TemporalBloomHistory::new(w, h))?;
+    let mut hist_w = post(TemporalBloomHistory::new(w, h))?;
+    let mut clamped_last = 0u64;
+    let mut reset_last = 0u64;
+    let mut t = 0u32;
+    while t < frames {
+        let st = post(hist.accumulate(
+            &glows[t as usize], &mv_true, p))?;
+        clamped_last = st.clamped_pixels;
+        reset_last = st.reset_pixels;
+        post(hist_z.accumulate(
+            &glows[t as usize], &mv_zero, p))?;
+        post(hist_w.accumulate(
+            &glows[t as usize], &mv_wrong, p))?;
+        t += 1;
+    }
+    let mae_true =
+        post(mean_abs_error(&hist.glow, &final_glow))?;
+    let mae_zero =
+        post(mean_abs_error(&hist_z.glow, &final_glow))?;
+    let mae_wrong =
+        post(mean_abs_error(&hist_w.glow, &final_glow))?;
+    let glow_in_mean = mean_lum(&final_glow);
+    let glow_out_mean = mean_lum(&hist.glow);
+
+    // ---- GPU temporal accumulation, history
+    // ping-pong resident, true velocity uploaded
+    // once, glow re-uploaded per frame. ----
+    let glow_img = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&rgba_of(&glows[0], 1.0))[..],
+        "welcome temporal glow")?;
+    let history_img = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&rgba_of(&glows[0], 1.0))[..],
+        "welcome temporal history seed")?;
+    let md: Vec<[f64; 4]> = mv_true.iter()
+        .map(|m| [m[0], m[1], 0.0, 0.0]).collect();
+    let motion_img = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&md[..])[..],
+        "welcome temporal true velocity")?;
+    let mut out_a =
+        gpu.create_output(w, h, "welcome temporal a")?;
+    let mut out_b =
+        gpu.create_output(w, h, "welcome temporal b")?;
+    let uniform: [f32; 12] = [
+        w as f32, h as f32, p.alpha as f32, 1.0,
+        p.clamp_expand_rel as f32,
+        p.clamp_expand_abs as f32, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0,
+    ];
+    let mut pixels: Vec<[f32; 4]> = Vec::new();
+    let mut f = 1u32;
+    while f < frames {
+        gpu.rewrite_image(
+            &glow_img,
+            &rgba16f_bytes(
+                &rgba_of(&glows[f as usize], 1.0))[..],
+            "welcome temporal glow rewrite")?;
+        let last = f + 1 == frames;
+        let got = if f == 1 {
+            gpu.run_pass(
+                temporal_words, uniform,
+                &[&glow_img, &history_img, &motion_img],
+                &mut out_a, last,
+                "welcome temporal accumulate")?
+        } else if f % 2 == 0 {
+            gpu.run_pass(
+                temporal_words, uniform,
+                &[&glow_img, &out_a, &motion_img],
+                &mut out_b, last,
+                "welcome temporal accumulate")?
+        } else {
+            gpu.run_pass(
+                temporal_words, uniform,
+                &[&glow_img, &out_b, &motion_img],
+                &mut out_a, last,
+                "welcome temporal accumulate")?
+        };
+        if let Some(px) = got {
+            pixels = px;
+        }
+        f += 1;
+    }
+    if pixels.is_empty() {
+        return Err(GpuOutcome::Err(String::from(
+            "welcome temporal readback missing")));
+    }
+    let (mae_gpu, max_gpu) = mae_max_rgb(&pixels, &hist.glow);
+    let gpu_img = post(image_of_gpu(&pixels, w, h))?;
+
+    // ---- Screen composite: temporal vs single-
+    // frame on the same traced base (double-count
+    // + bloom-not-trimmed gate). ----
+    let (comp_t, delta_t, halo_t, strong_t) =
+        post(screen_composite(traced, &hist.glow))?;
+    let (_comp_s, delta_s, halo_s, strong_s) =
+        post(screen_composite(traced, &final_glow))?;
+    report.push_str(&format!(
+        "welcome-temporal: {}f velocity-warped feed \
+         (traced inverse-warped by true velocity; \
+         not renderer re-render, disocclusion not \
+         recovered) gpu-vs-cpu mae={:.6} max={:.6} \
+         glow_mean final={:.6} temporal={:.6} \
+         mae_vs_final_glow true-velocity={:.6} \
+         zero-motion={:.6} wrong-sign={:.6} \
+         clamped_last={} reset_last={}\n",
+        frames, mae_gpu, max_gpu, glow_in_mean,
+        glow_out_mean, mae_true, mae_zero, mae_wrong,
+        clamped_last, reset_last));
+    report.push_str(&format!(
+        "welcome-temporal: screen composite temporal \
+         mean_delta={:.6} halo={} strong={} vs \
+         single-frame mean_delta={:.6} halo={} \
+         strong={} (same traced base; additive form \
+         would re-add core excess, gated in chain)\n",
+        delta_t, halo_t, strong_t, delta_s, halo_s,
+        strong_s));
+    checks.check(
+        mae_gpu < 0.005 && max_gpu < 0.03,
+        "welcome temporal gpu-vs-cpu MAE/max");
+    checks.check(
+        mae_true < mae_zero * 0.5
+            && mae_true < mae_wrong * 0.5
+            && mae_zero > 0.0001,
+        "welcome temporal true velocity beats zero \
+         trailing and wrong-sign control");
+    checks.check(
+        glow_out_mean > glow_in_mean * 0.85
+            && glow_out_mean < glow_in_mean * 1.15
+            && glow_out_mean > 0.005,
+        "welcome temporal glow energy preserved \
+         (bloom not smoothed away)");
+    checks.check(
+        delta_t > delta_s * 0.7
+            && delta_t < delta_s * 1.3
+            && halo_t as f64 > halo_s as f64 * 0.7
+            && delta_s > 0.001,
+        "welcome temporal screen composite keeps \
+         halo, no double-count regression");
+    // Negative probes: truncated/wrong-size motion
+    // artifact and unparsable stats loud, never a
+    // simulated velocity fallback.
+    checks.check(
+        decode_velocity(b"P6\n2 2\n255\n123456789012")
+            .is_err()
+            && parse_motion_stats("no motion here")
+                .is_none(),
+        "welcome velocity bad artifact/stats loud");
+    post(comp_t.write_ppm(format!(
+        "{}/welcome-post-temporal-bloom.ppm",
+        out_dir).as_str()))?;
+    post(gpu_img.write_ppm(format!(
+        "{}/welcome-post-temporal-glow.ppm",
+        out_dir).as_str()))?;
+    post(final_glow.write_ppm(format!(
+        "{}/welcome-post-temporal-glow-single.ppm",
+        out_dir).as_str()))?;
+    gpu.destroy_image(&glow_img);
+    gpu.destroy_image(&history_img);
+    gpu.destroy_image(&motion_img);
+    gpu.destroy_image(&out_a);
+    gpu.destroy_image(&out_b);
+    Ok(())
+}
