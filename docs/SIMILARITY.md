@@ -1086,3 +1086,18 @@ env-atlas）。两例原在 pc-aa/pc-taa worktree 建成
 | playcanvas_taa | 37 | 27 | 26 | **90 恰线 ±5 不硬报** | pbr-house 按材质合并真资产（顶点/纹理字节原样）+ cube t=0 轨道位，PcApp 四系统真接、matched=8、Extract 等价 ok 20 行、bob traced spp8 verify ok 5 parts/2 lights；残差 TAA jitter/history/upscale 执行、cube 动画、CameraControls 输入、env IBL 真采样 blocked，backdrop 代偿 env skybox |
 | playcanvas_volumetric_fog | 35 | 27 | 26 | **88 ±5 未达90** | terrain 真资产按材质合并 + 12 真云 t=0 环姿态 + 橙 pillar，PcApp 四系统真接 hb_pc_*、matched=12、Extract 等价 ok 24 行、bob traced spp8 854x480 verify ok 10 parts/2 lights；线5 攻90轮暖 sun/fill + mauve 背景 + fog 0.075/exposure 0.8 金色雾气与光束加深（渐变 backdrop 面试弃：挡背光太阳杀光束、无逐网格阴影开关），86→88±5 未达90 如实；残差天空淡奶油 vs 薰衣草渐变、地面 olive-yellow、fog march/env IBL/云动画 blocked；150 帧交 Action |
 | playcanvas_volumetric_fog_local_lights | 33 | 27 | 26 | **86 ±5 未达90** | terrain 真资产 35 节点 part=@node + 4/9 云克隆 + pillar/bulb 程序几何，PcApp 四系统真接、matched=54、Extract 等价 ok 109 行、bob traced spp8 verify ok 44 parts/9 lights；线5 攻90轮 spot 260→520、fill 58→34、moon 0.6、omni 1.6、fog 0.3、bloom 0.25、exposure 0.9，amber/blue 光束对暗夜成立（云 emissiveFactor 补丁试弃：bob 忽略 glTF emissive、帧逐字节同），82→86±5 未达90 如实；残差 pink 光束 t=0 姿态、无山体剪影、env IBL/HG/localSteps blocked；150 帧交 Action |
+
+### PlayCanvas ink-outline / auto-exposure（2027-01-01 线4 第8/9例）
+
+对照基准：上游 thumbnail-large + 源码参数
+（camera-frame/ink-outline、camera-frame/auto-exposure）。
+真资产 pinned fetch size+md5 不进仓（house.glb
+825860/4f76290b、fps-map.glb 10337532/f50b50ae、
+spark/helipad/morning atlas），无程序化代理冒充真资产。
+bob traced 唯一验收，fast/fastpl 不进台账；150 帧交
+Action。不入 bevy 275 分母。
+
+| 例 | 构 | 光 | 色 | 总 | 形态/残差 |
+|---|---|---|---|---|---|
+| playcanvas_ink_outline | 37 | 24 | 25 | **86 ±5 未达90** | house 真资产 2 节点 scale100 补丁 + 2506 重复面退化去重、20 气泡上游 LCG t=0、90 火花星 billboard、渐变 backdrop 代偿 env sky；PcApp 五系统（含 ParticleSystem）真接 hb_pc_*、matched=12、probes=16、Extract 等价 ok 23 行、bob traced spp8 854x480 verify ok 9 parts/2 lights；残差 ink 描边 depth/colour edge pass 执行 blocked（hb_pc_post 无 slot，grab+depth 需求已声明）、气泡 iridescence/动画、火花粒子运动、env IBL 真采样 blocked，天空偏淡/地平带；150 帧交 Action |
+| playcanvas_auto_exposure | 31 | 23 | 26 | **80 ±5 未达90** | fps-map 真资产 11 part 矩阵链烘焙（entity euler -90 双符号探针证 chain 本身 Y-up、登记偏差）+ unlit→emissiveTexture 烘焙贴图、sky 面代偿 env sky；PcApp 六系统（含 Collision/RigidBody）真接、matched=14、probes=16、Extract 等价 ok 25 行、bob traced spp8 verify ok 12 parts/1 lights；残差 auto-exposure 直方图适应 blocked（无 slot）、Ammo 物理/角色控制器/输入、env IBL、vignette 执行 blocked，机位为庭院侧拱门 vs 缩略图隧道侧门；150 帧交 Action |

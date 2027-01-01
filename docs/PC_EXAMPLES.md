@@ -57,12 +57,12 @@ Action，bob traced 唯一验收，fast/fastpl/GPU
 |---|---:|---:|---|---|
 | camera-frame/ambient-occlusion | 4 | 380 | — | 未映射 loud blocked（laboratory.glb Draco 压缩 bob 拒载、资产不在本地，真资产禁程序化代理冒充；线6第4例因此换例，SSAO 形态 hb_gpu 有） |
 | camera-frame/anti-aliasing | 4 | 365 | examples/playcanvas_anti_aliasing | 已建例（下表，线6第4例，2027-01-01 整合入本树攻90，线5 攻90轮 90 恰线±5 不硬报） |
-| camera-frame/auto-exposure | 4 | 464 | — | 未映射 |
+| camera-frame/auto-exposure | 4 | 464 | examples/playcanvas_auto_exposure | 已建例（下表，线4第9例，80±5） |
 | camera-frame/custom-compose-shader | 4 | 341 | — | 未映射 |
 | camera-frame/depth-of-field | 4 | 399 | — | 未映射 |
 | camera-frame/dynamic-sky | 4 | 433 | — | 未映射 |
 | camera-frame/hdr | 4 | 412 | — | 未映射（HDR present 形态有） |
-| camera-frame/ink-outline | 4 | 671 | — | 未映射 |
+| camera-frame/ink-outline | 4 | 671 | examples/playcanvas_ink_outline | 已建例（下表，线4第8例，86±5） |
 | camera-frame/lens-flare | 4 | 553 | — | 未映射 |
 | camera-frame/post-processing | 4 | 1057 | — | 未映射（bloom 标量面有） |
 | camera-frame/taa | 4 | 302 | examples/playcanvas_taa | 已建例（下表，线7第5例，90 恰线±5） |
@@ -76,13 +76,14 @@ Action，bob traced 唯一验收，fast/fastpl/GPU
 | demos/villa-sales | 4 | 1561 | — | 未映射 |
 | demos/welcome | 3 | 540 | examples/playcanvas_welcome | 已建例（下表，90 恰线±5） |
 
-已建例 7/20（welcome/car/shafts/anti-aliasing/taa/
-volumetric-fog/volumetric-fog-local-lights），未建 13/20。
+已建例 9/20（welcome/car/shafts/anti-aliasing/taa/
+volumetric-fog/volumetric-fog-local-lights/ink-outline/
+auto-exposure），未建 11/20。
 已建例是形态重建（main.rt + gen.ml + .humanoc），不是
 上游 example.mjs 抄码；其中各例均已真接 hb_pc_* 校验/
 声明面（Extract 等价 welcome 56/car 246/shafts 20/
 anti-aliasing 764/taa 20/volumetric-fog 24/local-lights
-109 语义行）；相似度/
+109/ink-outline 23/auto-exposure 25 语义行）；相似度/
 verify 口径见 SIMILARITY/BEVY_EXAMPLES 与 PLAYCANVAS_EVAL，
 fast 帧永不进验收。
 
@@ -303,9 +304,68 @@ CameraControls 输入、env IBL 真采样、PCSS
 阴影图 blocked；preview/README.md 画廊行缺失登记待补；
 SIMILARITY.md 分数行线5 攻90轮已补。150 帧交 Action。
 
+## ink-outline（camera-frame/ink-outline → examples/playcanvas_ink_outline）
+
+上游：example.mjs+controls.jsx 671 行。humanoc：main.rt
+544 + gen.ml 560 + .humanoc（线4 第8例，2027-01-01）。
+资产真载：house.glb（825860B md5 4f76290b…，2 节点/
+White+WhiteAlpha MASK/无扩展）+ spark.png（7041B
+39e243fe…）+ helipad-env-atlas.png，pinned fetch 不进仓。
+
+映射/残余：house scale 100 节点补丁（字节原样）+
+2506 精确重复三角退化去重使 bob verify 过；20 气泡
+上游 LCG（seed 3）按调用序重放 t=0 姿态、4 tint
+opacity 0.18（上游 0.3 校准）；120 火花粒子以 90
+emissive 星 billboard 代偿 additive sprite；渐变
+backdrop+雪地代偿 env sky。线4 真接 hb_pc_*：PcApp
+五系统（Render/Camera/Light/ParticleSystem/Script，
+上游原样）+ typed camera/light/render/script 行、
+三资产登记+ListLoader 停 Loading、env atlas 解析
+探针、LightingParams atlas 2048、CameraFrame
+Neutral/bloom0.02/sceneColorGrab+depth 声明+链序
+探针，共享 World matched=12/foreign=1，probes=16、
+Extract 等价 23 行，bob traced spp8 preview 入
+preview/png/ verify ok 9 parts/2 lights，相似度
+86±5 估（37/24/25，低于 90 如实）。残余：ink 描边
+pass 执行（hb_pc_post 无 slot，width3/depthThr0.002/
+colorThr0.48 已登记）、气泡 iridescence/上升动画、
+火花粒子运动、CameraControls 输入、env IBL 真采样
+blocked。150 帧交 Action。
+
+## auto-exposure（camera-frame/auto-exposure → examples/playcanvas_auto_exposure）
+
+上游：example.mjs+controls.jsx 464 行。humanoc：main.rt
+519 + gen.ml 443 + .humanoc（线4 第9例，2027-01-01）。
+资产真载：fps-map.glb（10337532B md5 f50b50ae…，
+11 part/KHR_materials_unlit/JPEG 烘焙贴图/无
+Draco/WebP）+ morning-env-atlas.png（205402B
+68ea41da…），pinned fetch 不进仓。
+
+映射/残余：矩阵链（entity scale2 × Sketchfab × fbx
+× part）烘焙进 POSITION/NORMAL、节点矩阵补丁恒等、
+unlit 改写 emissiveTexture=自身烘焙贴图；entity
+euler (-90,0,0) 双符号探针均使地图侧倒、chain 本身
+Y-up 与缩略图一致，登记偏差不烘焙。sky 面代偿 env
+sky，机位庭院侧拱门（上游出生点+步行后帧，登记
+校准）。线4 真接 hb_pc_*：PcApp 六系统（Render/
+Camera/Light/Script/Collision/RigidBody，上游原样）+
+typed camera/render/script 行、character
+collision/rigidbody/script presence + camera 子实体、
+11 map part 静态 rigidbody+mesh collision presence、
+两资产登记+ListLoader 停 Loading、unlit classify
+supported 探针、LightingParams、CameraFrame
+ACES2/samples4/bloom0.01/vignette aux 声明+链序
+探针，共享 World matched=14/foreign=2，probes=16、
+Extract 等价 25 行，bob traced spp8 preview 入
+preview/png/ verify ok 12 parts/1 lights，相似度
+80±5 估（31/23/26，低于 90 如实）。残余：
+AutoExposureEffect 直方图适应（无 slot，参数已
+登记）、Ammo 物理/角色控制器/输入、env IBL 真采样、
+vignette 执行 blocked。150 帧交 Action。
+
 ## 残余
 
-- 13/20 未建；camera-frame 其余例多有形态子面
+- 11/20 未建；camera-frame 其余例多有形态子面
   （SSAO/HDR/bloom）但无独立例与对照帧，不计完成。
 - 已建未达 90：anti-aliasing 89±5、volumetric-fog
   86±5、local-lights 82±5；welcome/taa 90 恰线±5

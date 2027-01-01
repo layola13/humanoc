@@ -558,3 +558,24 @@ png/playcanvas_taa.png（verify ok 5 parts/2 lights，
 Extract 等价 ok 20 行，traced 注册表 spp8）；
 150 帧交 Action。相似度 90 恰线±5（37/27/26，
 不硬报）登记 docs/SIMILARITY.md 非 bevy 节。
+
+PlayCanvas ink-outline（2027-01-01 线4 第8例）：
+examples/playcanvas_ink_outline（house 真 GLB scale100
+节点补丁 + 20 气泡 LCG t=0 + 火花星 billboard +
+渐变 backdrop/雪地，2D UI 排除），本地 bob 1.4
+（主树同 submodule 指针）854×480 traced spp8 单帧入
+png/playcanvas_ink_outline.png（verify ok 9 parts/2
+lights，Extract 等价 ok 23 行，traced 注册表 spp8）；
+150 帧交 Action。相似度 86±5（37/24/25，低于 90
+如实；ink 描边 pass blocked 无线、天空偏淡）登记
+docs/SIMILARITY.md 非 bevy 节。
+
+PlayCanvas auto-exposure（2027-01-01 线4 第9例）：
+examples/playcanvas_auto_exposure（fps-map 真 GLB
+矩阵链烘焙 + unlit→emissive 贴图 + sky 面，2D UI
+排除），本地 bob 1.4 854×480 traced spp8 单帧入
+png/playcanvas_auto_exposure.png（verify ok 12 parts/1
+lights，Extract 等价 ok 25 行，traced 注册表 spp8）；
+150 帧交 Action。相似度 80±5（31/23/26，低于 90
+如实；缩略图隧道侧门、我方庭院侧拱门偏亮）登记
+docs/SIMILARITY.md 非 bevy 节。
