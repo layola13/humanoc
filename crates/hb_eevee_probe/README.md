@@ -750,6 +750,59 @@ SH spatial variation / mix-to-SH specular /
 volume bake blocked, real GPU unverified;
 frames build/ only, bob traced sole acceptance.
 
+## Finite-panel direct quadrature round (line 4)
+
+Diagnosis: baseline exact (selftest 135, welcome
+21, reflect+bloom zone 42.06 vs bob traced 39.59,
+planar +17.74, env +4.98); centre x300-450
+-12.5, right-mid halo -16.4, left floor +13.0,
+body-mirror core already over bob (+8.4).
+Offline form-factor audit: direct diffuse/spec
+read the 0.5x2.0 rect panels as a point at the
+centre -- over-reading floor beside a panel
+(floor-left diffuse factor 0.86 point vs 0.76
+integrated) and under-reading surfaces the
+panel ends reach (body-top warm 0.086 -> 0.105,
+far right floor 0.30 -> 0.33, body-right warm
+specular 0.025 -> 0.034). Rejected arms:
+capture glare_scale 0.5 (centre/right-mid up
+but left floor +14.9, zone 43.13, spatial
+cancellation); finite-panel glare taps (primary
+right-upper -2.0 -> -3.0, centre unchanged);
+spec-only taps (zone 42.01). Landed
+src/panel_taps.rt: Simpson quadrature along the
+panel long axis (taps at +-size_y/2 parsed from
+the scene, weights 1/6-4/6-1/6 sum exactly 1)
+shared by direct diffuse (reflect_core) and
+direct specular (direct_spec), CPU + GLSL
+single source, occlusion at panel centre
+(per-tap visibility registered), half_height 0
+= point form exactly. Eevee GPL nothing copied.
+Measured (SwiftShader software Vulkan, not real
+GPU, 854x480): zone 42.06 -> 41.66 vs bob
+39.59, on 41.06, planar-off 23.21, env-off
+35.95, both-off 22.16, planar +17.74 ->
++17.85, env +5.11, interaction +4.06, p999 gap
++37.9 -> +38.9, reflection plainly visible,
+planar-off none; left floor +13.0 -> +12.7,
+right-floor +3.8 -> +3.4, body-mirror +4.4 ->
++3.8 (overage toward bob), centre -12.5 ->
+-13.0 and right-mid -13.8 -> -14.0 registered
+regressions (point diffuse over-read was
+compensating the missing reflected halo there;
+centre deficit is largely the registered panel
+streak scene-version skew). Selftest 135 ->
+140, welcome 21 green. Negative probes:
+half_height 0 point-form collapse + tap
+reversion trips finite-panel diffuse/spec
+checks, bad ICD BLOCKED exit 3, frame mtime
+unchanged. Residual: centre -13.0, right-mid
+halo -16.4, left streak +12.7, per-tap
+visibility / panel width-axis quadrature / SH
+spatial variation / mix-to-SH specular / volume
+bake blocked, real GPU unverified; frames
+build/ only, bob traced sole acceptance.
+
 ## Loud blocked / residuals
 
 - GPU execution still blocked:
