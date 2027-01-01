@@ -31,10 +31,16 @@
 // reflected backdrop instead of only spreading
 // the directional lobe; a hardware mip chain is
 // NOT claimed -- the upload face is single-level,
-// the gather is the executed prefilter). NOT
-// volumetric attenuation, NOT multi-layer
-// refraction, NOT
-// thin glass/BSSRDF -- those stay loud blocked.
+// the gather is the executed prefilter).
+// Volume attenuation IS executed (attenuation.rt:
+// Beer-Lambert color^(chord/distance) over the
+// ellipsoid chord along the refracted ray, applied
+// to the transmitted sample + BTDF back light; the
+// car GLB states no volume extension so car glass
+// carries the absent-volume identity and its frame
+// is bit-identical, the volume config is the named
+// teal-glass evidence). NOT multi-layer refraction,
+// NOT thin glass/BSSRDF -- those stay loud blocked.
 //
 // Base colour: the Khronos original states no
 // baseColorFactor (white); the dark tint in the repo
@@ -65,11 +71,15 @@ use crate::backdrop::{
     backdrop_bytes, binomial5, env_blur_sigma,
     sample_backdrop_linear, sample_backdrop_rough,
 };
+use crate::attenuation::{
+    canopy_transmittance, no_attenuation, VolumeAttenuation,
+};
 use crate::error::{expect, EeveeMaterialResult};
 
 pub use crate::backdrop::{
     backdrop_texels_rgba, BACKDROP_HEIGHT, BACKDROP_WIDTH,
 };
+pub use crate::transmission_stats::{glass_stats, GlassStats};
 
 pub const FRAME_WIDTH: u32 = 854;
 pub const FRAME_HEIGHT: u32 = 480;
@@ -104,6 +114,9 @@ pub struct GlassParams {
     pub tint: Rgb,
     pub light_dir: Vec3,
     pub light_color: Rgb,
+    /// KHR_materials_volume attenuation; absent
+    /// (identity) for the car GLB as stated.
+    pub attenuation: VolumeAttenuation,
 }
 
 /// Car Glass as stated in the GLB + glTF defaults.
@@ -116,7 +129,35 @@ pub fn car_glass() -> GlassParams {
         tint: [1.0, 1.0, 1.0],
         light_dir: [-0.45, -0.55, 0.7],
         light_color: [2.2, 2.15, 2.05],
+        attenuation: no_attenuation(),
     }
+}
+
+/// Volume-attenuation evidence config: same car
+/// Glass, plus a named teal volume (red absorbed
+/// most, as real soda-lime glass): attenuationColor
+/// (0.30, 0.80, 0.70), attenuationDistance 0.6,
+/// centre thickness 0.5, so centre transmittance is
+/// color^(0.5/0.6) and the rim tends to identity.
+/// Not a car GLB value -- the GLB has no volume
+/// extension; this proves the execution face.
+pub fn car_glass_volume() -> GlassParams {
+    let mut p = car_glass();
+    p.attenuation = VolumeAttenuation {
+        color: [0.30, 0.80, 0.70],
+        distance: 0.6,
+        thickness: 0.5,
+    };
+    p
+}
+
+/// Negative probe: volume colour/distance stated
+/// but thickness zero -- must be exactly the car
+/// frame (no volume, no absorption).
+pub fn car_glass_volume_off() -> GlassParams {
+    let mut p = car_glass_volume();
+    p.attenuation.thickness = 0.0;
+    p
 }
 
 /// Negative probe: transmission off, opaque dark
@@ -163,11 +204,32 @@ pub fn btdf_back_term(params: &GlassParams, n: Vec3) -> Rgb {
         view,
     );
     let w = (-dot(n, l)).max(0.0) * params.transmission;
+    // The back light traverses the volume too.
+    let att = volume_transmittance(params, n);
     [
-        f[0] * BACK_LIGHT_COLOR[0] * w,
-        f[1] * BACK_LIGHT_COLOR[1] * w,
-        f[2] * BACK_LIGHT_COLOR[2] * w,
+        f[0] * BACK_LIGHT_COLOR[0] * w * att[0],
+        f[1] * BACK_LIGHT_COLOR[1] * w * att[1],
+        f[2] * BACK_LIGHT_COLOR[2] * w * att[2],
     ]
+}
+
+/// Volume transmittance at a canopy normal: chord
+/// along the view ray refracted into the glass
+/// (cos_t = -bent.z; TIR cannot occur entering).
+/// Identity for the car absent-volume case.
+pub fn volume_transmittance(
+    params: &GlassParams,
+    n: Vec3,
+) -> Rgb {
+    let cos_t = match refract_dir(
+        [0.0, 0.0, -1.0],
+        n,
+        1.0 / params.ior,
+    ) {
+        Some(t) => -t[2],
+        None => 1.0,
+    };
+    canopy_transmittance(&params.attenuation, n[2], cos_t)
 }
 
 // ---- refraction core (Snell, published) ----
@@ -273,10 +335,15 @@ pub fn shade_pixel(params: &GlassParams, u: f32, v: f32) -> Rgb {
     // the backdrop sample above is the environment
     // behind the glass, a separate source).
     let back = btdf_back_term(params, n);
+    // Beer-Lambert volume absorption on what
+    // traverses the glass (identity for car glass:
+    // no volume extension stated).
+    let att = volume_transmittance(params, n);
     let mut glass = [0.0f32; 3];
     let mut c = 0usize;
     while c < 3 {
-        let through = transmitted[c] * params.tint[c];
+        let through =
+            transmitted[c] * params.tint[c] * att[c];
         let opaque = params.tint[c] * (0.35 + 0.65 * no_l);
         let body = opaque * (1.0 - params.transmission)
             + through * params.transmission;
@@ -320,153 +387,21 @@ pub fn render_cpu_rgba(params: &GlassParams) -> Vec<u8> {
     out
 }
 
-/// Quantification of the refraction itself (CPU):
-/// how far samples bend, how much the transmitted
-/// image differs from the direct backdrop inside the
-/// canopy, Fresnel centre vs rim, mean luminance
-/// inside vs outside.
-#[derive(Clone, Copy, Debug)]
-pub struct GlassStats {
-    pub glass_pixels: usize,
-    pub mean_offset_px: f32,
-    pub max_offset_px: f32,
-    pub mean_transmitted_diff: f32,
-    pub fresnel_center: f32,
-    pub fresnel_rim: f32,
-    pub inside_mean_lum: f32,
-    pub outside_mean_lum: f32,
-    /// BTDF back-light term inside the canopy:
-    /// peak (needle at smooth roughness) and mean
-    /// (spread energy at rough roughness).
-    pub btdf_peak_lum: f32,
-    pub btdf_mean_lum: f32,
-    /// Env-sample rough blur: sigmas (UV) and the
-    /// inside-canopy luminance mean/std of the
-    /// blurred transmitted / reflected samples.
-    /// Rough glass must drop std (contrast frosted)
-    /// while the mean stays (energy conserved).
-    pub env_sigma_transmitted: f32,
-    pub env_sigma_reflected: f32,
-    pub transmitted_mean_lum: f32,
-    pub transmitted_lum_std: f32,
-    pub reflected_lum_std: f32,
-}
-
-fn luminance(c: Rgb) -> f32 {
-    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
-}
-
-pub fn glass_stats(params: &GlassParams) -> GlassStats {
-    let mut glass_pixels = 0usize;
-    let mut offset_sum = 0.0f32;
-    let mut max_offset = 0.0f32;
-    let mut diff_sum = 0.0f32;
-    let mut inside_sum = 0.0f32;
-    let mut btdf_sum = 0.0f32;
-    let mut btdf_peak = 0.0f32;
-    let sigma_t =
-        env_blur_sigma(params.roughness, params.thickness);
-    let sigma_r =
-        env_blur_sigma(params.roughness, REFLECT_SCALE);
-    let mut trans_sum = 0.0f32;
-    let mut trans_sq = 0.0f32;
-    let mut refl_sum = 0.0f32;
-    let mut refl_sq = 0.0f32;
-    let mut outside_sum = 0.0f32;
-    let mut outside_n = 0usize;
-    let mut y = 0u32;
-    while y < FRAME_HEIGHT {
-        let v = (y as f32 + 0.5) / FRAME_HEIGHT as f32;
-        let mut x = 0u32;
-        while x < FRAME_WIDTH {
-            let u = (x as f32 + 0.5) / FRAME_WIDTH as f32;
-            match canopy_normal(u, v) {
-                Some((n, _)) => {
-                    glass_pixels += 1;
-                    let tuv = refracted_uv(params, u, v, n);
-                    let dx = (tuv[0] - u) * FRAME_WIDTH as f32;
-                    let dy = (tuv[1] - v) * FRAME_HEIGHT as f32;
-                    let off = (dx * dx + dy * dy).sqrt();
-                    offset_sum += off;
-                    if off > max_offset {
-                        max_offset = off;
-                    }
-                    let direct = sample_backdrop_linear(u, v);
-                    let through = sample_backdrop_rough(
-                        tuv[0], tuv[1], sigma_t,
-                    );
-                    diff_sum += (luminance(through)
-                        - luminance(direct))
-                    .abs();
-                    let tl = luminance(through);
-                    trans_sum += tl;
-                    trans_sq += tl * tl;
-                    let cos_v = saturate(n[2]);
-                    let rl = luminance(sample_backdrop_rough(
-                        u + 2.0 * cos_v * n[0] * REFLECT_SCALE,
-                        v + 2.0 * cos_v * n[1] * REFLECT_SCALE,
-                        sigma_r,
-                    ));
-                    refl_sum += rl;
-                    refl_sq += rl * rl;
-                    inside_sum +=
-                        luminance(shade_pixel(params, u, v));
-                    let bt = luminance(btdf_back_term(params, n));
-                    btdf_sum += bt;
-                    if bt > btdf_peak {
-                        btdf_peak = bt;
-                    }
-                }
-                None => {
-                    outside_n += 1;
-                    outside_sum +=
-                        luminance(sample_backdrop_linear(u, v));
-                }
-            }
-            x += 1;
-        }
-        y += 1;
-    }
-    let f0 = f0_from_ior(params.ior);
-    let gn = glass_pixels as f32;
-    let trans_mean = trans_sum / gn;
-    let refl_mean = refl_sum / gn;
-    GlassStats {
-        glass_pixels,
-        mean_offset_px: offset_sum / glass_pixels as f32,
-        max_offset_px: max_offset,
-        mean_transmitted_diff: diff_sum / glass_pixels as f32,
-        fresnel_center: fresnel_schlick(1.0, [f0, f0, f0])[0],
-        fresnel_rim: fresnel_schlick(0.05, [f0, f0, f0])[0],
-        inside_mean_lum: inside_sum / glass_pixels as f32,
-        outside_mean_lum: outside_sum / outside_n as f32,
-        btdf_peak_lum: btdf_peak,
-        btdf_mean_lum: btdf_sum / glass_pixels as f32,
-        env_sigma_transmitted: sigma_t,
-        env_sigma_reflected: sigma_r,
-        transmitted_mean_lum: trans_mean,
-        transmitted_lum_std: (trans_sq / gn
-            - trans_mean * trans_mean)
-            .max(0.0)
-            .sqrt(),
-        reflected_lum_std: (refl_sq / gn
-            - refl_mean * refl_mean)
-            .max(0.0)
-            .sqrt(),
-    }
-}
 
 // ---- GLSL face (own shader, mirrors the CPU) ----
 
-/// Six std140 vec4 members (96 bytes):
+/// Eight std140 vec4 members (128 bytes):
 ///   glass   x transmission, y ior, z roughness,
 ///           w thickness
 ///   tint    rgb tint, w unused
 ///   light_dir / light_color rgb
 ///   view_size x width, y height, zw unused
 ///   canopy  cx, cy, rx, ry
-pub const UNIFORM_VEC4S: usize = 6;
-pub const UNIFORM_BYTES: usize = 96;
+///   attenuation rgb colour, w distance
+///           (<= 0 absent-volume identity)
+///   volume  x centre thickness, yzw unused
+pub const UNIFORM_VEC4S: usize = 8;
+pub const UNIFORM_BYTES: usize = 128;
 
 pub const FRAGMENT_GLSL: &str = "#version 450\n\
 layout(location = 0) out vec4 out_color;\n\
@@ -478,6 +413,8 @@ layout(std140, set = 0, binding = 0) uniform Trans {\n\
     vec4 light_color;\n\
     vec4 view_size;\n\
     vec4 canopy;\n\
+    vec4 attenuation;\n\
+    vec4 volume;\n\
 } trans;\n\
 const float PI_G = 3.141592653589793;\n\
 float sat(float x) { return clamp(x, 0.0, 1.0); }\n\
@@ -557,6 +494,17 @@ vec3 ggx_spec(vec3 f0, float roughness,\n\
     return f * (d * g / (4.0 * no_l * no_v));\n\
 }\n\
 float fabs1(float x) { return max(x, -x); }\n\
+vec3 volume_att(vec3 n, vec3 bent) {\n\
+    if (trans.attenuation.w <= 0.0\n\
+        || trans.volume.x <= 0.0) {\n\
+        return vec3(1.0);\n\
+    }\n\
+    float path = trans.volume.x * sat(n.z)\n\
+        / max(-bent.z, 0.05);\n\
+    return pow(clamp(trans.attenuation.rgb,\n\
+                     vec3(0.0), vec3(1.0)),\n\
+               vec3(path / trans.attenuation.w));\n\
+}\n\
 vec3 ggx_btdf(vec3 tint, float roughness,\n\
               float ior, vec3 n, vec3 l, vec3 v) {\n\
     float no_l = dot(n, l);\n\
@@ -623,7 +571,8 @@ void main() {\n\
         float no_l = sat(dot(n, l));\n\
         vec3 spec = ggx_spec(vec3(f0), trans.glass.z,\n\
                              n, l, view);\n\
-        vec3 through = transmitted * trans.tint.rgb;\n\
+        vec3 att = volume_att(n, bent);\n\
+        vec3 through = transmitted * trans.tint.rgb * att;\n\
         vec3 opaque = trans.tint.rgb\n\
             * (0.35 + 0.65 * no_l);\n\
         vec3 body = opaque * (1.0 - trans.glass.x)\n\
@@ -636,7 +585,7 @@ void main() {\n\
         float back_w = max(-dot(n, back_l), 0.0)\n\
             * trans.glass.x;\n\
         vec3 back = back_f\n\
-            * vec3(0.0064, 0.0060, 0.0056) * back_w;\n\
+            * vec3(0.0064, 0.0060, 0.0056) * back_w * att;\n\
         vec3 glass = body * (1.0 - fres)\n\
             + reflected * fres\n\
             + spec * trans.light_color.rgb * no_l\n\
@@ -676,6 +625,13 @@ pub fn pack_uniform(params: &GlassParams) -> Vec<u8> {
         ],
         [FRAME_WIDTH as f32, FRAME_HEIGHT as f32, 0.0, 0.0],
         CANOPY,
+        [
+            params.attenuation.color[0],
+            params.attenuation.color[1],
+            params.attenuation.color[2],
+            params.attenuation.distance,
+        ],
+        [params.attenuation.thickness, 0.0, 0.0, 0.0],
     ];
     let mut out: Vec<u8> = Vec::new();
     let mut i = 0usize;
@@ -835,6 +791,7 @@ pub fn selftest() -> EeveeMaterialResult<usize> {
             && contains(FRAGMENT_GLSL, "snell_refract")
             && contains(FRAGMENT_GLSL, "ggx_btdf")
             && contains(FRAGMENT_GLSL, "sample_backdrop_rough")
+            && contains(FRAGMENT_GLSL, "volume_att")
             && contains(FRAGMENT_GLSL, "binomial5")
             && contains(FRAGMENT_GLSL, "texture(backdrop_tex"),
         "transmission glsl sampler + snell + btdf + rough blur",
@@ -893,6 +850,29 @@ pub fn selftest() -> EeveeMaterialResult<usize> {
             && rough_stats.transmitted_mean_lum
                 < 1.15 * stats.transmitted_mean_lum,
         "env rough blur sigma + frosts std, mean kept",
+    )?;
+    passed += 1;
+    // Volume attenuation: car absent-volume mean
+    // transmittance exactly 1 and volume-off frame
+    // bit-identical to car (negative probes); teal
+    // volume frame differs, centre absorbs more
+    // than rim, red channel absorbed most, inside
+    // mean luminance drops vs car.
+    let vol_stats = glass_stats(&car_glass_volume());
+    expect(
+        stats.attenuation_mean_lum == 1.0
+            && stats.attenuation_center == [1.0, 1.0, 1.0]
+            && render_cpu_rgba(&car_glass_volume_off()) == frame
+            && render_cpu_rgba(&car_glass_volume()) != frame
+            && vol_stats.attenuation_center[0]
+                < vol_stats.attenuation_rim[0]
+            && vol_stats.attenuation_center[0]
+                < vol_stats.attenuation_center[1]
+            && vol_stats.attenuation_mean_lum < 1.0
+            && vol_stats.inside_mean_lum < stats.inside_mean_lum
+            && pack_uniform(&car_glass_volume()).len()
+                == UNIFORM_BYTES,
+        "volume attenuation centre>rim, off=car bit-exact",
     )?;
     passed += 1;
     Ok(passed)

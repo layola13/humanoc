@@ -250,9 +250,9 @@ let () =
     (Printf.sprintf "vert %.0f frag %.0f"
        (value "spirv_vertex_words")
        (value "spirv_transmission_fragment_words"));
-  check "transmission uniform block 96B / 6 members"
-    (value "transmission_uniform_block_bytes" = 96.
-     && value "transmission_uniform_members" = 6.) "";
+  check "transmission uniform block 128B / 8 members"
+    (value "transmission_uniform_block_bytes" = 128.
+     && value "transmission_uniform_members" = 8.) "";
   check "backdrop texture uploaded 512x288 RGBA"
     (value "gpu_backdrop_texture_uploaded" = 1.
      && value "gpu_backdrop_texel_bytes" = 589824.) "";
@@ -269,12 +269,36 @@ let () =
             (value ("gpu_" ^ label ^ "_bad_pixels"))))
     [ "transmission_car"; "transmission_opaque";
       "transmission_ior_one"; "transmission_rough";
+      "transmission_volume"; "transmission_volume_off";
       "transmission_car_rerun" ];
   check "negative probes differ + rerun identical"
     (value "gpu_transmission_opaque_differs" = 1.
      && value "gpu_transmission_ior_one_differs" = 1.
      && value "gpu_transmission_rough_differs" = 1.
+     && value "gpu_transmission_volume_differs" = 1.
+     && value "gpu_transmission_volume_off_identical" = 1.
      && value "gpu_transmission_rerun_identical" = 1.) "";
+  check "volume attenuation: centre<rim, red most, car=1"
+    (value "transmission_car_attenuation_mean_lum" = 1.
+     && value "transmission_attenuation_mean_lum" < 1.
+     && value "transmission_attenuation_center_r"
+        < value "transmission_attenuation_rim_r"
+     && value "transmission_attenuation_center_r"
+        < value "transmission_attenuation_center_b"
+     && value "transmission_attenuation_center_b"
+        < value "transmission_attenuation_center_g"
+     && value "transmission_volume_inside_mean_lum"
+        < value "transmission_inside_mean_lum")
+    (Printf.sprintf
+       "mean T %.4f centre (%.4f,%.4f,%.4f) rim_r %.4f \
+        inside lum %.4f->%.4f"
+       (value "transmission_attenuation_mean_lum")
+       (value "transmission_attenuation_center_r")
+       (value "transmission_attenuation_center_g")
+       (value "transmission_attenuation_center_b")
+       (value "transmission_attenuation_rim_r")
+       (value "transmission_inside_mean_lum")
+       (value "transmission_volume_inside_mean_lum"));
   check "BTDF lobe spreads: rough peak down, mean up"
     (value "transmission_btdf_peak_lum"
      > value "transmission_rough_btdf_peak_lum"
@@ -361,9 +385,15 @@ let () =
     parse "build/eevee-material-transmission-ior-one.ppm" in
   let rough_ppm =
     parse "build/eevee-material-transmission-rough.ppm" in
+  let volume_ppm =
+    parse "build/eevee-material-transmission-volume.ppm" in
+  let volume_off_ppm =
+    parse "build/eevee-material-transmission-volume-off.ppm" in
   check "evidence PPMs pairwise differ"
     (car_ppm <> opaque_ppm && car_ppm <> ior_ppm
-     && opaque_ppm <> ior_ppm && rough_ppm <> car_ppm) "";
+     && opaque_ppm <> ior_ppm && rough_ppm <> car_ppm
+     && volume_ppm <> car_ppm
+     && volume_off_ppm = car_ppm) "";
   let pixel ppm x y =
     let o = hlen + (y * 854 + x) * 3 in
     (float_of_int (Char.code ppm.[o])
@@ -396,6 +426,7 @@ let () =
        check ("<=1000 lines " ^ f) (n <= 1000)
          (Printf.sprintf "%d" n))
     [ "src/transmission.rt"; "src/backdrop.rt";
+      "src/attenuation.rt"; "src/transmission_stats.rt";
       "src/transmission_main.rt";
       "src/gradient_gpu.rt"; "src/lib.rt";
       "transmission_probe.ml" ];

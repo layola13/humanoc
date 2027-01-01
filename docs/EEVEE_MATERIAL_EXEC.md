@@ -787,3 +787,76 @@ bloom/reflect 未动（本节未改其文件，welcome CPU
 - canopy 合成椭球、thickness 命名标度、area
   LTC 仍 blocked；真显卡未验（SwiftShader
   软件 Vulkan，非真 GPU）。
+
+## volume attenuation 真执行（Beer-Lambert，854×480 SwiftShader）
+
+攻掉残余一项：体积衰减不再 blocked。公开公式
+KHR_materials_volume 语义（Khronos glTF 扩展规格，
+非 Eevee/GPL 代码）：透射率
+`T(d) = attenuationColor^(d/attenuationDistance)`
+逐通道，即 Beer-Lambert `exp(-sigma d)`。bob traced
+仍唯一验收；帧只进 `build/`，不进 preview/台账。
+welcome/car 材质比与 bloom/reflect 未动（见下）。
+
+- 新模块 `src/attenuation.rt`（207 行）：
+  `VolumeAttenuation{color,distance,thickness}` +
+  `transmittance`（颜色 clamp [0,1] 防增能）+
+  `chord_path = thickness * n.z / max(cos_t,0.05)`
+  ——椭球弦长沿折射光线（n.z=sqrt(1-d2)，中心
+  path=thickness、边缘→0，斜射拉长），自有几何
+  语义（规格把几何留给渲染器）。distance≤0/
+  thickness≤0 为缺席体积哨兵，恰恒等 [1,1,1]。
+- 接通：`GlassParams.attenuation`，衰减只乘穿过
+  体积的量（透射 backdrop 采样 + BTDF 背光），
+  表面反射/GGX 高光不乘。car Glass GLB 无 volume
+  扩展 → 缺席恒等，car 帧 bit-identical（volume_off
+  负向探针与 car 逐字节一致，CPU+GPU 双证）。
+  证据配置 `car_glass_volume`：命名青玻璃
+  color (0.30,0.80,0.70)、distance 0.6、中心
+  thickness 0.5（非 car GLB 值，如实标注）。
+  GLSL 镜像 `volume_att` 同公式；uniform
+  6→8 vec4（96→128B，layout 逐项断言）。
+  `transmission_stats.rt`（175 行）自
+  transmission.rt 按语义拆分保 1000 行上限
+  （879 行），API 再导出不变。
+
+### 量化（2027-01-01 本机 SwiftShader 软件 Vulkan，非真 GPU）
+
+- readback vs CPU（409920px/配置）：car 0.3685B
+  （与改前逐字一致）、opaque 0.3672、ior-one
+  0.3675、rough 0.3678、**volume 0.3671**、
+  volume_off 0.3685、car 重跑 0.3685，max 全 1B、
+  bad 0；volume 与 car 不同、volume_off 与 car
+  逐字节一致、重跑字节一致；坏 ICD BLOCKED
+  exit 3、无帧。fragment SPIR-V 4606→4924 词。
+  产物 `build/eevee-material-transmission-
+  {volume,volume-off}.ppm`（各 1229775B，不进仓）。
+- 衰减量化（CPU 统计、probe 门）：中心透射率
+  **(0.3667, 0.8303, 0.7429)** = color^(0.5/0.6)
+  解析值，红吸收最强；rim（d2=0.9）红 0.6869
+  →边缘趋恒等；canopy 内平均透射亮度 0.7957，
+  car 恰 1.000000；canopy 内均亮
+  0.1371→**0.1145**（吸收真压暗透射，非 tint
+  冒充：反射/高光未乘）。解析钉住：path=distance
+  恰 color、2 倍恰平方、半程恰平方根；白/零
+  path/无效 distance 恰恒等；超 1 颜色 clamp
+  不增能；path 单调。
+- crate selftest 89→94（attenuation +4、
+  transmission volume +1）；CPU probe /
+  transmission_probe / gpu_probe 全绿。welcome
+  五比值不变 body 0.879 / floor 1.127 / backdrop
+  1.072 / logo 0.959 / softbox 0.899，bloom 门
+  不变（HDR glow bright 68064）；reflect 面未改
+  文件、car 反射采样随 car 帧 bit-identical。
+
+### 残余（loud 登记，不假修）
+
+- thin glass / BSSRDF Burley / 多层折射仍
+  blocked（下一候选 thin transmission）。
+- 弦长是椭球解析近似：真实厚度应来自几何
+  thickness 纹理/背面深度（KHR thicknessFactor
+  纹理未接），canopy 合成椭球、thickness 命名
+  标度非物理米制；散射（volume scattering/
+  anisotropy）未做，只有吸收。envAtlas/area
+  LTC 仍 blocked（probe/light 线面）；真显卡
+  未验（SwiftShader 软件 Vulkan）。
