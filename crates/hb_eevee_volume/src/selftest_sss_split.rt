@@ -1,0 +1,176 @@
+// Diffuse/SSS separation selftests (eevee line 5,
+// separation round): the convolve gathers the SSS
+// exitance component alone, diffuse bit-untouched.
+// Synthetic negative arm: a hard diffuse step with
+// constant SSS must resolve bit-identical at weight 1
+// (the old lumped gather would bleed the step), while
+// an SSS step with constant diffuse diffuses and
+// conserves the SSS-component mean. Scene arm: split
+// invariant rgb = diffuse + sss on welcome/car
+// (diffuse = cube_color on body, sss exactly 0 on
+// non-body and everywhere in welcome), upload stride
+// 8 layout, audit diffuse drift at f32 rounding, and
+// a truncated sss field loud. bob traced sole
+// acceptance; frames build/ only.
+
+use crate::composite::preview_frame;
+use crate::gbuffer::{materialize, GBuffer, GB_BODY};
+use crate::scene::{car_scene, welcome_scene};
+use crate::sss_kernel::{self, SSS_REJECT_DEPTH_THRESHOLD};
+use crate::sss_rgb::{audit_rgb, resolve_scene_rgb};
+
+fn synthetic(diffuse_step: bool) -> GBuffer {
+    // 64x64 all-body field, flat depth: left/right
+    // halves differ in diffuse only or SSS only.
+    let mut gb = GBuffer {
+        width: 64,
+        height: 64,
+        id: Vec::new(),
+        depth: Vec::new(),
+        rgb: Vec::new(),
+        sss: Vec::new(),
+    };
+    let mut py = 0u32;
+    while py < 64 {
+        let mut px = 0u32;
+        while px < 64 {
+            let left = px < 32;
+            let diffuse = if diffuse_step {
+                if left { [0.9, 0.1, 0.05] } else { [0.05, 0.1, 0.9] }
+            } else {
+                [0.4, 0.3, 0.2]
+            };
+            let sss = if diffuse_step {
+                [0.02, 0.01, 0.005]
+            } else if left {
+                [0.06, 0.02, 0.01]
+            } else {
+                [0.0, 0.0, 0.0]
+            };
+            gb.id.push(GB_BODY);
+            gb.depth.push(5.0);
+            let mut c = 0usize;
+            while c < 3 {
+                gb.rgb.push(diffuse[c] + sss[c]);
+                gb.sss.push(sss[c]);
+                c += 1;
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+    gb
+}
+
+pub fn run() -> Result<usize, &'static str> {
+    let mut n = 0usize;
+    let samples = sss_kernel::disk_samples(64)?;
+    let thr = SSS_REJECT_DEPTH_THRESHOLD;
+    let radius = [0.55, 0.32, 0.22];
+    // Negative arm: diffuse step + constant SSS at
+    // weight 1 resolves to the constant-SSS rounding
+    // floor (max delta <= 2e-6, the gather constant
+    // error; the lumped gather would move the step by
+    // ~0.1), diffuse drift at f32 rounding.
+    let gb = synthetic(true);
+    let resolved = resolve_scene_rgb(&gb, &samples, thr, radius, 1.0)?;
+    let audit = audit_rgb(&gb, &samples, thr, radius, 1.0)?;
+    let mut max_move = 0.0f32;
+    let mut i = 0usize;
+    while i < resolved.len() {
+        max_move = max_move.max((resolved[i] - gb.rgb[i]).abs());
+        i += 1;
+    }
+    if !(max_move <= 2.0e-6)
+        || audit.max_delta[0] > 2.0e-6
+        || audit.diffuse_max_drift[0] > 1.0e-6
+        || (audit.sss_mean_after[0] - audit.sss_mean_before[0]).abs()
+            > 1.0e-6
+    {
+        return Err("sss split diffuse step bled");
+    }
+    n += 1;
+    // SSS step + constant diffuse: body changes, the
+    // SSS-component mean is conserved (renormalised
+    // gather over one object; boundary loss only from
+    // out-of-frame taps, bounded), diffuse drift at
+    // f32 rounding, red diffuses widest.
+    let gb2 = synthetic(false);
+    let audit2 = audit_rgb(&gb2, &samples, thr, radius, 1.0)?;
+    let mut ok = audit2.body_changed_px > 0
+        && audit2.nonbody_changed_px == 0
+        && audit2.max_delta[0] > audit2.max_delta[2]
+        && audit2.max_delta[2] > 0.0;
+    let mut c = 0usize;
+    while c < 3 {
+        ok = ok
+            && audit2.diffuse_max_drift[c] <= 1.0e-6
+            && (audit2.sss_mean_after[c] - audit2.sss_mean_before[c])
+                .abs()
+                <= 0.002;
+        c += 1;
+    }
+    if !ok {
+        return Err("sss split sss step conservation");
+    }
+    n += 1;
+    // Scene split invariant + upload layout + loud
+    // truncated sss field.
+    let frame = preview_frame();
+    let car = car_scene();
+    let welcome = welcome_scene();
+    let cgb = materialize(&car, frame)?;
+    let wgb = materialize(&welcome, frame)?;
+    let mut scene_ok = cgb.sss.len() == cgb.pixels() * 3
+        && cgb.upload_data().len() == cgb.pixels() * 8;
+    let mut car_sss_max = 0.0f32;
+    let mut at = 0usize;
+    while at < cgb.pixels() {
+        let mut c2 = 0usize;
+        while c2 < 3 {
+            if cgb.id[at] == GB_BODY {
+                if (cgb.diffuse_at(at, c2) - car.cube_color[c2])
+                    .abs()
+                    > 1.0e-6
+                {
+                    scene_ok = false;
+                }
+                car_sss_max = car_sss_max.max(cgb.sss[at * 3 + c2]);
+            } else if cgb.sss[at * 3 + c2] != 0.0 {
+                scene_ok = false;
+            }
+            if wgb.sss[at * 3 + c2] != 0.0 {
+                scene_ok = false;
+            }
+            c2 += 1;
+        }
+        at += 1;
+    }
+    // Upload spot check: first body pixel carries
+    // rgb/sss/id/depth at stride-8 offsets.
+    let up = cgb.upload_data();
+    let mut first_body = 0usize;
+    while first_body < cgb.pixels() && cgb.id[first_body] != GB_BODY {
+        first_body += 1;
+    }
+    if first_body >= cgb.pixels()
+        || up[first_body * 8] != cgb.rgb[first_body * 3]
+        || up[first_body * 8 + 3] != cgb.sss[first_body * 3]
+        || up[first_body * 8 + 6] != GB_BODY as f32
+        || up[first_body * 8 + 7] != cgb.depth[first_body]
+    {
+        scene_ok = false;
+    }
+    let mut truncated = synthetic(false);
+    truncated.sss.pop();
+    if !scene_ok
+        || !(car_sss_max > 0.0)
+        || resolve_scene_rgb(&truncated, &samples, thr, radius, 0.5)
+            .is_ok()
+        || audit_rgb(&truncated, &samples, thr, radius, 0.5).is_ok()
+    {
+        return Err("sss split scene invariant / loud shape");
+    }
+    n += 1;
+    Ok(n)
+}

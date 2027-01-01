@@ -81,14 +81,20 @@ G-buffer -- `gbuffer` id/depth/radiance field from the
 same SceneDesc geometry resolve shades, whole-field
 no-bleed bound + constant conservation audit, GPU probe
 gather outputs 128..640 field/constant twin),
-`sss_rgb` + `sss_frame` (per-channel RGB convolve over
-the G-buffer wired into the frame loop as a body-only
-delta added to scene colour before the volume blend:
-CPU `render_scene_sss_frame`, GPU `sss_resolve` stage
-writing the full-frame delta resolve consumes;
-welcome weight 0 delta exactly 0 / frame bit-identical,
-car body 31350/31350 changed, non-body 0, GPU delta =
-CPU within 5e-8, scatter/bloom feed untouched),
+`sss_rgb` + `sss_frame` (per-channel RGB convolve with
+diffuse/SSS separation: the G-buffer carries the SSS
+exitance component apart from rgb -- rgb = diffuse +
+sss, diffuse = cube_color on body, sss exactly 0 on
+non-body/welcome, upload stride 8 -- the gather
+convolves the sss field alone and resolve adds
+w*(gather(sss)-sss) so diffuse is bit-untouched,
+audited as diffuse drift + SSS-component energy shift;
+wired into the frame loop as a body-only delta before
+the volume blend: CPU `render_scene_sss_frame`, GPU
+`sss_resolve` stage writing the full-frame delta
+resolve consumes; welcome weight 0 delta exactly 0 /
+frame bit-identical, car body changed, non-body 0,
+scatter/bloom feed untouched),
 and the GPU
 compute face: `gpu_plan` (own GLSL for occupancy /
 scatter / integrate / sss_resolve / resolve /

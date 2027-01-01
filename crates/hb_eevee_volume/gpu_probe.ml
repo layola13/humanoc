@@ -575,9 +575,9 @@ let () =
   check "welcome full sss rgb convolve identity + gpu twin"
     (fv "sss_rgb_body_px" > 0.
      && fv "sss_rgb_silhouette_body_px" > 0.
-     && fv "cpu_sss_rgb_plain_bleed_max_r" > 0.
-     && fv "cpu_sss_rgb_plain_bleed_max_g" > 0.
-     && fv "cpu_sss_rgb_plain_bleed_max_b" > 0.
+     && fv "cpu_sss_rgb_plain_bleed_max_r" = 0.
+     && fv "cpu_sss_split_sss_mean_before_r" = 0.
+     && fv "cpu_sss_split_diffuse_max_drift_r" = 0.
      && fv "cpu_sss_rgb_bound_violations" = 0.
      && fv "cpu_sss_rgb_const_max_err_r" <= 1e-5
      && fv "cpu_sss_rgb_const_max_err_g" <= 1e-5
@@ -612,7 +612,14 @@ let () =
      && cv "gpu_sss_rgb_field_max_diff_g" <= 1e-4
      && cv "gpu_sss_rgb_field_max_diff_b" <= 1e-4
      && cv "gpu_sss_rgb_const_max_diff_r" <= 1e-5
-     && cv "gpu_sss_rgb_const_err_max_b" <= 1e-5)
+     && cv "gpu_sss_rgb_const_err_max_b" <= 1e-5
+     && cv "cpu_sss_split_sss_mean_before_r" > 0.
+     && abs_float (cv "cpu_sss_split_sss_mean_after_r"
+                     -. cv "cpu_sss_split_sss_mean_before_r")
+        <= 0.001
+     && cv "cpu_sss_split_diffuse_max_drift_r" <= 1e-6
+     && cv "cpu_sss_split_diffuse_max_drift_g" <= 1e-6
+     && cv "cpu_sss_split_diffuse_max_drift_b" <= 1e-6)
     (Printf.sprintf
        "body %.0f changed %.0f bleed r %.6f mean r %.8f->%.8f gpu diff %.8f"
        (cv "sss_rgb_body_px") (cv "sss_rgb_body_changed_px")
@@ -776,7 +783,7 @@ let () =
       "src/selftest_bloom.rt"; "src/gpu_sss.rt";
       "src/gpu_shadow.rt";
       "src/selftest_sss_reject.rt";
-      "src/sss_frame.rt"; "src/selftest_sss_frame.rt"; "src/scene_desc.rt"; "src/gpu_main.rt"; "gpu_probe.ml" ]
+      "src/sss_frame.rt"; "src/selftest_sss_frame.rt"; "src/selftest_sss_split.rt"; "src/scene_desc.rt"; "src/gpu_main.rt"; "gpu_probe.ml" ]
   in
   List.iter
     (fun f ->

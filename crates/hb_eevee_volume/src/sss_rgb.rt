@@ -16,18 +16,20 @@
 // (constant RGB field preserved exactly, no accepted tap
 // crosses a silhouette in any channel).
 //
-// resolve_scene_rgb is the resolve-stage form: the scene
-// colour field (gbuffer rgb, exactly what composite
-// resolve shades before the volume blend) with body
-// pixels blended toward their gathered RGB by the scene
-// SSS channel weight; non-body pixels are exact copies.
-// The body radiance already carries the analytic SSS
-// transmit term, so this diffuses existing SSS-bearing
-// radiance -- no new energy source, nothing added to the
-// scatter/bloom feed (no double count). Registered
-// lumped-radiance limitation: diffuse and SSS exitance
-// are not separated in this line's analytic resolve, so
-// the convolve acts on their sum on body pixels only.
+// resolve_scene_rgb is the resolve-stage form with
+// diffuse/SSS separation (separation round): the
+// G-buffer carries the SSS exitance component apart
+// from rgb (rgb = diffuse + sss, diffuse = cube_color
+// on body), the gather convolves the sss field alone,
+// and resolve adds w*(gather(sss)-sss) to rgb so the
+// diffuse component is bit-untouched -- a diffuse step
+// cannot bleed through the convolve (synthetic negative
+// arm in selftest_sss_split). No new energy source,
+// nothing added to the scatter/bloom feed (no double
+// count); SSS-component energy shift and diffuse drift
+// are audited in RgbAudit. Welcome channel 0 has an
+// exactly-zero sss field, so even weight 1 is identity
+// there (no invented SSS).
 // Frame-loop wiring landed in sss_frame (CPU) +
 // gpu_sss kernel_sss_resolve delta stage consumed by
 // GPU resolve; this module stays the convolve form
@@ -111,9 +113,9 @@ pub fn gather_rgb_at(
         SSS_RGB_CONSTANT
     } else {
         [
-            gb.rgb[centre * 3],
-            gb.rgb[centre * 3 + 1],
-            gb.rgb[centre * 3 + 2],
+            gb.sss[centre * 3],
+            gb.sss[centre * 3 + 1],
+            gb.sss[centre * 3 + 2],
         ]
     };
     let mut out = GatherRgb {
@@ -151,7 +153,7 @@ pub fn gather_rgb_at(
             let rad = if constant {
                 SSS_RGB_CONSTANT[c]
             } else {
-                gb.rgb[at * 3 + c]
+                gb.sss[at * 3 + c]
             };
             if !rad.is_finite() || !gb.depth[at].is_finite() {
                 return Err("sss rgb gather tap not finite");
@@ -194,11 +196,12 @@ fn validate_weight(weight: f32) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Resolve-stage scene colour: gbuffer rgb with body
-/// pixels blended toward the RGB gather by `weight`
-/// (the scene SSS channel; 0 = exact copy everywhere,
-/// welcome's registered value). Non-body pixels are
-/// exact copies at any weight.
+/// Resolve-stage scene colour with diffuse/SSS
+/// separation: out = diffuse + ((1-w)*sss + w*gather(sss))
+/// on body pixels, computed as rgb + w*(gather(sss)-sss)
+/// so the diffuse component is bit-untouched; `weight`
+/// is the scene SSS channel (0 = exact copy everywhere,
+/// welcome's registered value). Non-body exact copies.
 pub fn resolve_scene_rgb(
     gb: &GBuffer,
     samples: &Vec<DiskSample>,
@@ -209,6 +212,7 @@ pub fn resolve_scene_rgb(
     validate_weight(weight)?;
     channel_scales(radius)?;
     if gb.rgb.len() != gb.pixels() * 3
+        || gb.sss.len() != gb.pixels() * 3
         || gb.id.len() != gb.pixels()
     {
         return Err("sss rgb field shape mismatch");
@@ -234,9 +238,9 @@ pub fn resolve_scene_rgb(
                 )?;
                 let mut c = 0usize;
                 while c < 3 {
-                    out[at * 3 + c] = (1.0 - weight)
-                        * gb.rgb[at * 3 + c]
-                        + weight * g.value[c];
+                    out[at * 3 + c] = gb.rgb[at * 3 + c]
+                        + weight
+                            * (g.value[c] - gb.sss[at * 3 + c]);
                     c += 1;
                 }
             }
@@ -270,6 +274,14 @@ pub struct RgbAudit {
     pub body_changed_px: usize,
     pub nonbody_changed_px: usize,
     pub max_delta: [f32; 3],
+    /// Separation audit: SSS-component body mean
+    /// before/after (energy shift of the convolved
+    /// component alone) and max diffuse drift
+    /// |(resolved - sss_after) - (rgb - sss)|, which
+    /// must stay at f32 rounding (diffuse untouched).
+    pub sss_mean_before: [f32; 3],
+    pub sss_mean_after: [f32; 3],
+    pub diffuse_max_drift: [f32; 3],
 }
 
 pub fn audit_rgb(
@@ -296,6 +308,9 @@ pub fn audit_rgb(
         body_changed_px: 0,
         nonbody_changed_px: 0,
         max_delta: [0.0; 3],
+        sss_mean_before: [0.0; 3],
+        sss_mean_after: [0.0; 3],
+        diffuse_max_drift: [0.0; 3],
     };
     let mut bleed_sum = [0.0f32; 3];
     let mut bleed_n = [0usize; 3];
@@ -352,6 +367,16 @@ pub fn audit_rgb(
             let mut silhouette = false;
             let mut c2 = 0usize;
             while c2 < 3 {
+                let sss_after = (1.0 - weight)
+                    * gb.sss[at * 3 + c2]
+                    + weight * g.value[c2];
+                audit.sss_mean_before[c2] += gb.sss[at * 3 + c2];
+                audit.sss_mean_after[c2] += sss_after;
+                let drift = ((resolved[at * 3 + c2] - sss_after)
+                    - gb.diffuse_at(at, c2))
+                    .abs();
+                audit.diffuse_max_drift[c2] =
+                    audit.diffuse_max_drift[c2].max(drift);
                 audit.accepted_fraction_mean[c2] +=
                     g.accepted_fraction[c2];
                 audit.const_max_err[c2] = audit.const_max_err[c2]
@@ -391,6 +416,8 @@ pub fn audit_rgb(
             audit.accepted_fraction_mean[c] /= audit.body_px as f32;
             audit.body_mean_before[c] /= audit.body_px as f32;
             audit.body_mean_after[c] /= audit.body_px as f32;
+            audit.sss_mean_before[c] /= audit.body_px as f32;
+            audit.sss_mean_after[c] /= audit.body_px as f32;
         }
         if bleed_n[c] > 0 {
             audit.plain_bleed_mean[c] =

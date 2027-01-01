@@ -1033,3 +1033,72 @@ G-buffer 仍 CPU 物化上传，GPU 消费其 id/depth/rgb
 cubemap GI；其余同上（module execute GPU_BLOCKED、
 temporal reprojection、froxel 3D 纹理形态、真 GPU
 帧率未验）。SSS 帧循环接线一项残余本轮解除。
+
+## diffuse/SSS 真分离（线5，本轮）
+
+攻上轮残余「diffuse/SSS 出射未分离（lumped 辐射
+扩散）」：convolve 不再卷 diffuse+SSS 之和，只卷
+散射分量。基线先复现（HEAD e610861 后多线已推进，
+本线文件未动）：welcome occupied GPU=CPU=1,240,344、
+meanT 0.924560/0.924561、bloom bright 45694；car
+occupied 975,346、meanT 0.547655/0.547654、delta max
+R 0.00272181/G 0.00003830/B 0.00000884、bloom 1232。
+
+**形态**：`GBuffer` 新增 `sss` 场（body 上 analytic
+transmit 出射分量，非 body 与 channel 0 恰 0，panel
+遮挡清零），分离不变量 rgb = diffuse + sss、diffuse
+= rgb − sss（body 上 = cube_color）；上传 stride
+5→8（rgb/sss/id/depth）。`sss_rgb` gather 只读 sss
+场，resolve = rgb + w·(gather(sss) − sss)，diffuse
+位级不动；`RgbAudit` 新增 SSS 分量 body mean
+before/after（能量）与 diffuse_max_drift。GPU 双
+kernel（sss_gather RGB 臂、sss_resolve）+ GLSL 镜像
+同步 stride 8/sss 偏移 3..6，lum 臂仍读 rgb 不变；
+buffer 尺寸 ×8。welcome sss 场恰零 → plain SSS
+bleed 恰 0、weight 1 亦恒等（旧 lumped 口径 bleed
+0.541 是 diffuse 阶跃被卷的证据，本轮消除）。
+
+验证（SwiftShader 软件 Vulkan，非真 GPU、不报帧率，
+854×480 全帧 welcome/car）：
+
+    ocaml -I tools crates/hb_eevee_volume/probe.ml
+    ocaml -I tools crates/hb_eevee_volume/gpu_probe.ml
+
+- selftest 212→**215**（+3 selftest_sss_split：合成
+  diffuse 阶跃+常量 SSS weight1 最大移动 ≤2e-6
+  常量舍入地板——lumped 会移动 ~0.1；SSS 阶跃+
+  常量 diffuse 能量守恒/diffuse drift ≤1e-6/红最
+  宽；场景分离不变量+stride8 布局+截断 sss 场
+  loud）；probe 全绿，gpu_probe **72 ok**。
+- welcome full：sss mean/drift/bleed/delta 全恰
+  **0**，occupied/meanT/bloom bright 与基线逐位
+  一致（weight0 bit-identical 负向臂成立）。
+- car full：SSS 分量 body mean R
+  0.06429812→0.06429577（Δ−2.4e-6，相对 3.7e-5，
+  能量守恒）、G 0.00181523→0.00181521；diffuse
+  max drift R **6e-8**/G/B 0（f32 舍入）；plain SSS
+  bleed max R 0.073964（只剩散射分量跨轮廓漏光，
+  拒绝臂界违规 0）；delta max 与基线逐位相同
+  R 0.00272181/G 0.00003830/B 0.00000884（本场景
+  diffuse 为常量色，分离不改变 delta 数值、改变
+  其语义与可证性，如实登记），GPU−CPU delta diff
+  R 3e-8/G/B 0，body changed 31350/31350、nonbody
+  0，occupied/meanT/bloom 1232 不变；SPIR-V
+  sss_resolve 1447→1459w、sss_gather 1505→1603w。
+- preview car bleed rgb 0.074061/0.001770/0.000584、
+  delta max 0.007376/0.000105/0.000024 不变。
+- 证据 build/eevee-volume-{welcome,car}-full-gpu.ppm
+  + .txt（含 cpu_sss_split_* 全统计），只在 build/，
+  不进 preview/台账；bob traced 唯一验收。负探针：
+  bad ICD → BLOCKED exit 3 无帧不回退 CPU；截断
+  sss 场、radius/权重/阈值既有 loud 不变。
+
+残余（大声登记，不假修）：场是 analytic 几何真场，
+跨线 deferred/GLB G-buffer 合并未接（body cube
+代理，diffuse 仍常量色——分离结构已真，纹理化
+diffuse 阶跃只在合成负向臂证明）；SSS 入射仍
+cone/shadow 未耦合；SH 只到 L2、探针烘焙自解析
+代理非 cubemap GI；其余同上（module execute
+GPU_BLOCKED、temporal reprojection、froxel 3D
+纹理形态、真 GPU 帧率未验）。diffuse/SSS 分离
+一项残余本轮解除。
