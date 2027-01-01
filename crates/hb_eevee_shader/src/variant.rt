@@ -1,0 +1,571 @@
+// Shader variant selection, executed (eevee branch,
+// line 8/8, execution face).
+//
+// Semantic reimplementation only: no upstream BSL body
+// or host text is transcribed here (GPL-2.0-or-later,
+// docs/EEVEE_LEDGER.md blocked #6). The pass/geometry
+// value sets mirror the decision face already landed
+// in hb_eevee_material::options (12 pipelines, 6
+// geometries, same numeric values) so a later wiring
+// step can pass those values through unchanged; this
+// crate stays dependency-free (core/std in
+// tools/build.ml), so the sets are restated as plain
+// values, not imported.
+//
+// What really executes here:
+//   ShaderOptions -> validate -> variant_key (packed,
+//   versioned, decodable) -> select_variant: registry
+//   hit (vertex geom entry + fragment surf entry, both
+//   resolved through crate::lookup with stage checks)
+//   or a loud miss. There is no default/fallback
+//   variant: an unmapped pass, an illegal combination,
+//   unknown option bits, or a registry row that drifted
+//   away all fail by name.
+//
+// What does NOT execute: compiling or running the
+// selected shader. body() stays loud blocked for every
+// registered BSL file; selection returning an entry is
+// not a compiled shader and not a frame. bob traced
+// remains the sole acceptance truth.
+
+use crate::{lookup, ShaderEntry, STAGE_FRAGMENT, STAGE_VERTEX};
+
+// ---- pass kinds (values = hb_eevee_material pipelines) ----
+
+pub const PASS_DEFERRED: u8 = 0;
+pub const PASS_FORWARD: u8 = 1;
+pub const PASS_PREPASS_DEFERRED: u8 = 2;
+pub const PASS_PREPASS_DEFERRED_VELOCITY: u8 = 3;
+pub const PASS_PREPASS_FORWARD: u8 = 4;
+pub const PASS_PREPASS_FORWARD_VELOCITY: u8 = 5;
+pub const PASS_PREPASS_OVERLAP: u8 = 6;
+pub const PASS_PREPASS_PLANAR: u8 = 7;
+pub const PASS_VOLUME_OCCUPANCY: u8 = 8;
+pub const PASS_VOLUME_MATERIAL: u8 = 9;
+pub const PASS_SHADOW: u8 = 10;
+pub const PASS_CAPTURE: u8 = 11;
+pub const PASS_COUNT: u8 = 12;
+
+pub fn pass_name(pass: u8) -> &'static str {
+    match pass {
+        PASS_DEFERRED => "deferred",
+        PASS_FORWARD => "forward",
+        PASS_PREPASS_DEFERRED => "prepass_deferred",
+        PASS_PREPASS_DEFERRED_VELOCITY => {
+            "prepass_deferred_velocity"
+        }
+        PASS_PREPASS_FORWARD => "prepass_forward",
+        PASS_PREPASS_FORWARD_VELOCITY => {
+            "prepass_forward_velocity"
+        }
+        PASS_PREPASS_OVERLAP => "prepass_overlap",
+        PASS_PREPASS_PLANAR => "prepass_planar",
+        PASS_VOLUME_OCCUPANCY => "volume_occupancy",
+        PASS_VOLUME_MATERIAL => "volume_material",
+        PASS_SHADOW => "shadow",
+        PASS_CAPTURE => "capture",
+        _ => "invalid",
+    }
+}
+
+pub fn pass_is_volume(pass: u8) -> bool {
+    pass == PASS_VOLUME_OCCUPANCY
+        || pass == PASS_VOLUME_MATERIAL
+}
+
+// ---- geometry kinds (values = hb_eevee_material) ----
+
+pub const GEOM_MESH: u8 = 0;
+pub const GEOM_POINTCLOUD: u8 = 1;
+pub const GEOM_CURVES: u8 = 2;
+pub const GEOM_GSPLAT: u8 = 3;
+pub const GEOM_VOLUME: u8 = 4;
+pub const GEOM_WORLD: u8 = 5;
+pub const GEOM_COUNT: u8 = 6;
+
+pub fn geometry_name(geometry: u8) -> &'static str {
+    match geometry {
+        GEOM_MESH => "mesh",
+        GEOM_POINTCLOUD => "pointcloud",
+        GEOM_CURVES => "curves",
+        GEOM_GSPLAT => "gsplat",
+        GEOM_VOLUME => "volume",
+        GEOM_WORLD => "world",
+        _ => "invalid",
+    }
+}
+
+// Vertex entry per geometry kind (registered BSL names;
+// resolved through the registry at selection time, so a
+// renamed/removed row is loud drift, not a stale string).
+fn geometry_vertex_entry(geometry: u8) -> Option<&'static str> {
+    match geometry {
+        GEOM_MESH => Some("eevee_geom_mesh.bsl.hh"),
+        GEOM_POINTCLOUD => {
+            Some("eevee_geom_pointcloud.bsl.hh")
+        }
+        GEOM_CURVES => Some("eevee_geom_curves.bsl.hh"),
+        GEOM_GSPLAT => Some("eevee_geom_gsplat.bsl.hh"),
+        GEOM_VOLUME => Some("eevee_geom_volume.bsl.hh"),
+        GEOM_WORLD => Some("eevee_geom_world.bsl.hh"),
+        _ => None,
+    }
+}
+
+// Fragment entry per pass kind. Overlap and planar
+// prepasses have no dedicated surf entry in the census
+// this line can honestly map (their surface evaluation
+// shape is not established here), so they stay loud
+// misses below instead of borrowing the depth entry.
+fn pass_fragment_entry(
+    pass: u8,
+    geometry: u8,
+) -> Option<&'static str> {
+    match pass {
+        PASS_DEFERRED => Some("eevee_surf_deferred.bsl.hh"),
+        PASS_FORWARD => {
+            if geometry == GEOM_WORLD {
+                Some("eevee_surf_world.bsl.hh")
+            } else {
+                Some("eevee_surf_forward.bsl.hh")
+            }
+        }
+        PASS_PREPASS_DEFERRED
+        | PASS_PREPASS_DEFERRED_VELOCITY
+        | PASS_PREPASS_FORWARD
+        | PASS_PREPASS_FORWARD_VELOCITY => {
+            Some("eevee_surf_depth.bsl.hh")
+        }
+        PASS_VOLUME_OCCUPANCY => {
+            Some("eevee_surf_occupancy.bsl.hh")
+        }
+        PASS_VOLUME_MATERIAL => {
+            Some("eevee_surf_volume.bsl.hh")
+        }
+        PASS_SHADOW => Some("eevee_surf_shadow.bsl.hh"),
+        PASS_CAPTURE => Some("eevee_surf_capture.bsl.hh"),
+        _ => None,
+    }
+}
+
+// ---- option bit sets ----
+
+// Closure presence bits (values mirror the closure face
+// in hb_eevee_material::closure). Unknown bits are
+// loud: silently dropping a closure would select the
+// wrong variant.
+pub const CLOSURE_DIFFUSE: u32 = 1 << 0;
+pub const CLOSURE_SUBSURFACE: u32 = 1 << 1;
+pub const CLOSURE_GLOSSY: u32 = 1 << 2;
+pub const CLOSURE_REFRACT: u32 = 1 << 3;
+pub const CLOSURE_EMISSION: u32 = 1 << 4;
+pub const CLOSURE_TRANSPARENT: u32 = 1 << 5;
+pub const CLOSURE_HOLDOUT: u32 = 1 << 6;
+pub const CLOSURE_SHADER_TO_RGBA: u32 = 1 << 7;
+pub const CLOSURE_AO: u32 = 1 << 8;
+pub const CLOSURE_COAT: u32 = 1 << 9;
+pub const CLOSURE_TRANSLUCENT: u32 = 1 << 10;
+pub const CLOSURE_VOLUME_SCATTER: u32 = 1 << 16;
+pub const CLOSURE_VOLUME_ABSORPTION: u32 = 1 << 17;
+pub const CLOSURE_KNOWN: u32 = CLOSURE_DIFFUSE
+    | CLOSURE_SUBSURFACE
+    | CLOSURE_GLOSSY
+    | CLOSURE_REFRACT
+    | CLOSURE_EMISSION
+    | CLOSURE_TRANSPARENT
+    | CLOSURE_HOLDOUT
+    | CLOSURE_SHADER_TO_RGBA
+    | CLOSURE_AO
+    | CLOSURE_COAT
+    | CLOSURE_TRANSLUCENT
+    | CLOSURE_VOLUME_SCATTER
+    | CLOSURE_VOLUME_ABSORPTION;
+
+// Material feature bits that change the variant shape.
+pub const FEATURE_DISPLACEMENT: u32 = 1 << 0;
+pub const FEATURE_THICKNESS: u32 = 1 << 1;
+pub const FEATURE_TRANSPARENT_SHADOW: u32 = 1 << 2;
+pub const FEATURE_KNOWN: u32 = FEATURE_DISPLACEMENT
+    | FEATURE_THICKNESS
+    | FEATURE_TRANSPARENT_SHADOW;
+
+// ---- options / key / selection ----
+
+#[derive(Drop, Clone, Copy, Debug, PartialEq)]
+pub struct ShaderOptions {
+    pub pass: u8,
+    pub geometry: u8,
+    pub closure_mask: u32,
+    pub features: u32,
+}
+
+#[derive(Drop, Clone, Copy, Debug, PartialEq)]
+pub enum VariantError {
+    // Pass/geometry outside the known sets, unknown
+    // closure/feature bits, or an illegal combination
+    // (volume pass without volume geometry or the
+    // reverse). Reason is a stable literal.
+    InvalidOptions(&'static str),
+    // Legal options, but no fragment entry is mapped
+    // for this pass yet. Carries the would-be key so
+    // the miss is identifiable, never a fallback.
+    Missing { key: u64, pass: u8 },
+    // A mapped entry name no longer resolves in the
+    // registry, or resolves with the wrong stage.
+    RegistryDrift(&'static str),
+    // variant_key decode: bad version tag or field.
+    BadKey(u64),
+}
+
+impl VariantError {
+    pub fn reason(&self) -> &'static str {
+        match self {
+            VariantError::InvalidOptions(r) => r,
+            VariantError::Missing { .. } => {
+                "no fragment entry mapped for pass \
+                 (variant missing, no fallback)"
+            }
+            VariantError::RegistryDrift(_) => {
+                "mapped entry missing from registry \
+                 or wrong stage"
+            }
+            VariantError::BadKey(_) => {
+                "variant key version/field invalid"
+            }
+        }
+    }
+}
+
+pub fn validate_options(
+    options: ShaderOptions,
+) -> Result<(), VariantError> {
+    if options.pass >= PASS_COUNT {
+        return Err(VariantError::InvalidOptions(
+            "pass outside known set",
+        ));
+    }
+    if options.geometry >= GEOM_COUNT {
+        return Err(VariantError::InvalidOptions(
+            "geometry outside known set",
+        ));
+    }
+    if options.closure_mask & !CLOSURE_KNOWN != 0 {
+        return Err(VariantError::InvalidOptions(
+            "unknown closure bits",
+        ));
+    }
+    if options.features & !FEATURE_KNOWN != 0 {
+        return Err(VariantError::InvalidOptions(
+            "unknown feature bits",
+        ));
+    }
+    // Volume passes shade volume geometry and only
+    // volume geometry (material pass plan shape);
+    // every other pass rejects volume geometry.
+    if pass_is_volume(options.pass)
+        != (options.geometry == GEOM_VOLUME)
+    {
+        return Err(VariantError::InvalidOptions(
+            "volume pass/geometry mismatch",
+        ));
+    }
+    Ok(())
+}
+
+// Packed variant key, version 1:
+//   geometry[0..4) pass[4..8) features[8..16)
+//   closure_mask[16..48) version tag 0xEE01 at [48..64)
+// Field widths are checked by validate_options first;
+// out-of-set values never reach the packing.
+pub const VARIANT_KEY_VERSION: u64 = 0xEE01;
+
+pub fn variant_key(
+    options: ShaderOptions,
+) -> Result<u64, VariantError> {
+    validate_options(options)?;
+    Ok((options.geometry as u64)
+        | ((options.pass as u64) << 4)
+        | ((options.features as u64) << 8)
+        | ((options.closure_mask as u64) << 16)
+        | (VARIANT_KEY_VERSION << 48))
+}
+
+pub fn options_from_key(
+    key: u64,
+) -> Result<ShaderOptions, VariantError> {
+    if key >> 48 != VARIANT_KEY_VERSION {
+        return Err(VariantError::BadKey(key));
+    }
+    let options = ShaderOptions {
+        geometry: (key & 0xf) as u8,
+        pass: ((key >> 4) & 0xf) as u8,
+        features: ((key >> 8) & 0xff) as u32,
+        closure_mask: ((key >> 16) & 0xffff_ffff) as u32,
+    };
+    // A key that decodes to illegal options is a bad
+    // key, not a selectable variant.
+    match validate_options(options) {
+        Ok(()) => Ok(options),
+        Err(_) => Err(VariantError::BadKey(key)),
+    }
+}
+
+#[derive(Drop, Clone, Copy, Debug, PartialEq)]
+pub struct SelectedVariant {
+    pub key: u64,
+    pub options: ShaderOptions,
+    pub vertex: &'static ShaderEntry,
+    pub fragment: &'static ShaderEntry,
+}
+
+fn resolve(
+    name: &'static str,
+    stage_bit: u8,
+) -> Result<&'static ShaderEntry, VariantError> {
+    match lookup(name) {
+        Some(entry) if entry.stage & stage_bit != 0 => {
+            Ok(entry)
+        }
+        _ => Err(VariantError::RegistryDrift(name)),
+    }
+}
+
+pub fn select_variant(
+    options: ShaderOptions,
+) -> Result<SelectedVariant, VariantError> {
+    let key = variant_key(options)?;
+    let fragment_name =
+        match pass_fragment_entry(options.pass, options.geometry)
+        {
+            Some(name) => name,
+            None => {
+                return Err(VariantError::Missing {
+                    key,
+                    pass: options.pass,
+                })
+            }
+        };
+    let vertex_name =
+        match geometry_vertex_entry(options.geometry) {
+            Some(name) => name,
+            // Unreachable after validate_options; kept
+            // loud instead of unwrapping.
+            None => {
+                return Err(VariantError::RegistryDrift(
+                    "geometry vertex entry unmapped",
+                ))
+            }
+        };
+    Ok(SelectedVariant {
+        key,
+        options,
+        vertex: resolve(vertex_name, STAGE_VERTEX)?,
+        fragment: resolve(fragment_name, STAGE_FRAGMENT)?,
+    })
+}
+
+// ---- selftest ----
+
+fn opts(pass: u8, geometry: u8) -> ShaderOptions {
+    ShaderOptions {
+        pass,
+        geometry,
+        closure_mask: CLOSURE_DIFFUSE,
+        features: 0,
+    }
+}
+
+pub fn selftest() -> Result<usize, &'static str> {
+    let mut n = 0usize;
+
+    // Full pass x geometry census (12 x 6 = 72):
+    // volume passes (2) hit only volume geometry (2),
+    // other passes (10) reject volume geometry (10)
+    // and volume passes reject the 5 surface geometries
+    // (10): invalid 20. Of the remaining 50, overlap +
+    // planar prepasses (2 x 5) are loud misses (10),
+    // the other 8 passes hit on all 5 geometries (40),
+    // plus the 2 volume hits: hit 42. 42+10+20 = 72.
+    let mut hit = 0usize;
+    let mut missing = 0usize;
+    let mut invalid = 0usize;
+    let mut pass = 0u8;
+    while pass < PASS_COUNT {
+        let mut geometry = 0u8;
+        while geometry < GEOM_COUNT {
+            match select_variant(opts(pass, geometry)) {
+                Ok(sel) => {
+                    hit += 1;
+                    if sel.key
+                        != variant_key(opts(pass, geometry))
+                            .map_err(|_| "key recompute")?
+                        || sel.vertex.stage & STAGE_VERTEX == 0
+                        || sel.fragment.stage
+                            & STAGE_FRAGMENT
+                            == 0
+                    {
+                        return Err("selected shape");
+                    }
+                }
+                Err(VariantError::Missing { key, pass: p }) => {
+                    missing += 1;
+                    if p != pass
+                        || key
+                            != variant_key(opts(pass, geometry))
+                                .map_err(|_| "miss key")?
+                    {
+                        return Err("missing shape");
+                    }
+                }
+                Err(VariantError::InvalidOptions(_)) => {
+                    invalid += 1;
+                }
+                Err(_) => return Err("census error kind"),
+            }
+            geometry += 1;
+        }
+        pass += 1;
+    }
+    if hit != 42 || missing != 10 || invalid != 20 {
+        return Err("pass/geometry census 42/10/20");
+    }
+    n += 1;
+
+    // Named anchors: deferred mesh, forward world,
+    // shadow curves, volume material.
+    let sel = select_variant(opts(PASS_DEFERRED, GEOM_MESH))
+        .map_err(|_| "deferred mesh")?;
+    if sel.fragment.name != "eevee_surf_deferred.bsl.hh"
+        || sel.vertex.name != "eevee_geom_mesh.bsl.hh"
+    {
+        return Err("deferred mesh entries");
+    }
+    n += 1;
+    let sel = select_variant(opts(PASS_FORWARD, GEOM_WORLD))
+        .map_err(|_| "forward world")?;
+    if sel.fragment.name != "eevee_surf_world.bsl.hh"
+        || sel.vertex.name != "eevee_geom_world.bsl.hh"
+    {
+        return Err("forward world entries");
+    }
+    n += 1;
+    let sel = select_variant(opts(PASS_SHADOW, GEOM_CURVES))
+        .map_err(|_| "shadow curves")?;
+    if sel.fragment.name != "eevee_surf_shadow.bsl.hh"
+        || sel.vertex.name != "eevee_geom_curves.bsl.hh"
+    {
+        return Err("shadow curves entries");
+    }
+    n += 1;
+    let sel = select_variant(opts(
+        PASS_VOLUME_MATERIAL,
+        GEOM_VOLUME,
+    ))
+    .map_err(|_| "volume material")?;
+    if sel.fragment.name != "eevee_surf_volume.bsl.hh" {
+        return Err("volume material entry");
+    }
+    n += 1;
+
+    // Key round-trip + field separation: closure and
+    // feature changes move the key, decode restores the
+    // exact options.
+    let base = ShaderOptions {
+        pass: PASS_FORWARD,
+        geometry: GEOM_MESH,
+        closure_mask: CLOSURE_DIFFUSE | CLOSURE_GLOSSY,
+        features: FEATURE_THICKNESS,
+    };
+    let key = variant_key(base).map_err(|_| "base key")?;
+    if options_from_key(key).map_err(|_| "decode")? != base {
+        return Err("key round-trip");
+    }
+    n += 1;
+    let mut changed = base;
+    changed.closure_mask |= CLOSURE_EMISSION;
+    if variant_key(changed).map_err(|_| "changed key")? == key {
+        return Err("closure moves key");
+    }
+    changed = base;
+    changed.features |= FEATURE_DISPLACEMENT;
+    if variant_key(changed).map_err(|_| "changed key")? == key {
+        return Err("feature moves key");
+    }
+    n += 1;
+
+    // Negative probes: unknown bits, out-of-set values,
+    // volume mismatch, bad keys -- all loud, distinct.
+    let mut bad = base;
+    bad.closure_mask |= 1 << 11;
+    if validate_options(bad)
+        != Err(VariantError::InvalidOptions(
+            "unknown closure bits",
+        ))
+    {
+        return Err("unknown closure loud");
+    }
+    bad = base;
+    bad.features |= 1 << 3;
+    if validate_options(bad).is_ok() {
+        return Err("unknown feature loud");
+    }
+    bad = base;
+    bad.pass = PASS_COUNT;
+    if validate_options(bad).is_ok()
+        || variant_key(bad).is_ok()
+        || select_variant(bad).is_ok()
+    {
+        return Err("pass out of set loud");
+    }
+    bad = base;
+    bad.geometry = GEOM_COUNT;
+    if validate_options(bad).is_ok() {
+        return Err("geometry out of set loud");
+    }
+    if select_variant(opts(PASS_VOLUME_MATERIAL, GEOM_MESH))
+        .is_ok()
+        || select_variant(opts(PASS_DEFERRED, GEOM_VOLUME))
+            .is_ok()
+    {
+        return Err("volume mismatch loud");
+    }
+    n += 1;
+    if options_from_key(key ^ (1u64 << 63)).is_ok()
+        || options_from_key(0).is_ok()
+        || options_from_key(key & !(0xfu64 << 4)
+            | ((PASS_COUNT as u64) << 4))
+            .is_ok()
+    {
+        return Err("bad key loud");
+    }
+    n += 1;
+
+    // Missing passes are misses for every geometry they
+    // legally take, never a borrowed depth variant.
+    let mut geometry = 0u8;
+    while geometry < GEOM_COUNT {
+        if geometry != GEOM_VOLUME {
+            for p in [PASS_PREPASS_OVERLAP, PASS_PREPASS_PLANAR]
+            {
+                match select_variant(opts(p, geometry)) {
+                    Err(VariantError::Missing { .. }) => {}
+                    _ => return Err("overlap/planar missing"),
+                }
+            }
+        }
+        geometry += 1;
+    }
+    n += 1;
+
+    // Names cover exactly the known sets.
+    if pass_name(PASS_CAPTURE) != "capture"
+        || pass_name(PASS_COUNT) != "invalid"
+        || geometry_name(GEOM_WORLD) != "world"
+        || geometry_name(GEOM_COUNT) != "invalid"
+    {
+        return Err("variant names");
+    }
+    n += 1;
+
+    Ok(n)
+}

@@ -12,8 +12,10 @@
 
 - 清点登记：**219 文件 / 115724 行**（下表逐文件）。
 - 语义抄入：**0**（本线口径；他线 crate 进度各自台账，不在此代报）。
-  登记 ≠ 抄入，抄入 ≠ 执行完成。
-- 执行完成：**0**（本线）。无 Eevee pass 真跑，无帧、无预览、
+  登记 ≠ 抄入，抄入 ≠ 执行完成。未抄 0 ≠ 抄完。
+- 执行面（单独计数，不与抄入混算）：本线 variant 选择真执行 +
+  自有 GLSL lit fragment 发射 + 仓外 hb_pc_spirv 严格门 3/3
+  （见「执行面」节）。Eevee pass 真跑仍为 **0**：无帧、无预览、
   不进相似度/verify 台账；bob traced 仍是唯一验收真相。
 - 不给完成率百分比；各线独立计数，不跨线求和冒充进度。
 - `eevee_lut.cc` 一文件 55554 行（LTC/sheen 等数据表），
@@ -165,16 +167,68 @@ crate 名为 2027-01-01 工作树实测的各线 crate（他线未提交文件
 8. **烘焙/缓存持久化**：lightcache、lightprobe sphere/volume bake 的落盘与资产 IO 未接；lookdev HDRI 等资产未克隆/未登记。
 9. **上游 test shader 无 harness**：eevee_test_* 5 文件 1061 行，上游 GPU test harness 不在本仓，登记不等于验过。
 10. **验收口径未定**：Eevee 例/预览/相似度标准未定（Bevy 90% 口径不自动套用）；定版前不报任何达标数。
-11. **hb_eevee_shader 未接线**：本线只改 docs/EEVEE_LEDGER.md 与 crates/hb_eevee_shader/；未接 hb_cli selftest 表与 tools/build.ml（他线路径），接线债登记待协调者/对应线。
+11. **in-crate SPIR-V lowering 未接线**：hb_eevee_shader 在
+    tools/build.ml 只登记 core/std 依赖，crate 内调用
+    hb_pc_spirv::lower_glsl_subset 需协调者改 build.ml 加依赖
+    （本线路径外）。在此之前 emit::lower_lit_fragment 一律
+    loud blocked（LoweringNotWired），不冒充已接；发射文本的
+    严格门证据是仓外 harness 实测（见执行面节），不是仓内执行。
+    （原 #11「未接 hb_cli/build.ml」已由 f3788a5 接线出清：
+    8 个 hb_eevee_* crate 注册 + hb_cli selftest 表。）
+
+## 执行面（单独计数，2027-01-01 实测）
+
+各线已提交状态以 git log 实测为准（未提交工作不代报）：
+线1 hb_eevee_core `65155b7`、线2 hb_eevee_material `8d38e3e`、
+线3 hb_eevee_light `e7819e5`、线4 hb_eevee_probe `3a20772`、
+线5 hb_eevee_volume `ce4c90f`、线6 hb_eevee_post `7b2663e`、
+线7 hb_eevee_deferred `78e7668`、线8 hb_eevee_shader `cf79e1b`，
+接线 `f3788a5`（build.ml + hb_cli selftest，454 checks 全绿，
+该数为接线时实测，本节新增 checks 后总数待协调者复测）。
+他线执行深度各自台账/提交说明，本节只记本线执行面。
+
+本线（线8）执行面，语义重实现、无上游 body 文本：
+
+- **variant 选择真执行**（`variant.rt`）：ShaderOptions
+  （pass 12 值/geometry 6 值与 hb_eevee_material 决策面同值、
+  closure 位、feature 位）→ 校验（未知位/越界/volume 错配
+  loud）→ variant key（版本化打包、可解码往返）→
+  select_variant 注册表命中（vertex geom 入口 + fragment
+  surf 入口经 lookup 解析并验 stage，漂移 loud）/缺失 loud，
+  无默认 fallback。全枚举 12×6=72 组合实测计数：
+  **命中 42 / 缺失 10 / 非法 20**。缺失 = prepass_overlap +
+  prepass_planar 两 pass × 5 surface geometry（无可诚实映射的
+  surf 入口，不借 depth 入口冒充）。
+- **自有 GLSL 子集发射**（`emit.rt`）：语义重写的最小 lit
+  fragment（单方向光 Blinn-Phong，非上游文本、非 surf body
+  宣称），仅 forward pass（含 world geometry）；deferred/
+  depth/shadow/capture/volume 等非 lit pass loud
+  UnsupportedPass。emission/transparent closure 位真改变
+  发射接口（uniform 7→9）与 body，key 随之移动；同 options
+  同字节（确定性自测）。
+- **hb_pc_spirv 严格门（仓外 harness 实测）**：发射文本经
+  `lower_glsl_subset(Fragment)` + `validate_module`，
+  3/3 通过——forward-mesh-base 706 words/157 instr、
+  forward-mesh-emission+transparent 769 words/169 instr、
+  forward-world 706 words/157 instr；inputs=2/outputs=1/
+  auto_locations=0/uniform_blocks=1（loose uniforms 合成
+  std140 块）/samplers=0。门过 ≠ Eevee shader 已编译：
+  过的是自有最小 lit 文本，BSL 前端仍缺失（blocked #2），
+  in-crate lowering 未接线（blocked #11），GPU 执行未接
+  （blocked #3），body 仍 134/134 loud blocked（blocked #1）。
+- selftest 29 checks（registry 11 + variant 11 + emit 7），
+  `--unproved` + 预编译 std `.rti` 实跑通过；hb_cli 全量
+  构建复测待协调者（本线不改他线路径）。
 
 ## 本线落地（线8）
 
 - `crates/hb_eevee_shader/`：Rattle 登记 crate（lib +
   registry_surface 59 / registry_light 46 / registry_effects 29
-  + selftest）。每行：name/domain/stage/lines/line。
-- selftest 11 checks（census 总数/stage 拆/线拆/唯一性/
-  lookup 精确匹配/body 全量 loud blocked 负向探针），
-  `--unproved` + 预编译 std `.rti` 实跑通过。
+  + variant + emit + selftest）。每行：name/domain/stage/lines/line。
+- selftest 29 checks（census 总数/stage 拆/线拆/唯一性/
+  lookup 精确匹配/body 全量 loud blocked 负向探针 +
+  variant 全枚举/emit 负向探针），`--unproved` + 预编译
+  std `.rti` 实跑通过。
 - 铁律：文件 ≤1000 行、无 .py/.js、无反射、std .rti 复用。
 
 ## 全量文件表（219，逐文件）
