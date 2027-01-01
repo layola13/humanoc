@@ -1,0 +1,592 @@
+// Closure GBuffer layout, learned from Blender Eevee
+// (eevee_gbuffer.hh, eevee_material.hh eClosureBits /
+// to_gbuffer_bin_count, eevee_defines.hh GBUF_*,
+// shaders/eevee_gbuffer_types.bsl.hh Header + packing,
+// eevee_gbuffer_write/read.bsl.hh interleaving; GPL-2.0-or-
+// later, Blender Authors; reference read-only, reimplemented
+// in Rattle, no upstream code copied verbatim).
+//
+// One GBuffer is allocated per view and reused by every
+// deferred layer. Three array textures: header UINT_32,
+// closure UNORM_10_10_10_2, normal UNORM_16_16. The
+// framebuffer writes header layer 0, normal layer 0 and
+// closure layers 0..1; further layers go through imageStore
+// optional-layer views (dummy 1x1 textures when absent, and
+// shaders must then never write them). Content is
+// polymorphic per pixel: the 32-bit header says which
+// closure mode sits in each of the 3 bins. Bins keep the
+// material-evaluation closure index (stable for denoising);
+// layers are the tightly packed storage order with empty
+// bins compacted to the end.
+
+pub const GBUFFER_LAYER_MAX: usize = 3;
+pub const GBUF_HEADER_FB_LAYER_COUNT: usize = 1;
+pub const GBUF_CLOSURE_FB_LAYER_COUNT: usize = 2;
+pub const GBUF_NORMAL_FB_LAYER_COUNT: usize = 1;
+// Texture slots (eevee_defines.hh).
+pub const GBUF_CLOSURE_TEX_SLOT: u32 = 17;
+pub const GBUF_NORMAL_TEX_SLOT: u32 = 18;
+pub const GBUF_HEADER_TEX_SLOT: u32 = 19;
+// Optional-layer image slots.
+pub const GBUF_CLOSURE_IMG_SLOT: u32 = 3;
+pub const GBUF_NORMAL_IMG_SLOT: u32 = 4;
+pub const GBUF_HEADER_IMG_SLOT: u32 = 5;
+// Deferred radiance accumulation format tag (UINT_32, rgb9e5
+// payload); direct radiance has one layer per closure bin.
+pub const DEFERRED_RADIANCE_FORMAT: &'static str = "UINT_32";
+pub const CLOSURE_WEIGHT_CUTOFF: f32 = 1e-5;
+pub const BSDF_ROUGHNESS_THRESHOLD: f32 = 2e-2;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TexFormat {
+    Uint32,
+    Unorm1010102,
+    Unorm1616,
+}
+
+pub const HEADER_FORMAT: TexFormat = TexFormat::Uint32;
+pub const CLOSURE_FORMAT: TexFormat = TexFormat::Unorm1010102;
+pub const NORMAL_FORMAT: TexFormat = TexFormat::Unorm1616;
+
+// eClosureBits (eevee_material.hh). Bits 5..7 are unused
+// upstream; transmission is the union SSS|refraction|
+// translucent, not a bit of its own.
+pub const CLOSURE_NONE: u32 = 0;
+pub const CLOSURE_DIFFUSE: u32 = 1 << 0;
+pub const CLOSURE_SSS: u32 = 1 << 1;
+pub const CLOSURE_REFLECTION: u32 = 1 << 2;
+pub const CLOSURE_REFRACTION: u32 = 1 << 3;
+pub const CLOSURE_TRANSLUCENT: u32 = 1 << 4;
+pub const CLOSURE_TRANSPARENCY: u32 = 1 << 8;
+pub const CLOSURE_EMISSION: u32 = 1 << 9;
+pub const CLOSURE_HOLDOUT: u32 = 1 << 10;
+pub const CLOSURE_VOLUME: u32 = 1 << 11;
+pub const CLOSURE_AMBIENT_OCCLUSION: u32 = 1 << 12;
+pub const CLOSURE_SHADER_TO_RGBA: u32 = 1 << 13;
+pub const CLOSURE_CLEARCOAT: u32 = 1 << 14;
+pub const CLOSURE_TRANSMISSION: u32 =
+    CLOSURE_SSS | CLOSURE_REFRACTION | CLOSURE_TRANSLUCENT;
+
+pub fn count_bits(mut v: u32) -> u32 {
+    let mut n = 0u32;
+    while v != 0 {
+        n += v & 1;
+        v >>= 1;
+    }
+    n
+}
+
+/// to_gbuffer_bin_count: diffuse/SSS/refraction/translucent
+/// share bin slot 0, reflection takes slot 1, clearcoat
+/// slot 2 -- except diffuse+translucent without clearcoat,
+/// where diffuse moves to slot 2 so both survive without
+/// stochastic closure picking. Result is in 0..=3.
+pub fn to_gbuffer_bin_count(closure_bits: u32) -> usize {
+    let mut slots = 0u32;
+    if closure_bits & CLOSURE_DIFFUSE != 0 {
+        if closure_bits & CLOSURE_TRANSLUCENT != 0
+            && closure_bits & CLOSURE_CLEARCOAT == 0
+        {
+            slots |= 1 << 2;
+        } else {
+            slots |= 1 << 0;
+        }
+    }
+    if closure_bits & CLOSURE_SSS != 0 {
+        slots |= 1 << 0;
+    }
+    if closure_bits & CLOSURE_REFRACTION != 0 {
+        slots |= 1 << 0;
+    }
+    if closure_bits & CLOSURE_TRANSLUCENT != 0 {
+        slots |= 1 << 0;
+    }
+    if closure_bits & CLOSURE_REFLECTION != 0 {
+        slots |= 1 << 1;
+    }
+    if closure_bits & CLOSURE_CLEARCOAT != 0 {
+        slots |= 1 << 2;
+    }
+    count_bits(slots) as usize
+}
+
+/// DeferredLayerBase layer counts. Header always gets a
+/// second layer for the object ID (SSS / light linking /
+/// shadow offset need it and are not in the closure bits).
+pub fn header_layer_count() -> usize {
+    2
+}
+
+/// Two closure layers per bin: data0 block then data1 block
+/// (interleaved packing, see closure_data_index).
+pub fn closure_layer_count(closure_bits: u32) -> usize {
+    2 * to_gbuffer_bin_count(closure_bits)
+}
+
+/// One normal (tangent space) layer per bin, plus one
+/// additional-info layer when any transmission closure is
+/// present (thickness lives at the end of the normal stack).
+pub fn normal_layer_count(closure_bits: u32) -> usize {
+    to_gbuffer_bin_count(closure_bits)
+        + count_bits(closure_bits & CLOSURE_TRANSMISSION) as usize
+}
+
+/// Allocation counts are clamped up to the framebuffer layer
+/// counts so FB attachments are always valid; optional
+/// layers exist only above that floor.
+pub fn acquire_counts(
+    header: usize,
+    closure: usize,
+    normal: usize,
+) -> (usize, usize, usize) {
+    (
+        header.max(GBUF_HEADER_FB_LAYER_COUNT),
+        closure.max(GBUF_CLOSURE_FB_LAYER_COUNT),
+        normal.max(GBUF_NORMAL_FB_LAYER_COUNT),
+    )
+}
+
+pub fn has_optional_layers(count: usize, fb_count: usize) -> bool {
+    count > fb_count
+}
+
+// GBufferMode: 4 bits per bin in the header, so values must
+// stay < 16. Bit 3 is the transmission mark, leaving 3 bits
+// of BSDF identity; grayscale (colorless) variants save the
+// data1 layer by packing roughness/IOR into data0.
+pub const GBUF_NONE: u32 = 0;
+pub const GBUF_DIFFUSE: u32 = 1;
+pub const GBUF_REFLECTION: u32 = 2;
+pub const GBUF_REFLECTION_COLORLESS: u32 = 3;
+pub const GBUF_UNLIT: u32 = 4;
+pub const GBUF_OREN_NAYAR: u32 = 5;
+pub const GBUF_SHEEN: u32 = 6;
+pub const GBUF_TRANSMISSION_BIT: u32 = 1 << 3;
+pub const GBUF_REFRACTION: u32 = GBUF_TRANSMISSION_BIT;
+pub const GBUF_REFRACTION_COLORLESS: u32 = 1 | GBUF_TRANSMISSION_BIT;
+pub const GBUF_TRANSLUCENT: u32 = 2 | GBUF_TRANSMISSION_BIT;
+pub const GBUF_SUBSURFACE: u32 = 3 | GBUF_TRANSMISSION_BIT;
+pub const GBUF_THIN_REFRACTION: u32 = 4 | GBUF_TRANSMISSION_BIT;
+pub const GBUF_THIN_REFRACTION_COLORLESS: u32 =
+    5 | GBUF_TRANSMISSION_BIT;
+
+pub fn mode_is_transmission(mode: u32) -> bool {
+    mode & GBUF_TRANSMISSION_BIT != 0 && mode != GBUF_NONE
+}
+
+/// ClosurePacking::use_data1: colored reflection/refraction,
+/// thin refraction, SSS (radii), Oren-Nayar and sheen
+/// (roughness) need the second data layer; diffuse,
+/// translucent, unlit and the colorless variants do not.
+pub fn mode_use_data1(mode: u32) -> bool {
+    mode == GBUF_REFLECTION
+        || mode == GBUF_REFRACTION
+        || mode == GBUF_THIN_REFRACTION
+        || mode == GBUF_SUBSURFACE
+        || mode == GBUF_OREN_NAYAR
+        || mode == GBUF_SHEEN
+}
+
+pub fn color_is_grayscale(c: [f32; 3]) -> bool {
+    c[0] == c[1] && c[1] == c[2]
+}
+
+/// closure_type_to_mode keyed by closure bit + grayscale.
+/// Unknown / non-lit bits map to GBUF_NONE loudly by value
+/// (emission/holdout never enter the GBuffer as closures).
+pub fn closure_bit_to_mode(bit: u32, is_grayscale: bool) -> u32 {
+    match bit {
+        CLOSURE_DIFFUSE => GBUF_DIFFUSE,
+        CLOSURE_SSS => GBUF_SUBSURFACE,
+        CLOSURE_REFLECTION => {
+            if is_grayscale {
+                GBUF_REFLECTION_COLORLESS
+            } else {
+                GBUF_REFLECTION
+            }
+        }
+        CLOSURE_REFRACTION => {
+            if is_grayscale {
+                GBUF_REFRACTION_COLORLESS
+            } else {
+                GBUF_REFRACTION
+            }
+        }
+        CLOSURE_TRANSLUCENT => GBUF_TRANSLUCENT,
+        _ => GBUF_NONE,
+    }
+}
+
+// UsedLayerFlag (write side): data0/data1 of layer 0 and
+// normal 0 are always written; the rest is opt-in so
+// bandwidth is only spent on layers a pixel really uses.
+pub const USED_CLOSURE_DATA_2: u32 = 1 << 0;
+pub const USED_CLOSURE_DATA_3: u32 = 1 << 1;
+pub const USED_CLOSURE_DATA_4: u32 = 1 << 2;
+pub const USED_CLOSURE_DATA_5: u32 = 1 << 3;
+pub const USED_NORMAL_DATA_1: u32 = 1 << 4;
+pub const USED_NORMAL_DATA_2: u32 = 1 << 5;
+pub const USED_ADDITIONAL_DATA: u32 = 1 << 6;
+pub const USED_OBJECT_ID: u32 = 1 << 7;
+
+/// Interleaved closure storage index: all data0 layers first
+/// (0..closure_len), then all data1 layers offset by
+/// closure_len. Read side: data1 = fetch(layer+closure_len).
+pub fn closure_data_index(
+    layer: usize,
+    closure_len: usize,
+    second: bool,
+) -> usize {
+    if second {
+        layer + closure_len
+    } else {
+        layer
+    }
+}
+
+/// Bit-packed per-pixel header.
+/// bits 0..11   closure mode of bins 0,1,2 (4 bits each)
+/// bits 12..15  tangent-space id of layers 1,2 (2 bits each;
+///              layer 0 is implicitly normal 0)
+/// bits 20..25  quantized geometric normal (sign bits)
+/// bit  31      second header layer holds object IDs
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Header {
+    pub raw: u32,
+}
+
+impl Header {
+    pub fn zero() -> Header {
+        Header { raw: 0 }
+    }
+    pub fn from_data(data: u32) -> Header {
+        Header { raw: data }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.raw == 0
+    }
+    /// ORs the mode in, exactly like upstream closure_set:
+    /// callers start from a cleared header.
+    pub fn closure_set(&mut self, bin: usize, mode: u32) {
+        self.raw |= (mode & 15) << (4 * bin as u32);
+    }
+    pub fn closure(&self, bin: usize) -> u32 {
+        (self.raw >> (4 * bin as u32)) & 15
+    }
+    pub fn bin_types(&self) -> [u32; 3] {
+        [self.closure(0), self.closure(1), self.closure(2)]
+    }
+    pub fn use_object_id(&self) -> bool {
+        self.raw & (1u32 << 31) != 0
+    }
+    pub fn use_object_id_set(&mut self, value: bool) {
+        if value {
+            self.raw |= 1u32 << 31;
+        } else {
+            self.raw &= !(1u32 << 31);
+        }
+    }
+    /// Layer 0 is never encoded (always normal 0); layers
+    /// 1..2 store a 2-bit normal id, 0 meaning "reuse an
+    /// earlier tangent space".
+    pub fn tangent_space_id_set(&mut self, layer: usize, normal_id: u32) {
+        if layer == 0 {
+            return;
+        }
+        self.raw |= (normal_id & 3) << (10 + 2 * layer as u32);
+    }
+    pub fn tangent_space_id(&self, layer: usize) -> u32 {
+        if layer == 0 {
+            return 0;
+        }
+        (self.raw >> (10 + 2 * layer as u32)) & 3
+    }
+    pub fn geometry_normal_set(&mut self, ng: [f32; 3], n: [f32; 3]) {
+        self.raw |= geometry_normal_pack(ng, n);
+    }
+    pub fn geometry_normal(&self, surface_n: [f32; 3]) -> [f32; 3] {
+        geometry_normal_unpack(self.raw, surface_n)
+    }
+    /// Modes in layer (compacted) order: empty bins sink to
+    /// the end, preserving bin order otherwise.
+    pub fn bin_types_per_layer(&self) -> [u32; 3] {
+        let m = self.bin_types();
+        let mut out = [GBUF_NONE; 3];
+        let mut w = 0usize;
+        for i in 0..3 {
+            if m[i] != GBUF_NONE {
+                out[w] = m[i];
+                w += 1;
+            }
+        }
+        out
+    }
+    /// Bin index behind each layer slot; trailing slots keep
+    /// the leftover bin ids (combine only reads < closure_len).
+    pub fn bin_index_per_layer(&self) -> [usize; 3] {
+        let m = self.bin_types();
+        let mut out = [0usize; 3];
+        let mut w = 0usize;
+        for i in 0..3 {
+            if m[i] != GBUF_NONE {
+                out[w] = i;
+                w += 1;
+            }
+        }
+        for i in 0..3 {
+            if m[i] == GBUF_NONE {
+                out[w] = i;
+                w += 1;
+            }
+        }
+        out
+    }
+    pub fn closure_len(&self) -> usize {
+        let m = self.bin_types();
+        let mut n = 0usize;
+        for i in 0..3 {
+            if m[i] != GBUF_NONE {
+                n += 1;
+            }
+        }
+        n
+    }
+    pub fn normal_len(&self) -> usize {
+        if self.raw == 0 {
+            return 0;
+        }
+        let mut n = 1usize;
+        if (self.raw >> 12) & 3 != 0 {
+            n += 1;
+        }
+        if (self.raw >> 14) & 3 != 0 {
+            n += 1;
+        }
+        n
+    }
+    pub fn has_transmission(&self) -> bool {
+        let m = self.bin_types();
+        mode_is_transmission(m[0])
+            || mode_is_transmission(m[1])
+            || mode_is_transmission(m[2])
+    }
+    /// Only transmission closures carry thickness in the
+    /// additional-info layer (upstream: same test for now).
+    pub fn has_additional_data(&self) -> bool {
+        self.has_transmission()
+    }
+    /// Layer slot of a bin; undefined upstream if the bin is
+    /// empty, here it returns the count of filled bins before
+    /// it, which is still the compaction position.
+    pub fn bin_to_layer(&self, bin: usize) -> usize {
+        let m = self.bin_types();
+        let mut n = 0usize;
+        let mut i = 0usize;
+        while i < bin && i < 3 {
+            if m[i] != GBUF_NONE {
+                n += 1;
+            }
+            i += 1;
+        }
+        n
+    }
+}
+
+// Stencil bits (DeferredLayerBase::StencilBits): bits 0..1
+// hold closure count 0..3, bit 2 transmission -- both set
+// per pixel by the tile-classify pass from the header; bit 3
+// is set per material (thickness-from-shadow amend).
+pub const STENCIL_CLOSURE_COUNT_0: u32 = 1 << 0;
+pub const STENCIL_CLOSURE_COUNT_1: u32 = 1 << 1;
+pub const STENCIL_TRANSMISSION: u32 = 1 << 2;
+pub const STENCIL_HEADER_BITS: u32 =
+    STENCIL_CLOSURE_COUNT_0 | STENCIL_CLOSURE_COUNT_1 | STENCIL_TRANSMISSION;
+pub const STENCIL_THICKNESS_FROM_SHADOW: u32 = 1 << 3;
+
+pub fn stencil_from_header(h: Header) -> u32 {
+    let mut s = (h.closure_len() as u32) & 3;
+    if h.has_transmission() {
+        s |= STENCIL_TRANSMISSION;
+    }
+    s
+}
+
+// ---- Packing helpers (eevee_gbuffer_types.bsl.hh) ----
+
+fn normalize3(v: [f32; 3]) -> [f32; 3] {
+    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if l > 0.0 {
+        [v[0] / l, v[1] / l, v[2] / l]
+    } else {
+        v
+    }
+}
+
+/// Octahedral normal packing to [0..1]^2 (UNORM_16_16).
+pub fn normal_pack(n: [f32; 3]) -> [f32; 2] {
+    let manhattan = n[0].abs() + n[1].abs() + n[2].abs();
+    if manhattan == 0.0 {
+        return [0.5, 0.5];
+    }
+    let mut x = n[0] / manhattan;
+    let mut y = n[1] / manhattan;
+    let z = n[2] / manhattan;
+    if z < 0.0 {
+        let fx = (1.0 - y.abs()) * if x >= 0.0 { 1.0 } else { -1.0 };
+        let fy = (1.0 - x.abs()) * if y >= 0.0 { 1.0 } else { -1.0 };
+        x = fx;
+        y = fy;
+    }
+    [x * 0.5 + 0.5, y * 0.5 + 0.5]
+}
+
+pub fn normal_unpack(p: [f32; 2]) -> [f32; 3] {
+    let x = p[0] * 2.0 - 1.0;
+    let y = p[1] * 2.0 - 1.0;
+    let mut v = [x, y, 1.0 - x.abs() - y.abs()];
+    let t = (-v[2]).max(0.0);
+    v[0] += if v[0] >= 0.0 { -t } else { t };
+    v[1] += if v[1] >= 0.0 { -t } else { t };
+    normalize3(v)
+}
+
+// IOR packing keeps 1.0 exactly stable across 10-bit
+// quantization: 512/1023 is the fixed point, below it linear
+// in IOR, above it linear in 1/IOR.
+pub const CLOSURE_10BIT_UNIT: f32 = 1.0 / 1023.0;
+pub const IOR_PACKED_LT_1_SCALE: f32 = 511.0 * CLOSURE_10BIT_UNIT;
+pub const IOR_PACKED_EQ_1: f32 = 512.0 * CLOSURE_10BIT_UNIT;
+pub const IOR_PACKED_GT_1_BIAS: f32 = 510.0 * CLOSURE_10BIT_UNIT;
+
+pub fn ior_pack(ior: f32) -> f32 {
+    if ior == 1.0 {
+        IOR_PACKED_EQ_1
+    } else if ior > 1.0 {
+        1.0 - IOR_PACKED_GT_1_BIAS / ior
+    } else {
+        IOR_PACKED_LT_1_SCALE * ior
+    }
+}
+
+pub fn ior_unpack(packed: f32) -> f32 {
+    if packed == IOR_PACKED_EQ_1 {
+        1.0
+    } else if packed > IOR_PACKED_EQ_1 {
+        IOR_PACKED_GT_1_BIAS / (1.0 - packed)
+    } else {
+        packed / IOR_PACKED_LT_1_SCALE
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ThicknessMode {
+    Sphere,
+    Slab,
+}
+
+/// Thickness: [0..inf) remapped to [0..1/2] by v/(1+2v);
+/// slab mode mirrors into [1/2..1] so the sign of the mode
+/// rides in which half the packed value lands. 0 stays 0.
+pub fn thickness_pack(value: f32, mode: ThicknessMode) -> f32 {
+    let p = value / (1.0 + 2.0 * value);
+    match mode {
+        ThicknessMode::Sphere => p,
+        ThicknessMode::Slab => 1.0 - p,
+    }
+}
+
+pub fn thickness_unpack(packed: f32) -> (f32, ThicknessMode) {
+    let p = if packed > 0.5 { 1.0 - packed } else { packed };
+    let v = p / (1.0 - 2.0 * p);
+    if packed > 0.5 {
+        (v, ThicknessMode::Slab)
+    } else {
+        (v, ThicknessMode::Sphere)
+    }
+}
+
+/// Closure color with a 2-bit shared exponent in alpha:
+/// range [0..8], degradation expected above 1, clamp above 8
+/// happens at texture write.
+pub fn closure_color_pack(c: [f32; 3]) -> [f32; 4] {
+    let m = c[0].max(c[1].max(c[2]));
+    let exponent = if m > 1.0 {
+        if m > 2.0 {
+            if m > 4.0 { 3.0 } else { 2.0 }
+        } else {
+            1.0
+        }
+    } else {
+        0.0
+    };
+    let scale = (2.0f32).powf(exponent);
+    [c[0] / scale, c[1] / scale, c[2] / scale, exponent / 3.0]
+}
+
+pub fn closure_color_unpack(p: [f32; 4]) -> [f32; 3] {
+    let scale = (2.0f32).powf(p[3] * 3.0);
+    [p[0] * scale, p[1] * scale, p[2] * scale]
+}
+
+/// SSS radii reuse the IOR curve per channel under the same
+/// shared-exponent color packing.
+pub fn sss_radii_pack(radii: [f32; 3]) -> [f32; 4] {
+    closure_color_pack([
+        ior_pack(radii[0]),
+        ior_pack(radii[1]),
+        ior_pack(radii[2]),
+    ])
+}
+
+pub fn sss_radii_unpack(p: [f32; 4]) -> [f32; 3] {
+    let c = closure_color_unpack(p);
+    [ior_unpack(c[0]), ior_unpack(c[1]), ior_unpack(c[2])]
+}
+
+/// Object ID in a half float: exact only up to 1024
+/// (upstream TODO, kept as the documented limit).
+pub fn object_id_f16_pack(id: u32) -> f32 {
+    id as f32
+}
+pub fn object_id_f16_unpack(packed: f32) -> u32 {
+    packed as u32
+}
+
+/// Geometric normal quantized to 6 sign bits at header bits
+/// 20..25, or 0 when the shading normal is already closer
+/// than the quantization error (then unpack returns N).
+pub fn geometry_normal_pack(ng: [f32; 3], n: [f32; 3]) -> u32 {
+    let q = normalize3([
+        (1.360 * ng[0]).round(),
+        (1.360 * ng[1]).round(),
+        (1.360 * ng[2]).round(),
+    ]);
+    let dot_n_ng = n[0] * ng[0] + n[1] * ng[1] + n[2] * ng[2];
+    let dot_ng_q = ng[0] * q[0] + ng[1] * q[1] + ng[2] * q[2];
+    if dot_n_ng > dot_ng_q {
+        return 0;
+    }
+    let mut data = 0u32;
+    for i in 0..3 {
+        if q[i] > 0.0 {
+            data |= 1u32 << i;
+        }
+        if q[i] < 0.0 {
+            data |= 1u32 << (3 + i);
+        }
+    }
+    data << 20
+}
+
+pub fn geometry_normal_unpack(data: u32, n: [f32; 3]) -> [f32; 3] {
+    if data & (63u32 << 20) == 0 {
+        return n;
+    }
+    let mut v = [0.0f32; 3];
+    for i in 0..3 {
+        let pos = ((data >> (20 + i)) & 1) as f32;
+        let neg = ((data >> (23 + i)) & 1) as f32;
+        v[i] = pos - neg;
+    }
+    normalize3(v)
+}

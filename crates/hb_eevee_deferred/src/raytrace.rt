@@ -1,0 +1,295 @@
+// Screen-space raytrace semantics, learned from Blender
+// Eevee eevee_raytrace.hh/.cc, eevee_raytrace_shared.hh
+// (RayTraceData, ScreenThicknessParameters) and
+// eevee_defines.hh RAYTRACE_* (GPL-2.0-or-later, Blender
+// Authors; reimplemented). This is NOT path tracing: rays
+// march the HiZ depth pyramid of the current layer (front)
+// and, for transmission, the previous layer (back), sample
+// already-combined screen radiance on hit, and fall back
+// to light probes on miss. Results are per closure bin
+// (3 denoise buffers), denoised spatial -> temporal ->
+// bilateral, and become the indirect radiance combine
+// multiplies by closure color.
+
+pub const RAYTRACE_GROUP_SIZE: usize = 8;
+pub const RAYTRACE_RADIANCE_FORMAT: &'static str = "UFLOAT_11_11_10";
+pub const RAYTRACE_RAYDATA_FORMAT: &'static str = "UINT_16_16_16_16";
+pub const RAYTRACE_RAYTIME_FORMAT: &'static str = "SFLOAT_32";
+pub const RAYTRACE_VARIANCE_FORMAT: &'static str = "SFLOAT_16";
+pub const RAYTRACE_TILEMASK_FORMAT: &'static str = "UINT_8";
+pub const RAYTRACE_BUF_SLOT: u32 = 3;
+pub const CLOSURE_BUFFER_COUNT: usize = 3;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TracingMethod {
+    /// Probe fallback only (no screen marching).
+    Probe,
+    /// Screen-space HiZ marching (+ planar probe hits first
+    /// when planar probes are enabled).
+    Screen,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RaytraceOptions {
+    pub method: TracingMethod,
+    /// trace_max_roughness: above it closures are masked
+    /// out of tracing; < 1.0 also enables the fast-GI scan.
+    pub trace_max_roughness: f32,
+    pub screen_trace_quality: f32,
+    pub screen_trace_thickness: f32,
+    pub resolution_scale: usize,
+    pub use_denoise: bool,
+    pub denoise_spatial: bool,
+    pub denoise_temporal: bool,
+    pub denoise_bilateral: bool,
+    pub use_backface_hit: bool,
+    pub backface_radiance_scale: f32,
+    pub planar_probes_enabled: bool,
+}
+
+impl RaytraceOptions {
+    pub fn defaults() -> RaytraceOptions {
+        RaytraceOptions {
+            method: TracingMethod::Screen,
+            trace_max_roughness: 1.0,
+            screen_trace_quality: 0.5,
+            screen_trace_thickness: 0.2,
+            resolution_scale: 1,
+            use_denoise: true,
+            denoise_spatial: true,
+            denoise_temporal: true,
+            denoise_bilateral: true,
+            use_backface_hit: false,
+            backface_radiance_scale: 0.0,
+            planar_probes_enabled: false,
+        }
+    }
+    /// use_fast_gi: only when some roughness range is left
+    /// untraced does the fast-GI scan fill it.
+    pub fn use_fast_gi(&self, raytracing_enabled: bool) -> bool {
+        raytracing_enabled && self.trace_max_roughness < 1.0
+    }
+    /// Denoise stages are a chain: temporal requires
+    /// spatial, bilateral requires temporal, all require
+    /// denoise enabled. Spatial always runs regardless (it
+    /// is also the resolve to one ray per pixel).
+    pub fn spatial_denoise(&self) -> bool {
+        self.denoise_spatial && self.use_denoise
+    }
+    pub fn temporal_denoise(&self) -> bool {
+        self.denoise_temporal && self.spatial_denoise()
+    }
+    pub fn bilateral_denoise(&self) -> bool {
+        self.denoise_bilateral && self.temporal_denoise()
+    }
+    pub fn skip_denoise(&self) -> bool {
+        !self.spatial_denoise()
+    }
+}
+
+/// data.quality: step growth factor, 1 at quality 0 down
+/// to 0.05 at quality 1 (smaller = finer steps).
+pub fn quality_factor(screen_trace_quality: f32) -> f32 {
+    1.0 - 0.95 * screen_trace_quality
+}
+
+/// Roughness mask: fade band of 0.2 above trace_max_roughness.
+/// mask(roughness) = saturate(scale*roughness - bias) with
+/// scale = 1/0.2, bias = scale*start stored in UBO as
+/// roughness_mask_scale / roughness_mask_bias. It is the
+/// untraced fraction: 0 at/below trace_max_roughness (fully
+/// raytraced), 1 from +0.2 above it (tile classify skips
+/// tracing, fast GI mix factor takes over fully).
+pub fn roughness_mask_params(trace_max_roughness: f32) -> (f32, f32) {
+    let scale = 1.0 / 0.2;
+    (scale, scale * trace_max_roughness)
+}
+
+pub fn roughness_mask(roughness: f32, trace_max_roughness: f32) -> f32 {
+    let (scale, bias) = roughness_mask_params(trace_max_roughness);
+    (scale * roughness - bias).clamp(0.0, 1.0)
+}
+
+/// resolution_scale is clamped to a power of two >= 1
+/// (power_of_2_max_i: largest power of two <= value).
+pub fn trace_pixel_scale(resolution_scale: usize) -> usize {
+    let mut p = 1usize;
+    while p * 2 <= resolution_scale {
+        p *= 2;
+    }
+    p
+}
+
+pub fn tracing_extent(extent: [usize; 2], scale: usize) -> [usize; 2] {
+    [
+        crate::hiz::ceil_div(extent[0], scale),
+        crate::hiz::ceil_div(extent[1], scale),
+    ]
+}
+
+/// Backface hits: when disabled a backface hit is a miss
+/// (probe fallback); when enabled its radiance is scaled.
+pub fn backface_hit_scale(opts: &RaytraceOptions) -> f32 {
+    if opts.use_backface_hit {
+        opts.backface_radiance_scale
+    } else {
+        0.0
+    }
+}
+
+/// trace_refraction is exactly "there is radiance behind":
+/// first layer / no feedback texture means refractive
+/// closures bypass screen tracing.
+pub fn trace_refraction(has_radiance_behind: bool) -> bool {
+    has_radiance_behind
+}
+
+/// ScreenThicknessParameters: converts a view-space pixel
+/// footprint into depth-buffer (NDC) thickness so HiZ hits
+/// accept a slab behind the depth surface instead of an
+/// infinitely thin shell. winmat entries are column-major
+/// [col][row] as upstream float4x4 indexing.
+#[derive(Clone, Copy, Debug)]
+pub struct ScreenThickness {
+    pub thickness_ndc_scale: f32,
+    pub thickness_ndc_bias: f32,
+    pub thickness_vs_scale: f32,
+    pub thickness_vs_bias: f32,
+}
+
+impl ScreenThickness {
+    pub fn build(
+        winmat_3_3: f32,
+        winmat_3_2: f32,
+        winmat_2_2: f32,
+        avg_pixel_radius_unit: f32,
+        min_pixel_thickness: f32,
+        min_constant_thickness: f32,
+    ) -> ScreenThickness {
+        let radius = avg_pixel_radius_unit * min_pixel_thickness;
+        if winmat_3_3 == 0.0 {
+            // Perspective: footprint grows with distance.
+            ScreenThickness {
+                thickness_vs_scale: radius,
+                thickness_vs_bias: -min_constant_thickness,
+                thickness_ndc_scale: winmat_3_2 * 0.5,
+                thickness_ndc_bias: 0.0,
+            }
+        } else {
+            // Orthographic: fixed footprint.
+            ScreenThickness {
+                thickness_vs_scale: 0.0,
+                thickness_vs_bias: 1.0,
+                thickness_ndc_scale: 0.0,
+                thickness_ndc_bias: -(radius + min_constant_thickness)
+                    * winmat_2_2
+                    * 0.5,
+            }
+        }
+    }
+    pub fn pixel_depth_thickness_at(&self, vs_z: f32) -> f32 {
+        let vs_thickness =
+            vs_z * self.thickness_vs_scale + self.thickness_vs_bias;
+        let ndc_thickness =
+            vs_thickness / (vs_z * (vs_z + vs_thickness));
+        ndc_thickness * self.thickness_ndc_scale + self.thickness_ndc_bias
+    }
+}
+
+/// Ordered passes of RayTraceModule::render + trace(i).
+/// Tile classify runs once for all closures; each of the 3
+/// closure bins then traces independently (inactive bins
+/// get a 1x1 dummy and release history); fast GI runs after
+/// all closures and overwrites their indirect buffers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RayStep {
+    TileClassify,
+    TileCompact,
+    RayGenerate,
+    TracePlanar,
+    TraceScreen,
+    TraceFallback,
+    DenoiseSpatial,
+    DenoiseTemporal,
+    DenoiseBilateral,
+    FastGiSchedule,
+    FastGiSetup,
+    FastGiScan,
+    FastGiDenoise,
+    FastGiResolve,
+}
+
+pub fn closure_trace_steps(opts: &RaytraceOptions) -> Vec<RayStep> {
+    let mut steps: Vec<RayStep> = Vec::new();
+    steps.push(RayStep::TileCompact);
+    steps.push(RayStep::RayGenerate);
+    match opts.method {
+        TracingMethod::Screen => {
+            if opts.planar_probes_enabled {
+                steps.push(RayStep::TracePlanar);
+            }
+            steps.push(RayStep::TraceScreen);
+        }
+        TracingMethod::Probe => {
+            steps.push(RayStep::TraceFallback);
+        }
+    }
+    // Spatial denoise/resolve is unconditional.
+    steps.push(RayStep::DenoiseSpatial);
+    if opts.temporal_denoise() {
+        steps.push(RayStep::DenoiseTemporal);
+    }
+    if opts.bilateral_denoise() {
+        steps.push(RayStep::DenoiseBilateral);
+    }
+    steps
+}
+
+pub fn raytrace_steps(
+    opts: &RaytraceOptions,
+    has_active_closure: bool,
+    raytracing_enabled: bool,
+) -> Vec<RayStep> {
+    let mut steps: Vec<RayStep> = Vec::new();
+    if has_active_closure {
+        steps.push(RayStep::TileClassify);
+    }
+    for _ in 0..CLOSURE_BUFFER_COUNT {
+        let inner = closure_trace_steps(opts);
+        for s in inner {
+            steps.push(s);
+        }
+    }
+    if has_active_closure && opts.use_fast_gi(raytracing_enabled) {
+        steps.push(RayStep::FastGiSchedule);
+        steps.push(RayStep::FastGiSetup);
+        steps.push(RayStep::FastGiScan);
+        steps.push(RayStep::FastGiDenoise);
+        steps.push(RayStep::FastGiResolve);
+    }
+    steps
+}
+
+/// History validity: only a frame that actually ran
+/// temporal denoise may be reprojected next frame; a
+/// resolution change clears the tilemask history.
+#[derive(Clone, Copy, Debug)]
+pub struct DenoiseHistory {
+    pub valid_history: bool,
+    pub extent: [usize; 2],
+}
+
+impl DenoiseHistory {
+    pub fn new() -> DenoiseHistory {
+        DenoiseHistory { valid_history: false, extent: [0, 0] }
+    }
+    /// Returns true when history must be cleared.
+    pub fn begin_frame(&mut self, extent: [usize; 2]) -> bool {
+        let clear = extent != self.extent || !self.valid_history;
+        self.extent = extent;
+        clear
+    }
+    pub fn end_frame(&mut self, temporal_ran: bool) {
+        self.valid_history = temporal_ran;
+    }
+}

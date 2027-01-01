@@ -1,0 +1,312 @@
+// Opaque / refraction deferred layers and their render
+// order, learned from Blender Eevee eevee_pipeline.hh/.cc
+// (DeferredLayerBase, DeferredLayer, DeferredPipeline;
+// GPL-2.0-or-later, Blender Authors; reimplemented).
+//
+// There are exactly two deferred layers (plus a separate
+// volumetric layer outside this crate): opaque first, then
+// refraction. A material joins the refraction layer iff its
+// blend flag carries screen-space refraction; everything
+// else is opaque. Each layer reuses the single per-view
+// GBuffer, so layers render strictly sequentially and the
+// refraction layer reads the opaque layer's combined
+// radiance + HiZ as "radiance behind" through the feedback
+// texture. An empty layer (closure_count == 0) is skipped
+// and passes the feedback texture through untouched.
+
+use crate::gbuffer;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LayerKind {
+    Opaque,
+    Refraction,
+}
+
+/// MA_BL_SS_REFRACTION routing for prepass and material.
+pub fn route_layer(ss_refraction: bool) -> LayerKind {
+    if ss_refraction {
+        LayerKind::Refraction
+    } else {
+        LayerKind::Opaque
+    }
+}
+
+/// One deferred layer's synced state: the closure bits of
+/// every material in it and the widest material closure
+/// count (capped at 3 bins when passes are built).
+#[derive(Clone, Copy, Debug)]
+pub struct LayerSync {
+    pub kind: LayerKind,
+    pub closure_bits: u32,
+    pub closure_count: usize,
+    pub is_probe: bool,
+}
+
+impl LayerSync {
+    pub fn new(kind: LayerKind) -> LayerSync {
+        LayerSync {
+            kind,
+            closure_bits: gbuffer::CLOSURE_NONE,
+            closure_count: 0,
+            is_probe: false,
+        }
+    }
+    /// material_add: a material with no active closure is
+    /// forced to emission so the whole layer is not disabled
+    /// by accident (upstream #126459).
+    pub fn material_add(&mut self, mut bits: u32) {
+        if bits == gbuffer::CLOSURE_NONE {
+            bits |= gbuffer::CLOSURE_EMISSION;
+        }
+        self.closure_bits |= bits;
+        let n = gbuffer::count_bits(bits) as usize;
+        if n > self.closure_count {
+            self.closure_count = n;
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.closure_count == 0
+    }
+    pub fn has_transmission(&self) -> bool {
+        self.closure_bits & gbuffer::CLOSURE_TRANSMISSION != 0
+            || (self.closure_bits & gbuffer::CLOSURE_TRANSPARENCY != 0
+                && self.closure_bits & gbuffer::CLOSURE_SHADER_TO_RGBA != 0)
+    }
+    pub fn header_layer_count(&self) -> usize {
+        gbuffer::header_layer_count()
+    }
+    pub fn closure_layer_count(&self) -> usize {
+        gbuffer::closure_layer_count(self.closure_bits)
+    }
+    pub fn normal_layer_count(&self) -> usize {
+        gbuffer::normal_layer_count(self.closure_bits)
+    }
+}
+
+/// Decisions DeferredLayer::end_sync makes from the layer's
+/// position in the two-layer chain. These gate whole passes,
+/// so they are computed once at sync, not per frame.
+#[derive(Clone, Copy, Debug)]
+pub struct LayerPlan {
+    pub use_raytracing: bool,
+    pub use_split_radiance: bool,
+    pub use_screen_transmission: bool,
+    pub use_screen_reflection: bool,
+    pub use_feedback_output: bool,
+}
+
+/// Inputs that are not the layer's own closure bits:
+/// raytracing enabled globally, split-radiance forced by
+/// render passes / clamp settings (do_split_direct_indirect_
+/// radiance), and whether clamp/scale would modify radiance
+/// in combine (do_modify_radiance).
+#[derive(Clone, Copy, Debug)]
+pub struct PipelineToggles {
+    pub raytracing_enabled: bool,
+    pub split_radiance_forced: bool,
+    pub modify_radiance: bool,
+}
+
+pub fn layer_plan(
+    layer: &LayerSync,
+    is_first_pass: bool,
+    is_last_pass: bool,
+    next_layer_has_transmission: bool,
+    toggles: PipelineToggles,
+) -> LayerPlan {
+    let has_any_closure = layer.closure_bits != 0;
+    // Feedback is needed when the next layer refracts what
+    // this layer produced.
+    let is_layer_refracted = next_layer_has_transmission && has_any_closure;
+    let has_transmit = layer.closure_bits
+        & (gbuffer::CLOSURE_REFRACTION | gbuffer::CLOSURE_TRANSLUCENT)
+        != 0;
+    let has_reflect = layer.closure_bits
+        & (gbuffer::CLOSURE_REFLECTION | gbuffer::CLOSURE_DIFFUSE)
+        != 0;
+    let has_transparent_shader_to_rgba =
+        layer.closure_bits & gbuffer::CLOSURE_TRANSPARENCY != 0
+            && layer.closure_bits & gbuffer::CLOSURE_SHADER_TO_RGBA != 0;
+    let use_raytracing =
+        (has_transmit || has_reflect) && toggles.raytracing_enabled;
+    // Split direct/indirect must match what light eval
+    // writes: raytracing writes indirect, else probes do.
+    let use_split_radiance = use_raytracing || toggles.split_radiance_forced;
+    // First pass has nothing behind it: screen transmission
+    // falls back to probes, tracing it would be wasted.
+    let use_screen_transmission = use_raytracing
+        && (has_transmit || has_transparent_shader_to_rgba)
+        && !is_first_pass;
+    let use_screen_reflection = use_raytracing && has_reflect;
+    let use_feedback_output = (use_raytracing || is_layer_refracted)
+        && (!is_last_pass || use_screen_reflection);
+    LayerPlan {
+        use_raytracing,
+        use_split_radiance,
+        use_screen_transmission,
+        use_screen_reflection,
+        use_feedback_output,
+    }
+}
+
+/// The two-layer chain as end_sync wires it: opaque is
+/// first (last iff refraction is empty, next-has-transmission
+/// from the refraction layer), refraction is last (first iff
+/// opaque is empty, nothing after it).
+pub fn pipeline_plans(
+    opaque: &LayerSync,
+    refraction: &LayerSync,
+    toggles: PipelineToggles,
+) -> (LayerPlan, LayerPlan) {
+    let opaque_plan = layer_plan(
+        opaque,
+        true,
+        refraction.is_empty(),
+        refraction.has_transmission(),
+        toggles,
+    );
+    let refraction_plan =
+        layer_plan(refraction, opaque.is_empty(), true, false, toggles);
+    (opaque_plan, refraction_plan)
+}
+
+/// GBuffer allocation is the max over both layers (one
+/// buffer, reused), and the additional-data normal layer id
+/// is the last normal layer.
+pub fn pipeline_layer_counts(
+    opaque: &LayerSync,
+    refraction: &LayerSync,
+) -> (usize, usize, usize) {
+    (
+        opaque.header_layer_count().max(refraction.header_layer_count()),
+        opaque
+            .closure_layer_count()
+            .max(refraction.closure_layer_count()),
+        opaque.normal_layer_count().max(refraction.normal_layer_count()),
+    )
+}
+
+pub fn gbuffer_additional_data_layer_id(normal_count: usize) -> i64 {
+    normal_count as i64 - 1
+}
+
+pub fn pipeline_is_empty(opaque: &LayerSync, refraction: &LayerSync) -> bool {
+    opaque.is_empty() && refraction.is_empty()
+}
+
+pub fn pipeline_closure_bits(opaque: &LayerSync, refraction: &LayerSync) -> u32 {
+    opaque.closure_bits | refraction.closure_bits
+}
+
+/// Ordered steps of one DeferredLayer::render. This is the
+/// combine order contract: prepass, HiZ swap+update, shadow
+/// render, GBuffer fill (incl. stencil classify at its
+/// tail), raytrace indirect, light eval (thickness amend
+/// first when transmission), SSS convolution over the
+/// direct/indirect radiance, then combine into the combined
+/// target, with the feedback copy placed before combine
+/// when radiance is modified and after when it is not.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LayerStep {
+    /// Only when screen transmission: refresh HiZ of the
+    /// layer behind before the prepass overwrites depth.
+    HizUpdateBehind,
+    Prepass,
+    ClearAovs,
+    HizSwapLayer,
+    HizUpdateFront,
+    ShadowRender,
+    GbufferFill,
+    StencilClassify,
+    RaytraceIndirect,
+    AllocIndirectOnly,
+    AllocIndirectDummy,
+    EvalThicknessFromShadow,
+    EvalLights,
+    Subsurface,
+    FeedbackCopyBeforeCombine,
+    Combine,
+    FeedbackCopyAfterCombine,
+    ReleaseIndirect,
+}
+
+pub fn layer_steps(layer: &LayerSync, plan: &LayerPlan, modify_radiance: bool) -> Vec<LayerStep> {
+    let mut steps: Vec<LayerStep> = Vec::new();
+    if layer.is_empty() {
+        return steps;
+    }
+    if plan.use_screen_transmission {
+        steps.push(LayerStep::HizUpdateBehind);
+    }
+    steps.push(LayerStep::Prepass);
+    steps.push(LayerStep::ClearAovs);
+    steps.push(LayerStep::HizSwapLayer);
+    steps.push(LayerStep::HizUpdateFront);
+    steps.push(LayerStep::ShadowRender);
+    steps.push(LayerStep::GbufferFill);
+    steps.push(LayerStep::StencilClassify);
+    if plan.use_raytracing {
+        steps.push(LayerStep::RaytraceIndirect);
+    } else if plan.use_split_radiance {
+        steps.push(LayerStep::AllocIndirectOnly);
+    } else {
+        steps.push(LayerStep::AllocIndirectDummy);
+    }
+    if layer.closure_bits & gbuffer::CLOSURE_TRANSMISSION != 0 {
+        steps.push(LayerStep::EvalThicknessFromShadow);
+    }
+    steps.push(LayerStep::EvalLights);
+    // SSS module itself early-outs without CLOSURE_SSS; the
+    // call site is unconditional and sits between light eval
+    // and combine, operating on closure bin 0 radiance.
+    steps.push(LayerStep::Subsurface);
+    if plan.use_feedback_output && modify_radiance {
+        steps.push(LayerStep::FeedbackCopyBeforeCombine);
+    }
+    steps.push(LayerStep::Combine);
+    if plan.use_feedback_output && !modify_radiance {
+        steps.push(LayerStep::FeedbackCopyAfterCombine);
+    }
+    steps.push(LayerStep::ReleaseIndirect);
+    steps
+}
+
+/// Whole deferred pipeline order: opaque layer fully
+/// (including its combine), then refraction layer, whose
+/// radiance-behind is the opaque feedback texture (or the
+/// incoming feedback when opaque was empty / produced none).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PipelineStep {
+    OpaqueLayer,
+    RefractionLayer,
+}
+
+pub fn pipeline_steps() -> [PipelineStep; 2] {
+    [PipelineStep::OpaqueLayer, PipelineStep::RefractionLayer]
+}
+
+/// Eval-light subpass order inside EvalLights: closure
+/// counts descending (costliest first, avoiding a long tail
+/// in occupancy), each count plain then transmission-only.
+pub fn eval_light_order(
+    closure_count: usize,
+    use_transmission: bool,
+) -> Vec<(usize, bool)> {
+    let mut out: Vec<(usize, bool)> = Vec::new();
+    let top = closure_count.min(gbuffer::GBUFFER_LAYER_MAX);
+    let mut i = top;
+    while i > 0 {
+        i -= 1;
+        out.push((i + 1, false));
+        if use_transmission {
+            out.push((i + 1, true));
+        }
+    }
+    out
+}
+
+/// Direct radiance layers allocated: min(closure_count, 3),
+/// one per closure bin, DEFERRED_RADIANCE_FORMAT.
+pub fn direct_radiance_layer_count(closure_count: usize) -> usize {
+    closure_count.min(gbuffer::GBUFFER_LAYER_MAX)
+}

@@ -1,0 +1,200 @@
+// Hierarchical-Z buffer semantics, learned from Blender
+// Eevee eevee_hizbuffer.hh/.cc, eevee_hizbuffer_shared.hh,
+// eevee_defines.hh (HIZ_*) and shaders/eevee_hiz.bsl.hh /
+// eevee_hiz_update.bsl.hh (GPL-2.0-or-later, Blender
+// Authors; reimplemented).
+//
+// HiZ is a padded copy of the depth buffer with 7 mips;
+// each mip texel is the MAX depth of the 2x2 block above
+// it, so a screen-space ray can skip a tile when its depth
+// range stays in front of the tile max. Two buffers swap
+// roles per deferred layer: front = current layer depth,
+// back = previous layer depth (what refraction traces
+// against). Before the first update of a layer the bound
+// texture is a 1x1 dummy cleared to max depth (1.0), i.e.
+// "nothing occludes" rather than stale data.
+
+pub const HIZ_MIP_COUNT: usize = 7;
+pub const HIZ_GROUP_SIZE: usize = 16;
+pub const HIZ_TEX_SLOT: u32 = 3;
+pub const HIZ_PREVIOUS_LAYER_TEX_SLOT: u32 = 10;
+pub const RADIANCE_PREVIOUS_LAYER_TEX_SLOT: u32 = 11;
+pub const DUMMY_DEPTH: f32 = 1.0;
+
+pub fn ceil_div(a: usize, b: usize) -> usize {
+    (a + b - 1) / b
+}
+
+pub fn ceil_to_multiple(a: usize, m: usize) -> usize {
+    ceil_div(a, m) * m
+}
+
+/// Padded extent: max(render, probe) extent rounded up to
+/// 2^(HIZ_MIP_COUNT-1) = 64 so mip alignment never drifts.
+pub fn hiz_extent(render: [usize; 2], probe: [usize; 2]) -> [usize; 2] {
+    let pad = 1usize << (HIZ_MIP_COUNT - 1);
+    [
+        ceil_to_multiple(render[0].max(probe[0]), pad),
+        ceil_to_multiple(render[1].max(probe[1]), pad),
+    ]
+}
+
+/// Each workgroup thread updates 4 LOD0 pixels, so a group
+/// covers 2*HIZ_GROUP_SIZE texels per axis. The shader
+/// builds 5 mips from LDS; the last tile to finish (atomic
+/// counter) builds the remaining top mips.
+pub fn hiz_dispatch(extent: [usize; 2]) -> [usize; 2] {
+    [
+        ceil_div(extent[0], HIZ_GROUP_SIZE * 2),
+        ceil_div(extent[1], HIZ_GROUP_SIZE * 2),
+    ]
+}
+
+pub fn mip_extent(extent: [usize; 2], mip: usize) -> [usize; 2] {
+    [
+        (extent[0] >> mip).max(1),
+        (extent[1] >> mip).max(1),
+    ]
+}
+
+/// HiZData.uv_scale removes the padding when sampling.
+pub fn uv_scale(render: [usize; 2], extent: [usize; 2]) -> [f32; 2] {
+    [
+        render[0] as f32 / extent[0] as f32,
+        render[1] as f32 / extent[1] as f32,
+    ]
+}
+
+/// CPU reference for one downsample step: max of each 2x2
+/// block, edge texels clamp to the border. Input is
+/// row-major w*h; output is ceil(w/2)*ceil(h/2). Returns
+/// None on a size mismatch instead of guessing.
+pub fn downsample_max(
+    src: &Vec<f32>,
+    w: usize,
+    h: usize,
+) -> Option<Vec<f32>> {
+    if w == 0 || h == 0 || src.len() != w * h {
+        return None;
+    }
+    let ow = ceil_div(w, 2);
+    let oh = ceil_div(h, 2);
+    let mut out: Vec<f32> = Vec::new();
+    for oy in 0..oh {
+        for ox in 0..ow {
+            let mut m = f32::NEG_INFINITY;
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let x = (ox * 2 + dx).min(w - 1);
+                    let y = (oy * 2 + dy).min(h - 1);
+                    let v = src[y * w + x];
+                    if v > m {
+                        m = v;
+                    }
+                }
+            }
+            out.push(m);
+        }
+    }
+    Some(out)
+}
+
+/// Full pyramid levels 0..HIZ_MIP_COUNT from a depth copy.
+/// Level 0 is the source itself (update_mip_0 is always on
+/// upstream today). Stops early only on invalid input.
+pub fn build_pyramid(
+    src: &Vec<f32>,
+    w: usize,
+    h: usize,
+) -> Option<Vec<Vec<f32>>> {
+    if w == 0 || h == 0 || src.len() != w * h {
+        return None;
+    }
+    let mut levels: Vec<Vec<f32>> = Vec::new();
+    levels.push(src.clone());
+    let mut cw = w;
+    let mut ch = h;
+    for _ in 1..HIZ_MIP_COUNT {
+        let next = downsample_max(&levels[levels.len() - 1], cw, ch)?;
+        cw = ceil_div(cw, 2);
+        ch = ceil_div(ch, 2);
+        levels.push(next);
+    }
+    Some(levels)
+}
+
+/// Which of the two swap-chain buffers a role refers to.
+/// Dummy means "no valid update yet, bound texture is the
+/// max-depth 1x1".
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HizBinding {
+    Dummy,
+    BufferA,
+    BufferB,
+}
+
+/// Front/back state machine mirroring HiZBuffer: set_source
+/// swaps and invalidates both roles to dummy; swap_layer
+/// moves front to back and marks front dirty; update is a
+/// no-op unless dirty, then front becomes the current
+/// swap-chain buffer and dirty clears.
+#[derive(Clone, Copy, Debug)]
+pub struct HizState {
+    pub front: HizBinding,
+    pub back: HizBinding,
+    pub current: HizBinding,
+    pub is_dirty: bool,
+    pub has_source: bool,
+    pub layer_id: i64,
+}
+
+impl HizState {
+    pub fn new() -> HizState {
+        HizState {
+            front: HizBinding::Dummy,
+            back: HizBinding::Dummy,
+            current: HizBinding::BufferA,
+            is_dirty: true,
+            has_source: false,
+            layer_id: -1,
+        }
+    }
+    fn flip_current(&mut self) {
+        self.current = match self.current {
+            HizBinding::BufferA => HizBinding::BufferB,
+            _ => HizBinding::BufferA,
+        };
+    }
+    /// set_source(texture, layer): new pipeline/view. Both
+    /// layers become undefined -> dummy until updated.
+    pub fn set_source(&mut self, layer: i64) {
+        self.layer_id = layer;
+        self.has_source = true;
+        self.swap_layer();
+        self.back = HizBinding::Dummy;
+        self.front = HizBinding::Dummy;
+    }
+    pub fn swap_layer(&mut self) {
+        self.flip_current();
+        self.back = self.front;
+        self.front = self.current;
+        self.is_dirty = true;
+    }
+    pub fn set_dirty(&mut self) {
+        self.is_dirty = true;
+    }
+    /// Returns true when a downsample dispatch is needed.
+    /// Layered sources (layer_id >= 0, planar probe depth)
+    /// downsample only that one layer.
+    pub fn update(&mut self) -> bool {
+        if !self.is_dirty {
+            return false;
+        }
+        self.front = self.current;
+        self.is_dirty = false;
+        true
+    }
+    pub fn uses_layered_source(&self) -> bool {
+        self.layer_id >= 0
+    }
+}

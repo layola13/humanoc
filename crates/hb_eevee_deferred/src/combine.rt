@@ -1,0 +1,332 @@
+// Deferred combine, learned from Blender Eevee
+// shaders/eevee_deferred_combine.bsl.hh +
+// eevee_colorspace_lib.bsl.hh (brightness_clamp_max,
+// safe_color) and eevee_sampling clamp loading
+// (GPL-2.0-or-later, Blender Authors; reimplemented as a
+// CPU reference of the per-pixel math).
+//
+// Combine is the last step of each deferred layer: it
+// reads the GBuffer closures in layer order, fetches
+// direct radiance by BIN index (direct/indirect buffers
+// are bin-indexed, not layer-indexed), multiplies by the
+// closure color, accumulates diffuse/specular/transmission
+// render-pass buckets, writes the unmodified radiance
+// feedback for the next layer / next sample BEFORE
+// clamping, then clamps brightness (hue-preserving),
+// applies direct/indirect intensity scales, and additively
+// blends into the combined target. Emission / lighting-
+// node output written during the GBuffer pass seeds the
+// direct accumulators.
+
+use crate::gbuffer;
+
+pub const UNCLAMPED_MAX: f32 = 1e20;
+
+/// clamp_value_load: non-positive clamp settings mean
+/// "unclamped", represented as 1e20, never as black.
+pub fn clamp_value_load(value: f32) -> f32 {
+    if value > 0.0 {
+        value
+    } else {
+        UNCLAMPED_MAX
+    }
+}
+
+fn saturate(v: f32) -> f32 {
+    v.clamp(0.0, 1.0)
+}
+
+/// brightness_clamp_max: scale the whole color so its
+/// largest absolute component hits the limit; no hue shift.
+pub fn brightness_clamp_max(c: [f32; 3], limit: f32) -> [f32; 3] {
+    let m = c[0].abs().max(c[1].abs().max(c[2].abs())).max(1e-8);
+    let s = saturate(limit / m);
+    [c[0] * s, c[1] * s, c[2] * s]
+}
+
+pub fn safe_color(c: [f32; 3]) -> [f32; 3] {
+    [
+        c[0].clamp(0.0, UNCLAMPED_MAX),
+        c[1].clamp(0.0, UNCLAMPED_MAX),
+        c[2].clamp(0.0, UNCLAMPED_MAX),
+    ]
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CombineBucket {
+    Diffuse,
+    Specular,
+    Transmission,
+    None,
+}
+
+/// Closure mode -> render-pass bucket. Translucent, SSS,
+/// diffuse, Oren-Nayar and sheen are diffuse; reflection
+/// (both variants) specular; refraction / thin refraction
+/// transmission; unlit/none contribute nothing here (their
+/// emission already seeded the direct accumulator).
+pub fn bucket_of(mode: u32) -> CombineBucket {
+    match mode {
+        gbuffer::GBUF_DIFFUSE
+        | gbuffer::GBUF_OREN_NAYAR
+        | gbuffer::GBUF_SHEEN
+        | gbuffer::GBUF_TRANSLUCENT
+        | gbuffer::GBUF_SUBSURFACE => CombineBucket::Diffuse,
+        gbuffer::GBUF_REFLECTION | gbuffer::GBUF_REFLECTION_COLORLESS => {
+            CombineBucket::Specular
+        }
+        gbuffer::GBUF_REFRACTION
+        | gbuffer::GBUF_REFRACTION_COLORLESS
+        | gbuffer::GBUF_THIN_REFRACTION
+        | gbuffer::GBUF_THIN_REFRACTION_COLORLESS => {
+            CombineBucket::Transmission
+        }
+        _ => CombineBucket::None,
+    }
+}
+
+/// Two transmission events are modeled, so translucent /
+/// refraction surface color applies twice (squared) unless
+/// the surface is thin (thickness == 0).
+pub fn exit_color(mode: u32, color: [f32; 3], is_thin: bool) -> [f32; 3] {
+    if (mode == gbuffer::GBUF_TRANSLUCENT
+        || mode == gbuffer::GBUF_REFRACTION
+        || mode == gbuffer::GBUF_REFRACTION_COLORLESS)
+        && !is_thin
+    {
+        [color[0] * color[0], color[1] * color[1], color[2] * color[2]]
+    } else {
+        color
+    }
+}
+
+/// One closure as combine sees it, in layer order, with the
+/// bin index its radiance must be fetched by.
+#[derive(Clone, Copy, Debug)]
+pub struct CombineClosure {
+    pub mode: u32,
+    pub bin_index: usize,
+    pub color: [f32; 3],
+    pub normal: [f32; 3],
+    pub perceived_roughness: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CombineParams {
+    pub use_split_radiance: bool,
+    pub use_radiance_feedback: bool,
+    pub is_thin: bool,
+    pub clamp_direct: f32,
+    pub clamp_indirect: f32,
+    pub direct_scale: f32,
+    pub indirect_scale: f32,
+    /// Lighting-node / emission seed already in the render
+    /// pass buffers (diffuse+specular+transmission direct).
+    pub seed_direct: [f32; 3],
+    pub seed_diffuse_color: [f32; 3],
+    pub seed_specular_color: [f32; 3],
+    pub seed_transmission_color: [f32; 3],
+    /// Previous combined radiance in the feedback image.
+    pub feedback_in: [f32; 3],
+    pub surface_normal: [f32; 3],
+}
+
+impl CombineParams {
+    pub fn defaults() -> CombineParams {
+        CombineParams {
+            use_split_radiance: true,
+            use_radiance_feedback: false,
+            is_thin: false,
+            clamp_direct: UNCLAMPED_MAX,
+            clamp_indirect: UNCLAMPED_MAX,
+            direct_scale: 1.0,
+            indirect_scale: 1.0,
+            seed_direct: [0.0, 0.0, 0.0],
+            seed_diffuse_color: [0.0, 0.0, 0.0],
+            seed_specular_color: [0.0, 0.0, 0.0],
+            seed_transmission_color: [0.0, 0.0, 0.0],
+            feedback_in: [0.0, 0.0, 0.0],
+            surface_normal: [0.0, 0.0, 1.0],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CombineOutput {
+    /// Additive contribution to the combined target.
+    pub combined: [f32; 3],
+    /// Unclamped feedback (valid iff use_radiance_feedback);
+    /// NaN becomes black here so it cannot propagate.
+    pub feedback: [f32; 3],
+    pub diffuse_color: [f32; 3],
+    pub diffuse_light: [f32; 3],
+    pub specular_color: [f32; 3],
+    pub specular_light: [f32; 3],
+    pub transmission_color: [f32; 3],
+    pub transmission_light: [f32; 3],
+    /// Color-weight averaged normal (surface normal when
+    /// the weight is ~0), for normal/denoising passes.
+    pub average_normal: [f32; 3],
+    pub average_roughness: f32,
+}
+
+fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+fn mul(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] * b[0], a[1] * b[1], a[2] * b[2]]
+}
+fn scale(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+fn any_nan(c: [f32; 3]) -> bool {
+    c[0].is_nan() || c[1].is_nan() || c[2].is_nan()
+}
+
+/// Per-pixel combine. direct/indirect are bin-indexed
+/// radiance (length >= max bin+1); indirect is read only
+/// when use_split_radiance, else it is already merged into
+/// direct by light eval. Order: accumulate -> feedback
+/// (unmodified) -> clamp -> scale -> buckets -> NaN guard
+/// (magenta) -> safe_color.
+pub fn combine_pixel(
+    closures: &Vec<CombineClosure>,
+    direct: &Vec<[f32; 3]>,
+    indirect: &Vec<[f32; 3]>,
+    params: &CombineParams,
+) -> CombineOutput {
+    let mut diffuse_color = params.seed_diffuse_color;
+    let mut specular_color = params.seed_specular_color;
+    let mut transmission_color = params.seed_transmission_color;
+    let mut diffuse_direct = [0.0f32; 3];
+    let mut diffuse_indirect = [0.0f32; 3];
+    let mut specular_direct = [0.0f32; 3];
+    let mut specular_indirect = [0.0f32; 3];
+    let mut transmission_direct = [0.0f32; 3];
+    let mut transmission_indirect = [0.0f32; 3];
+    let mut out_direct = params.seed_direct;
+    let mut out_indirect = [0.0f32; 3];
+    let mut average_normal = [0.0f32; 3];
+    let mut average_roughness = 0.0f32;
+    let mut sum_weight = 0.0f32;
+
+    for cl in closures {
+        if cl.mode == gbuffer::GBUF_NONE {
+            continue;
+        }
+        let direct_light = if cl.bin_index < direct.len() {
+            direct[cl.bin_index]
+        } else {
+            [0.0, 0.0, 0.0]
+        };
+        let indirect_light = if params.use_split_radiance
+            && cl.bin_index < indirect.len()
+        {
+            indirect[cl.bin_index]
+        } else {
+            [0.0, 0.0, 0.0]
+        };
+        let weight = cl.color[0] + cl.color[1] + cl.color[2];
+        sum_weight += weight;
+        average_normal = add(average_normal, scale(cl.normal, weight));
+        average_roughness += cl.perceived_roughness * weight;
+
+        let exit = exit_color(cl.mode, cl.color, params.is_thin);
+        let d = mul(direct_light, exit);
+        let i = mul(indirect_light, exit);
+        match bucket_of(cl.mode) {
+            CombineBucket::Diffuse => {
+                diffuse_color = add(diffuse_color, cl.color);
+                diffuse_direct = add(diffuse_direct, d);
+                diffuse_indirect = add(diffuse_indirect, i);
+            }
+            CombineBucket::Specular => {
+                specular_color = add(specular_color, cl.color);
+                specular_direct = add(specular_direct, d);
+                specular_indirect = add(specular_indirect, i);
+            }
+            CombineBucket::Transmission => {
+                transmission_color = add(transmission_color, cl.color);
+                transmission_direct = add(transmission_direct, d);
+                transmission_indirect = add(transmission_indirect, i);
+            }
+            CombineBucket::None => {}
+        }
+        out_direct = add(out_direct, d);
+        out_indirect = add(out_indirect, i);
+    }
+
+    // Feedback first, unmodified by clamp/scale.
+    let mut feedback = params.feedback_in;
+    if params.use_radiance_feedback {
+        feedback = add(feedback, add(out_direct, out_indirect));
+        if any_nan(feedback) {
+            feedback = [0.0, 0.0, 0.0];
+        }
+    }
+
+    out_direct = scale(
+        brightness_clamp_max(out_direct, params.clamp_direct),
+        params.direct_scale,
+    );
+    out_indirect = scale(
+        brightness_clamp_max(out_indirect, params.clamp_indirect),
+        params.indirect_scale,
+    );
+    diffuse_direct = scale(
+        brightness_clamp_max(diffuse_direct, params.clamp_direct),
+        params.direct_scale,
+    );
+    diffuse_indirect = scale(
+        brightness_clamp_max(diffuse_indirect, params.clamp_indirect),
+        params.indirect_scale,
+    );
+    specular_direct = scale(
+        brightness_clamp_max(specular_direct, params.clamp_direct),
+        params.direct_scale,
+    );
+    specular_indirect = scale(
+        brightness_clamp_max(specular_indirect, params.clamp_indirect),
+        params.indirect_scale,
+    );
+    transmission_direct = scale(
+        brightness_clamp_max(transmission_direct, params.clamp_direct),
+        params.direct_scale,
+    );
+    transmission_indirect = scale(
+        brightness_clamp_max(transmission_indirect, params.clamp_indirect),
+        params.indirect_scale,
+    );
+
+    let normal_len = (average_normal[0] * average_normal[0]
+        + average_normal[1] * average_normal[1]
+        + average_normal[2] * average_normal[2])
+        .sqrt();
+    let average_normal = if normal_len < 1e-5 {
+        params.surface_normal
+    } else {
+        scale(average_normal, 1.0 / normal_len)
+    };
+    if sum_weight > 0.0 {
+        average_roughness /= sum_weight;
+    }
+
+    let mut combined = add(out_direct, out_indirect);
+    if any_nan(combined) {
+        combined = [1.0, 0.0, 1.0];
+    }
+    combined = safe_color(combined);
+
+    CombineOutput {
+        combined,
+        feedback,
+        diffuse_color,
+        diffuse_light: add(diffuse_direct, diffuse_indirect),
+        specular_color,
+        specular_light: add(specular_direct, specular_indirect),
+        transmission_color,
+        transmission_light: add(transmission_direct, transmission_indirect),
+        average_normal,
+        average_roughness,
+    }
+}

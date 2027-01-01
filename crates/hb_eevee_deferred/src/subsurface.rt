@@ -1,0 +1,192 @@
+// Screen-space subsurface scattering, learned from
+// Blender Eevee eevee_subsurface.hh/.cc,
+// eevee_subsurface_shared.hh and shaders/
+// eevee_subsurface.bsl.hh (GPL-2.0-or-later, Blender
+// Authors; reimplemented). Christensen-Burley normalized
+// diffusion profile, evaluated as a screen-space gather:
+// a setup pass packs direct (and optionally indirect)
+// diffuse radiance + object ID, then a convolve pass
+// gathers 16 precomputed disk samples scaled per channel
+// by the SSS radii stored in the GBuffer, rejecting
+// samples from other objects / behind depth. It runs
+// between light eval and combine, on closure bin 0 only,
+// and only when the layer has CLOSURE_SSS.
+
+use crate::gbuffer;
+
+pub const SSS_SAMPLE_MAX: usize = 64;
+pub const SSS_SAMPLE_LEN: usize = 16;
+pub const SSS_BURLEY_TRUNCATE: f32 = 16.0;
+pub const SSS_BURLEY_TRUNCATE_CDF: f32 = 0.9963790093708328;
+pub const SSS_TRANSMIT_LUT_SIZE: f32 = 64.0;
+pub const SSS_TRANSMIT_LUT_RADIUS: f32 = 2.0;
+pub const SUBSURFACE_GROUP_SIZE: usize = 8;
+pub const SUBSURFACE_RADIANCE_FORMAT: &'static str = "UFLOAT_11_11_10";
+pub const SUBSURFACE_OBJECT_ID_FORMAT: &'static str = "UINT_16";
+pub const SUBSURFACE_BUF_SLOT: u32 = 4;
+
+pub fn transmit_lut_scale() -> f32 {
+    (SSS_TRANSMIT_LUT_SIZE - 1.0) / SSS_TRANSMIT_LUT_SIZE
+}
+pub fn transmit_lut_bias() -> f32 {
+    0.5 / SSS_TRANSMIT_LUT_SIZE
+}
+
+/// burley_setup: mean-free-path-like d per channel from
+/// scattering radius and albedo. s = 1.9 - A + 3.5(A-0.8)^2
+/// (diffuse surface transmission), l = radius/(4*pi).
+pub fn burley_setup(radius: [f32; 3], albedo: [f32; 3]) -> [f32; 3] {
+    let m_1_pi = 0.318309886183790671538f32;
+    let mut d = [0.0f32; 3];
+    for i in 0..3 {
+        let a = albedo[i];
+        let s = 1.9 - a + 3.5 * ((a - 0.8) * (a - 0.8));
+        let l = 0.25 * m_1_pi * radius[i];
+        d[i] = l / s;
+    }
+    d
+}
+
+/// Shared-header burley_eval: (exp(-r/d)+exp(-r/3d))/(4d),
+/// the 2*pi-normalized profile (albedo applied at the end).
+pub fn burley_eval_shared(d: [f32; 3], r: f32) -> [f32; 3] {
+    let mut out = [0.0f32; 3];
+    for i in 0..3 {
+        let e3 = (-r / (3.0 * d[i])).exp();
+        let e = e3 * e3 * e3;
+        out[i] = (e + e3) / (4.0 * d[i]);
+    }
+    out
+}
+
+/// Module burley_eval: truncated at 16*d, divided by
+/// 8*pi*d (the sampling/pdf normalization).
+pub fn burley_eval(d: f32, r: f32) -> f32 {
+    if r >= SSS_BURLEY_TRUNCATE * d {
+        return 0.0;
+    }
+    let e3 = (-r / (3.0 * d)).exp();
+    let e = e3 * e3 * e3;
+    (e + e3) / (8.0 * std::f32::consts::PI * d)
+}
+
+pub fn burley_pdf(d: f32, r: f32) -> f32 {
+    burley_eval(d, r) / SSS_BURLEY_TRUNCATE_CDF
+}
+
+/// burley_sample: invert the truncated CDF
+/// 1 - exp(-r)/4 - 3*exp(-r/3)/4 = x by Newton iteration
+/// (curve-fit seed, <=10 iterations, tol 1e-6), scaled by d.
+pub fn burley_sample(d: f32, x_rand: f32) -> f32 {
+    let x = x_rand * SSS_BURLEY_TRUNCATE_CDF;
+    let mut r = if x <= 0.9 {
+        (x * x * 2.4).exp() - 1.0
+    } else {
+        15.0
+    };
+    for _ in 0..10 {
+        let e3 = (-r / 3.0).exp();
+        let e = e3 * e3 * e3;
+        let f = 1.0 - 0.25 * e - 0.75 * e3 - x;
+        let df = 0.25 * e + 0.25 * e3;
+        if f.abs() < 1e-6 || df == 0.0 {
+            break;
+        }
+        r = (r - f / df).max(0.0);
+    }
+    r * d
+}
+
+/// One precomputed sample: xy disk position in [-1..1]
+/// scaled by the white-albedo profile, z = 1/pdf weight.
+#[derive(Clone, Copy, Debug)]
+pub struct SssSample {
+    pub x: f32,
+    pub y: f32,
+    pub inv_pdf: f32,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct SssSampleSet {
+    pub samples: Vec<SssSample>,
+    pub min_radius: f32,
+}
+
+/// precompute_samples_location: golden-angle spiral over
+/// the Burley CDF with per-frame jitter (rand_u rotates,
+/// rand_v offsets the CDF strata). min_radius is the
+/// smallest representable radius, clamped below by 1e-4 so
+/// tiny-radius channels do not produce invalid integrals.
+pub fn precompute_samples(rand_u: f32, rand_v: f32) -> SssSampleSet {
+    let d = burley_setup([1.0, 1.0, 1.0], [1.0, 1.0, 1.0])[0];
+    let golden_angle = std::f32::consts::PI * (3.0 - (5.0f32).sqrt());
+    let mut samples: Vec<SssSample> = Vec::new();
+    let mut min_radius = 1.0f32;
+    for i in 0..SSS_SAMPLE_LEN {
+        let theta = golden_angle * i as f32
+            + std::f32::consts::PI * 2.0 * rand_u;
+        let x = (rand_v + i as f32) / SSS_SAMPLE_LEN as f32;
+        let r = burley_sample(d, x);
+        if r < min_radius {
+            min_radius = r;
+        }
+        samples.push(SssSample {
+            x: theta.cos() * r,
+            y: theta.sin() * r,
+            inv_pdf: 1.0 / burley_pdf(d, r),
+        });
+    }
+    SssSampleSet {
+        samples,
+        min_radius: min_radius.max(1e-4),
+    }
+}
+
+/// Direct/indirect are convolved separately only when
+/// clamp/scale settings would treat them differently;
+/// otherwise one radiance array layer suffices (2 if split).
+pub fn use_split_radiance(
+    direct_scale: f32,
+    indirect_scale: f32,
+    clamp_surface_direct: f32,
+) -> bool {
+    direct_scale != 1.0
+        || indirect_scale != 1.0
+        || clamp_surface_direct != 0.0
+}
+
+pub fn radiance_layer_count(split: bool) -> usize {
+    if split { 2 } else { 1 }
+}
+
+pub fn render_gate(active_closures: u32) -> bool {
+    active_closures & gbuffer::CLOSURE_SSS != 0
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SssStep {
+    Setup,
+    Convolve,
+}
+
+pub fn sss_steps(active_closures: u32) -> Vec<SssStep> {
+    let mut steps: Vec<SssStep> = Vec::new();
+    if render_gate(active_closures) {
+        steps.push(SssStep::Setup);
+        steps.push(SssStep::Convolve);
+    }
+    steps
+}
+
+/// Setup dispatch / convolve tile count at group size 8.
+pub fn setup_dispatch(extent: [usize; 2]) -> [usize; 2] {
+    [
+        crate::hiz::ceil_div(extent[0], SUBSURFACE_GROUP_SIZE),
+        crate::hiz::ceil_div(extent[1], SUBSURFACE_GROUP_SIZE),
+    ]
+}
+
+pub fn convolve_tile_count(extent: [usize; 2]) -> usize {
+    let d = setup_dispatch(extent);
+    d[0] * d[1]
+}

@@ -1,0 +1,568 @@
+// Selftests + negative probes for hb_eevee_deferred.
+// Expected values are upstream Eevee known points (header
+// bit layout, bin-slot sharing, IOR fixed point, Burley
+// constants, combine clamp/scale order), not echoes.
+
+use crate::combine;
+use crate::gbuffer;
+use crate::hiz;
+use crate::layers;
+use crate::raytrace;
+use crate::subsurface;
+
+fn near(a: f32, b: f32, eps: f32) -> bool {
+    (a - b).abs() <= eps
+}
+fn near3(a: [f32; 3], b: [f32; 3], eps: f32) -> bool {
+    near(a[0], b[0], eps) && near(a[1], b[1], eps) && near(a[2], b[2], eps)
+}
+fn step_pos(steps: &Vec<layers::LayerStep>, s: layers::LayerStep) -> i64 {
+    for i in 0..steps.len() {
+        if steps[i] == s {
+            return i as i64;
+        }
+    }
+    -1
+}
+
+pub fn run_all() -> Result<usize, &'static str> {
+    let mut n = 0usize;
+    let eps = 1e-5f32;
+
+    // Bin-slot sharing (to_gbuffer_bin_count).
+    if gbuffer::to_gbuffer_bin_count(gbuffer::CLOSURE_NONE) != 0
+        || gbuffer::to_gbuffer_bin_count(gbuffer::CLOSURE_EMISSION) != 0
+        || gbuffer::to_gbuffer_bin_count(
+            gbuffer::CLOSURE_DIFFUSE | gbuffer::CLOSURE_REFLECTION,
+        ) != 2
+        || gbuffer::to_gbuffer_bin_count(
+            gbuffer::CLOSURE_DIFFUSE | gbuffer::CLOSURE_TRANSLUCENT,
+        ) != 2
+        || gbuffer::to_gbuffer_bin_count(
+            gbuffer::CLOSURE_DIFFUSE
+                | gbuffer::CLOSURE_TRANSLUCENT
+                | gbuffer::CLOSURE_CLEARCOAT,
+        ) != 2
+        || gbuffer::to_gbuffer_bin_count(
+            gbuffer::CLOSURE_DIFFUSE
+                | gbuffer::CLOSURE_SSS
+                | gbuffer::CLOSURE_REFLECTION
+                | gbuffer::CLOSURE_CLEARCOAT,
+        ) != 3
+        || gbuffer::to_gbuffer_bin_count(
+            gbuffer::CLOSURE_SSS | gbuffer::CLOSURE_REFRACTION,
+        ) != 1
+    {
+        return Err("gbuffer bin count");
+    }
+    n += 1;
+    // Layer counts + acquire floor + optional layers.
+    let bits = gbuffer::CLOSURE_SSS | gbuffer::CLOSURE_REFLECTION;
+    if gbuffer::header_layer_count() != 2
+        || gbuffer::closure_layer_count(bits) != 4
+        || gbuffer::normal_layer_count(bits) != 3
+        || gbuffer::normal_layer_count(gbuffer::CLOSURE_DIFFUSE) != 1
+        || gbuffer::acquire_counts(0, 0, 0) != (1, 2, 1)
+        || gbuffer::acquire_counts(2, 6, 4) != (2, 6, 4)
+        || gbuffer::has_optional_layers(2, 2)
+        || !gbuffer::has_optional_layers(3, 2)
+        || gbuffer::closure_data_index(1, 3, false) != 1
+        || gbuffer::closure_data_index(1, 3, true) != 4
+    {
+        return Err("gbuffer layer counts");
+    }
+    n += 1;
+    // Modes: transmission bit, data1, grayscale variants.
+    if gbuffer::GBUF_SUBSURFACE != 11
+        || !gbuffer::mode_is_transmission(gbuffer::GBUF_REFRACTION)
+        || gbuffer::mode_is_transmission(gbuffer::GBUF_DIFFUSE)
+        || gbuffer::mode_is_transmission(gbuffer::GBUF_NONE)
+        || !gbuffer::mode_use_data1(gbuffer::GBUF_SUBSURFACE)
+        || gbuffer::mode_use_data1(gbuffer::GBUF_REFLECTION_COLORLESS)
+        || gbuffer::mode_use_data1(gbuffer::GBUF_DIFFUSE)
+        || gbuffer::closure_bit_to_mode(gbuffer::CLOSURE_REFLECTION, true)
+            != gbuffer::GBUF_REFLECTION_COLORLESS
+        || gbuffer::closure_bit_to_mode(gbuffer::CLOSURE_EMISSION, false)
+            != gbuffer::GBUF_NONE
+        || !gbuffer::color_is_grayscale([0.5, 0.5, 0.5])
+        || gbuffer::color_is_grayscale([0.5, 0.5, 0.6])
+    {
+        return Err("gbuffer modes");
+    }
+    n += 1;
+    // Header packing: bins 0=diffuse, 1=empty, 2=reflection.
+    let mut h = gbuffer::Header::zero();
+    h.closure_set(0, gbuffer::GBUF_DIFFUSE);
+    h.closure_set(2, gbuffer::GBUF_REFLECTION);
+    if h.raw != 513
+        || h.closure_len() != 2
+        || h.bin_types() != [1, 0, 2]
+        || h.bin_types_per_layer() != [1, 2, 0]
+        || h.bin_index_per_layer() != [0, 2, 1]
+        || h.bin_to_layer(2) != 1
+        || h.has_transmission()
+        || gbuffer::stencil_from_header(h) != 2
+        || h.normal_len() != 1
+    {
+        return Err("header bins");
+    }
+    n += 1;
+    // Header tangent ids / object id / transmission stencil.
+    let mut h2 = gbuffer::Header::zero();
+    h2.closure_set(0, gbuffer::GBUF_SUBSURFACE);
+    h2.tangent_space_id_set(1, 1);
+    h2.tangent_space_id_set(2, 2);
+    h2.use_object_id_set(true);
+    if h2.tangent_space_id(0) != 0
+        || h2.tangent_space_id(1) != 1
+        || h2.tangent_space_id(2) != 2
+        || h2.normal_len() != 3
+        || !h2.use_object_id()
+        || !h2.has_transmission()
+        || !h2.has_additional_data()
+        || gbuffer::stencil_from_header(h2)
+            != 1 | gbuffer::STENCIL_TRANSMISSION
+    {
+        return Err("header tangent objectid");
+    }
+    n += 1;
+    h2.use_object_id_set(false);
+    if h2.use_object_id() || gbuffer::Header::zero().normal_len() != 0 {
+        return Err("header clear empty");
+    }
+    n += 1;
+    // Octahedral normal pack known points + round trip.
+    if gbuffer::normal_pack([0.0, 0.0, 1.0]) != [0.5, 0.5]
+        || gbuffer::normal_pack([1.0, 0.0, 0.0]) != [1.0, 0.5]
+        || gbuffer::normal_pack([0.0, 0.0, -1.0]) != [1.0, 1.0]
+        || !near3(
+            gbuffer::normal_unpack(gbuffer::normal_pack([0.2673, 0.5345, 0.8018])),
+            [0.2673, 0.5345, 0.8018],
+            1e-3,
+        )
+    {
+        return Err("normal pack");
+    }
+    n += 1;
+    // IOR fixed point + round trips both sides of 1.
+    if gbuffer::ior_pack(1.0) != 512.0 / 1023.0
+        || gbuffer::ior_unpack(gbuffer::ior_pack(1.0)) != 1.0
+        || !near(gbuffer::ior_unpack(gbuffer::ior_pack(1.45)), 1.45, eps)
+        || !near(gbuffer::ior_unpack(gbuffer::ior_pack(0.5)), 0.5, eps)
+        || !near(gbuffer::ior_pack(2.0), 0.750733, 1e-5)
+    {
+        return Err("ior pack");
+    }
+    n += 1;
+    // Thickness halves + color shared exponent + SSS radii.
+    let (tv, tm) = gbuffer::thickness_unpack(gbuffer::thickness_pack(
+        1.0,
+        gbuffer::ThicknessMode::Slab,
+    ));
+    if !near(gbuffer::thickness_pack(1.0, gbuffer::ThicknessMode::Sphere), 1.0 / 3.0, eps)
+        || !near(tv, 1.0, eps)
+        || tm != gbuffer::ThicknessMode::Slab
+        || gbuffer::thickness_pack(0.0, gbuffer::ThicknessMode::Sphere) != 0.0
+    {
+        return Err("thickness pack");
+    }
+    n += 1;
+    let packed = gbuffer::closure_color_pack([4.0, 2.0, 1.0]);
+    if !near(packed[0], 1.0, eps)
+        || !near(packed[3], 2.0 / 3.0, eps)
+        || !near3(gbuffer::closure_color_unpack(packed), [4.0, 2.0, 1.0], eps)
+        || !near3(
+            gbuffer::sss_radii_unpack(gbuffer::sss_radii_pack([0.1, 0.5, 2.0])),
+            [0.1, 0.5, 2.0],
+            1e-4,
+        )
+        || gbuffer::object_id_f16_unpack(gbuffer::object_id_f16_pack(1024))
+            != 1024
+    {
+        return Err("color radii pack");
+    }
+    n += 1;
+    // Geometric normal: diagonal Ng == N needs no encoding;
+    // orthogonal Ng encodes sign bits at 20..25.
+    let diag = [0.8944272f32, 0.4472136, 0.0];
+    if gbuffer::geometry_normal_pack(diag, diag) != 0
+        || gbuffer::geometry_normal_pack([1.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+            != 1u32 << 20
+        || !near3(
+            gbuffer::geometry_normal_unpack(1u32 << 20, [0.0, 1.0, 0.0]),
+            [1.0, 0.0, 0.0],
+            eps,
+        )
+        || gbuffer::geometry_normal_unpack(0, [0.0, 1.0, 0.0])
+            != [0.0, 1.0, 0.0]
+    {
+        return Err("geometry normal");
+    }
+    n += 1;
+
+    // Layer routing + material_add emission forcing.
+    let mut opaque = layers::LayerSync::new(layers::LayerKind::Opaque);
+    let mut refraction =
+        layers::LayerSync::new(layers::LayerKind::Refraction);
+    if layers::route_layer(true) != layers::LayerKind::Refraction
+        || layers::route_layer(false) != layers::LayerKind::Opaque
+        || !opaque.is_empty()
+    {
+        return Err("layer route empty");
+    }
+    n += 1;
+    opaque.material_add(gbuffer::CLOSURE_DIFFUSE | gbuffer::CLOSURE_REFLECTION);
+    refraction.material_add(gbuffer::CLOSURE_REFRACTION);
+    let mut forced = layers::LayerSync::new(layers::LayerKind::Opaque);
+    forced.material_add(gbuffer::CLOSURE_NONE);
+    if opaque.closure_count != 2
+        || forced.closure_bits != gbuffer::CLOSURE_EMISSION
+        || forced.is_empty()
+        || !refraction.has_transmission()
+        || layers::pipeline_is_empty(&opaque, &refraction)
+        || layers::direct_radiance_layer_count(9) != 3
+    {
+        return Err("layer material add");
+    }
+    n += 1;
+    // Two-layer plan decisions.
+    let toggles = layers::PipelineToggles {
+        raytracing_enabled: true,
+        split_radiance_forced: false,
+        modify_radiance: true,
+    };
+    let (op, rp) = layers::pipeline_plans(&opaque, &refraction, toggles);
+    if !op.use_raytracing
+        || !op.use_split_radiance
+        || op.use_screen_transmission
+        || !op.use_screen_reflection
+        || !op.use_feedback_output
+        || !rp.use_screen_transmission
+        || rp.use_screen_reflection
+        || rp.use_feedback_output
+    {
+        return Err("layer plans");
+    }
+    n += 1;
+    // No raytracing + no forced split -> dummy indirect,
+    // no screen tracing either layer.
+    let off = layers::PipelineToggles {
+        raytracing_enabled: false,
+        split_radiance_forced: false,
+        modify_radiance: false,
+    };
+    let (op2, rp2) = layers::pipeline_plans(&opaque, &refraction, off);
+    let steps2 = layers::layer_steps(&opaque, &op2, false);
+    if op2.use_raytracing
+        || op2.use_split_radiance
+        || rp2.use_screen_transmission
+        || step_pos(&steps2, layers::LayerStep::AllocIndirectDummy) < 0
+        || step_pos(&steps2, layers::LayerStep::RaytraceIndirect) >= 0
+    {
+        return Err("layer plan no raytrace");
+    }
+    n += 1;
+    // Step order: gbuffer < raytrace < eval < sss < combine,
+    // feedback copy before combine when radiance modified.
+    let steps = layers::layer_steps(&refraction, &rp, true);
+    if !(step_pos(&steps, layers::LayerStep::Prepass)
+        < step_pos(&steps, layers::LayerStep::GbufferFill)
+        && step_pos(&steps, layers::LayerStep::GbufferFill)
+            < step_pos(&steps, layers::LayerStep::RaytraceIndirect)
+        && step_pos(&steps, layers::LayerStep::RaytraceIndirect)
+            < step_pos(&steps, layers::LayerStep::EvalLights)
+        && step_pos(&steps, layers::LayerStep::EvalLights)
+            < step_pos(&steps, layers::LayerStep::Subsurface)
+        && step_pos(&steps, layers::LayerStep::Subsurface)
+            < step_pos(&steps, layers::LayerStep::Combine)
+        && step_pos(&steps, layers::LayerStep::HizUpdateBehind) == 0
+        && step_pos(&steps, layers::LayerStep::EvalThicknessFromShadow)
+            < step_pos(&steps, layers::LayerStep::EvalLights))
+    {
+        return Err("layer step order");
+    }
+    n += 1;
+    let empty = layers::LayerSync::new(layers::LayerKind::Opaque);
+    if layers::layer_steps(&empty, &op, true).len() != 0
+        || layers::eval_light_order(3, true)
+            != vec![(3, false), (3, true), (2, false), (2, true), (1, false), (1, true)]
+        || layers::pipeline_layer_counts(&opaque, &refraction) != (2, 4, 2)
+        || layers::gbuffer_additional_data_layer_id(2) != 1
+    {
+        return Err("layer empty eval order");
+    }
+    n += 1;
+
+    // HiZ extent/dispatch/uv + pyramid max semantics.
+    if hiz::hiz_extent([854, 480], [256, 256]) != [896, 512]
+        || hiz::hiz_dispatch([896, 512]) != [28, 16]
+        || hiz::mip_extent([896, 512], 6) != [14, 8]
+        || !near(hiz::uv_scale([854, 480], [896, 512])[0], 854.0 / 896.0, eps)
+    {
+        return Err("hiz extent");
+    }
+    n += 1;
+    let depth: Vec<f32> = vec![0.1, 0.9, 0.2, 0.3, 0.4, 0.5, 1.0, 0.0];
+    let down = hiz::downsample_max(&depth, 4, 2).unwrap();
+    if down != vec![0.9, 1.0] || hiz::downsample_max(&depth, 3, 2).is_some() {
+        return Err("hiz downsample");
+    }
+    n += 1;
+    let pyr = hiz::build_pyramid(&depth, 4, 2).unwrap();
+    if pyr.len() != hiz::HIZ_MIP_COUNT
+        || pyr[6] != vec![1.0]
+        || hiz::build_pyramid(&depth, 0, 2).is_some()
+    {
+        return Err("hiz pyramid");
+    }
+    n += 1;
+    // HiZ front/back state machine.
+    let mut hz = hiz::HizState::new();
+    hz.set_source(-1);
+    if hz.front != hiz::HizBinding::Dummy
+        || hz.back != hiz::HizBinding::Dummy
+        || !hz.update()
+        || hz.update()
+        || hz.front == hiz::HizBinding::Dummy
+    {
+        return Err("hiz state source");
+    }
+    n += 1;
+    let front_before = hz.front;
+    hz.swap_layer();
+    if hz.back != front_before || !hz.is_dirty || !hz.update() || hz.is_dirty {
+        return Err("hiz state swap");
+    }
+    n += 1;
+
+    // Raytrace quality/mask/scale known points.
+    if raytrace::quality_factor(0.0) != 1.0
+        || !near(raytrace::quality_factor(1.0), 0.05, eps)
+        || raytrace::roughness_mask(0.5, 0.5) != 0.0
+        || !near(raytrace::roughness_mask(0.6, 0.5), 0.5, 1e-6)
+        || raytrace::roughness_mask(0.9, 0.5) != 1.0
+        || raytrace::trace_pixel_scale(3) != 2
+        || raytrace::trace_pixel_scale(0) != 1
+        || raytrace::trace_pixel_scale(8) != 8
+        || raytrace::tracing_extent([854, 480], 2) != [427, 240]
+    {
+        return Err("raytrace params");
+    }
+    n += 1;
+    // Thickness build: perspective vs orthographic branches.
+    let persp = raytrace::ScreenThickness::build(0.0, -2.0, 1.0, 0.01, 1.0, 0.1);
+    let ortho = raytrace::ScreenThickness::build(1.0, 0.0, 2.0, 0.01, 1.0, 0.1);
+    if !near(persp.thickness_ndc_scale, -1.0, eps)
+        || !near(persp.thickness_vs_bias, -0.1, eps)
+        || ortho.thickness_vs_scale != 0.0
+        || !near(ortho.thickness_ndc_bias, -0.11, eps)
+    {
+        return Err("raytrace thickness");
+    }
+    n += 1;
+    // Trace steps: screen+planar+full denoise; probe fallback;
+    // bilateral gated by temporal; fast GI gating.
+    let mut opts = raytrace::RaytraceOptions::defaults();
+    opts.planar_probes_enabled = true;
+    let csteps = raytrace::closure_trace_steps(&opts);
+    if csteps
+        != vec![
+            raytrace::RayStep::TileCompact,
+            raytrace::RayStep::RayGenerate,
+            raytrace::RayStep::TracePlanar,
+            raytrace::RayStep::TraceScreen,
+            raytrace::RayStep::DenoiseSpatial,
+            raytrace::RayStep::DenoiseTemporal,
+            raytrace::RayStep::DenoiseBilateral,
+        ]
+    {
+        return Err("raytrace steps screen");
+    }
+    n += 1;
+    opts.method = raytrace::TracingMethod::Probe;
+    opts.denoise_temporal = false;
+    let psteps = raytrace::closure_trace_steps(&opts);
+    if !psteps.contains(&raytrace::RayStep::TraceFallback)
+        || psteps.contains(&raytrace::RayStep::TraceScreen)
+        || psteps.contains(&raytrace::RayStep::DenoiseBilateral)
+        || opts.skip_denoise()
+    {
+        return Err("raytrace steps probe gate");
+    }
+    n += 1;
+    let mut gi = raytrace::RaytraceOptions::defaults();
+    gi.trace_max_roughness = 0.5;
+    if !raytrace::raytrace_steps(&gi, true, true)
+        .contains(&raytrace::RayStep::FastGiScan)
+        || raytrace::raytrace_steps(&raytrace::RaytraceOptions::defaults(), true, true)
+            .contains(&raytrace::RayStep::FastGiScan)
+        || raytrace::raytrace_steps(&gi, false, true)
+            .contains(&raytrace::RayStep::TileClassify)
+        || raytrace::trace_refraction(false)
+        || !raytrace::trace_refraction(true)
+        || raytrace::backface_hit_scale(&gi) != 0.0
+    {
+        return Err("raytrace fast gi gate");
+    }
+    n += 1;
+    let mut hist = raytrace::DenoiseHistory::new();
+    if !hist.begin_frame([854, 480]) {
+        return Err("raytrace history first");
+    }
+    hist.end_frame(true);
+    if hist.begin_frame([854, 480]) || !hist.begin_frame([640, 480]) {
+        return Err("raytrace history resize");
+    }
+    n += 1;
+
+    // SSS Burley known points.
+    let d = subsurface::burley_setup([1.0, 1.0, 1.0], [1.0, 1.0, 1.0]);
+    if !near(d[0], 0.0765168, 1e-6)
+        || subsurface::burley_sample(d[0], 0.0) != 0.0
+        || subsurface::burley_eval(d[0], 16.0 * d[0]) != 0.0
+        || !near(
+            subsurface::burley_eval(d[0], 0.0),
+            1.0 / (4.0 * std::f32::consts::PI * d[0]),
+            1e-4,
+        )
+        || !(subsurface::burley_sample(d[0], 0.9)
+            > subsurface::burley_sample(d[0], 0.5))
+    {
+        return Err("sss burley");
+    }
+    n += 1;
+    let set = subsurface::precompute_samples(0.25, 0.5);
+    if set.samples.len() != subsurface::SSS_SAMPLE_LEN
+        || set.min_radius < 1e-4
+        || !subsurface::render_gate(gbuffer::CLOSURE_SSS)
+        || subsurface::render_gate(gbuffer::CLOSURE_DIFFUSE)
+        || subsurface::sss_steps(gbuffer::CLOSURE_DIFFUSE).len() != 0
+        || subsurface::sss_steps(gbuffer::CLOSURE_SSS).len() != 2
+        || subsurface::setup_dispatch([854, 480]) != [107, 60]
+        || subsurface::convolve_tile_count([854, 480]) != 6420
+        || subsurface::use_split_radiance(1.0, 1.0, 0.0)
+        || !subsurface::use_split_radiance(2.0, 1.0, 0.0)
+        || subsurface::radiance_layer_count(true) != 2
+    {
+        return Err("sss samples gate");
+    }
+    n += 1;
+
+    // Combine: diffuse direct+indirect times color.
+    let closures = vec![combine::CombineClosure {
+        mode: gbuffer::GBUF_DIFFUSE,
+        bin_index: 0,
+        color: [0.5, 0.5, 0.5],
+        normal: [0.0, 0.0, 1.0],
+        perceived_roughness: 1.0,
+    }];
+    let out = combine::combine_pixel(
+        &closures,
+        &vec![[2.0, 2.0, 2.0]],
+        &vec![[1.0, 1.0, 1.0]],
+        &combine::CombineParams::defaults(),
+    );
+    if !near3(out.combined, [1.5, 1.5, 1.5], eps)
+        || !near3(out.diffuse_light, [1.5, 1.5, 1.5], eps)
+        || !near3(out.average_normal, [0.0, 0.0, 1.0], eps)
+        || !near(out.average_roughness, 1.0, eps)
+    {
+        return Err("combine diffuse");
+    }
+    n += 1;
+    // Refraction exit color squared unless thin; bin fetch.
+    let refr = vec![combine::CombineClosure {
+        mode: gbuffer::GBUF_REFRACTION,
+        bin_index: 2,
+        color: [0.5, 0.5, 0.5],
+        normal: [0.0, 0.0, 1.0],
+        perceived_roughness: 0.0,
+    }];
+    let direct3 = vec![[9.0, 9.0, 9.0], [9.0, 9.0, 9.0], [4.0, 4.0, 4.0]];
+    let out2 = combine::combine_pixel(
+        &refr,
+        &direct3,
+        &vec![[0.0, 0.0, 0.0]; 3],
+        &combine::CombineParams::defaults(),
+    );
+    let mut thin_params = combine::CombineParams::defaults();
+    thin_params.is_thin = true;
+    let out3 = combine::combine_pixel(
+        &refr,
+        &direct3,
+        &vec![[0.0, 0.0, 0.0]; 3],
+        &thin_params,
+    );
+    if !near3(out2.combined, [1.0, 1.0, 1.0], eps)
+        || !near3(out2.transmission_light, [1.0, 1.0, 1.0], eps)
+        || !near3(out3.combined, [2.0, 2.0, 2.0], eps)
+    {
+        return Err("combine refraction exit");
+    }
+    n += 1;
+    // Clamp before scale; feedback stays unclamped; split off
+    // ignores indirect; clamp 0 setting means unclamped.
+    let mut cp = combine::CombineParams::defaults();
+    cp.clamp_direct = 2.0;
+    cp.direct_scale = 2.0;
+    cp.use_radiance_feedback = true;
+    cp.feedback_in = [1.0, 1.0, 1.0];
+    let white = vec![combine::CombineClosure {
+        mode: gbuffer::GBUF_DIFFUSE,
+        bin_index: 0,
+        color: [1.0, 1.0, 1.0],
+        normal: [0.0, 0.0, 1.0],
+        perceived_roughness: 1.0,
+    }];
+    let out4 = combine::combine_pixel(
+        &white,
+        &vec![[4.0, 2.0, 0.0]],
+        &vec![[0.0, 0.0, 0.0]],
+        &cp,
+    );
+    if !near3(out4.combined, [4.0, 2.0, 0.0], eps)
+        || !near3(out4.feedback, [5.0, 3.0, 1.0], eps)
+        || combine::clamp_value_load(0.0) != combine::UNCLAMPED_MAX
+        || combine::clamp_value_load(2.5) != 2.5
+    {
+        return Err("combine clamp feedback");
+    }
+    n += 1;
+    let mut nosplit = combine::CombineParams::defaults();
+    nosplit.use_split_radiance = false;
+    let out5 = combine::combine_pixel(
+        &white,
+        &vec![[1.0, 1.0, 1.0]],
+        &vec![[10.0, 10.0, 10.0]],
+        &nosplit,
+    );
+    if !near3(out5.combined, [1.0, 1.0, 1.0], eps) {
+        return Err("combine no split");
+    }
+    n += 1;
+    // NaN: combined magenta, feedback black; safe_color floor.
+    let mut nanp = combine::CombineParams::defaults();
+    nanp.use_radiance_feedback = true;
+    let out6 = combine::combine_pixel(
+        &white,
+        &vec![[f32::NAN, 0.0, 0.0]],
+        &vec![[0.0, 0.0, 0.0]],
+        &nanp,
+    );
+    if out6.combined != [1.0, 0.0, 1.0]
+        || out6.feedback != [0.0, 0.0, 0.0]
+        || combine::safe_color([-1.0, 2.0, 3.0]) != [0.0, 2.0, 3.0]
+        || combine::bucket_of(gbuffer::GBUF_UNLIT)
+            != combine::CombineBucket::None
+    {
+        return Err("combine nan guard");
+    }
+    n += 1;
+    // GPU execution is loud blocked, never fake success.
+    if crate::gpu_execution().is_ok() {
+        return Err("gpu blocked");
+    }
+    n += 1;
+
+    Ok(n)
+}
