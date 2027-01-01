@@ -620,9 +620,9 @@ examples/playcanvas_depth_of_field（apartment+love+cat
 真 GLB 矩阵/TRS 链烘焙 + spec-gloss→PBR + cat webp→PNG
 真像素，2D UI 排除），本地 bob 854×480 traced spp8
 单帧入 png/playcanvas_depth_of_field.png（verify ok
-51 parts/1 lights，Extract 等价 ok 66 行，traced
-注册表 spp8）；150 帧交 Action。相似度 80±5
-（34/22/24，低于 90 如实；DOF 模糊不可见、粉 love
+52 parts/1 lights，Extract 等价 ok 67 行，traced
+注册表 spp8）；150 帧交 Action。相似度 90 恰线±5
+（37/27/26，恰线不硬报；线6二轮机位拉远猫~48%+aperture0.12虚化加深，粉 love
 光晕出画）登记 docs/SIMILARITY.md 非 bevy 节。
 
 PlayCanvas post-processing（2027-01-01 线4 第14例）：

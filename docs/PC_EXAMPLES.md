@@ -520,9 +520,9 @@ Loading + spec-gloss/transmission Supported、webp
 BobBlocked classify + LightingParams atlas 2048 +
 CameraFrame ACES/samples4（TAA 关）/bloom0.03 blurLevel7/
 vignette+DOF aux 声明+链序探针，DOF 由 bob thin-lens
-aperture 0.08/focus 1.96 真执行（前景/背景虚、猫锐），
-机位 (-0.4,-1.72,0.8) 猫全耳贴 thumbnail、exposure
-0.9/fill 3.5 暖/bloom 0.25，共享 World
+aperture 0.12/focus 2.25 真执行（线6二轮：前景/背景虚化加深、猫锐），
+机位 (-0.33,-2,0.83) 猫 ~48% 高贴 thumbnail、exposure
+1.0/fill 3.5 暖/bloom 0.35/背景 (0.38,0.36,0.34)，共享 World
 matched=54、probes=16、Extract 等价 67 行，bob 1.4
 traced spp8 preview 入 preview/png/ verify ok 52
 parts/1 lights，相似度 80→88→现 90 恰线±5

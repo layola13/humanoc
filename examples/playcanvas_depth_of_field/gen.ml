@@ -662,9 +662,9 @@ let add_f32 buf v =
 
 let write_vignette () =
   (* glTF coords from host camera (see .humanoc;
-     0.01 scene scale, cam bob (-40,-172,80)
-     look (-80,20,74)) *)
-  let cam = (-0.4, 0.8, 1.72) and look = (-0.8, 0.74, -0.2) in
+     0.01 scene scale, cam bob (-33,-200,83)
+     look (-84,20,72)) *)
+  let cam = (-0.33, 0.83, 2.0) and look = (-0.84, 0.72, -0.2) in
   let sub (ax, ay, az) (bx, by, bz) =
     (ax -. bx, ay -. by, az -. bz) in
   let cross (ax, ay, az) (bx, by, bz) =
