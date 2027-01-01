@@ -39,8 +39,8 @@
         playcanvas_custom_compose_shader /
         playcanvas_depth_of_field / playcanvas_hdr /
         playcanvas_post_processing /
-        playcanvas_ocean_assault / playcanvas_dynamic_sky
-        additionally link
+        playcanvas_ocean_assault / playcanvas_dynamic_sky /
+        playcanvas_ambient_occlusion additionally link
         the seven hb_pc_* crates, same specs
         as tools/build.ml, so their main.rt can truly call the
         PlayCanvas framework/material/asset/post/renderer
@@ -405,6 +405,7 @@ let () =
     || name = "playcanvas_post_processing"
     || name = "playcanvas_ocean_assault"
     || name = "playcanvas_dynamic_sky"
+    || name = "playcanvas_ambient_occlusion"
   in
   let pc_specs =
     if pc_example then
