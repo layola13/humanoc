@@ -616,10 +616,46 @@ mid halo -15.1/-19.8, SH extraction/volume
 bake blocked; frames build/ only, bob traced
 sole acceptance.
 
+## SH extraction true execution (line 4)
+
+Diagnosis: baseline exact (selftest 128, welcome
+19, zone 40.53 vs bob 39.59, planar +17.57);
+floor zone converged, upper frame not (full
+57.6 vs bob 70.4, upper 67.8 vs 88.9, body-top
+65.7 vs 95.2). Env diffuse was an atlas
+roughness-0.7 sample (prefiltered radiance, not
+irradiance) x ENV_I 0.25 x 0.35 -- captured
+scene radiance attenuated as studio env.
+Landed src/sh_extract.rt: L0+L1 SH projection
+of both probes' true cubemap faces (per-texel
+solid angle), E(n) cosine-lobe factors,
+diffuse = albedo x (E/pi) x SH_DIFFUSE_GAIN,
+influence-blended, env-off exactly zero; CPU +
+GLSL single source, Eevee GPL nothing copied.
+Extracted E/pi up/down 0.0478/0.0308 (probe 1),
+0.0617/0.0393 (probe 2). Factorial (SwiftShader
+software Vulkan, not real GPU): gain 0.6 zone
+41.03, gain 1.0 zone 41.46/body-top 66.5 but
+cornerL +14.7 (near-uniform SH lifts already-
+over floor corners; single capture, no
+occlusion) -- rejected. Shipped 0.35: zone
+40.53 -> 40.76 (+0.23 registered), planar
++17.36, env +5.00, env-off/both-off byte-exact
+unchanged, body-top 65.9, full 57.7, reflect
+plainly visible. Selftest 128 -> 133, welcome
+19 -> 21, gpu_probe 6 green. Negative probes:
+gain 0 trips selftest, bad ICD BLOCKED exit 3.
+Residual: body-top -29.3, centre -16.4, left
+streak +12.9, mid halo -15.0/-19.6, SH spatial
+variation (volume probe), mix-to-SH specular,
+sunlight extraction, volume bake blocked;
+frames build/ only, bob traced sole acceptance.
+
 ## Loud blocked / residuals
 
 - GPU execution still blocked:
-  SH extraction/sum + roughness mix-to-SH shader,
+  roughness mix-to-SH specular shader (SH
+  extraction/diffuse landed, sh_extract.rt),
   sunlight extraction, irradiance atlas composition,
   volume/surfel bake passes
   (LightEval/RayBuild/LightPropagate/IrradianceCapture/

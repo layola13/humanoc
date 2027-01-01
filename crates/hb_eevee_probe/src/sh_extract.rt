@@ -1,0 +1,343 @@
+// SH extraction true execution (eevee line 4, SH
+// round): diagnosis first, reflect not trimmed.
+// Baseline reproduced exact (selftest 128, welcome
+// 19 checks, reflect+bloom floor zone 40.53 vs bob
+// traced 39.59, planar +17.57): the floor zone is
+// converged but the upper frame is not -- full
+// frame byte lum 57.6 vs bob 70.4, upper y<300
+// 67.8 vs 88.9, centre-body 100.7 vs 118.8,
+// body-top 65.7 vs 95.2, left/right mid halo
+// -15.1/-19.8. The env diffuse term feeding body
+// and floor was an atlas sample at roughness 0.7
+// (a GGX-prefiltered radiance, not an irradiance)
+// scaled by ENV_I (0.25, the studio environment
+// intensity) times FLOOR_ENV_DIFFUSE_GAIN (0.35):
+// a scene-captured radiance field attenuated as if
+// it were the analytic studio env, ~0.004 linear
+// against a captured mean radiance of ~0.041.
+// SH extraction/sum was the registered blocked item
+// carrying exactly this term.
+//
+// Landed form (own formulation, Eevee GPL nothing
+// copied): L0+L1 spherical-harmonic projection of
+// the true scene cubemap faces (the same readback
+// texels the octahedral atlas remaps, per-texel
+// solid angle 4/(e^2 (1+s^2+t^2)^1.5) on the face
+// parameterisation), irradiance E(n) with the
+// cosine-lobe factors (pi, 2pi/3; sphere.rt
+// sh_irradiance form), diffuse reads
+// albedo * (E/pi) * SH_DIFFUSE_GAIN. The gain is a
+// named calibration share like DIRECT_WEIGHTS: the
+// capture is single-bounce (env off in the faces,
+// so no bounce feedback) and its panel radiance
+// overlaps the direct-sum term, so the physical
+// 1.0 would double-count the panels; ENV_I no
+// longer applies (captured scene radiance is not
+// the studio env -- ENV_I stays on env specular
+// and the skybox). Both probes extract; the shader
+// blends by the same influence weights as atlas
+// select (cubemap single source), select-off twin
+// reads probe 1 only. Env-off factorial arm keeps
+// exactly zero (ENV_ON gate unchanged).
+//
+// CPU reference + GLSL single source (coefficients
+// injected as constants). Bob traced sole
+// acceptance; frames build/ only.
+
+use crate::cubemap::{
+    face_uv_to_dir, CUBEMAP_PROBE2_POS, CUBEMAP_PROBE_POS,
+    SELECT_FALLOFF, SELECT_INFLUENCE_DISTANCE,
+};
+use crate::sphere::{SH_L0, SH_L1};
+use crate::types::{vec3, Vec3};
+
+/// Named calibration share for SH diffuse
+/// (factorial in docs/EEVEE_PROBE_EXEC.md). 0 would
+/// delete the term; 1.0 is the physical E/pi with
+/// panel double-count against direct-sum.
+pub const SH_DIFFUSE_GAIN: f64 = 0.35;
+
+/// L0+L1 coefficients, sphere.rt order
+/// (L0, L1 ~ y, L1 ~ z, L1 ~ x), per channel.
+pub type ShCoeffs = [Vec3; 4];
+
+pub const SH_ZERO: ShCoeffs = [Vec3::ZERO; 4];
+
+/// Project six cubemap faces (extent x extent
+/// texels each, row-major readback order) onto
+/// L0+L1 SH: c = sum L(dir) * Y(dir) * d_omega.
+/// Loud None on wrong face count/extent or
+/// non-finite texel -- never a partial extraction.
+pub fn extract_sh(
+    faces: &Vec<Vec<Vec3>>,
+    extent: usize,
+) -> Option<ShCoeffs> {
+    if faces.len() != 6 || extent == 0 {
+        return None;
+    }
+    let mut acc = SH_ZERO;
+    let e = extent as f64;
+    let mut face = 0usize;
+    while face < 6 {
+        if faces[face].len() != extent * extent {
+            return None;
+        }
+        let mut y = 0usize;
+        while y < extent {
+            let mut x = 0usize;
+            while x < extent {
+                let texel = faces[face][y * extent + x];
+                if !texel.is_finite() {
+                    return None;
+                }
+                let u = (x as f64 + 0.5) / e;
+                let v = (y as f64 + 0.5) / e;
+                let dir = face_uv_to_dir(face, u, v)?;
+                let s = 2.0 * u - 1.0;
+                let t = 1.0 - 2.0 * v;
+                let q = 1.0 + s * s + t * t;
+                let d_omega = 4.0 / (e * e * q * q.sqrt());
+                let basis = [
+                    SH_L0,
+                    SH_L1 * dir.y,
+                    SH_L1 * dir.z,
+                    SH_L1 * dir.x,
+                ];
+                let mut k = 0usize;
+                while k < 4 {
+                    acc[k] = acc[k]
+                        .add_scaled(texel, basis[k] * d_omega);
+                    k += 1;
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+        face += 1;
+    }
+    Some(acc)
+}
+
+/// Irradiance over pi at a normal: E/pi =
+/// c0*Y0 + (2/3) * sum c1*Y1 (cosine-lobe factors
+/// pi and 2pi/3 divided through), clamped at zero
+/// per channel like sphere::sh_irradiance. A
+/// constant environment L extracts to E/pi = L
+/// exactly (energy conservation, selftest-pinned).
+pub fn sh_irradiance_over_pi(
+    coeffs: ShCoeffs,
+    normal: Vec3,
+) -> Option<Vec3> {
+    let n = normal.try_normalize()?;
+    let basis = [SH_L0, SH_L1 * n.y, SH_L1 * n.z, SH_L1 * n.x];
+    let mut out = coeffs[0].mul_scalar(basis[0]);
+    let mut k = 1usize;
+    while k < 4 {
+        out = out.add_scaled(coeffs[k], (2.0 / 3.0) * basis[k]);
+        k += 1;
+    }
+    Some(vec3(
+        out.x.max(0.0),
+        out.y.max(0.0),
+        out.z.max(0.0),
+    ))
+}
+
+fn coeff_glsl(name: &str, coeffs: ShCoeffs) -> String {
+    let mut s = String::new();
+    let mut k = 0usize;
+    while k < 4 {
+        s.push_str(
+            format!(
+                "const vec3 {}_{} = vec3({:.6}, {:.6}, {:.6});\n",
+                name, k, coeffs[k].x, coeffs[k].y, coeffs[k].z
+            )
+            .as_str(),
+        );
+        k += 1;
+    }
+    s
+}
+
+/// GLSL single source: coefficient constants for
+/// both probes + shDiffuse(point, normal) reading
+/// E/pi * SH_DIFFUSE_GAIN, influence-blended with
+/// the cubemap select weights. The caller includes
+/// cubemap::select_glsl first (probeInfluence);
+/// select_on=false bakes probe 1 only, matching
+/// the atlas select A/B twin. Zero coefficients
+/// (capture faces, env off) read exactly zero.
+pub fn sh_diffuse_glsl(
+    coeffs1: ShCoeffs,
+    coeffs2: ShCoeffs,
+    select_on: bool,
+) -> String {
+    let mut s = coeff_glsl("SH1", coeffs1);
+    s.push_str(coeff_glsl("SH2", coeffs2).as_str());
+    s.push_str(
+        format!(
+            "vec3 shEval(vec3 c0, vec3 c1, vec3 c2, \
+             vec3 c3, vec3 n) {{\n\
+                 vec3 e = c0 * {:.6} + (2.0 / 3.0) * {:.6}\n\
+                     * (c1 * n.y + c2 * n.z + c3 * n.x);\n\
+                 return max(e, vec3(0.0, 0.0, 0.0));\n\
+             }}\n\
+             vec3 shDiffuse(vec3 p, vec3 n) {{\n\
+                 vec3 probe1 = vec3({:.6}, {:.6}, {:.6});\n\
+                 vec3 probe2 = vec3({:.6}, {:.6}, {:.6});\n\
+                 float a = probeInfluence(p, probe1);\n\
+                 float b = {:.1} > 0.5\n\
+                     ? probeInfluence(p, probe2) : 0.0;\n\
+                 float s = a + b;\n\
+                 float w1 = s > 0.0 ? a / s : 1.0;\n\
+                 float w2 = s > 0.0 ? b / s : 0.0;\n\
+                 vec3 nn = normalize(n);\n\
+                 return (shEval(SH1_0, SH1_1, SH1_2, \
+                     SH1_3, nn) * w1\n\
+                     + shEval(SH2_0, SH2_1, SH2_2, \
+                     SH2_3, nn) * w2) * {:.6};\n\
+             }}\n",
+            SH_L0,
+            SH_L1,
+            CUBEMAP_PROBE_POS[0],
+            CUBEMAP_PROBE_POS[1],
+            CUBEMAP_PROBE_POS[2],
+            CUBEMAP_PROBE2_POS[0],
+            CUBEMAP_PROBE2_POS[1],
+            CUBEMAP_PROBE2_POS[2],
+            if select_on { 1.0 } else { 0.0 },
+            SH_DIFFUSE_GAIN,
+        )
+        .as_str(),
+    );
+    let _ = (SELECT_INFLUENCE_DISTANCE, SELECT_FALLOFF);
+    s
+}
+
+/// CPU selftest: constant-env energy conservation,
+/// hemisphere directionality, solid-angle sum,
+/// loud bad input, gain bounds.
+pub fn selftest_sh_extract() -> Result<usize, &'static str> {
+    let mut n = 0usize;
+    let extent = 64usize;
+    // Constant environment: E/pi == L for every
+    // normal, L1 coefficients vanish.
+    let l = vec3(0.3, 0.5, 0.7);
+    let faces: Vec<Vec<Vec3>> =
+        vec![vec![l; extent * extent]; 6];
+    let coeffs = match extract_sh(&faces, extent) {
+        Some(c) => c,
+        None => return Err("sh extract constant"),
+    };
+    let dirs = [
+        vec3(0.0, 0.0, 1.0),
+        vec3(0.0, 0.0, -1.0),
+        vec3(1.0, 2.0, 3.0),
+        vec3(-2.0, 1.0, -0.5),
+    ];
+    let mut i = 0usize;
+    while i < dirs.len() {
+        let e = match sh_irradiance_over_pi(coeffs, dirs[i]) {
+            Some(v) => v,
+            None => return Err("sh irradiance constant"),
+        };
+        if !e.equals_approx(l, 0.002) {
+            return Err("sh constant energy");
+        }
+        i += 1;
+    }
+    if coeffs[1].length() > 0.002
+        || coeffs[2].length() > 0.002
+        || coeffs[3].length() > 0.002
+    {
+        return Err("sh constant l1 vanish");
+    }
+    n += 1;
+    // Solid angles sum to 4 pi: c0 of unit env is
+    // Y0 * 4 pi = 2 sqrt(pi).
+    let unit: Vec<Vec<Vec3>> =
+        vec![vec![Vec3::ONE; extent * extent]; 6];
+    let cu = match extract_sh(&unit, extent) {
+        Some(c) => c,
+        None => return Err("sh extract unit"),
+    };
+    if (cu[0].x - 3.5449077018110318).abs() > 0.01 {
+        return Err("sh solid angle sum");
+    }
+    n += 1;
+    // Hemisphere env (bright above z=0): up normal
+    // reads most of it, down normal reads ~0 after
+    // clamp, side normal in between.
+    let mut hemi: Vec<Vec<Vec3>> = Vec::new();
+    let mut face = 0usize;
+    while face < 6 {
+        let mut texels: Vec<Vec3> = Vec::new();
+        let mut y = 0usize;
+        while y < extent {
+            let mut x = 0usize;
+            while x < extent {
+                let dir = match face_uv_to_dir(
+                    face,
+                    (x as f64 + 0.5) / extent as f64,
+                    (y as f64 + 0.5) / extent as f64,
+                ) {
+                    Some(d) => d,
+                    None => return Err("sh hemi dir"),
+                };
+                texels.push(if dir.z > 0.0 {
+                    Vec3::ONE
+                } else {
+                    Vec3::ZERO
+                });
+                x += 1;
+            }
+            y += 1;
+        }
+        hemi.push(texels);
+        face += 1;
+    }
+    let ch = match extract_sh(&hemi, extent) {
+        Some(c) => c,
+        None => return Err("sh extract hemi"),
+    };
+    let up = sh_irradiance_over_pi(ch, vec3(0.0, 0.0, 1.0))
+        .ok_or("sh hemi up")?;
+    let down = sh_irradiance_over_pi(ch, vec3(0.0, 0.0, -1.0))
+        .ok_or("sh hemi down")?;
+    let side = sh_irradiance_over_pi(ch, vec3(1.0, 0.0, 0.0))
+        .ok_or("sh hemi side")?;
+    if !(up.x > 0.6 && up.x < 1.1)
+        || down.x > 0.2
+        || !(side.x > down.x && side.x < up.x)
+    {
+        return Err("sh hemisphere directionality");
+    }
+    n += 1;
+    // Loud bad input: face count, texel count,
+    // non-finite texel, zero normal.
+    let short: Vec<Vec<Vec3>> = vec![vec![l; 4]; 5];
+    let bad_len: Vec<Vec<Vec3>> = vec![vec![l; 3]; 6];
+    let mut nan_faces: Vec<Vec<Vec3>> =
+        vec![vec![l; extent * extent]; 6];
+    nan_faces[2][7] = vec3(f64::NAN, 0.0, 0.0);
+    if extract_sh(&short, 2).is_some()
+        || extract_sh(&bad_len, 2).is_some()
+        || extract_sh(&nan_faces, extent).is_some()
+        || extract_sh(&faces, 0).is_some()
+        || sh_irradiance_over_pi(coeffs, Vec3::ZERO).is_some()
+    {
+        return Err("sh loud bad input");
+    }
+    n += 1;
+    // Gain bounds + GLSL carries the entry point
+    // and the injected coefficients.
+    let glsl = sh_diffuse_glsl(coeffs, SH_ZERO, true);
+    if !(SH_DIFFUSE_GAIN > 0.0 && SH_DIFFUSE_GAIN <= 1.0)
+        || !glsl.contains("shDiffuse")
+        || !glsl.contains("SH1_0")
+    {
+        return Err("sh gain/glsl");
+    }
+    n += 1;
+    Ok(n)
+}

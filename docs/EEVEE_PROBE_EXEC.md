@@ -998,3 +998,65 @@ traced 唯一验收）。同树基线先精确复现 42.09。
   左 streak +12.7、mid halo -15.1/-19.8、SH
   extraction/volume bake blocked。帧只落
   build/，bob traced 唯一验收。
+
+## SH extraction 真执行（线4，2027-01-02 本地实测）
+- 诊断：同树基线精确复现 selftest 128、welcome
+  19 checks、reflect+bloom zone 40.53 vs bob
+  traced 39.59、planar +17.57、env +4.77。地板
+  zone 已收敛，上半帧未收敛：full byte lum
+  57.6 vs bob 70.4、upper y<300 67.8 vs 88.9、
+  centre-body 100.7 vs 118.8、body-top
+  (x480-620,y120-200) 65.7 vs 95.2、left/right
+  mid halo -15.1/-19.8。env diffuse 此前是
+  atlas roughness 0.7 采样（GGX 预滤波辐射，
+  非 irradiance）×ENV_I 0.25（studio 环境强度）
+  ×0.35——场景捕获辐射被当解析 studio env
+  衰减。SH extraction/sum 为登记 blocked 项，
+  正承载此项。未削 reflect、未抬曝光。
+- 落地 `src/sh_extract.rt`：双探针真场景
+  cubemap 六面（256² readback，与 atlas remap
+  同 texel）L0+L1 SH 投影，逐 texel 立体角
+  4/(e²(1+s²+t²)^1.5)，irradiance E(n) 余弦瓣
+  因子 (π, 2π/3)，diffuse = albedo×(E/π)×
+  SH_DIFFUSE_GAIN，影响权重混合双探针（与
+  atlas select 同权重，select-off 只读探针1），
+  地板/body 同读，env-off 臂恰零。CPU 参考 +
+  GLSL 单源（系数注入常量），GPL 未抄。
+  reflect_core floor_diffuse CPU mirror 同步
+  新口径，旧 FLOOR_ENV_DIFFUSE_GAIN 删除。
+  提取实测：探针1 L0 lum 0.1394、E/π up
+  0.0478/down 0.0308；探针2 L0 0.1790、up
+  0.0617/down 0.0393（方向性真，非平 ambient）。
+- Factorial（SwiftShader 软件 Vulkan 非真 GPU
+  854×480）：gain 0.6 zone 41.03、body-top
+  66.2、full 57.8；gain 1.0（物理 E/π）zone
+  41.46、body-top 66.5、centre x300-450
+  -16.4→-15.7、full 58.1，但 cornerL
+  +13.7→+14.7——SH diffuse 空间近均匀，
+  抬 body 的同时抬已超的地板角落（捕获单次
+  反弹无遮挡，panel 辐射与 direct-sum 重叠），
+  两臂拒绝。定版 0.35：zone 40.53→40.76
+  （+0.23 如实登记小回退）、on 40.16、
+  planar-off 22.80、env-off 35.16 与 both-off
+  21.76 与基线逐字不变、planar +17.36、env
+  +5.00、interaction +3.96、p999 gap +37.9，
+  reflect 肉眼可见（并排目检 panel streak +
+  body 镜像，planar-off 无反射）；body-top
+  65.7→65.9、full 57.6→57.7、centre -16.4
+  不变、cornerL +14.0。机制替换近中性：
+  旧采样量级与 E/π×0.35 接近，收益是
+  irradiance 方向性与 blocked 出清，非均值。
+  selftest 128→133（常数环境 E/π=L 能量守恒、
+  立体角和 4π、半球方向性、坏输入 loud、
+  gain 界）、welcome checks 19→21（双探针
+  SH 门）、gpu_probe 6 全绿。
+- 负向探针：gain 0 自测挂（sh gain/glsl）；
+  坏 ICD exit 3 loud BLOCKED、帧 mtime 不变。
+- 残余：body-top -29.3（direct diffuse/
+  gradient 纹理标定）、centre -16.4、左
+  streak +12.9、mid halo -15.0/-19.6、SH
+  单次捕获无遮挡/无多次反弹（空间变化待
+  volume probe）、roughness mix-to-SH
+  specular、sunlight extraction、volume
+  bake blocked。帧只落 build/，bob traced
+  唯一验收。
