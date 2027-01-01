@@ -1,0 +1,839 @@
+// hb_pc_render::device — Vulkan execution face for
+// the welcome pc-render (line R2): hb_gpu device
+// bring-up (fog_device, SwiftShader ICD pinned by the
+// driver), hb_gpu sys externs, linked lit plans from
+// program.rt. One colour + depth framebuffer, one
+// pipeline per program class, one descriptor set +
+// indexed draw per part, readback to host pixels.
+// Every handle destroyed on every path; no ICD / no
+// device is Blocked, never a fake frame and never a
+// bob fallback. SwiftShader is a CPU Vulkan
+// implementation. bob traced remains the sole
+// acceptance truth; this frame enters no preview,
+// gallery, similarity ledger, or verify.
+
+use hb_gpu::fog_depth::{
+    create_nearest_sampler, DescriptorImageInfo,
+};
+use hb_gpu::fog_device::{
+    bring_up_fog_device, teardown_fog_device, FogDevice,
+};
+use hb_gpu::geometry::{
+    DescriptorBufferInfo, DescriptorPoolCreateInfo,
+    DescriptorPoolSize, DescriptorSetAllocateInfo,
+    DescriptorSetLayoutBinding,
+    DescriptorSetLayoutCreateInfo, WriteDescriptorSet,
+};
+use hb_gpu::pipeline::err_at;
+use hb_gpu::probe::ProbeOutcome;
+use hb_gpu::resources::{allocate, create_shader_module};
+use crate::device_resources::{
+    create_filled_buffer, create_image, create_pipeline,
+    create_sampler_image,
+};
+use crate::device_submit::submit;
+use hb_gpu::spirv_lit_draw::sampler_clear_color;
+use hb_gpu::spirv_lit_link::{LinkedKind, LitLinkPlan};
+use hb_gpu::sys::*;
+
+
+#[derive(Drop, Clone, Debug)]
+pub struct DrawItem {
+    pub plan_index: usize,
+    pub vertex_bytes: Vec<u8>,
+    pub stride: u32,
+    // (location, format, offset) per attribute slot.
+    pub slots: Vec<(u32, u32, u32)>,
+    pub index_bytes: Vec<u8>,
+    pub index_count: u32,
+    // Per linked descriptor: uniform block bytes, or
+    // empty for a combined sampler.
+    pub uniform_bytes: Vec<Vec<u8>>,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct FrameResult {
+    pub device_name: String,
+    pub device_type: u32,
+    pub api_version: u32,
+    pub pixels: Vec<u8>,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub enum RenderOutcome {
+    Ok(FrameResult),
+    Blocked(String),
+    Err(String),
+}
+
+#[derive(Drop)]
+pub struct Handles {
+    pub image: VkHandle,
+    pub image_memory: VkHandle,
+    pub view: VkHandle,
+    pub depth_image: VkHandle,
+    pub depth_memory: VkHandle,
+    pub depth_view: VkHandle,
+    pub readback: VkHandle,
+    pub readback_memory: VkHandle,
+    pub render_pass: VkHandle,
+    pub framebuffer: VkHandle,
+    pub command_pool: VkHandle,
+    pub descriptor_pool: VkHandle,
+    pub sampler: VkHandle,
+    pub modules: Vec<VkHandle>,
+    pub pipeline_layouts: Vec<VkHandle>,
+    pub pipelines: Vec<VkHandle>,
+    pub descriptor_layouts: Vec<VkHandle>,
+    pub buffers: Vec<(VkHandle, VkHandle)>,
+    pub textures: Vec<(VkHandle, VkHandle, VkHandle)>,
+}
+
+impl Handles {
+    fn new() -> Handles {
+        Handles {
+            image: 0,
+            image_memory: 0,
+            view: 0,
+            depth_image: 0,
+            depth_memory: 0,
+            depth_view: 0,
+            readback: 0,
+            readback_memory: 0,
+            render_pass: 0,
+            framebuffer: 0,
+            command_pool: 0,
+            descriptor_pool: 0,
+            sampler: 0,
+            modules: Vec::new(),
+            pipeline_layouts: Vec::new(),
+            pipelines: Vec::new(),
+            descriptor_layouts: Vec::new(),
+            buffers: Vec::new(),
+            textures: Vec::new(),
+        }
+    }
+    unsafe fn destroy(&self, device: VkHandle) {
+        let null = std::ptr::null();
+        let mut i = 0usize;
+        while i < self.pipelines.len() {
+            vkDestroyPipeline(device, self.pipelines[i], null);
+            i += 1;
+        }
+        i = 0;
+        while i < self.pipeline_layouts.len() {
+            vkDestroyPipelineLayout(
+                device,
+                self.pipeline_layouts[i],
+                null,
+            );
+            i += 1;
+        }
+        i = 0;
+        while i < self.modules.len() {
+            vkDestroyShaderModule(device, self.modules[i], null);
+            i += 1;
+        }
+        if self.descriptor_pool != 0 {
+            vkDestroyDescriptorPool(
+                device,
+                self.descriptor_pool,
+                null,
+            );
+        }
+        i = 0;
+        while i < self.descriptor_layouts.len() {
+            vkDestroyDescriptorSetLayout(
+                device,
+                self.descriptor_layouts[i],
+                null,
+            );
+            i += 1;
+        }
+        i = 0;
+        while i < self.textures.len() {
+            let (image, memory, view) = self.textures[i];
+            if view != 0 {
+                vkDestroyImageView(device, view, null);
+            }
+            if image != 0 {
+                vkDestroyImage(device, image, null);
+            }
+            if memory != 0 {
+                vkFreeMemory(device, memory, null);
+            }
+            i += 1;
+        }
+        if self.sampler != 0 {
+            vkDestroySampler(device, self.sampler, null);
+        }
+        i = 0;
+        while i < self.buffers.len() {
+            let (buffer, memory) = self.buffers[i];
+            if buffer != 0 {
+                vkDestroyBuffer(device, buffer, null);
+            }
+            if memory != 0 {
+                vkFreeMemory(device, memory, null);
+            }
+            i += 1;
+        }
+        if self.command_pool != 0 {
+            vkDestroyCommandPool(device, self.command_pool, null);
+        }
+        if self.framebuffer != 0 {
+            vkDestroyFramebuffer(device, self.framebuffer, null);
+        }
+        if self.render_pass != 0 {
+            vkDestroyRenderPass(device, self.render_pass, null);
+        }
+        if self.readback != 0 {
+            vkDestroyBuffer(device, self.readback, null);
+        }
+        if self.readback_memory != 0 {
+            vkFreeMemory(device, self.readback_memory, null);
+        }
+        if self.depth_view != 0 {
+            vkDestroyImageView(device, self.depth_view, null);
+        }
+        if self.depth_image != 0 {
+            vkDestroyImage(device, self.depth_image, null);
+        }
+        if self.depth_memory != 0 {
+            vkFreeMemory(device, self.depth_memory, null);
+        }
+        if self.view != 0 {
+            vkDestroyImageView(device, self.view, null);
+        }
+        if self.image != 0 {
+            vkDestroyImage(device, self.image, null);
+        }
+        if self.image_memory != 0 {
+            vkFreeMemory(device, self.image_memory, null);
+        }
+    }
+}
+
+fn outcome_of(outcome: ProbeOutcome) -> RenderOutcome {
+    match outcome {
+        ProbeOutcome::Blocked(r) => RenderOutcome::Blocked(r),
+        ProbeOutcome::Err(r) => RenderOutcome::Err(r),
+        ProbeOutcome::Ok(_) => RenderOutcome::Err(
+            "pc-render: unexpected frame outcome".to_string(),
+        ),
+    }
+}
+
+pub fn render(
+    plans: &[LitLinkPlan],
+    draws: &[DrawItem],
+    width: u32,
+    height: u32,
+    clear_rgba: [f32; 4],
+) -> RenderOutcome {
+    if width == 0 || height == 0 || draws.is_empty() {
+        return RenderOutcome::Err(format!(
+            "pc-render size {}x{} draws {}",
+            width,
+            height,
+            draws.len()
+        ));
+    }
+    let dev = unsafe {
+        match bring_up_fog_device(b"humanoc-pc-render\0") {
+            Ok(d) => d,
+            Err(outcome) => return outcome_of(outcome),
+        }
+    };
+    let mut h = Handles::new();
+    let result = unsafe {
+        render_inner(
+            &dev,
+            &mut h,
+            plans,
+            draws,
+            width,
+            height,
+            clear_rgba,
+        )
+    };
+    unsafe {
+        h.destroy(dev.device);
+        teardown_fog_device(&dev);
+    }
+    match result {
+        Ok(pixels) => RenderOutcome::Ok(FrameResult {
+            device_name: dev.name.clone(),
+            device_type: dev.device_type,
+            api_version: dev.api_version,
+            pixels,
+        }),
+        Err(outcome) => outcome_of(outcome),
+    }
+}
+
+#[derive(Drop)]
+pub struct PreparedDraw {
+    pub plan_index: usize,
+    pub vertex_buffer: VkHandle,
+    pub index_buffer: VkHandle,
+    pub index_count: u32,
+    pub sets: Vec<VkHandle>,
+}
+
+unsafe fn render_inner(
+    dev: &FogDevice,
+    h: &mut Handles,
+    plans: &[LitLinkPlan],
+    draws: &[DrawItem],
+    width: u32,
+    height: u32,
+    clear_rgba: [f32; 4],
+) -> Result<Vec<u8>, ProbeOutcome> {
+    let device = dev.device;
+    let (image, memory, view) = create_image(
+        dev,
+        width,
+        height,
+        VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT
+            | VK_IMAGE_USAGE_TRANSFER_SRC,
+        VK_IMAGE_ASPECT_COLOR,
+        "pc-render colour",
+    )?;
+    h.image = image;
+    h.image_memory = memory;
+    h.view = view;
+    let (dimage, dmemory, dview) = create_image(
+        dev,
+        width,
+        height,
+        VK_FORMAT_D32_SFLOAT,
+        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT,
+        VK_IMAGE_ASPECT_DEPTH,
+        "pc-render depth",
+    )?;
+    h.depth_image = dimage;
+    h.depth_memory = dmemory;
+    h.depth_view = dview;
+    // Readback buffer.
+    let readback_len =
+        (width as usize) * (height as usize) * 4;
+    let buffer_info = BufferCreateInfo {
+        s_type: ST_BUFFER_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        size: readback_len as u64,
+        usage: VK_BUFFER_USAGE_TRANSFER_DST,
+        sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+        queue_family_index_count: 0,
+        p_queue_family_indices: std::ptr::null(),
+    };
+    let r = vkCreateBuffer(
+        device,
+        &buffer_info,
+        std::ptr::null(),
+        &mut h.readback,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateBuffer(pc readback)", r));
+    }
+    let mut req = MemoryRequirements {
+        size: 0,
+        alignment: 0,
+        memory_type_bits: 0,
+    };
+    vkGetBufferMemoryRequirements(device, h.readback, &mut req);
+    h.readback_memory = allocate(
+        device,
+        &dev.type_flags[..],
+        &req,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE
+            | VK_MEMORY_PROPERTY_HOST_COHERENT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE,
+        "pc-render readback",
+    )?;
+    let r = vkBindBufferMemory(
+        device,
+        h.readback,
+        h.readback_memory,
+        0,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkBindBufferMemory(pc readback)", r));
+    }
+
+    // Render pass: colour + depth, both cleared.
+    let attachments = [
+        AttachmentDescription {
+            flags: 0,
+            format: VK_FORMAT_R8G8B8A8_UNORM,
+            samples: VK_SAMPLE_COUNT_1,
+            load_op: VK_ATTACHMENT_LOAD_OP_CLEAR,
+            store_op: VK_ATTACHMENT_STORE_OP_STORE,
+            stencil_load_op: VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            stencil_store_op: VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+            final_layout:
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        },
+        AttachmentDescription {
+            flags: 0,
+            format: VK_FORMAT_D32_SFLOAT,
+            samples: VK_SAMPLE_COUNT_1,
+            load_op: VK_ATTACHMENT_LOAD_OP_CLEAR,
+            store_op: VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            stencil_load_op: VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            stencil_store_op: VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+            final_layout:
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        },
+    ];
+    let color_ref = AttachmentReference {
+        attachment: 0,
+        layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    };
+    let depth_ref = AttachmentReference {
+        attachment: 1,
+        layout: VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+    };
+    let subpass = SubpassDescription {
+        flags: 0,
+        pipeline_bind_point: VK_PIPELINE_BIND_POINT_GRAPHICS,
+        input_attachment_count: 0,
+        p_input_attachments: std::ptr::null(),
+        color_attachment_count: 1,
+        p_color_attachments: &color_ref,
+        p_resolve_attachments: std::ptr::null(),
+        p_depth_stencil_attachment: &depth_ref,
+        preserve_attachment_count: 0,
+        p_preserve_attachments: std::ptr::null(),
+    };
+    let dependency = SubpassDependency {
+        src_subpass: VK_SUBPASS_EXTERNAL,
+        dst_subpass: 0,
+        src_stage_mask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT
+            | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS,
+        dst_stage_mask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT
+            | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS,
+        src_access_mask: 0,
+        dst_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE
+            | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE,
+        dependency_flags: 0,
+    };
+    let pass_info = RenderPassCreateInfo {
+        s_type: ST_RENDER_PASS_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        attachment_count: 2,
+        p_attachments: attachments.as_ptr(),
+        subpass_count: 1,
+        p_subpasses: &subpass,
+        dependency_count: 1,
+        p_dependencies: &dependency,
+    };
+    let r = vkCreateRenderPass(
+        device,
+        &pass_info,
+        std::ptr::null(),
+        &mut h.render_pass,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateRenderPass(pc-render)", r));
+    }
+    let fb_attachments = [h.view, h.depth_view];
+    let fb_info = FramebufferCreateInfo {
+        s_type: ST_FRAMEBUFFER_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        render_pass: h.render_pass,
+        attachment_count: 2,
+        p_attachments: fb_attachments.as_ptr(),
+        width,
+        height,
+        layers: 1,
+    };
+    let r = vkCreateFramebuffer(
+        device,
+        &fb_info,
+        std::ptr::null(),
+        &mut h.framebuffer,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateFramebuffer(pc-render)", r));
+    }
+
+    h.sampler = create_nearest_sampler(device)?;
+
+    // Descriptor layouts: one layout per (plan, set);
+    // pool sized for every draw's sets.
+    let mut plan_layouts: Vec<Vec<VkHandle>> = Vec::new();
+    let mut pool_counts: Vec<(u32, u32)> = Vec::new();
+    let mut total_sets = 0u32;
+    let mut p = 0usize;
+    while p < plans.len() {
+        let plan = &plans[p];
+        let mut max_set = 0u32;
+        let mut d = 0usize;
+        while d < plan.descriptors.len() {
+            if plan.descriptors[d].set > max_set {
+                max_set = plan.descriptors[d].set;
+            }
+            d += 1;
+        }
+        let mut layouts: Vec<VkHandle> = Vec::new();
+        let mut set = 0u32;
+        while set <= max_set {
+            let mut bindings: Vec<DescriptorSetLayoutBinding> =
+                Vec::new();
+            let mut d = 0usize;
+            while d < plan.descriptors.len() {
+                let desc = &plan.descriptors[d];
+                if desc.set == set {
+                    bindings.push(DescriptorSetLayoutBinding {
+                        binding: desc.binding,
+                        descriptor_type: match desc.kind {
+                            LinkedKind::UniformBuffer => {
+                                VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                            }
+                            LinkedKind::CombinedSampler => {
+                                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                            }
+                        },
+                        descriptor_count: 1,
+                        stage_flags: desc.stage_flags,
+                        p_immutable_samplers: std::ptr::null(),
+                    });
+                }
+                d += 1;
+            }
+            let layout_info = DescriptorSetLayoutCreateInfo {
+                s_type: ST_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                p_next: std::ptr::null(),
+                flags: 0,
+                binding_count: bindings.len() as u32,
+                p_bindings: if bindings.is_empty() {
+                    std::ptr::null()
+                } else {
+                    bindings.as_ptr()
+                },
+            };
+            let mut layout: VkHandle = 0;
+            let r = vkCreateDescriptorSetLayout(
+                device,
+                &layout_info
+                    as *const DescriptorSetLayoutCreateInfo
+                    as *const u8,
+                std::ptr::null(),
+                &mut layout,
+            );
+            if r != VK_SUCCESS {
+                return Err(err_at(
+                    "vkCreateDescriptorSetLayout(pc-render)",
+                    r,
+                ));
+            }
+            h.descriptor_layouts.push(layout);
+            layouts.push(layout);
+            set += 1;
+        }
+        plan_layouts.push(layouts);
+        p += 1;
+    }
+    // Pool counts across all draws.
+    let mut di = 0usize;
+    while di < draws.len() {
+        let plan = &plans[draws[di].plan_index];
+        total_sets += plan_layouts[draws[di].plan_index].len() as u32;
+        let mut d = 0usize;
+        while d < plan.descriptors.len() {
+            let ty = match plan.descriptors[d].kind {
+                LinkedKind::UniformBuffer => {
+                    VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                }
+                LinkedKind::CombinedSampler => {
+                    VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                }
+            };
+            let mut merged = false;
+            let mut q = 0usize;
+            while q < pool_counts.len() {
+                if pool_counts[q].0 == ty {
+                    pool_counts[q].1 += 1;
+                    merged = true;
+                }
+                q += 1;
+            }
+            if !merged {
+                pool_counts.push((ty, 1));
+            }
+            d += 1;
+        }
+        di += 1;
+    }
+    let pool_sizes: Vec<DescriptorPoolSize> = pool_counts
+        .iter()
+        .map(|(ty, count)| DescriptorPoolSize {
+            descriptor_type: *ty,
+            descriptor_count: *count,
+        })
+        .collect();
+    let pool_info = DescriptorPoolCreateInfo {
+        s_type: ST_DESCRIPTOR_POOL_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        max_sets: total_sets,
+        pool_size_count: pool_sizes.len() as u32,
+        p_pool_sizes: pool_sizes.as_ptr(),
+    };
+    let r = vkCreateDescriptorPool(
+        device,
+        &pool_info as *const DescriptorPoolCreateInfo
+            as *const u8,
+        std::ptr::null(),
+        &mut h.descriptor_pool,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateDescriptorPool(pc-render)", r));
+    }
+
+    // Pipelines, one per plan. Vertex input shape comes
+    // from the first draw of that plan (all draws of a
+    // plan share the attribute layout by construction).
+    let mut p = 0usize;
+    while p < plans.len() {
+        let plan = &plans[p];
+        let vertex_module = create_shader_module(
+            device,
+            &plan.vertex_words[..],
+            "vkCreateShaderModule(pc vertex)",
+        )?;
+        h.modules.push(vertex_module);
+        let fragment_module = create_shader_module(
+            device,
+            &plan.fragment_words[..],
+            "vkCreateShaderModule(pc fragment)",
+        )?;
+        h.modules.push(fragment_module);
+        let layout_info = PipelineLayoutCreateInfo {
+            s_type: ST_PIPELINE_LAYOUT_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            set_layout_count: plan_layouts[p].len() as u32,
+            p_set_layouts: plan_layouts[p].as_ptr(),
+            push_constant_range_count: 0,
+            p_push_constant_ranges: std::ptr::null(),
+        };
+        let mut pipeline_layout: VkHandle = 0;
+        let r = vkCreatePipelineLayout(
+            device,
+            &layout_info,
+            std::ptr::null(),
+            &mut pipeline_layout,
+        );
+        if r != VK_SUCCESS {
+            return Err(err_at(
+                "vkCreatePipelineLayout(pc-render)",
+                r,
+            ));
+        }
+        h.pipeline_layouts.push(pipeline_layout);
+        let first = draws
+            .iter()
+            .find(|d| d.plan_index == p)
+            .ok_or_else(|| {
+                ProbeOutcome::Err(format!(
+                    "pc-render plan {} has no draws",
+                    plan.name
+                ))
+            })?;
+        let pipeline = create_pipeline(
+            dev,
+            h,
+            vertex_module,
+            fragment_module,
+            pipeline_layout,
+            first,
+            width,
+            height,
+        )?;
+        h.pipelines.push(pipeline);
+        p += 1;
+    }
+
+    // Per-draw buffers, sampler images, descriptor sets.
+    let mut prepared: Vec<PreparedDraw> = Vec::new();
+    let mut sampler_images: Vec<(VkHandle, u32, [f32; 4])> =
+        Vec::new();
+    let mut di = 0usize;
+    while di < draws.len() {
+        let draw = &draws[di];
+        let plan = &plans[draw.plan_index];
+        let vertex_buffer = create_filled_buffer(
+            dev,
+            h,
+            VK_BUFFER_USAGE_VERTEX_BUFFER,
+            &draw.vertex_bytes[..],
+            "pc vertex buffer",
+        )?;
+        let index_buffer = create_filled_buffer(
+            dev,
+            h,
+            VK_BUFFER_USAGE_INDEX_BUFFER,
+            &draw.index_bytes[..],
+            "pc index buffer",
+        )?;
+        let mut image_infos: Vec<DescriptorImageInfo> = Vec::new();
+        let mut buffer_infos: Vec<DescriptorBufferInfo> =
+            Vec::new();
+        let mut d = 0usize;
+        while d < plan.descriptors.len() {
+            let desc = &plan.descriptors[d];
+            match desc.kind {
+                LinkedKind::UniformBuffer => {
+                    let buffer = create_filled_buffer(
+                        dev,
+                        h,
+                        VK_BUFFER_USAGE_UNIFORM_BUFFER,
+                        &draw.uniform_bytes[d][..],
+                        "pc uniform buffer",
+                    )?;
+                    buffer_infos.push(DescriptorBufferInfo {
+                        buffer,
+                        offset: 0,
+                        range: desc.block_size as u64,
+                    });
+                    image_infos.push(DescriptorImageInfo {
+                        sampler: 0,
+                        image_view: 0,
+                        image_layout: 0,
+                    });
+                }
+                LinkedKind::CombinedSampler => {
+                    let (image, view, layers) =
+                        create_sampler_image(
+                            dev,
+                            h,
+                            desc.name.as_str(),
+                            desc.type_name.as_str(),
+                        )?;
+                    buffer_infos.push(DescriptorBufferInfo {
+                        buffer: 0,
+                        offset: 0,
+                        range: 0,
+                    });
+                    image_infos.push(DescriptorImageInfo {
+                        sampler: h.sampler,
+                        image_view: view,
+                        image_layout:
+                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    });
+                    // Env compensation (registered):
+                    // the studio env-atlas/skybox asset
+                    // is not fetched (ListLoader
+                    // Loading), so its sampler clears to
+                    // a warm bright neutral standing in
+                    // for the studio environment, never
+                    // presented as the asset.
+                    let clear = match desc.name.as_str() {
+                        "scene_envAtlas" | "scene_skybox" => {
+                            [0.9, 0.86, 0.8, 1.0]
+                        }
+                        _ => sampler_clear_color(
+                            desc.name.as_str(),
+                        ),
+                    };
+                    sampler_images.push((image, layers, clear));
+                }
+            }
+            d += 1;
+        }
+        let layouts = &plan_layouts[draw.plan_index];
+        let mut sets: Vec<VkHandle> = vec![0; layouts.len()];
+        let alloc_info = DescriptorSetAllocateInfo {
+            s_type: ST_DESCRIPTOR_SET_ALLOCATE_INFO,
+            p_next: std::ptr::null(),
+            descriptor_pool: h.descriptor_pool,
+            descriptor_set_count: layouts.len() as u32,
+            p_set_layouts: layouts.as_ptr(),
+        };
+        let r = vkAllocateDescriptorSets(
+            device,
+            &alloc_info as *const DescriptorSetAllocateInfo
+                as *const u8,
+            sets.as_mut_ptr(),
+        );
+        if r != VK_SUCCESS {
+            return Err(err_at(
+                "vkAllocateDescriptorSets(pc-render)",
+                r,
+            ));
+        }
+        let mut writes: Vec<WriteDescriptorSet> = Vec::new();
+        let mut d = 0usize;
+        while d < plan.descriptors.len() {
+            let desc = &plan.descriptors[d];
+            writes.push(WriteDescriptorSet {
+                s_type: ST_WRITE_DESCRIPTOR_SET,
+                p_next: std::ptr::null(),
+                dst_set: sets[desc.set as usize],
+                dst_binding: desc.binding,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: match desc.kind {
+                    LinkedKind::UniformBuffer => {
+                        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                    }
+                    LinkedKind::CombinedSampler => {
+                        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                    }
+                },
+                p_image_info: if desc.kind
+                    == LinkedKind::CombinedSampler
+                {
+                    &image_infos[d] as *const DescriptorImageInfo
+                        as *const u8
+                } else {
+                    std::ptr::null()
+                },
+                p_buffer_info: if desc.kind
+                    == LinkedKind::UniformBuffer
+                {
+                    &buffer_infos[d]
+                } else {
+                    std::ptr::null()
+                },
+                p_texel_buffer_view: std::ptr::null(),
+            });
+            d += 1;
+        }
+        vkUpdateDescriptorSets(
+            device,
+            writes.len() as u32,
+            writes.as_ptr() as *const WriteDescriptorSet
+                as *const u8,
+            0,
+            std::ptr::null(),
+        );
+        prepared.push(PreparedDraw {
+            plan_index: draw.plan_index,
+            vertex_buffer,
+            index_buffer,
+            index_count: draw.index_count,
+            sets,
+        });
+        di += 1;
+    }
+
+    submit(
+        dev,
+        h,
+        &prepared[..],
+        &sampler_images[..],
+        width,
+        height,
+        clear_rgba,
+    )
+}
+
