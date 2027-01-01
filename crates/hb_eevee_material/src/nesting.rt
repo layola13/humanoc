@@ -1,0 +1,593 @@
+// Env nesting series form (eevee branch, material
+// line): the registered residual "env nesting
+// rho < 1 keeps share form, not series form"
+// (sheen.rt / coat.rt). Diagnosis first, executed
+// directional_albedo vs the old env share form
+// share + (1 - share)*base_e (ball/mirror/glsl/
+// frame): grey diffuse rho = 0.5, specular 0,
+// under full white sheen roughness 1 head-on the
+// direct stack integrates to 0.5117 while env
+// share gave 0.5707 (+0.059); rho 0.25 rough 0.5:
+// 0.2407 vs 0.2753. Coat rho 0.5 rough 0.25:
+// direct 0.5003 vs share 0.5200. White rho = 1
+// agreed (both 1), which hid the defect: the
+// share form transmits (1 - share) into the
+// substrate once and never accounts the entry
+// hemisphere-average transmission (1 - s) nor the
+// underside bounce series 1/(1 - s*B_avg), the
+// same two factors the direct path executes via
+// attenuation + coupling (sheen.rt/coat.rt).
+// Mechanism (geometric series, Eevee GPL nothing
+// copied): per layer, env albedo =
+// share(mu_v) + (1 - share(mu_v)) * (1 - s)
+//   * B(mu_v) / (1 - s*B_avg),
+// s = w*c*E_avg (sheen) or w*sr (coat), B the
+// substrate directional albedo (base_env_albedo,
+// then the sheen-nested albedo under coat),
+// B_avg its hemisphere average in closed form
+// (base_avg/under_avg below), CPU/GLSL identical.
+// Grey diffuse B = B_avg = rho reduces exactly to
+// the direct closed form; white B = B_avg = 1 is
+// furnace-exact 1; black B = 0 is share alone;
+// w = 0 is exactly the substrate (legacy).
+// Residuals, loud: B_avg is the hemisphere-average
+// underside assumption, not a layer walk; the
+// Oren-Nayar B_avg and the sheen/coat cross term
+// use separable closed forms (exact white/grey/
+// black, strata-oracle error pinned in selftest);
+// the
+// specular lobe under sheen/coat in the direct
+// path still gets no return series; directional
+// envAtlas sampling stays blocked (lib.rt).
+// bob traced sole acceptance; frames build/ only.
+
+use crate::bxdf::{saturate, Rgb};
+use crate::error::{expect, EeveeMaterialResult};
+
+/// Inputs of the nested env albedo: base layer
+/// (env::base_env_albedo arguments) plus sheen
+/// and coat layer parameters, ball/mirror form.
+#[derive(Clone, Copy, Debug)]
+pub struct EnvNestParams {
+    pub base_color: Rgb,
+    pub metallic: f32,
+    pub roughness: f32,
+    pub diffuse_roughness: f32,
+    pub f0: Rgb,
+    pub ceiling: f32,
+    pub sheen: f32,
+    pub sheen_color: Rgb,
+    pub sheen_roughness: f32,
+    pub clearcoat: f32,
+    pub clearcoat_roughness: f32,
+}
+
+fn base_at(p: &EnvNestParams, mu: f32) -> Rgb {
+    crate::env::base_env_albedo(
+        p.base_color,
+        p.metallic,
+        p.roughness,
+        p.diffuse_roughness,
+        p.f0,
+        p.ceiling,
+        mu,
+    )
+}
+
+fn sheen_weight(p: &EnvNestParams) -> f32 {
+    saturate(p.sheen) * (1.0 - saturate(p.metallic))
+}
+
+/// Underside return share per channel,
+/// s = sheen_w * color * E_avg (sheen.rt).
+fn sheen_s(p: &EnvNestParams) -> Rgb {
+    let w = sheen_weight(p);
+    if w <= 0.0 {
+        return [0.0, 0.0, 0.0];
+    }
+    let e_avg = crate::sheen::sheen_albedo_avg(
+        p.sheen_roughness,
+    );
+    [
+        w * saturate(p.sheen_color[0]) * e_avg,
+        w * saturate(p.sheen_color[1]) * e_avg,
+        w * saturate(p.sheen_color[2]) * e_avg,
+    ]
+}
+
+/// Sheen-nested albedo at mu given the substrate
+/// hemisphere average b_avg and return share s.
+fn under_at(
+    p: &EnvNestParams,
+    mu: f32,
+    b_avg: Rgb,
+    s: Rgb,
+) -> Rgb {
+    let base = base_at(p, mu);
+    let w = sheen_weight(p);
+    let e = crate::lut::sheen_env_albedo(
+        mu,
+        p.sheen_roughness,
+    );
+    let mut out = [0.0f32; 3];
+    let mut c = 0usize;
+    while c < 3 {
+        let share = w * saturate(p.sheen_color[c]) * e;
+        out[c] = share
+            + (1.0 - share) * (1.0 - s[c]) * base[c]
+                / (1.0 - s[c] * b_avg[c]).max(1e-4);
+        c += 1;
+    }
+    out
+}
+
+/// Hemisphere average 2*int B(mu) mu dmu of the
+/// base albedo, closed form: avg E_total = sr and
+/// avg T_total = 1 - sr exactly (env.rt exit
+/// split), so B_avg = rho*(1-sr)^2/(1-rho*sr) + sr
+/// per channel. Exact for Lambert diffuse. For
+/// Oren-Nayar diffuse the diffuse factor average
+/// is (1-sr)^2*(a + 64*b/(45*pi)) with a/b the ON
+/// coefficients (env.rt): the double hemisphere
+/// integral of the ON lobe at constant T = 1 - sr
+/// is a + 64b/(45pi) exactly (sin_alpha*tan_beta
+/// term integrates to 16/45); T(mu) shape variation
+/// is the labelled residual, error pinned against
+/// the strata oracle in selftest. No per-pixel
+/// quadrature: strata loops in the GLSL twin blew
+/// up SPIR-V lowering / SwiftShader compile.
+fn base_avg(p: &EnvNestParams) -> Rgb {
+    let sr = crate::env::interface_ms_avg(
+        p.roughness,
+        p.f0,
+        p.ceiling,
+    );
+    let m = saturate(p.metallic);
+    // sigma = 0 gives a = 1, b = 0, on = 1 exactly.
+    let sigma = saturate(p.diffuse_roughness)
+        * crate::bxdf::PI
+        * 0.5;
+    let s2 = sigma * sigma;
+    let a = 1.0 - 0.5 * s2 / (s2 + 0.33);
+    let b = 0.45 * s2 / (s2 + 0.09);
+    let on = a + 64.0 * b / (45.0 * crate::bxdf::PI);
+    let mut out = [0.0f32; 3];
+    let mut c = 0usize;
+    while c < 3 {
+        let rho = p.base_color[c] * (1.0 - m);
+        out[c] = rho * on * (1.0 - sr[c]) * (1.0 - sr[c])
+            / (1.0 - saturate(rho) * sr[c]).max(1e-4)
+            + sr[c];
+        c += 1;
+    }
+    out
+}
+
+fn base_avg_strata(p: &EnvNestParams) -> Rgb {
+    let mut acc = [0.0f32; 3];
+    let mut i = 0usize;
+    while i < 32 {
+        let mu = (i as f32 + 0.5) / 32.0;
+        let b = base_at(p, mu);
+        let mut c = 0usize;
+        while c < 3 {
+            acc[c] += b[c] * mu;
+            c += 1;
+        }
+        i += 1;
+    }
+    [
+        2.0 * acc[0] / 32.0,
+        2.0 * acc[1] / 32.0,
+        2.0 * acc[2] / 32.0,
+    ]
+}
+
+/// Hemisphere average of the sheen-nested albedo
+/// (coat substrate), separable closed form
+/// s + (1-s)^2*B_avg/(1-s*B_avg) per channel:
+/// avg[(1-share(mu))*B(mu)] with the cross term
+/// avg[E(mu)*B(mu)] approximated by E_avg*B_avg.
+/// Exact for white (B = 1), grey diffuse
+/// (B constant), black (B = 0) and sheen-free
+/// (s = 0 gives B_avg); specular substrates carry
+/// the cross-term residual, pinned against the
+/// strata oracle in selftest.
+fn under_avg(b_avg: Rgb, s: Rgb) -> Rgb {
+    let mut out = [0.0f32; 3];
+    let mut c = 0usize;
+    while c < 3 {
+        out[c] = s[c]
+            + (1.0 - s[c]) * (1.0 - s[c]) * b_avg[c]
+                / (1.0 - s[c] * b_avg[c]).max(1e-4);
+        c += 1;
+    }
+    out
+}
+
+/// Strata oracle for under_avg (selftest only,
+/// never executed in shading or GLSL).
+fn under_avg_strata(
+    p: &EnvNestParams,
+    b_avg: Rgb,
+    s: Rgb,
+) -> Rgb {
+    let mut acc = [0.0f32; 3];
+    let mut i = 0usize;
+    while i < 32 {
+        let mu = (i as f32 + 0.5) / 32.0;
+        let u = under_at(p, mu, b_avg, s);
+        let mut c = 0usize;
+        while c < 3 {
+            acc[c] += u[c] * mu;
+            c += 1;
+        }
+        i += 1;
+    }
+    [
+        2.0 * acc[0] / 32.0,
+        2.0 * acc[1] / 32.0,
+        2.0 * acc[2] / 32.0,
+    ]
+}
+
+/// Nested uniform-env directional albedo at no_v:
+/// coat over sheen over base, series form per
+/// layer (see header). Sheen/coat weight 0 layers
+/// are exact identities, so sheen/coat-free
+/// surfaces keep the legacy base term bit-exact.
+pub fn env_nested_albedo(
+    p: &EnvNestParams,
+    no_v: f32,
+) -> Rgb {
+    let s = sheen_s(p);
+    let coat_w = saturate(p.clearcoat);
+    let b_avg = if sheen_weight(p) > 0.0 || coat_w > 0.0 {
+        base_avg(p)
+    } else {
+        [0.0, 0.0, 0.0]
+    };
+    let under = under_at(p, no_v, b_avg, s);
+    if coat_w <= 0.0 {
+        return under;
+    }
+    let coat_e = coat_w
+        * crate::coat::clearcoat_albedo_total(
+            no_v,
+            p.clearcoat_roughness,
+        );
+    let s_coat =
+        coat_w * crate::coat::clearcoat_sr(
+            p.clearcoat_roughness,
+        );
+    let u_avg = under_avg(b_avg, s);
+    let mut out = [0.0f32; 3];
+    let mut c = 0usize;
+    while c < 3 {
+        out[c] = coat_e
+            + (1.0 - coat_e) * (1.0 - s_coat)
+                * under[c]
+                / (1.0 - s_coat * u_avg[c]).max(1e-4);
+        c += 1;
+    }
+    out
+}
+
+/// GLSL twin, spliced by lut::lut_glsl after
+/// sheen_glsl (base_env_albedo / sheen_env_albedo
+/// / sheen_albedo_avg / clearcoat_* there).
+/// Identical closed-form arithmetic, no loops.
+pub fn nesting_glsl() -> String {
+    String::from(
+        "vec3 env_nest_under(vec3 base_c, float m,\n\
+         \x20    float roughness, float diffuse_rough,\n\
+         \x20    vec3 f0, float ceiling, float sheen_w,\n\
+         \x20    vec3 sheen_color, float sheen_rough,\n\
+         \x20    vec3 b_avg, vec3 s, float mu) {\n\
+         \x20    vec3 base = base_env_albedo(base_c, m,\n\
+         \x20        roughness, diffuse_rough, f0,\n\
+         \x20        ceiling, mu);\n\
+         \x20    vec3 share = sheen_w\n\
+         \x20        * clamp(sheen_color, 0.0, 1.0)\n\
+         \x20        * sheen_env_albedo(mu, sheen_rough);\n\
+         \x20    return share + (vec3(1.0) - share)\n\
+         \x20        * (vec3(1.0) - s) * base\n\
+         \x20        / max(vec3(1.0) - s * b_avg,\n\
+         \x20            vec3(0.0001));\n\
+         }\n\
+         vec3 env_nested_albedo(vec3 base_c, float m,\n\
+         \x20    float roughness, float diffuse_rough,\n\
+         \x20    vec3 f0, float ceiling, float sheen,\n\
+         \x20    vec3 sheen_color, float sheen_rough,\n\
+         \x20    float clearcoat, float coat_rough,\n\
+         \x20    float no_v) {\n\
+         \x20    float sheen_w = clamp(sheen, 0.0, 1.0)\n\
+         \x20        * (1.0 - clamp(m, 0.0, 1.0));\n\
+         \x20    vec3 s = vec3(0.0);\n\
+         \x20    if (sheen_w > 0.0) {\n\
+         \x20        s = sheen_w\n\
+         \x20            * clamp(sheen_color, 0.0, 1.0)\n\
+         \x20            * sheen_albedo_avg(sheen_rough);\n\
+         \x20    }\n\
+         \x20    float coat_w = clamp(clearcoat, 0.0, 1.0);\n\
+         \x20    vec3 b_avg = vec3(0.0);\n\
+         \x20    if (sheen_w > 0.0 || coat_w > 0.0) {\n\
+         \x20        vec4 avg = interface_ms_avg(\n\
+         \x20            roughness, f0, ceiling);\n\
+         \x20        vec3 rho = base_c\n\
+         \x20            * (1.0 - clamp(m, 0.0, 1.0));\n\
+         \x20        float sigma = clamp(diffuse_rough,\n\
+         \x20            0.0, 1.0) * 3.141592653589793 * 0.5;\n\
+         \x20        float s2 = sigma * sigma;\n\
+         \x20        float oa = 1.0 - 0.5 * s2 / (s2 + 0.33);\n\
+         \x20        float ob = 0.45 * s2 / (s2 + 0.09);\n\
+         \x20        float on = oa + 64.0 * ob\n\
+         \x20            / (45.0 * 3.141592653589793);\n\
+         \x20        b_avg = rho * on * (vec3(1.0) - avg.xyz)\n\
+         \x20            * (vec3(1.0) - avg.xyz)\n\
+         \x20            * diffuse_coupling_avg(rho, avg)\n\
+         \x20            + avg.xyz;\n\
+         \x20    }\n\
+         \x20    vec3 under = env_nest_under(base_c, m,\n\
+         \x20        roughness, diffuse_rough, f0, ceiling,\n\
+         \x20        sheen_w, sheen_color, sheen_rough,\n\
+         \x20        b_avg, s, no_v);\n\
+         \x20    if (coat_w <= 0.0) { return under; }\n\
+         \x20    float coat_e = coat_w\n\
+         \x20        * clearcoat_albedo_total(no_v,\n\
+         \x20            coat_rough);\n\
+         \x20    float s_coat = coat_w\n\
+         \x20        * interface_ms_avg(coat_rough,\n\
+         \x20            vec3(0.04), 1.0).x;\n\
+         \x20    vec3 u_avg = s + (vec3(1.0) - s)\n\
+         \x20        * (vec3(1.0) - s) * b_avg\n\
+         \x20        / max(vec3(1.0) - s * b_avg,\n\
+         \x20            vec3(0.0001));\n\
+         \x20    return vec3(coat_e)\n\
+         \x20        + (1.0 - coat_e) * (1.0 - s_coat)\n\
+         \x20        * under / max(vec3(1.0)\n\
+         \x20            - s_coat * u_avg, vec3(0.0001));\n\
+         }\n",
+    )
+}
+
+fn close(a: f32, b: f32, tol: f32) -> bool {
+    (a - b).abs() < tol
+}
+
+fn grey_params(rho: f32) -> EnvNestParams {
+    // Specular 0 dielectric: f0 = 0, ceiling 0, so
+    // base_env_albedo is exactly rho (diffuse only).
+    EnvNestParams {
+        base_color: [rho, rho, rho],
+        metallic: 0.0,
+        roughness: 0.6,
+        diffuse_roughness: 0.0,
+        f0: [0.0, 0.0, 0.0],
+        ceiling: 0.0,
+        sheen: 0.0,
+        sheen_color: [1.0, 1.0, 1.0],
+        sheen_roughness: 0.5,
+        clearcoat: 0.0,
+        clearcoat_roughness: 0.1,
+    }
+}
+
+pub fn selftest() -> EeveeMaterialResult<usize> {
+    let mut passed = 0usize;
+    let n = [0.0, 0.0, 1.0];
+    // Env vs direct agreement on grey diffuse
+    // (diagnosis): series env matches executed
+    // directional_albedo head-on within quadrature
+    // tolerance, share form overestimated by the
+    // pinned margins; white furnace exact.
+    let mut ok = true;
+    let mut worst = 0.0f32;
+    for rho in [0.25f32, 0.5, 0.75, 1.0] {
+        for rough in [0.5f32, 1.0] {
+            let mut p = grey_params(rho);
+            p.sheen = 1.0;
+            p.sheen_roughness = rough;
+            let env = env_nested_albedo(&p, 1.0)[0];
+            let mut mat =
+                crate::bxdf::MaterialBxdf::dielectric(
+                    [rho, rho, rho],
+                    0.6,
+                );
+            mat.specular = 0.0;
+            mat.sheen = 1.0;
+            mat.sheen_roughness = rough;
+            let direct = crate::bxdf::directional_albedo(
+                &mat, n, n, 64, 128,
+            )[0];
+            worst = worst.max((env - direct).abs());
+            ok = ok && env <= 1.001 && env >= 0.0;
+        }
+        for rough in [0.25f32, 1.0] {
+            let mut p = grey_params(rho);
+            p.clearcoat = 1.0;
+            p.clearcoat_roughness = rough;
+            let env = env_nested_albedo(&p, 1.0)[0];
+            let mut mat =
+                crate::bxdf::MaterialBxdf::dielectric(
+                    [rho, rho, rho],
+                    0.6,
+                );
+            mat.specular = 0.0;
+            mat.clearcoat = 1.0;
+            mat.clearcoat_roughness = rough;
+            let direct = crate::bxdf::directional_albedo(
+                &mat, n, n, 64, 128,
+            )[0];
+            worst = worst.max((env - direct).abs());
+            ok = ok && env <= 1.001 && env >= 0.0;
+        }
+    }
+    let mut p_half = grey_params(0.5);
+    p_half.sheen = 1.0;
+    p_half.sheen_roughness = 1.0;
+    expect(
+        ok && worst < 0.005
+            && close(
+                env_nested_albedo(&p_half, 1.0)[0],
+                0.5116,
+                0.002,
+            )
+            && env_nested_albedo(&p_half, 1.0)[0]
+                < 0.5707 - 0.05,
+        "env nesting series matches direct, share overestimate gone",
+    )?;
+    passed += 1;
+    // Furnace + identities: white base (specular 1
+    // dielectric f0 0.04 ceiling 1) under sheen,
+    // coat, and both integrates to 1 on a mu sweep;
+    // black base is share/coat alone; sheen/coat
+    // weight 0 is exactly base_env_albedo; passive
+    // on a rho/mu sweep with both layers on.
+    let mut white = grey_params(1.0);
+    white.f0 = [0.04, 0.04, 0.04];
+    white.ceiling = 1.0;
+    let mut ok = true;
+    let mut worst = 0.0f32;
+    for layer in 0..3 {
+        let mut p = white;
+        if layer != 1 {
+            p.sheen = 1.0;
+            p.sheen_roughness = 1.0;
+        }
+        if layer != 0 {
+            p.clearcoat = 1.0;
+            p.clearcoat_roughness = 1.0;
+        }
+        let mut i = 0usize;
+        while i <= 8 {
+            let mu = 0.05 + 0.95 * i as f32 / 8.0;
+            let a = env_nested_albedo(&p, mu)[0];
+            worst = worst.max((a - 1.0).abs());
+            ok = ok && a > 0.97 && a <= 1.01;
+            i += 1;
+        }
+    }
+    let mut black = grey_params(0.0);
+    black.sheen = 1.0;
+    black.sheen_roughness = 0.5;
+    let black_env = env_nested_albedo(&black, 1.0)[0];
+    let share = crate::lut::sheen_env_albedo(1.0, 0.5);
+    let mut plain = grey_params(0.5);
+    plain.f0 = [0.04, 0.04, 0.04];
+    plain.ceiling = 1.0;
+    let legacy = env_nested_albedo(&plain, 0.5);
+    let base = crate::env::base_env_albedo(
+        plain.base_color,
+        plain.metallic,
+        plain.roughness,
+        plain.diffuse_roughness,
+        plain.f0,
+        plain.ceiling,
+        0.5,
+    );
+    let mut passive = true;
+    for rho in [0.0f32, 0.3, 0.7, 1.0] {
+        let mut p = grey_params(rho);
+        p.f0 = [0.04, 0.04, 0.04];
+        p.ceiling = 1.0;
+        p.sheen = 1.0;
+        p.clearcoat = 1.0;
+        let mut i = 0usize;
+        while i <= 8 {
+            let mu = 0.02 + 0.98 * i as f32 / 8.0;
+            let a = env_nested_albedo(&p, mu);
+            passive = passive
+                && a[0] >= 0.0
+                && a[0] <= 1.01
+                && a[0] == a[0];
+            i += 1;
+        }
+    }
+    expect(
+        ok && worst < 0.03 && passive
+            && close(black_env, share, 1e-6)
+            && legacy == base,
+        "env nesting furnace/identities/passive",
+    )?;
+    passed += 1;
+    // Closed-form averages vs 32-strata oracles:
+    // B_avg exact identity on rho/roughness/metallic
+    // sweep; Oren-Nayar diffuse_roughness and the
+    // sheen under_avg cross term are the labelled
+    // separable approximations, error bounded here.
+    let mut worst = 0.0f32;
+    let mut worst_on = 0.0f32;
+    let mut worst_under = 0.0f32;
+    for rho in [0.0f32, 0.3, 0.7, 1.0] {
+        for rough in [0.0f32, 0.25, 0.6, 1.0] {
+            for metal in [0.0f32, 1.0] {
+                let mut p = grey_params(rho);
+                p.roughness = rough;
+                p.metallic = metal;
+                p.f0 = [
+                    0.04 + (rho - 0.04) * metal,
+                    0.04 + (rho - 0.04) * metal,
+                    0.04 + (rho - 0.04) * metal,
+                ];
+                p.ceiling = 1.0;
+                let closed = base_avg(&p)[0];
+                let strata = base_avg_strata(&p)[0];
+                worst = worst.max((closed - strata).abs());
+                p.diffuse_roughness = 1.0;
+                let on_closed = base_avg(&p)[0];
+                let on_strata = base_avg_strata(&p)[0];
+                worst_on = worst_on
+                    .max((on_closed - on_strata).abs());
+                p.diffuse_roughness = 0.0;
+                p.sheen = 1.0;
+                p.sheen_roughness = 1.0;
+                let s = sheen_s(&p);
+                let b_avg = base_avg(&p);
+                let sep = under_avg(b_avg, s)[0];
+                let oracle =
+                    under_avg_strata(&p, b_avg, s)[0];
+                worst_under =
+                    worst_under.max((sep - oracle).abs());
+            }
+        }
+    }
+    expect(
+        worst < 0.005 && worst_on < 0.05
+            && worst_under < 0.02,
+        format!(
+            "env nesting closed averages vs strata oracles worst={:.6} on={:.6} under={:.6}",
+            worst, worst_on, worst_under
+        )
+        .as_str(),
+    )?;
+    passed += 1;
+    // GLSL face present in the spliced LUT fragment
+    // and consumed by both fragment twins; old
+    // share-form strings gone (negative probe).
+    let lut = crate::lut::lut_glsl();
+    let frag = crate::glsl::fragment_glsl();
+    let frame = crate::frame::frame_fragment_glsl();
+    expect(
+        crate::glsl::contains(&lut, "env_nested_albedo")
+            && crate::glsl::contains(
+                &frag,
+                "env_nested_albedo",
+            )
+            && crate::glsl::contains(
+                &frame,
+                "env_nested_albedo",
+            )
+            && !crate::glsl::contains(
+                &frag,
+                "under_coat = sheen_share",
+            )
+            && !crate::glsl::contains(
+                &frame,
+                "under_coat = sheen_share",
+            ),
+        "env nesting glsl face, share form gone",
+    )?;
+    passed += 1;
+    Ok(passed)
+}

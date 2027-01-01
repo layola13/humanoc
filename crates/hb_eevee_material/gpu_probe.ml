@@ -334,13 +334,17 @@ let () =
      GLSL measured frag 11059 / frame 14825 /
      HDR 14741, frag cap 11500 -- still under the
      const-array sizes and the 19k SwiftShader
-     abort, const-array regression still trips *)
+     abort, const-array regression still trips;
+     env nesting series form (nesting.rt) measured
+     frag 12309 / frame 16075 / HDR 15991, caps
+     raised to 13000/17000/17000, still under the
+     const-array sizes 14939/19140/19056 *)
   check "lut texture uploaded, spirv words under caps"
     (value "gpu_lut_texture_uploaded" = 1.
      && value "gpu_lut_texel_bytes" = 1224.
-     && value "spirv_fragment_words" < 11500.
-     && value "spirv_frame_fragment_words" < 15000.
-     && value "spirv_frame_hdr_fragment_words" < 15000.)
+     && value "spirv_fragment_words" < 13000.
+     && value "spirv_frame_fragment_words" < 17000.
+     && value "spirv_frame_hdr_fragment_words" < 17000.)
     (Printf.sprintf "frag %.0f frame %.0f hdr %.0f"
        (value "spirv_fragment_words")
        (value "spirv_frame_fragment_words")

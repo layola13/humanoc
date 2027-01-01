@@ -180,6 +180,18 @@ let () =
        (value "coat_furnace_head_r1")
        (value "coat_furnace_head_r025")
        (value "coat_rough_albedo_head"));
+  (* Env nesting series form (nesting.rt): grey env
+     matches direct series closed form, share-form
+     baselines 0.5707/0.5200 gone, white furnace 1 *)
+  check "env nesting series grey/white"
+    (near (value "nest_env_grey_sheen_r1") 0.5116 0.002
+     && near (value "nest_env_grey_coat_r025") 0.5003 0.002
+     && value "nest_env_white_both_head" > 0.97
+     && value "nest_env_white_both_head" <= 1.01)
+    (Printf.sprintf "greySheen %.4f greyCoat %.4f white %.4f"
+       (value "nest_env_grey_sheen_r1")
+       (value "nest_env_grey_coat_r025")
+       (value "nest_env_white_both_head"));
   (* LUT texture binding: 17x18 RGBA8 texels carrying
      sheen/coat (rows 0..8) and GGX env A/B (rows
      9..17) as 16-bit fixed-point pairs; decoded
@@ -559,7 +571,7 @@ let () =
       "src/env.rt"; "src/env_glsl.rt";
       "src/transmission_glsl.rt";
       "src/transmission_lut.rt"; "src/multiscatter.rt";
-      "src/coat.rt"; "src/sheen.rt";
+      "src/coat.rt"; "src/sheen.rt"; "src/nesting.rt";
       "probe.ml";
       "gpu_probe.ml" ]
   in
