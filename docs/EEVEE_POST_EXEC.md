@@ -5,8 +5,10 @@
 CPU 真执行：DOF gather/scatter、TAA 历史重投影+clamp、
 GTAO 式 AO 求值；再其上 GPU 真执行（下节）：自有 GLSL
 经 hb_pc_spirv lowering、hb_gpu Vulkan fragment draw
-（SwiftShader），readback 与 CPU 执行器逐像素对拍。
-chain 集成 GPU pass 仍全部 loud BLOCKED
+（SwiftShader），readback 与 CPU 执行器逐像素对拍；
+其上场景接线：bob traced welcome 真帧 + 解析重建场景
+深度/法线过 GTAO→DOF→TAA 全链（下节）。chain 集成
+GPU pass（上游形态）仍全部 loud BLOCKED
 （`chain::BLOCKED_REGISTRY` 8 项，理由已注明 standalone
 GPU 面）；CPU/GPU 执行图不进 preview/台账，bob traced
 唯一验收。
@@ -97,13 +99,17 @@ hb_gpu::sys）：
 | `gpu_shaders.rt` | 自有 GLSL（GPL 一行不抄）：全屏 vertex + DOF/TAA/AO fragment，texelFetch 精确取样，uniform 三 vec4；hb_pc_spirv lowering，子集外 loud |
 | `gpu_pass.rt` | 通用 pass runner：上传 sampled image、descriptor/pipeline、RGBA16F attachment draw、readback、输出图可作下 pass 输入（TAA ping-pong GPU 常驻）；half 编解码 |
 | `gpu_scene.rt` | 合成场景 + CPU/GPU 对拍指标（MAE/max/梯度能量）+ 断言收集 |
-| `gpu_run.rt` | 三 pass 编排与断言（21 项）、证据 PPM/report |
+| `gpu_run.rt` | 三 pass 编排与断言、证据 PPM/report |
+| `frame_png.rt` | 自有 DEFLATE inflate + PNG unfilter（8bit 灰/RGB/RGBA、非隔行，其余 loud），sRGB→linear |
+| `welcome_scene.rt` | welcome 场景解析重建：相机/圆角立方 SDF/地板/softbox OBB raycast → depth/CoC/view pos+normal/class 掩膜 |
+| `gpu_welcome.rt` | welcome 链编排 GTAO→AO composite→DOF→TAA jitter 累积 + 对 traced 量化与断言 |
 | `gpu_main.rt` + `gpu.ml` | 独立二进制 root + OCaml 驱动（imports/image/link 链、std .rti、ICD pin SwiftShader、exit 3 = BLOCKED） |
 
-入口：`ocaml -I tools crates/hb_eevee_post/gpu.ml [out_dir]`
-（默认证据 `build/eevee-post-gpu-evidence/`，二进制
-`build/eevee-post-gpu`，中间物 `build/eevee-post-gpu-obj/`，
-均 gitignored、不进 preview/）。
+入口：`ocaml -I tools crates/hb_eevee_post/gpu.ml [out_dir]
+[welcome_png]`（默认证据 `build/eevee-post-gpu-evidence/`，
+welcome_png 默认 `preview/png/playcanvas_welcome.png`，
+二进制 `build/eevee-post-gpu`，中间物
+`build/eevee-post-gpu-obj/`，均 gitignored、不进 preview/）。
 
 语义与 CPU 执行器同公式同参数对拍：DOF 128×72
 （max_radius 8、64 样本；scatter 为 CPU splat 的逆 gather
@@ -114,9 +120,10 @@ AO 128×72 墙角+平面（位置/法线 RGBA32F，hash/slice 公式
 与 CPU 同）。输入 RGBA16F/R32F 上传，输出 RGBA16F
 readback，故对拍容差含 half 量化。
 
-实测（SwiftShader Device (Subzero)，loader 1.3.275，
-SPIR-V words vertex 205 / dof 2752 / taa 1600 / ao 1878，
-20 draws，21/21 checks）：
+合成对拍实测（SwiftShader Device (Subzero)，loader
+1.3.275，SPIR-V words vertex 205 / dof 2788（含 scatter
+enable 门）/ taa 1600 / ao 1878 / ao_composite 370；
+合成面 20 draws，含 welcome 链共 30 draws、34/34 checks）：
 
 ```
 dof gpu-vs-cpu mae=0.000090 max=0.001070 grad in=0.036998 gpu=0.011993 cpu=0.011997 sharp_mae=0.000070 scatter_sources=22 energy 58.1178->58.1178
@@ -135,6 +142,68 @@ BLOCKED（断言内）、DOF polygon blades 登记 CPU-only、
 clamp 关时残影均值亮度 1.1685 vs 开 0.1992。
 CPU selftest 回归 144 不变。
 
+## Welcome 场景接线（2027-01-01，真帧+真深度对照）
+
+输入分工明说：**color 是真帧**——bob traced
+`preview/png/playcanvas_welcome.png`（854×480，frame_png
+解码 sRGB→linear）；**depth/position/normal 是解析重建**
+——welcome_scene 按示例声明常数 raycast（相机
+0.85,-3.6,1.25→-0.12,0,0.48 fov34、圆角立方中心
+(0,0,0.48) 半边 0.5 圆角 0.18 SDF、地板 z=0、softbox
+OBB），不是渲染器 GBuffer（bob/eevee 尚无 depth/motion
+缓冲出口，BLOCKED 见下）。对齐量化不假设：解析立方掩膜
+52792px vs traced 橙色掩膜 37229px，IoU 0.6444、
+orange_recall 0.9476（IoU 受橙色阈值漏检立方阴影面/
+眼睛/logo 限制，recall 证明掩膜盖住主体；深度图目检
+立方/softbox 位置与 traced 吻合）。class 计数
+bg 95022 / cube 52792 / floor 249572 / softbox 12534；
+CoC fg 94004 / sharp 65159 / bg 250757（focus 3.45、
+coc=clamp(8(1-focus/depth),±5)，立方前脸 ≈-0.4px 锐、
+softbox ≈+3.6px、背景/近地板 ±5px cap）。
+
+链（全 854×480，pass 间 GPU 常驻传递，10 draws）：
+GTAO（slice4/step12/radius48px/distance0.9）→ AO
+composite（color×ao 新 fragment）→ DOF gather
+（64 样本、max_radius 5；scatter 先 CPU 数源：LDR traced
+max_lum 0.9994、lum>1 且 |coc|>3 源 = 0，故
+scatter_enable=0 关断并登记，HDR scatter 在 LDR 帧上
+无超额可泼）→ TAA 8 帧亚像素 jitter 累积（jitter 帧为
+DOF 帧双线性重采样 + hash 噪声 0.01、motion 向量精确
+= cur-prev jitter、depth=场景深度；渲染器 jitter/motion
+缓冲 BLOCKED，双线性重采样低估真点采样锯齿，明说）。
+
+实测（SwiftShader，34/34 checks 含本链 13 项）：
+
+```
+welcome-post: traced mean_lum=0.1164 grad=0.000329 IoU=0.6444 orange_recall=0.9476
+welcome-post: gtao mean=0.9915 min=0.7661 contact_floor=0.9646 open_floor=0.9988 cube_bottom=0.8875 cube=0.9857 corner_gap=0.0342
+welcome-post: ao-composite vs traced mae=0.000785 mean_lum ratio=0.9933
+welcome-post: dof mae cube=0.003732 cube_interior=0.000624 softbox=0.002852 bg+softbox=0.003273 floor=0.002544 grad 0.000327->0.000169
+welcome-post: taa 8f jitter_mae=0.005627 shimmer=0.007977 taa_mae=0.001768 grad ref=0.000169 jitter=0.000205 taa=0.000116
+welcome-post: final vs bob-traced mae=0.004540 psnr_lum=33.48dB mean_lum ratio=0.9934 grad ratio=0.3538
+```
+
+判读：AO 角落成立——接触环带地板（立方 footprint 外
+0.35 内，n=24334）0.9646 vs 开阔地板 0.9988（gap
+0.0342），立方底带 0.8875 vs 立方均值 0.9857；但
+traced 已含光追 GI/阴影，GTAO 叠加是二次压暗
+（composite 均值亮度 -0.67%），不宣称优于 traced。
+DOF 主体锐（内缩区 MAE 0.000624 ≪ softbox 0.002852，
+全立方 0.003732 主要为轮廓渗色）背景虚（梯度能量
+-48%）。TAA 锯齿/闪烁：jitter 单帧 MAE 0.005627、
+帧间 shimmer 0.007977 → 累积后 0.001768（-69% vs
+单帧），梯度能量 jitter 0.000205（噪声抬升）→ TAA
+0.000116。终帧 vs traced MAE 0.00454、PSNR 33.48dB、
+均值亮度比 0.9934、梯度比 0.3538（DOF+TAA 平滑的
+代价，量化登记非验收）。目检终帧：立方锐利、softbox/
+背景虚化、立方下接触暗角可辨、地平线无 AO 细线
+（背景壳 depth30 在地板 cap25 之后，修过倒置伪影）。
+证据 PPM（build/eevee-post-gpu-evidence/）：
+welcome-post-{traced,ao-map,ao-composite,dof,final,
+depth,coc,diff-x4}.ppm，不进 preview/台账。负向探针：
+welcome PNG 缺失 loud exit1、320×180 错尺寸 loud
+exit1（854×480 规格守卫）。
+
 ## Blocked（未假装完成）
 
 - chain 集成 GPU pass 全部：DOF gather/scatter/resolve 与
@@ -151,6 +220,12 @@ CPU selftest 回归 144 不变。
   历史未接；本面为邻域盒 clamp + EMA 的执行参考。
 - AO：上游 bitmask 地平线 + 法线弧积分、fast-GI 辐照度、
   thickness 启发式未做；本面 cos 可见度近似。
-- 与真实渲染管线的接线（从 bob/场景拿 color/depth/motion/
-  normal 缓冲）不在本线范围；输入均为合成缓冲。真 GPU
-  帧率未验（SwiftShader 软件 Vulkan）。
+- 渲染器 GBuffer 接线仍 BLOCKED：bob/eevee 无
+  depth/normal/motion/jitter 缓冲出口，welcome 链的
+  depth/normal 为解析重建（IoU/recall 量化对齐）、TAA
+  jitter 为重采样模拟；真 GBuffer 到位后替换
+  welcome_scene 输入面，链本身不变。眼睛/腮红/logo
+  贴花深度忽略（立方表面近似）、立方 turn clip 预览
+  时刻姿态未记录（恒等姿态 + IoU 守卫）、HDR scatter
+  在 LDR traced 帧源=0 关断。真 GPU 帧率未验
+  （SwiftShader 软件 Vulkan）。

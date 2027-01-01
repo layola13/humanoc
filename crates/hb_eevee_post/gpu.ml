@@ -9,7 +9,10 @@
    VK_ICD_FILENAMES pinned to SwiftShader.
    Usage from repo root:
      ocaml -I tools crates/hb_eevee_post/gpu.ml [out_dir]
-   Default out_dir build/eevee-post-gpu-evidence
+       [welcome_png]
+   Default out_dir build/eevee-post-gpu-evidence,
+   welcome_png preview/png/playcanvas_welcome.png
+   (bob-traced frame for the scene-wired post chain)
    (gitignored; never preview/). Intermediates and the
    binary use unique eevee-post-gpu names so parallel
    lines never collide. Exit: 0 checks passed; 3 BLOCKED
@@ -152,11 +155,15 @@ let vulkan_flag () =
       else blocked "libvulkan not found (no Vulkan loader)"
 
 let () =
-  let out_dir =
+  let out_dir, welcome_png =
     match List.tl (Array.to_list Sys.argv) with
-    | [] -> "build/eevee-post-gpu-evidence"
-    | [ o ] when not (String.length o > 0 && o.[0] = '-') -> o
-    | _ -> fail "usage: ocaml -I tools crates/hb_eevee_post/gpu.ml [out_dir]"
+    | [] -> ("build/eevee-post-gpu-evidence",
+             "preview/png/playcanvas_welcome.png")
+    | [ o ] when not (String.length o > 0 && o.[0] = '-') ->
+        (o, "preview/png/playcanvas_welcome.png")
+    | [ o; p ]
+      when not (String.length o > 0 && o.[0] = '-') -> (o, p)
+    | _ -> fail "usage: ocaml -I tools crates/hb_eevee_post/gpu.ml [out_dir] [welcome_png]"
   in
   if not (Sys.file_exists rattle) then
     fail "rattle not found at %s (set $RATTLE)" rattle;
@@ -182,11 +189,12 @@ let () =
          "--output"; binary; "--unproved";
          "--image"; image ] @ objects);
   Unix.putenv "VK_ICD_FILENAMES" icd;
-  Printf.printf "+ VK_ICD_FILENAMES=%s %s %s\n%!"
-    icd binary out_dir;
+  Printf.printf "+ VK_ICD_FILENAMES=%s %s %s %s\n%!"
+    icd binary out_dir welcome_png;
   let code =
     Sys.command
-      (Filename.quote binary ^ " " ^ Filename.quote out_dir)
+      (Filename.quote binary ^ " " ^ Filename.quote out_dir
+       ^ " " ^ Filename.quote welcome_png)
   in
   if code = 3 then
     blocked "binary reports no usable Vulkan device (SwiftShader)"

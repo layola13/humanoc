@@ -1,0 +1,466 @@
+// Welcome scene buffers for the EEVEE post wiring
+// (line6): analytic reconstruction of the playcanvas
+// welcome scene geometry that produced the bob-traced
+// preview frame, yielding per-pixel view depth, view
+// position/normal (GTAO input), signed CoC (DOF input)
+// and a surface class mask, at the traced frame's
+// resolution. Color comes from the traced PNG itself
+// (frame_png); depth/normal are NOT renderer GBuffer
+// output (bob/eevee emit no depth/motion buffers yet:
+// loud BLOCKED residual in docs/EEVEE_POST_EXEC.md),
+// they are raycast against the same scene constants
+// the example declares, and alignment against the
+// traced frame is quantified (orange-cube mask IoU)
+// instead of assumed.
+//
+// Scene constants provenance (read-only, not copied
+// code): examples/playcanvas_welcome/
+// playcanvas_welcome.humanoc camera=0.85,-3.6,1.25:
+// -0.12,0,0.48:34 (bob z-up); gen.ml body
+// superellipsoid centre (0,0,0.48) half extent 0.5
+// (approximated here as a rounded box, corner radius
+// 0.18, SDF sphere-traced), floor slab top z=0,
+// softbox oriented boxes centres (-2.7,2,1.3) /
+// (2.8,1.7,1.3) half extents (0.25,1,0.02) with the
+// declared axis triples. Eyes/cheeks/logo decals sit
+// on the cube surface and are ignored in depth
+// (registered residual; they perturb <2% of cube
+// pixels). Background is a far shell at view depth
+// 30 behind a t=25 floor cap (fog backdrop, no
+// geometry in the example).
+// The cube turn clip pose at the preview instant is
+// not recorded; identity pose is assumed and the IoU
+// check is the guard. Post output never enters
+// preview/ledger; bob traced is sole acceptance.
+
+use crate::image::{luminance, Image};
+use crate::params::clamp_f;
+
+pub const CLASS_BG: u8 = 0;
+pub const CLASS_CUBE: u8 = 1;
+pub const CLASS_FLOOR: u8 = 2;
+pub const CLASS_SOFTBOX: u8 = 3;
+
+/// DOF focus distance (view depth of the cube front
+/// face) and CoC scale: coc = clamp(scale*(1-focus/
+/// depth), -max, max), >0 background, <0 foreground
+/// (exec_dof convention). At focus 3.45 / scale 8:
+/// cube front ~-0.4px (sharp), softboxes ~+3.6px,
+/// far backdrop +5px cap, near floor -5px cap.
+pub const FOCUS_DEPTH: f64 = 3.45;
+pub const COC_SCALE: f64 = 8.0;
+pub const COC_MAX: f64 = 5.0;
+
+#[derive(Drop, Clone)]
+pub struct WelcomeBuffers {
+    pub width: u32,
+    pub height: u32,
+    /// View depth (forward distance), positive.
+    pub depth: Vec<f64>,
+    /// Signed CoC radius in pixels.
+    pub coc: Vec<f64>,
+    /// View-space position (camera origin, -z forward).
+    pub pos_view: Vec<[f64; 3]>,
+    /// View-space unit normal.
+    pub normal_view: Vec<[f64; 3]>,
+    /// World-space hit point (region probes).
+    pub pos_world: Vec<[f64; 3]>,
+    pub class: Vec<u8>,
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+fn scale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+fn norm(a: [f64; 3]) -> [f64; 3] {
+    let l = dot(a, a).sqrt();
+    if l > 0.0 {
+        scale(a, 1.0 / l)
+    } else {
+        [0.0, 0.0, 1.0]
+    }
+}
+
+/// Rounded-box SDF: centre (0,0,0.48), half 0.5,
+/// corner radius 0.18 (superellipsoid approximation).
+fn cube_sdf(p: [f64; 3]) -> f64 {
+    let q = [
+        (p[0]).abs() - 0.32,
+        (p[1]).abs() - 0.32,
+        (p[2] - 0.48).abs() - 0.32,
+    ];
+    let outside = [
+        if q[0] > 0.0 { q[0] } else { 0.0 },
+        if q[1] > 0.0 { q[1] } else { 0.0 },
+        if q[2] > 0.0 { q[2] } else { 0.0 },
+    ];
+    let m = q[0].max(q[1]).max(q[2]);
+    dot(outside, outside).sqrt()
+        + if m < 0.0 { m } else { 0.0 }
+        - 0.18
+}
+
+fn cube_normal(p: [f64; 3]) -> [f64; 3] {
+    let e = 0.001;
+    norm([
+        cube_sdf([p[0] + e, p[1], p[2]])
+            - cube_sdf([p[0] - e, p[1], p[2]]),
+        cube_sdf([p[0], p[1] + e, p[2]])
+            - cube_sdf([p[0], p[1] - e, p[2]]),
+        cube_sdf([p[0], p[1], p[2] + e])
+            - cube_sdf([p[0], p[1], p[2] - e]),
+    ])
+}
+
+/// Sphere-trace the cube; returns ray t or -1.
+fn trace_cube(origin: [f64; 3], dir: [f64; 3]) -> f64 {
+    let mut t = 1.0;
+    let mut i = 0u32;
+    while i < 96 {
+        let p = add(origin, scale(dir, t));
+        let d = cube_sdf(p);
+        if d < 0.0005 {
+            return t;
+        }
+        t += if d > 0.001 { d } else { 0.001 };
+        if t > 8.0 {
+            return -1.0;
+        }
+        i += 1;
+    }
+    -1.0
+}
+
+/// Ray vs oriented box (slab test in local axes).
+/// Returns (t, world normal) or (-1, zero).
+fn trace_obox(
+    origin: [f64; 3],
+    dir: [f64; 3],
+    centre: [f64; 3],
+    axes: [[f64; 3]; 3],
+    half: [f64; 3],
+) -> (f64, [f64; 3]) {
+    let rel = sub(origin, centre);
+    let mut t_near = -1.0e30;
+    let mut t_far = 1.0e30;
+    let mut near_axis = 0usize;
+    let mut near_sign = 1.0;
+    let mut a = 0usize;
+    while a < 3 {
+        let o = dot(rel, axes[a]);
+        let d = dot(dir, axes[a]);
+        if d.abs() < 1.0e-12 {
+            if o.abs() > half[a] {
+                return (-1.0, [0.0, 0.0, 0.0]);
+            }
+        } else {
+            let mut t1 = (-half[a] - o) / d;
+            let mut t2 = (half[a] - o) / d;
+            let mut sign = -1.0;
+            if t1 > t2 {
+                let tmp = t1;
+                t1 = t2;
+                t2 = tmp;
+                sign = 1.0;
+            }
+            if t1 > t_near {
+                t_near = t1;
+                near_axis = a;
+                near_sign = sign;
+            }
+            if t2 < t_far {
+                t_far = t2;
+            }
+            if t_near > t_far {
+                return (-1.0, [0.0, 0.0, 0.0]);
+            }
+        }
+        a += 1;
+    }
+    if t_far < 0.0 {
+        return (-1.0, [0.0, 0.0, 0.0]);
+    }
+    let t = if t_near > 0.0 { t_near } else { t_far };
+    (t, scale(axes[near_axis], near_sign))
+}
+
+pub fn welcome_buffers(width: u32, height: u32) -> WelcomeBuffers {
+    // Declared camera (bob z-up) and basis.
+    let cam = [0.85, -3.6, 1.25];
+    let target = [-0.12, 0.0, 0.48];
+    let fwd = norm(sub(target, cam));
+    let right = norm(cross(fwd, [0.0, 0.0, 1.0]));
+    let up = cross(right, fwd);
+    let tan_half = (17.0f64).to_radians().tan(); // fov 34
+    let aspect = width as f64 / height as f64;
+    let soft_l_axes = [
+        [0.59524, 0.80357, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.80357, -0.59524, 0.0],
+    ];
+    let soft_r_axes = [
+        [0.51899, -0.85479, 0.0],
+        [0.0, 0.0, 1.0],
+        [-0.85479, -0.51899, 0.0],
+    ];
+    let n = (width * height) as usize;
+    let mut depth: Vec<f64> = Vec::new();
+    let mut coc: Vec<f64> = Vec::new();
+    let mut pos_view: Vec<[f64; 3]> = Vec::new();
+    let mut normal_view: Vec<[f64; 3]> = Vec::new();
+    let mut pos_world: Vec<[f64; 3]> = Vec::new();
+    let mut class: Vec<u8> = Vec::new();
+    let mut idx = 0usize;
+    while idx < n {
+        let x = (idx as u32 % width) as f64;
+        let y = (idx as u32 / width) as f64;
+        let ndc_x = (2.0 * (x + 0.5) / width as f64 - 1.0)
+            * aspect * tan_half;
+        let ndc_y = (1.0 - 2.0 * (y + 0.5) / height as f64)
+            * tan_half;
+        let dir = norm(add(
+            add(fwd, scale(right, ndc_x)),
+            scale(up, ndc_y),
+        ));
+        // Nearest hit among cube / floor / softboxes.
+        // Background shell at view depth 30, behind the
+        // floor cap below (a nearer shell inverts the
+        // horizon depth step and GTAO draws a line).
+        let mut best_t = 30.0 / dot(dir, fwd).max(0.2);
+        let mut best_class = CLASS_BG;
+        let mut best_normal = scale(dir, -1.0);
+        let t_cube = trace_cube(cam, dir);
+        if t_cube > 0.0 && t_cube < best_t {
+            best_t = t_cube;
+            best_class = CLASS_CUBE;
+            best_normal =
+                cube_normal(add(cam, scale(dir, t_cube)));
+        }
+        if dir[2] < -1.0e-9 {
+            let t_floor = -cam[2] / dir[2];
+            // Cap far floor at t=25 (fog horizon); beyond
+            // that the background shell takes the pixel.
+            if t_floor > 0.0 && t_floor < 25.0
+                && t_floor < best_t {
+                let p = add(cam, scale(dir, t_floor));
+                if p[0].abs() < 40.0 && p[1].abs() < 40.0 {
+                    best_t = t_floor;
+                    best_class = CLASS_FLOOR;
+                    best_normal = [0.0, 0.0, 1.0];
+                }
+            }
+        }
+        let (t_l, n_l) = trace_obox(
+            cam, dir, [-2.7, 2.0, 1.3], soft_l_axes,
+            [0.25, 1.0, 0.02]);
+        if t_l > 0.0 && t_l < best_t {
+            best_t = t_l;
+            best_class = CLASS_SOFTBOX;
+            best_normal = n_l;
+        }
+        let (t_r, n_r) = trace_obox(
+            cam, dir, [2.8, 1.7, 1.3], soft_r_axes,
+            [0.25, 1.0, 0.02]);
+        if t_r > 0.0 && t_r < best_t {
+            best_t = t_r;
+            best_class = CLASS_SOFTBOX;
+            best_normal = n_r;
+        }
+        let p = add(cam, scale(dir, best_t));
+        let rel = sub(p, cam);
+        let view_depth = dot(rel, fwd);
+        depth.push(view_depth);
+        coc.push(clamp_f(
+            COC_SCALE * (1.0 - FOCUS_DEPTH / view_depth),
+            -COC_MAX, COC_MAX));
+        pos_view.push([
+            dot(rel, right),
+            dot(rel, up),
+            -view_depth,
+        ]);
+        let nv = norm(best_normal);
+        normal_view.push([
+            dot(nv, right),
+            dot(nv, up),
+            -dot(nv, fwd),
+        ]);
+        pos_world.push(p);
+        class.push(best_class);
+        idx += 1;
+    }
+    WelcomeBuffers {
+        width,
+        height,
+        depth,
+        coc,
+        pos_view,
+        normal_view,
+        pos_world,
+        class,
+    }
+}
+
+/// Alignment of the analytic cube mask against the
+/// traced frame's orange pixels: (IoU, cube px, orange
+/// px, intersection px). Orange in linear RGB: strong
+/// red, mid green, low blue (gradient #ffab45->#f06530
+/// under traced lighting; thresholds loose on purpose,
+/// the IoU is reported, not tuned to a target).
+pub fn cube_alignment(
+    traced: &Image,
+    buf: &WelcomeBuffers,
+) -> (f64, u64, u64, u64) {
+    let mut cube_px = 0u64;
+    let mut orange_px = 0u64;
+    let mut inter = 0u64;
+    let mut i = 0usize;
+    while i < buf.class.len() {
+        let c = traced.pixels[i];
+        let orange = c[0] > 0.22 && c[1] > 0.03
+            && c[1] < 0.55 && c[2] < 0.16
+            && c[0] > c[2] + 0.15;
+        let cube = buf.class[i] == CLASS_CUBE;
+        if cube {
+            cube_px += 1;
+        }
+        if orange {
+            orange_px += 1;
+        }
+        if cube && orange {
+            inter += 1;
+        }
+        i += 1;
+    }
+    let union = cube_px + orange_px - inter;
+    let iou = if union > 0 {
+        inter as f64 / union as f64
+    } else {
+        0.0
+    };
+    (iou, cube_px, orange_px, inter)
+}
+
+/// Mean of a scalar field over a predicate region;
+/// returns (mean, count). Region ids:
+/// 0 contact floor (floor near cube base),
+/// 1 open floor (floor far to the sides),
+/// 2 cube bottom band (cube world z < 0.18),
+/// 3 cube all, 4 background+softbox, 5 floor all,
+/// 6 cube interior (cube with cube 6px in each axis
+/// direction: silhouette gather bleed excluded),
+/// 7 softbox only.
+pub fn region_mean(
+    field: &[f64],
+    buf: &WelcomeBuffers,
+    region: u32,
+) -> (f64, u64) {
+    let mut sum = 0.0;
+    let mut count = 0u64;
+    let mut i = 0usize;
+    while i < buf.class.len() {
+        let p = buf.pos_world[i];
+        let inside = match region {
+            0 => {
+                // Contact ring: floor within 0.35 world
+                // units of the cube footprint AABB.
+                let dx = (p[0].abs() - 0.5).max(0.0);
+                let dy = (p[1].abs() - 0.5).max(0.0);
+                buf.class[i] == CLASS_FLOOR
+                    && (dx * dx + dy * dy).sqrt() < 0.35
+            }
+            1 => {
+                buf.class[i] == CLASS_FLOOR
+                    && p[0].abs() > 1.8
+            }
+            2 => {
+                buf.class[i] == CLASS_CUBE && p[2] < 0.18
+            }
+            3 => buf.class[i] == CLASS_CUBE,
+            4 => {
+                buf.class[i] == CLASS_BG
+                    || buf.class[i] == CLASS_SOFTBOX
+            }
+            6 => {
+                let x = (i as u32) % buf.width;
+                let y = (i as u32) / buf.width;
+                buf.class[i] == CLASS_CUBE
+                    && x >= 6 && y >= 6
+                    && x + 6 < buf.width && y + 6 < buf.height
+                    && buf.class[i - 6] == CLASS_CUBE
+                    && buf.class[i + 6] == CLASS_CUBE
+                    && buf.class[i - 6 * buf.width as usize]
+                        == CLASS_CUBE
+                    && buf.class[i + 6 * buf.width as usize]
+                        == CLASS_CUBE
+            }
+            7 => buf.class[i] == CLASS_SOFTBOX,
+            _ => buf.class[i] == CLASS_FLOOR,
+        };
+        if inside {
+            sum += field[i];
+            count += 1;
+        }
+        i += 1;
+    }
+    if count > 0 {
+        (sum / count as f64, count)
+    } else {
+        (0.0, 0)
+    }
+}
+
+/// Mean absolute luminance difference between two
+/// images over a region (same ids as region_mean).
+pub fn region_mae(
+    a: &Image,
+    b: &Image,
+    buf: &WelcomeBuffers,
+    region: u32,
+) -> (f64, u64) {
+    let mut field: Vec<f64> = Vec::new();
+    let mut i = 0usize;
+    while i < a.pixels.len() {
+        field.push(
+            (luminance(a.pixels[i]) - luminance(b.pixels[i]))
+                .abs());
+        i += 1;
+    }
+    region_mean(&field[..], buf, region)
+}
+
+/// Class counts (bg, cube, floor, softbox) and CoC
+/// sign counts (fg coc<-0.5, sharp, bg coc>0.5).
+pub fn class_and_coc_counts(
+    buf: &WelcomeBuffers,
+) -> ([u64; 4], [u64; 3]) {
+    let mut classes = [0u64; 4];
+    let mut cocs = [0u64; 3];
+    let mut i = 0usize;
+    while i < buf.class.len() {
+        classes[buf.class[i] as usize] += 1;
+        if buf.coc[i] < -0.5 {
+            cocs[0] += 1;
+        } else if buf.coc[i] > 0.5 {
+            cocs[2] += 1;
+        } else {
+            cocs[1] += 1;
+        }
+        i += 1;
+    }
+    (classes, cocs)
+}
