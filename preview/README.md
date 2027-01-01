@@ -685,3 +685,9 @@ Extract 等价 ok 32 行，traced 注册表 spp8）；
 bevy 节。pc fast 本地抽样 census --only fail：
 gpu-scene-export emissive 无 Extract face，批量
 交 Action。
+
+playcanvas_villa_sales（saint-germain-villas.sog
+真 GSplat 解码 billboard + villa overlay skins，
+线5第17例 78±5 未达90；bob traced spp8 单帧入
+png/playcanvas_villa_sales.png，150 帧交 Action，
+pc fast 帧不进画廊）。

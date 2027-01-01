@@ -98,7 +98,7 @@ preview/台账/相似度。
 | demos/catapult | 4 | 2539 | examples/playcanvas_catapult | 已建例（下表，线5第15例，82±5 未达90） |
 | demos/ocean-assault | 6 | 1905 | examples/playcanvas_ocean_assault | 已建例（下表，线4第16例，91±5 估不硬报） |
 | demos/splash-one | 9 | 13258 | examples/playcanvas_splash_one | 已建例（下表，线5第16例，81±5 未达90；ocean 撞线4让出后改选） |
-| demos/villa-sales | 4 | 1561 | examples/playcanvas_villa_sales | 线5认领第17例（2027-01-01；真 .sog GSplat 解码 billboard，销售 UI 排除） |
+| demos/villa-sales | 4 | 1561 | examples/playcanvas_villa_sales | 已建例（下表，线5第17例，78±5 未达90） |
 | demos/welcome | 3 | 540 | examples/playcanvas_welcome | 已建例（下表，90 恰线±5） |
 
 已建例 15/20（welcome/car/shafts/anti-aliasing/taa/
@@ -722,15 +722,57 @@ preview/台账。残余：岛 Draco/DynamicSky/
 AutoExposure/Water shader/CameraControls
 blocked。150 帧交 Action。
 
+## villa-sales（demos/villa-sales → examples/playcanvas_villa_sales）
+
+上游：example.mjs+controls.jsx 1561 行。humanoc：
+main.rt 394 + gen.ml 708 + .humanoc（线5 第17例，
+2027-01-01；ocean-assault 与线4在建撞例让出，
+splash-one 为第16例）。资产真载：
+saint-germain-villas.sog（8713109B md5 c4564e07…，
+SOG v2 500000 splats，SAINT GERMAIN - POMPERTUZAT
+by Stephane Agullo CC BY-NC 4.0），pinned fetch
+不进仓，gen.ml 按 gsplat-sog-data.js 解码
+（means 16bit log 反量化 sign*(exp(|n|)-1)、
+scales/sh0 codebook、entity euler (180,0,0) 翻转），
+stride6 alpha>0.3 界内 77203 splat 相机朝向
+billboard（尺寸=最大 scale 轴，4096 色 palette
+纹理 emissive+base；抽样/billboard 代偿登记，
+bob 无 GSplat 光栅器，shN 高阶带未解码）。
+overlay skins 按 CAPTURE 9 栋 rects 建墙+gable
+屋顶（available 2/4/6/7/9 mint、sold grey 半透明
+emissive，外扩 0.4，groundY 1.6；depthTolerance
+skin shader blocked）。相机上游 (-75.89,40.83,-20)
+focus (-7.25,3,-0.75) fov38 near0.5 far500
+clear 近黑 TONEMAP_LINEAR，host 机位拉近校准。
+线5 真接 hb_pc_*：PcApp 四系统（Render/Camera/
+Script/GSplat 上游原样）+ typed camera/gsplat
+（asset 行）/render/script + 1 gsplat 资产登记
+ListLoader 停 Loading + Texture/Script/GSplat
+handlers + CameraFrame sceneDepth 声明，共享
+World matched=6/foreign=1、probes=10、Extract
+等价 18 行，bob traced spp8 preview 入
+preview/png/ 3 parts/2 lights，相似度 78±5 估
+（32/23/23，低于 90 如实；billboard 像素化、
+overlay 平、黑边大、树/路粗）。pc fast 本地
+抽样（VK_ICD_FILENAMES SwiftShader 软件 Vulkan）：
+splash-one 真出图 ok 854x480 draws=93
+covered=16.6% draw 4.29s（flat shading，非验收
+帧不进 preview）；villa-sales 卡 reversed draw
+order depth probe 24/1639680 bytes differ
+（半透明 overlay 深度），exit1 精确登记，批量
+census 交 Action。残余：GSplat 光栅/排序/shN、
+overlay depth shader+picking、CameraControls、
+tree wind、销售 UI(2D排除) blocked。150 帧交
+Action。
+
 ## 残余
 
-- 未建（ambient-occlusion Draco 拒载、
-  villa-sales 线5认领在建）；
+- 未建（ambient-occlusion Draco 拒载）；
   其余例多有形态子面但无独立例与对照帧，
-  不计完成。已建 18/20（线4 ocean-assault
+  不计完成。已建 19/20（线4 ocean-assault
   第16例/dynamic-sky 第17例、线5 splash-one
   第16例并行编号撞号登记）。
-- 已建未达 90：post-processing 88±5（线4第14例）、catapult 82±5（线5第15例）、splash-one 81±5（线5）、dynamic-sky 56±5（线4第17例，岛 Draco 缺席）；ocean-assault 91±5 估不硬报；
+- 已建未达 90：post-processing 88±5（线4第14例）、catapult 82±5（线5第15例）、splash-one 81±5（线5）、villa-sales 78±5（线5第17例）、dynamic-sky 56±5（线4第17例，岛 Draco 缺席）；ocean-assault 91±5 估不硬报；
   恰 90 十一例 ±5 不硬报达标/不硬报
   >90。local-lights
   的 preview/README.md 画廊行仍缺失，登记
