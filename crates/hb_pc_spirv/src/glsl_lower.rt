@@ -1,0 +1,913 @@
+// GLSL subset -> SPIR-V lowering (line 3 of the SPIR-V
+// round): the first real frontend over the emitter core.
+// It lowers the simplest lit-program shape end to end --
+// constants, assignment, vector construction, in/out
+// interface variables and builtin outputs -- from GLSL text
+// to a validated SPIR-V word stream through ModuleBuilder.
+//
+// Supported subset (anything else is loud blocked with the
+// construct named, never approximated):
+//   #version, `#define gl_FragColor <out>` (PlayCanvas
+//     device-chunk alias), precision statements/qualifiers
+//   global in/out (layout(location=N) or deterministic
+//     auto-location), attribute/varying legacy spellings,
+//     flat/smooth/noperspective/centroid/invariant, const
+//     globals with constant initializers
+//   void main() only; local declarations (const or not,
+//     comma declarators, nested blocks with scope), plain
+//     and compound assignment incl. swizzle/index lvalues,
+//     return, discard (fragment)
+//   expressions: literals, identifiers, vector/scalar
+//     constructors, swizzle + index reads, unary - + ! ~,
+//     arithmetic + - * / %, comparisons, equality, logical
+//     && ||, bitwise & | ^ << >>, ternary ?:, implicit
+//     int->float / uint->float / int->uint conversion,
+//     scalar-vector broadcast in binary operators
+//   builtins: gl_Position, gl_PointSize, gl_VertexID,
+//     gl_InstanceID (vertex); gl_FragColor (location 0),
+//     gl_FragCoord, gl_FrontFacing, gl_PointCoord,
+//     gl_FragDepth (fragment)
+// Blocked (registered in blocked.rt): uniform/buffer/shared
+// globals (no block-layout mapping yet), matrices, arrays,
+// structs, samplers/texture calls, user functions and all
+// builtin function calls (normalize, texture2D, ...),
+// control flow (if/for/while/switch), ++/--, other
+// preprocessor directives, compute stage.
+//
+// Locals are SSA values, not OpVariables: the subset has no
+// control flow and no address-taking, so rebinding on
+// assignment is exact, not an approximation. Interface
+// variables are real OpVariables; the entry point lists
+// only statically used globals (SPIR-V 1.0 rule). This is
+// still not a full GLSL compiler and Shader.ready in
+// hb_pc_graphics stays false until the lit program as a
+// whole lowers; bob traced remains sole acceptance truth.
+
+use crate::blocked::ShaderStage;
+use crate::builder::{Id, ModuleBuilder};
+use crate::error::{str_of, SpirvError, SpirvResult};
+use crate::glsl_lex::{lex, TokKind, Token};
+use crate::opcodes::{
+    AddressingModel, BuiltIn, Capability, Decoration, ExecutionMode,
+    ExecutionModel, MemoryModel, SourceLanguage, StorageClass,
+    FUNCTION_CONTROL_NONE,
+};
+
+#[derive(Drop, Clone, Copy, Debug, PartialEq)]
+pub enum Base {
+    Float,
+    Int,
+    UInt,
+    Bool,
+    Void,
+}
+
+#[derive(Drop, Clone, Copy, Debug, PartialEq)]
+pub struct GlslType {
+    pub base: Base,
+    pub comps: u32,
+}
+
+impl GlslType {
+    pub fn scalar(base: Base) -> GlslType {
+        GlslType { base, comps: 1 }
+    }
+
+    pub fn name(&self) -> String {
+        let stem = match self.base {
+            Base::Float => "vec",
+            Base::Int => "ivec",
+            Base::UInt => "uvec",
+            Base::Bool => "bvec",
+            Base::Void => "void",
+        };
+        if self.comps == 1 {
+            match self.base {
+                Base::Float => str_of("float"),
+                Base::Int => str_of("int"),
+                Base::UInt => str_of("uint"),
+                Base::Bool => str_of("bool"),
+                Base::Void => str_of("void"),
+            }
+        } else {
+            format!("{}{}", stem, self.comps)
+        }
+    }
+
+    pub fn is_numeric(&self) -> bool {
+        self.base == Base::Float
+            || self.base == Base::Int
+            || self.base == Base::UInt
+    }
+}
+
+pub fn type_of_name(name: &str) -> Option<GlslType> {
+    match name {
+        "float" => Some(GlslType::scalar(Base::Float)),
+        "int" => Some(GlslType::scalar(Base::Int)),
+        "uint" => Some(GlslType::scalar(Base::UInt)),
+        "bool" => Some(GlslType::scalar(Base::Bool)),
+        "vec2" => Some(GlslType { base: Base::Float, comps: 2 }),
+        "vec3" => Some(GlslType { base: Base::Float, comps: 3 }),
+        "vec4" => Some(GlslType { base: Base::Float, comps: 4 }),
+        "ivec2" => Some(GlslType { base: Base::Int, comps: 2 }),
+        "ivec3" => Some(GlslType { base: Base::Int, comps: 3 }),
+        "ivec4" => Some(GlslType { base: Base::Int, comps: 4 }),
+        "uvec2" => Some(GlslType { base: Base::UInt, comps: 2 }),
+        "uvec3" => Some(GlslType { base: Base::UInt, comps: 3 }),
+        "uvec4" => Some(GlslType { base: Base::UInt, comps: 4 }),
+        "bvec2" => Some(GlslType { base: Base::Bool, comps: 2 }),
+        "bvec3" => Some(GlslType { base: Base::Bool, comps: 3 }),
+        "bvec4" => Some(GlslType { base: Base::Bool, comps: 4 }),
+        _ => None,
+    }
+}
+
+fn starts_with(s: &str, prefix: &str) -> bool {
+    let sb = s.as_bytes();
+    let pb = prefix.as_bytes();
+    if pb.len() > sb.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < pb.len() {
+        if sb[i] != pb[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// Type spellings the subset refuses by name (blocked, not
+// "unknown type"): matrices and opaque/image types are the
+// lit program's next walls.
+pub fn blocked_type_name(name: &str) -> bool {
+    starts_with(name, "mat")
+        || starts_with(name, "dmat")
+        || starts_with(name, "sampler")
+        || starts_with(name, "texture")
+        || starts_with(name, "image")
+        || name == "double"
+        || name == "dvec2"
+        || name == "dvec3"
+        || name == "dvec4"
+        || name == "struct"
+}
+
+#[derive(Drop, Clone, Copy, Debug, PartialEq)]
+pub enum SymKind {
+    Local,
+    Const,
+    GlobalIn,
+    GlobalOut,
+    BuiltinIn,
+    BuiltinOut,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct Symbol {
+    pub name: String,
+    pub ty: GlslType,
+    pub kind: SymKind,
+    // Local/Const: current SSA value id (0 = const global
+    // whose initializer is lowered at main entry).
+    // Global/Builtin: OpVariable id.
+    pub id: Id,
+    pub writable: bool,
+    pub scope: usize,
+    pub used: bool,
+    pub location: i32,
+}
+
+#[derive(Drop, Clone, Copy, Debug)]
+pub struct Value {
+    pub id: Id,
+    pub ty: GlslType,
+    pub is_const: bool,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub(crate) struct PendingConst {
+    pub(crate) name: String,
+    pub(crate) ty: GlslType,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) line: usize,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct LoweredGlsl {
+    pub words: Vec<u32>,
+    pub stage: ShaderStage,
+    // Interface variables that got a deterministic
+    // auto-location (no layout(location=) in source). The
+    // caller must match vertex inputs / varyings to these;
+    // they are counted, never hidden.
+    pub auto_locations: usize,
+    pub inputs: usize,
+    pub outputs: usize,
+    pub statements: usize,
+}
+
+#[derive(Drop, Clone, Copy, PartialEq)]
+pub(crate) enum Storage {
+    None,
+    In,
+    Out,
+    Uniform,
+    Const,
+    Attribute,
+    Varying,
+    Buffer,
+    Shared,
+    Inout,
+}
+
+#[derive(Drop, Clone, Copy)]
+pub(crate) struct Quals {
+    pub(crate) storage: Storage,
+    pub(crate) location: i32,
+    pub(crate) flat: bool,
+    pub(crate) noperspective: bool,
+    pub(crate) centroid: bool,
+    pub(crate) invariant: bool,
+}
+
+#[derive(Drop)]
+pub struct Lowerer {
+    pub(crate) toks: Vec<Token>,
+    pub(crate) pos: usize,
+    pub(crate) stage: ShaderStage,
+    pub(crate) b: ModuleBuilder,
+    pub(crate) syms: Vec<Symbol>,
+    pub(crate) pending: Vec<PendingConst>,
+    pub(crate) frag_alias: String,
+    pub(crate) auto_locations: usize,
+    pub(crate) used_loc_in: Vec<u32>,
+    pub(crate) used_loc_out: Vec<u32>,
+    pub(crate) terminated: bool,
+    pub(crate) statements: usize,
+    pub(crate) scope: usize,
+    pub(crate) frag_depth_used: bool,
+}
+
+impl Lowerer {
+    pub(crate) fn peek(&self) -> Token {
+        self.toks[self.pos].clone()
+    }
+
+    pub(crate) fn peek_at(&self, ahead: usize) -> Token {
+        let idx = self.pos + ahead;
+        if idx >= self.toks.len() {
+            self.toks[self.toks.len() - 1].clone()
+        } else {
+            self.toks[idx].clone()
+        }
+    }
+
+    pub(crate) fn bump(&mut self) -> Token {
+        let tok = self.toks[self.pos].clone();
+        if self.pos + 1 < self.toks.len() {
+            self.pos += 1;
+        }
+        tok
+    }
+
+    pub(crate) fn at_sym(&self, sym: &str) -> bool {
+        let tok = self.peek();
+        tok.kind == TokKind::Sym && tok.text.as_str() == sym
+    }
+
+    pub(crate) fn at_ident(&self, name: &str) -> bool {
+        let tok = self.peek();
+        tok.kind == TokKind::Ident && tok.text.as_str() == name
+    }
+
+    pub(crate) fn eat_sym(&mut self, sym: &str) -> bool {
+        if self.at_sym(sym) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn err_at(&self, line: usize, what: &str) -> SpirvError {
+        SpirvError::named(
+            format!("GLSL error at line {}", line).as_str(),
+            what,
+        )
+    }
+
+    pub(crate) fn err_here(&self, what: &str) -> SpirvError {
+        self.err_at(self.peek().line, what)
+    }
+
+    pub(crate) fn blocked_at(
+        &self,
+        line: usize,
+        what: &str,
+    ) -> SpirvError {
+        SpirvError::blocked(
+            format!("GLSL subset lowering, line {}: {}", line, what)
+                .as_str(),
+        )
+    }
+
+    pub(crate) fn expect_sym(&mut self, sym: &str) -> SpirvResult<()> {
+        if self.eat_sym(sym) {
+            Ok(())
+        } else {
+            let tok = self.peek();
+            Err(self.err_at(
+                tok.line,
+                format!("expected '{}', got '{}'", sym, tok.text).as_str(),
+            ))
+        }
+    }
+
+    pub(crate) fn expect_name(&mut self) -> SpirvResult<Token> {
+        let tok = self.peek();
+        if tok.kind == TokKind::Ident {
+            self.bump();
+            Ok(tok)
+        } else {
+            Err(self.err_at(
+                tok.line,
+                format!("expected identifier, got '{}'", tok.text).as_str(),
+            ))
+        }
+    }
+
+    pub(crate) fn type_id(&mut self, ty: GlslType) -> SpirvResult<Id> {
+        let scalar = match ty.base {
+            Base::Float => self.b.type_float(32)?,
+            Base::Int => self.b.type_int(32, true)?,
+            Base::UInt => self.b.type_int(32, false)?,
+            Base::Bool => self.b.type_bool()?,
+            Base::Void => self.b.type_void()?,
+        };
+        if ty.comps == 1 {
+            Ok(scalar)
+        } else {
+            self.b.type_vector(scalar, ty.comps)
+        }
+    }
+
+    pub(crate) fn lookup(&self, name: &str) -> Option<usize> {
+        let mut i = self.syms.len();
+        while i > 0 {
+            i -= 1;
+            if self.syms[i].name.as_str() == name {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn declare(&mut self, sym: Symbol) -> SpirvResult<usize> {
+        let mut i = 0usize;
+        while i < self.syms.len() {
+            if self.syms[i].name.as_str() == sym.name.as_str()
+                && self.syms[i].scope == sym.scope
+            {
+                return Err(self.err_here(
+                    format!("duplicate declaration of '{}'", sym.name)
+                        .as_str(),
+                ));
+            }
+            i += 1;
+        }
+        self.syms.push(sym);
+        Ok(self.syms.len() - 1)
+    }
+
+    fn alloc_location(
+        &mut self,
+        input: bool,
+        explicit: i32,
+        line: usize,
+        name: &str,
+    ) -> SpirvResult<u32> {
+        let used = if input {
+            &mut self.used_loc_in
+        } else {
+            &mut self.used_loc_out
+        };
+        if explicit >= 0 {
+            let loc = explicit as u32;
+            let mut i = 0usize;
+            while i < used.len() {
+                if used[i] == loc {
+                    return Err(self.err_at(
+                        line,
+                        format!(
+                            "duplicate {} location {} ('{}')",
+                            if input { "input" } else { "output" },
+                            loc,
+                            name
+                        )
+                        .as_str(),
+                    ));
+                }
+                i += 1;
+            }
+            used.push(loc);
+            Ok(loc)
+        } else {
+            let mut loc = 0u32;
+            loop {
+                let mut taken = false;
+                let mut i = 0usize;
+                while i < used.len() {
+                    if used[i] == loc {
+                        taken = true;
+                    }
+                    i += 1;
+                }
+                if !taken {
+                    break;
+                }
+                loc += 1;
+            }
+            used.push(loc);
+            self.auto_locations += 1;
+            Ok(loc)
+        }
+    }
+
+    pub(crate) fn make_global(
+        &mut self,
+        name: &str,
+        ty: GlslType,
+        kind: SymKind,
+        location: i32,
+        builtin: Option<BuiltIn>,
+        quals: Option<Quals>,
+        line: usize,
+    ) -> SpirvResult<usize> {
+        let storage = match kind {
+            SymKind::GlobalIn | SymKind::BuiltinIn => StorageClass::Input,
+            _ => StorageClass::Output,
+        };
+        let ty_id = self.type_id(ty)?;
+        let ptr = self.b.type_pointer(storage, ty_id)?;
+        let var = self.b.global_variable(ptr, storage, None)?;
+        self.b.name(var, name)?;
+        let mut loc = -1i32;
+        if let Some(bi) = builtin {
+            self.b.decorate_builtin(var, bi)?;
+        } else {
+            let input = kind == SymKind::GlobalIn;
+            let assigned =
+                self.alloc_location(input, location, line, name)?;
+            self.b.decorate_location(var, assigned)?;
+            loc = assigned as i32;
+        }
+        if let Some(q) = quals {
+            // Integer/bool interface variables must be flat
+            // in Vulkan; add it when the source did not pick
+            // an interpolation mode.
+            let needs_flat = ty.base != Base::Float;
+            if q.flat || (needs_flat && !q.noperspective && !q.centroid) {
+                self.b.decorate(var, Decoration::Flat, &[])?;
+            }
+            if q.noperspective {
+                if needs_flat {
+                    return Err(self.err_at(
+                        line,
+                        "noperspective on a non-float interface variable",
+                    ));
+                }
+                self.b.decorate(var, Decoration::NoPerspective, &[])?;
+            }
+            if q.centroid {
+                self.b.decorate(var, Decoration::Centroid, &[])?;
+            }
+            if q.invariant {
+                self.b.decorate(var, Decoration::Invariant, &[])?;
+            }
+        }
+        let writable =
+            kind == SymKind::GlobalOut || kind == SymKind::BuiltinOut;
+        self.declare(Symbol {
+            name: str_of(name),
+            ty,
+            kind,
+            id: var,
+            writable,
+            scope: 0,
+            used: false,
+            location: loc,
+        })
+    }
+
+    // Resolve an identifier to a symbol, creating builtin
+    // interface variables lazily on first use.
+    pub(crate) fn resolve(
+        &mut self,
+        name: &str,
+        line: usize,
+    ) -> SpirvResult<usize> {
+        if name == "gl_FragColor" && !self.frag_alias.is_empty() {
+            let alias = self.frag_alias.clone();
+            return match self.lookup(alias.as_str()) {
+                Some(idx) => Ok(idx),
+                None => Err(self.err_at(
+                    line,
+                    format!(
+                        "gl_FragColor alias '{}' is not declared",
+                        alias
+                    )
+                    .as_str(),
+                )),
+            };
+        }
+        if let Some(idx) = self.lookup(name) {
+            return Ok(idx);
+        }
+        let vertex = self.stage == ShaderStage::Vertex;
+        let spec: Option<(GlslType, SymKind, Option<BuiltIn>, i32)> =
+            match name {
+                "gl_Position" if vertex => Some((
+                    GlslType { base: Base::Float, comps: 4 },
+                    SymKind::BuiltinOut,
+                    Some(BuiltIn::Position),
+                    -1,
+                )),
+                "gl_PointSize" if vertex => Some((
+                    GlslType::scalar(Base::Float),
+                    SymKind::BuiltinOut,
+                    Some(BuiltIn::PointSize),
+                    -1,
+                )),
+                "gl_VertexID" if vertex => Some((
+                    GlslType::scalar(Base::Int),
+                    SymKind::BuiltinIn,
+                    Some(BuiltIn::VertexIndex),
+                    -1,
+                )),
+                "gl_InstanceID" if vertex => Some((
+                    GlslType::scalar(Base::Int),
+                    SymKind::BuiltinIn,
+                    Some(BuiltIn::InstanceIndex),
+                    -1,
+                )),
+                "gl_FragColor" if !vertex => Some((
+                    GlslType { base: Base::Float, comps: 4 },
+                    SymKind::GlobalOut,
+                    None,
+                    0,
+                )),
+                "gl_FragCoord" if !vertex => Some((
+                    GlslType { base: Base::Float, comps: 4 },
+                    SymKind::BuiltinIn,
+                    Some(BuiltIn::FragCoord),
+                    -1,
+                )),
+                "gl_FrontFacing" if !vertex => Some((
+                    GlslType::scalar(Base::Bool),
+                    SymKind::BuiltinIn,
+                    Some(BuiltIn::FrontFacing),
+                    -1,
+                )),
+                "gl_PointCoord" if !vertex => Some((
+                    GlslType { base: Base::Float, comps: 2 },
+                    SymKind::BuiltinIn,
+                    Some(BuiltIn::PointCoord),
+                    -1,
+                )),
+                "gl_FragDepth" if !vertex => Some((
+                    GlslType::scalar(Base::Float),
+                    SymKind::BuiltinOut,
+                    Some(BuiltIn::FragDepth),
+                    -1,
+                )),
+                _ => None,
+            };
+        match spec {
+            Some((ty, kind, builtin, location)) => {
+                if name == "gl_FragDepth" {
+                    self.frag_depth_used = true;
+                }
+                self.make_global(
+                    name, ty, kind, location, builtin, None, line,
+                )
+            }
+            None => {
+                if starts_with(name, "gl_") {
+                    Err(self.blocked_at(
+                        line,
+                        format!(
+                            "builtin '{}' is not in the subset (or wrong stage)",
+                            name
+                        )
+                        .as_str(),
+                    ))
+                } else {
+                    Err(self.err_at(
+                        line,
+                        format!("unknown identifier '{}'", name).as_str(),
+                    ))
+                }
+            }
+        }
+    }
+
+    pub(crate) fn load_symbol(
+        &mut self,
+        idx: usize,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        let sym = self.syms[idx].clone();
+        self.syms[idx].used = true;
+        match sym.kind {
+            SymKind::Local | SymKind::Const => {
+                if sym.id == 0 {
+                    return Err(self.err_at(
+                        line,
+                        format!(
+                            "'{}' used before its constant definition",
+                            sym.name
+                        )
+                        .as_str(),
+                    ));
+                }
+                Ok(Value {
+                    id: sym.id,
+                    ty: sym.ty,
+                    is_const: sym.kind == SymKind::Const,
+                })
+            }
+            _ => {
+                let ty_id = self.type_id(sym.ty)?;
+                let id = self.b.load(ty_id, sym.id)?;
+                Ok(Value { id, ty: sym.ty, is_const: false })
+            }
+        }
+    }
+
+    pub(crate) fn store_symbol(
+        &mut self,
+        idx: usize,
+        value: Value,
+        line: usize,
+    ) -> SpirvResult<()> {
+        let sym = self.syms[idx].clone();
+        if !sym.writable {
+            return Err(self.err_at(
+                line,
+                format!("assignment to read-only '{}'", sym.name).as_str(),
+            ));
+        }
+        self.syms[idx].used = true;
+        match sym.kind {
+            SymKind::Local => {
+                self.syms[idx].id = value.id;
+                Ok(())
+            }
+            SymKind::GlobalOut | SymKind::BuiltinOut => {
+                self.b.store(sym.id, value.id)
+            }
+            _ => Err(self.err_at(
+                line,
+                format!("assignment to read-only '{}'", sym.name).as_str(),
+            )),
+        }
+    }
+}
+
+fn split_words(s: &str) -> Vec<String> {
+    let bytes = s.as_bytes();
+    let mut words: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len()
+            && (bytes[i] == 32 || bytes[i] == 9 || bytes[i] == 13)
+        {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        while i < bytes.len()
+            && bytes[i] != 32
+            && bytes[i] != 9
+            && bytes[i] != 13
+        {
+            i += 1;
+        }
+        let mut word = String::new();
+        let mut j = start;
+        while j < i {
+            word.push(bytes[j] as char);
+            j += 1;
+        }
+        words.push(word);
+    }
+    words
+}
+
+pub fn lower_glsl_subset(
+    source: &str,
+    stage: ShaderStage,
+) -> SpirvResult<LoweredGlsl> {
+    if stage == ShaderStage::Compute {
+        return Err(SpirvError::blocked(
+            "GLSL subset lowering: compute stage",
+        ));
+    }
+    let lexed = lex(source)?;
+    let mut frag_alias = String::new();
+    let mut d = 0usize;
+    while d < lexed.directives.len() {
+        let words = split_words(lexed.directives[d].as_str());
+        let line = lexed.directive_lines[d];
+        if words.is_empty() {
+            // Bare '#': null directive, legal GLSL.
+        } else if words[0].as_str() == "version" {
+            // Accepted spelling; the subset is ES 3.00 /
+            // 450-shaped regardless of the number.
+        } else if words.len() == 3
+            && words[0].as_str() == "define"
+            && words[1].as_str() == "gl_FragColor"
+        {
+            frag_alias = words[2].clone();
+        } else {
+            return Err(SpirvError::blocked(
+                format!(
+                    "GLSL subset lowering, line {}: preprocessor directive '#{}'",
+                    line, words[0]
+                )
+                .as_str(),
+            ));
+        }
+        d += 1;
+    }
+    let mut lw = Lowerer {
+        toks: lexed.tokens,
+        pos: 0,
+        stage,
+        b: ModuleBuilder::new(),
+        syms: Vec::new(),
+        pending: Vec::new(),
+        frag_alias,
+        auto_locations: 0,
+        used_loc_in: Vec::new(),
+        used_loc_out: Vec::new(),
+        terminated: false,
+        statements: 0,
+        scope: 0,
+        frag_depth_used: false,
+    };
+    lw.b.capability(Capability::Shader)?;
+    lw.b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450)?;
+    lw.b.source(SourceLanguage::GLSL, 450)?;
+    // Top level: globals until void main().
+    loop {
+        if lw.peek().kind == TokKind::Eof {
+            return Err(lw.err_here("no void main() in GLSL source"));
+        }
+        if lw.at_ident("void")
+            && lw.peek_at(1).text.as_str() == "main"
+        {
+            break;
+        }
+        lw.parse_global()?;
+    }
+    lw.bump();
+    lw.bump();
+    lw.expect_sym("(")?;
+    if !lw.at_sym(")") {
+        return Err(lw.blocked_at(
+            lw.peek().line,
+            "main() parameters",
+        ));
+    }
+    lw.bump();
+    lw.expect_sym("{")?;
+    let void_t = lw.b.type_void()?;
+    let fn_t = lw.b.type_function(void_t, &[])?;
+    let main = lw.b.alloc_id()?;
+    lw.b.name(main, "main")?;
+    lw.b.begin_function(main, void_t, FUNCTION_CONTROL_NONE, fn_t)?;
+    lw.b.label()?;
+    lw.scope = 1;
+    // Const globals: initializers lowered at main entry in
+    // declaration order (SSA; they may only reference
+    // constants and earlier const globals).
+    let body_pos = lw.pos;
+    let mut p = 0usize;
+    while p < lw.pending.len() {
+        let (name, ty, start, end, line) = {
+            let pc = &lw.pending[p];
+            (pc.name.clone(), pc.ty, pc.start, pc.end, pc.line)
+        };
+        lw.pos = start;
+        let init = lw.parse_expr()?;
+        if lw.pos != end {
+            return Err(lw.err_at(
+                line,
+                format!("malformed const initializer for '{}'", name)
+                    .as_str(),
+            ));
+        }
+        if !init.is_const {
+            return Err(lw.err_at(
+                line,
+                format!(
+                    "const global '{}' initializer is not constant",
+                    name
+                )
+                .as_str(),
+            ));
+        }
+        let value = lw.convert_implicit(init, ty, line)?;
+        let idx = match lw.lookup(name.as_str()) {
+            Some(idx) => idx,
+            None => {
+                return Err(lw.err_at(line, "const global vanished"));
+            }
+        };
+        lw.syms[idx].id = value.id;
+        p += 1;
+    }
+    lw.pos = body_pos;
+    while !lw.at_sym("}") {
+        if lw.peek().kind == TokKind::Eof {
+            return Err(lw.err_here("unterminated main() body"));
+        }
+        lw.parse_statement()?;
+    }
+    lw.bump();
+    if lw.peek().kind != TokKind::Eof {
+        let tok = lw.peek();
+        return Err(lw.blocked_at(
+            tok.line,
+            "declarations after main()",
+        ));
+    }
+    if !lw.terminated {
+        lw.b.return_void()?;
+    }
+    lw.b.end_function()?;
+    // Entry point last (section-buffered builder): interface
+    // lists only statically used globals, SPIR-V 1.0 rule.
+    let mut interface: Vec<Id> = Vec::new();
+    let mut inputs = 0usize;
+    let mut outputs = 0usize;
+    let mut i = 0usize;
+    while i < lw.syms.len() {
+        let sym = &lw.syms[i];
+        if sym.used {
+            match sym.kind {
+                SymKind::GlobalIn => {
+                    interface.push(sym.id);
+                    inputs += 1;
+                }
+                SymKind::GlobalOut => {
+                    interface.push(sym.id);
+                    outputs += 1;
+                }
+                SymKind::BuiltinIn | SymKind::BuiltinOut => {
+                    interface.push(sym.id);
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let model = if stage == ShaderStage::Vertex {
+        ExecutionModel::Vertex
+    } else {
+        ExecutionModel::Fragment
+    };
+    lw.b.entry_point(model, main, "main", &interface[..])?;
+    if stage == ShaderStage::Fragment {
+        lw.b.execution_mode(main, ExecutionMode::OriginUpperLeft, &[])?;
+        if lw.frag_depth_used {
+            lw.b.execution_mode(main, ExecutionMode::DepthReplacing, &[])?;
+        }
+    }
+    let words = lw.b.finish()?;
+    Ok(LoweredGlsl {
+        words,
+        stage,
+        auto_locations: lw.auto_locations,
+        inputs,
+        outputs,
+        statements: lw.statements,
+    })
+}
+
+// Full-entry spelling kept from the emitter round: now it
+// really lowers the subset and stays loud blocked outside
+// it. It is not a complete GLSL compiler (blocked.rt).
+pub fn compile_glsl_to_spirv(
+    source: &str,
+    stage: ShaderStage,
+) -> SpirvResult<Vec<u32>> {
+    Ok(lower_glsl_subset(source, stage)?.words)
+}

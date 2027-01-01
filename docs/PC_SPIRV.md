@@ -7,10 +7,11 @@
 本线落地缺失的 emitter 层：`crates/hb_pc_spirv/`（core/std，
 零 hb 依赖、零 extern；extern 隔离仍只在 hb_gpu）。
 
-**口径：emitter ≠ compiler。** GLSL/WGSL → SPIR-V lowering 未做，
-`compile_glsl_to_spirv` / `compile_wgsl_to_spirv` 大声
-`blocked=true`，不产空模块、不程序化冒充；`hb_pc_graphics` 的
-`Shader.ready=false / compile_blocked=true` 不变。bob traced 仍是
+**口径：emitter ≠ compiler；子集 frontend ≠ 完整 compiler。**
+GLSL 子集 lowering 已落地（文末线3节）：最简 lit 形态真降
+SPIR-V，子集外构造大声 `blocked=true` 并点名；WGSL lowering
+仍未做。`hb_pc_graphics` 的 `Shader.ready=false /
+compile_blocked=true` 不变（lit 全程序未降）。bob traced 仍是
 唯一验收真相，GPU/fastpl 帧永不进 preview/画廊/台账/verify。
 
 ## 落地内容
@@ -126,3 +127,69 @@ triangle 管线帧已做像素回读；本线证明模块与之同形态）。
 ready 正向路径在 frontend 落地前不可达、未验（负向全验）；
 graphics 侧 lit 组装尚未改喂 AssembledShader（等其 WIP 落地
 后接线）；hash 为 FNV 非密码学，仅作对钉。
+
+## GLSL 子集 → SPIR-V lowering 最小真链（线3）
+
+`src/glsl_lex.rt`（词法+预处理指令收集）+ `src/glsl_lower.rt`
+（驱动/类型/builtin，`lower_glsl_subset` /
+`compile_glsl_to_spirv`）+ `src/glsl_global.rt`（全局声明）+
+`src/glsl_stmt.rt`（语句/赋值）+ `src/glsl_expr.rt`（表达式，
+优先级爬升单遍发射，无 AST）+ `src/selftest_glsl.rt`。
+自测 153→213（+60：正向降低+校验+disasm 钉形、blocked 点名
+负探针、类型错误负探针）；`--unproved` + 预编译 std `.rti`
+standalone probe 全绿。
+
+覆盖子集（lit 最简形态）：`#version`、PlayCanvas device
+chunk 的 `#define gl_FragColor pcFragColor0` 别名、precision；
+全局 in/out（`layout(location=N)` 或确定性 auto-location 并
+计数暴露）、attribute/varying 旧拼写、flat/smooth/
+noperspective/centroid/invariant、const 全局（常量初始化）；
+仅 `void main()`，局部声明（const/逗号/嵌套块作用域）、
+普通+复合赋值（含 swizzle/index 左值）、return、discard；
+表达式：字面量、标识符、向量/标量构造（splat/拼接/单宽
+向量截断）、swizzle/index 读、一元 - + ! ~、算术 + - * / %、
+比较/相等、逻辑 && ||、位运算 & | ^ << >>、三元 ?:、隐式
+int→float/uint→float/int→uint、二元标量-向量广播；builtin：
+gl_Position/gl_PointSize/gl_VertexID/gl_InstanceID（vertex）、
+gl_FragColor（location 0）/gl_FragCoord/gl_FrontFacing/
+gl_PointCoord/gl_FragDepth（fragment）。局部为 SSA 重绑定
+（无控制流/取址，精确非近似）；接口变量为真 OpVariable，
+entry point 只列静态使用全局（SPIR-V 1.0 规则）。
+
+不支持构造一律大声 blocked 并点名（`blocked=true`，含行号）：
+uniform/buffer/shared 全局（无 block-layout 映射）、mat*/
+sampler*/texture*/image* 类型、数组、struct、用户函数与
+一切 builtin 函数调用（normalize/texture2D/…）、控制流
+if/for/while/do/switch、++/--、其它预处理指令、compute
+stage、非 main entry（contract 门）。类型错误（vec4 入
+vec3、写 input、未知标识符、location 重复、swizzle 越界/
+混集、const 非常量初始化等）大声 error，不冒充 blocked
+也不静默接受。blocked 注册表保持 6 项，首项改为「子集外
+完整 GLSL lowering」。
+
+contract 真接线：`lower_assembled` 的 GLSL 路径经子集
+frontend 真降，成为 `LoweredFromAssembly` 唯一构造点
+（provenance + source hash 对钉 + validate）；子集内源
+`ShaderCompileUnit.try_lower` 后 ready=true、executed 恒
+false，子集外（uniform 形态即今日 lit 全程序）/WGSL/
+compute/非 main entry 仍 blocked 且 unit 状态不变。
+`from_words` 认领 LoweredFromAssembly 仍 blocked。
+`hb_pc_graphics` Shader.ready 不变、未碰其 WIP。
+
+SwiftShader 真加载（probe.ml，exit 0）：emitter 证明对
+（144w/78w）与 GLSL 子集降低对（glsl.vert 221w：gl_VertexID
+三元定位 + vec4 构造 + vColor out；glsl.frag 132w：vColor
+in + swizzle 拼接 + pcFragColor0 out）均
+`vkCreateShaderModule` 返回 0、`vkCreateGraphicsPipelines`
+返回 0，损坏模块负探针照旧拒绝。只验 module+pipeline
+创建，未 draw/回读；加载成功 ≠ 画面验收，bob traced
+唯一验收。
+
+残余：完整 lit 仍降不了（uniform block 映射、mat4、
+texture/builtin 函数库、控制流、数组/struct 是下一批墙，
+逐项 blocked 登记未假降）；mediump 精度放宽未建模（一律
+f32/i32）；auto-location 须调用方对齐 vertex input/varying
+（计数暴露）；WGSL frontend 未做；spirv-val/spirv-opt 仍
+缺；hb_gpu spirv_emitter_gate 自测的旧 blocked 探针
+（`void main(){}` 期望 blocked）已被真 lowering 推翻，
+待 line2 按新口径更新（本线只提交自己路径，未改 hb_gpu）。

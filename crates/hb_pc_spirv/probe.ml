@@ -4,8 +4,11 @@
       against the precompiled std (tools/rattle_std.ml, user
       rule 2026-12-31) and run its selftest.
    2. Emit the proof modules (fullscreen vertex + solid
-      fragment .spv) into build/pc-spirv-probe/ (gitignored;
-      generated .spv never enters the tree).
+      fragment .spv) and the GLSL-subset-lowered
+      lit-minimal pair (glsl.vert/glsl.frag .spv) into
+      build/pc-spirv-probe/ (gitignored; generated .spv
+      never enters the tree). Both pairs go through the
+      SwiftShader harness in step 3.
    3. SwiftShader loadability: generate a minimal Vulkan C
       harness into build/pc-spirv-probe/ (same shape as
       tools/pc_glsl_probe.ml: OCaml driving the system
@@ -328,6 +331,15 @@ let () =
           work_dir ^ "/solid.frag.spv" ]
   in
   if code <> 0 then exit code;
+  (* Same harness, GLSL-subset-lowered lit-minimal pair:
+     the frontend's words must also load and link. *)
+  print_endline "lowered GLSL pair through SwiftShader:";
+  let code =
+    run [ harness; work_dir ^ "/glsl.vert.spv";
+          work_dir ^ "/glsl.frag.spv" ]
+  in
+  if code <> 0 then exit code;
   print_endline
     "probe ok: hb_pc_spirv selftest + SwiftShader module/pipeline load \
+     (emitter proof pair + GLSL-subset-lowered pair) \
      + corrupted-module rejection"

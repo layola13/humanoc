@@ -1,0 +1,299 @@
+// GLSL subset lowering: statements (split from
+// glsl_lower.rt for the 1000-line rule; same Lowerer).
+// Local declarations, blocks/scope, return/discard and
+// plain/compound assignment incl. swizzle/index lvalues.
+
+use crate::blocked::ShaderStage;
+use crate::error::{SpirvResult};
+use crate::glsl_lex::{TokKind, Token};
+use crate::glsl_lower::{blocked_type_name, type_of_name, GlslType, Lowerer, SymKind, Symbol, Value};
+
+impl Lowerer {
+    fn parse_local_decl(&mut self, is_const: bool) -> SpirvResult<()> {
+        let ty = self.parse_type()?;
+        loop {
+            let name_tok = self.expect_name()?;
+            if self.at_sym("[") {
+                return Err(self.blocked_at(
+                    name_tok.line,
+                    format!("array declaration '{}'", name_tok.text)
+                        .as_str(),
+                ));
+            }
+            if self.at_sym("(") {
+                return Err(self.blocked_at(
+                    name_tok.line,
+                    format!("function declaration '{}'", name_tok.text)
+                        .as_str(),
+                ));
+            }
+            let value = if self.eat_sym("=") {
+                let init = self.parse_expr()?;
+                if is_const && !init.is_const {
+                    return Err(self.err_at(
+                        name_tok.line,
+                        format!(
+                            "const '{}' initializer is not constant",
+                            name_tok.text
+                        )
+                        .as_str(),
+                    ));
+                }
+                self.convert_implicit(init, ty, name_tok.line)?
+            } else {
+                if is_const {
+                    return Err(self.err_at(
+                        name_tok.line,
+                        "const declaration needs an initializer",
+                    ));
+                }
+                // Uninitialized local: OpUndef. Reading it is
+                // undefined in GLSL too; assignment rebinds.
+                let ty_id = self.type_id(ty)?;
+                let id = self.b.undef(ty_id)?;
+                Value { id, ty, is_const: false }
+            };
+            self.declare(Symbol {
+                name: name_tok.text.clone(),
+                ty,
+                kind: if is_const {
+                    SymKind::Const
+                } else {
+                    SymKind::Local
+                },
+                id: value.id,
+                writable: !is_const,
+                scope: self.scope,
+                used: false,
+                location: -1,
+            })?;
+            if self.eat_sym(",") {
+                continue;
+            }
+            break;
+        }
+        self.expect_sym(";")
+    }
+
+    pub(crate) fn parse_statement(&mut self) -> SpirvResult<()> {
+        if self.terminated {
+            return Err(self.err_here(
+                "statement after discard/return in the subset",
+            ));
+        }
+        self.statements += 1;
+        let tok = self.peek();
+        if self.eat_sym(";") {
+            return Ok(());
+        }
+        if self.at_sym("{") {
+            self.bump();
+            self.scope += 1;
+            let snapshot = self.syms.len();
+            while !self.at_sym("}") {
+                if self.peek().kind == TokKind::Eof {
+                    return Err(self.err_here("unterminated block"));
+                }
+                self.parse_statement()?;
+            }
+            self.bump();
+            self.scope -= 1;
+            while self.syms.len() > snapshot {
+                self.syms.pop();
+            }
+            return Ok(());
+        }
+        if tok.kind == TokKind::Ident {
+            match tok.text.as_str() {
+                "if" | "for" | "while" | "do" | "switch" => {
+                    return Err(self.blocked_at(
+                        tok.line,
+                        format!("control flow '{}'", tok.text).as_str(),
+                    ));
+                }
+                "return" => {
+                    self.bump();
+                    if !self.at_sym(";") {
+                        return Err(self.blocked_at(
+                            tok.line,
+                            "return with a value from void main()",
+                        ));
+                    }
+                    self.bump();
+                    self.b.return_void()?;
+                    self.terminated = true;
+                    return Ok(());
+                }
+                "discard" => {
+                    if self.stage != ShaderStage::Fragment {
+                        return Err(self.err_at(
+                            tok.line,
+                            "discard outside the fragment stage",
+                        ));
+                    }
+                    self.bump();
+                    self.expect_sym(";")?;
+                    self.b.kill()?;
+                    self.terminated = true;
+                    return Ok(());
+                }
+                "const" => {
+                    self.bump();
+                    return self.parse_local_decl(true);
+                }
+                "precision" => {
+                    self.parse_quals()?;
+                    return Ok(());
+                }
+                _ => {}
+            }
+            if type_of_name(tok.text.as_str()).is_some()
+                || blocked_type_name(tok.text.as_str())
+            {
+                return self.parse_local_decl(false);
+            }
+            // Assignment or call statement.
+            let name_tok = self.bump();
+            if self.at_sym("(") {
+                return Err(self.blocked_at(
+                    name_tok.line,
+                    format!("function call '{}()'", name_tok.text)
+                        .as_str(),
+                ));
+            }
+            if self.at_sym("++") || self.at_sym("--") {
+                return Err(self.blocked_at(
+                    name_tok.line,
+                    "increment/decrement operator",
+                ));
+            }
+            return self.parse_assignment(name_tok);
+        }
+        if self.at_sym("++") || self.at_sym("--") {
+            return Err(self.blocked_at(tok.line, "increment/decrement"));
+        }
+        Err(self.err_at(
+            tok.line,
+            format!("expected a statement, got '{}'", tok.text).as_str(),
+        ))
+    }
+
+    fn parse_assignment(&mut self, name_tok: Token) -> SpirvResult<()> {
+        let idx = self.resolve(name_tok.text.as_str(), name_tok.line)?;
+        let mut swizzle: Vec<u32> = Vec::new();
+        let mut index: Option<Value> = None;
+        if self.eat_sym(".") {
+            let sw = self.expect_name()?;
+            swizzle = self.parse_swizzle(
+                sw.text.as_str(),
+                self.syms[idx].ty,
+                sw.line,
+            )?;
+        } else if self.eat_sym("[") {
+            let idx_value = self.parse_expr()?;
+            self.expect_sym("]")?;
+            index = Some(idx_value);
+        }
+        let op_tok = self.bump();
+        let compound = match op_tok.text.as_str() {
+            "=" => "",
+            "+=" => "+",
+            "-=" => "-",
+            "*=" => "*",
+            "/=" => "/",
+            "%=" => "%",
+            "&=" => "&",
+            "|=" => "|",
+            "^=" => "^",
+            "<<=" => "<<",
+            ">>=" => ">>",
+            _ => {
+                return Err(self.err_at(
+                    op_tok.line,
+                    format!(
+                        "expected assignment operator, got '{}'",
+                        op_tok.text
+                    )
+                    .as_str(),
+                ));
+            }
+        };
+        let rhs = self.parse_expr()?;
+        self.expect_sym(";")?;
+        let sym_ty = self.syms[idx].ty;
+        if swizzle.is_empty() && index.is_none() {
+            let value = if compound.is_empty() {
+                self.convert_implicit(rhs, sym_ty, op_tok.line)?
+            } else {
+                let current = self.load_symbol(idx, op_tok.line)?;
+                let combined =
+                    self.binary_op(compound, current, rhs, op_tok.line)?;
+                self.convert_implicit(combined, sym_ty, op_tok.line)?
+            };
+            return self.store_symbol(idx, value, op_tok.line);
+        }
+        // Partial assignment: load whole, splice, store whole.
+        let current = self.load_symbol(idx, op_tok.line)?;
+        let mut whole = current;
+        if !swizzle.is_empty() {
+            let mut seen: Vec<u32> = Vec::new();
+            let mut i = 0usize;
+            while i < swizzle.len() {
+                let mut j = 0usize;
+                while j < seen.len() {
+                    if seen[j] == swizzle[i] {
+                        return Err(self.err_at(
+                            op_tok.line,
+                            "duplicate component in swizzle assignment",
+                        ));
+                    }
+                    j += 1;
+                }
+                seen.push(swizzle[i]);
+                i += 1;
+            }
+            let part_ty = GlslType {
+                base: sym_ty.base,
+                comps: swizzle.len() as u32,
+            };
+            let part = if compound.is_empty() {
+                self.convert_implicit(rhs, part_ty, op_tok.line)?
+            } else {
+                let old_part = self.swizzle_read(current, &swizzle[..])?;
+                let combined =
+                    self.binary_op(compound, old_part, rhs, op_tok.line)?;
+                self.convert_implicit(combined, part_ty, op_tok.line)?
+            };
+            let mut k = 0usize;
+            while k < swizzle.len() {
+                let comp = self.extract_comp(part, k as u32)?;
+                let whole_ty_id = self.type_id(sym_ty)?;
+                let id = self.b.emit(
+                    crate::opcodes::Opcode::CompositeInsert,
+                    Some(whole_ty_id),
+                    &[comp.id, whole.id, swizzle[k]],
+                )?;
+                whole = Value { id, ty: sym_ty, is_const: false };
+                k += 1;
+            }
+        } else if let Some(idx_value) = index {
+            let scalar_ty = GlslType::scalar(sym_ty.base);
+            let part = if compound.is_empty() {
+                self.convert_implicit(rhs, scalar_ty, op_tok.line)?
+            } else {
+                let old_part = self.index_read(current, idx_value, op_tok.line)?;
+                let combined =
+                    self.binary_op(compound, old_part, rhs, op_tok.line)?;
+                self.convert_implicit(combined, scalar_ty, op_tok.line)?
+            };
+            let whole_ty_id = self.type_id(sym_ty)?;
+            let id = self.b.emit(
+                crate::opcodes::Opcode::VectorInsertDynamic,
+                Some(whole_ty_id),
+                &[part.id, whole.id, idx_value.id],
+            )?;
+            whole = Value { id, ty: sym_ty, is_const: false };
+        }
+        self.store_symbol(idx, whole, op_tok.line)
+    }
+}
