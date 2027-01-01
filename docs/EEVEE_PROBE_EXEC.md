@@ -376,3 +376,81 @@ traced 唯一验收）；只进 build/，不进 preview/台账。
   仍 box）、parallax/influence、probe select、SH
   shader、volume bake 同前。上节「roughness 模糊
   planar blocked」已被本节 supersede。
+
+## Welcome 地板均值真修 + 各向异性 GGX planar blur（线4 diffuse/env 轮，2027-01-01 本地实测）
+
+攻地板反射均值偏高（reflect+bloom byte 地板区
+y>=300 均值 73.01 vs bob traced 39.59）与登记的
+各向异性/GGX planar blur blocked 一项。入口同
+`welcome_probe.ml`（SwiftShader 软件 Vulkan，非真
+显卡；帧只进 build/，不进 preview/台账；bob traced
+唯一验收）。
+
+- 诊断（factorial 分解，先量后修）：both-off 34.92
+  已接近 bob 39.59，planar 单独 +22.89、env 单独
+  +13.67——超额不在原登记的 diffuse/tonemap 基底。
+  离线把证据 tonemap（sqrt Reinhard）换 ACES+sRGB
+  重算，区均值 71.0→83.4，tonemap 在压不在抬，
+  不是元凶。真凶三项：(a) 地板 env spec 没乘场景
+  environment intensity（解析值 0.25 从未乘入），
+  且叠在已含 env 照亮场景的 planar capture 之上
+  双计，线性地板 env 项 0.0379 约为 diffuse 项
+  6 倍；(b) fresnel gain 2.4 把中地板 F 0.284 抬到
+  0.68 宽域抬升，它本想抬的掠射 streak 早已钳 1；
+  (c) 地板 diffuse 是平坦 albedo×0.14，无光照
+  方向、无 env irradiance、无空间衰减。
+- 落地：`reflect_core.rt` PLANAR_FRESNEL_GAIN
+  2.4→1.0（真 Schlick，地板 metallic 0）、
+  FLOOR_DIRECT_GAIN/FLOOR_ENV_DIFFUSE_GAIN +
+  `floor_diffuse` CPU 镜像（direct softbox/front
+  lambert + atlas env irradiance×ENV_I×0.35，与
+  body IBL 系数同口径）、CORE_BOOST 2.0（见下）；
+  `welcome_shaders.rt` 地板改 lit diffuse、env
+  spec 乘 ENV_I。真 Schlick 单独把地板核心峰
+  2.305→0.920、bright>1 px 清零（峰在中地板镜像
+  角），故 preserve mix 的 sharp texel 乘
+  CORE_BOOST 只经亮部权重恢复 GGX lobe 能量
+  集中，不重抬宽域均值。`planar_blur.rt` 各向
+  异性 GGX：9 taps 沿 capture-UV 视线方位拉伸
+  方向、GGX 形核 w=1/(1+(t/0.5)^2)^2 归一化、
+  spacing 0.004×stretch（1/cosView 钳 4）、minor
+  轴 lod 按 0.5×log2(stretch) 放松；CPU 参考
+  `sample_aniso_chain` + selftest（核形/拉伸钳位/
+  常数不变/尖峰沿向拉长/零 spacing 塌回各向
+  同性）。selftest 86→91。
+- 实测（SwiftShader 854×480）：byte 地板区 on
+  71.00→55.39、reflect+bloom 73.01→57.38（bob
+  39.59，超额 33.4→17.8，-47%）、planar-off
+  48.59→36.94、env-off 57.81→50.51、both-off
+  34.92→33.51；贡献 planar +22.41→+18.45、env
+  +13.19→+4.88、bloom_planar +24.41→+20.43、
+  p999 gap +88.2→+77.9，reflect 未修没。线性
+  地板 mean 0.1239→0.0748、p999 2.230→1.670、
+  peak 2.305→1.730、bright>1 7973→5303px、
+  refl-only mean 0.0894→0.0618 peak 1.714；
+  env delta p999 +0.020/bright +133px。aniso：
+  反射梯度能量 sharp 0.00103→blur 0.00077→
+  rough 0.00068 单调，贡献均值 sharp 0.0609→
+  blur 0.0618 守恒（+1.5%，重分布不抬均值）；
+  stretch@cos0.24=4.00、base-lod@5m 2.05→1.05。
+  bloom refl floor glow +0.02717、halo 27889px、
+  CPU/GPU glow 0.05799/0.05761。welcome 11
+  checks、gpu_probe 6 checks 全绿。
+- 门重标（如实登记）：welcome_core env 门由旧
+  未缩放 env 量级（p999>0.03/bright>100px）改
+  p999>0.003 + 地板均值 delta>0.003（实测
+  +0.020/+0.0097 的约 1/3）；bloom 粗糙耦合门
+  改 bright peak + floor glow mean 排序（frame
+  glow peak 被 body/logo 核心饱和 sharp=rough=
+  1.1152，隔离不了地板项）。负向探针：
+  PLANAR_FRESNEL_GAIN=0 自测挂（reflect core
+  fresnel，exit 1）；both-off 冒充 on 帧 byte 门
+  挂（planar -3.42，exit 2）；均已还原。
+- Blocked/残余（如实登记）：地板区仍高于 bob
+  +17.8 byte，残余为 capture body/background
+  亮度（light×1.15 未归一、无阴影）+ 证据
+  tonemap 分布，非地板 diffuse/env 项；真场景
+  cubemap capture、sphere atlas GGX convolve、
+  SH/select/parallax/volume bake 同前 blocked。
+  上节「各向异性/GGX 形 planar blur 未做」已被
+  本节 supersede。

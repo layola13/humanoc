@@ -121,40 +121,110 @@
 //     owned outside this line, not hidden by
 //     trimming reflection to invisibility.
 //
+// Diffuse/env round (line 4, floor-mean fix): the
+// byte floor zone still read reflect+bloom 73.01
+// vs bob traced 39.59. Factorial decomposition
+// (y>=300, SwiftShader byte frame) put both-off at
+// 34.92 -- already near bob -- with planar alone
+// +22.89 and env alone +13.67, so the excess was
+// never the base diffuse/tonemap term the residual
+// was filed under: swapping the evidence tonemap
+// (sqrt Reinhard) for ACES+sRGB offline raised the
+// zone mean 71.0 -> 83.4, i.e. the tonemap was
+// suppressing, not lifting. The broad terms were
+// (a) floor env spec ignoring the scene
+// environment intensity (parsed 0.25, never
+// multiplied in) and added over a planar capture
+// that already contains the env-lit scene --
+// linear floor env term 0.0379, ~6x the diffuse
+// term; (b) fresnel gain 2.4 lifting the whole
+// mid floor (F 0.284 -> 0.68 at cosView 0.24)
+// while the grazing streak it was meant to raise
+// already clamps at 1; (c) floor diffuse a flat
+// albedo*0.14 with no light direction, no env
+// irradiance and no spatial falloff. Fix: true
+// Schlick gain 1.0 (dielectric floor, metallic 0),
+// env spec scaled by ENV_I, and lit diffuse
+// (direct softbox/front lambert x
+// FLOOR_DIRECT_GAIN + atlas env irradiance x
+// ENV_I x FLOOR_ENV_DIFFUSE_GAIN, the same 0.35
+// IBL coefficient the body term uses). Measured
+// numbers for this round land in
+// docs/EEVEE_PROBE_EXEC.md; the reflection streak
+// (grazing F = 1, preserve mix) is untouched by
+// construction and gated visible as before.
+//
 // This module is the CPU reference + single source
 // of the constants the welcome GLSL injects
 // (welcome_shaders reads them from here, no second
 // copy). Own formulation, no upstream shader code
 // copied (GPL reference read-only, not consulted).
-// Anisotropic/GGX-shaped planar blur and a true
-// scene cubemap stay loud blocked: the preserve
-// mix is isotropic and registered as such, the env
-// lobe is the analytic atlas, not a captured scene.
-// Bob traced remains the sole acceptance truth;
-// core frames are build/ evidence only.
+// Anisotropic GGX planar blur landed in
+// planar_blur.rt; a true scene cubemap stays loud
+// blocked: the env lobe is the analytic atlas, not
+// a captured scene. Bob traced remains the sole
+// acceptance truth; core frames are build/
+// evidence only.
 
 use crate::reflect_bloom::bloom_lum;
 use crate::types::{clamp, Vec3};
 
 /// Schlick fresnel gain for the planar floor mix.
-/// Dielectric F0 = 0.04 alone gives 0.284 at the
-/// mid-floor softbox-mirror angle; the gain lifts
-/// the mirror core while grazing angles clamp at
-/// 1 either way. Calibration constant, named as
-/// such; not an upstream value.
-pub const PLANAR_FRESNEL_GAIN: f64 = 2.4;
+/// 1.0 = true dielectric Schlick (floor metallic
+/// 0, F0 = 0.04): 0.284 at the mid-floor
+/// softbox-mirror angle (cosView 0.24), 1 at
+/// grazing. The previous 2.4 calibration gain
+/// lifted the whole mid floor and carried the
+/// zone-mean overshoot (see header); the grazing
+/// mirror streak never needed it.
+pub const PLANAR_FRESNEL_GAIN: f64 = 1.0;
 
 /// Floor env-specular gain: atlas sample at floor
 /// roughness along the reflected view direction,
-/// times fresnel, added over the planar mirror.
-/// Calibration constant, named as such.
+/// times fresnel AND the scene environment
+/// intensity (ENV_I, parsed from the .humanoc;
+/// the diffuse/env round found it missing, which
+/// quadrupled this term), added over the planar
+/// mirror. Calibration constant, named as such.
 pub const FLOOR_ENV_SPEC_GAIN: f64 = 0.12;
+
+/// Floor diffuse direct-light gain: lambert terms
+/// from the two softboxes + front fill (same light
+/// positions/colours as the body term) summed and
+/// scaled by this before albedo. Replaces the old
+/// flat albedo*0.14 ambient: diffuse now falls off
+/// with light direction/distance across the floor
+/// instead of reading as a uniform lift.
+/// Calibration constant, named as such.
+pub const FLOOR_DIRECT_GAIN: f64 = 0.08;
+
+/// Floor diffuse env-irradiance coefficient: atlas
+/// sample at the floor normal, roughness 0.7,
+/// times ENV_I times this -- the same 0.35 IBL
+/// coefficient the body diffuse term uses, so
+/// floor and body read the same environment.
+pub const FLOOR_ENV_DIFFUSE_GAIN: f64 = 0.35;
 
 /// Highlight-preserve mix strength: fraction of the
 /// sharp lod-0 planar texel mixed back where the
 /// blurred sample luminance passes the LO..HI ramp.
 /// 0 disables (pure roughness blur).
 pub const CORE_PRESERVE_STRENGTH: f64 = 0.85;
+
+/// GGX core energy boost (diffuse/env round): the
+/// preserved sharp texel is scaled by this before
+/// the mix. True Schlick alone dropped the floor
+/// core peak 2.305 -> 0.920 and bright>1 px to 0
+/// (the peak sits at the mid-floor mirror angle,
+/// F 0.68 -> 0.284), because a roughness-0.07 GGX
+/// lobe concentrates the softbox panel energy far
+/// beyond the planar mirror x fresnel term. The
+/// boost applies only through the preserve weight
+/// (blurred lum past the LO..HI ramp), so it
+/// restores the bright core without re-lifting the
+/// broad floor mean the fresnel gain carried.
+/// Calibration constant, named as such.
+pub const CORE_BOOST: f64 = 2.0;
 pub const CORE_PRESERVE_LO: f64 = 0.8;
 pub const CORE_PRESERVE_HI: f64 = 2.0;
 
@@ -176,6 +246,31 @@ pub fn planar_fresnel(cos_view: f64) -> f64 {
     )
 }
 
+/// CPU mirror of the lit floor diffuse in GLSL:
+/// albedo * (direct lambert sum x FLOOR_DIRECT_GAIN
+/// + env irradiance x env_intensity x
+/// FLOOR_ENV_DIFFUSE_GAIN x env_on). `direct` is
+/// the pre-gain sum of light colour x
+/// max(dot(n, l), 0) over softbox L/R + front fill;
+/// `env_irr` is the atlas sample at the floor
+/// normal. env_on = 0 kills exactly the env term
+/// (factorial isolation), direct = 0 and env off
+/// is true black, never a flat ambient floor.
+pub fn floor_diffuse(
+    albedo: Vec3,
+    direct: Vec3,
+    env_irr: Vec3,
+    env_intensity: f64,
+    env_on: f64,
+) -> Vec3 {
+    let irr = direct.mul_scalar(FLOOR_DIRECT_GAIN).add(
+        env_irr.mul_scalar(
+            env_intensity * FLOOR_ENV_DIFFUSE_GAIN * env_on,
+        ),
+    );
+    albedo.mul(irr)
+}
+
 /// Preserve weight for a blurred-sample luminance:
 /// 0 at/below LO, strength at/above HI, smoothstep
 /// between. Monotone; diffuse floor (lum << LO)
@@ -191,12 +286,17 @@ pub fn core_preserve_weight(blur_lum: f64) -> f64 {
 }
 
 /// Highlight-preserving planar sample: blurred
-/// roughness sample with the sharp texel mixed back
-/// by core_preserve_weight. Identical inputs are a
-/// no-op (sharp variant, lod 0).
+/// roughness sample with the CORE_BOOST-scaled
+/// sharp texel mixed back by core_preserve_weight.
+/// Diffuse blurred samples (weight 0) are a no-op;
+/// identical bright inputs lift toward
+/// sharp x CORE_BOOST (the GGX lobe concentration
+/// the mirror term misses), never past it.
 pub fn reflected_core(blurred: Vec3, sharp: Vec3) -> Vec3 {
     let w = core_preserve_weight(bloom_lum(blurred));
-    blurred.mul_scalar(1.0 - w).add(sharp.mul_scalar(w))
+    blurred
+        .mul_scalar(1.0 - w)
+        .add(sharp.mul_scalar(w * CORE_BOOST))
 }
 
 /// Bright-core statistics over a mask (empty mask =
@@ -308,12 +408,14 @@ pub fn selftest_reflect_core() -> Result<usize, &'static str> {
         || bloom_lum(reflected_core(diffuse, sharp))
             != bloom_lum(diffuse)
         || bloom_lum(reflected_core(blur, blur))
-            != bloom_lum(blur)
+            <= bloom_lum(blur)
+        || bloom_lum(reflected_core(blur, blur))
+            > bloom_lum(blur) * CORE_BOOST
         || (CORE_PRESERVE_STRENGTH > 0.0
             && bloom_lum(reflected_core(blur, sharp))
                 <= bloom_lum(blur))
         || bloom_lum(reflected_core(blur, sharp))
-            > bloom_lum(sharp)
+            > bloom_lum(sharp) * CORE_BOOST
     {
         return Err("reflect core preserve mix");
     }
@@ -350,38 +452,87 @@ pub fn selftest_reflect_core() -> Result<usize, &'static str> {
         return Err("reflect core stats");
     }
     n += 1;
-    // Suppression chain arithmetic, convergence
-    // calibration: the reflected panel core =
-    // capture panel lum x fresnel(mid) x main scale
-    // sits at ~0.68 of the direct panel core at the
-    // mid-floor angle (trimmed from the core round's
-    // clamp-at-1; grazing still clamps, so the far
+    // Suppression chain arithmetic, diffuse/env
+    // calibration: true Schlick at the mid-floor
+    // angle is F = 0.284, so the reflected panel
+    // core = capture panel lum x 0.284 x main scale
+    // sits at ~0.28 of the direct panel core there
+    // (grazing still reaches F = 1, so the far
     // mirror streak keeps full strength), never
     // exceeds it from the mirror term alone, and
-    // the env term stays the smaller addition.
+    // the env term -- now scaled by the scene
+    // environment intensity 0.25 -- stays the
+    // smaller addition.
     let panel = 2.85f64;
     let direct_core = panel * 0.75;
     let mirror_core = panel * mid * 0.75;
-    let env_core = 1.330 * FLOOR_ENV_SPEC_GAIN * mid * 0.75;
+    let env_core =
+        1.330 * FLOOR_ENV_SPEC_GAIN * 0.25 * mid * 0.75;
     if !(mirror_core <= direct_core + 1e-12
-        && mirror_core > direct_core * 0.6
+        && mirror_core > direct_core * 0.2
+        && mirror_core < direct_core * 0.4
         && env_core < mirror_core * 0.5
         && mirror_core + env_core > mirror_core)
     {
         return Err("reflect core suppression chain");
     }
     n += 1;
-    // Visibility floors (convergence round guard):
-    // trimming the mean overshoot must not trim the
-    // reflection away -- every term stays well
-    // above token level, so a future calibration
-    // that zeroes a term fails here loudly instead
-    // of shipping an invisible reflection.
-    if PLANAR_FRESNEL_GAIN < 2.0
+    // Lit diffuse: env term isolates exactly
+    // (env_on 0 removes it, direct untouched),
+    // zero direct + env off is black (no flat
+    // ambient resurrection), brighter direct reads
+    // brighter, and the typical-floor magnitude
+    // stays under the old flat 0.14 ambient it
+    // replaced (direct sum lum ~1.16 at mid floor).
+    let albedo = crate::types::vec3(0.149, 0.188, 0.204);
+    let direct = crate::types::vec3(1.0, 1.05, 0.95);
+    let env_irr = crate::types::vec3(0.2, 0.22, 0.24);
+    let lit = floor_diffuse(albedo, direct, env_irr, 0.25, 1.0);
+    let no_env =
+        floor_diffuse(albedo, direct, env_irr, 0.25, 0.0);
+    let black = floor_diffuse(
+        albedo,
+        crate::types::vec3(0.0, 0.0, 0.0),
+        env_irr,
+        0.25,
+        0.0,
+    );
+    let dim = floor_diffuse(
+        albedo,
+        direct.mul_scalar(0.5),
+        env_irr,
+        0.25,
+        1.0,
+    );
+    if !(bloom_lum(lit) > bloom_lum(no_env)
+        && bloom_lum(no_env) > 0.0
+        && bloom_lum(black) == 0.0
+        && bloom_lum(dim) < bloom_lum(lit)
+        && bloom_lum(lit) < bloom_lum(albedo) * 0.14
+        && bloom_lum(lit) > bloom_lum(albedo) * 0.05)
+    {
+        return Err("reflect core lit diffuse");
+    }
+    n += 1;
+    // Visibility floors (diffuse/env round guard):
+    // fixing the mean overshoot must not trim the
+    // reflection away -- fresnel stays true
+    // Schlick (gain in [0.9, 1.1], mid-floor F in
+    // [0.2, 0.35], grazing 1 checked above), every
+    // term stays above token level, so a future
+    // calibration that zeroes a term -- or
+    // re-inflates the gain -- fails here loudly.
+    if PLANAR_FRESNEL_GAIN < 0.9
+        || PLANAR_FRESNEL_GAIN > 1.1
         || FLOOR_ENV_SPEC_GAIN < 0.08
         || CORE_PRESERVE_STRENGTH < 0.5
-        || mid < 0.55
-        || env_core < 0.05
+        || CORE_BOOST < 1.5
+        || CORE_BOOST > 2.5
+        || mid < 0.2
+        || mid > 0.35
+        || env_core < 0.004
+        || FLOOR_DIRECT_GAIN <= 0.0
+        || FLOOR_ENV_DIFFUSE_GAIN <= 0.0
     {
         return Err("reflect core visibility floor");
     }

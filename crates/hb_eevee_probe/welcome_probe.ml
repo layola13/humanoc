@@ -166,9 +166,13 @@ let vulkan_flag () =
    real kill trips them and calibration drift does
    not. Bob traced is the acceptance reference, not
    a gate target: the eevee floor mean staying above
-   bob is a registered residual (diffuse/body +
-   tonemap term, planar-off alone already exceeds
-   bob), reported, never hidden. *)
+   bob is a registered residual (diffuse/env round
+   cut reflect+bloom 73.01 -> 57.38 vs bob 39.59 by
+   fixing the env-spec ENV_I omission, the 2.4
+   fresnel gain and the flat diffuse; the remaining
+   gap is capture body/background brightness +
+   evidence-tonemap distribution, reported, never
+   hidden). *)
 type zone = { zmean : float; zp999 : float; zmax : float }
 
 let ppm_zone path =
@@ -299,7 +303,7 @@ let floor_zone_report bob =
        bloom_planar=%+.2f p999_on_minus_planar_off=%+.1f \
        (zone y>=300, SwiftShader byte frame; bob traced \
        sole acceptance, eevee mean above bob is the \
-       registered diffuse/tonemap residual)"
+       registered capture-brightness/tonemap residual)"
       planar env interaction bloom_floor bloom_planar
       ((snd on).zp999 -. (snd planar_off).zp999)
   in
@@ -314,10 +318,12 @@ let floor_zone_report bob =
     (fun l -> output_string oc (l ^ "\n"))
     (lines @ [ contrib ]);
   close_out oc;
-  (* Visibility floors (measured compose-retest:
-     planar +22.41, env +13.19, interaction -0.49,
-     bloom_floor +2.02, bloom_planar +24.41, p999
-     gap +88.2; floors sit far below all of them). *)
+  (* Visibility floors (measured diffuse/env round:
+     planar +18.45, env +4.88, interaction +1.45,
+     bloom_floor +2.00, bloom_planar +20.43, p999
+     gap +77.9; floors sit far below all of them,
+     so trimming the mean cannot trim the
+     reflection away unseen). *)
   if planar < 5.0 || env < 1.0 || bloom_floor < 0.5
      || bloom_planar < 5.0
      || (snd on).zp999 -. (snd planar_off).zp999 < 20.0

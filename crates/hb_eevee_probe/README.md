@@ -12,9 +12,9 @@ no code copied verbatim). Constants are anchored in
 
 Probe: `ocaml -I tools crates/hb_eevee_probe/probe.ml`
 (rattle `--unproved`, precompiled std `.rti` reuse via
-`tools/rattle_std.ml`). Selftest: 86 checks (semantic +
-exec + planar blur + reflection bloom + bright core +
-visibility floors).
+`tools/rattle_std.ml`). Selftest: 91 checks (semantic +
+exec + planar blur + aniso GGX + reflection bloom +
+bright core + lit diffuse + visibility floors).
 
 ## Landed
 
@@ -201,14 +201,50 @@ visibility floors).
   (both-off substituted for on) trips the gate,
   exit 2. Eevee floor mean above bob remains the
   registered diffuse/tonemap residual.
+  Diffuse/env + aniso GGX round: factorial
+  decomposition showed both-off 34.92 already near
+  bob 39.59 (planar alone +22.89, env alone
+  +13.67) and an offline ACES+sRGB tonemap swap
+  raised the zone mean 71.0 -> 83.4, so the excess
+  was the floor env spec ignoring the scene
+  environment intensity 0.25 (linear env term
+  0.0379, ~6x diffuse, double-counted over the
+  env-lit capture), fresnel gain 2.4 lifting the
+  whole mid floor, and flat albedo*0.14 diffuse.
+  Fixed: true Schlick gain 1.0, env spec x ENV_I,
+  lit diffuse (direct lambert + atlas env
+  irradiance x ENV_I x 0.35, reflect_core
+  floor_diffuse mirror), CORE_BOOST 2.0 through
+  the bright-only preserve weight (true Schlick
+  alone dropped core peak 2.305 -> 0.920,
+  bright>1 to 0). Anisotropic GGX planar blur
+  landed in planar_blur.rt: 9 GGX-weighted taps
+  along the capture-UV view-azimuth stretch
+  direction (spacing 0.004 x stretch, stretch =
+  clamp(1/cosView, 1, 4), minor-axis lod relieved
+  0.5*log2(stretch)), CPU reference + selftest
+  (kernel/stretch/constant invariance/spike
+  elongation). Measured (SwiftShader 854x480):
+  reflect+bloom byte floor zone 73.01 -> 57.38
+  vs bob 39.59 (excess -47%), on 71.00 -> 55.39,
+  planar contrib +18.45, env +4.88, p999 gap
+  +77.9 (reflection plainly visible, not trimmed
+  away); floor linear mean 0.1239 -> 0.0748,
+  peak 1.730, bright>1 5303px; aniso gradient
+  sharp 0.00103 -> blur 0.00077 -> rough 0.00068
+  with contrib mean preserved 0.0609 -> 0.0618.
+  Negative probes: fresnel gain 0 trips selftest,
+  both-off-as-on trips the byte gate exit 2.
+  Remaining gap vs bob is capture body/background
+  brightness + evidence-tonemap distribution,
+  registered residual. Detail:
+  docs/EEVEE_PROBE_EXEC.md.
 
 ## Loud blocked / residuals
 
 - GPU execution still blocked: cubemap scene capture
   (atlas capture here evaluates the analytic env, not a
   rendered scene), GGX importance convolve (box here),
-  anisotropic/GGX-shaped planar blur (isotropic mip
-  blur landed, see above),
   SH extraction/sum + roughness mix-to-SH shader,
   sunlight extraction, probe select shader, irradiance
   atlas composition, volume/surfel bake passes

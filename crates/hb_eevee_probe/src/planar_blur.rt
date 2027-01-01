@@ -12,9 +12,27 @@
 // mip of the capture image (welcome_exec) and the
 // trilinear sampler does the interpolation. Own
 // formulation, no upstream shader code copied (GPL
-// reference read-only, not consulted). Anisotropic /
-// GGX-shaped planar blur stays loud blocked: the mip
-// blur is isotropic box convolve, registered as such.
+// reference read-only, not consulted).
+//
+// Anisotropic GGX round (line 4): the isotropic mip
+// sample is now the minor-axis term only. A glossy
+// floor seen at grazing angle stretches its
+// reflection footprint along the view azimuth (the
+// reflected streak elongates toward the viewer), so
+// the fragment additionally sums ANISO_TAPS taps
+// along the capture-UV direction of that azimuth,
+// weighted by a GGX-shaped kernel
+// w(t) = 1 / (1 + (t/alpha)^2)^2, with tap spacing
+// scaled by the grazing stretch 1/cosView (capped)
+// and the base mip lod relieved by half the stretch
+// in log2 (minor axis stays sharper than the old
+// isotropic lod, major axis blurs by taps). Weights
+// are normalised, so the kernel redistributes the
+// reflection streak without raising its mean --
+// measured in the welcome factorial, not assumed.
+// The highlight-preserve mix in reflect_core still
+// runs on the aniso result. True scene cubemap
+// capture stays loud blocked (analytic atlas).
 // Bob traced remains the sole acceptance truth.
 
 use crate::types::{clamp, vec3, Vec3};
@@ -232,6 +250,111 @@ pub fn gradient_energy(
     }
 }
 
+/// Anisotropic GGX tap count along the stretch
+/// direction (odd, centre tap included). The welcome
+/// GLSL unrolls exactly this many textureLod taps
+/// with weights from ggx_kernel_weight (single
+/// source, no second copy of the kernel).
+pub const ANISO_TAPS: usize = 9;
+
+/// GGX kernel width in normalised tap units
+/// (t = tap_index / (ANISO_TAPS/2), so t in [-1, 1]).
+/// Smaller alpha = tighter core, longer relative
+/// tail cut; 0.5 keeps the edge tap at w = 0.04.
+pub const ANISO_GGX_ALPHA: f64 = 0.5;
+
+/// Capture-UV tap spacing at stretch 1 before the
+/// blur_scale A/B factor: ~3.4 texels of the 854-wide
+/// capture, comparable to the isotropic lod-2.05
+/// footprint the welcome floor already had, now
+/// spent along the streak instead of in a disc.
+pub const ANISO_SPACING_UV: f64 = 0.004;
+
+/// Grazing stretch cap: footprint elongation
+/// 1/cosView clamped here so near-horizon floor
+/// points do not smear the whole capture.
+pub const ANISO_MAX_STRETCH: f64 = 4.0;
+
+/// Base-lod relief per log2 of stretch: the minor
+/// (across-streak) axis keeps part of the sharpness
+/// the isotropic lod spent in every direction.
+pub const ANISO_LOD_RELIEF: f64 = 0.5;
+
+/// GGX-shaped kernel weight at normalised offset t:
+/// 1 / (1 + (t/alpha)^2)^2, the GGX NDF shape in
+/// one dimension. Even, peak 1 at t = 0, monotone
+/// falling in |t|; alpha <= 0 is a loud-safe delta
+/// (only t = 0 survives), never NaN.
+pub fn ggx_kernel_weight(t: f64, alpha: f64) -> f64 {
+    if alpha <= 0.0 {
+        return if t == 0.0 { 1.0 } else { 0.0 };
+    }
+    let q = t / alpha;
+    let d = 1.0 + q * q;
+    1.0 / (d * d)
+}
+
+/// Footprint stretch from the view cosine against
+/// the floor normal: 1 head-on, ANISO_MAX_STRETCH
+/// at and past the cap angle, monotone as the view
+/// grazes. cos_view clamps to [0, 1] first.
+pub fn aniso_stretch(cos_view: f64) -> f64 {
+    let c = clamp(cos_view, 0.0, 1.0);
+    if c <= 0.0 {
+        return ANISO_MAX_STRETCH;
+    }
+    clamp(1.0 / c, 1.0, ANISO_MAX_STRETCH)
+}
+
+/// Minor-axis lod for the aniso sample: the
+/// isotropic roughness lod relieved by the stretch,
+/// floored at 0 (never sharper than the capture).
+pub fn aniso_base_lod(lod: f64, stretch: f64) -> f64 {
+    let s = clamp(stretch, 1.0, ANISO_MAX_STRETCH);
+    (lod - ANISO_LOD_RELIEF * s.log2()).max(0.0)
+}
+
+/// CPU mirror of the GLSL aniso tap sum: ANISO_TAPS
+/// trilinear samples of the mip chain along the
+/// unit capture-UV direction (dir_u, dir_v) at
+/// `spacing` UV per tap, GGX-weighted and
+/// normalised. spacing 0 collapses to the plain
+/// sample_mip_chain value (sharp control), a
+/// constant chain is invariant at any spacing, and
+/// the normalised weights preserve the mean of a
+/// linear ramp (redistribution, not dimming).
+pub fn sample_aniso_chain(
+    chain: &[MipLevel],
+    u: f64,
+    v: f64,
+    lod: f64,
+    dir_u: f64,
+    dir_v: f64,
+    spacing: f64,
+) -> Vec3 {
+    let half = (ANISO_TAPS / 2) as i64;
+    let mut sum = vec3(0.0, 0.0, 0.0);
+    let mut wsum = 0.0f64;
+    let mut i = -half;
+    while i <= half {
+        let t = i as f64 / half as f64;
+        let w = ggx_kernel_weight(t, ANISO_GGX_ALPHA);
+        let s = sample_mip_chain(
+            chain,
+            u + dir_u * spacing * i as f64,
+            v + dir_v * spacing * i as f64,
+            lod,
+        );
+        sum = sum.add(s.mul_scalar(w));
+        wsum += w;
+        i += 1;
+    }
+    if wsum <= 0.0 {
+        return sample_mip_chain(chain, u, v, lod);
+    }
+    sum.mul_scalar(1.0 / wsum)
+}
+
 /// CPU selftest for the blur face; returns check count.
 pub fn selftest_planar_blur() -> Result<usize, &'static str> {
     let mut n = 0usize;
@@ -324,6 +447,72 @@ pub fn selftest_planar_blur() -> Result<usize, &'static str> {
         || build_mip_chain(&flat[..10], 16, 16, 3).is_ok()
     {
         return Err("planar blur bad input not loud");
+    }
+    n += 1;
+    // Aniso GGX kernel: even, peak 1, monotone in
+    // |t|, edge tap small but nonzero (tail, not a
+    // box), alpha <= 0 degenerates to a delta.
+    if ggx_kernel_weight(0.0, ANISO_GGX_ALPHA) != 1.0
+        || ggx_kernel_weight(0.5, ANISO_GGX_ALPHA)
+            != ggx_kernel_weight(-0.5, ANISO_GGX_ALPHA)
+        || ggx_kernel_weight(0.25, ANISO_GGX_ALPHA)
+            <= ggx_kernel_weight(0.5, ANISO_GGX_ALPHA)
+        || ggx_kernel_weight(1.0, ANISO_GGX_ALPHA) <= 0.0
+        || ggx_kernel_weight(1.0, ANISO_GGX_ALPHA) > 0.1
+        || ggx_kernel_weight(0.5, 0.0) != 0.0
+        || ggx_kernel_weight(0.0, 0.0) != 1.0
+    {
+        return Err("planar aniso ggx kernel");
+    }
+    n += 1;
+    // Stretch: 1 head-on, capped at grazing,
+    // monotone as cosView falls; lod relief never
+    // goes below 0 and never raises the lod.
+    if aniso_stretch(1.0) != 1.0
+        || aniso_stretch(0.0) != ANISO_MAX_STRETCH
+        || aniso_stretch(-1.0) != ANISO_MAX_STRETCH
+        || aniso_stretch(0.25) != ANISO_MAX_STRETCH
+        || aniso_stretch(0.5) <= aniso_stretch(0.8)
+        || aniso_base_lod(2.05, 1.0) != 2.05
+        || aniso_base_lod(2.05, 4.0) >= 2.05
+        || aniso_base_lod(0.2, 4.0) != 0.0
+    {
+        return Err("planar aniso stretch/lod");
+    }
+    n += 1;
+    // Aniso sample: constant chain invariant, zero
+    // spacing collapses to the isotropic sample,
+    // and a spike elongates along the tap direction
+    // (energy reaches farther along than across at
+    // the same offset) while its peak drops.
+    let flat_aniso =
+        sample_aniso_chain(&flat_chain, 0.37, 0.73, 1.0, 0.0, 1.0, 0.05);
+    if (flat_aniso.x - 0.3).abs() > 1e-9
+        || (flat_aniso.y - 0.5).abs() > 1e-9
+    {
+        return Err("planar aniso constant invariance");
+    }
+    n += 1;
+    let iso = sample_mip_chain(&spike_chain, u, u, 0.0).x;
+    let collapsed =
+        sample_aniso_chain(&spike_chain, u, u, 0.0, 0.0, 1.0, 0.0).x;
+    let centre =
+        sample_aniso_chain(&spike_chain, u, u, 0.0, 0.0, 1.0, 0.02).x;
+    let along = sample_aniso_chain(
+        &spike_chain, u, u + 0.06, 0.0, 0.0, 1.0, 0.02,
+    )
+    .x;
+    let across = sample_aniso_chain(
+        &spike_chain, u + 0.06, u, 0.0, 0.0, 1.0, 0.02,
+    )
+    .x;
+    if (collapsed - iso).abs() > 1e-9
+        || centre >= iso
+        || centre <= 0.0
+        || along <= across * 4.0
+        || along <= 0.0
+    {
+        return Err("planar aniso spike elongation");
     }
     n += 1;
     Ok(n)
