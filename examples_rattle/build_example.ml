@@ -38,7 +38,8 @@
         playcanvas_auto_exposure / playcanvas_lens_flare /
         playcanvas_custom_compose_shader /
         playcanvas_depth_of_field / playcanvas_hdr /
-        playcanvas_post_processing
+        playcanvas_post_processing /
+        playcanvas_ocean_assault / playcanvas_dynamic_sky
         additionally link
         the seven hb_pc_* crates, same specs
         as tools/build.ml, so their main.rt can truly call the
@@ -402,6 +403,8 @@ let () =
     || name = "playcanvas_depth_of_field"
     || name = "playcanvas_hdr"
     || name = "playcanvas_post_processing"
+    || name = "playcanvas_ocean_assault"
+    || name = "playcanvas_dynamic_sky"
   in
   let pc_specs =
     if pc_example then

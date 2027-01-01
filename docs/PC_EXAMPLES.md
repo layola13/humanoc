@@ -85,7 +85,7 @@ preview/台账/相似度。
 | camera-frame/auto-exposure | 4 | 464 | examples/playcanvas_auto_exposure | 已建例（下表，线4第9例，线5攻90 90 恰线±5） |
 | camera-frame/custom-compose-shader | 4 | 341 | examples/playcanvas_custom_compose_shader | 已建例（下表，线3第11例，线5攻90 90 恰线±5） |
 | camera-frame/depth-of-field | 4 | 399 | examples/playcanvas_depth_of_field | 已建例（下表，线4第13例，线3攻90 90恰线±5） |
-| camera-frame/dynamic-sky | 4 | 433 | — | 未映射 |
+| camera-frame/dynamic-sky | 4 | 433 | examples/playcanvas_dynamic_sky | 已建例（下表，线4第17例，56±5 未达90，岛 Draco loud-blocked 不代理） |
 | camera-frame/hdr | 4 | 412 | examples/playcanvas_hdr | 已建例（下表，线3第12例，线5攻90 90 恰线±5） |
 | camera-frame/ink-outline | 4 | 671 | examples/playcanvas_ink_outline | 已建例（下表，线4第8例，线5攻90轮 90 恰线±5） |
 | camera-frame/lens-flare | 4 | 553 | examples/playcanvas_lens_flare | 已建例（下表，线4第10例，线5攻90 90 恰线±5） |
@@ -96,7 +96,7 @@ preview/台账/相似度。
 | camera-frame/volumetric-fog-shafts | 4 | 478 | examples/playcanvas_volumetric_fog_shafts | 已建例（下表，91±5） |
 | demos/car-showcase | 6 | 1985 | examples/playcanvas_car | 已建例（下表，91） |
 | demos/catapult | 4 | 2539 | examples/playcanvas_catapult | 已建例（下表，线5第15例，82±5 未达90） |
-| demos/ocean-assault | 6 | 1905 | examples/playcanvas_ocean_assault | 线4在建（线5原认领撞例已让，2027-01-01） |
+| demos/ocean-assault | 6 | 1905 | examples/playcanvas_ocean_assault | 已建例（下表，线4第16例，91±5 估不硬报） |
 | demos/splash-one | 9 | 13258 | examples/playcanvas_splash_one | 已建例（下表，线5第16例，81±5 未达90；ocean 撞线4让出后改选） |
 | demos/villa-sales | 4 | 1561 | examples/playcanvas_villa_sales | 线5认领第17例（2027-01-01；真 .sog GSplat 解码 billboard，销售 UI 排除） |
 | demos/welcome | 3 | 540 | examples/playcanvas_welcome | 已建例（下表，90 恰线±5） |
@@ -659,14 +659,78 @@ preview/台账。残余：游戏循环/武器/HUD/音频/
 DynamicSky IBL/体积云/水深 shader/地形层
 shader blocked。
 
+## ocean-assault（demos/ocean-assault → examples/playcanvas_ocean_assault）
+
+上游：4 文件 1905 行。humanoc：main.rt 469 +
+gen.ml 324 + .humanoc（线4 第16例，2027-01-01；
+14/15 并行线已建顺延，线5 撞例让出）。资产真载：
+ocean-assault.png atlas（11843B md5 5c443db3…，
+512x304）+ ocean-assault.json 帧表 + sounds
+mp3/json，pinned fetch 不进仓。
+
+映射/残余：192x256 正交精灵射击 thumbnail 帧构图
+作 3D 平面纹理 quad（192x108 横裁登记），sea
+tile64 平铺、island、shadows offset(+6,-8)
+opacity 0.38、boss/boat/4 dart/player/orbs/shots
+帧矩形 verbatim，emissiveTexture+baseColorTexture
+alpha MASK。线4 真接 hb_pc_*：PcApp 三系统
+（Camera/Sprite/Sound 上游原样）+ typed
+camera（orthoHeight128 near1 far100 clear
+#2659a8）/sprite（sea tiled animated waves 7fps）
+行 + 三资产登记/ListLoader 停 Loading +
+LightingParams + CameraFrame 默认声明+链序探针，
+共享 World matched=6/foreign=1、probes=13、
+Extract 等价 17 行，bob traced spp8 preview 入
+preview/png/ 4 parts/1 lights，相似度 91±5 估
+（38/26/27，估不硬报；海面偏亮、tile 接缝）。
+pc fast 本地抽样 census --only：gpu-scene package
+导出 ok draws4，probe BLOCKED exit3 无 Vulkan
+ICD 精确登记，批量 census 交 Action，fastpl
+帧不进 preview/台账。残余：玩法/输入/精灵动画/
+音频/HUD(2D排除) blocked。150 帧交 Action。
+
+## dynamic-sky（camera-frame/dynamic-sky → examples/playcanvas_dynamic_sky）
+
+上游：example.mjs+controls.jsx 433 行。humanoc：
+main.rt 509 + gen.ml 382 + .humanoc（线4 第17例，
+2027-01-01；splash-one/villa-sales 线5认领）。
+资产：tropical-island.glb（6202860B md5
+2f3d0f94…，Draco-required bob 拒载 loud-blocked，
+真资产禁程序化代理故岛主体缺席登记）+
+normal-map.png/caustics.jpg 真纹理，pinned
+fetch 不进仓。
+
+映射/残余：上游水盘 radius1200 y=-0.62 真
+normal/caustics 纹理 + 日落天空 8 色带
+matte+mat emission/sunglow 代偿 DynamicSky，
+相机上游原值。线4 真接 hb_pc_*：PcApp 四系统
+（Render/Camera/Light/Script 上游原样）+ typed
+camera（fov60 far3000）/light（shadow2048
+distance120）/render/script 行 + 三资产登记/
+ListLoader 停 Loading + Draco required classify
+loud 拒探针 + LightingParams atlas2048 +
+CameraFrame Neutral/bloom0.02 blur8 声明+链序
+探针，共享 World matched=12/foreign=1、
+probes=15、Extract 等价 32 行，bob traced spp8
+preview 入 preview/png/ 10 parts/1 lights，
+相似度 56±5 估（18/18/20，低于 90 如实；岛
+主体缺席、天空色带平淡）。pc fast 本地抽样
+census --only fail exit1：gpu-scene-export
+material channel emissive 无 Extract face 精确
+登记，批量 census 交 Action，fastpl 帧不进
+preview/台账。残余：岛 Draco/DynamicSky/
+AutoExposure/Water shader/CameraControls
+blocked。150 帧交 Action。
+
 ## 残余
 
 - 未建（ambient-occlusion Draco 拒载、
-  dynamic-sky/ocean-assault 线4在建、
-  villa-sales 线5第17例认领）；
+  villa-sales 线5认领在建）；
   其余例多有形态子面但无独立例与对照帧，
-  不计完成。
-- 已建未达 90：post-processing 88±5（线4第14例）、catapult 82±5（线5第15例）；
+  不计完成。已建 18/20（线4 ocean-assault
+  第16例/dynamic-sky 第17例、线5 splash-one
+  第16例并行编号撞号登记）。
+- 已建未达 90：post-processing 88±5（线4第14例）、catapult 82±5（线5第15例）、splash-one 81±5（线5）、dynamic-sky 56±5（线4第17例，岛 Draco 缺席）；ocean-assault 91±5 估不硬报；
   恰 90 十一例 ±5 不硬报达标/不硬报
   >90。local-lights
   的 preview/README.md 画廊行仍缺失，登记

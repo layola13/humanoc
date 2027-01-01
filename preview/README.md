@@ -661,3 +661,27 @@ build_example pc 名单未注册（待协调者），render
 --fastpl 直验卡 hb_gpu spirv_lit_gate selftest
 gated count（他线 WIP），精确登记未假报；批量
 census 交 Action。fastpl 帧不进 preview/台账。
+
+PlayCanvas ocean-assault（2027-01-01 线4 第16例）：
+examples/playcanvas_ocean_assault（真 sprite atlas
+帧矩形纹理 quad，HUD 2D 排除），本地 bob 854×480
+traced spp8 单帧入 png/playcanvas_ocean_assault.png
+（4 parts/1 lights，Extract 等价 ok 17 行，traced
+注册表 spp8）；150 帧交 Action。相似度 91±5
+（38/26/27，估不硬报；海面偏亮、tile 接缝）登记
+docs/SIMILARITY.md 非 bevy 节。pc fast 本地抽样
+census --only：package 导出 ok draws4，probe
+BLOCKED exit3 无 Vulkan ICD，批量交 Action。
+
+PlayCanvas dynamic-sky（2027-01-01 线4 第17例）：
+examples/playcanvas_dynamic_sky（tropical-island
+Draco-required bob 拒载 loud-blocked 不代理；
+水盘真纹理 + 日落天空色带代偿），本地 bob
+854×480 traced spp8 单帧入
+png/playcanvas_dynamic_sky.png（10 parts/1 lights，
+Extract 等价 ok 32 行，traced 注册表 spp8）；
+150 帧交 Action。相似度 56±5（18/18/20，低于 90
+如实；岛主体缺席）登记 docs/SIMILARITY.md 非
+bevy 节。pc fast 本地抽样 census --only fail：
+gpu-scene-export emissive 无 Extract face，批量
+交 Action。
