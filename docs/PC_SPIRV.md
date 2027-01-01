@@ -280,3 +280,64 @@ blocked 命名、lowered 对过门 + draw 回读，见上）。
 （normalize 等）、控制流、struct、本地数组是下一批
 墙；mediump 未建模照旧；WGSL frontend 未做；
 spirv-val/opt 仍缺。
+
+## GLSL math builtin lowering（线1，2027-01-01）
+
+`src/glsl_math.rt` + `src/glsl_math_ops.rt`（+
+`src/selftest_glsl_math.rt`）：非纹理 builtin 函数面真降，
+自测 388→444（+56）。91 个 builtin 经
+`OpExtInstImport "GLSL.std.450"`（首次使用懒导入，无 math
+builtin 的模块词流不变）+ 核心 opcode 落地：
+
+- 三角/指数/常用：radians/degrees/sin/cos/tan/asin/acos/
+  atan（1/2 元）/sinh/cosh/tanh/asinh/acosh/atanh/pow/exp/
+  log/exp2/log2/sqrt/inversesqrt/abs/sign（float+int 两形）/
+  floor/ceil/fract/trunc/round/roundEven/mod（OpFMod）/
+  min/max/clamp（float/int/uint 三形）/mix（float FMix +
+  bool 选择形 OpSelect）/step/smoothstep/fma/isnan/isinf
+  （OpIsNan/OpIsInf）/ldexp。
+- 几何：length/distance/dot（OpDot）/cross/normalize/
+  faceforward/reflect/refract（eta 标量不广播）。
+- 矩阵：matrixCompMult（逐列 FMul）/outerProduct
+  （OpOuterProduct）/transpose（OpTranspose）/determinant/
+  inverse（方阵校验）。
+- 向量关系：lessThan/lessThanEqual/greaterThan/
+  greaterThanEqual/equal/notEqual（float/int/uint/bool 形，
+  返回 bvec）/any/all（OpAny/OpAll）/not。
+- 整数/位：bitCount/bitfieldReverse/bitfieldExtract/
+  bitfieldInsert/findLSB/findMSB（int/uint 形）。
+- pack/unpack 10 形 + floatBitsToInt/Uint、int/uintBitsToFloat
+  （OpBitcast）；导数 dFdx/dFdy/fwidth 及 Fine/Coarse 形
+  （fragment only，Fine/Coarse 声明 DerivativeControl）。
+
+类型规则按 GLSL ES 3.00 genType + 隐式 int/uint→float，
+外加一处文档化超集：标量参数广播到兄弟向量宽（GLSL 只对
+min/max/clamp/mix/step/smoothstep/mod 拼了该重载；超集只
+多接受、不改语义）。元数/分量数/bool/矩阵操作数/stage
+错误大声 error；用户函数重定义 builtin 名大声拒绝
+（同 texture 保留名规则）。自测钉词流：逐个
+GLSL.std.450 指令号（Normalize 69/FClamp 43/FMix 46/
+Cross 68/…）与核心 opcode 计数、懒导入负探针（无 math
+无 OpExtInstImport）、确定性。
+
+**SwiftShader 真加载**（probe.ml 新增 math 对，exit 0）：
+math.vert 336w / math.frag 886w（normalize/dot/max/clamp/
+pow/mix/smoothstep/cross/reflect/matrixCompMult/inverse/
+determinant/packSnorm4x8/unpackSnorm4x8/fwidth/bool-mix
+Select），`vkCreateShaderModule`/`vkCreateGraphicsPipelines`
+均返回 0，损坏模块负探针照旧拒绝。证据口径同前：
+module+pipeline 真加载链接，未 draw/回读，bob traced
+唯一验收，fast/fastpl 帧不进 preview/台账。
+
+残余 builtin 清单（34，`BLOCKED_MATH_BUILTINS` 单一数据源，
+大声 blocked 点名不假降）：modf/frexp（out 参数形需指针
+实参）、uaddCarry/usubBorrow/umulExtended/imulExtended、
+interpolateAtCentroid/Sample/Offset（需 Input 指针 +
+InterpolationFunction）、atomic* 11、memoryBarrier*/barrier/
+groupMemoryBarrier 7、imageLoad/Store/Size、
+EmitVertex/EndPrimitive/EmitStreamVertex/EndStreamPrimitive。
+未知 builtin 名照旧 loud blocked 点名。Shader.ready 不变
+（lit 全程序仍有 SSBO/struct/switch/本地数组等墙）；
+WGSL frontend、spirv-val/opt 仍缺。旧探针「normalize
+blocked」已被真 lowering 推翻，selftest_glsl/contract
+探针改 modf 残余形。

@@ -764,18 +764,23 @@ commit + 命令 + exit/帧证据，残余列写未做/未验项。未回填
   往返 + 双校验对账 + word-diff 双登记（对手写
   HAND_MODULES 与对 emitter 证明对）。
 - 登记实数（selftest pin）：lowered vertex
-  221w/bound39/iface3 vs fog fullscreen vertex
-  （189w/b37）differing 203、vs emitter fullscreen
-  （144w/b27）differing 208；lowered fragment
-  132w/bound20/iface2 vs 手写 triangle fragment
-  （78w/b14）differing 119、vs emitter solid
-  （78w/b13）differing 119；first_diff 均词 3，均非
+  236w/bound42/iface3 vs fog fullscreen vertex
+  （189w/b37）differing 219、vs emitter fullscreen
+  （144w/b27）differing 223；lowered fragment
+  147w/bound23/iface2 vs 手写 triangle fragment
+  （78w/b14）differing 133、vs emitter solid
+  （78w/b13）differing 132；first_diff 均词 3，均非
   byte-identical，same entry main、same stage；
   identical 只指字节等同，不宣称语义等价。
+  （2027-01-01 线1 math builtin 节刷新：前端
+  uniform/matrix/sampler/ctrl 多轮落地后词流漂移，
+  旧 pin 221w/132w 已过期，hb_gpu selftest 当时
+  实红；按实测更新 pin 后 783 绿。）
 - 旧探针更新：emitter-gate 自测原「void main(){}
   期望 blocked」已被真 lowering 推翻，换新口径——
-  空 main 子集内真降且过门；uniform 形态（今日
-  full lit 形状）仍 blocked=true 且命名 uExposure，
+  空 main 子集内真降且过门；modf out 参数形态
+  （注册残余；uniform/texture/math builtin 已真降）
+  仍 blocked=true 且命名 modf，
   其 compile unit 保持 ready=false /
   compile_blocked=true / 无半挂载；WGSL 仍 blocked。
   子集 unit ready=true 只作用域于其源文本，
@@ -790,7 +795,7 @@ commit + 命令 + exit/帧证据，残余列写未做/未验项。未回填
   archive + 本线五文件隔离副本构建验证。
 - 实测：`--spirv-module` SwiftShader ICD 可逆指向
   exit 0：手写对 + emitter 三模块 + lowered 对
-  （221w/b39、132w/b20）共七模块全经门真
+  （236w/b42、147w/b23）共七模块全经门真
   vkCreateShaderModule，三类变异体
   （mutant/emitter_mutant/lowered_mutant_refused）
   均 true 驱动前拒；lowered 对进真 graphics

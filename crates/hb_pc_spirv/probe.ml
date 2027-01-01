@@ -435,9 +435,21 @@ let () =
           work_dir ^ "/ctrl.frag.spv" ]
   in
   if code <> 0 then exit code;
+  (* Math pair: GLSL.std.450 extended instructions
+     (normalize/dot/pow/mix/clamp/cross/reflect/inverse/
+     determinant/pack) + core Select/Fwidth, plain
+     layout. A wrong ext-inst number fails here against
+     the real executor. *)
+  print_endline "lowered math pair (GLSL.std.450 builtins) through SwiftShader:";
+  let code =
+    run [ harness; work_dir ^ "/math.vert.spv";
+          work_dir ^ "/math.frag.spv" ]
+  in
+  if code <> 0 then exit code;
   print_endline
     "probe ok: hb_pc_spirv selftest + SwiftShader module/pipeline load \
      (emitter proof pair + GLSL-subset-lowered pair + lit \
      uniform-block/matrix pair + textured sampler pair \
      with descriptor layouts + ctrl function/control-flow \
-     pair) + corrupted-module rejection"
+     pair + math GLSL.std.450 builtin pair) + \
+     corrupted-module rejection"
