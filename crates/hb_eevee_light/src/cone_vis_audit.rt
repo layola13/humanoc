@@ -1,0 +1,291 @@
+// Cone x visibility quadrature audit (eevee
+// line 3, split from soft_shadow.rt at the
+// 1000-line cap, s37). Floor grid + body
+// front, both welcome softboxes, vs 64x64
+// per-sample cone x visibility quadrature
+// (soft_shadow::cone_vis_quadrature).
+// Forms: s35 cone-subdiv x uniform vis16,
+// joint gate2/gate4, uniform vis8,
+// shipped adaptive (joint4 when vis16 < 1,
+// else s35), plus s37 gate-resolution arms
+// (cone gate4, adaptive with cone gate4,
+// joint gate8, 2x16-cell joint4/adaptive)
+// pricing the mean-gate quantization the
+// s36 adaptive form retains (specular wMAE
+// adapt 0.0187 vs joint4 0.0181). bob
+// traced sole acceptance; audit numbers
+// only, no frame enters preview/ledger.
+
+use crate::ltc::welcome_rect;
+use crate::soft_shadow::{
+    cone_subdiv_terms, cone_vis_quadrature,
+    cone_vis_subdiv_terms, gated_subdiv_terms,
+    soft_visibility, SOFT_GRID, SOFT_REF_GRID,
+};
+use crate::welcome::{
+    normalize, sub, welcome_lights, CAM_POS,
+    SHADOW_NORMAL_OFFSET,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ConeVisAudit {
+    pub cases: usize,
+    /// Diffuse log-RMS vs quadrature (truth
+    /// > 0.01): s35 form / joint2 / joint4.
+    pub diff_rms_cur: f64,
+    pub diff_rms_joint2: f64, pub diff_rms_joint4: f64,
+    /// Specular wMAE sum|err|/sum(truth).
+    pub spec_wmae_cur: f64,
+    pub spec_wmae_joint2: f64, pub spec_wmae_joint4: f64,
+    /// Specular log-RMS, band truth 0.01..1.
+    pub spec_band_cur: f64,
+    pub spec_band_joint2: f64, pub spec_band_joint4: f64,
+    /// Specular bias sum(err)/sum(truth).
+    pub spec_bias_cur: f64,
+    pub spec_bias_joint2: f64, pub spec_bias_joint4: f64,
+    pub diff_wmae_cur: f64, pub diff_wmae_joint4: f64,
+    pub diff_rms_floor_cur: f64,
+    pub diff_rms_floor_joint4: f64,
+    pub diff_rms_body_cur: f64,
+    pub diff_rms_body_joint4: f64,
+    pub diff_zero_cur: usize, pub diff_zero_joint4: usize,
+    pub diff_rms_vis8: f64,
+    pub diff_wmae_vis8: f64,
+    pub spec_wmae_vis8: f64,
+    pub diff_zero_vis8: usize,
+    pub diff_rms_adapt: f64,
+    pub spec_wmae_adapt: f64,
+    /// s37 gate-resolution arms: cone gate4
+    /// x vis16 / adaptive cone gate4 /
+    /// joint gate8 / joint4 2x16 cells /
+    /// adaptive 2x16 cells.
+    pub diff_rms_cone4: f64,
+    pub spec_wmae_cone4: f64,
+    pub spec_band_cone4: f64,
+    pub diff_rms_adapt2: f64,
+    pub spec_wmae_adapt2: f64,
+    pub spec_band_adapt2: f64,
+    pub diff_rms_joint8: f64,
+    pub spec_wmae_joint8: f64,
+    pub spec_band_joint8: f64,
+    pub diff_rms_cells16: f64,
+    pub spec_wmae_cells16: f64,
+    pub spec_band_cells16: f64,
+    pub diff_rms_adapt16: f64,
+    pub spec_wmae_adapt16: f64,
+    pub spec_band_adapt16: f64,
+    pub diff_wmae_adapt16: f64,
+    pub diff_zero_adapt16: usize,
+    /// Joint gate4 + partial-cell refine8,
+    /// and shipped adaptive form (refine
+    /// joint when vis16 < 1, else cone gate4).
+    pub diff_rms_refine: f64,
+    pub spec_wmae_refine: f64,
+    pub spec_band_refine: f64,
+    pub diff_rms_adapt_refine: f64,
+    pub spec_wmae_adapt_refine: f64,
+    pub spec_band_adapt_refine: f64,
+    pub diff_wmae_adapt_refine: f64,
+    pub diff_zero_adapt_refine: usize,
+}
+
+/// s36 audit: floor grid + body-front,
+/// both softboxes, vs 64x64 quadrature.
+pub fn run_cone_vis_audit() -> ConeVisAudit {
+    let lights = welcome_lights();
+    let knobs = [crate::ltc::LTC_TAIL_AMP, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+    let deg = std::f64::consts::PI / 180.0;
+    let mut cases = 0usize;
+    let mut diff_sq = [0.0f64; 12];
+    let mut diff_n = 0usize;
+    let mut spec_abs = [0.0f64; 12];
+    let mut spec_err = [0.0f64; 12];
+    let mut spec_truth = 0.0f64;
+    let mut band_sq = [0.0f64; 12];
+    let mut band_n = 0usize;
+    let mut diff_abs = [0.0f64; 12];
+    let mut diff_truth = 0.0f64;
+    let mut diff_sq_floor = [0.0f64; 12];
+    let mut diff_sq_body = [0.0f64; 12];
+    let mut diff_n_floor = 0usize;
+    let mut diff_n_body = 0usize;
+    let mut diff_zero = [0usize; 12];
+    // Receivers: floor grid + body front.
+    let mut recv = 0usize;
+    while recv < 143 + 25 {
+        let (point, normal, roughness) = if recv < 143 {
+            let gx = (recv % 13) as f64;
+            let gy = (recv / 13) as f64;
+            (
+                [-3.0 + 0.5 * gx, -3.0 + 0.5 * gy, 0.0],
+                [0.0, 0.0, 1.0],
+                0.07,
+            )
+        } else {
+            let b = recv - 143;
+            (
+                [
+                    -0.4 + 0.2 * (b % 5) as f64,
+                    -0.5,
+                    0.1 + 0.2 * (b / 5) as f64,
+                ],
+                [0.0, -1.0, 0.0],
+                0.25,
+            )
+        };
+        let view = normalize(sub(CAM_POS, point));
+        let lifted = [
+            point[0] + normal[0] * SHADOW_NORMAL_OFFSET,
+            point[1] + normal[1] * SHADOW_NORMAL_OFFSET,
+            point[2] + normal[2] * SHADOW_NORMAL_OFFSET,
+        ];
+        let mut l = 0usize;
+        while l < 2 {
+            let rect = welcome_rect(l);
+            let axis = normalize(sub(lights[l].target, lights[l].pos));
+            let cos_i = (lights[l].inner_cone_deg * deg).cos();
+            let cos_o = (lights[l].outer_cone_deg * deg).cos();
+            let (td, ts) = cone_vis_quadrature(
+                point, normal, view, roughness, &rect,
+                axis, cos_i, cos_o, 64);
+            let (cd, cs) = cone_subdiv_terms(
+                point, normal, view, roughness, &rect,
+                axis, cos_i, cos_o, knobs).unwrap();
+            let vis = soft_visibility(
+                lifted, &rect, SOFT_GRID, 1.0).unwrap();
+            let (j2d, j2s) = cone_vis_subdiv_terms(
+                point, normal, view, roughness, &rect,
+                axis, cos_i, cos_o, knobs, 2).unwrap();
+            let (j4d, j4s) = cone_vis_subdiv_terms(
+                point, normal, view, roughness, &rect,
+                axis, cos_i, cos_o, knobs, 4).unwrap();
+            let vis8 = soft_visibility(
+                lifted, &rect, SOFT_REF_GRID, 1.0).unwrap();
+            // s37 gate-resolution arms.
+            let (c4d, c4s) = gated_subdiv_terms(
+                point, normal, view, roughness, &rect,
+                axis, cos_i, cos_o, knobs, 4, false,
+                2, 8, 0).unwrap();
+            let (j8d, j8s) = cone_vis_subdiv_terms(
+                point, normal, view, roughness, &rect,
+                axis, cos_i, cos_o, knobs, 8).unwrap();
+            let (k16d, k16s) = gated_subdiv_terms(
+                point, normal, view, roughness, &rect,
+                axis, cos_i, cos_o, knobs, 4, true,
+                2, 16, 0).unwrap();
+            let (ck16d, ck16s) = gated_subdiv_terms(
+                point, normal, view, roughness, &rect,
+                axis, cos_i, cos_o, knobs, 2, false,
+                2, 16, 0).unwrap();
+            let (jrd, jrs) = gated_subdiv_terms(
+                point, normal, view, roughness, &rect,
+                axis, cos_i, cos_o, knobs, 4, true,
+                2, 8, 8).unwrap();
+            let forms_d = [cd * vis, j2d, j4d, cd * vis8,
+                if vis < 1.0 { j4d } else { cd },
+                c4d * vis,
+                if vis < 1.0 { j4d } else { c4d },
+                j8d, k16d,
+                if vis < 1.0 { k16d } else { ck16d },
+                jrd,
+                if vis < 1.0 { jrd } else { c4d }];
+            let forms_s = [cs * vis, j2s, j4s, cs * vis8,
+                if vis < 1.0 { j4s } else { cs },
+                c4s * vis,
+                if vis < 1.0 { j4s } else { c4s },
+                j8s, k16s,
+                if vis < 1.0 { k16s } else { ck16s },
+                jrs,
+                if vis < 1.0 { jrs } else { c4s }];
+            cases += 1;
+            diff_truth += td;
+            if td > 0.01 {
+                diff_n += 1;
+                if recv < 143 { diff_n_floor += 1; } else { diff_n_body += 1; }
+                let mut f = 0usize;
+                while f < 12 {
+                    let e = ((forms_d[f].max(1.0e-9)) / td).ln();
+                    diff_sq[f] += e * e;
+                    if recv < 143 { diff_sq_floor[f] += e * e; } else { diff_sq_body[f] += e * e; }
+                    if forms_d[f] == 0.0 { diff_zero[f] += 1; }
+                    f += 1;
+                }
+            }
+            { let mut f = 0usize; while f < 12 { diff_abs[f] += (forms_d[f] - td).abs(); f += 1; } }
+            spec_truth += ts;
+            let mut f = 0usize;
+            while f < 12 {
+                spec_abs[f] += (forms_s[f] - ts).abs();
+                spec_err[f] += forms_s[f] - ts;
+                f += 1;
+            }
+            if ts > 0.01 && ts < 1.0 {
+                band_n += 1;
+                let mut f = 0usize;
+                while f < 12 {
+                    let e = ((forms_s[f].max(1.0e-9)) / ts).ln();
+                    band_sq[f] += e * e;
+                    f += 1;
+                }
+            }
+            l += 1;
+        }
+        recv += 1;
+    }
+    let rms = |sq: f64, n: usize| (sq / n.max(1) as f64).sqrt();
+    ConeVisAudit {
+        cases,
+        diff_rms_cur: rms(diff_sq[0], diff_n),
+        diff_rms_joint2: rms(diff_sq[1], diff_n),
+        diff_rms_joint4: rms(diff_sq[2], diff_n),
+        spec_wmae_cur: spec_abs[0] / spec_truth.max(1.0e-9),
+        spec_wmae_joint2: spec_abs[1] / spec_truth.max(1.0e-9),
+        spec_wmae_joint4: spec_abs[2] / spec_truth.max(1.0e-9),
+        spec_band_cur: rms(band_sq[0], band_n),
+        spec_band_joint2: rms(band_sq[1], band_n),
+        spec_band_joint4: rms(band_sq[2], band_n),
+        spec_bias_cur: spec_err[0] / spec_truth.max(1.0e-9),
+        spec_bias_joint2: spec_err[1] / spec_truth.max(1.0e-9),
+        spec_bias_joint4: spec_err[2] / spec_truth.max(1.0e-9),
+        diff_wmae_cur: diff_abs[0] / diff_truth.max(1.0e-9),
+        diff_wmae_joint4: diff_abs[2] / diff_truth.max(1.0e-9),
+        diff_rms_floor_cur: rms(diff_sq_floor[0], diff_n_floor),
+        diff_rms_floor_joint4: rms(diff_sq_floor[2], diff_n_floor),
+        diff_rms_body_cur: rms(diff_sq_body[0], diff_n_body),
+        diff_rms_body_joint4: rms(diff_sq_body[2], diff_n_body),
+        diff_zero_cur: diff_zero[0],
+        diff_zero_joint4: diff_zero[2],
+        diff_rms_vis8: rms(diff_sq[3], diff_n),
+        diff_wmae_vis8: diff_abs[3] / diff_truth.max(1.0e-9),
+        spec_wmae_vis8: spec_abs[3] / spec_truth.max(1.0e-9),
+        diff_zero_vis8: diff_zero[3],
+        diff_rms_adapt: rms(diff_sq[4], diff_n),
+        spec_wmae_adapt: spec_abs[4] / spec_truth.max(1.0e-9),
+        diff_rms_cone4: rms(diff_sq[5], diff_n),
+        spec_wmae_cone4: spec_abs[5] / spec_truth.max(1.0e-9),
+        spec_band_cone4: rms(band_sq[5], band_n),
+        diff_rms_adapt2: rms(diff_sq[6], diff_n),
+        spec_wmae_adapt2: spec_abs[6] / spec_truth.max(1.0e-9),
+        spec_band_adapt2: rms(band_sq[6], band_n),
+        diff_rms_joint8: rms(diff_sq[7], diff_n),
+        spec_wmae_joint8: spec_abs[7] / spec_truth.max(1.0e-9),
+        spec_band_joint8: rms(band_sq[7], band_n),
+        diff_rms_cells16: rms(diff_sq[8], diff_n),
+        spec_wmae_cells16: spec_abs[8] / spec_truth.max(1.0e-9),
+        spec_band_cells16: rms(band_sq[8], band_n),
+        diff_rms_adapt16: rms(diff_sq[9], diff_n),
+        spec_wmae_adapt16: spec_abs[9] / spec_truth.max(1.0e-9),
+        spec_band_adapt16: rms(band_sq[9], band_n),
+        diff_wmae_adapt16: diff_abs[9] / diff_truth.max(1.0e-9),
+        diff_zero_adapt16: diff_zero[9],
+        diff_rms_refine: rms(diff_sq[10], diff_n),
+        spec_wmae_refine: spec_abs[10] / spec_truth.max(1.0e-9),
+        spec_band_refine: rms(band_sq[10], band_n),
+        diff_rms_adapt_refine: rms(diff_sq[11], diff_n),
+        spec_wmae_adapt_refine: spec_abs[11] / spec_truth.max(1.0e-9),
+        spec_band_adapt_refine: rms(band_sq[11], band_n),
+        diff_wmae_adapt_refine: diff_abs[11] / diff_truth.max(1.0e-9),
+        diff_zero_adapt_refine: diff_zero[11],
+    }
+}
+
