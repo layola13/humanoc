@@ -39,10 +39,32 @@
 // monotonically. The welcome full chain runs it
 // on; the synthetic/welcome glow-only arms keep
 // the legacy form so their numbers do not move.
+//
+// History fetch filter (history_filter, default
+// CatmullRom): reprojection resamples the glow
+// history EVERY frame, so a bilinear fetch is an
+// iterated low-pass -- a sigma-3 Gaussian glow
+// drifting 0.5px/frame for 16 frames at alpha
+// 0.25 keeps peak 0.951 / MAE 0.00091 vs the true
+// shifted glow (pure resampling, alpha=0 limit:
+// sigma-6 peak 0.949), i.e. temporal smoothing
+// was quietly shaving the bloom peak on any
+// subpixel motion while preserving the mean, so
+// the energy gate could not see it. The
+// Catmull-Rom fetch (exec_taa::sample_history,
+// same kernel as deep TAA) keeps peak 0.984 /
+// MAE 0.000056 on the same oracle, mean ratio
+// 1.0000 both arms; integer motion and constant
+// glow stay exact (weights [0,1,0,0] / sum 1),
+// and the rectification clamp after the fetch
+// bounds the negative-lobe undershoot (measured
+// min >= -0.001 in checks). Bilinear stays
+// selectable as the control/negative arm.
 // Own code from the public temporal-accumulation
 // algorithm family; upstream GPL not copied.
 // Frames build/ only; bob traced sole acceptance.
 
+use crate::exec_taa::{sample_history, HistoryFilter};
 use crate::image::{luminance, mean_abs_error, Image};
 use crate::params::{clamp_f, post_err, PostResult};
 
@@ -63,6 +85,12 @@ pub struct TemporalBloomParams {
     /// (bright-glow firefly entry suppression).
     /// Default off: plain EMA, legacy exact.
     pub karis_weight: bool,
+    /// History fetch filter. Default CatmullRom:
+    /// bilinear resampling iterated per frame
+    /// diffuses the glow peak on subpixel motion
+    /// (see header oracle); Bilinear is the
+    /// control arm, exact at integer motion.
+    pub history_filter: HistoryFilter,
 }
 
 impl TemporalBloomParams {
@@ -73,6 +101,7 @@ impl TemporalBloomParams {
             clamp_expand_rel: 1.0,
             clamp_expand_abs: 0.001,
             karis_weight: false,
+            history_filter: HistoryFilter::CatmullRom,
         }
     }
     pub fn validate(self) -> PostResult<()> {
@@ -215,8 +244,9 @@ impl TemporalBloomHistory {
                     reset += 1;
                     out.pixels[idx] = cur;
                 } else {
-                    let mut hist =
-                        self.glow.sample_bilinear(px, py);
+                    let mut hist = sample_history(
+                        &self.glow, px, py,
+                        p.history_filter);
                     if p.clamp_history {
                         let (lo, hi) =
                             neighborhood_box(glow, x, y);
@@ -476,6 +506,97 @@ pub fn run_temporal_bloom_checks() -> PostResult<usize> {
     n += check(
         mae_r < mae_z * 0.5 && mae_z > 0.001,
         "temporal bloom reprojection tracks motion")?;
+
+    // Subpixel-drift diffusion oracle: sigma-3
+    // Gaussian glow drifting +0.5px/frame, 16
+    // frames, alpha 0.25 (defaults). History is
+    // resampled every frame, so the fetch filter
+    // decides whether the bloom peak survives
+    // motion: bilinear iterated low-pass shaves
+    // the peak (control arm must show it), the
+    // Catmull-Rom default keeps peak + MAE vs the
+    // true final glow, both arms preserve mean
+    // energy (the mean gate alone cannot see
+    // peak diffusion), and CR undershoot stays
+    // bounded by rectification (no negative glow
+    // ring). Integer-motion exactness is covered
+    // by the disc check above (weights [0,1,0,0]).
+    {
+        let gauss = |cx: f64| -> PostResult<Image> {
+            let mut img =
+                Image::filled(w, h, [0.0, 0.0, 0.0])?;
+            let mut y = 0u32;
+            while y < h {
+                let mut x = 0u32;
+                while x < w {
+                    let dx = x as f64 - cx;
+                    let dy = y as f64 - 18.0;
+                    let v = (-(dx * dx + dy * dy)
+                        / 18.0)
+                        .exp();
+                    img.set(x, y, [v, v, v]);
+                    x += 1;
+                }
+                y += 1;
+            }
+            Ok(img)
+        };
+        let motion_half: Vec<[f64; 2]> =
+            vec![[-0.5, 0.0]; (w * h) as usize];
+        let run_arm = |filter: HistoryFilter|
+            -> PostResult<(f64, f64, f64, f64)> {
+            let mut pp = p;
+            pp.history_filter = filter;
+            let mut hist =
+                TemporalBloomHistory::new(w, h)?;
+            let mut last = gauss(20.0)?;
+            let mut t = 0u32;
+            while t < 16 {
+                last = gauss(20.0 + 0.5 * t as f64)?;
+                hist.accumulate(
+                    &last, &motion_half, pp)?;
+                t += 1;
+            }
+            let mut peak = 0.0f64;
+            let mut min_v = 0.0f64;
+            let mut i = 0usize;
+            while i < hist.glow.pixels.len() {
+                let v = hist.glow.pixels[i][0];
+                if v > peak {
+                    peak = v;
+                }
+                if v < min_v {
+                    min_v = v;
+                }
+                i += 1;
+            }
+            Ok((
+                peak,
+                mean_abs_error(&hist.glow, &last)?,
+                mean_lum(&hist.glow)
+                    / mean_lum(&last),
+                min_v,
+            ))
+        };
+        let (peak_cr, mae_cr, ratio_cr, min_cr) =
+            run_arm(HistoryFilter::CatmullRom)?;
+        let (peak_bi, mae_bi, ratio_bi, _min_bi) =
+            run_arm(HistoryFilter::Bilinear)?;
+        n += check(
+            peak_cr > 0.97
+                && mae_cr < mae_bi * 0.25
+                && (ratio_cr - 1.0).abs() < 0.01
+                && min_cr > -0.001,
+            "temporal bloom catmull history keeps \
+             subpixel glow peak")?;
+        n += check(
+            peak_bi < 0.97
+                && peak_bi < peak_cr - 0.02
+                && mae_bi > 0.0005
+                && (ratio_bi - 1.0).abs() < 0.01,
+            "temporal bloom bilinear control diffuses \
+             peak, mean kept")?;
+    }
 
     // alpha=1 exact identity; loud params/extent.
     let mut p_id = p;
