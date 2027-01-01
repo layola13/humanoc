@@ -479,8 +479,10 @@ volume/AO/forward/probe capture 的 GPU 面）BLOCKED，
 GPU 面只有 film accumulate/resolve/display + 各线
 合成探针；compute 路径双缺（lowering + sys extern）；
 shadow atlas/tilemap/VSM 为缩放形态（8×8 tile/64px 页，
-非上游 32×32/256px/8192）；bloom 金字塔 RGBA8/no-HDR
-（线8合成输入）与场景 HDR 接线未通；temporal bloom
+非上游 32×32/256px/8192）；bloom 金字塔中间层已
+RGBA16F HDR（线8，core_peak 真值 2.287、halo
+5.11/255、core_px 10952），但 scene 输入/final
+仍 RGBA8、合成输入与场景 HDR 接线未通；temporal bloom
 已真执行且真 velocity 接线（线6），renderer 多帧 color/float velocity 出口仍 blocked；
 真 GPU 未验。完整清单见各线 EXEC 文档 Blocked 节与
 台账 blocked #1–#12。
@@ -580,7 +582,10 @@ deferred HDR 出口、还是先做同线性帧双 tonemap 对照？
 （§4）。有无更原理化的源能量再分配（Karis 平均、
 firefly clamp、能量守恒金字塔归一）能同时解释
 welcome 面板 lum~2.9 与 car 面板 lum~0.2 的保留率差？
-RGBA8/no-HDR 金字塔的误差量级？
+（线8金字塔已 RGBA16F：RGBA8 时代 accum 峰钳
+1.000 vs 真值 2.287、core_px 少 178、final mean
+逐级量化上偏 +0.08/255；scene/final RGBA8 与
+合成输入的剩余误差量级？）
 
 ### car 专项
 

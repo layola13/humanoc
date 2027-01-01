@@ -128,12 +128,22 @@
   shadow 1→2/all 5→6、shadow/all words
   4652/7141→8412/10920、五带逐数不变如实，
   半径 0 证伪臂 shadow 带 4226px 差，见
+  EEVEE_SHADER_EXEC 末节）。后续轮：bloom
+  金字塔 RGBA16F HDR 中间层真接线（5 级 +
+  4 accum 目标 format 97、CPU f32 镜像级间
+  不 clamp、scene/final 仍 RGBA8；core_peak
+  clamp 界 1.000→真值 2.287，GPU halo
+  5.08→5.11/255、core_px 10774→10952 核扩张
+  如实未调参掩盖、final mean 26.25→26.17
+  逐级量化上偏消除、mae 0.002→0.001B，
+  selftest 101 门钉 core_peak∈[2.0,2.6]、
+  恢复 clamp 负向探针当场挂，五带不变，见
   EEVEE_SHADER_EXEC 末节）。台账快照刷新：
-  eevee HEAD `d2dcd50`（线7 DFG reflection
-  share），各线最新轮 线1 `88cf3b4`、线2
-  `966947f`、线3 `acd1cdb`、线4 `3467aa7`、
-  线5 `ea550d1`、线6 `7d3b4c9`、线7
-  `d2dcd50`、线8 本轮（此前 `8a1de9c`）；
+  eevee HEAD `36b0eb1`（线3 LTC shear-floor），
+  各线最新轮 线1 `88cf3b4`、线2 `ea96ab7`、
+  线3 `36b0eb1`、线4 `3467aa7`、
+  线5 `7d2f491`、线6 `7d6c7c3`、线7
+  `d2dcd50`、线8 本轮（此前 `c1bcd9d`）；
   他线数字以各自 commit 自报为准不代报。
   语义抄入
   仍 0，未抄 0 ≠ 抄完。本线 bloom 已从

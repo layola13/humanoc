@@ -6,7 +6,9 @@
    pyramid as 10 true draws: extract 427x240 ->
    down-blur 213x120/106x60/53x30/26x15 ->
    upsample-add 53x30/106x60/213x120/427x240 ->
-   composite 854x480, each pass an own-GLSL fragment
+   composite 854x480; pyramid/accum targets are
+   RGBA16F HDR (format 97), scene/final RGBA8.
+   Each pass an own-GLSL fragment
    lowered in-crate (strict gate) with packed
    uniforms and render-target textures bound at
    set 0 bindings 1/2. Readback is diffed against
@@ -286,8 +288,8 @@ static Handle make_module(const char* path, uint32_t** keep, size_t* keep_n) {
 }
 /* Image usable as sampled texture and/or colour target. */
 static void make_image(uint32_t w, uint32_t h, uint32_t usage,
-        Handle* out_image, Handle* out_view) {
-    struct ImageCI ici = {14, NULL, 0, 1, 37, w, h, 1, 1, 1, 1, 0,
+        uint32_t format, Handle* out_image, Handle* out_view) {
+    struct ImageCI ici = {14, NULL, 0, 1, format, w, h, 1, 1, 1, 1, 0,
         usage, 0, 0, NULL, 0};
     VkResult r = vkCreateImage(dev_g, &ici, NULL, out_image);
     if (r != 0) die("vkCreateImage", r);
@@ -295,7 +297,7 @@ static void make_image(uint32_t w, uint32_t h, uint32_t usage,
     Handle mem = alloc_mem(&req, 1);
     r = vkBindImageMemory(dev_g, *out_image, mem, 0);
     if (r != 0) die("vkBindImageMemory", r);
-    struct ImageViewCI ivci = {15, NULL, 0, *out_image, 1, 37,
+    struct ImageViewCI ivci = {15, NULL, 0, *out_image, 1, format,
         {0, 0, 0, 0}, 1, 0, 1, 0, 1};
     r = vkCreateImageView(dev_g, &ivci, NULL, out_view);
     if (r != 0) die("vkCreateImageView", r);
@@ -346,13 +348,15 @@ int main(int argc, char** argv) {
     static const uint32_t vw[11] = {854,427,213,106,53,26,53,106,213,427,854};
     static const uint32_t vh[11] = {480,240,120,60,30,15,30,60,120,240,480};
     Handle images[11], views[11], fbs[11];
-    /* Render passes: intermediate final layout
-       SHADER_READ_ONLY (5), final TRANSFER_SRC (6). */
+    /* Render passes: HDR intermediate (format 97 =
+       R16G16B16A16_SFLOAT, final layout
+       SHADER_READ_ONLY 5), final RGBA8 (37,
+       TRANSFER_SRC 6). Scene input stays RGBA8. */
     struct AttachRef ref = {0, 2};
     struct SubpassDesc sub = {0, 0, 0, NULL, 1, &ref, NULL, NULL, 0, NULL};
     Handle rps[2];
     for (int i = 0; i < 2; i++) {
-        struct AttachDesc attach = {0, 37, 1, 1, 0, 2, 1, 0,
+        struct AttachDesc attach = {0, i == 0 ? 97u : 37u, 1, 1, 0, 2, 1, 0,
             i == 0 ? 5u : 6u};
         struct RenderPassCI rpci = {38, NULL, 0, 1, &attach, 1, &sub, 0, NULL};
         r = vkCreateRenderPass(dev, &rpci, NULL, &rps[i]);
@@ -360,7 +364,9 @@ int main(int argc, char** argv) {
     }
     for (int i = 0; i < 11; i++) {
         uint32_t usage = (i == 0) ? (4 | 2) : (4 | 16 | 1);
-        make_image(vw[i], vh[i], usage, &images[i], &views[i]);
+        uint32_t format = (i == 0 || i == 10) ? 37u : 97u;
+        make_image(vw[i], vh[i], usage, format, &images[i], &views[i]);
+        printf("bloom image %d %ux%u format %u\n", i, vw[i], vh[i], format);
         if (i > 0) {
             struct FramebufferCI fbci = {37, NULL, 0,
                 rps[i == 10 ? 1 : 0], 1, &views[i], vw[i], vh[i], 1};

@@ -800,3 +800,55 @@ eta²/厚度/多散射、Extract 几何 probe 烘焙、
 planar pass、bloom RGBA8/no-HDR、直接光
 sheen/transmission 项；bob traced 唯一验收。
 pc 青光缺失待 eevee 正确后回修，保留登记。
+
+## bloom 金字塔 RGBA16F HDR 中间层真接线（2027-01-02，blocked #12 再出清一项）
+
+语义面（与执行面分开，语义抄入仍 0、未抄 0 ≠
+抄完）：诊断先行——同树基线复现 selftest 101、
+bloom halo 5.08/255、core_px 10774、core_gain
+54.40/255、gpu-vs-cpu mae 0.002B；accum 峰
+core_peak 恒 1.000 是 RGBA8 clamp 界、非实测核
+（extract 峰 0.936 未钳，up-chain 加权和本应
+>1），且每级 RGBA8 量化 +0.5/255 舍入偏差逐级
+累积进 halo/final mean。本轮金字塔 5 级 +
+4 个 accum 目标改 RGBA16F（format 97 =
+R16G16B16A16_SFLOAT，probe render pass 分
+HDR 中间/RGBA8 final 两形，scene 输入与
+composite 输出仍 RGBA8），CPU 镜像 Img 改 f32
+HDR 存储、级间不 clamp、仅 scene/final 出口
+rgba_bytes() 量化（统计在量化 final 上算，与
+readback 同口径）；参数全不动（机制隔离）。
+Eevee GPL/BSL body 一行不抄。
+
+执行面（SwiftShader 软件 Vulkan 非真显卡，
+854×480，帧只落 build/）：selftest 101 不变
+（bright-core 门改钉 core_peak ∈ [2.0,2.6]，
+实测真值 2.287）；level_max
+0.936/0.936/0.924/0.775/0.439、halo_gain CPU
+0.0200、glow_px CPU 36326、max_gain 0.420、
+core_gain 0.2134。probe+bloom_probe 双 exit 0：
+GPU halo 5.08→5.11/255、core_px 10774→10952
+（+178，HDR accum 不再钳 1.0 的核扩张如实
+登记、未调参掩盖）、core_gain 54.40/255
+不变、final mean 26.25→26.17（逐级量化上偏
+消除）、glow_px 36492→36564、corner 0.00、
+gpu-vs-cpu mae 0.002→0.001B/max 1B（f16 舍入
+~1e-3 未镜像、差门覆盖）；五带逐数不变
+17.5/26.2/26.7/16.2/28.5、shadow 中心 4.3/
+边缘 18.5 不变，strict gate words 不变
+（GLSL 未动，shadow/all 8412/10920）。
+负向探针：临时恢复级间 clamp01 重跑，
+selftest 当场 FAILED bloom bright core
+（exit 1）；HB_ENV_MAX_LOD=0 env 26.0/delta
++8.5 证伪臂复现；坏 ICD harness exit 3
+BLOCKED vkCreateInstance、channel 帧 mtime
+不变无假帧；corrupted composite 仍被拒。
+残余 blocked #12：scene 输入/final 输出仍
+RGBA8（无 HDR scene-linear 输入、合成场景
+非 scene pass）、Karis/firefly/dirt/temporal
+缺、1024 样本估计量残余噪声、split-sum
+V=N、sheen 法线向 lod 近似、transmission
+eta²/厚度/多散射、Extract 几何 probe 烘焙、
+planar pass、shadow atlas/tilemap/VSM、直接光
+sheen/transmission 项；bob traced 唯一验收。
+pc 青光缺失待 eevee 正确后回修，保留登记。
