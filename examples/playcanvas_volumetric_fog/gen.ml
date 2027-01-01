@@ -384,8 +384,8 @@ let merge_terrain () =
            env lift the 0.8-grey albedo to near-white;
            small emissiveFactor stands in (registered). *)
         (match mat with
-         | 0 -> "\"emissiveFactor\":[0.315,0.308,0.2975],"
-         | 7 -> "\"emissiveFactor\":[0.285,0.279,0.27],"
+         | 0 -> "\"emissiveFactor\":[0.16,0.156,0.151],"
+         | 7 -> "\"emissiveFactor\":[0.2,0.196,0.19],"
          | _ -> "")
         r g b metal rough
         nv mnx mny mnz mxx mxy mxz nv ni view_json

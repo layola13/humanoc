@@ -16,7 +16,7 @@ catapult/ocean-assault/splash-one/villa-sales）。
 | volumetric-fog-shafts | 91±5（36/27/28） | 估不硬报 |
 | anti-aliasing | 90 恰线±5（37/27/26） | 恰线不硬报达标 |
 | taa | 90 恰线±5（37/27/26） | 恰线不硬报达标 |
-| volumetric-fog | 90 恰线±5（35/27/28） | 恰线不硬报达标 |
+| volumetric-fog | 90 恰线±5（35/28/27） | 恰线不硬报达标（线6攻90轮3去洗白） |
 | volumetric-fog-local-lights | 90 恰线±5（35/28/27） | 恰线不硬报达标 |
 | ink-outline | 90 恰线±5（37/27/26） | 恰线不硬报达标 |
 | auto-exposure | 90 恰线±5（37/27/26） | 恰线不硬报达标 |
@@ -282,7 +282,7 @@ sharpness0.5/bloom0.01/volumetric fog 全参声明+链序
 探针，共享 World matched=12/foreign=1，probes=16、
 Extract 等价 24 行，bob traced spp8 preview 入
 preview/png/ verify ok 9 parts/2 lights，相似度
-建例 88±5→现 90 恰线±5（35/27/28，线5攻90轮2薰衣草背景，恰线不硬报）。残余：fog
+建例 88±5→现 90 恰线±5（35/28/27，线6攻90轮3去洗白：fog 0.03/exposure 0.68/深背景 (0.2,0.16,0.24) 雾散射呈金/暖 sun x4.2/fill 8/云雪 emissive 减半，恰线不硬报）。残余：fog
 raymarch/HG/height/tint 分离、云轨道动画+洗牌、
 CameraControls 输入、env IBL/天空真采样、PCSS 阴影
 图、云 receiveShadows=false 逐节点 blocked；相机推近/
