@@ -31,7 +31,7 @@ GPU shading 仍大声 BLOCKED（`GpuStrict` 在第一个 backend 步失败，
 | `src/gpu_device_resources.rt` | 299 | Vulkan handle 所有权 + image/buffer 创建 |
 | `src/gpu_device_pipeline.rt` | 177 | graphics pipeline 创建 |
 | `src/gpu_device_submit.rt` | 282 | 上传 barrier/copy + draw + readback 提交 |
-| `probe.ml` | 812 | CPU probe + GPU 构建链/运行/PPM 校验 + welcome/compose/car 对照（OCaml） |
+| `probe.ml` | 898 | CPU probe + GPU 构建链/运行/PPM 校验 + welcome/compose/car 对照含 bands 与 bloom/reflect present 门（OCaml） |
 | `src/compose.rt` | 870 | 合成编排契约：阶段表/blocked 登记（含 car 表）/trace 状态机/delta 与帧量化/bloom glare 纯面（lib 内） |
 | `src/compose_stages.rt` | 917 | 各阶段 apply 面 + ComposeConfig 场景标定（只读复用 sibling 公开面；不进 lib） |
 | `src/compose_volume_post.rt` | 486 | volume froxel + post GTAO/背景辉光/bloom/vignette 阶段（自 compose_stages 拆出） |
@@ -501,6 +501,45 @@ light/material/probe 源面积（显示层已证
 压不动），mean G 通道 -4.5 为色相残余，
 bright>128 缺口同源；AgX/Filmic、GPU
 compositor glare/TAA 仍 loud blocked。
+
+## compose 复测（线1，八线过冲收敛后，2027-01-01）
+
+welcome+car 全帧重跑（probe 全链，SwiftShader 软件
+Vulkan 非真 GPU，854x480，8 samples）：双帧与复测前
+逐字节相同（welcome md5 7ed776fb…、car ea6c15b8…），
+无数值回归。welcome：mean (72.1,66.9,60.8) vs bob
+traced (70.4,71.4,60.1)，bright>128 10.89% vs
+14.95%、core>200 6.87% vs 4.69%、halo96-128 6.54%
+vs 6.19%、dark<32 27.62% vs 28.29%、max_lum 249.3
+vs 254.9；bloom present（bright_px 28919、halo_px
+64652、mean_added (0.05163,0.06750,0.06310)、
+max_added 1.4187）、reflect present（reflected_px
+39379、gain 0.75），均非零可见。car：mean
+(65.5,51.0,42.8) vs bob (63.6,50.8,40.3)，
+bright>128 12.08% vs 15.81%、core>200 2.43% vs
+2.63%、halo96-128 5.17% vs 7.91%、dark<32 50.73%
+vs 62.21%、max_lum 254.9 vs 255.0；bloom present
+（bright_px 74646、halo_px 47183、mean_added
+(0.04456,0.02691,0.01807)、max_added 3.4376）、
+reflect present（reflected_px 153958、gain 0.35）。
+CPU/GPU mirror 双场景 exact 100.00%、
+max_byte_diff 1、mean_abs 0.0000；selftests core161
+light46 deferred53 material84 probe86 volume166
+post171 shader69 全绿。缺陷不在数字在门：probe
+stats 原缺 core/halo/dark/max 口径（复测靠 build/
+scratch 脚本）、bloom/reflect present 只打印不断言
+（阶段静默死亡 probe 仍绿）——已修：frame_stats
+单源输出 bands 三处 stats 同口径、eevee bands
+非零可见断言、compose 双场景日志落
+build/eevee-compose-{welcome,car}.log 并断言
+bloom/planar present，负向探针（core=0、
+bloom present:false）均 exit 2 触发。残余同上节
+（welcome core 面积/mean G/bright 缺口、car dark
+与 halo 差、反射区 zone_lum welcome +8.6 / car
+-17.0），AgX/Filmic、GPU compositor glare/TAA、
+planar GPU capture/模糊、envAtlas 资产采样仍 loud
+blocked；eevee 帧只落 build/，不进 preview/台账，
+bob traced 唯一验收。
 
 ## blocked 残余（不注水）
 

@@ -344,7 +344,11 @@ let read_ppm path =
 
 (* mean_rgb, coverage proxy (lum > corner lum + 12),
    reflection-zone (bottom 38% rows) mean lum + bright
-   fraction (lum > 60). *)
+   fraction (lum > 60), plus display bands
+   (bright>128, core>200, halo 96..128, dark<32 as
+   fractions, max lum) -- the overshoot-convergence
+   caliber, single-sourced here so retests need no
+   build/ scratch stats script. *)
 let frame_stats w h rgb =
   let n = w * h in
   let lum i =
@@ -359,6 +363,9 @@ let frame_stats w h rgb =
   let zone_y = int_of_float (0.62 *. float_of_int h) in
   let zone_n = ref 0 and zone_sum = ref 0.0 in
   let zone_bright = ref 0 in
+  let bright128 = ref 0 and core200 = ref 0 in
+  let halo = ref 0 and dark32 = ref 0 in
+  let max_lum = ref 0.0 in
   for y = 0 to h - 1 do
     for x = 0 to w - 1 do
       let i = (y * w) + x in
@@ -368,6 +375,11 @@ let frame_stats w h rgb =
       done;
       let l = lum i in
       if l > corner +. 12.0 then incr covered;
+      if l > 128.0 then incr bright128;
+      if l > 200.0 then incr core200;
+      if l >= 96.0 && l <= 128.0 then incr halo;
+      if l < 32.0 then incr dark32;
+      if l > !max_lum then max_lum := l;
       if y >= zone_y then begin
         incr zone_n;
         zone_sum := !zone_sum +. l;
@@ -375,10 +387,60 @@ let frame_stats w h rgb =
       end
     done
   done;
+  let frac c = float_of_int c /. float_of_int n in
   ( Array.map (fun s -> s /. float_of_int n) sum,
-    float_of_int !covered /. float_of_int n,
+    frac !covered,
     !zone_sum /. float_of_int !zone_n,
-    float_of_int !zone_bright /. float_of_int !zone_n )
+    float_of_int !zone_bright /. float_of_int !zone_n,
+    (frac !bright128, frac !core200, frac !halo,
+     frac !dark32, !max_lum) )
+
+let band_line who (bright, core, halo, dark, max_lum) =
+  Printf.sprintf
+    "%s bands bright>128 %.2f%% core>200 %.2f%% \
+     halo96-128 %.2f%% dark<32 %.2f%% max_lum %.1f"
+    who (100.0 *. bright) (100.0 *. core) (100.0 *. halo)
+    (100.0 *. dark) max_lum
+
+(* Bright core / halo must stay visibly non-zero: a
+   convergence trim that kills bloom/reflect glow or
+   the bright core is a regression, not a pass. *)
+let assert_bands_visible scene (bright, core, halo, _, max_lum) =
+  if bright <= 0.0 || core <= 0.0 || halo <= 0.0
+     || max_lum <= 200.0
+  then
+    failwith
+      (Printf.sprintf
+         "%s eevee bands not visible: bright %.4f core \
+          %.4f halo %.4f max_lum %.1f"
+         scene bright core halo max_lum)
+
+let contains hay needle =
+  let hn = String.length hay and nn = String.length needle in
+  let rec go i =
+    i + nn <= hn
+    && (String.sub hay i nn = needle || go (i + 1))
+  in
+  nn = 0 || go 0
+
+(* Echo a compose run log and gate on the bloom /
+   planar-reflect stages reporting present (non-zero
+   bright_px/halo_px and reflected_px in the binary);
+   a silent stage death must fail the probe. *)
+let assert_compose_log scene path =
+  let ic = open_in_bin path in
+  let len = in_channel_length ic in
+  let data = Bytes.create len in
+  really_input ic data 0 len;
+  close_in ic;
+  let text = Bytes.to_string data in
+  print_string text;
+  flush stdout;
+  if not (contains text "(bloom present: true)") then
+    failwith (scene ^ " compose bloom stage not present");
+  if not (contains text "(planar layer present: true)")
+  then
+    failwith (scene ^ " compose reflect stage not present")
 
 let () =
   let welcome_dir = "examples/playcanvas_welcome" in
@@ -437,10 +499,13 @@ let () =
   done;
   let mae = Array.map (fun s -> s /. float_of_int n) mae in
   let rmse = sqrt (!mse /. float_of_int (n * 3)) in
-  let (bmean, bcov, bzone, bbright) = frame_stats 854 480 bob in
-  let (emean, ecov, ezone, ebright) =
+  let (bmean, bcov, bzone, bbright, bbands) =
+    frame_stats 854 480 bob
+  in
+  let (emean, ecov, ezone, ebright, ebands) =
     frame_stats 854 480 eevee
   in
+  assert_bands_visible "frame" ebands;
   let side = Bytes.create (854 * 2 * 480 * 3) in
   for y = 0 to 479 do
     Bytes.blit_string bob (y * 854 * 3) side
@@ -464,6 +529,8 @@ let () =
         "eevee mean_rgb=(%.1f,%.1f,%.1f) coverage_proxy=%.4f \
          reflection_zone_mean_lum=%.1f bright_frac=%.4f"
         emean.(0) emean.(1) emean.(2) ecov ezone ebright;
+      band_line "bob  " bbands;
+      band_line "eevee" ebands;
       Printf.sprintf
         "diff mae_rgb=(%.2f,%.2f,%.2f) rmse=%.2f \
          mean_delta=(%.1f,%.1f,%.1f) coverage_delta=%.4f \
@@ -613,10 +680,12 @@ let () =
         (List.map Filename.quote
            [ compose_bin; "examples/playcanvas_welcome";
              "build/eevee-compose"; samples; "0.0" ])
+    ^ " > build/eevee-compose-welcome.log 2>&1"
   in
   Printf.printf "+ %s\n%!" cmd;
   let code = Sys.command cmd in
   if code <> 0 then begin
+    ignore (Sys.command "cat build/eevee-compose-welcome.log");
     Printf.eprintf
       "eevee-compose probe FAILED: binary exit %d \
        (3 = no Vulkan ICD/device or missing GLB part, \
@@ -624,6 +693,8 @@ let () =
       code;
     exit code
   end;
+  assert_compose_log "welcome"
+    "build/eevee-compose-welcome.log";
   verify_ppm "build/eevee-compose.ppm" 854 480;
   verify_ppm "build/eevee-compose-cpu.ppm" 854 480;
   let eevee = read_ppm "build/eevee-compose.ppm" in
@@ -648,10 +719,13 @@ let () =
   done;
   let mae = Array.map (fun s -> s /. float_of_int n) mae in
   let rmse = sqrt (!mse /. float_of_int (n * 3)) in
-  let (bmean, bcov, bzone, bbright) = frame_stats 854 480 bob in
-  let (emean, ecov, ezone, ebright) =
+  let (bmean, bcov, bzone, bbright, bbands) =
+    frame_stats 854 480 bob
+  in
+  let (emean, ecov, ezone, ebright, ebands) =
     frame_stats 854 480 eevee
   in
+  assert_bands_visible "frame" ebands;
   let side = Bytes.create (854 * 2 * 480 * 3) in
   for y = 0 to 479 do
     Bytes.blit_string bob (y * 854 * 3) side
@@ -675,6 +749,8 @@ let () =
         "eevee mean_rgb=(%.1f,%.1f,%.1f) coverage_proxy=%.4f \
          reflection_zone_mean_lum=%.1f bright_frac=%.4f"
         emean.(0) emean.(1) emean.(2) ecov ezone ebright;
+      band_line "bob  " bbands;
+      band_line "eevee" ebands;
       Printf.sprintf
         "diff mae_rgb=(%.2f,%.2f,%.2f) rmse=%.2f \
          mean_delta=(%.1f,%.1f,%.1f) coverage_delta=%.4f \
@@ -728,10 +804,12 @@ let () =
         (List.map Filename.quote
            [ compose_bin; car_dir; "build/eevee-compose-car";
              samples; ev ])
+    ^ " > build/eevee-compose-car.log 2>&1"
   in
   Printf.printf "+ %s\n%!" cmd;
   let code = Sys.command cmd in
   if code <> 0 then begin
+    ignore (Sys.command "cat build/eevee-compose-car.log");
     Printf.eprintf
       "eevee-compose-car probe FAILED: binary exit %d \
        (3 = no Vulkan ICD/device or missing GLB part, \
@@ -739,6 +817,7 @@ let () =
       code;
     exit code
   end;
+  assert_compose_log "car" "build/eevee-compose-car.log";
   verify_ppm "build/eevee-compose-car.ppm" 854 480;
   verify_ppm "build/eevee-compose-car-cpu.ppm" 854 480;
   let eevee = read_ppm "build/eevee-compose-car.ppm" in
@@ -761,8 +840,13 @@ let () =
   done;
   let mae = Array.map (fun s -> s /. float_of_int n) mae in
   let rmse = sqrt (!mse /. float_of_int (n * 3)) in
-  let (bmean, bcov, bzone, bbright) = frame_stats 854 480 bob in
-  let (emean, ecov, ezone, ebright) = frame_stats 854 480 eevee in
+  let (bmean, bcov, bzone, bbright, bbands) =
+    frame_stats 854 480 bob
+  in
+  let (emean, ecov, ezone, ebright, ebands) =
+    frame_stats 854 480 eevee
+  in
+  assert_bands_visible "frame" ebands;
   let side = Bytes.create (854 * 2 * 480 * 3) in
   for y = 0 to 479 do
     Bytes.blit_string bob (y * 854 * 3) side (y * 854 * 2 * 3)
@@ -788,6 +872,8 @@ let () =
         "eevee mean_rgb=(%.1f,%.1f,%.1f) coverage_proxy=%.4f \
          reflection_zone_mean_lum=%.1f bright_frac=%.4f"
         emean.(0) emean.(1) emean.(2) ecov ezone ebright;
+      band_line "bob  " bbands;
+      band_line "eevee" ebands;
       Printf.sprintf
         "diff mae_rgb=(%.2f,%.2f,%.2f) rmse=%.2f \
          mean_delta=(%.1f,%.1f,%.1f) coverage_delta=%.4f \
