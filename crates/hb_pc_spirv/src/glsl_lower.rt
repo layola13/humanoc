@@ -13,10 +13,17 @@
 //     auto-location), attribute/varying legacy spellings,
 //     flat/smooth/noperspective/centroid/invariant, const
 //     globals with constant initializers
-//   void main() only; local declarations (const or not,
-//     comma declarators, nested blocks with scope), plain
-//     and compound assignment incl. swizzle/index lvalues,
-//     return, discard (fragment)
+//   user functions (glsl_func.rt): definitions +
+//     prototypes before/after main, overloads, in/out/
+//     inout parameters, return with/without value;
+//     recursion loud (GLSL forbids it)
+//   control flow (glsl_ctrl.rt): if/else, for, while,
+//     do-while, break, continue, discard; structured
+//     OpSelectionMerge/OpLoopMerge emission
+//   local declarations (const or not, comma declarators,
+//     nested blocks with scope), plain and compound
+//     assignment incl. swizzle/index/matrix-column
+//     lvalues, ++/--, assignment/comma expressions
 //   expressions: literals, identifiers, vector/scalar
 //     constructors, swizzle + index reads, unary - + ! ~,
 //     arithmetic + - * / %, comparisons, equality, logical
@@ -40,14 +47,18 @@
 // Blocked (registered in blocked.rt): buffer (SSBO)
 // blocks, shared globals, structs, local arrays,
 // sampler arrays/MS/1D/Rect/Buffer + storage images +
-// separate texture/sampler types, user functions and
-// non-texture builtin function calls (normalize, ...),
-// control flow (if/for/while/switch), ++/--, other
-// preprocessor directives, compute stage.
+// separate texture/sampler types, non-texture builtin
+// function calls (normalize, ...), switch, other
+// preprocessor directives, compute stage. &&/||/?:
+// branch for real when the skipped side can have side
+// effects (glsl_branch.rt); dead code after a terminator
+// in the same block is a loud error, not dropped.
 //
-// Locals are SSA values, not OpVariables: the subset has no
-// control flow and no address-taking, so rebinding on
-// assignment is exact, not an approximation. Interface
+// Mutable locals are Function OpVariables hoisted into
+// the entry block (builder splice), so branches/loops
+// merge through memory exactly; const locals/globals
+// stay SSA (const globals re-lowered at each function
+// entry). Interface
 // variables are real OpVariables; the entry point lists
 // only statically used globals (SPIR-V 1.0 rule). This is
 // still not a full GLSL compiler and Shader.ready in
@@ -61,7 +72,6 @@ use crate::glsl_lex::{lex, TokKind, Token};
 use crate::opcodes::{
     AddressingModel, BuiltIn, Capability, Decoration, ExecutionMode,
     ExecutionModel, MemoryModel, SourceLanguage, StorageClass,
-    FUNCTION_CONTROL_NONE,
 };
 
 pub use crate::glsl_type::{
@@ -92,8 +102,9 @@ pub struct Symbol {
     pub name: String,
     pub ty: GlslType,
     pub kind: SymKind,
-    // Local/Const: current SSA value id (0 = const global
-    // whose initializer is lowered at main entry).
+    // Local: Function OpVariable id (or out/inout
+    // parameter pointer). Const: SSA value id (0 = const
+    // global not yet lowered in this function).
     // Global/Builtin: OpVariable id.
     pub id: Id,
     pub writable: bool,
@@ -250,6 +261,14 @@ pub struct Lowerer {
     pub(crate) push_block_seen: bool,
     pub(crate) samplers: Vec<crate::glsl_sampler::SamplerSym>,
     pub(crate) auto_bindings: usize,
+    pub(crate) loose_blocks: usize,
+    pub(crate) funcs: Vec<crate::glsl_func::FuncSig>,
+    pub(crate) loops: Vec<crate::glsl_ctrl::LoopCtx>,
+    pub(crate) cur_ret: GlslType,
+    pub(crate) cur_func: i32,
+    pub(crate) in_const: bool,
+    pub(crate) main_id: Id,
+    pub(crate) call_edges: Vec<(usize, usize)>,
 }
 
 impl Lowerer {
@@ -565,7 +584,7 @@ impl Lowerer {
         let sym = self.syms[idx].clone();
         self.syms[idx].used = true;
         match sym.kind {
-            SymKind::Local | SymKind::Const => {
+            SymKind::Const => {
                 if sym.id == 0 {
                     return Err(self.err_at(
                         line,
@@ -579,7 +598,7 @@ impl Lowerer {
                 Ok(Value {
                     id: sym.id,
                     ty: sym.ty,
-                    is_const: sym.kind == SymKind::Const,
+                    is_const: true,
                 })
             }
             SymKind::UniformMember | SymKind::PushMember => {
@@ -616,13 +635,9 @@ impl Lowerer {
         }
         self.syms[idx].used = true;
         match sym.kind {
-            SymKind::Local => {
-                self.syms[idx].id = value.id;
-                Ok(())
-            }
-            SymKind::GlobalOut | SymKind::BuiltinOut => {
-                self.b.store(sym.id, value.id)
-            }
+            SymKind::Local
+            | SymKind::GlobalOut
+            | SymKind::BuiltinOut => self.b.store(sym.id, value.id),
             _ => Err(self.err_at(
                 line,
                 format!("assignment to read-only '{}'", sym.name).as_str(),
@@ -722,113 +737,82 @@ pub fn lower_glsl_subset(
         push_block_seen: false,
         samplers: Vec::new(),
         auto_bindings: 0,
+        loose_blocks: 0,
+        funcs: Vec::new(),
+        loops: Vec::new(),
+        cur_ret: GlslType::scalar(Base::Void),
+        cur_func: -1,
+        in_const: false,
+        main_id: 0,
+        call_edges: Vec::new(),
     };
     lw.b.capability(Capability::Shader)?;
     lw.b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450)?;
     lw.b.source(SourceLanguage::GLSL, 450)?;
-    // Top level: globals until void main().
-    loop {
-        if lw.peek().kind == TokKind::Eof {
-            return Err(lw.err_here("no void main() in GLSL source"));
-        }
-        if lw.at_ident("void")
-            && lw.peek_at(1).text.as_str() == "main"
-        {
-            break;
-        }
-        lw.parse_global()?;
+    // Top level: globals and user functions (prototype or
+    // definition) in source order; main is a void no-param
+    // function definition among them (glsl_func.rt). Loose
+    // uniforms finalize before each function definition.
+    while lw.peek().kind != TokKind::Eof {
+        lw.parse_toplevel()?;
     }
-    // Loose uniforms gather into the synthesized std140
-    // block before main's body loads any of them. The
-    // synthesized block is reported first in
-    // uniform_blocks (declaration order of its members).
-    let explicit_blocks =
-        std::mem::replace(&mut lw.uniform_blocks, Vec::new());
-    lw.finalize_loose_uniforms()?;
-    let mut blocks =
-        std::mem::replace(&mut lw.uniform_blocks, Vec::new());
-    let mut bi = 0usize;
-    while bi < explicit_blocks.len() {
-        blocks.push(explicit_blocks[bi].clone());
-        bi += 1;
+    if lw.main_id == 0 {
+        return Err(lw.err_here("no void main() in GLSL source"));
     }
-    lw.uniform_blocks = blocks;
-    lw.bump();
-    lw.bump();
-    lw.expect_sym("(")?;
-    if !lw.at_sym(")") {
-        return Err(lw.blocked_at(
-            lw.peek().line,
-            "main() parameters",
-        ));
+    let main = lw.main_id;
+    if !lw.loose.is_empty() {
+        lw.finalize_loose_uniforms()?;
     }
-    lw.bump();
-    lw.expect_sym("{")?;
-    let void_t = lw.b.type_void()?;
-    let fn_t = lw.b.type_function(void_t, &[])?;
-    let main = lw.b.alloc_id()?;
-    lw.b.name(main, "main")?;
-    lw.b.begin_function(main, void_t, FUNCTION_CONTROL_NONE, fn_t)?;
-    lw.b.label()?;
-    lw.scope = 1;
-    // Const globals: initializers lowered at main entry in
-    // declaration order (SSA; they may only reference
-    // constants and earlier const globals).
-    let body_pos = lw.pos;
-    let mut p = 0usize;
-    while p < lw.pending.len() {
-        let (name, ty, start, end, line) = {
-            let pc = &lw.pending[p];
-            (pc.name.clone(), pc.ty, pc.start, pc.end, pc.line)
-        };
-        lw.pos = start;
-        let init = lw.parse_expr()?;
-        if lw.pos != end {
-            return Err(lw.err_at(
-                line,
-                format!("malformed const initializer for '{}'", name)
-                    .as_str(),
-            ));
-        }
-        if !init.is_const {
-            return Err(lw.err_at(
-                line,
-                format!(
-                    "const global '{}' initializer is not constant",
-                    name
-                )
-                .as_str(),
-            ));
-        }
-        let value = lw.convert_implicit(init, ty, line)?;
-        let idx = match lw.lookup(name.as_str()) {
-            Some(idx) => idx,
-            None => {
-                return Err(lw.err_at(line, "const global vanished"));
+    // Synthesized loose-uniform blocks first in the report
+    // (declaration order within each class).
+    {
+        let all =
+            std::mem::replace(&mut lw.uniform_blocks, Vec::new());
+        let mut ordered: Vec<UniformBlockLayout> = Vec::new();
+        let mut pass = 0usize;
+        while pass < 2 {
+            let mut bi = 0usize;
+            while bi < all.len() {
+                let synth = starts_with(
+                    all[bi].name.as_str(),
+                    "pcLooseUniforms",
+                );
+                if (pass == 0) == synth {
+                    ordered.push(all[bi].clone());
+                }
+                bi += 1;
             }
-        };
-        lw.syms[idx].id = value.id;
-        p += 1;
-    }
-    lw.pos = body_pos;
-    while !lw.at_sym("}") {
-        if lw.peek().kind == TokKind::Eof {
-            return Err(lw.err_here("unterminated main() body"));
+            pass += 1;
         }
-        lw.parse_statement()?;
+        lw.uniform_blocks = ordered;
     }
-    lw.bump();
-    if lw.peek().kind != TokKind::Eof {
-        let tok = lw.peek();
-        return Err(lw.blocked_at(
-            tok.line,
-            "declarations after main()",
-        ));
+    // A prototype that was called but never defined would
+    // leave a reserved id; name it here instead of letting
+    // the builder finish() report a bare id.
+    let mut f = 0usize;
+    while f < lw.funcs.len() {
+        if !lw.funcs[f].defined {
+            let mut called = false;
+            let mut e = 0usize;
+            while e < lw.call_edges.len() {
+                if lw.call_edges[e].1 == f {
+                    called = true;
+                }
+                e += 1;
+            }
+            if called {
+                return Err(lw.err_at(
+                    lw.funcs[f].line,
+                    format!(
+                        "function '{}' is called but never defined",
+                        lw.funcs[f].name
+                    )
+                    .as_str(),
+                ));
+            }
+        }
+        f += 1;
     }
-    if !lw.terminated {
-        lw.b.return_void()?;
-    }
-    lw.b.end_function()?;
     // Entry point last (section-buffered builder): interface
     // lists only statically used globals, SPIR-V 1.0 rule.
     let mut interface: Vec<Id> = Vec::new();

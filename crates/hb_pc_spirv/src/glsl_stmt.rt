@@ -1,15 +1,21 @@
 // GLSL subset lowering: statements (split from
 // glsl_lower.rt for the 1000-line rule; same Lowerer).
-// Local declarations, blocks/scope, return/discard and
-// plain/compound assignment incl. swizzle/index lvalues.
+// Local declarations, blocks/scope, control-flow dispatch
+// (glsl_ctrl.rt), return/break/continue/discard and
+// expression statements (assignment, call, ++/--, comma).
 
 use crate::blocked::ShaderStage;
-use crate::error::{SpirvResult};
-use crate::glsl_lex::{TokKind, Token};
-use crate::glsl_lower::{blocked_type_name, type_of_name, GlslType, Lowerer, SymKind, Symbol, Value};
+use crate::error::SpirvResult;
+use crate::glsl_lex::TokKind;
+use crate::glsl_lower::{
+    blocked_type_name, type_of_name, Base, GlslType, Lowerer, SymKind,
+};
 
 impl Lowerer {
-    fn parse_local_decl(&mut self, is_const: bool) -> SpirvResult<()> {
+    pub(crate) fn parse_local_decl(
+        &mut self,
+        is_const: bool,
+    ) -> SpirvResult<()> {
         let ty = self.parse_type()?;
         loop {
             let name_tok = self.expect_name()?;
@@ -20,16 +26,38 @@ impl Lowerer {
                         .as_str(),
                 ));
             }
-            if self.at_sym("(") {
-                return Err(self.blocked_at(
-                    name_tok.line,
-                    format!("function declaration '{}'", name_tok.text)
-                        .as_str(),
-                ));
+            // Initializer: `= expr` or constructor `(expr)`.
+            let mut init = None;
+            if self.eat_sym("=") {
+                let saved = self.in_const;
+                if is_const {
+                    self.in_const = true;
+                }
+                let value = self.parse_assign_expr()?;
+                self.in_const = saved;
+                init = Some(value);
+            } else if self.at_sym("(") {
+                self.bump();
+                let saved = self.in_const;
+                if is_const {
+                    self.in_const = true;
+                }
+                let value = self.parse_assign_expr()?;
+                self.in_const = saved;
+                self.expect_sym(")")?;
+                init = Some(value);
             }
-            let value = if self.eat_sym("=") {
-                let init = self.parse_expr()?;
-                if is_const && !init.is_const {
+            if is_const {
+                let value = match init {
+                    Some(v) => v,
+                    None => {
+                        return Err(self.err_at(
+                            name_tok.line,
+                            "const declaration needs an initializer",
+                        ));
+                    }
+                };
+                if !value.is_const {
                     return Err(self.err_at(
                         name_tok.line,
                         format!(
@@ -39,36 +67,37 @@ impl Lowerer {
                         .as_str(),
                     ));
                 }
-                self.convert_implicit(init, ty, name_tok.line)?
+                let converted =
+                    self.convert_implicit(value, ty, name_tok.line)?;
+                self.declare_local(
+                    name_tok.text.as_str(),
+                    ty,
+                    SymKind::Const,
+                    converted.id,
+                    false,
+                )?;
             } else {
-                if is_const {
-                    return Err(self.err_at(
+                // Mutable local: Function variable hoisted
+                // to the entry block; initializer stores
+                // here (uninitialized reads are undefined
+                // in GLSL too).
+                let var = self.make_local_var(ty)?;
+                if let Some(value) = init {
+                    let converted = self.convert_implicit(
+                        value,
+                        ty,
                         name_tok.line,
-                        "const declaration needs an initializer",
-                    ));
+                    )?;
+                    self.b.store(var, converted.id)?;
                 }
-                // Uninitialized local: OpUndef. Reading it is
-                // undefined in GLSL too; assignment rebinds.
-                let ty_id = self.type_id(ty)?;
-                let id = self.b.undef(ty_id)?;
-                Value { id, ty, is_const: false }
-            };
-            self.declare(Symbol {
-                name: name_tok.text.clone(),
-                ty,
-                kind: if is_const {
-                    SymKind::Const
-                } else {
-                    SymKind::Local
-                },
-                id: value.id,
-                writable: !is_const,
-                scope: self.scope,
-                used: false,
-                location: -1,
-                member: -1,
-                block_var: 0,
-            })?;
+                self.declare_local(
+                    name_tok.text.as_str(),
+                    ty,
+                    SymKind::Local,
+                    var,
+                    true,
+                )?;
+            }
             if self.eat_sym(",") {
                 continue;
             }
@@ -80,7 +109,7 @@ impl Lowerer {
     pub(crate) fn parse_statement(&mut self) -> SpirvResult<()> {
         if self.terminated {
             return Err(self.err_here(
-                "statement after discard/return in the subset",
+                "statement after return/break/continue/discard in the same block (dead code is loud, not dropped)",
             ));
         }
         self.statements += 1;
@@ -91,7 +120,6 @@ impl Lowerer {
         if self.at_sym("{") {
             self.bump();
             self.scope += 1;
-            let snapshot = self.syms.len();
             while !self.at_sym("}") {
                 if self.peek().kind == TokKind::Eof {
                     return Err(self.err_here("unterminated block"));
@@ -99,30 +127,81 @@ impl Lowerer {
                 self.parse_statement()?;
             }
             self.bump();
+            self.retain_scope(self.scope - 1);
             self.scope -= 1;
-            while self.syms.len() > snapshot {
-                self.syms.pop();
-            }
             return Ok(());
         }
         if tok.kind == TokKind::Ident {
             match tok.text.as_str() {
-                "if" | "for" | "while" | "do" | "switch" => {
+                "if" => return self.parse_if(),
+                "for" => return self.parse_for(),
+                "while" => return self.parse_while(),
+                "do" => return self.parse_do(),
+                "switch" => {
                     return Err(self.blocked_at(
                         tok.line,
-                        format!("control flow '{}'", tok.text).as_str(),
+                        "control flow 'switch'",
                     ));
+                }
+                "else" => {
+                    return Err(self.err_at(
+                        tok.line,
+                        "'else' without a matching 'if'",
+                    ));
+                }
+                "break" | "continue" => {
+                    let is_break = tok.text.as_str() == "break";
+                    self.bump();
+                    self.expect_sym(";")?;
+                    if self.loops.is_empty() {
+                        return Err(self.err_at(
+                            tok.line,
+                            format!("'{}' outside a loop", tok.text)
+                                .as_str(),
+                        ));
+                    }
+                    let ctx = self.loops[self.loops.len() - 1];
+                    let target = if is_break {
+                        ctx.break_label
+                    } else {
+                        ctx.continue_label
+                    };
+                    self.b.branch(target)?;
+                    self.terminated = true;
+                    return Ok(());
                 }
                 "return" => {
                     self.bump();
-                    if !self.at_sym(";") {
-                        return Err(self.blocked_at(
+                    let void_ret =
+                        self.cur_ret == GlslType::scalar(Base::Void);
+                    if self.eat_sym(";") {
+                        if !void_ret {
+                            return Err(self.err_at(
+                                tok.line,
+                                format!(
+                                    "return without a value from a {} function",
+                                    self.cur_ret.name()
+                                )
+                                .as_str(),
+                            ));
+                        }
+                        self.b.return_void()?;
+                    } else {
+                        if void_ret {
+                            return Err(self.err_at(
+                                tok.line,
+                                "return with a value from a void function",
+                            ));
+                        }
+                        let value = self.parse_assign_expr()?;
+                        self.expect_sym(";")?;
+                        let converted = self.convert_implicit(
+                            value,
+                            self.cur_ret,
                             tok.line,
-                            "return with a value from void main()",
-                        ));
+                        )?;
+                        self.b.return_value(converted.id)?;
                     }
-                    self.bump();
-                    self.b.return_void()?;
                     self.terminated = true;
                     return Ok(());
                 }
@@ -149,268 +228,18 @@ impl Lowerer {
                 }
                 _ => {}
             }
-            if type_of_name(tok.text.as_str()).is_some()
-                || blocked_type_name(tok.text.as_str())
+            // Declaration: type name ... (a type followed by
+            // '(' is a constructor expression statement).
+            if (type_of_name(tok.text.as_str()).is_some()
+                || blocked_type_name(tok.text.as_str()))
+                && self.peek_at(1).kind == TokKind::Ident
             {
                 return self.parse_local_decl(false);
             }
-            // Assignment or call statement.
-            let name_tok = self.bump();
-            if self.at_sym("(") {
-                return Err(self.blocked_at(
-                    name_tok.line,
-                    format!("function call '{}()'", name_tok.text)
-                        .as_str(),
-                ));
-            }
-            if self.at_sym("++") || self.at_sym("--") {
-                return Err(self.blocked_at(
-                    name_tok.line,
-                    "increment/decrement operator",
-                ));
-            }
-            return self.parse_assignment(name_tok);
         }
-        if self.at_sym("++") || self.at_sym("--") {
-            return Err(self.blocked_at(tok.line, "increment/decrement"));
-        }
-        Err(self.err_at(
-            tok.line,
-            format!("expected a statement, got '{}'", tok.text).as_str(),
-        ))
-    }
-
-    // Assignment target path: name [.member] then up to two
-    // partial segments: .swizzle, [index], [index].swizzle
-    // or [index][index] (matrix column, then component).
-    fn parse_assignment(&mut self, name_tok: Token) -> SpirvResult<()> {
-        let idx = self.resolve(name_tok.text.as_str(), name_tok.line)?;
-        let idx = self.resolve_block_member(idx, name_tok.line)?;
-        // Segments in order; each is (swizzle, index).
-        let mut segments: Vec<(Vec<u32>, Option<Value>)> = Vec::new();
-        let mut part_ty = self.syms[idx].ty;
-        loop {
-            if segments.len() >= 2 {
-                break;
-            }
-            if self.at_sym(".") {
-                if part_ty.is_matrix() || part_ty.is_array() {
-                    return Err(self.err_at(
-                        name_tok.line,
-                        format!(
-                            "swizzle assignment on {}",
-                            part_ty.name()
-                        )
-                        .as_str(),
-                    ));
-                }
-                self.bump();
-                let sw = self.expect_name()?;
-                let comps = self.parse_swizzle(
-                    sw.text.as_str(),
-                    part_ty,
-                    sw.line,
-                )?;
-                part_ty = GlslType::vec(
-                    part_ty.base,
-                    comps.len() as u32,
-                );
-                segments.push((comps, None));
-            } else if self.at_sym("[") {
-                self.bump();
-                let index = self.parse_expr()?;
-                self.expect_sym("]")?;
-                part_ty = if part_ty.is_matrix() {
-                    part_ty.column()
-                } else if part_ty.is_array() {
-                    part_ty.elem()
-                } else if part_ty.comps > 1 {
-                    GlslType::scalar(part_ty.base)
-                } else {
-                    return Err(self.err_at(
-                        name_tok.line,
-                        format!(
-                            "index assignment on scalar {}",
-                            part_ty.name()
-                        )
-                        .as_str(),
-                    ));
-                };
-                segments.push((Vec::new(), Some(index)));
-            } else {
-                break;
-            }
-        }
-        let op_tok = self.bump();
-        let compound = match op_tok.text.as_str() {
-            "=" => "",
-            "+=" => "+",
-            "-=" => "-",
-            "*=" => "*",
-            "/=" => "/",
-            "%=" => "%",
-            "&=" => "&",
-            "|=" => "|",
-            "^=" => "^",
-            "<<=" => "<<",
-            ">>=" => ">>",
-            _ => {
-                return Err(self.err_at(
-                    op_tok.line,
-                    format!(
-                        "expected assignment operator, got '{}'",
-                        op_tok.text
-                    )
-                    .as_str(),
-                ));
-            }
-        };
-        let rhs = self.parse_expr()?;
-        self.expect_sym(";")?;
-        if !self.syms[idx].writable {
-            return Err(self.err_at(
-                op_tok.line,
-                format!(
-                    "assignment to read-only '{}'",
-                    self.syms[idx].name
-                )
-                .as_str(),
-            ));
-        }
-        let sym_ty = self.syms[idx].ty;
-        if segments.is_empty() {
-            let value = if compound.is_empty() {
-                self.convert_implicit(rhs, sym_ty, op_tok.line)?
-            } else {
-                let current = self.load_symbol(idx, op_tok.line)?;
-                let combined =
-                    self.binary_op(compound, current, rhs, op_tok.line)?;
-                self.convert_implicit(combined, sym_ty, op_tok.line)?
-            };
-            return self.store_symbol(idx, value, op_tok.line);
-        }
-        // Partial assignment: load whole, read old part,
-        // splice the new part back segment by segment.
-        let current = self.load_symbol(idx, op_tok.line)?;
-        let mut old_part = current;
-        let mut s = 0usize;
-        while s < segments.len() {
-            let (swizzle, index) = &segments[s];
-            old_part = if !swizzle.is_empty() {
-                self.swizzle_read(old_part, &swizzle[..])?
-            } else if let Some(index) = index {
-                self.index_read(old_part, *index, op_tok.line)?
-            } else {
-                old_part
-            };
-            s += 1;
-        }
-        let part = if compound.is_empty() {
-            self.convert_implicit(rhs, part_ty, op_tok.line)?
-        } else {
-            let combined =
-                self.binary_op(compound, old_part, rhs, op_tok.line)?;
-            self.convert_implicit(combined, part_ty, op_tok.line)?
-        };
-        // Splice from the innermost segment outwards: first
-        // rebuild each intermediate whole value.
-        let mut wholes: Vec<Value> = vec![current];
-        let mut s = 0usize;
-        while s + 1 < segments.len() {
-            let (swizzle, index) = &segments[s];
-            let next = if !swizzle.is_empty() {
-                self.swizzle_read(wholes[s], &swizzle[..])?
-            } else if let Some(index) = index {
-                self.index_read(wholes[s], *index, op_tok.line)?
-            } else {
-                wholes[s]
-            };
-            wholes.push(next);
-            s += 1;
-        }
-        let mut value = part;
-        let mut s = segments.len();
-        while s > 0 {
-            s -= 1;
-            let (swizzle, index) = &segments[s];
-            let whole = wholes[s];
-            value = if !swizzle.is_empty() {
-                self.splice_swizzle(
-                    whole,
-                    &swizzle[..],
-                    value,
-                    op_tok.line,
-                )?
-            } else if let Some(index) = index {
-                self.splice_index(whole, *index, value, op_tok.line)?
-            } else {
-                value
-            };
-        }
-        self.store_symbol(idx, value, op_tok.line)
-    }
-
-    fn splice_swizzle(
-        &mut self,
-        whole: Value,
-        swizzle: &[u32],
-        part: Value,
-        line: usize,
-    ) -> SpirvResult<Value> {
-        let mut seen: Vec<u32> = Vec::new();
-        let mut i = 0usize;
-        while i < swizzle.len() {
-            let mut j = 0usize;
-            while j < seen.len() {
-                if seen[j] == swizzle[i] {
-                    return Err(self.err_at(
-                        line,
-                        "duplicate component in swizzle assignment",
-                    ));
-                }
-                j += 1;
-            }
-            seen.push(swizzle[i]);
-            i += 1;
-        }
-        let mut out = whole;
-        let whole_ty_id = self.type_id(whole.ty)?;
-        let mut k = 0usize;
-        while k < swizzle.len() {
-            let comp = self.extract_comp(part, k as u32)?;
-            let id = self.b.emit(
-                crate::opcodes::Opcode::CompositeInsert,
-                Some(whole_ty_id),
-                &[comp.id, out.id, swizzle[k]],
-            )?;
-            out = Value { id, ty: whole.ty, is_const: false };
-            k += 1;
-        }
-        Ok(out)
-    }
-
-    fn splice_index(
-        &mut self,
-        whole: Value,
-        index: Value,
-        part: Value,
-        line: usize,
-    ) -> SpirvResult<Value> {
-        if whole.ty.is_matrix() {
-            return self.splice_column(whole, index, part, line);
-        }
-        if whole.ty.is_array() {
-            return Err(self.blocked_at(
-                line,
-                "array element assignment (local arrays do not lower)",
-            ));
-        }
-        let whole_ty_id = self.type_id(whole.ty)?;
-        let id = self.b.emit(
-            crate::opcodes::Opcode::VectorInsertDynamic,
-            Some(whole_ty_id),
-            &[part.id, whole.id, index.id],
-        )?;
-        Ok(Value { id, ty: whole.ty, is_const: false })
+        // Expression statement: assignment, call, ++/--,
+        // comma list; the value is discarded.
+        self.parse_comma_expr()?;
+        self.expect_sym(";")
     }
 }

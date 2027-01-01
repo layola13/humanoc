@@ -427,8 +427,17 @@ let () =
           work_dir ^ "/tex.frag.spv"; "4" ]
   in
   if code <> 0 then exit code;
+  (* Ctrl pair: user functions + control flow, no
+     descriptors, plain layout. *)
+  print_endline "lowered ctrl pair (user functions + control flow) through SwiftShader:";
+  let code =
+    run [ harness; work_dir ^ "/ctrl.vert.spv";
+          work_dir ^ "/ctrl.frag.spv" ]
+  in
+  if code <> 0 then exit code;
   print_endline
     "probe ok: hb_pc_spirv selftest + SwiftShader module/pipeline load \
      (emitter proof pair + GLSL-subset-lowered pair + lit \
      uniform-block/matrix pair + textured sampler pair \
-     with descriptor layouts) + corrupted-module rejection"
+     with descriptor layouts + ctrl function/control-flow \
+     pair) + corrupted-module rejection"

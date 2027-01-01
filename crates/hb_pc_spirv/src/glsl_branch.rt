@@ -1,0 +1,182 @@
+// GLSL subset lowering: branching short-circuit
+// &&/||/?: (split from glsl_ctrl.rt for the 1000-line
+// rule; same Lowerer). Only taken when the skipped
+// side can have side effects; pure operands stay
+// eager in glsl_expr/glsl_convert.
+
+use crate::error::SpirvResult;
+use crate::glsl_lower::{Base, GlslType, Lowerer, Value};
+
+// Trial-parse snapshot for the branching ternary: arm
+// types (hence the promoted result type and temp
+// variable) are known only after both arms, but the
+// branch must be emitted before either arm. Parse each
+// arm once for its type under a snapshot, restore, then
+// parse for real inside the selection construct.
+#[derive(Drop)]
+struct Snapshot {
+    b: crate::builder::ModuleBuilder,
+    syms: Vec<crate::glsl_lower::Symbol>,
+    funcs: Vec<crate::glsl_func::FuncSig>,
+    call_edges: Vec<(usize, usize)>,
+    pos: usize,
+    terminated: bool,
+    statements: usize,
+    scope: usize,
+    frag_depth_used: bool,
+    auto_locations: usize,
+    used_loc_in: Vec<u32>,
+    used_loc_out: Vec<u32>,
+}
+
+impl Lowerer {
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            b: self.b.clone(),
+            syms: self.syms.clone(),
+            funcs: self.funcs.clone(),
+            call_edges: self.call_edges.clone(),
+            pos: self.pos,
+            terminated: self.terminated,
+            statements: self.statements,
+            scope: self.scope,
+            frag_depth_used: self.frag_depth_used,
+            auto_locations: self.auto_locations,
+            used_loc_in: self.used_loc_in.clone(),
+            used_loc_out: self.used_loc_out.clone(),
+        }
+    }
+
+    fn restore(&mut self, snap: Snapshot) {
+        self.b = snap.b;
+        self.syms = snap.syms;
+        self.funcs = snap.funcs;
+        self.call_edges = snap.call_edges;
+        self.pos = snap.pos;
+        self.terminated = snap.terminated;
+        self.statements = snap.statements;
+        self.scope = snap.scope;
+        self.frag_depth_used = snap.frag_depth_used;
+        self.auto_locations = snap.auto_locations;
+        self.used_loc_in = snap.used_loc_in;
+        self.used_loc_out = snap.used_loc_out;
+    }
+
+    // Branching &&/||: RHS parsed (and emitted) only in
+    // the arm where it runs. `prec` is the operator
+    // precedence, so the RHS parse stops exactly where
+    // the eager parse would.
+    pub(crate) fn parse_logical_branch(
+        &mut self,
+        op: &str,
+        left: Value,
+        prec: i32,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        let bool_ty = GlslType::scalar(Base::Bool);
+        if left.ty != bool_ty {
+            return Err(self.err_at(
+                line,
+                "logical operator needs scalar bool operands",
+            ));
+        }
+        let temp = self.make_local_var(bool_ty)?;
+        self.b.store(temp, left.id)?;
+        let merge = self.b.reserve_label()?;
+        let rhs_label = self.b.reserve_label()?;
+        self.b.selection_merge(merge, 0)?;
+        if op == "&&" {
+            self.b.branch_conditional(left.id, rhs_label, merge)?;
+        } else {
+            self.b.branch_conditional(left.id, merge, rhs_label)?;
+        }
+        self.b.label_at(rhs_label)?;
+        self.terminated = false;
+        let right = self.parse_binary(prec + 1)?;
+        if right.ty != bool_ty {
+            return Err(self.err_at(
+                line,
+                "logical operator needs scalar bool operands",
+            ));
+        }
+        self.b.store(temp, right.id)?;
+        self.b.branch(merge)?;
+        self.b.label_at(merge)?;
+        self.terminated = false;
+        let ty_id = self.type_id(bool_ty)?;
+        let id = self.b.load(ty_id, temp)?;
+        Ok(Value { id, ty: bool_ty, is_const: false })
+    }
+
+    // Branching ?: (the '?' is already consumed).
+    pub(crate) fn parse_ternary_branch(
+        &mut self,
+        cond: Value,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        // Trial-parse both arms for their types.
+        let snap = self.snapshot();
+        let then_ty = self.parse_comma_expr()?.ty;
+        self.expect_sym(":")?;
+        let else_ty = self.parse_assign_expr()?.ty;
+        self.restore(snap);
+        let void_ty = GlslType::scalar(Base::Void);
+        let is_void = then_ty == void_ty && else_ty == void_ty;
+        if (then_ty == void_ty) != (else_ty == void_ty) {
+            return Err(self.err_at(
+                line,
+                "ternary arms: one void, one value",
+            ));
+        }
+        let ty = if is_void {
+            void_ty
+        } else {
+            self.promote_pair(
+                Value { id: 0, ty: then_ty, is_const: false },
+                Value { id: 0, ty: else_ty, is_const: false },
+                line,
+            )?
+        };
+        let temp = if is_void {
+            0
+        } else {
+            self.make_local_var(ty)?
+        };
+        let merge = self.b.reserve_label()?;
+        let then_label = self.b.reserve_label()?;
+        let else_label = self.b.reserve_label()?;
+        self.b.selection_merge(merge, 0)?;
+        self.b
+            .branch_conditional(cond.id, then_label, else_label)?;
+        self.b.label_at(then_label)?;
+        self.terminated = false;
+        let then_value = self.parse_comma_expr()?;
+        self.expect_sym(":")?;
+        if !is_void {
+            let converted =
+                self.convert_implicit(then_value, ty, line)?;
+            self.b.store(temp, converted.id)?;
+        }
+        self.b.branch(merge)?;
+        self.b.label_at(else_label)?;
+        self.terminated = false;
+        let else_value = self.parse_assign_expr()?;
+        if !is_void {
+            let converted =
+                self.convert_implicit(else_value, ty, line)?;
+            self.b.store(temp, converted.id)?;
+        }
+        self.b.branch(merge)?;
+        self.b.label_at(merge)?;
+        self.terminated = false;
+        if is_void {
+            // Void ternary as a statement; id 0 flows only
+            // into loud type errors if used as a value.
+            return Ok(Value { id: 0, ty: void_ty, is_const: false });
+        }
+        let ty_id = self.type_id(ty)?;
+        let id = self.b.load(ty_id, temp)?;
+        Ok(Value { id, ty, is_const: false })
+    }
+
+}

@@ -1,0 +1,887 @@
+// GLSL subset lowering: user functions (split from
+// glsl_lower.rt for the 1000-line rule; same Lowerer).
+// Definitions and prototypes at top level, before or
+// after main; overloads by parameter types with implicit
+// conversion scoring for `in` parameters (out/inout must
+// match exactly and take an lvalue). SPIR-V shape:
+// `in` = value parameter copied into a local variable,
+// `out`/`inout` = Function pointer parameter (plain
+// local lvalues pass their variable pointer directly;
+// swizzle/index/global lvalues go through a temp with
+// copy-in for inout and copy-out after the call, so
+// aliasing two out parameters to one local is the one
+// registered semantic residual). Recursion (direct or
+// mutual, via prototypes) is a loud error: GLSL forbids
+// it. A called-but-never-defined prototype is loud by
+// name; an uncalled prototype emits nothing.
+
+use crate::builder::Id;
+use crate::error::{str_of, SpirvResult};
+use crate::glsl_ctrl::Lvalue;
+use crate::glsl_lex::{TokKind, Token};
+use crate::glsl_lower::{
+    blocked_type_name, type_of_name, Base, GlslType, Lowerer, SymKind,
+    Symbol, Value,
+};
+use crate::opcodes::{StorageClass, FUNCTION_CONTROL_NONE};
+
+// User-function registry: prototypes reserve the SPIR-V
+// function id on first call so calls before the
+// definition lower; overloads share a name and differ
+// by parameter types.
+#[derive(Drop, Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ParamMode {
+    In,
+    Out,
+    Inout,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub(crate) struct Param {
+    pub(crate) name: String,
+    pub(crate) ty: GlslType,
+    pub(crate) mode: ParamMode,
+    pub(crate) is_const: bool,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub(crate) struct FuncSig {
+    pub(crate) name: String,
+    pub(crate) ret: GlslType,
+    pub(crate) params: Vec<Param>,
+    pub(crate) id: Id,
+    pub(crate) defined: bool,
+    pub(crate) line: usize,
+}
+
+fn is_precision(text: &str) -> bool {
+    text == "highp" || text == "mediump" || text == "lowp"
+}
+
+fn implicit_ok(from: GlslType, to: GlslType) -> bool {
+    from.cols == 1
+        && to.cols == 1
+        && from.array_len == 0
+        && to.array_len == 0
+        && from.comps == to.comps
+        && (from.base == to.base
+            || (from.base == Base::Int && to.base == Base::Float)
+            || (from.base == Base::UInt && to.base == Base::Float)
+            || (from.base == Base::Int && to.base == Base::UInt))
+}
+
+#[derive(Drop)]
+struct Arg {
+    value: Option<Value>,
+    lvalue: Option<Lvalue>,
+    ty: GlslType,
+}
+
+impl Lowerer {
+    pub(crate) fn parse_toplevel(&mut self) -> SpirvResult<()> {
+        if self.at_function_decl() {
+            self.parse_function()
+        } else {
+            self.parse_global()
+        }
+    }
+
+    // [precision] (void|type) name '(' ( ')' | param-start )
+    // -- distinguishes a function from a global with a
+    // constructor initializer `float x(1.0);`.
+    pub(crate) fn at_function_decl(&self) -> bool {
+        let mut i = 0usize;
+        while is_precision(self.peek_at(i).text.as_str()) {
+            i += 1;
+        }
+        let ret = self.peek_at(i);
+        if ret.kind != TokKind::Ident
+            || (ret.text.as_str() != "void"
+                && type_of_name(ret.text.as_str()).is_none()
+                && !blocked_type_name(ret.text.as_str()))
+        {
+            return false;
+        }
+        if self.peek_at(i + 1).kind != TokKind::Ident {
+            return false;
+        }
+        if self.peek_at(i + 2).text.as_str() != "(" {
+            return false;
+        }
+        let first = self.peek_at(i + 3);
+        if first.text.as_str() == ")" {
+            return true;
+        }
+        if first.kind != TokKind::Ident {
+            return false;
+        }
+        let text = first.text.as_str();
+        text == "void"
+            || text == "const"
+            || text == "in"
+            || text == "out"
+            || text == "inout"
+            || is_precision(text)
+            || type_of_name(text).is_some()
+            || blocked_type_name(text)
+    }
+
+    fn parse_param(&mut self) -> SpirvResult<Param> {
+        let mut mode = ParamMode::In;
+        let mut is_const = false;
+        loop {
+            let tok = self.peek();
+            if tok.kind != TokKind::Ident {
+                break;
+            }
+            match tok.text.as_str() {
+                "const" => {
+                    is_const = true;
+                    self.bump();
+                }
+                "in" => {
+                    mode = ParamMode::In;
+                    self.bump();
+                }
+                "out" => {
+                    mode = ParamMode::Out;
+                    self.bump();
+                }
+                "inout" => {
+                    mode = ParamMode::Inout;
+                    self.bump();
+                }
+                _ if is_precision(tok.text.as_str()) => {
+                    self.bump();
+                }
+                "layout" => {
+                    return Err(self.blocked_at(
+                        tok.line,
+                        "layout qualifier on a function parameter",
+                    ));
+                }
+                _ => break,
+            }
+        }
+        let ty = self.parse_type()?;
+        let mut name = String::new();
+        if self.peek().kind == TokKind::Ident {
+            name = self.bump().text;
+        }
+        if self.at_sym("[") {
+            return Err(self.blocked_at(
+                self.peek().line,
+                format!("array parameter '{}'", name).as_str(),
+            ));
+        }
+        if self.at_sym("=") {
+            return Err(self.err_here(
+                "default parameter values are not GLSL",
+            ));
+        }
+        if is_const && mode != ParamMode::In {
+            return Err(self.err_here(
+                "const qualifier on an out/inout parameter",
+            ));
+        }
+        Ok(Param { name, ty, mode, is_const })
+    }
+
+    fn parse_params(&mut self) -> SpirvResult<Vec<Param>> {
+        self.expect_sym("(")?;
+        let mut params: Vec<Param> = Vec::new();
+        if self.eat_sym(")") {
+            return Ok(params);
+        }
+        if self.at_ident("void") && self.peek_at(1).text.as_str() == ")"
+        {
+            self.bump();
+            self.bump();
+            return Ok(params);
+        }
+        loop {
+            params.push(self.parse_param()?);
+            if self.eat_sym(",") {
+                continue;
+            }
+            break;
+        }
+        self.expect_sym(")")?;
+        Ok(params)
+    }
+
+    fn same_signature(a: &FuncSig, b: &FuncSig) -> bool {
+        if a.name.as_str() != b.name.as_str()
+            || a.params.len() != b.params.len()
+        {
+            return false;
+        }
+        let mut i = 0usize;
+        while i < a.params.len() {
+            if a.params[i].ty != b.params[i].ty {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    // Register a prototype/definition signature; returns
+    // the registry index. Modes must agree with an earlier
+    // declaration of the same signature (mode-only
+    // overloads are a loud error, registered residual).
+    fn register_function(
+        &mut self,
+        sig: FuncSig,
+        is_definition: bool,
+    ) -> SpirvResult<usize> {
+        let mut i = 0usize;
+        while i < self.funcs.len() {
+            if Self::same_signature(&self.funcs[i], &sig) {
+                if self.funcs[i].ret != sig.ret {
+                    return Err(self.err_at(
+                        sig.line,
+                        format!(
+                            "function '{}' redeclared with a different return type",
+                            sig.name
+                        )
+                        .as_str(),
+                    ));
+                }
+                let mut p = 0usize;
+                while p < sig.params.len() {
+                    if self.funcs[i].params[p].mode
+                        != sig.params[p].mode
+                    {
+                        return Err(self.err_at(
+                            sig.line,
+                            format!(
+                                "function '{}' redeclared with different parameter qualifiers (mode-only overloads unsupported)",
+                                sig.name
+                            )
+                            .as_str(),
+                        ));
+                    }
+                    p += 1;
+                }
+                if is_definition && self.funcs[i].defined {
+                    return Err(self.err_at(
+                        sig.line,
+                        format!(
+                            "duplicate definition of function '{}'",
+                            sig.name
+                        )
+                        .as_str(),
+                    ));
+                }
+                // Definition parameter names win (prototype
+                // names may be absent).
+                if is_definition {
+                    self.funcs[i].params = sig.params.clone();
+                }
+                return Ok(i);
+            }
+            i += 1;
+        }
+        // Name must not collide with a global variable.
+        if let Some(idx) = self.lookup(sig.name.as_str()) {
+            if self.syms[idx].scope == 0 {
+                return Err(self.err_at(
+                    sig.line,
+                    format!(
+                        "function '{}' collides with a global variable",
+                        sig.name
+                    )
+                    .as_str(),
+                ));
+            }
+        }
+        self.funcs.push(sig);
+        Ok(self.funcs.len() - 1)
+    }
+
+    fn ensure_func_id(&mut self, idx: usize) -> SpirvResult<crate::builder::Id> {
+        if self.funcs[idx].id == 0 {
+            let id = self.b.alloc_id()?;
+            let name = self.funcs[idx].name.clone();
+            self.b.name(id, name.as_str())?;
+            self.funcs[idx].id = id;
+        }
+        Ok(self.funcs[idx].id)
+    }
+
+    pub(crate) fn parse_function(&mut self) -> SpirvResult<()> {
+        while is_precision(self.peek().text.as_str()) {
+            self.bump();
+        }
+        let ret = if self.at_ident("void") {
+            self.bump();
+            GlslType::scalar(Base::Void)
+        } else {
+            self.parse_type()?
+        };
+        let name_tok = self.expect_name()?;
+        let params = self.parse_params()?;
+        if self.at_sym("[") {
+            return Err(self.blocked_at(
+                name_tok.line,
+                format!("array return type of '{}'", name_tok.text)
+                    .as_str(),
+            ));
+        }
+        if crate::glsl_texture::is_texture_builtin(
+            name_tok.text.as_str(),
+        ) {
+            return Err(self.err_at(
+                name_tok.line,
+                format!(
+                    "function name '{}' is a reserved texture builtin",
+                    name_tok.text
+                )
+                .as_str(),
+            ));
+        }
+        let is_main = name_tok.text.as_str() == "main";
+        if is_main
+            && (ret != GlslType::scalar(Base::Void) || !params.is_empty())
+        {
+            return Err(self.err_at(
+                name_tok.line,
+                "main must be void main() with no parameters",
+            ));
+        }
+        let sig = FuncSig {
+            name: name_tok.text.clone(),
+            ret,
+            params,
+            id: 0,
+            defined: false,
+            line: name_tok.line,
+        };
+        if self.eat_sym(";") {
+            if is_main {
+                return Err(self.err_at(
+                    name_tok.line,
+                    "main prototype without a definition",
+                ));
+            }
+            self.register_function(sig, false)?;
+            return Ok(());
+        }
+        if !self.at_sym("{") {
+            let tok = self.peek();
+            return Err(self.err_at(
+                tok.line,
+                format!(
+                    "expected ';' or '{{' after function '{}' declaration, got '{}'",
+                    name_tok.text, tok.text
+                )
+                .as_str(),
+            ));
+        }
+        let idx = self.register_function(sig, true)?;
+        self.define_function(idx, name_tok.line)?;
+        if is_main {
+            self.main_id = self.funcs[idx].id;
+        }
+        Ok(())
+    }
+
+    fn define_function(
+        &mut self,
+        idx: usize,
+        line: usize,
+    ) -> SpirvResult<()> {
+        // Loose uniforms declared so far gather into the
+        // synthesized std140 block before any body can load
+        // them; loose uniforms declared after a function
+        // form a further synthesized block at the next
+        // definition (auto binding, reported in
+        // uniform_blocks), never a dangling member.
+        if !self.loose.is_empty() {
+            self.finalize_loose_uniforms()?;
+            self.loose_binding = -1;
+            self.loose_set = -1;
+        }
+        let sig = self.funcs[idx].clone();
+        let func_id = self.ensure_func_id(idx)?;
+        let ret_id = self.type_id(sig.ret)?;
+        let mut param_type_ids: Vec<crate::builder::Id> = Vec::new();
+        let mut p = 0usize;
+        while p < sig.params.len() {
+            let param = &sig.params[p];
+            let ty_id = self.type_id(param.ty)?;
+            let param_ty_id = if param.mode == ParamMode::In {
+                ty_id
+            } else {
+                self.b.type_pointer(StorageClass::Function, ty_id)?
+            };
+            param_type_ids.push(param_ty_id);
+            p += 1;
+        }
+        let fn_ty = self.b.type_function(ret_id, &param_type_ids[..])?;
+        self.b.begin_function(
+            func_id,
+            ret_id,
+            FUNCTION_CONTROL_NONE,
+            fn_ty,
+        )?;
+        let mut param_ids: Vec<crate::builder::Id> = Vec::new();
+        let mut q = 0usize;
+        while q < param_type_ids.len() {
+            param_ids.push(self.b.function_parameter(param_type_ids[q])?);
+            q += 1;
+        }
+        self.b.label()?;
+        self.scope = 1;
+        self.cur_ret = sig.ret;
+        self.cur_func = idx as i32;
+        self.terminated = false;
+        self.in_const = false;
+        // Parameters as locals: `in` copies into a variable,
+        // out/inout alias the pointer parameter.
+        let mut r = 0usize;
+        while r < sig.params.len() {
+            let param = sig.params[r].clone();
+            if !param.name.is_empty() {
+                if param.mode == ParamMode::In {
+                    let var = self.make_local_var(param.ty)?;
+                    self.b.store(var, param_ids[r])?;
+                    self.declare_local(
+                        param.name.as_str(),
+                        param.ty,
+                        SymKind::Local,
+                        var,
+                        !param.is_const,
+                    )?;
+                } else {
+                    self.declare_local(
+                        param.name.as_str(),
+                        param.ty,
+                        SymKind::Local,
+                        param_ids[r],
+                        true,
+                    )?;
+                }
+            }
+            r += 1;
+        }
+        self.lower_pending_consts()?;
+        self.expect_sym("{")?;
+        while !self.at_sym("}") {
+            if self.peek().kind == TokKind::Eof {
+                return Err(self.err_at(
+                    line,
+                    format!(
+                        "unterminated body of function '{}'",
+                        sig.name
+                    )
+                    .as_str(),
+                ));
+            }
+            self.parse_statement()?;
+        }
+        self.bump();
+        if !self.terminated {
+            if sig.ret == GlslType::scalar(Base::Void) {
+                self.b.return_void()?;
+            } else {
+                // Falling off a value function is undefined
+                // in GLSL if the result is used; return
+                // undef so the module stays well-formed
+                // (never a fabricated value).
+                let ty_id = self.type_id(sig.ret)?;
+                let undef = self.b.undef(ty_id)?;
+                self.b.return_value(undef)?;
+            }
+        }
+        self.b.end_function()?;
+        self.funcs[idx].defined = true;
+        self.retain_scope(0);
+        self.scope = 0;
+        self.cur_func = -1;
+        self.terminated = false;
+        Ok(())
+    }
+
+    // ---- calls ----
+
+    fn resolve_overload(
+        &self,
+        name: &str,
+        args: &Vec<Arg>,
+        line: usize,
+    ) -> SpirvResult<usize> {
+        let mut best: i32 = -1;
+        let mut best_score = 0i32;
+        let mut ambiguous = false;
+        let mut i = 0usize;
+        while i < self.funcs.len() {
+            let sig = &self.funcs[i];
+            if sig.name.as_str() == name
+                && sig.params.len() == args.len()
+            {
+                let mut score = 0i32;
+                let mut viable = true;
+                let mut p = 0usize;
+                while p < args.len() {
+                    let param = &sig.params[p];
+                    if param.mode == ParamMode::In {
+                        if args[p].ty == param.ty {
+                            // exact
+                        } else if implicit_ok(args[p].ty, param.ty) {
+                            score += 1;
+                        } else {
+                            viable = false;
+                        }
+                    } else if args[p].ty != param.ty {
+                        viable = false;
+                    }
+                    p += 1;
+                }
+                if viable {
+                    if best < 0 || score < best_score {
+                        best = i as i32;
+                        best_score = score;
+                        ambiguous = false;
+                    } else if score == best_score {
+                        ambiguous = true;
+                    }
+                }
+            }
+            i += 1;
+        }
+        if best < 0 {
+            let mut shapes = String::new();
+            let mut p = 0usize;
+            while p < args.len() {
+                if p > 0 {
+                    shapes.push_str(", ");
+                }
+                shapes.push_str(args[p].ty.name().as_str());
+                p += 1;
+            }
+            return Err(self.err_at(
+                line,
+                format!(
+                    "no overload of '{}' takes ({})",
+                    name, shapes
+                )
+                .as_str(),
+            ));
+        }
+        if ambiguous {
+            return Err(self.err_at(
+                line,
+                format!("ambiguous call to overloaded '{}'", name)
+                    .as_str(),
+            ));
+        }
+        Ok(best as usize)
+    }
+
+    fn reaches(&self, from: usize, target: usize) -> bool {
+        let mut stack: Vec<usize> = Vec::new();
+        let mut seen: Vec<usize> = Vec::new();
+        stack.push(from);
+        while !stack.is_empty() {
+            let cur = stack.pop().unwrap_or(0);
+            if cur == target {
+                return true;
+            }
+            let mut dup = false;
+            let mut s = 0usize;
+            while s < seen.len() {
+                if seen[s] == cur {
+                    dup = true;
+                }
+                s += 1;
+            }
+            if dup {
+                continue;
+            }
+            seen.push(cur);
+            let mut e = 0usize;
+            while e < self.call_edges.len() {
+                if self.call_edges[e].0 == cur {
+                    stack.push(self.call_edges[e].1);
+                }
+                e += 1;
+            }
+        }
+        false
+    }
+
+    // ident [.swizzle | [balanced]] followed by ',' or ')':
+    // an lvalue-shaped argument (needed for out/inout).
+    fn at_lvalue_arg(&self) -> bool {
+        if self.peek().kind != TokKind::Ident {
+            return false;
+        }
+        let name = self.peek();
+        if name.text.as_str() == "true"
+            || name.text.as_str() == "false"
+        {
+            return false;
+        }
+        match self.skip_lvalue_segments(1, 3) {
+            Some(j) => {
+                let next = self.peek_at(j);
+                next.text.as_str() == "," || next.text.as_str() == ")"
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) fn has_user_function(&self, name: &str) -> bool {
+        let mut i = 0usize;
+        while i < self.funcs.len() {
+            if self.funcs[i].name.as_str() == name {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    // Name token consumed; '(' is next.
+    pub(crate) fn parse_call(
+        &mut self,
+        name_tok: Token,
+    ) -> SpirvResult<Value> {
+        self.expect_sym("(")?;
+        let mut args: Vec<Arg> = Vec::new();
+        if !self.at_sym(")") {
+            loop {
+                if self.at_lvalue_arg() {
+                    let arg_name = self.bump();
+                    let lv = self.parse_lvalue(arg_name)?;
+                    let ty = self.lvalue_ty(&lv);
+                    args.push(Arg {
+                        value: None,
+                        lvalue: Some(lv),
+                        ty,
+                    });
+                } else {
+                    let value = self.parse_assign_expr()?;
+                    args.push(Arg {
+                        ty: value.ty,
+                        value: Some(value),
+                        lvalue: None,
+                    });
+                }
+                if self.eat_sym(",") {
+                    continue;
+                }
+                break;
+            }
+        }
+        self.expect_sym(")")?;
+        let idx = self.resolve_overload(
+            name_tok.text.as_str(),
+            &args,
+            name_tok.line,
+        )?;
+        let sig = self.funcs[idx].clone();
+        if self.cur_func >= 0 {
+            let caller = self.cur_func as usize;
+            if self.reaches(idx, caller) {
+                return Err(self.err_at(
+                    name_tok.line,
+                    format!(
+                        "recursive call to '{}' (GLSL forbids recursion)",
+                        sig.name
+                    )
+                    .as_str(),
+                ));
+            }
+            self.call_edges.push((caller, idx));
+        }
+        let func_id = self.ensure_func_id(idx)?;
+        let mut operands: Vec<crate::builder::Id> = Vec::new();
+        let mut copybacks: Vec<(Lvalue, crate::builder::Id)> = Vec::new();
+        let mut p = 0usize;
+        while p < args.len() {
+            let param = sig.params[p].clone();
+            if param.mode == ParamMode::In {
+                let value = match args[p].value {
+                    Some(v) => v,
+                    None => {
+                        let lv = args[p].lvalue.clone().unwrap();
+                        self.read_lvalue(&lv)?
+                    }
+                };
+                let converted = self.convert_implicit(
+                    value,
+                    param.ty,
+                    name_tok.line,
+                )?;
+                operands.push(converted.id);
+            } else {
+                let lv = match args[p].lvalue.clone() {
+                    Some(lv) => lv,
+                    None => {
+                        return Err(self.err_at(
+                            name_tok.line,
+                            format!(
+                                "argument {} of '{}' must be an lvalue (out/inout parameter '{}')",
+                                p + 1,
+                                sig.name,
+                                param.name
+                            )
+                            .as_str(),
+                        ));
+                    }
+                };
+                if !self.lvalue_writable(&lv) {
+                    return Err(self.err_at(
+                        name_tok.line,
+                        format!(
+                            "argument {} of '{}' is not writable (out/inout parameter '{}')",
+                            p + 1,
+                            sig.name,
+                            param.name
+                        )
+                        .as_str(),
+                    ));
+                }
+                let plain_local = lv.segments.is_empty()
+                    && self.syms[lv.idx].kind == SymKind::Local;
+                if plain_local {
+                    operands.push(self.syms[lv.idx].id);
+                } else {
+                    let temp = self.make_local_var(param.ty)?;
+                    if param.mode == ParamMode::Inout {
+                        let current = self.read_lvalue(&lv)?;
+                        self.b.store(temp, current.id)?;
+                    }
+                    operands.push(temp);
+                    copybacks.push((lv, temp));
+                }
+            }
+            p += 1;
+        }
+        let ret_id = self.type_id(sig.ret)?;
+        let id = self.b.function_call(ret_id, func_id, &operands[..])?;
+        let mut c = 0usize;
+        while c < copybacks.len() {
+            let (lv, temp) = copybacks[c].clone();
+            let ty_id = self.type_id(self.lvalue_ty(&lv))?;
+            let loaded = self.b.load(ty_id, temp)?;
+            let value = Value {
+                id: loaded,
+                ty: self.lvalue_ty(&lv),
+                is_const: false,
+            };
+            self.write_lvalue(&lv, value)?;
+            c += 1;
+        }
+        Ok(Value { id, ty: sig.ret, is_const: false })
+    }
+}
+
+// Function-entry helpers (split from glsl_lower.rt for
+// the 1000-line rule): local variables, scope
+// retention and const-global re-lowering per function.
+impl Lowerer {
+
+    // Function-storage variable for a mutable local / temp,
+    // hoisted into the entry block by the builder splice.
+    pub(crate) fn make_local_var(
+        &mut self,
+        ty: GlslType,
+    ) -> SpirvResult<Id> {
+        let ty_id = self.type_id(ty)?;
+        let ptr = self.b.type_pointer(StorageClass::Function, ty_id)?;
+        self.b.local_variable(ptr, None)
+    }
+
+    pub(crate) fn declare_local(
+        &mut self,
+        name: &str,
+        ty: GlslType,
+        kind: SymKind,
+        id: Id,
+        writable: bool,
+    ) -> SpirvResult<usize> {
+        self.declare(Symbol {
+            name: str_of(name),
+            ty,
+            kind,
+            id,
+            writable,
+            scope: self.scope,
+            used: false,
+            location: -1,
+            member: -1,
+            block_var: 0,
+        })
+    }
+
+    // Drop symbols deeper than max_scope; globals/builtins
+    // (scope 0) created lazily inside a block/function stay.
+    pub(crate) fn retain_scope(&mut self, max_scope: usize) {
+        let mut kept: Vec<Symbol> = Vec::new();
+        let mut i = 0usize;
+        while i < self.syms.len() {
+            if self.syms[i].scope <= max_scope {
+                kept.push(self.syms[i].clone());
+            }
+            i += 1;
+        }
+        self.syms = kept;
+    }
+
+    // Const globals: initializer is a constant expression
+    // emitted as SSA, so it is re-lowered at every function
+    // entry (declaration order; may reference constants and
+    // earlier const globals only).
+    pub(crate) fn lower_pending_consts(&mut self) -> SpirvResult<()> {
+        let saved_pos = self.pos;
+        let saved_in_const = self.in_const;
+        self.in_const = true;
+        let mut p = 0usize;
+        while p < self.pending.len() {
+            let (name, ty, start, end, line) = {
+                let pc = &self.pending[p];
+                (pc.name.clone(), pc.ty, pc.start, pc.end, pc.line)
+            };
+            self.pos = start;
+            let init = self.parse_expr()?;
+            if self.pos != end {
+                return Err(self.err_at(
+                    line,
+                    format!(
+                        "malformed const initializer for '{}'",
+                        name
+                    )
+                    .as_str(),
+                ));
+            }
+            if !init.is_const {
+                return Err(self.err_at(
+                    line,
+                    format!(
+                        "const global '{}' initializer is not constant",
+                        name
+                    )
+                    .as_str(),
+                ));
+            }
+            let value = self.convert_implicit(init, ty, line)?;
+            let idx = match self.lookup(name.as_str()) {
+                Some(idx) => idx,
+                None => {
+                    return Err(
+                        self.err_at(line, "const global vanished")
+                    );
+                }
+            };
+            self.syms[idx].id = value.id;
+            p += 1;
+        }
+        self.pos = saved_pos;
+        self.in_const = saved_in_const;
+        Ok(())
+    }
+}

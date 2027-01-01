@@ -1,16 +1,19 @@
 // GLSL subset lowering: expressions (split from
 // glsl_lower.rt for the 1000-line rule; same Lowerer).
 // Precedence-climbing parser that emits SPIR-V as it goes:
-// operands before operators, so no AST is needed in a
-// control-flow-free subset. Type rules follow GLSL ES 3.00
+// operands before operators, so no AST is needed in the
+// subset. Type rules follow GLSL ES 3.00
 // for the supported shapes: implicit int->float,
 // uint->float, int->uint; scalar-vector broadcast in
 // binary operators (not in assignment); vector constructors
 // splat a single scalar, splice components, and truncate a
 // single wider vector. Texture builtin calls dispatch to
-// glsl_texture.rt; other function calls are loud blocked
-// by name -- normalize() and friends are the lit
-// program's next wall, not something to approximate here.
+// glsl_texture.rt, user function calls to glsl_func.rt;
+// other builtin calls are loud blocked by name --
+// normalize() and friends are the lit program's next
+// wall, not something to approximate here. &&/||/?:
+// branch when the skipped side can have side effects
+// (glsl_branch.rt).
 
 use crate::error::SpirvResult;
 use crate::glsl_lex::TokKind;
@@ -31,9 +34,12 @@ impl Lowerer {
                     "ternary condition must be a scalar bool",
                 ));
             }
-            let then_value = self.parse_expr()?;
+            if !self.in_const && self.scan_ternary_side_effect() {
+                return self.parse_ternary_branch(cond, line);
+            }
+            let then_value = self.parse_comma_expr()?;
             self.expect_sym(":")?;
-            let else_value = self.parse_expr()?;
+            let else_value = self.parse_assign_expr()?;
             let ty = self.promote_pair(then_value, else_value, line)?;
             let a = self.convert_implicit(then_value, ty, line)?;
             let b = self.convert_implicit(else_value, ty, line)?;
@@ -66,7 +72,10 @@ impl Lowerer {
         }
     }
 
-    fn parse_binary(&mut self, min_prec: i32) -> SpirvResult<Value> {
+    pub(crate) fn parse_binary(
+        &mut self,
+        min_prec: i32,
+    ) -> SpirvResult<Value> {
         let mut left = self.parse_unary()?;
         loop {
             let tok = self.peek();
@@ -78,6 +87,18 @@ impl Lowerer {
                 break;
             }
             self.bump();
+            if (tok.text.as_str() == "&&" || tok.text.as_str() == "||")
+                && !self.in_const
+                && self.scan_side_effect(&["||", "?", ":"])
+            {
+                left = self.parse_logical_branch(
+                    tok.text.as_str(),
+                    left,
+                    prec,
+                    tok.line,
+                )?;
+                continue;
+            }
             let right = self.parse_binary(prec + 1)?;
             left = self.binary_op(tok.text.as_str(), left, right, tok.line)?;
         }
@@ -94,16 +115,43 @@ impl Lowerer {
                     return self.unary_op(tok.text.as_str(), value, tok.line);
                 }
                 "++" | "--" => {
-                    return Err(self.blocked_at(
+                    self.bump();
+                    let name_tok = self.expect_name()?;
+                    let lv = self.parse_lvalue(name_tok)?;
+                    return self.inc_dec(
+                        &lv,
+                        tok.text.as_str() == "++",
+                        true,
                         tok.line,
-                        "increment/decrement operator",
-                    ));
+                    );
                 }
                 _ => {}
             }
         }
+        if tok.kind == TokKind::Ident && self.at_postfix_inc_dec() {
+            let name_tok = self.bump();
+            let lv = self.parse_lvalue(name_tok)?;
+            let op_tok = self.bump();
+            return self.inc_dec(
+                &lv,
+                op_tok.text.as_str() == "++",
+                false,
+                op_tok.line,
+            );
+        }
         let value = self.parse_primary()?;
         self.parse_postfix(value)
+    }
+
+    fn at_postfix_inc_dec(&self) -> bool {
+        match self.skip_lvalue_segments(1, 3) {
+            Some(j) => {
+                let next = self.peek_at(j);
+                next.text.as_str() == "++"
+                    || next.text.as_str() == "--"
+            }
+            None => false,
+        }
     }
 
     fn parse_postfix(&mut self, mut value: Value) -> SpirvResult<Value> {
@@ -129,9 +177,13 @@ impl Lowerer {
                 value = self.swizzle_read(value, &comps[..])?;
             } else if self.at_sym("[") {
                 let line = self.bump().line;
-                let index = self.parse_expr()?;
+                let index = self.parse_assign_expr()?;
                 self.expect_sym("]")?;
                 value = self.index_read(value, index, line)?;
+            } else if self.at_sym("++") || self.at_sym("--") {
+                return Err(self.err_here(
+                    "increment/decrement of a non-lvalue",
+                ));
             } else {
                 break;
             }
@@ -162,7 +214,7 @@ impl Lowerer {
             }
             TokKind::Sym => {
                 if tok.text.as_str() == "(" {
-                    let value = self.parse_expr()?;
+                    let value = self.parse_comma_expr()?;
                     self.expect_sym(")")?;
                     Ok(value)
                 } else {
@@ -214,9 +266,16 @@ impl Lowerer {
                             format!("constructor '{}()'", tok.text).as_str(),
                         ));
                     }
+                    if self.has_user_function(tok.text.as_str()) {
+                        return self.parse_call(tok);
+                    }
                     return Err(self.blocked_at(
                         tok.line,
-                        format!("function call '{}()'", tok.text).as_str(),
+                        format!(
+                            "builtin function call '{}()'",
+                            tok.text
+                        )
+                        .as_str(),
                     ));
                 }
                 let idx = self.resolve(tok.text.as_str(), tok.line)?;
@@ -232,7 +291,7 @@ impl Lowerer {
                     && self.at_sym("[")
                 {
                     self.bump();
-                    let index = self.parse_expr()?;
+                    let index = self.parse_assign_expr()?;
                     self.expect_sym("]")?;
                     return self.load_uniform_member(
                         idx,
@@ -257,7 +316,7 @@ impl Lowerer {
         let mut args: Vec<Value> = Vec::new();
         if !self.at_sym(")") {
             loop {
-                args.push(self.parse_expr()?);
+                args.push(self.parse_assign_expr()?);
                 if self.eat_sym(",") {
                     continue;
                 }
@@ -551,8 +610,8 @@ impl Lowerer {
                 } else {
                     Opcode::LogicalOr
                 };
-                // Expressions are pure in the subset, so eager
-                // evaluation matches short-circuit semantics.
+                // Eager path only: parse_binary branches
+                // instead when the RHS can have side effects.
                 let id = self.b.binop(opcode, ty_id, left.id, right.id)?;
                 return Ok(Value { id, ty: left.ty, is_const });
             }
