@@ -1110,6 +1110,72 @@ clamp 补偿（真 env 背景/地板反射未闭），car
 反射 zone/core/halo；eevee 帧只落 build/，
 不进 preview/台账，bob traced 唯一验收。
 
+## rect 分层采样 per-pixel 抖动 + rect scale 再标定（线1，2027-01-01）
+
+诊断先行（基线 c1c12ff 统计复现：welcome mean
+(72.4,69.2,63.0) vs bob traced (70.4,71.4,60.1)、
+bright 12.00/core 5.62/halo 6.93/dark 28.48 vs
+14.95/4.69/6.19/28.29，4-sample 筛选格基线
+12.01/5.61/6.93/28.45）：core 过冲与 bright 缺口
+同源于左地板条纹——rect 分层采样点是全像素、全
+film sample 共享的固定 cell-centre 格阵，地板
+roughness 0.07 的 GGX lobe 远窄于 softbox 2x8
+strata，样本行扫过 lobe 的行饱和成点阵 core
+（r2c0/r3c0 core 6.1/4.6% vs bob 0，图上点状
+条纹），行间 miss lobe 保持暗，traced 条纹是
+平滑亮柱。格阵 miss 的能量此前被 rect scale
+0.32 一并 priced。
+
+机制（真估计量、非全局曝光，Eevee GPL 一行
+不抄）：`area_light::sample_point_jittered` +
+`strata_jitter`/`jitter_seed`/`receiver_salt`
+（确定性 hash 抖动，seed=像素+灯+stratum+接收点
+世界坐标量化 salt）：样本仍在同一 stratum 内、
+权重不变、估计无偏，但格阵在像素与 jittered
+film sample 间去相关，film 累积把 spike/miss
+平均向 source-radiance cap 已界定的 rect 积分。
+compose_lighting 与 welcome_scene shade_pixel
+双接（car 同机制，rect scale car 仍 1.0）。
+ju=jv=0.5 精确回落 cell-centre 旧形；越界/NaN
+抖动 clamp 到 cell 内，样本永不逃出声明 extent。
+
+factorial（welcome 854x480，筛选格 4 samples，
+定版 8 samples 全 probe 复核，勿重试）：抖动
+单独（scale 0.32）bright 12.43/core 6.14/halo
+6.88/dark 28.29/G 缺口 -1.4——无偏估计揭示格阵
+此前 miss 的真积分能量，core 过冲（r2c0 core
+13.3%），否决单独上；抖动+scale 0.22 定版
+bright 12.26/core 5.37/halo 6.86/dark 28.93/
+G 缺口 -2.1，四带向 bob、dark 回退登记。
+
+真编译真跑全 probe（SwiftShader 软件 Vulkan 非
+真 GPU，854x480，8 samples，selftest core
+218->221：jitter centre 精确旧形/样本不逃
+extent/越界 NaN clamp/确定性+去相关负向探针；
+compose 八线 selftest 全绿，GPU/CPU exact 100%
+max_byte_diff 1，bloom/reflect 双 present 未削）：
+welcome mean (72.4,69.2,63.0)->(72.5,69.3,63.1)
+vs bob (70.4,71.4,60.1)，bright 12.00%->12.27%
+（14.95）、core 5.62%->5.38%（4.69）、halo
+6.93%->6.87%（6.19）向 bob，dark 28.48%->
+28.95%（28.29）与 MAE (29.04,28.29,29.06)->
+(29.11,28.37,29.14) 小回退如实登记（条纹落点
+仍在 bob 暗区左侧，面板位置偏移主导 MAE），
+G 缺口 -2.2 基本平，zone lum 41.2->41.3
+（bob 40.0）。car（抖动共享，rect scale 仍
+1.0；同树含他线同期提交，差分不全归本节）
+mean (61.9,46.6,37.8)->(62.1,46.8,38.0) vs bob
+(63.6,50.8,40.3)，bright 12.90->12.88/core
+2.09->2.03/halo 4.65->4.91/dark 60.48->60.26
+（bob 15.81/2.63/7.91/62.21），MAE 三通道全降；
+坏 ICD exit3 loud BLOCKED 帧 mtime 不变。残余：
+welcome bright 仍 -2.68
+（面板位置偏移+围边辉光面积，LTC/真 GGX/
+envAtlas blocked）、core 仍 +0.69、halo +0.68、
+G 缺口 -2.2、dark 回退，右部 env/地板缺光靠
+glow clamp 补偿；eevee 帧只落 build/，不进
+preview/台账，bob traced 唯一验收。
+
 ## blocked 残余（不注水）
 
 - GPU shading/capture/postfx 步执行（deferred/background/volume/
