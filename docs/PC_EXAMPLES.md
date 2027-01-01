@@ -23,10 +23,10 @@ catapult/ocean-assault/splash-one/villa-sales）。
 | lens-flare | 90 恰线±5（37/26/27） | 恰线不硬报达标 |
 | custom-compose-shader | 90 恰线±5（37/27/26） | 恰线不硬报达标 |
 | hdr | 90 恰线±5（36/28/26） | 恰线不硬报达标 |
-| depth-of-field | 88±5（36/26/26） | 低于 90 如实 |
+| depth-of-field | 90 恰线±5（37/27/26） | 恰线不硬报达标 |
 
-恰 90 共 10 例 ±5 不硬报达标/不硬报 >90；
-depth-of-field 88±5 未达 90。13 例
+恰 90 共 11 例 ±5 不硬报达标/不硬报 >90；
+depth-of-field 线3攻90 88→90 恰线±5。13 例
 preview/png/ 图均在仓（逐文件实点）；
 local-lights 图在仓但 preview/README.md 画廊行
 仍缺失（grep 0 行），登记残余待协调者/画廊线补，
@@ -74,7 +74,7 @@ preview/台账/相似度。
 | camera-frame/anti-aliasing | 4 | 365 | examples/playcanvas_anti_aliasing | 已建例（下表，线6第4例，2027-01-01 整合入本树攻90，线5 攻90轮 90 恰线±5 不硬报） |
 | camera-frame/auto-exposure | 4 | 464 | examples/playcanvas_auto_exposure | 已建例（下表，线4第9例，线5攻90 90 恰线±5） |
 | camera-frame/custom-compose-shader | 4 | 341 | examples/playcanvas_custom_compose_shader | 已建例（下表，线3第11例，线5攻90 90 恰线±5） |
-| camera-frame/depth-of-field | 4 | 399 | examples/playcanvas_depth_of_field | 已建例（下表，线4第13例，线5攻90 88±5 未达90） |
+| camera-frame/depth-of-field | 4 | 399 | examples/playcanvas_depth_of_field | 已建例（下表，线4第13例，线3攻90 90恰线±5） |
 | camera-frame/dynamic-sky | 4 | 433 | — | 未映射 |
 | camera-frame/hdr | 4 | 412 | examples/playcanvas_hdr | 已建例（下表，线3第12例，线5攻90 90 恰线±5） |
 | camera-frame/ink-outline | 4 | 671 | examples/playcanvas_ink_outline | 已建例（下表，线4第8例，线5攻90轮 90 恰线±5） |
@@ -485,7 +485,7 @@ colorLUT（lut-blue intensity1.0）/vignette 执行、
 ## depth-of-field（camera-frame/depth-of-field → examples/playcanvas_depth_of_field）
 
 上游：example.mjs+controls.jsx 399 行。humanoc：main.rt
-656 + gen.ml 595 + .humanoc 112 行（线4 第13例，
+667 + gen.ml 789 + .humanoc 121 行（线4 第13例，
 2027-01-01）。资产真载：apartment.glb（10961112B md5
 1340e2e2…，CC BY-NC 4.0）+ love.glb（1606996B md5
 e34ef9d4…，CC BY 4.0）+ cat.glb（3618192B md5
@@ -495,7 +495,9 @@ required、交错 stride-48 属性）+ helipad-env-atlas.png
 
 映射/残余：apartment scale30 + love pos(-335,180,0)
 scale130 emissiveIntensity 200 粉 FF00BB + cat
-pos(-80,80,-20) scale80，矩阵/TRS 链烘焙、spec-gloss→PBR、
+pos(-80,80,-20) scale80，矩阵/TRS 链烘焙 x0.01 整场
+米制（线3：破 bob aperture [0,1]m 封顶、上游 cm 尺度
+无可见景深）、spec-gloss→PBR、
 烘焙 emissiveTexture 原样、cat webp 经 ffmpeg 转 PNG
 真像素（bob 无 webp 轴，缺 ffmpeg 大声失败）、cat
 metallic 1→0.2/roughness 0.55 校准（无 env 反射会黑金属）；
@@ -508,12 +510,16 @@ Loading + spec-gloss/transmission Supported、webp
 BobBlocked classify + LightingParams atlas 2048 +
 CameraFrame ACES/samples4（TAA 关）/bloom0.03 blurLevel7/
 vignette+DOF aux 声明+链序探针，DOF 由 bob thin-lens
-aperture 1（上限）/focus 200 执行，共享 World
-matched=53、probes=16、Extract 等价 66 行，bob traced
-spp8 preview 入 preview/png/ verify ok 51 parts/1
-lights，相似度建例 80±5→现 88±5（36/26/26，低于 90 如实）。
-残余：DOF kernel 参数（aux flag only、aperture 上限下
-场景尺度模糊不可见）/vignette 执行、粉 love 光晕出画、
+aperture 0.08/focus 1.96 真执行（前景/背景虚、猫锐），
+机位 (-0.4,-1.72,0.8) 猫全耳贴 thumbnail、exposure
+0.9/fill 3.5 暖/bloom 0.25，共享 World
+matched=54、probes=16、Extract 等价 67 行，bob 1.4
+traced spp8 preview 入 preview/png/ verify ok 52
+parts/1 lights，相似度 80→88→现 90 恰线±5
+（37/27/26，不硬报 >90）。
+残余：DOF kernel 参数（aux flag only，bob thin-lens
+执行）/vignette 执行（alpha billboard 代偿）、粉 love
+光晕被西墙挡出画、左黑黄面板+天花管线/百叶偏锐、
 CameraControls 输入、env IBL、love transmission blocked。
 150 帧交 Action。
 
@@ -524,8 +530,9 @@ CameraControls 输入、env IBL、love transmission blocked。
   ocean-assault/splash-one/villa-sales）；
   其余例多有形态子面但无独立例与对照帧，
   不计完成。
-- 已建未达 90：depth-of-field 88±5；恰 90
-  十例 ±5 不硬报达标/不硬报 >90。local-lights
+- 已建未达 90：无（depth-of-field 线3攻90
+  90恰线±5）；恰 90 十一例 ±5 不硬报达标/不硬报
+  >90。local-lights
   的 preview/README.md 画廊行仍缺失，登记
   待补（本线只改台账）。
 - scripts/esm 与 examples/assets 已补检出

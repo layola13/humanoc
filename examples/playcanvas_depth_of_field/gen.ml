@@ -326,20 +326,33 @@ let node_matrix node =
     let m = mat_mul r sc in
     m.(12) <- t.(0); m.(13) <- t.(1); m.(14) <- t.(2); m
 
-(* apartment: upstream entity scale 30 *)
+(* Whole-scene 0.01 unit scale (line3 attack-90):
+   upstream units are ~cm (cat 160 tall, camera-cat
+   ~186); bob thin-lens aperture caps at [0,1]m, so at
+   upstream scale no visible DOF blur is possible
+   (probed, aperture=8 loud-fails). Baking every entity
+   chain at 0.01 (apartment 30->0.3, love 130->1.3,
+   cat 80->0.8, positions likewise) puts the scene in
+   metres: host camera/fill/focus in main.rt scale by
+   the same 0.01, fill power by 0.01^2, and bob
+   aperture ~0.1 then executes real thin-lens DOF
+   blur (foreground sofas/panels + background blinds
+   soft, cat sharp, as the upstream thumbnail).
+   Relative geometry/materials unchanged. *)
+(* apartment: upstream entity scale 30, x0.01 *)
 let apartment_entity =
-  [| 30.; 0.; 0.; 0.; 0.; 30.; 0.; 0.;
-     0.; 0.; 30.; 0.; 0.; 0.; 0.; 1. |]
+  [| 0.3; 0.; 0.; 0.; 0.; 0.3; 0.; 0.;
+     0.; 0.; 0.3; 0.; 0.; 0.; 0.; 1. |]
 
-(* love: pos (-335,180,0), scale 130, no rotation *)
+(* love: pos (-335,180,0), scale 130, no rotation, x0.01 *)
 let love_entity =
-  [| 130.; 0.; 0.; 0.; 0.; 130.; 0.; 0.;
-     0.; 0.; 130.; 0.; -335.; 180.; 0.; 1. |]
+  [| 1.3; 0.; 0.; 0.; 0.; 1.3; 0.; 0.;
+     0.; 0.; 1.3; 0.; -3.35; 1.8; 0.; 1. |]
 
-(* cat: pos (-80,80,-20), scale 80 *)
+(* cat: pos (-80,80,-20), scale 80, x0.01 *)
 let cat_entity =
-  [| 80.; 0.; 0.; 0.; 0.; 80.; 0.; 0.;
-     0.; 0.; 80.; 0.; -80.; 80.; -20.; 1. |]
+  [| 0.8; 0.; 0.; 0.; 0.; 0.8; 0.; 0.;
+     0.; 0.; 0.8; 0.; -0.8; 0.8; -0.2; 1. |]
 
 (* ---- material rewrites ---- *)
 let rewrite_apartment_material m =
@@ -563,7 +576,8 @@ let bake src dst entity rewrite_material want_meshes want_mats =
 (* ---- vignette: alpha-gradient billboard compensating
    the blocked CameraFrame vignette (no project key).
    Black radial-gradient quad facing the host camera at
-   depth 30, alpha 0 centre -> 0.55 corners. Registered
+   depth 0.3 (0.01 scene scale), alpha 0 centre ->
+   0.55 corners. Registered
    compensation, not the post pass: static, camera-
    locked. Pixelation compose chunk stays blocked. ---- *)
 let crc_table =
@@ -647,8 +661,10 @@ let add_f32 buf v =
   done
 
 let write_vignette () =
-  (* glTF coords from host camera (see .humanoc) *)
-  let cam = (-72.9, 82., 108.7) and look = (-82., 72., -20.) in
+  (* glTF coords from host camera (see .humanoc;
+     0.01 scene scale, cam bob (-40,-172,80)
+     look (-80,20,74)) *)
+  let cam = (-0.4, 0.8, 1.72) and look = (-0.8, 0.74, -0.2) in
   let sub (ax, ay, az) (bx, by, bz) =
     (ax -. bx, ay -. by, az -. bz) in
   let cross (ax, ay, az) (bx, by, bz) =
@@ -662,7 +678,7 @@ let write_vignette () =
   let fwd = norm (sub look cam) in
   let right = norm (cross fwd (0., 1., 0.)) in
   let up2 = cross right fwd in
-  let depth = 30. in
+  let depth = 0.3 in
   let centre = add3 cam fwd depth in
   let hh = tan (40. *. Float.pi /. 180.) *. depth *. 1.02 in
   let hw = hh *. 16. /. 9. in
