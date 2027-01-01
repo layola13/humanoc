@@ -209,6 +209,23 @@ let () =
        (value "trans_ms_r_rough") (value "trans_ms_t_rough")
        (value "trans_ms_rec_rough") (value "trans_ms_r_graze")
        (value "trans_ms_t_graze"));
+  (* Clearcoat E attenuation (lut.rt): rough coat
+     over white rim albedo above uncoated base and
+     passive, E << point Fresnel at rim *)
+  check "clearcoat E attenuation rough rim > base, passive"
+    (value "coat_rough_albedo_rim"
+     > value "coat_base_albedo_rim"
+     && value "coat_rough_albedo_rim" > 0.35
+     && value "coat_rough_albedo_rim" <= 1.02
+     && value "coat_rough_albedo_head" > 0.85
+     && value "coat_rough_albedo_head" <= 1.02
+     && value "coat_e_rim_r1" < 0.1
+     && value "coat_f_rim" > 0.7)
+    (Printf.sprintf "rim %.4f base %.4f head %.4f E %.4f F %.4f"
+       (value "coat_rough_albedo_rim")
+       (value "coat_base_albedo_rim")
+       (value "coat_rough_albedo_head")
+       (value "coat_e_rim_r1") (value "coat_f_rim"));
   check "energy cloth grazing in (0.5, 1.02]"
     (value "albedo_cloth_graze" > 0.5
      && value "albedo_cloth_graze" <= 1.02)

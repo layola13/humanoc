@@ -56,8 +56,8 @@
 // here enters preview/ledger.
 
 use crate::bxdf::{
-    directional_albedo, ggx_alpha, normalize, saturate,
-    smith_g, MaterialBxdf, PI,
+    directional_albedo, fresnel_schlick, ggx_alpha,
+    normalize, saturate, smith_g, MaterialBxdf, PI,
 };
 use crate::error::{expect, EeveeMaterialResult};
 
@@ -174,6 +174,44 @@ pub fn sheen_albedo(mu: f32, roughness: f32) -> f32 {
 /// GGX clearcoat (F0 = 0.04) directional albedo.
 pub fn clearcoat_albedo(mu: f32, roughness: f32) -> f32 {
     sample_lut(&CLEARCOAT_LUT, mu, roughness)
+}
+
+/// Direct-light transmission product through the
+/// clearcoat layer, in and out:
+/// (1 - w E_coat(NoL)) (1 - w E_coat(NoV)).
+/// Diagnosis: the per-direction reflected share of
+/// a rough coat is its directional albedo E, not
+/// the smooth point Fresnel F(mu) -- masking
+/// spreads the lobe, so at rough 1 / mu 0.05 the
+/// coat returns E = 0.065 (multiscatter-inclusive
+/// R_total <= 0.09 by multiscatter.rt's split)
+/// while F = 0.783; the old F product attenuated
+/// the layers below by 0.217 per side, ~4.3x too
+/// much, an energy sink the coat lobe never
+/// returned (rough coat over white, rim albedo
+/// 0.377 with E form vs ~0.13 F-form estimate,
+/// uncoated base 0.342). E form is the nesting
+/// the uniform-env term already executed
+/// (ball/glsl/frame coat_e) and the sheen layer;
+/// total albedo is bounded by
+/// w E(mu_v) + (1 - w E(mu_v)) A_below <= 1.
+/// Smooth coat is near-legacy (E(mu, 0) tracks
+/// F(mu) within ~0.005), weight 0 is exactly 1.
+/// Registered residual: the masked share D counts
+/// as transmitted; true reflected share is
+/// E + D sr (sr ~0.026 rough 1 / ior 1.5), so
+/// this over-transmits by at most D sr (~0.01
+/// rough 1, ~0.04 rough 0.45 grazing) until the
+/// frame LUT texture carries transmission T rows.
+pub fn clearcoat_attenuation(
+    no_l: f32,
+    no_v: f32,
+    roughness: f32,
+    weight: f32,
+) -> f32 {
+    let w = saturate(weight);
+    (1.0 - w * clearcoat_albedo(no_l, roughness))
+        * (1.0 - w * clearcoat_albedo(no_v, roughness))
 }
 
 /// Reciprocal energy-normalization scale for the
@@ -478,6 +516,15 @@ pub fn lut_glsl() -> String {
          \x20                      float roughness) {\n\
          \x20    return lut_sample(mu, roughness).y;\n\
          }\n\
+         float clearcoat_attenuation(float no_l,\n\
+         \x20    float no_v, float roughness,\n\
+         \x20    float weight) {\n\
+         \x20    float w = clamp(weight, 0.0, 1.0);\n\
+         \x20    return (1.0 - w\n\
+         \x20        * clearcoat_albedo(no_l, roughness))\n\
+         \x20        * (1.0 - w\n\
+         \x20        * clearcoat_albedo(no_v, roughness));\n\
+         }\n\
          float sheen_normalization(float no_l, float no_v,\n\
          \x20                          float roughness) {\n\
          \x20    float e = max(sheen_albedo(no_l, roughness),\n\
@@ -635,6 +682,63 @@ pub fn selftest() -> EeveeMaterialResult<usize> {
     }
     expect(nest_max <= 1.0, "coat env nesting bound")?;
     passed += 1;
+    // Clearcoat direct attenuation E form
+    // (clearcoat_attenuation): rough coat over
+    // white keeps base energy at the rim (albedo
+    // 0.377 > uncoated 0.342, F-form estimate
+    // ~0.13), passive head/rim, reciprocal to f32
+    // rounding, weight 0 exactly 1 / coat0 exact
+    // legacy eval, smooth E tracks F.
+    let mut rough_coat =
+        MaterialBxdf::dielectric([1.0, 1.0, 1.0], 0.6);
+    rough_coat.clearcoat = 1.0;
+    rough_coat.clearcoat_roughness = 1.0;
+    let v_rim = normalize([0.99875, 0.0, 0.05]);
+    let l_rim = normalize([-0.6, 0.3, 0.74162]);
+    let a_rim =
+        directional_albedo(&rough_coat, n, v_rim, 64, 128);
+    let a_head =
+        directional_albedo(&rough_coat, n, n, 48, 96);
+    let a_base = directional_albedo(
+        &MaterialBxdf::dielectric([1.0, 1.0, 1.0], 0.6),
+        n,
+        v_rim,
+        64,
+        128,
+    );
+    let mut no_coat = rough_coat;
+    no_coat.clearcoat = 0.0;
+    expect(
+        a_rim[0] > a_base[0]
+            && a_rim[0] > 0.35
+            && a_rim[0] <= 1.02
+            && a_head[0] > 0.85
+            && a_head[0] <= 1.02
+            && (1.0 - clearcoat_albedo(0.05, 1.0))
+                > 3.5
+                    * (1.0
+                        - fresnel_schlick(0.05, [0.04; 3])[0])
+            && close(
+                clearcoat_albedo(0.25, 0.0),
+                fresnel_schlick(0.25, [0.04; 3])[0],
+                0.01,
+            )
+            && clearcoat_attenuation(0.05, 0.05, 1.0, 0.0)
+                == 1.0
+            && close(
+                rough_coat.eval(n, l_rim, v_rim)[0],
+                rough_coat.eval(n, v_rim, l_rim)[0],
+                1e-5,
+            )
+            && no_coat.eval(n, l_rim, v_rim)
+                == MaterialBxdf::dielectric(
+                    [1.0, 1.0, 1.0],
+                    0.6,
+                )
+                .eval(n, l_rim, v_rim),
+        "clearcoat E attenuation rim/head/reciprocal/coat0",
+    )?;
+    passed += 1;
     // LUT texture path: texel shape exact, and the
     // decoded+bilinear texture sample tracks the CPU
     // tables within 16-bit quantization on a sweep
@@ -706,6 +810,10 @@ pub fn selftest() -> EeveeMaterialResult<usize> {
             && crate::glsl::contains(
                 &glsl,
                 "clearcoat_albedo",
+            )
+            && crate::glsl::contains(
+                &glsl,
+                "clearcoat_attenuation",
             ),
         "lut glsl texture binding, no const array",
     )?;
