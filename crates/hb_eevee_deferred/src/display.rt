@@ -1,0 +1,149 @@
+// Display transform stage (eevee branch line 7):
+// the composite main color is linear HDR; the frame
+// byte face previously used a placeholder
+// Reinhard x/(1+x) + gamma 2.2 per channel
+// (exec::to_byte / gpu_welcome::tone_byte). That
+// curve has no toe: dark background/floor linear
+// 0.03-0.08 passes at ~95% then gamma lifts it, so
+// the dark bands sat systematically over bob traced
+// (bob lum <64 bands delta B +30/+21 byte, top-right
+// background none +15/+18/+26) while the bright
+// body/panel bands sat under -- a contrast defect
+// of the display stage, not of any composite slot
+// (glow-off factorial measured MAE worse, 30.27 vs
+// 29.15: the glow lands in deficit areas). This
+// module is the missing filmic stage: ACES fitted
+// curve (published Narkowicz approximation of the
+// ACES filmic tonemap, reimplemented here; no
+// upstream engine text) at DISPLAY_EXPOSURE, with
+// a highlight-gated chroma-preserve blend toward
+// the luminance-ratio form x*f(lum)/lum (channel
+// ratios preserved, mapped luminance exact
+// pre-clamp), then piecewise sRGB encode.
+// Per-channel ACES alone desaturates highlights
+// (dominant channel compressed most); the gate
+// (post-exposure luminance knee 0.30, width 0.70,
+// smoothstep) leaves shadows/midtones exactly
+// per-channel and only preserves hue where the
+// shoulder bites. Offline factorial simulation
+// (inverted baseline bytes, step-2 subsample):
+// Reinhard+gamma MAE 29.20 / B +6.4; ACES+sRGB
+// k=0 MAE 27.75; gated k=0.5 MAE 27.59, mean_rgb
+// [68.6,71.4,64.0] vs bob traced [70.4,71.4,60.1]
+// (B +6.2 -> +3.9); gated k=1.0 MAE 27.37 but
+// R -2.5, rejected for the balanced 0.5. Neutral
+// tonemap simulation measured MAE 29.24, rejected.
+// Linear composite/factorial values are untouched;
+// only the byte face changes, and every slot's
+// byte contribution stays positive (simulated
+// planar +6.17 / env +2.73 / bloom +1.38).
+// bob traced remains the sole acceptance truth;
+// eevee frames enter no preview/ledger.
+
+/// Display exposure multiplier on linear main
+/// color before the filmic curve. Measured
+/// normalization like COMPOSITE_GAIN (simulation
+/// above: exposure 1.0 lands all byte ~68.4 vs
+/// bob traced 70.41, -2.9% at the regression-band
+/// edge; 1.05 centres it). Not a physics claim.
+pub const DISPLAY_EXPOSURE: f32 = 1.05;
+/// Chroma-preserve blend weight in highlights
+/// (see header; 0 = pure per-channel ACES).
+pub const DISPLAY_CHROMA_PRESERVE: f32 = 0.5;
+/// Highlight gate: smoothstep over post-exposure
+/// luminance from KNEE to KNEE+WIDTH.
+pub const DISPLAY_CHROMA_KNEE: f32 = 0.30;
+pub const DISPLAY_CHROMA_WIDTH: f32 = 0.70;
+
+fn clamp01(x: f32) -> f32 {
+    x.clamp(0.0, 1.0)
+}
+
+/// ACES fitted filmic curve, one channel, input
+/// pre-exposed linear; output in [0, 1]. Negative
+/// input clamps to exactly 0.
+pub fn aces_fitted(x: f32) -> f32 {
+    let x = x.max(0.0);
+    clamp01(
+        x * (2.51 * x + 0.03)
+            / (x * (2.43 * x + 0.59) + 0.14),
+    )
+}
+
+/// Piecewise sRGB encode of a display-linear
+/// value in [0, 1].
+pub fn srgb_encode(x: f32) -> f32 {
+    let x = clamp01(x);
+    if x <= 0.0031308 {
+        12.92 * x
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Display pixel at an explicit chroma-preserve
+/// weight k in [0, 1] (out-of-range or NaN k is
+/// loud Err, never silently clamped). NaN in any
+/// channel is loud magenta, the combine rule.
+/// Grey input is identical at every k (channel
+/// ratios already 1); below the gate the result
+/// is exactly per-channel ACES+sRGB.
+pub fn display_pixel_k(
+    rgb: [f32; 3],
+    k: f32,
+) -> Result<[f32; 3], &'static str> {
+    if k.is_nan() || k < 0.0 || k > 1.0 {
+        return Err("display chroma preserve outside [0,1]");
+    }
+    if rgb[0].is_nan() || rgb[1].is_nan() || rgb[2].is_nan() {
+        return Ok([1.0, 0.0, 1.0]);
+    }
+    let e = DISPLAY_EXPOSURE;
+    let lum = 0.2126 * rgb[0].max(0.0)
+        + 0.7152 * rgb[1].max(0.0)
+        + 0.0722 * rgb[2].max(0.0);
+    let t = clamp01(
+        (e * lum - DISPLAY_CHROMA_KNEE)
+            / DISPLAY_CHROMA_WIDTH,
+    );
+    let gate = t * t * (3.0 - 2.0 * t);
+    let kk = k * gate;
+    // Luminance-ratio form: x * f(lum)/lum keeps
+    // channel ratios; at lum 0 the ratio tends to
+    // the exposure (f'(0) form), pixel stays 0.
+    let ratio = if lum > 1e-6 {
+        aces_fitted(e * lum) / lum
+    } else {
+        e
+    };
+    let mut out = [0.0f32; 3];
+    let mut c = 0usize;
+    while c < 3 {
+        let v = rgb[c].max(0.0);
+        let filmic = (1.0 - kk) * aces_fitted(e * v)
+            + kk * v * ratio;
+        out[c] = srgb_encode(clamp01(filmic));
+        c += 1;
+    }
+    Ok(out)
+}
+
+/// Shipped display pixel (DISPLAY_CHROMA_PRESERVE).
+pub fn display_pixel(rgb: [f32; 3]) -> [f32; 3] {
+    match display_pixel_k(rgb, DISPLAY_CHROMA_PRESERVE) {
+        Ok(v) => v,
+        Err(_) => [1.0, 0.0, 1.0],
+    }
+}
+
+/// Display bytes for one linear HDR pixel: the
+/// single byte face for evidence PPMs and the
+/// factorial/bob byte quantification.
+pub fn display_bytes(rgb: [f32; 3]) -> [u8; 3] {
+    let v = display_pixel(rgb);
+    [
+        (clamp01(v[0]) * 255.0).round() as u8,
+        (clamp01(v[1]) * 255.0).round() as u8,
+        (clamp01(v[2]) * 255.0).round() as u8,
+    ]
+}
