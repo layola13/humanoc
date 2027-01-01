@@ -69,8 +69,15 @@ let crates = [
      build/gpu-obj/ because hb_gpu is not in hb_cli. *)
   ("hb_pc_spirv", "crates/hb_pc_spirv/src/lib.rt",
    ["core"; "std"], false);
+  (* hb_pc_graphics: lit assembly face (options -> VS/PS
+     text) whose assembled program hb_gpu feeds through
+     lowering + the SPIR-V gate (spirv_lit_gate.rt).
+     Core/std only, no extern; same crate tools/build.ml
+     registers for hb_cli. *)
+  ("hb_pc_graphics", "crates/hb_pc_graphics/src/lib.rt",
+   ["core"; "std"], false);
   ("hb_gpu", "crates/hb_gpu/src/lib.rt",
-   ["core"; "std"; "hb_pc_spirv"], false);
+   ["core"; "std"; "hb_pc_spirv"; "hb_pc_graphics"], false);
   ("hb_gpu_probe", "crates/hb_gpu/src/probe_main.rt",
    ["core"; "std"; "hb_gpu"], false);
 ]
@@ -106,6 +113,19 @@ let rec transitive name =
     (fun acc d -> if List.mem d acc then acc else acc @ [d])
     [] below
 
+(* Any .rt in a crate src dir newer than the object:
+   hand-maintained file lists went stale as glsl_*/chunk
+   modules landed, silently reusing old objects. *)
+let dir_newer dir rts =
+  let entries =
+    try Sys.readdir dir |> Array.to_list with _ -> []
+  in
+  List.exists
+    (fun f ->
+       Filename.check_suffix f ".rt"
+       && newer (dir ^ "/" ^ f) rts)
+    entries
+
 let build_crate (name, root, deps, is_lib) =
   if is_lib then
     Printf.printf "gpu_build: %s precompiled std (shared cache)\n%!" name
@@ -121,17 +141,12 @@ let build_crate (name, root, deps, is_lib) =
     || List.exists
          (fun d -> newer (artifact d ".rti") rts)
          (transitive name)
-    (* hb_pc_spirv modules beside lib.rt, same rule *)
+    (* hb_pc_spirv / hb_pc_graphics modules beside
+       lib.rt, same rule (directory scan) *)
     || (name = "hb_pc_spirv"
-        && List.exists
-             (fun f ->
-                newer ("crates/hb_pc_spirv/src/" ^ f) rts)
-             [ "lib.rt"; "blocked.rt"; "builder.rt";
-               "builder_fn.rt"; "builder_types.rt";
-               "contract.rt"; "disasm.rt"; "error.rt";
-               "opcodes.rt"; "selftest.rt";
-               "selftest_contract.rt"; "shaders.rt";
-               "validate.rt" ])
+        && dir_newer "crates/hb_pc_spirv/src" rts)
+    || (name = "hb_pc_graphics"
+        && dir_newer "crates/hb_pc_graphics/src" rts)
     (* hb_gpu modules beside lib.rt: any .rt newer rebuilds it *)
     || (name = "hb_gpu"
         && List.exists
@@ -187,6 +202,8 @@ let build_crate (name, root, deps, is_lib) =
                "spirv_consume_selftest.rt";
                "spirv_emitter_gate.rt";
                "spirv_emitter_gate_selftest.rt";
+               "spirv_lit_gate.rt";
+               "spirv_lit_gate_selftest.rt";
                "spirv_module_frame.rt";
                "sys/pipeline_types.rt" ])
   in

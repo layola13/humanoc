@@ -341,3 +341,39 @@ EmitVertex/EndPrimitive/EmitStreamVertex/EndStreamPrimitive。
 WGSL frontend、spirv-val/opt 仍缺。旧探针「normalize
 blocked」已被真 lowering 推翻，selftest_glsl/contract
 探针改 modf 残余形。
+
+## lit 程序喂门 census（line2，2027-01-01）
+
+hb_pc_graphics lit 组装（options→defines/varyings/#include
+闭包）经 contract 门 lowering 后喂 hb_gpu SPIR-V 消费门
+（`spirv_lit_gate`，738ff95 消费门已以 8cb655e 整合）：
+严格 plan + 1.0 create gate + byte round-trip + 双
+validator 一致，`--spirv-module` 真
+`vkCreateShaderModule`（SwiftShader CPU，无 ICD
+BLOCKED exit 3）。调用方供给面如实标注：scene define
+`TONEMAP=NONE`（lit options 新增 `scene_defines`，
+无它 toneMap 未定义）+ 最小 material frontend
+（frontend_decl 含真 `litShaderArgsPS` chunk，
+frontend_code 赋 litArgs）；standard-material frontend
+组装（stdDeclarationPS/stdFrontEndPS 生成）未建，
+是残余，不是已抄完。`Shader.ready` 仍 false，
+executed/validated 仍 false，bob traced 唯一验收。
+
+| 变体 | VS | FS |
+|---|---|---|
+| default | 580w lower+gate+create | 3031w lower+gate+create（priv46 dead1） |
+| dirlight（specular+uv+方向光） | 931w | 4851w |
+| env-omni（ENVATLASHQ+GGX+tangent+vertexColor） | 1266w | 6878w（sampler2） |
+| rich（clearcoat/sheen/iridescence/metalness/anisotropy/normals/heights/ao/ssao/skin/spot-shadow-cookie+omni） | 2525w | 卡 frontend 声明的 `dAnisotropy`（standard frontend 未建） |
+| clustered | 组装拒：`lightBufferDefinesPS`（clustered feature collection 未合并） | 同左 |
+| refraction（dynamic+dispersion+diffuseTransmission） | 1089w | 卡 `getGrabScreenPos()`（device grab chunk 不在 lit include 闭包） |
+| morph-inst（morph pos/normal+instancing） | 983w | 3031w |
+| shadow pass | 组装拒：`litShadowMainPS`（shadow feature collection 未合并） | 同左 |
+
+10 个 lowered stage 共 25165w 全部 SwiftShader 真创建
+返回 0，mutant 未知 opcode 门前拒绝。残余逐项：
+standard frontend 组装、clustered/shadow feature
+collection 合并、device grab chunk 入闭包、lit
+pipeline link/draw（descriptor/vertex-input 接线，
+现仅 module 创建）、WGSL frontend、spirv-val 缺失
+（结构 validator + SwiftShader 代替，非等价）。

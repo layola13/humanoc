@@ -1,0 +1,529 @@
+// hb_gpu::spirv_lit_gate — the assembled lit program
+// fed through lowering + the SPIR-V consumption gate
+// (line2, 2027-01-01). hb_pc_graphics assembles the
+// complete lit VS/PS text from options (defines /
+// varyings / ordered #include closure over the real
+// transcribed chunk bodies); each stage then goes
+// through the contract door (AssembledShader +
+// ShaderCompileUnit::try_lower, the sole
+// LoweredFromAssembly constructor) and, when it lowers,
+// the same strict gate as every other module here
+// (plan_spirv_module + require_create_version + byte
+// round-trip + cross-validator agreement). A stage
+// outside the lowering subset is a registered Blocked
+// verdict naming the first construct, never a
+// substituted module and never a silent skip.
+//
+// Caller-supplied faces, labelled as such: the scene
+// define TONEMAP=NONE (upstream scene defines are not
+// invented by lit-shader.js; without it toneMap is
+// undefined in the assembled text) and a minimal
+// material frontend through the options face
+// (frontend_decl includes the real litShaderArgsPS
+// chunk body; frontend_code assigns the litArgs the
+// backend reads). Standard-material frontend assembly
+// (stdDeclarationPS/stdFrontEndPS generation) is not
+// built yet and is registered residual, so "lit
+// lowers" here means the lit backend program with a
+// caller frontend, not the whole StandardMaterial.
+// hb_pc_graphics Shader.ready stays false and the
+// assembled program's executed/validated stay false;
+// a lowered unit's ready is scoped to its exact
+// source, and vkCreateShaderModule evidence for the
+// gated words lives in spirv_module_frame
+// (--spirv-module). bob traced remains the sole
+// acceptance truth; GPU/fast frames enter no preview,
+// gallery, similarity ledger, or verify.
+
+use hb_pc_graphics::{
+    assemble_lit_program, LitAssemblyOptions,
+    LitLightOptions, LitPass,
+};
+use hb_pc_spirv::{
+    lower_glsl_subset, validate_module, words_to_bytes,
+    AssembledShader, AssemblyLanguage, ShaderCompileUnit,
+    ShaderStage,
+};
+
+use crate::spirv_consume::{
+    plan_spirv_bytes, plan_spirv_module,
+    require_create_version, words_from_bytes, SpirvPlan,
+};
+
+/// Minimal caller frontend (see header): assigns the
+/// litArgs the forward backend reads for the variants
+/// below. Not the standard-material frontend.
+pub const LIT_FRONTEND_CODE: &str =
+    "void evaluateFrontend() {\n\
+         litArgs_albedo = vec3(0.8);\n\
+         litArgs_emission = vec3(0.0);\n\
+         litArgs_worldNormal = vec3(0.0, 0.0, 1.0);\n\
+         litArgs_opacity = 1.0;\n\
+         litArgs_sheen_specularity = vec3(0.0);\n\
+         litArgs_clearcoat_specularity = 0.0;\n\
+     }\n";
+
+fn with_caller_faces(options: &mut LitAssemblyOptions) {
+    options.scene_defines.push((
+        String::from("TONEMAP"),
+        String::from("NONE"),
+    ));
+    options.frontend_decl =
+        Some(String::from("#include \"litShaderArgsPS\"\n"));
+    options.frontend_code =
+        Some(String::from(LIT_FRONTEND_CODE));
+}
+
+/// The registered lit variants, in census order. Adding
+/// a variant is a registration change: the selftest
+/// pins every verdict, so a variant that starts (or
+/// stops) lowering is loud, never silently rebaselined.
+pub fn lit_variant_options(
+) -> Vec<(&'static str, LitAssemblyOptions)> {
+    let mut out: Vec<(&'static str, LitAssemblyOptions)> =
+        Vec::new();
+    let mut default = LitAssemblyOptions::new();
+    with_caller_faces(&mut default);
+    out.push(("lit default", default));
+
+    let mut dir = LitAssemblyOptions::new();
+    dir.use_specular = true;
+    dir.use_uv = vec![true];
+    dir.use_unmodified_uv = vec![true];
+    dir.lights.push(LitLightOptions::new("DIRECTIONAL"));
+    with_caller_faces(&mut dir);
+    out.push(("lit dirlight", dir));
+
+    let mut env = LitAssemblyOptions::new();
+    env.use_specular = true;
+    env.reflection_source = String::from("ENVATLASHQ");
+    env.ambient_source = String::from("ENVALATLAS");
+    env.enable_ggx_specular = true;
+    env.has_tangents = true;
+    env.use_normals = true;
+    env.vertex_colors = true;
+    env.use_uv = vec![true];
+    env.use_unmodified_uv = vec![true];
+    env.lights.push(LitLightOptions::new("OMNI"));
+    with_caller_faces(&mut env);
+    out.push(("lit env-omni", env));
+
+    // Rich material shape: clearcoat/sheen/iridescence/
+    // metalness/anisotropy/normals/heights/ao/ssao/skin
+    // + spot shadow cookie + omni. FS verdict registers
+    // the frontend-declared dAnisotropy gap (standard
+    // frontend assembly unbuilt).
+    let mut rich = LitAssemblyOptions::new();
+    rich.use_specular = true;
+    rich.use_clear_coat = true;
+    rich.use_clear_coat_normals = true;
+    rich.use_sheen = true;
+    rich.use_iridescence = true;
+    rich.use_metalness = true;
+    rich.enable_ggx_specular = true;
+    rich.use_anisotropy = true;
+    rich.use_normals = true;
+    rich.use_heights = true;
+    rich.has_tangents = true;
+    rich.use_ao = true;
+    rich.ssao = true;
+    rich.alpha_test = true;
+    rich.reflection_source = String::from("CUBEMAP");
+    rich.use_uv = vec![true, true];
+    rich.use_unmodified_uv = vec![true, true];
+    rich.vertex_colors = true;
+    rich.skin = true;
+    let mut spot = LitLightOptions::new("SPOT");
+    spot.cast_shadow = true;
+    spot.cookie = true;
+    rich.lights.push(spot);
+    rich.lights.push(LitLightOptions::new("OMNI"));
+    with_caller_faces(&mut rich);
+    out.push(("lit rich", rich));
+
+    // Clustered lighting: assembly verdict registers
+    // the unmerged clustered feature collection
+    // (lightBufferDefinesPS).
+    let mut clustered = LitAssemblyOptions::new();
+    clustered.use_specular = true;
+    clustered.clustered_lighting = true;
+    clustered.clustered_cookies = true;
+    clustered.lights.push(LitLightOptions::new("OMNI"));
+    clustered.lights.push(LitLightOptions::new("DIRECTIONAL"));
+    with_caller_faces(&mut clustered);
+    out.push(("lit clustered", clustered));
+
+    // Dynamic refraction: FS verdict registers
+    // getGrabScreenPos (device grab chunk outside the
+    // lit include closure).
+    let mut refr = LitAssemblyOptions::new();
+    refr.use_specular = true;
+    refr.use_refraction = true;
+    refr.use_dynamic_refraction = true;
+    refr.dispersion = true;
+    refr.use_diffuse_transmission = true;
+    with_caller_faces(&mut refr);
+    out.push(("lit refraction", refr));
+
+    let mut morph = LitAssemblyOptions::new();
+    morph.use_morph_position = true;
+    morph.use_morph_normal = true;
+    morph.use_instancing = true;
+    with_caller_faces(&mut morph);
+    out.push(("lit morph-inst", morph));
+
+    let mut shadow = LitAssemblyOptions::new();
+    shadow.pass = LitPass::Shadow;
+    shadow.alpha_test = true;
+    with_caller_faces(&mut shadow);
+    out.push(("lit shadow", shadow));
+    out
+}
+
+/// One stage's verdict: lowered + gated, or blocked
+/// naming the first construct outside the subset.
+#[derive(Drop, Clone, Debug)]
+pub enum LitStageVerdict {
+    Lowered {
+        words: usize,
+        bound: u32,
+        instructions: usize,
+        private_globals: usize,
+        dead_blocks: usize,
+        inputs: usize,
+        outputs: usize,
+        auto_locations: usize,
+        uniform_blocks: usize,
+        samplers: usize,
+        source_hash: u64,
+    },
+    Blocked {
+        /// True when lowering refused as outside the
+        /// subset (blocked kind), false for a plain
+        /// error (assembly failure, type error).
+        blocked: bool,
+        message: String,
+    },
+}
+
+impl LitStageVerdict {
+    pub fn is_lowered(&self) -> bool {
+        match self {
+            LitStageVerdict::Lowered { .. } => true,
+            LitStageVerdict::Blocked { .. } => false,
+        }
+    }
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct LitVariantReport {
+    pub name: &'static str,
+    /// Assembled source sizes; 0 when assembly itself
+    /// refused (shadow pass missing feature chunk).
+    pub vertex_bytes: usize,
+    pub fragment_bytes: usize,
+    pub vertex_chunks: usize,
+    pub fragment_chunks: usize,
+    pub missing_chunks: usize,
+    pub varyings: usize,
+    pub attributes: usize,
+    /// Assembly honesty flags, copied verbatim.
+    pub executed: bool,
+    pub validated: bool,
+    pub compile_blocked: bool,
+    pub vertex: LitStageVerdict,
+    pub fragment: LitStageVerdict,
+}
+
+fn gate_words(
+    name: &str,
+    words: &[u32],
+) -> Result<SpirvPlan, String> {
+    let plan = plan_spirv_module(words, name)?;
+    require_create_version(&plan, name)?;
+    let bytes = words_to_bytes(words);
+    let byte_plan = plan_spirv_bytes(&bytes[..], name)?;
+    if byte_plan.words != plan.words
+        || byte_plan.bound != plan.bound
+        || byte_plan.entry_id != plan.entry_id
+        || byte_plan.instructions != plan.instructions
+    {
+        return Err(format!(
+            "{} lit-gate: byte-stream plan disagrees \
+             with word plan",
+            name
+        ));
+    }
+    let decoded = words_from_bytes(&bytes[..], name)?;
+    if decoded.len() != words.len() {
+        return Err(format!(
+            "{} lit-gate: byte round-trip changed word count",
+            name
+        ));
+    }
+    let mut i = 0usize;
+    while i < words.len() {
+        if decoded[i] != words[i] {
+            return Err(format!(
+                "{} lit-gate: byte round-trip differs at \
+                 word {}",
+                name, i
+            ));
+        }
+        i += 1;
+    }
+    // Cross-validator agreement, same rule as the
+    // emitter gate: both validators accept and agree.
+    let info = match validate_module(words) {
+        Ok(info) => info,
+        Err(e) => {
+            return Err(format!(
+                "{} lit-gate: emitter validator refused \
+                 lowered module: {}",
+                name, e.message
+            ));
+        }
+    };
+    if info.id_bound != plan.bound
+        || info.word_count != plan.words
+        || info.instruction_count != plan.instructions
+        || info.function_count != plan.functions
+        || info.entry_points.len() != 1
+        || info.entry_points[0].0 != plan.entry_model
+        || info.entry_points[0].1 != plan.entry_name
+    {
+        return Err(format!(
+            "{} lit-gate: validators disagree (emitter \
+             bound {} words {} instr {} vs gate bound {} \
+             words {} instr {})",
+            name,
+            info.id_bound,
+            info.word_count,
+            info.instruction_count,
+            plan.bound,
+            plan.words,
+            plan.instructions
+        ));
+    }
+    Ok(plan)
+}
+
+/// Lower one assembled stage through the contract door
+/// and gate the words. Returns the verdict plus the
+/// gated words when lowered (for vkCreateShaderModule).
+fn lower_stage(
+    name: &str,
+    stage: ShaderStage,
+    source: &str,
+) -> Result<(LitStageVerdict, Option<(Vec<u32>, SpirvPlan)>), String>
+{
+    let assembled = match AssembledShader::new(
+        name,
+        stage,
+        AssemblyLanguage::Glsl,
+        "main",
+        source,
+    ) {
+        Ok(a) => a,
+        Err(e) => {
+            return Ok((
+                LitStageVerdict::Blocked {
+                    blocked: e.blocked,
+                    message: e.message.clone(),
+                },
+                None,
+            ));
+        }
+    };
+    let hash = assembled.hash;
+    let mut unit = ShaderCompileUnit::new(assembled);
+    match unit.try_lower() {
+        Ok(()) => {}
+        Err(e) => {
+            // A blocked attempt leaves the unit untouched:
+            // not ready, compile_blocked, not executed.
+            if unit.ready || !unit.compile_blocked
+                || unit.executed
+            {
+                return Err(format!(
+                    "{} lit-gate: blocked lowering left \
+                     unit ready={} compile_blocked={} \
+                     executed={}",
+                    name,
+                    unit.ready,
+                    unit.compile_blocked,
+                    unit.executed
+                ));
+            }
+            return Ok((
+                LitStageVerdict::Blocked {
+                    blocked: e.blocked,
+                    message: e.message.clone(),
+                },
+                None,
+            ));
+        }
+    }
+    if !unit.ready || unit.compile_blocked || unit.executed {
+        return Err(format!(
+            "{} lit-gate: lowered unit flags ready={} \
+             compile_blocked={} executed={}",
+            name, unit.ready, unit.compile_blocked,
+            unit.executed
+        ));
+    }
+    let words = match &unit.compiled {
+        Some(m) => m.words.clone(),
+        None => {
+            return Err(format!(
+                "{} lit-gate: try_lower ok but no module",
+                name
+            ));
+        }
+    };
+    // Report counts come from a second, identical
+    // lowering through lower_glsl_subset (deterministic;
+    // word equality is checked, drift is loud).
+    let lowered = match lower_glsl_subset(source, stage) {
+        Ok(l) => l,
+        Err(e) => {
+            return Err(format!(
+                "{} lit-gate: contract lowering ok but \
+                 subset lowering refused: {}",
+                name, e.message
+            ));
+        }
+    };
+    if lowered.words != words {
+        return Err(format!(
+            "{} lit-gate: contract/subset lowering words \
+             differ ({} vs {})",
+            name,
+            words.len(),
+            lowered.words.len()
+        ));
+    }
+    let plan = gate_words(name, &words[..])?;
+    let verdict = LitStageVerdict::Lowered {
+        words: plan.words,
+        bound: plan.bound,
+        instructions: plan.instructions,
+        private_globals: lowered.private_globals,
+        dead_blocks: lowered.dead_blocks,
+        inputs: lowered.inputs,
+        outputs: lowered.outputs,
+        auto_locations: lowered.auto_locations,
+        uniform_blocks: lowered.uniform_blocks.len(),
+        samplers: lowered.samplers.len(),
+        source_hash: hash,
+    };
+    Ok((verdict, Some((words, plan))))
+}
+
+/// Census every registered variant. Assembly refusal
+/// (shadow) is a verdict on both stages naming the
+/// missing chunk, not an Err: the census is the
+/// registration. Gate/validator disagreement is Err.
+pub fn lit_gate_reports(
+) -> Result<Vec<LitVariantReport>, String> {
+    let variants = lit_variant_options();
+    let mut out: Vec<LitVariantReport> = Vec::new();
+    let mut i = 0usize;
+    while i < variants.len() {
+        let (name, options) = &variants[i];
+        let program = match assemble_lit_program(options) {
+            Ok(p) => p,
+            Err(e) => {
+                let verdict = LitStageVerdict::Blocked {
+                    blocked: e.blocked,
+                    message: e.message.clone(),
+                };
+                out.push(LitVariantReport {
+                    name,
+                    vertex_bytes: 0,
+                    fragment_bytes: 0,
+                    vertex_chunks: 0,
+                    fragment_chunks: 0,
+                    missing_chunks: 0,
+                    varyings: 0,
+                    attributes: 0,
+                    executed: false,
+                    validated: false,
+                    compile_blocked: true,
+                    vertex: verdict.clone(),
+                    fragment: verdict,
+                });
+                i += 1;
+                continue;
+            }
+        };
+        let (vertex, _) = lower_stage(
+            format!("{} vertex", name).as_str(),
+            ShaderStage::Vertex,
+            program.vertex_source.as_str(),
+        )?;
+        let (fragment, _) = lower_stage(
+            format!("{} fragment", name).as_str(),
+            ShaderStage::Fragment,
+            program.fragment_source.as_str(),
+        )?;
+        out.push(LitVariantReport {
+            name,
+            vertex_bytes: program.vertex_source.len(),
+            fragment_bytes: program.fragment_source.len(),
+            vertex_chunks: program.plan.vertex_chunks.len(),
+            fragment_chunks: program.plan.fragment_chunks.len(),
+            missing_chunks: program.plan.missing_chunks.len(),
+            varyings: program.plan.varyings.len(),
+            attributes: program.plan.attributes.len(),
+            executed: program.executed,
+            validated: program.validated,
+            compile_blocked: program.compile_blocked,
+            vertex,
+            fragment,
+        });
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// Gated lit words for real vkCreateShaderModule
+/// (spirv_module_frame): every stage that lowers,
+/// freshly assembled + lowered + gated in this call,
+/// in variant registration order (vertex before
+/// fragment per variant). Blocked stages contribute
+/// nothing; their verdicts are lit_gate_reports'.
+pub fn gated_lit_modules(
+) -> Result<Vec<(String, Vec<u32>, SpirvPlan)>, String> {
+    let variants = lit_variant_options();
+    let mut out: Vec<(String, Vec<u32>, SpirvPlan)> =
+        Vec::new();
+    let mut i = 0usize;
+    while i < variants.len() {
+        let (name, options) = &variants[i];
+        if let Ok(program) = assemble_lit_program(options) {
+            let stages = [
+                ("vertex", ShaderStage::Vertex,
+                 program.vertex_source.as_str()),
+                ("fragment", ShaderStage::Fragment,
+                 program.fragment_source.as_str()),
+            ];
+            let mut s = 0usize;
+            while s < stages.len() {
+                let label =
+                    format!("{} {}", name, stages[s].0);
+                let (_, gated) = lower_stage(
+                    label.as_str(),
+                    stages[s].1,
+                    stages[s].2,
+                )?;
+                if let Some((words, plan)) = gated {
+                    out.push((label, words, plan));
+                }
+                s += 1;
+            }
+        }
+        i += 1;
+    }
+    Ok(out)
+}
