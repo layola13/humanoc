@@ -1,0 +1,884 @@
+// Welcome scene wiring execution (eevee line 4, scene
+// round): hb_eevee_probe octahedral env probe + planar
+// floor reflection on the real playcanvas_welcome
+// scene. Scene parameters are parsed from the committed
+// examples/playcanvas_welcome/playcanvas_welcome.humanoc
+// (single source; missing field = loud failure, no
+// hardcoded fallback) and injected into own GLSL
+// (welcome_shaders.rt), lowered through hb_pc_spirv and
+// really drawn on Vulkan (SwiftShader ICD): welcome env
+// atlas capture + mip convolve, planar mirrored-camera
+// capture, main frame with reflection on / planar off /
+// env-probe off controls so each contribution is
+// isolated by pixel difference. Geometry is the
+// analytic form of gen.ml shapes; GLB mesh
+// rasterisation stays loud blocked (registered in
+// docs/EEVEE_PROBE_EXEC.md). Bob traced welcome is the
+// sole acceptance truth; evidence lands in
+// build/eevee-probe-welcome*, never preview/ledger.
+
+use hb_eevee_probe::mirror::ppm_bytes;
+use hb_eevee_probe::types::{vec3, Vec3};
+use hb_gpu::fog_depth::{
+    create_color_render_pass, create_framebuffer,
+    create_pass_descriptor, create_pass_pipeline,
+    create_pipeline_layout, image_write, DescriptorImageInfo,
+    PassDescriptor,
+};
+use hb_gpu::fog_device::{bring_up_fog_device, teardown_fog_device};
+use hb_gpu::geometry::{upload_host_buffer, GeometryOutcome, HostBuffer};
+use hb_gpu::probe::ProbeOutcome;
+use hb_gpu::resources::create_shader_module;
+use hb_gpu::sys::*;
+use hb_pc_spirv::{lower_glsl_subset, validate_module, ShaderStage};
+
+use crate::gpu_pass::{
+    create_empty_layout, create_hdr_image, create_linear_sampler,
+    half_to_f64, submit_draw, GpuImage, PassDraw, Readback,
+    FORMAT_RGBA16F,
+};
+use crate::gpu_shaders;
+use crate::welcome_shaders::{self, WelcomeParams};
+
+pub const WELCOME_W: usize = 854;
+pub const WELCOME_H: usize = 480;
+pub const ATLAS_EXTENT: usize = 128;
+pub const SCENE_PATH: &str =
+    "examples/playcanvas_welcome/playcanvas_welcome.humanoc";
+
+#[derive(Drop, Clone, Debug, Default)]
+pub struct WelcomeStats {
+    pub device_name: String,
+    pub device_type: u32,
+    pub api_version: u32,
+    pub shader_words: usize,
+    pub atlas_peak_mip0: f64,
+    pub atlas_peak_mip4: f64,
+    pub capture_orange_px: usize,
+    pub capture_teal_px: usize,
+    pub capture_warm_px: usize,
+    pub floor_px: usize,
+    pub floor_contrib_mean: f64,
+    pub frame_contrib: f64,
+    pub reflect_orange_px: usize,
+    pub reflect_teal_px: usize,
+    pub reflect_warm_px: usize,
+    pub reflect_logo_px: usize,
+    pub env_px: usize,
+    pub env_contrib_mean: f64,
+    pub main_mean_lum: f64,
+    pub off_mean_lum: f64,
+    pub checks: usize,
+}
+
+#[derive(Drop)]
+pub struct WelcomeFail {
+    pub blocked: bool,
+    pub msg: String,
+}
+
+fn fail(msg: String) -> WelcomeFail {
+    WelcomeFail { blocked: false, msg }
+}
+
+fn fail_of(outcome: ProbeOutcome) -> WelcomeFail {
+    match outcome {
+        ProbeOutcome::Blocked(msg) => {
+            WelcomeFail { blocked: true, msg }
+        }
+        ProbeOutcome::Err(msg) => fail(msg),
+        ProbeOutcome::Ok(_) => {
+            fail(String::from("welcome probe: outcome misuse"))
+        }
+    }
+}
+
+fn lum(c: Vec3) -> f64 {
+    0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z
+}
+
+// ---- .humanoc parsing (single source, loud) ----
+
+fn find_line<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    for line in text.lines() {
+        if line.starts_with(prefix) {
+            return Some(line);
+        }
+    }
+    None
+}
+
+fn parse_f64(s: &str, what: &str) -> Result<f64, WelcomeFail> {
+    match s.trim().parse::<f64>() {
+        Ok(v) => Ok(v),
+        Err(_) => Err(fail(format!(
+            "welcome scene {}: bad number {:?}",
+            what, s
+        ))),
+    }
+}
+
+fn parse_triple(s: &str, what: &str) -> Result<[f64; 3], WelcomeFail> {
+    let parts: Vec<&str> = s.split(',').collect();
+    if parts.len() != 3 {
+        return Err(fail(format!(
+            "welcome scene {}: want x,y,z got {:?}",
+            what, s
+        )));
+    }
+    Ok([
+        parse_f64(parts[0], what)?,
+        parse_f64(parts[1], what)?,
+        parse_f64(parts[2], what)?,
+    ])
+}
+
+/// Value after `key=` up to ';' or end of line.
+fn key_value<'a>(
+    line: &'a str,
+    key: &str,
+    what: &str,
+) -> Result<&'a str, WelcomeFail> {
+    let pat = format!("{}=", key);
+    match line.find(pat.as_str()) {
+        Some(i) => {
+            let rest = &line[i + pat.len()..];
+            match rest.find(';') {
+                Some(j) => Ok(&rest[..j]),
+                None => Ok(rest),
+            }
+        }
+        None => Err(fail(format!(
+            "welcome scene {}: missing {}= in {:?}",
+            what, key, line
+        ))),
+    }
+}
+
+fn line_or<'a>(
+    text: &'a str,
+    prefix: &str,
+) -> Result<&'a str, WelcomeFail> {
+    match find_line(text, prefix) {
+        Some(l) => Ok(l),
+        None => Err(fail(format!(
+            "welcome scene: missing line {}* in {}",
+            prefix, SCENE_PATH
+        ))),
+    }
+}
+
+/// part=<name>:<glb>:<kind>:<r,g,b>[:<bone>] colour.
+fn part_color(
+    text: &str,
+    name: &str,
+) -> Result<[f64; 3], WelcomeFail> {
+    let prefix = format!("part={}:", name);
+    let line = line_or(text, prefix.as_str())?;
+    let fields: Vec<&str> = line.split(':').collect();
+    if fields.len() < 4 {
+        return Err(fail(format!(
+            "welcome scene part {}: short line {:?}",
+            name, line
+        )));
+    }
+    parse_triple(fields[3], name)
+}
+
+fn mat_number(
+    text: &str,
+    name: &str,
+    key: &str,
+) -> Result<f64, WelcomeFail> {
+    let prefix = format!("mat={};", name);
+    let line = line_or(text, prefix.as_str())?;
+    parse_f64(key_value(line, key, name)?, name)
+}
+
+pub fn parse_welcome_scene() -> Result<WelcomeParams, WelcomeFail> {
+    let text = match std::fs::read_to_string(SCENE_PATH) {
+        Ok(t) => t,
+        Err(e) => {
+            return Err(fail(format!(
+                "welcome scene: read {}: {} (run from repo root)",
+                SCENE_PATH, e
+            )));
+        }
+    };
+    let cam_line = line_or(&text, "camera=")?;
+    let cam_fields: Vec<&str> =
+        cam_line["camera=".len()..].split(':').collect();
+    if cam_fields.len() != 3 {
+        return Err(fail(format!(
+            "welcome scene camera: want pos:target:fov got {:?}",
+            cam_line
+        )));
+    }
+    let bg_line = line_or(&text, "background=")?;
+    let bg_fields: Vec<&str> =
+        bg_line["background=".len()..].split(':').collect();
+    let env_line = line_or(&text, "environment=")?;
+    let env_fields: Vec<&str> =
+        env_line["environment=".len()..].split(':').collect();
+    if env_fields.len() != 2 {
+        return Err(fail(format!(
+            "welcome scene environment: want name:intensity \
+             got {:?}",
+            env_line
+        )));
+    }
+    let logo_line = line_or(&text, "mat=logo_ra;")?;
+    Ok(WelcomeParams {
+        cam: parse_triple(cam_fields[0], "camera pos")?,
+        target: parse_triple(cam_fields[1], "camera target")?,
+        fov_deg: parse_f64(cam_fields[2], "camera fov")?,
+        bg: parse_triple(bg_fields[0], "background")?,
+        fog: parse_f64(
+            &line_or(&text, "fog=")?["fog=".len()..],
+            "fog",
+        )?,
+        exposure: parse_f64(
+            &line_or(&text, "exposure=")?["exposure=".len()..],
+            "exposure",
+        )?,
+        env_intensity: parse_f64(env_fields[1], "environment")?,
+        floor_color: part_color(&text, "floor")?,
+        floor_rough: mat_number(&text, "floor", "roughness")?,
+        body_clearcoat: mat_number(&text, "body", "clearcoat")?,
+        body_rough: mat_number(&text, "body", "roughness")?,
+        logo_emissive: parse_triple(
+            key_value(logo_line, "emissive", "logo")?,
+            "logo emissive",
+        )?,
+        logo_emission: parse_f64(
+            key_value(logo_line, "emission", "logo")?,
+            "logo emission",
+        )?,
+        soft_l_color: part_color(&text, "softbox_l")?,
+        soft_l_emission: mat_number(
+            &text, "softbox_l", "emission",
+        )?,
+        soft_r_color: part_color(&text, "softbox_r")?,
+        soft_r_emission: mat_number(
+            &text, "softbox_r", "emission",
+        )?,
+        eye_color: part_color(&text, "eye_l")?,
+        cheek_color: part_color(&text, "cheek_l")?,
+    })
+}
+
+// ---- Vulkan chain (same shape as gpu_exec) ----
+
+#[derive(Drop)]
+struct Chain {
+    pipelines: Vec<VkHandle>,
+    framebuffers: Vec<VkHandle>,
+    modules: Vec<VkHandle>,
+    layouts: Vec<VkHandle>,
+    descriptors: Vec<PassDescriptor>,
+    render_passes: Vec<VkHandle>,
+    images: Vec<GpuImage>,
+    sampler: VkHandle,
+    readback: Option<HostBuffer>,
+}
+
+impl Chain {
+    fn new() -> Chain {
+        Chain {
+            pipelines: Vec::new(),
+            framebuffers: Vec::new(),
+            modules: Vec::new(),
+            layouts: Vec::new(),
+            descriptors: Vec::new(),
+            render_passes: Vec::new(),
+            images: Vec::new(),
+            sampler: 0,
+            readback: None,
+        }
+    }
+
+    unsafe fn destroy(&mut self, device: VkHandle) {
+        let _ = vkDeviceWaitIdle(device);
+        let mut i = 0usize;
+        while i < self.pipelines.len() {
+            vkDestroyPipeline(
+                device, self.pipelines[i], std::ptr::null(),
+            );
+            i += 1;
+        }
+        i = 0;
+        while i < self.framebuffers.len() {
+            vkDestroyFramebuffer(
+                device, self.framebuffers[i], std::ptr::null(),
+            );
+            i += 1;
+        }
+        i = 0;
+        while i < self.render_passes.len() {
+            vkDestroyRenderPass(
+                device, self.render_passes[i], std::ptr::null(),
+            );
+            i += 1;
+        }
+        i = 0;
+        while i < self.layouts.len() {
+            vkDestroyPipelineLayout(
+                device, self.layouts[i], std::ptr::null(),
+            );
+            i += 1;
+        }
+        i = 0;
+        while i < self.modules.len() {
+            vkDestroyShaderModule(
+                device, self.modules[i], std::ptr::null(),
+            );
+            i += 1;
+        }
+        i = 0;
+        while i < self.descriptors.len() {
+            self.descriptors[i].destroy(device);
+            i += 1;
+        }
+        if self.sampler != 0 {
+            vkDestroySampler(device, self.sampler, std::ptr::null());
+        }
+        if let Some(rb) = &self.readback {
+            rb.destroy(device);
+        }
+        i = 0;
+        while i < self.images.len() {
+            self.images[i].destroy(device);
+            i += 1;
+        }
+    }
+}
+
+unsafe fn lower_module(
+    chain: &mut Chain,
+    device: VkHandle,
+    name: &str,
+    stage: ShaderStage,
+    source: &str,
+    stats: &mut WelcomeStats,
+) -> Result<VkHandle, ProbeOutcome> {
+    let lowered = match lower_glsl_subset(source, stage) {
+        Ok(l) => l,
+        Err(e) => {
+            return Err(ProbeOutcome::Err(format!(
+                "welcome probe GLSL {} lowering {}: {}",
+                name,
+                if e.blocked { "BLOCKED" } else { "failed" },
+                e.message
+            )));
+        }
+    };
+    if let Err(e) = validate_module(&lowered.words[..]) {
+        return Err(ProbeOutcome::Err(format!(
+            "welcome probe SPIR-V {} invalid: {}",
+            name, e.message
+        )));
+    }
+    stats.shader_words += lowered.words.len();
+    println!(
+        "gpu: welcome {} lowered {} words ({} statements, \
+         {} samplers)",
+        name,
+        lowered.words.len(),
+        lowered.statements,
+        lowered.samplers.len()
+    );
+    let module = create_shader_module(device, &lowered.words[..], name)?;
+    chain.modules.push(module);
+    Ok(module)
+}
+
+unsafe fn sampler_layout(
+    chain: &mut Chain,
+    device: VkHandle,
+    views: &[VkHandle],
+) -> Result<(VkHandle, VkHandle), ProbeOutcome> {
+    let mut infos: Vec<DescriptorImageInfo> = Vec::new();
+    let mut i = 0usize;
+    while i < views.len() {
+        infos.push(DescriptorImageInfo {
+            sampler: chain.sampler,
+            image_view: views[i],
+            image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        });
+        i += 1;
+    }
+    let mut bindings: Vec<(u32, u32, u32)> = Vec::new();
+    let mut writes = Vec::new();
+    i = 0;
+    while i < views.len() {
+        bindings.push((
+            i as u32,
+            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            VK_SHADER_STAGE_FRAGMENT,
+        ));
+        writes.push(image_write(i as u32, &infos[i]));
+        i += 1;
+    }
+    let desc = create_pass_descriptor(
+        device, &bindings[..], &writes[..], chain.sampler,
+    )?;
+    chain.descriptors.push(desc);
+    let layout = create_pipeline_layout(device, desc.layout)?;
+    chain.layouts.push(layout);
+    Ok((layout, desc.set))
+}
+
+fn decode_hdr(bytes: &[u8], count: usize) -> Result<Vec<Vec3>, WelcomeFail> {
+    if bytes.len() < count * 8 {
+        return Err(fail(format!(
+            "welcome probe readback short: {} bytes for {} texels",
+            bytes.len(), count
+        )));
+    }
+    let mut out: Vec<Vec3> = Vec::new();
+    let mut i = 0usize;
+    while i < count {
+        let ch = |k: usize| {
+            let lo = bytes[i * 8 + k * 2] as u16;
+            let hi = bytes[i * 8 + k * 2 + 1] as u16;
+            half_to_f64(lo | (hi << 8))
+        };
+        out.push(vec3(ch(0), ch(1), ch(2)));
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// One fullscreen pass: lower frag, pipeline, draw into
+/// target mip view, read back HDR texels. sampled_after
+/// picks the render-pass final layout (atlas/capture are
+/// sampled by later passes; main frames are read back
+/// from colour-attachment layout).
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_pass(
+    chain: &mut Chain,
+    dev: &hb_gpu::fog_device::FogDevice,
+    vertex: VkHandle,
+    rp_sampled: VkHandle,
+    rp_color: VkHandle,
+    rb_buffer: VkHandle,
+    rb_memory: VkHandle,
+    name: &str,
+    frag_glsl: &str,
+    sample_views: &[VkHandle],
+    target_image: VkHandle,
+    target_view: VkHandle,
+    target_mip: u32,
+    width: u32,
+    height: u32,
+    sampled_after: bool,
+    stats: &mut WelcomeStats,
+) -> Result<Vec<Vec3>, ProbeOutcome> {
+    let device = dev.device;
+    let frag = lower_module(
+        chain, device, name, ShaderStage::Fragment,
+        frag_glsl, stats,
+    )?;
+    let (layout, set) = if sample_views.is_empty() {
+        let layout = create_empty_layout(device)?;
+        chain.layouts.push(layout);
+        (layout, 0)
+    } else {
+        sampler_layout(chain, device, sample_views)?
+    };
+    let rp = if sampled_after { rp_sampled } else { rp_color };
+    let pipe = create_pass_pipeline(
+        device, vertex, frag, layout, rp, width, height, 1,
+        false, false,
+    )?;
+    chain.pipelines.push(pipe);
+    let fb = create_framebuffer(
+        device, rp, &[target_view], width, height,
+    )?;
+    chain.framebuffers.push(fb);
+    let bytes = submit_draw(
+        device, dev.queue, dev.family,
+        &PassDraw {
+            render_pass: rp,
+            framebuffer: fb,
+            pipeline: pipe,
+            layout,
+            set,
+            width,
+            height,
+        },
+        Some(Readback {
+            image: target_image,
+            mip: target_mip,
+            width,
+            height,
+            old_layout: if sampled_after {
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+            } else {
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+            },
+            buffer: rb_buffer,
+            memory: rb_memory,
+        }),
+    )?
+    .ok_or_else(|| ProbeOutcome::Err(format!(
+        "welcome probe {}: no readback", name
+    )))?;
+    decode_hdr(&bytes, (width * height) as usize)
+        .map_err(|f| ProbeOutcome::Err(f.msg))
+}
+
+pub fn run_welcome(
+) -> Result<(WelcomeStats, Vec<(String, Vec<u8>)>), WelcomeFail> {
+    let params = parse_welcome_scene()?;
+    println!(
+        "welcome scene parsed from {}: cam {:?} -> {:?} fov {} \
+         floor {:?} rough {} env {} fog {} exposure {}",
+        SCENE_PATH, params.cam, params.target, params.fov_deg,
+        params.floor_color, params.floor_rough,
+        params.env_intensity, params.fog, params.exposure
+    );
+    let mut stats = WelcomeStats::default();
+    let dev = unsafe {
+        match bring_up_fog_device(b"humanoc-eevee-probe-welcome\0") {
+            Ok(d) => d,
+            Err(outcome) => return Err(fail_of(outcome)),
+        }
+    };
+    stats.device_name = dev.name.clone();
+    stats.device_type = dev.device_type;
+    stats.api_version = dev.api_version;
+    let mut chain = Chain::new();
+    let result =
+        unsafe { run_chain(&dev, &mut chain, &params, &mut stats) };
+    unsafe {
+        chain.destroy(dev.device);
+        teardown_fog_device(&dev);
+    }
+    match result {
+        Ok(evidence) => Ok((stats, evidence)),
+        Err(outcome) => Err(fail_of(outcome)),
+    }
+}
+
+unsafe fn run_chain(
+    dev: &hb_gpu::fog_device::FogDevice,
+    chain: &mut Chain,
+    params: &WelcomeParams,
+    stats: &mut WelcomeStats,
+) -> Result<Vec<(String, Vec<u8>)>, ProbeOutcome> {
+    let device = dev.device;
+    let type_flags = &dev.type_flags[..];
+    let aspect = WELCOME_W as f64 / WELCOME_H as f64;
+
+    let readback = match upload_host_buffer(
+        device, type_flags, VK_BUFFER_USAGE_TRANSFER_DST,
+        &vec![0u8; WELCOME_W * WELCOME_H * 8],
+        "welcome probe readback",
+    ) {
+        Ok(b) => b,
+        Err(GeometryOutcome::Blocked(m)) => {
+            return Err(ProbeOutcome::Blocked(m));
+        }
+        Err(GeometryOutcome::Err(m)) => {
+            return Err(ProbeOutcome::Err(m));
+        }
+        Err(GeometryOutcome::Ok(_)) => {
+            return Err(ProbeOutcome::Err(String::from(
+                "welcome probe readback outcome misuse",
+            )));
+        }
+    };
+    let rb_buffer = readback.buffer;
+    let rb_memory = readback.memory;
+    chain.readback = Some(readback);
+    chain.sampler = create_linear_sampler(device)?;
+    let rp_sampled = create_color_render_pass(
+        device, FORMAT_RGBA16F,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    )?;
+    chain.render_passes.push(rp_sampled);
+    let rp_color = create_color_render_pass(
+        device, FORMAT_RGBA16F,
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    )?;
+    chain.render_passes.push(rp_color);
+    let vertex = lower_module(
+        chain, device, "vertex", ShaderStage::Vertex,
+        gpu_shaders::VERTEX_GLSL, stats,
+    )?;
+
+    // ---- octahedral env probe: capture + convolve ----
+    let atlas = create_hdr_image(
+        device, type_flags, ATLAS_EXTENT as u32,
+        ATLAS_EXTENT as u32, 5, "welcome probe atlas",
+    )?;
+    let atlas_image = atlas.image;
+    let atlas_view = atlas.view;
+    let mip_views = atlas.mip_views.clone();
+    chain.images.push(atlas);
+    let mut gpu_mips: Vec<Vec<Vec3>> = Vec::new();
+    gpu_mips.push(run_pass(
+        chain, dev, vertex, rp_sampled, rp_color,
+        rb_buffer, rb_memory, "welcome-atlas-capture",
+        welcome_shaders::capture_atlas_glsl(params).as_str(),
+        &[], atlas_image, mip_views[0], 0,
+        ATLAS_EXTENT as u32, ATLAS_EXTENT as u32, true, stats,
+    )?);
+    let mut mip = 1usize;
+    while mip < 5 {
+        let extent = (ATLAS_EXTENT >> mip) as u32;
+        gpu_mips.push(run_pass(
+            chain, dev, vertex, rp_sampled, rp_color,
+            rb_buffer, rb_memory, "welcome-atlas-convolve",
+            welcome_shaders::convolve_glsl().as_str(),
+            &[mip_views[mip - 1]], atlas_image, mip_views[mip],
+            mip as u32, extent, extent, true, stats,
+        )?);
+        mip += 1;
+    }
+    let peak = |texels: &[Vec3]| {
+        let mut m = 0.0f64;
+        let mut i = 0usize;
+        while i < texels.len() {
+            m = m.max(lum(texels[i]));
+            i += 1;
+        }
+        m
+    };
+    stats.atlas_peak_mip0 = peak(&gpu_mips[0]);
+    stats.atlas_peak_mip4 = peak(&gpu_mips[4]);
+    println!(
+        "gpu: welcome atlas peak lum mip0 {:.3} mip4 {:.3}",
+        stats.atlas_peak_mip0, stats.atlas_peak_mip4
+    );
+    if !(stats.atlas_peak_mip0 > 0.5
+        && stats.atlas_peak_mip4 < stats.atlas_peak_mip0)
+    {
+        return Err(ProbeOutcome::Err(String::from(
+            "welcome probe atlas convolve blur missing",
+        )));
+    }
+    stats.checks += 1;
+
+    // ---- planar capture (mirrored camera -> RT) ----
+    let capture_img = create_hdr_image(
+        device, type_flags, WELCOME_W as u32, WELCOME_H as u32,
+        1, "welcome probe planar capture",
+    )?;
+    let capture_image = capture_img.image;
+    let capture_view = capture_img.view;
+    let capture_mip0 = capture_img.mip_views[0];
+    chain.images.push(capture_img);
+    let gpu_capture = run_pass(
+        chain, dev, vertex, rp_sampled, rp_color,
+        rb_buffer, rb_memory, "welcome-planar-capture",
+        welcome_shaders::planar_capture_glsl(params, aspect)
+            .as_str(),
+        &[atlas_view], capture_image, capture_mip0, 0,
+        WELCOME_W as u32, WELCOME_H as u32, true, stats,
+    )?;
+    let mut i = 0usize;
+    while i < gpu_capture.len() {
+        let c = gpu_capture[i];
+        if c.x > 0.30 && c.x > c.y * 1.45 && c.y > c.z {
+            stats.capture_orange_px += 1;
+        } else if c.y > 0.30 && c.y > c.x * 1.25 && c.z > c.x {
+            stats.capture_teal_px += 1;
+        } else if c.x > 0.35 && c.y > 0.25 && c.z < c.y * 0.85
+            && c.x < c.y * 1.45
+        {
+            stats.capture_warm_px += 1;
+        }
+        i += 1;
+    }
+    println!(
+        "gpu: welcome planar capture {}x{} mirrored px orange {} \
+         teal {} warm {}",
+        WELCOME_W, WELCOME_H, stats.capture_orange_px,
+        stats.capture_teal_px, stats.capture_warm_px
+    );
+    if stats.capture_orange_px < 1000 {
+        return Err(ProbeOutcome::Err(String::from(
+            "welcome probe planar capture missing mirrored body",
+        )));
+    }
+    stats.checks += 1;
+
+    // ---- main frames: on / planar off / env off ----
+    let main_img = create_hdr_image(
+        device, type_flags, WELCOME_W as u32, WELCOME_H as u32,
+        1, "welcome probe main",
+    )?;
+    let main_image = main_img.image;
+    let main_view = main_img.mip_views[0];
+    chain.images.push(main_img);
+    let variants = [
+        ("welcome-main", true, true),
+        ("welcome-main-planar-off", false, true),
+        ("welcome-main-env-off", true, false),
+    ];
+    let mut frames: Vec<Vec<Vec3>> = Vec::new();
+    let mut vi = 0usize;
+    while vi < variants.len() {
+        let (name, reflect_on, env_on) = variants[vi];
+        frames.push(run_pass(
+            chain, dev, vertex, rp_sampled, rp_color,
+            rb_buffer, rb_memory, name,
+            welcome_shaders::main_glsl(
+                params, aspect, reflect_on, env_on,
+            )
+            .as_str(),
+            &[atlas_view, capture_view], main_image, main_view,
+            0, WELCOME_W as u32, WELCOME_H as u32, false, stats,
+        )?);
+        vi += 1;
+    }
+    let on = &frames[0];
+    let planar_off = &frames[1];
+    let env_off = &frames[2];
+    let mean_lum = |px: &[Vec3]| {
+        let mut s = 0.0;
+        let mut i = 0usize;
+        while i < px.len() {
+            s += lum(px[i]);
+            i += 1;
+        }
+        s / px.len() as f64
+    };
+    stats.main_mean_lum = mean_lum(on);
+    stats.off_mean_lum = mean_lum(planar_off);
+    stats.frame_contrib = stats.main_mean_lum - stats.off_mean_lum;
+    // Floor pixels are exactly where the planar on/off
+    // difference is non-zero (controls differ only in
+    // the floor planar sample).
+    let mut floor_lum_sum = 0.0f64;
+    let mut env_lum_sum = 0.0f64;
+    i = 0;
+    while i < on.len() {
+        let d = on[i].sub(planar_off[i]);
+        if lum(d).abs() > 0.002 {
+            stats.floor_px += 1;
+            floor_lum_sum += lum(d);
+            if d.x > 0.03 && d.x > d.y * 1.45 && d.y > d.z {
+                stats.reflect_orange_px += 1;
+            } else if d.x > 0.10 && d.y > 0.10 && d.z > 0.10 {
+                // Bright mirror: softbox panels keep their
+                // hue, logo chevrons are near-white.
+                if d.y > d.x * 1.12 {
+                    stats.reflect_teal_px += 1;
+                } else if d.x > d.y * 1.12 {
+                    stats.reflect_warm_px += 1;
+                } else {
+                    stats.reflect_logo_px += 1;
+                }
+            }
+        }
+        let e = on[i].sub(env_off[i]);
+        if lum(e).abs() > 0.002 {
+            stats.env_px += 1;
+            env_lum_sum += lum(e);
+        }
+        i += 1;
+    }
+    if stats.floor_px > 0 {
+        stats.floor_contrib_mean =
+            floor_lum_sum / stats.floor_px as f64;
+    }
+    if stats.env_px > 0 {
+        stats.env_contrib_mean =
+            env_lum_sum / stats.env_px as f64;
+    }
+    println!(
+        "gpu: welcome main {}x{} mean lum on {:.4} planar-off \
+         {:.4}; floor px {} floor reflect contrib mean {:.4} \
+         frame {:.4}; reflect px orange {} teal {} warm {} \
+         logo {}; env px {} env contrib mean {:.4}",
+        WELCOME_W, WELCOME_H, stats.main_mean_lum,
+        stats.off_mean_lum, stats.floor_px,
+        stats.floor_contrib_mean, stats.frame_contrib,
+        stats.reflect_orange_px, stats.reflect_teal_px,
+        stats.reflect_warm_px, stats.reflect_logo_px,
+        stats.env_px, stats.env_contrib_mean
+    );
+    if stats.floor_px < 20000
+        || stats.floor_contrib_mean < 0.005
+        || stats.reflect_orange_px < 300
+    {
+        return Err(ProbeOutcome::Err(format!(
+            "welcome probe planar floor reflection weak: floor \
+             px {} contrib {} orange px {}",
+            stats.floor_px, stats.floor_contrib_mean,
+            stats.reflect_orange_px
+        )));
+    }
+    stats.checks += 1;
+    if stats.env_px < 1000 || stats.env_contrib_mean < 0.001 {
+        return Err(ProbeOutcome::Err(format!(
+            "welcome probe env atlas contribution weak: px {} \
+             contrib {}",
+            stats.env_px, stats.env_contrib_mean
+        )));
+    }
+    stats.checks += 1;
+
+    // ---- evidence PPMs (GPU readback texels) ----
+    let mut diff: Vec<Vec3> = Vec::new();
+    i = 0;
+    while i < on.len() {
+        let d = on[i].sub(planar_off[i]);
+        diff.push(vec3(d.x * 4.0, d.y * 4.0, d.z * 4.0));
+        i += 1;
+    }
+    let mut strip_w = 0usize;
+    mip = 0;
+    while mip < 5 {
+        strip_w += (ATLAS_EXTENT >> mip) + 2;
+        mip += 1;
+    }
+    let mut strip: Vec<Vec3> = Vec::new();
+    i = 0;
+    while i < strip_w * ATLAS_EXTENT {
+        strip.push(vec3(0.02, 0.02, 0.02));
+        i += 1;
+    }
+    let mut x_off = 0usize;
+    mip = 0;
+    while mip < 5 {
+        let extent = ATLAS_EXTENT >> mip;
+        let mut y = 0usize;
+        while y < extent {
+            let mut x = 0usize;
+            while x < extent {
+                strip[y * strip_w + x_off + x] =
+                    gpu_mips[mip][y * extent + x];
+                x += 1;
+            }
+            y += 1;
+        }
+        x_off += extent + 2;
+        mip += 1;
+    }
+    let mut evidence: Vec<(String, Vec<u8>)> = Vec::new();
+    evidence.push((
+        String::from("eevee-probe-welcome.ppm"),
+        ppm_bytes(WELCOME_W, WELCOME_H, on),
+    ));
+    evidence.push((
+        String::from("eevee-probe-welcome-off.ppm"),
+        ppm_bytes(WELCOME_W, WELCOME_H, planar_off),
+    ));
+    evidence.push((
+        String::from("eevee-probe-welcome-diff.ppm"),
+        ppm_bytes(WELCOME_W, WELCOME_H, &diff),
+    ));
+    evidence.push((
+        String::from("eevee-probe-welcome-capture.ppm"),
+        ppm_bytes(WELCOME_W, WELCOME_H, &gpu_capture),
+    ));
+    evidence.push((
+        String::from("eevee-probe-welcome-atlas.ppm"),
+        ppm_bytes(strip_w, ATLAS_EXTENT, &strip),
+    ));
+    Ok(evidence)
+}

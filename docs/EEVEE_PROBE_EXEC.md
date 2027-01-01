@@ -123,3 +123,78 @@ hb_gpu::sys，hb_cli 不链 GPU。VK_ICD_FILENAMES 未设时
   （语义面已有公式，未接执行）。
 - volume probe（irradiance grid）执行面未做：brick
   采样/trilinear 求值仍只有语义面公式，登记待下一轮。
+
+## Welcome 场景接线（线4 场景轮，2027-01-01 本地实测）
+
+用户此前判 welcome 反射都没有不及格，本轮把
+octahedral env probe + planar 地板反射接真 welcome
+场景真出反射帧。入口：
+`ocaml -I tools crates/hb_eevee_probe/welcome_probe.ml`
+（rattle `--unproved`，std `.rti` 复用，imports/image/
+link foreign 链同 gpu_probe.ml；SwiftShader 软件
+Vulkan，非真显卡；无 ICD/设备 loud BLOCKED exit 3）。
+证据 `build/eevee-probe-welcome.ppm`（反射开）、
+`-welcome-off.ppm`（planar 关对照）、
+`-welcome-diff.ppm`（开-关差 ×4）、
+`-welcome-capture.ppm`（镜像 capture RT）、
+`-welcome-atlas.ppm`（5 级 mip 条）、
+`-welcome-sidebyside.png`（左 eevee 非验收 / 右 bob
+traced `preview/png/playcanvas_welcome.png` 唯一验收，
+ffmpeg 并排）、`-welcome.txt` sidecar；不进
+preview/台账，eevee 帧非验收。
+
+- 真场景单源：`welcome_exec.rt`（884 行）运行时解析
+  已提交 `examples/playcanvas_welcome/
+  playcanvas_welcome.humanoc` 的 camera/target/fov、
+  background、fog、exposure、environment=studio:0.25、
+  floor 色/roughness 0.07、body clearcoat 0.6/
+  roughness 0.25、logo emissive/emission、双 softbox
+  色/emission、eye/cheek 色，注入 GLSL 常量；缺字段
+  大声失败无硬编码回退（负向探针：错 cwd 运行 exit 1
+  报场景路径）。几何为 gen.ml 形状的解析形
+  （`welcome_shaders.rt` 557 行：圆角盒 body SDF
+  步进、椭球眼/高光/腮红、+x 面与顶面 chevron 条、
+  定向 softbox 面板、z=0 地板）；GLB 网格光栅不在
+  probe 面，loud blocked 登记，不冒充网格等价。
+- 执行链（`welcome_main.rt` 132 行独立二进制根，
+  hb_cli 不链 GPU）：welcome 环境（暗棚背景 + teal/
+  warm softbox 瓣 + 前 fill 瓣 + 地板反弹）八面体
+  atlas capture 128² → convolve mip1..4 → planar
+  镜像相机（z 取反）capture 854×480 RT → 主帧三变体
+  （反射开 / planar 关 / env 关），自有 GLSL 经
+  hb_pc_spirv lowering（共 38732 words）真 draw +
+  readback。地板为场景电介质光泽面（metallic 0）：
+  Schlick F0=0.04 fresnel ×1.7 planar 反射强度校准
+  （上游 planar 反射强于纯电介质 F0，bob traced
+  地板同为强镜像）混 diffuse 与 capture 投影采样，
+  env probe 以地板 roughness 0.07 采样叠加；body 以
+  clearcoat/roughness 采样 atlas 做 env 反射 +
+  environment 强度 ambient。曝光用解析的 exposure
+  ×3.0 线性校准对 ppm tonemap。
+- 量化（854×480，4 项断言全过）：atlas 峰值亮度
+  mip0 1.330 → mip4 1.072（convolve 真模糊）；
+  planar capture 镜像像素橙 33478 / teal 12508；
+  地板像素 273644（开-关差非零即地板，对照只差
+  planar 采样），地板反射贡献均值亮度 +0.0612
+  （全帧 +0.0408，主帧平均亮度开 0.2384 / 关
+  0.1975）；反射像素分类橙（body 镜像）25395、
+  teal（左 softbox 镜像）12508、logo 近白 1278、
+  warm 0（如实：右 softbox 在此机位镜像色相被
+  bright 类吞/不在地板反射区）；env probe 贡献
+  像素 339371、均值 +0.0515（env 关对照隔离）。
+  目检并排：橙色渐变 body、眼/腮红、顶面 logo、
+  左 softbox 与其地板镜像、body 地板镜像均清晰，
+  反射不再缺失；与 bob traced 差异如实登记——
+  地平线地板带偏灰（掠射反射背景/env）、侧面
+  chevron 只露边（本帧静止姿态，bob 预览带 clip
+  yaw）、无 bloom/vignette/softbox 光晕、地板反射
+  无 roughness 模糊（锐利镜像）、body 饱和/曝光
+  为校准近似非 bob 等价。
+- 残余/blocked：GLB 网格光栅 + 真场景 cubemap
+  capture（atlas 仍解析环境求值）、GGX convolve、
+  roughness 模糊 planar、clip plane、parallax/
+  influence、probe select、SH shader、volume bake
+  同前登记；welcome clip 动画（hop/squash/blink/
+  yaw）未接本帧；CPU 对拍本轮未做（以 on/off/env
+  三对照像素差隔离 + 阈值断言为据，不冒充 CPU
+  等价）。
