@@ -5,8 +5,9 @@
 // rides the params shadow chain and the emitter
 // radius is the descriptor panel_radius slot of the
 // light params block (welcome softbox 0.38, car
-// headlight 0.07). Blocker search 9x9 over the capped
-// penumbra footprint -> average occluder depth ->
+// headlight 0.07). Blocker search dense 9x9 + sparse
+// outer ring to +-8 step 2 area-weight 4 (cap 8) over
+// the capped penumbra footprint -> average occluder ->
 // similar-triangles penumbra radius in texels (cap
 // SHADOW_PENUMBRA_MAX_TEXELS) -> disc-marginal
 // weighted PCF taps i*radius/6 (i=-5..5), each tap
@@ -26,8 +27,8 @@ use crate::gpu_plan::{
 };
 use crate::gpu_spirv::{ComputeModule, Id};
 use crate::shadow_map::{
-    SHADOW_BLOCKER_SEARCH_TEXELS, SHADOW_PCF_DISC_WEIGHTS,
-    SHADOW_PENUMBRA_MAX_TEXELS,
+    SHADOW_BLOCKER_OUTER_TEXELS, SHADOW_BLOCKER_SEARCH_TEXELS,
+    SHADOW_PCF_DISC_WEIGHTS, SHADOW_PENUMBRA_MAX_TEXELS,
 };
 
 type V3 = [Id; 3];
@@ -147,6 +148,79 @@ pub fn shadow_atlas_sample_binding(
         }
         dy += 1;
     }
+    // Sparse outer ring mirror (CPU sample_atlas):
+    // step 2, annulus only, area weight 4, gated by
+    // dense-window radius estimate +1 (full ring
+    // when the dense window found no blocker).
+    let four = m.fconst(4.0);
+    let dense_denom = m.fmax(blocker_n, one);
+    let dense_blocker = m.fdiv(blocker_sum, dense_denom);
+    let dense_sep = m.fsub(dist, dense_blocker);
+    let dense_rnum = m.fmul(emitter_radius, dense_sep);
+    let dense_bsafe = m.fmax(dense_blocker, eps);
+    let dense_rworld = m.fdiv(dense_rnum, dense_bsafe);
+    let two0 = m.fconst(2.0);
+    let dtw0 = m.fmul(two0, dist);
+    let dtw1 = m.fmul(dtw0, tan_outer);
+    let dense_texel = m.fdiv(dtw1, res);
+    let dense_rraw = m.fdiv(dense_rworld, dense_texel);
+    let cap0 = m.fconst(SHADOW_PENUMBRA_MAX_TEXELS);
+    let dense_rcap = m.fmin(dense_rraw, cap0);
+    let dense_r = m.fmax(dense_rcap, zero);
+    let has_dense = m.flt(zero, blocker_n);
+    let r_est = m.select_f(has_dense, dense_r, cap0);
+    let r_gate1 = m.fadd(r_est, one);
+    let r_gate = m.fmul(r_gate1, r_gate1);
+    // True branch around the ring (locals carry the
+    // accumulators across the merge): r_est < 5 gates
+    // every outer tap out, and unrolled select-form
+    // loads timed out the full-frame SwiftShader
+    // dispatch (>60 s fence under load).
+    let sum_var = m.local_float(zero);
+    m.store(sum_var, blocker_sum);
+    let n_var = m.local_float(zero);
+    m.store(n_var, blocker_n);
+    let five = m.fconst(5.0);
+    let need_outer = m.fge(r_est, five);
+    let merge = m.if_begin(need_outer);
+    blocker_sum = m.load_f(sum_var);
+    blocker_n = m.load_f(n_var);
+    let mut oy = -SHADOW_BLOCKER_OUTER_TEXELS;
+    while oy <= SHADOW_BLOCKER_OUTER_TEXELS {
+        let oy_f = m.fconst(oy as f32);
+        let ty = m.fadd(cy, oy_f);
+        let mut ox = -SHADOW_BLOCKER_OUTER_TEXELS;
+        while ox <= SHADOW_BLOCKER_OUTER_TEXELS {
+            if ox.abs() > SHADOW_BLOCKER_SEARCH_TEXELS
+                || oy.abs() > SHADOW_BLOCKER_SEARCH_TEXELS
+            {
+                let ox_f = m.fconst(ox as f32);
+                let tx = m.fadd(cx, ox_f);
+                let stored = texel(
+                    m, binding, tile_base, res_u, res_m1, tx, ty,
+                );
+                let stored_bias = m.fadd(stored, bias);
+                let is_lit = m.fge(stored_bias, dist);
+                let d2 = m.fconst((ox * ox + oy * oy) as f32);
+                let in_gate = m.fge(r_gate, d2);
+                let not_lit = m.lnot(is_lit);
+                let take = m.land(not_lit, in_gate);
+                let w_stored = m.fmul(four, stored);
+                let blk_tap =
+                    m.select_f(take, w_stored, zero);
+                blocker_sum = m.fadd(blocker_sum, blk_tap);
+                let blk_n = m.select_f(take, four, zero);
+                blocker_n = m.fadd(blocker_n, blk_n);
+            }
+            ox += 2;
+        }
+        oy += 2;
+    }
+    m.store(sum_var, blocker_sum);
+    m.store(n_var, blocker_n);
+    m.if_end(merge);
+    blocker_sum = m.load_f(sum_var);
+    blocker_n = m.load_f(n_var);
     let floor_v = m.param(PARAM_SHADOW_FLOOR as u32);
     let span = m.fsub(one, floor_v);
     let nine = m.fconst(9.0);

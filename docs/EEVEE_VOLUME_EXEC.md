@@ -1184,3 +1184,74 @@ occluder 代理非真 GLB 深度；SSS cone 入射未耦合
 cubemap GI；其余同上（module execute GPU_BLOCKED、
 temporal reprojection、froxel 3D 纹理形态、真 GPU
 帧率未验）。PCSS blocker 搜索足迹一项残余本轮解除。
+
+## PCSS penumbra cap 4→8 + 稀疏外圈 blocker 搜索（线5，本轮）
+
+攻登记残余「penumbra cap 4 texel 截断更宽真
+penumbra（cap 几何 oracle mae/max/jump
+0.0673/0.1763/0.1804）」。基线先复现（同树 probe
+全绿）：selftest 223、welcome occupied 1,240,344
+meanT 0.924561 glow 32.6837 bloom bright
+45807/cover 40321、car occupied 975,346 meanT
+0.547654 beam 6.9339 bloom 1232、oracle welcome
+0.0027/0.0106/0.199 car 0.0015/0.0082/0.236。
+
+**形态**：cap 4→8 texel；blocker 搜索 = 稠密 9x9
+内窗 + 稀疏外圈（±8、步长 2、max(|dx|,|dy|)>4
+共 56 tap、面积权重 4），外圈由稠密窗半径估计
+r_est 门控（tap 距离² ≤ (r_est+1)²；稠密窗空时
+全圈回退；r_est<5 整圈跳过）。CPU + GLSL
+（scatter 与 resolve sss_shadow 两处）+ 手发
+SPIR-V（gpu_shadow，新增 gpu_spirv if_begin/if_end
+真分支、累加器走 local 变量跨 merge）三面同步。
+Eevee GPL 一行不抄。拒绝臂实测登记：(1) 稠密
+17x17 搜索 208 额外 tap，SPIR-V 展开成本拒绝；
+(2) 外圈无门控：welcome oracle mae
+0.0027→0.0048/max 0.0106→0.0229（圈外 blocker
+把深度平均拉深、半径低估），加半径门后 welcome/
+car oracle 与基线逐位一致；(3) 外圈 select 形
+无分支 SPIR-V：全帧 SwiftShader dispatch 超 60s
+fence 超时（负载下两次 VK_TIMEOUT），真分支跳过
+后通过。
+
+验证（SwiftShader 软件 Vulkan，非真 GPU、不报
+帧率，854×480 全帧 welcome/car）：
+
+    ocaml -I tools crates/hb_eevee_volume/probe.ml
+    ocaml -I tools crates/hb_eevee_volume/gpu_probe.ml
+
+- selftest 223（不变，门收紧：cap mae<0.012/
+  max<0.025/jump<0.15、cap2 max<0.35、外圈半宽
+  =cap 恒等、GLSL 外圈/clamp8 字符串负向探针——
+  删外圈则 cap mae 回 cap-4 量级 trip）；probe
+  全绿、gpu_probe **72 ok**。
+- oracle：原 cap 几何（真半径 7.0 texel）mae
+  0.0673→**0.0079**、max 0.1763→**0.0170**、跳变
+  0.1804→**0.1089**（真最大斜率约 0.091）；welcome
+  0.0027/0.0106/0.199、car 0.0015/0.0082/0.236
+  与基线逐位一致（小 penumbra 不受外圈污染）。
+- 帧 GPU=CPU 且与基线逐位一致（场景半径不触
+  cap、r_est<5 外圈全跳过，如实登记非画面增益）：
+  welcome occupied 1,240,344、meanT
+  0.924560/0.924561、glow 32.6836/32.6837、bloom
+  bright 45807/cover 40323；car occupied 975,346、
+  mean RGB (0.043250,0.018023,0.020880) 双侧一致、
+  SSS delta max R 0.002722、bloom 1232。SPIR-V
+  scatter 114909→127097w、resolve
+  108649→120837w（外圈展开成本，真分支运行时
+  跳过）。
+- 负向探针：bad ICD → BLOCKED exit 3、帧 mtime
+  不变、无假帧不回退 CPU；点光孪生 ninths 精确性
+  保持（外圈不入 lit3、emitter≤0 时 r_est=0 整圈
+  跳过）；no-blocker 恰 lit 保持。
+
+残余（大声登记，不假修）：penumbra cap 8 仍截断
+更宽真 penumbra（新 cap2 几何真半径 14 texel
+oracle mae/max/jump 0.1206/0.1769/0.1089）；
+car 几何 tap 量化跳变 0.236（真斜率 0.227）；
+atlas 仍 analytic occluder 代理非真 GLB 深度；
+SSS cone 入射未耦合；SH 只到 L2、探针烘焙自解析
+代理非 cubemap GI；其余同上（module execute
+GPU_BLOCKED、temporal reprojection、froxel 3D
+纹理形态、真 GPU 帧率未验）。penumbra cap 4
+截断一项残余本轮解除（cap 8 截断登记为新残余）。

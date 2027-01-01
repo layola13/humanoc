@@ -590,11 +590,13 @@ let () =
        (value "welcome_probe_l2_rel_max")
        (value "car_sss_front_incident_b")
        (value "car_sss_back_incident_b"));
-  (* PCSS half-plane disc-visibility oracle: 9x9 blocker
-     search + disc-marginal PCF tracks exact segment
-     visibility (pre-fix 3x3+box: welcome max 0.236 jump
-     0.40, car 0.177/0.40, cap 0.365); cap-truncated
-     geometry honestly worse, bounded below pre-fix. *)
+  (* PCSS half-plane disc-visibility oracle: dense 9x9 +
+     sparse outer-ring blocker search (cap 8) + disc-
+     marginal PCF tracks exact segment visibility
+     (pre-fix 3x3+box: welcome max 0.236 jump 0.40, car
+     0.177/0.40; former cap geometry r7.0 at cap 4 was
+     0.0673/0.1763/0.1804, now inside cap); cap2
+     geometry r14 > cap 8 honestly worse, bounded. *)
   check "pcss half-plane oracle audit"
     (value "pcss_audit_welcome_mae" < 0.006
      && value "pcss_audit_welcome_max" < 0.025
@@ -602,17 +604,22 @@ let () =
      && value "pcss_audit_car_mae" < 0.006
      && value "pcss_audit_car_max" < 0.025
      && value "pcss_audit_car_jump" < 0.29
-     && value "pcss_audit_cap_max" < 0.25
-     && value "pcss_audit_cap_jump" < 0.25)
+     && value "pcss_audit_cap_mae" < 0.012
+     && value "pcss_audit_cap_max" < 0.025
+     && value "pcss_audit_cap_jump" < 0.15
+     && value "pcss_audit_cap2_max" < 0.35
+     && value "pcss_audit_cap2_jump" < 0.25)
     (Printf.sprintf
        "welcome mae %.4f max %.4f jump %.4f car %.4f/%.4f/%.4f \
-        cap %.4f/%.4f/%.4f"
+        cap %.4f/%.4f/%.4f cap2 %.4f/%.4f/%.4f"
        (value "pcss_audit_welcome_mae")
        (value "pcss_audit_welcome_max")
        (value "pcss_audit_welcome_jump")
        (value "pcss_audit_car_mae") (value "pcss_audit_car_max")
        (value "pcss_audit_car_jump") (value "pcss_audit_cap_mae")
-       (value "pcss_audit_cap_max") (value "pcss_audit_cap_jump"));
+       (value "pcss_audit_cap_max") (value "pcss_audit_cap_jump")
+       (value "pcss_audit_cap2_mae") (value "pcss_audit_cap2_max")
+       (value "pcss_audit_cap2_jump"));
   (* SSS entry shadow coupling: car body sits outside
      both headlight shadow frustums (visibility exactly
      1, frame unchanged), welcome light-facing entry is

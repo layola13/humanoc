@@ -20,24 +20,30 @@ headlight beams with analytic SSS test channel), `composite`
 SSS channel weight registered), `shadow_map`
 (per-light 128x128 depth shadow atlas, true outer-cone
 frustum, cube/body box + floor occluders, PCSS sampled
-in froxel scatter for welcome/car: 9x9 blocker search
+in froxel scatter for welcome/car: dense 9x9 blocker
+search + sparse outer ring to +-8 texels at step 2
+(area weight 4, gated by the dense-window radius
+estimate +1 so small penumbrae are bit-unchanged;
+dense 17x17 rejected on unrolled SPIR-V tap cost)
 over the capped penumbra footprint (search radius =
 penumbra radius by similar triangles; the old 3x3
 window returned exactly lit inside the true penumbra)
 -> average blocker depth -> similar-triangles penumbra
 radius for the descriptor emitter/panel radius
 (welcome 0.38, car 0.07; representative 2.50/2.81
-texels, cap 4) -> disc-marginal weighted PCF taps
+texels, cap 8) -> disc-marginal weighted PCF taps
 i*radius/6 (i=-5..5, w=sqrt(1-(i/6)^2), each tap
 bilinear in visibility over its 2x2 texels, weights
 sum to 1 per tap, uniform fields exact; continuous
 limit is the exact circular-segment disc visibility
 -- half-plane oracle audit welcome mae/max/jump
-0.0027/0.0106/0.199, car 0.0015/0.0082/0.236, cap
-0.0673/0.1763/0.1804 vs 7-tap floored
-0.0047/0.0218/0.167, 0.0117/0.0665/0.306,
-0.0705/0.1963/0.1669; jump vs true max slopes
-0.181/0.227), contact hardening + distance
+0.0027/0.0106/0.199, car 0.0015/0.0082/0.236, former
+cap geometry (true radius 7.0 texels) now inside
+cap 8: 0.0079/0.0170/0.109 vs cap-4
+0.0673/0.1763/0.1804; new cap2 geometry (radius 14
+> cap 8) 0.1206/0.1769/0.109 registered truncation;
+jump vs true max slopes 0.181/0.227), contact
+hardening + distance
 softening; emitter <= 0 is exactly the old 3x3 PCF
 point-light twin (inner search subset), no-blocker
 exactly lit; synthetic keeps analytic sphere),
@@ -161,9 +167,10 @@ executed in scatter (welcome; L2 only, no L3+; baked
 from analytic proxies, not a captured cubemap/true
 GI bake; shadow
 atlas likewise analytic occluder proxies, not true
-GLB depth; PCSS penumbra cap 4 texels still truncates
-wider true penumbrae -- cap-geometry oracle audit
-mae/max/jump 0.070/0.196/0.167, registered), SSS cone-
+GLB depth; PCSS penumbra cap 8 texels still truncates
+wider true penumbrae -- cap2-geometry (radius 14)
+oracle audit mae/max/jump 0.1206/0.1769/0.109,
+registered), SSS cone-
 coupled entry (shadow-coupled entry executed, see
 above; rejection executes over the
 materialised analytic-geometry G-buffer; cross-line
