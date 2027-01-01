@@ -560,6 +560,183 @@ let bake src dst entity rewrite_material want_meshes want_mats =
      (%d verts, %d dup tris degenerated)\n%!"
     dst !baked !deduped
 
+(* ---- vignette: alpha-gradient billboard compensating
+   the blocked CameraFrame vignette (no project key).
+   Black radial-gradient quad facing the host camera at
+   depth 30, alpha 0 centre -> 0.55 corners. Registered
+   compensation, not the post pass: static, camera-
+   locked. Pixelation compose chunk stays blocked. ---- *)
+let crc_table =
+  Array.init 256 (fun n ->
+    let c = ref n in
+    for _ = 1 to 8 do
+      c := if !c land 1 <> 0 then 0xEDB88320 lxor (!c lsr 1)
+           else !c lsr 1
+    done; !c)
+
+let crc32 s =
+  let c = ref 0xFFFFFFFF in
+  String.iter
+    (fun ch ->
+       c := crc_table.((!c lxor Char.code ch) land 255)
+            lxor (!c lsr 8))
+    s;
+  !c lxor 0xFFFFFFFF
+
+let adler32 s =
+  let a = ref 1 and b = ref 0 in
+  String.iter
+    (fun ch ->
+       a := (!a + Char.code ch) mod 65521;
+       b := (!b + !a) mod 65521)
+    s;
+  (!b lsl 16) lor !a
+
+let be32 v =
+  String.init 4 (fun i -> Char.chr ((v lsr (24 - 8 * i)) land 255))
+
+let png_chunk typ data =
+  be32 (String.length data) ^ typ ^ data
+  ^ be32 (crc32 (typ ^ data))
+
+let vignette_png () =
+  let w = 512 and h = 288 in
+  let raw = Buffer.create (h * (w * 4 + 1)) in
+  for y = 0 to h - 1 do
+    Buffer.add_char raw '\000';
+    for x = 0 to w - 1 do
+      let u = float_of_int x /. float_of_int w in
+      let v = float_of_int y /. float_of_int h in
+      let du = 2. *. u -. 1. and dv = 2. *. v -. 1. in
+      let r = sqrt (du *. du +. dv *. dv) /. sqrt 2. in
+      let t = max 0. (min 1. ((r -. 0.55) /. 0.45)) in
+      let alpha = t *. t *. (3. -. 2. *. t) *. 0.55 in
+      Buffer.add_string raw "\000\000\000";
+      Buffer.add_char raw
+        (Char.chr (int_of_float (alpha *. 255. +. 0.5)))
+    done
+  done;
+  let raw = Buffer.contents raw in
+  let z = Buffer.create (String.length raw + 64) in
+  Buffer.add_string z "\120\001";
+  let rec blocks off =
+    let len = min 65535 (String.length raw - off) in
+    let last = off + len = String.length raw in
+    Buffer.add_char z (if last then '\001' else '\000');
+    Buffer.add_char z (Char.chr (len land 255));
+    Buffer.add_char z (Char.chr (len lsr 8));
+    Buffer.add_char z (Char.chr (lnot len land 255));
+    Buffer.add_char z (Char.chr (lnot (len lsr 8) land 255));
+    Buffer.add_substring z raw off len;
+    if not last then blocks (off + len)
+  in
+  blocks 0;
+  Buffer.add_string z (be32 (adler32 raw));
+  "\137PNG\r\n\026\n"
+  ^ png_chunk "IHDR" (be32 w ^ be32 h ^ "\008\006\000\000\000")
+  ^ png_chunk "IDAT" (Buffer.contents z)
+  ^ png_chunk "IEND" ""
+
+let add_f32 buf v =
+  let b = Int32.bits_of_float v in
+  for i = 0 to 3 do
+    Buffer.add_char buf
+      (Char.chr (Int32.to_int
+                   (Int32.logand (Int32.shift_right_logical b (8 * i))
+                      255l)))
+  done
+
+let write_vignette () =
+  (* glTF coords from host camera (see .humanoc) *)
+  let cam = (-72.9, 82., 108.7) and look = (-82., 72., -20.) in
+  let sub (ax, ay, az) (bx, by, bz) =
+    (ax -. bx, ay -. by, az -. bz) in
+  let cross (ax, ay, az) (bx, by, bz) =
+    (ay *. bz -. az *. by, az *. bx -. ax *. bz,
+     ax *. by -. ay *. bx) in
+  let norm (x, y, z) =
+    let l = sqrt (x *. x +. y *. y +. z *. z) in
+    (x /. l, y /. l, z /. l) in
+  let add3 (x, y, z) (a, b, c) s =
+    (x +. a *. s, y +. b *. s, z +. c *. s) in
+  let fwd = norm (sub look cam) in
+  let right = norm (cross fwd (0., 1., 0.)) in
+  let up2 = cross right fwd in
+  let depth = 30. in
+  let centre = add3 cam fwd depth in
+  let hh = tan (40. *. Float.pi /. 180.) *. depth *. 1.02 in
+  let hw = hh *. 16. /. 9. in
+  let corner su sv =
+    add3 (add3 centre right (su *. hw)) up2 (sv *. hh) in
+  let corners =
+    [ corner (-1.) (-1.); corner 1. (-1.);
+      corner 1. 1.; corner (-1.) 1. ] in
+  let binout = Buffer.create 65536 in
+  let view data =
+    let off = Buffer.length binout in
+    Buffer.add_buffer binout data; pad4 binout '\000';
+    (off, Buffer.length data) in
+  let pb = Buffer.create 64 and nb = Buffer.create 64
+  and ub = Buffer.create 32 and ib = Buffer.create 32 in
+  List.iter (fun (x, y, z) ->
+    add_f32 pb x; add_f32 pb y; add_f32 pb z) corners;
+  let (fx, fy, fz) = fwd in
+  for _ = 1 to 4 do
+    add_f32 nb (-. fx); add_f32 nb (-. fy); add_f32 nb (-. fz)
+  done;
+  List.iter (fun (u, v) -> add_f32 ub u; add_f32 ub v)
+    [ (0., 1.); (1., 1.); (1., 0.); (0., 0.) ];
+  List.iter (add_u32 ib) [ 0; 1; 2; 0; 2; 3 ];
+  let (po, pl) = view pb and (no, nl) = view nb
+  and (uo, ul) = view ub and (io, il) = view ib in
+  let png = vignette_png () in
+  let imgo = Buffer.length binout in
+  Buffer.add_string binout png; pad4 binout '\000';
+  let (minx, miny, minz, maxx, maxy, maxz) =
+    List.fold_left (fun (a, b, c, d, e, f) (x, y, z) ->
+      (min a x, min b y, min c z, max d x, max e y, max f z))
+      (1e9, 1e9, 1e9, -1e9, -1e9, -1e9) corners in
+  let json = Printf.sprintf
+      "{\"asset\":{\"version\":\"2.0\",\"generator\":\
+       \"humanoc playcanvas_depth_of_field gen\"},\
+       \"scene\":0,\"scenes\":[{\"nodes\":[0]}],\
+       \"nodes\":[{\"name\":\"vignette\",\"mesh\":0}],\
+       \"meshes\":[{\"name\":\"vignette\",\"primitives\":[{\
+       \"attributes\":{\"POSITION\":0,\"NORMAL\":1,\
+       \"TEXCOORD_0\":2},\"indices\":3,\"material\":0}]}],\
+       \"materials\":[{\"name\":\"vignette\",\
+       \"doubleSided\":true,\"alphaMode\":\"BLEND\",\
+       \"emissiveFactor\":[0,0,0],\
+       \"pbrMetallicRoughness\":{\"baseColorTexture\":\
+       {\"index\":0},\"baseColorFactor\":[0,0,0,1],\
+       \"metallicFactor\":0,\"roughnessFactor\":1}}],\
+       \"images\":[{\"mimeType\":\"image/png\",\
+       \"bufferView\":4}],\"textures\":[{\"sampler\":0,\
+       \"source\":0}],\"samplers\":[{\"magFilter\":9729,\
+       \"minFilter\":9987,\"wrapS\":33071,\"wrapT\":33071}],\
+       \"accessors\":[\
+       {\"bufferView\":0,\"componentType\":5126,\"count\":4,\
+       \"type\":\"VEC3\",\"min\":[%g,%g,%g],\"max\":[%g,%g,%g]},\
+       {\"bufferView\":1,\"componentType\":5126,\"count\":4,\
+       \"type\":\"VEC3\"},\
+       {\"bufferView\":2,\"componentType\":5126,\"count\":4,\
+       \"type\":\"VEC2\"},\
+       {\"bufferView\":3,\"componentType\":5125,\"count\":6,\
+       \"type\":\"SCALAR\"}],\
+       \"bufferViews\":[\
+       {\"buffer\":0,\"byteOffset\":%d,\"byteLength\":%d},\
+       {\"buffer\":0,\"byteOffset\":%d,\"byteLength\":%d},\
+       {\"buffer\":0,\"byteOffset\":%d,\"byteLength\":%d},\
+       {\"buffer\":0,\"byteOffset\":%d,\"byteLength\":%d},\
+       {\"buffer\":0,\"byteOffset\":%d,\"byteLength\":%d}],\
+       \"buffers\":[{\"byteLength\":%d}]}"
+      minx miny minz maxx maxy maxz
+      po pl no nl uo ul io il imgo (String.length png)
+      (Buffer.length binout) in
+  write_glb "vignette.glb" json binout;
+  print_endline
+    "playcanvas_depth_of_field: vignette.glb written"
+
 let () =
   fetch
     "https://raw.githubusercontent.com/playcanvas/engine/main/examples/assets/models/apartment.glb"
@@ -591,5 +768,6 @@ let () =
        let pbr = set_field "metallicFactor" (Num 0.2) pbr in
        let pbr = set_field "roughnessFactor" (Num 0.55) pbr in
        set_field "pbrMetallicRoughness" pbr m) 1 1;
+  write_vignette ();
   print_endline
     "playcanvas_depth_of_field: baked assets ready"

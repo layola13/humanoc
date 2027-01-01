@@ -59,9 +59,9 @@ Action，bob traced 唯一验收，fast/fastpl/GPU
 | camera-frame/anti-aliasing | 4 | 365 | examples/playcanvas_anti_aliasing | 已建例（下表，线6第4例，2027-01-01 整合入本树攻90，线5 攻90轮 90 恰线±5 不硬报） |
 | camera-frame/auto-exposure | 4 | 464 | examples/playcanvas_auto_exposure | 已建例（下表，线4第9例，线5攻90 90 恰线±5） |
 | camera-frame/custom-compose-shader | 4 | 341 | examples/playcanvas_custom_compose_shader | 已建例（下表，线3第11例，线5攻90 90 恰线±5） |
-| camera-frame/depth-of-field | 4 | 399 | examples/playcanvas_depth_of_field | 已建例（下表，线4第13例，线5攻90 87±5 未达90） |
+| camera-frame/depth-of-field | 4 | 399 | examples/playcanvas_depth_of_field | 已建例（下表，线4第13例，线5攻90 88±5 未达90） |
 | camera-frame/dynamic-sky | 4 | 433 | — | 未映射 |
-| camera-frame/hdr | 4 | 412 | examples/playcanvas_hdr | 已建例（下表，线3第12例，线5攻90 89±5 未达90） |
+| camera-frame/hdr | 4 | 412 | examples/playcanvas_hdr | 已建例（下表，线3第12例，线5攻90 90 恰线±5） |
 | camera-frame/ink-outline | 4 | 671 | examples/playcanvas_ink_outline | 已建例（下表，线4第8例，线5攻90轮 90 恰线±5） |
 | camera-frame/lens-flare | 4 | 553 | examples/playcanvas_lens_flare | 已建例（下表，线4第10例，线5攻90 89±5 未达90） |
 | camera-frame/post-processing | 4 | 1057 | — | 未映射（bloom 标量面有） |
