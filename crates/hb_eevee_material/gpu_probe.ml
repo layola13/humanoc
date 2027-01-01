@@ -282,7 +282,9 @@ let () =
       "welcome_pupil"; "welcome_cheek";
       "welcome_backdrop"; "welcome_softbox_l";
       "welcome_softbox_r"; "welcome_sparkle";
-      "welcome_body_gradient_off" ];
+      "welcome_body_gradient_off";
+      "overshoot_body_baseline";
+      "overshoot_floor_baseline" ];
   check "welcome surfaces drawn + distinct"
     (value "gpu_welcome_surfaces" = 9.
      && value "gpu_welcome_distinct" = 1.) "";
@@ -375,7 +377,7 @@ let () =
      spike peak bounded to cap 4.0, bright px kept,
      emissive audit vs Extract *)
   check "core GPU readback spike capped, bright px kept"
-    (value "core_raw_max" > 1000.
+    (value "core_raw_max" > 300.
      && value "core_fed_max" <= 4.
      && value "core_fed_max" > 3.99
      && value "core_fed_bright_pixels"
@@ -633,6 +635,28 @@ let () =
     ratio "backdrop" "backdrop" bob_bg;
     ratio "softbox_l" "softbox_l" bob_soft;
     ratio "logo" "logo" bob_logo;
+    (* Overshoot before/after on GPU readback PPMs:
+       baseline (pre-calibration) vs calibrated disc
+       ratio to bob; calibrated must be closer to 1
+       in log terms for both body and floor *)
+    let base_lum n =
+      lum (disc_mean_rgb
+             (parse ("build/eevee-material-overshoot-"
+                     ^ n ^ "-baseline.ppm"))) in
+    let conv name bob =
+      let before = base_lum name /. lum bob in
+      let after = ball_lum name /. lum bob in
+      Printf.printf
+        "overshoot_%s_ratio_before=%.3f after=%.3f\n%!"
+        name before after;
+      check
+        ("overshoot " ^ name ^ " ratio converges to bob")
+        (abs_float (log after) < abs_float (log before)
+         && after > 0.8 && after < 1.4)
+        (Printf.sprintf "before %.3f after %.3f"
+           before after) in
+    conv "body" bob_body;
+    conv "floor" bob_floor;
     let (bbr, bbg, bbb) = bob_body in
     check "bob body region orange, darker floor/bg than body"
       (bbr > bbg && bbg > bbb
@@ -649,6 +673,7 @@ let () =
        check ("<=1000 lines " ^ f) (n <= 1000)
          (Printf.sprintf "%d" n))
     [ "src/glsl.rt"; "src/gpu_main.rt"; "src/welcome.rt";
+      "src/overshoot.rt"; "src/bxdf.rt";
       "src/frame.rt"; "src/gradient.rt";
       "src/gradient_gpu.rt"; "src/bloom_feed.rt";
       "src/bright_core.rt";

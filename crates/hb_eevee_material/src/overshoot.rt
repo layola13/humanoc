@@ -1,0 +1,320 @@
+// Material-side brightness overshoot convergence
+// (eevee branch, material line): the welcome balls
+// read brighter than the bob traced welcome regions
+// (display disc-mean luminance ratio ball/bob: body
+// 1.339 with the gradient midpoint, 1.302 after true
+// gradient sampling; floor 1.818; backdrop 1.257;
+// emissive logo/softbox 0.90-0.97, i.e. NOT over).
+// This module decomposes that overshoot factorially
+// before any calibration is applied, so the fix pays
+// only where the excess actually sits and does not
+// crush the specular highlight.
+//
+// Diagnosis (term toggles on the exact pre-round
+// params, see factorial_arms):
+//   * env double count: welcome_params added BOTH
+//     the host env-fill area light (power 42, the
+//     Extract compensation for the envAtlas bob
+//     cannot consume) AND a constant studio:0.25
+//     env term. The traced frame carries the fill
+//     only; the constant term is a second env.
+//   * direct irradiance scale: area lights became
+//     directional irradiance power/d^2, a point
+//     approximation of finite panels (softbox
+//     0.5x2, fill 3x2) that concentrates rim
+//     diffuse/specular on the ball. The 1/pi
+//     Lambertian total-power arm was measured and
+//     REJECTED: env_off+1/pi undershoots body to
+//     display ratio ~0.69 vs bob (worse in log
+//     terms than the 1.302 overshoot) -- bob host
+//     power is a calibrated compensation, not a
+//     physical total power, so 1/pi overcorrects.
+//     Chosen direct scale 0.7: named fitted
+//     calibration, same factor the light line
+//     calibrated its softbox source to; host power
+//     70/42 stay verbatim, only this crate's
+//     directional approximation is rescaled.
+//   * specular/clearcoat are NOT the disc-mean
+//     excess: specular_off collapses the peak
+//     (the highlight) while barely moving the disc
+//     mean, so dimming specular would crush the
+//     highlight and keep the overshoot. Emissive
+//     surfaces were already at/below bob and are
+//     untouched by the calibration.
+// Calibration (welcome.rt constants, single source):
+// direct irradiance x 0.7, constant env term x 0
+// (fill light remains the env compensation, exactly
+// as in the traced frame). Highlight preservation
+// is measured, not asserted: display peak stays
+// near-white and peak/disc contrast rises because
+// the disc mean falls further than the peak.
+// Residual ratio after calibration is geometry
+// (ball disc vs scene region: floor region mixes
+// planar reflection + shadowed dark, body region
+// is a rounded cube face, not a sphere) plus the
+// display transform (Reinhard+gamma here vs bob
+// exposure 0.25/neutral, core line's face) --
+// registered, not chased with more material gain.
+// bob traced remains sole acceptance; frames stay
+// in build/, never preview/ledger.
+
+use crate::bxdf::Rgb;
+use crate::error::{expect, EeveeMaterialResult};
+use crate::glsl::{shade_cpu, GpuBallParams};
+use crate::welcome::{
+    welcome_params, welcome_params_baseline,
+    welcome_surfaces, WelcomeSurface,
+    WELCOME_DIRECT_SCALE, WELCOME_ENV_SCALE,
+};
+
+fn luminance(c: Rgb) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
+/// Display transform of ball.rt/glsl.rt (Reinhard +
+/// gamma 1/2.2), per channel, 0..1 out.
+fn display(c: Rgb) -> Rgb {
+    let mut out = [0.0f32; 3];
+    let mut i = 0usize;
+    while i < 3 {
+        let t = c[i].max(0.0);
+        out[i] = (t / (1.0 + t)).powf(1.0 / 2.2);
+        i += 1;
+    }
+    out
+}
+
+/// Disc statistics of one ball arm (160px grid, same
+/// disc mask as the GPU ball PPM): linear and
+/// display disc-mean luminance, linear peak and its
+/// display value (highlight preservation measure).
+#[derive(Clone, Copy, Debug)]
+pub struct OvershootStats {
+    pub linear_disc_lum: f32,
+    pub display_disc_lum: f32,
+    pub display_disc_rgb: Rgb,
+    pub max_lum: f32,
+    pub display_max_lum: f32,
+    pub center_lum: f32,
+}
+
+pub fn disc_stats(params: &GpuBallParams) -> OvershootStats {
+    let size = 160usize;
+    let half = size as f32 * 0.5;
+    let mut lin_sum = 0.0f32;
+    let mut disp_sum = [0.0f32; 3];
+    let mut count = 0usize;
+    let mut max_lum = 0.0f32;
+    let mut y = 0usize;
+    while y < size {
+        let mut x = 0usize;
+        while x < size {
+            let u = ((x as f32 + 0.5) - half) / half / 0.92;
+            let w = (half - (y as f32 + 0.5)) / half / 0.92;
+            let r2 = u * u + w * w;
+            if r2 <= 1.0 {
+                let c = shade_cpu(
+                    params,
+                    [u, w, (1.0 - r2).sqrt()],
+                );
+                let lum = luminance(c);
+                lin_sum += lum;
+                let d = display(c);
+                disp_sum[0] += d[0];
+                disp_sum[1] += d[1];
+                disp_sum[2] += d[2];
+                count += 1;
+                if lum > max_lum {
+                    max_lum = lum;
+                }
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    let inv = 1.0 / count.max(1) as f32;
+    let display_disc_rgb = [
+        disp_sum[0] * inv,
+        disp_sum[1] * inv,
+        disp_sum[2] * inv,
+    ];
+    OvershootStats {
+        linear_disc_lum: lin_sum * inv,
+        display_disc_lum: luminance(display_disc_rgb),
+        display_disc_rgb,
+        max_lum,
+        display_max_lum: luminance(display([
+            max_lum, max_lum, max_lum,
+        ])),
+        center_lum: luminance(shade_cpu(
+            params,
+            [0.0, 0.0, 1.0],
+        )),
+    }
+}
+
+fn scale_lights(p: &mut GpuBallParams, s: f32) {
+    let mut c = 0usize;
+    while c < 3 {
+        p.scene.light_color[c] *= s;
+        p.light2_color[c] *= s;
+        p.light3_color[c] *= s;
+        c += 1;
+    }
+}
+
+/// Factorial arms for one welcome surface, all built
+/// from the exact pre-round baseline params by term
+/// toggles (no shader change: every arm is a uniform
+/// variant, so the GPU mirror judges the same arms).
+/// Order: baseline, env_off, direct_pi,
+/// env_off_direct_pi (rejected overcorrection),
+/// calibrated (env_off+direct 0.7, must equal the
+/// live welcome_params), then diagnostics
+/// specular_off / diffuse_off / coat_off / fill_off
+/// / softbox_off that locate the excess by term.
+pub fn factorial_arms(
+    surface: &WelcomeSurface,
+) -> [(&'static str, GpuBallParams); 10] {
+    let base = welcome_params_baseline(surface, 160);
+    let mut env_off = base;
+    env_off.scene.env_color = [0.0, 0.0, 0.0];
+    let mut direct_pi = base;
+    scale_lights(&mut direct_pi, 1.0 / crate::bxdf::PI);
+    let mut env_off_direct_pi = env_off;
+    scale_lights(
+        &mut env_off_direct_pi,
+        1.0 / crate::bxdf::PI,
+    );
+    let mut calibrated = env_off;
+    scale_lights(&mut calibrated, WELCOME_DIRECT_SCALE);
+    let mut specular_off = base;
+    specular_off.scene.material.specular = 0.0;
+    specular_off.scene.material.clearcoat = 0.0;
+    let mut diffuse_off = base;
+    diffuse_off.scene.material.base_color = [0.0, 0.0, 0.0];
+    let mut coat_off = base;
+    coat_off.scene.material.clearcoat = 0.0;
+    let mut fill_off = base;
+    fill_off.light3_color = [0.0, 0.0, 0.0];
+    let mut softbox_off = base;
+    softbox_off.scene.light_color = [0.0, 0.0, 0.0];
+    softbox_off.light2_color = [0.0, 0.0, 0.0];
+    [
+        ("baseline", base),
+        ("env_off", env_off),
+        ("direct_pi", direct_pi),
+        ("env_off_direct_pi", env_off_direct_pi),
+        ("calibrated", calibrated),
+        ("specular_off", specular_off),
+        ("diffuse_off", diffuse_off),
+        ("coat_off", coat_off),
+        ("fill_off", fill_off),
+        ("softbox_off", softbox_off),
+    ]
+}
+
+/// Stats for every arm of one surface, same order.
+pub fn factorial_stats(
+    surface: &WelcomeSurface,
+) -> [OvershootStats; 10] {
+    let arms = factorial_arms(surface);
+    [
+        disc_stats(&arms[0].1),
+        disc_stats(&arms[1].1),
+        disc_stats(&arms[2].1),
+        disc_stats(&arms[3].1),
+        disc_stats(&arms[4].1),
+        disc_stats(&arms[5].1),
+        disc_stats(&arms[6].1),
+        disc_stats(&arms[7].1),
+        disc_stats(&arms[8].1),
+        disc_stats(&arms[9].1),
+    ]
+}
+
+pub fn selftest() -> EeveeMaterialResult<usize> {
+    let mut passed = 0usize;
+    let surfaces = welcome_surfaces();
+    // Calibration constants are the named values:
+    // direct 0.7, env term removed (fill remains).
+    expect(
+        WELCOME_DIRECT_SCALE == 0.7
+            && WELCOME_ENV_SCALE == 0.0,
+        "overshoot calibration constants 0.7 + env 0",
+    )?;
+    passed += 1;
+    // Body (index 1) + floor (index 0): the 2x2 is
+    // monotone, calibrated is the live params, and
+    // the calibrated disc mean falls well below
+    // baseline while the display peak stays
+    // near-white (highlight not crushed) with
+    // peak/disc contrast not reduced.
+    let mut idx = 0usize;
+    while idx < 2 {
+        let surface = &surfaces[idx];
+        let stats = factorial_stats(surface);
+        let live = disc_stats(&welcome_params(surface, 160));
+        // Arms: 0 baseline, 1 env_off, 2 direct_pi,
+        // 3 env_off_direct_pi (rejected), 4 calibrated,
+        // 5 specular_off. Calibrated sits between the
+        // single-factor arms and the rejected arm.
+        expect(
+            stats[1].display_disc_lum
+                < stats[0].display_disc_lum
+                && stats[2].display_disc_lum
+                    < stats[0].display_disc_lum
+                && stats[4].display_disc_lum
+                    < stats[1].display_disc_lum
+                && stats[3].display_disc_lum
+                    < stats[4].display_disc_lum
+                && (live.display_disc_lum
+                    - stats[4].display_disc_lum)
+                    .abs()
+                    < 1e-6
+                && (live.max_lum - stats[4].max_lum).abs()
+                    < 1e-4,
+            "overshoot factorial order, calibrated = live",
+        )?;
+        expect(
+            stats[4].display_disc_lum
+                < stats[0].display_disc_lum * 0.85
+                && stats[4].display_max_lum > 0.90
+                && stats[4].max_lum > stats[4].linear_disc_lum
+                    * 10.0
+                && stats[4].display_max_lum
+                    / stats[4].display_disc_lum
+                    >= stats[0].display_max_lum
+                        / stats[0].display_disc_lum,
+            "overshoot disc falls, highlight kept",
+        )?;
+        // Term location: specular_off collapses the
+        // peak (highlight is specular) while keeping
+        // >90% of the display disc mean (excess is
+        // diffuse+env, not specular).
+        expect(
+            stats[5].max_lum < stats[0].max_lum * 0.25
+                && stats[5].display_disc_lum
+                    > stats[0].display_disc_lum * 0.9,
+            "overshoot specular = peak, not disc excess",
+        )?;
+        passed += 1;
+        idx += 1;
+    }
+    // Emissive component is untouched by the
+    // calibration (logo/softbox were at/below bob):
+    // logo disc stays above its emissive floor
+    // (2.5x(1,0.95,0.9) lum 2.3925) and only the
+    // small lit part scales down.
+    let logo = factorial_stats(&surfaces[2]);
+    expect(
+        logo[4].linear_disc_lum > 2.3925
+            && logo[4].linear_disc_lum
+                > logo[0].linear_disc_lum * 0.8
+            && logo[4].linear_disc_lum
+                < logo[0].linear_disc_lum,
+        "overshoot emissive logo floor kept",
+    )?;
+    passed += 1;
+    Ok(passed)
+}

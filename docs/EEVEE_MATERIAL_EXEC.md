@@ -443,3 +443,62 @@ vcolor 线性中点，改为真采样渐变纹理。bob traced 仍
   反射采样以 backdrop 为 env 代理，**envAtlas**
   IBL 本体仍 `env_atlas_blocked`；**area 灯**
   仍方向光校准。真显卡未验（SwiftShader）。
+
+## 材质侧过冲收敛（body/floor 亮度比，factorial 定因）
+
+攻 welcome 球对 bob traced 区域的显示亮度比过冲
+（body 1.339→gradient 真采样后 1.302、floor 1.818、
+backdrop 1.257、emissive logo/softbox 0.90–0.97 不过冲）。
+bob traced 仍唯一验收；帧只进 `build/`，不进
+preview/台账，比值不是相似度分数。
+
+- `src/overshoot.rt`（320 行）：10 臂 factorial，全部由
+  校准前 baseline params 项开关构造（uniform 变体，
+  CPU/GPU 同臂）：baseline / env_off / direct_pi /
+  env_off_direct_pi / calibrated / specular_off /
+  diffuse_off / coat_off / fill_off / softbox_off。
+  定因（160px disc，显示均值）：body specular_off
+  0.4437≈baseline 0.4440（disc 过冲与镜面无关）、
+  diffuse_off 0.1276（过冲在 diffuse+env）；floor
+  specular_off 0.1647/0.1749 同理。coat_off body
+  0.4498>baseline（clearcoat 不是过冲源）。高光峰
+  是镜面针（specular_off 峰 282.8→0.56 / 1241.9→
+  0.044），压镜面只压高光不治过冲。
+- 真缺陷一：env 双计。welcome_params 同时加了 host
+  env-fill area 灯（power 42，envAtlas 补偿）与常数
+  studio:0.25 env 项；traced 帧只有 fill。常数项移除
+  （`WELCOME_ENV_SCALE=0`，fill 保留）。
+- 真缺陷二：specular 天花板。旧 Schlick 只缩放 F0，
+  specular=0 电介质掠射仍反射 100%，高光关不掉
+  （factorial specular_off 臂暴露）。`bxdf.rt`
+  `fresnel_schlick_scaled` 天花板 =
+  mix(specular,1,metallic)，GLSL ball/frame 两份镜像
+  同步；specular=1（全部 welcome 表面）逐字不变，
+  selftest 钉住 0/1/金属三端点。
+- 校准：direct irradiance ×0.7（命名拟合校准，与
+  light 线 softbox 源 0.7 同因子；host power 70/42
+  逐字不变，只缩放本 crate 方向光近似）+ env 常数
+  项移除，单一数据源 `welcome.rt` 常量，CPU mirror /
+  GPU uniform / factorial 臂同源。1/π 总功率臂实测
+  拒绝：env_off+1/π 使 body 比值 0.69（对数距离比
+  1.302 过冲更差），host power 是校准补偿非物理
+  总功率。
+- 量化（2027-01-01 本机 SwiftShader 软件 Vulkan，
+  GPU readback vs CPU mean≤0.43B/max 1B/bad 0，
+  baseline 两臂真 draw 对拍 mean 0.418/0.417B）：
+  body 比值 **1.302→0.939**、floor **1.818→1.188**、
+  logo 0.968→0.960、softbox 0.899 不变、backdrop
+  1.257 不变（unlit，显示变换残余）。高光未压没：
+  body 峰 282.8→197.9（显示峰 0.998→0.998）、floor
+  峰 1241.9→869.3（显示峰 0.9995），峰/disc 对比
+  上升。crate selftest 78→82，CPU probe / gpu_probe /
+  transmission_probe 全绿，坏 ICD BLOCKED exit 3。
+  证据 `build/eevee-material-overshoot-before-after.png`
+  （body/floor before|after，不进仓）。
+- 残余（loud 登记）：floor 1.188 / backdrop 1.257
+  残余是几何（球 disc vs 场景区域：floor 区域混
+  planar 反射+阴影暗部、body 是圆角立方前脸非球面）
+  与显示变换（此处 Reinhard+gamma vs bob exposure
+  0.25/neutral，core 线面），不再用材质增益追；
+  area LTC 积分、envAtlas IBL 仍 blocked（light/probe
+  线面）；真显卡未验（SwiftShader）。

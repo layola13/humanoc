@@ -224,7 +224,7 @@ let () =
      && value "core_raw_p90" < value "core_raw_p99"
      && value "core_raw_p99" < 4.
      && value "core_raw_p999" < 10.
-     && value "core_raw_max" > 1000.
+     && value "core_raw_max" > 300.
      && value "core_raw_lit_max" = value "core_raw_max"
      && value "core_raw_glow_max" < 20.
      && value "core_raw_spike_pixels" > 0.
@@ -267,6 +267,49 @@ let () =
      && int_of_float (value "core_ppm_bytes")
         = String.length core_ppm)
     (Printf.sprintf "%d bytes" (String.length core_ppm));
+  (* Overshoot factorial: calibrated disc falls vs
+     baseline for body+floor, display peak stays
+     near-white, specular_off collapses peak but
+     keeps disc (excess is diffuse+env), rejected
+     env_off+1/pi arm sits below calibrated *)
+  List.iter
+    (fun surf ->
+      let g arm field =
+        value
+          (Printf.sprintf "overshoot_%s_%s_%s" surf arm field)
+      in
+      check
+        ("overshoot " ^ surf ^ " calibrated disc < 0.85 baseline")
+        (g "calibrated" "display_disc"
+         < g "baseline" "display_disc" *. 0.85
+         && g "env_off" "display_disc"
+            < g "baseline" "display_disc"
+         && g "env_off_direct_pi" "display_disc"
+            < g "calibrated" "display_disc")
+        (Printf.sprintf "baseline %.4f env_off %.4f pi %.4f env+pi %.4f calibrated %.4f"
+           (g "baseline" "display_disc")
+           (g "env_off" "display_disc")
+           (g "direct_pi" "display_disc")
+           (g "env_off_direct_pi" "display_disc")
+           (g "calibrated" "display_disc"));
+      check
+        ("overshoot " ^ surf ^ " highlight kept")
+        (g "calibrated" "display_max" > 0.9
+         && g "calibrated" "max"
+            > g "calibrated" "linear_disc" *. 10.)
+        (Printf.sprintf "max %.1f->%.1f display_max %.4f"
+           (g "baseline" "max") (g "calibrated" "max")
+           (g "calibrated" "display_max"));
+      check
+        ("overshoot " ^ surf ^ " specular=peak not disc")
+        (g "specular_off" "max" < g "baseline" "max" *. 0.25
+         && g "specular_off" "display_disc"
+            > g "baseline" "display_disc" *. 0.9)
+        (Printf.sprintf "spec_off max %.3f disc %.4f/%.4f"
+           (g "specular_off" "max")
+           (g "specular_off" "display_disc")
+           (g "baseline" "display_disc")))
+    [ "floor"; "body" ];
   (* House rules inside the crate *)
   let files =
     [ "src/lib.rt"; "src/main.rt"; "src/bxdf.rt"; "src/ball.rt";
@@ -274,6 +317,8 @@ let () =
       "src/surface.rt"; "src/world.rt"; "src/glsl.rt";
       "src/frame.rt"; "src/bloom_feed.rt";
       "src/bright_core.rt"; "src/hdr_gpu.rt";
+      "src/overshoot.rt"; "src/welcome.rt";
+      "src/gradient.rt"; "src/transmission.rt";
       "src/gpu_main.rt"; "probe.ml"; "gpu_probe.ml" ]
   in
   List.iter
