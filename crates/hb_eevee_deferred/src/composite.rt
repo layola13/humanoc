@@ -100,12 +100,12 @@ pub const BLOOM_WEIGHT: f32 = 0.35;
 ///   physical 1.0: the sharp mirrored render at
 ///   full Schlick Fresnel over the whole glossy
 ///   floor was the dominant overshoot term
-///   (+6.20 byte single-slot). A roughness-blurred
-///   planar resolve with GGX specular-energy
-///   attenuation is the principled replacement and
-///   stays registered residual; until then this
-///   calibrated gain is the honest normalization,
-///   not a physics claim.
+///   (+6.20 byte single-slot). The roughness-blurred
+///   planar resolve has since landed (see
+///   PLANAR_BLUR_* below); it is energy-preserving,
+///   so this calibrated gain remains the measured
+///   mean normalization, not a physics claim. GGX
+///   specular-energy attenuation stays residual.
 /// - ENV_HEMI_REPLACE is the fraction of the
 ///   combine hemisphere placeholder the env slot
 ///   replaces. At 1.0 the env net linear delta was
@@ -124,6 +124,85 @@ pub const BLOOM_WEIGHT: f32 = 0.35;
 ///   and the bright core is the valued term; the
 ///   sweep's bloom-cut cells were rejected).
 pub const PLANAR_GAIN: f32 = 0.45;
+/// Planar roughness blur (this round, the registered
+/// principled replacement above now executed): the
+/// mirrored radiance is blurred in the planar layer
+/// pass before the net-delta subtraction, with a
+/// GGX-footprint sigma from the reflector roughness
+/// in the GBuffer header: sigma_x_px =
+/// focal * roughness * PLANAR_BLUR_SIGMA_SCALE
+/// (welcome floor roughness 0.07, focal 785 ->
+/// 13.74px), stretched vertically by
+/// clamp(1/cos(view,normal), 1, STRETCH_MAX) for
+/// the grazing floor footprint, both clamped.
+/// 5x5 Gaussian taps at PLANAR_BLUR_STEP sigma
+/// spacing, weights normalised (energy-preserving:
+/// a flat mirror field passes through unchanged,
+/// roughness 0 collapses every tap to the centre
+/// texel = exact sharp mirror). Screen-space
+/// footprint approximation registered: true GGX
+/// lobe integration / prefiltered mip chain of the
+/// mirror render remains residual, and PLANAR_GAIN
+/// stays as the measured mean normalization because
+/// an energy-preserving blur does not remove mean
+/// energy. CPU reference planar_blur_sigma /
+/// planar_blur_weights, GLSL single-sourced here.
+pub const PLANAR_BLUR_SIGMA_SCALE: f32 = 0.25;
+pub const PLANAR_BLUR_SIGMA_X_MAX: f32 = 24.0;
+pub const PLANAR_BLUR_SIGMA_Y_MAX: f32 = 40.0;
+pub const PLANAR_BLUR_STRETCH_MAX: f32 = 3.0;
+pub const PLANAR_BLUR_STEP: f32 = 0.5;
+pub const PLANAR_BLUR_TAPS: i32 = 2;
+
+/// Planar blur sigma [x, y] in pixels for reflector
+/// roughness / cos(view, normal) / focal length.
+pub fn planar_blur_sigma(
+    roughness: f32,
+    cos_theta: f32,
+    focal: f32,
+) -> [f32; 2] {
+    let sx = (focal * roughness.clamp(0.0, 1.0)
+        * PLANAR_BLUR_SIGMA_SCALE)
+        .clamp(0.0, PLANAR_BLUR_SIGMA_X_MAX);
+    let stretch = (1.0 / cos_theta.clamp(0.05, 1.0))
+        .clamp(1.0, PLANAR_BLUR_STRETCH_MAX);
+    let sy = (sx * stretch).clamp(0.0, PLANAR_BLUR_SIGMA_Y_MAX);
+    [sx, sy]
+}
+
+/// Normalised 5x5 planar blur kernel weights
+/// ([row][col], tap offsets (i, j) *
+/// PLANAR_BLUR_STEP sigma for i, j in -2..=2).
+/// Sum is exactly the normalisation denominator
+/// divided out (energy-preserving).
+pub fn planar_blur_weights() -> [[f32; 5]; 5] {
+    let mut w = [[0.0f32; 5]; 5];
+    let mut total = 0.0f32;
+    let mut j = -PLANAR_BLUR_TAPS;
+    while j <= PLANAR_BLUR_TAPS {
+        let mut i = -PLANAR_BLUR_TAPS;
+        while i <= PLANAR_BLUR_TAPS {
+            let x = i as f32 * PLANAR_BLUR_STEP;
+            let y = j as f32 * PLANAR_BLUR_STEP;
+            let v = (-(x * x + y * y) * 0.5).exp();
+            w[(j + PLANAR_BLUR_TAPS) as usize]
+                [(i + PLANAR_BLUR_TAPS) as usize] = v;
+            total += v;
+            i += 1;
+        }
+        j += 1;
+    }
+    let mut r = 0usize;
+    while r < 5 {
+        let mut c = 0usize;
+        while c < 5 {
+            w[r][c] /= total;
+            c += 1;
+        }
+        r += 1;
+    }
+    w
+}
 pub const ENV_HEMI_REPLACE: f32 = 0.80;
 pub const COMPOSITE_GAIN: f32 = 0.82;
 /// Composite vignette strength (overshoot
@@ -397,7 +476,10 @@ pub fn fresnel_schlick(f0: [f32; 3], cos_theta: f32) -> [f32; 3] {
 }
 
 /// Planar reflection NET-DELTA layer pixel:
-/// mask * F * (mirrored - combined). Reflection
+/// mask * F * (mirrored - combined), where
+/// `mirrored` is the roughness-blurred mirrored
+/// radiance (planar_blur_sigma / weights above;
+/// sharp mirror when roughness is 0). Reflection
 /// replaces the Fresnel share of the reflector's
 /// own shading (outgoing ~(1-F)*combined +
 /// F*mirrored) instead of stacking gross mirrored
@@ -570,7 +652,8 @@ pub fn composite_pixel(
 /// One-line slot status for frame reports.
 pub fn slot_status() -> &'static str {
     "composite slots planar(binding1, mirrored-GLB net-delta layer \
-     mask*F*(mirrored-combined), w=1.0*planar_gain0.45) + \
+     mask*F*(roughness-blurred mirrored-combined) 5x5 GGX-footprint \
+     sigma=focal*rough*0.25 y-stretch<=3, w=1.0*planar_gain0.45) + \
      env(binding2, envAtlas octahedral texture IBL net-delta layer \
      gross-0.80*hemi/0.25, w=0.25) + \
      bloom(binding3, threshold+rolloff0.30 core-dominant 3-level \

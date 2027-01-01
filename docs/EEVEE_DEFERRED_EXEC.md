@@ -505,3 +505,51 @@ blur、外部 envAtlas 资产、temporal/firefly-Karis/
 anamorphic bloom 同前登记。SwiftShader 是 CPU
 Vulkan，真 GPU 帧率未验；帧只进 build/，不进
 preview/台账，bob traced 唯一验收。
+
+## Planar roughness blur 真执行（线 7，2027-01-01 实测）
+
+残余清单挑项：planar roughness blur（此前登记为
+PLANAR_GAIN 的原理替代、一直未做；motion 出口与
+vignette 已于上节落地，all 过冲开工实测已是
++1.4% 而非更早登记的 +3.7%）。planar layer pass
+在 net-delta 相减前先模糊镜像 radiance：5×5 归一
+Gaussian tap（步距 0.5σ，权重和=1 能量守恒、平场
+不变），σx=focal·roughness·0.25（header 粗糙度，
+welcome 地板 0.07·focal785→13.74px，clamp 24px），
+σy 按掠射拉伸 clamp(1/cos,1,3) clamp 40px；常数/
+核/CPU 参考单源 `composite::PLANAR_BLUR_*` +
+`planar_blur_sigma/weights`，GLSL tap 由核生成。
+roughness=0 时 σ=0、25 tap 全塌中心 texel=精确锐
+镜像（负向探针在 selftest）。GPL 一行不抄。
+
+实测（SwiftShader 软件 Vulkan，854×480，coverage
+0.8063/combine 0.2440/dominance 与上节逐项一致）：
+planar layer peak max_lum 1.0879→**0.7177（-34%）**、
+min -0.1276→-0.0797、mean 0.019709→0.020087
+（+1.9%，能量摊入 mask 区）、px 255832→256134；
+倒影由锐利复制变为软 streak（并排图 build/ 内）。
+factorial byte none 71.76 / planar 75.13（**+3.38**）/
+env 73.73（**+1.98**）/ bloom 73.13（**+1.38**）/
+all **77.86**，线性 planar +0.0071 / env +0.0007 /
+bloom +0.0223——三槽双口径全 >0，interaction
++0.000016，重构 max_diff ≤0.006323。对 bob traced
+76.58：all 过冲 +1.04（+1.4%）→**+1.28（+1.7%）**，
+如实登记微升：能量守恒模糊把峰值摊进 Reinhard
+非线性区，byte 均值反升；收敛的是反射峰值/形态
+（bob 地板倒影本为模糊 streak），不是均值。
+PLANAR_GAIN 0.45 保留（模糊不去均值能量，均值
+归一仍靠它；未为凑 bob 再砍 gain）。corner
+[54,62,66] vs bob [46,65,60]、nonbg12 0.4630 vs
+0.9171 残余不变。selftest 55→56（核权重和/对称/
+有效方差、σ 已知点/掠射 clamp/rough0 塌陷/rough1
+clamp）；320×180 CPU exec 同轮绿。负向探针：未知
+槽 ssao exit 1、坏 ICD exit 3 BLOCKED 无假帧。
+
+残余（loud/简化登记）：屏幕空间足迹近似（非真
+GGX lobe 积分、非镜像预滤 mip 链，稀疏 tap 步距
+0.5σ）；GGX 镜面能量衰减未做；corner 色差/nonbg
+（背景 fog 梯度/exposure 链缺）、外部 envAtlas
+资产、motion 物体运动/TAA 消费端、temporal/
+firefly-Karis/anamorphic bloom 同前登记。
+SwiftShader 是 CPU Vulkan，真 GPU 帧率未验；帧只
+进 build/，不进 preview/台账，bob traced 唯一验收。
