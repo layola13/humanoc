@@ -614,3 +614,13 @@ lut-blue 真资产登记，2D UI 排除），本地 bob
 相似度 84±5（34/25/25，低于 90 如实；HDR/LUT
 执行 blocked、无 checker、偏亮）登记
 docs/SIMILARITY.md 非 bevy 节。
+
+PlayCanvas depth-of-field（2027-01-01 线4 第13例）：
+examples/playcanvas_depth_of_field（apartment+love+cat
+真 GLB 矩阵/TRS 链烘焙 + spec-gloss→PBR + cat webp→PNG
+真像素，2D UI 排除），本地 bob 854×480 traced spp8
+单帧入 png/playcanvas_depth_of_field.png（verify ok
+51 parts/1 lights，Extract 等价 ok 66 行，traced
+注册表 spp8）；150 帧交 Action。相似度 80±5
+（34/22/24，低于 90 如实；DOF 模糊不可见、粉 love
+光晕出画）登记 docs/SIMILARITY.md 非 bevy 节。

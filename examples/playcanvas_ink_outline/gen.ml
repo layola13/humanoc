@@ -524,7 +524,7 @@ let write_backdrop () =
     (Some (backdrop_png ()))
 
 let write_ground () =
-  let s = 900. in
+  let s = 22. in
   let mesh = {
     mname = "ground";
     pos = [ (-.s, -0.25, -.s); (s, -0.25, -.s);
@@ -536,9 +536,127 @@ let write_ground () =
   let material =
     "{\"name\":\"snow\",\"doubleSided\":true,\
      \"pbrMetallicRoughness\":{\"baseColorFactor\":\
-     [0.84,0.87,0.93,1],\"metallicFactor\":0,\
+     [0.9,0.91,0.94,1],\"metallicFactor\":0,\
      \"roughnessFactor\":0.95}}" in
   write_meshes "ground.glb" [mesh] [material] "" None
+
+(* ---- ink: feature-edge quads compensating the blocked
+   InkOutlineEffect pass (depth/colour edge detection has
+   no bob axis). Edges of the true house geometry whose
+   dihedral angle exceeds 50 degrees (or boundary edges),
+   length >= 0.12, become thin black quads facing the
+   t=0 camera, offset 0.04 toward it. Registered
+   compensation, not the pass itself: no depth-threshold
+   silhouettes between separate parts, lines are static
+   geometry. Census offsets as in patch_house. ---- *)
+let write_ink () =
+  let d = read_bin "house.glb" in
+  let jl = u32 d 12 in
+  let bin_off = 20 + jl in
+  let bl = u32 d bin_off in
+  let bin = String.sub d (bin_off + 8) bl in
+  let f32 o = Int32.float_of_bits (Int32.of_int (u32 bin o)) in
+  let cam = (28., 14., 28.) in
+  let weld = Hashtbl.create 8192 in
+  let points = ref [] in
+  let wid (x, y, z) =
+    let key = (int_of_float (x *. 200.), int_of_float (y *. 200.),
+               int_of_float (z *. 200.)) in
+    match Hashtbl.find_opt weld key with
+    | Some id -> id
+    | None ->
+      let id = Hashtbl.length weld in
+      Hashtbl.add weld key id;
+      points := (x, y, z) :: !points;
+      id
+  in
+  let edges = Hashtbl.create 8192 in
+  let sub (ax, ay, az) (bx, by, bz) =
+    (ax -. bx, ay -. by, az -. bz) in
+  let cross (ax, ay, az) (bx, by, bz) =
+    (ay *. bz -. az *. by, az *. bx -. ax *. bz,
+     ax *. by -. ay *. bx) in
+  let norm (x, y, z) =
+    let l = sqrt (x *. x +. y *. y +. z *. z) in
+    if l < 1e-9 then (0., 0., 0.) else (x /. l, y /. l, z /. l) in
+  let add_mesh pos_off idx_off idx_count =
+    let pos id =
+      let p = pos_off + id * 12 in
+      (f32 p *. 100., f32 (p + 4) *. 100., f32 (p + 8) *. 100.) in
+    for t = 0 to idx_count / 3 - 1 do
+      let o = idx_off + t * 12 in
+      let ids = [ u32 bin o; u32 bin (o + 4); u32 bin (o + 8) ] in
+      let ps = List.map pos ids in
+      match ps with
+      | [ p0; p1; p2 ] ->
+        let n = norm (cross (sub p1 p0) (sub p2 p0)) in
+        if n <> (0., 0., 0.) then
+          List.iter (fun (a, b) ->
+            let ia = wid a and ib = wid b in
+            if ia <> ib then begin
+              let key = (min ia ib, max ia ib) in
+              let cell =
+                match Hashtbl.find_opt edges key with
+                | Some c -> c
+                | None ->
+                  let c = (a, b, ref []) in
+                  Hashtbl.add edges key c; c in
+              let (_, _, ns) = cell in
+              ns := n :: !ns
+            end)
+            [ (p0, p1); (p1, p2); (p2, p0) ]
+      | _ -> ()
+    done
+  in
+  add_mesh 0 271920 18105;
+  add_mesh 344340 598060 13386;
+  let pos = ref [] and nor = ref [] and uv = ref []
+  and idx = ref [] and off = ref 0 and kept = ref 0 in
+  Hashtbl.iter (fun _ (a, b, ns) ->
+    let (ax, ay, az) = a and (bx, by, bz) = b in
+    let len = sqrt ((bx -. ax) ** 2. +. (by -. ay) ** 2.
+                    +. (bz -. az) ** 2.) in
+    let dot (x1, y1, z1) (x2, y2, z2) =
+      x1 *. x2 +. y1 *. y2 +. z1 *. z2 in
+    let sharp =
+      match !ns with
+      | [ _ ] -> true
+      | n1 :: rest ->
+        List.exists (fun n2 -> dot n1 n2 < 0.64) rest
+      | [] -> false in
+    if sharp && len >= 0.12 then begin
+      incr kept;
+      let mid = ((ax +. bx) /. 2., (ay +. by) /. 2.,
+                 (az +. bz) /. 2.) in
+      let view = norm (sub cam mid) in
+      let dir = norm (sub b a) in
+      let side = norm (cross dir view) in
+      let (sx, sy, sz) = side and (vx, vy, vz) = view in
+      let hw = 0.06 in
+      let corner (x, y, z) s =
+        (x +. sx *. s *. hw +. vx *. 0.04,
+         y +. sy *. s *. hw +. vy *. 0.04,
+         z +. sz *. s *. hw +. vz *. 0.04) in
+      pos := corner a (-1.) :: corner a 1. :: corner b 1.
+             :: corner b (-1.) :: !pos;
+      nor := view :: view :: view :: view :: !nor;
+      uv := (0., 0.) :: (1., 0.) :: (1., 1.) :: (0., 1.) :: !uv;
+      let o = !off in
+      idx := o :: o + 1 :: o + 2 :: o :: o + 2 :: o + 3 :: !idx;
+      off := o + 4
+    end) edges;
+  Printf.printf "playcanvas_ink_outline: ink %d feature edges\n%!"
+    !kept;
+  let mesh = { mname = "ink"; pos = List.rev !pos;
+               nor = List.rev !nor; uv = List.rev !uv;
+               idx = List.rev !idx; material = 0 } in
+  let material =
+    "{\"name\":\"ink\",\"doubleSided\":true,\
+     \"emissiveFactor\":[0.01,0.01,0.03],\
+     \"pbrMetallicRoughness\":{\"baseColorFactor\":\
+     [0.02,0.02,0.05,1],\"metallicFactor\":0,\
+     \"roughnessFactor\":1}}" in
+  write_meshes "ink.glb" [mesh] [material] "" None
 
 let () =
   fetch
@@ -552,9 +670,10 @@ let () =
     "helipad-env-atlas.png" 225024
     "55f5ce776dfb877294838889b1fd4fc9";
   patch_house ();
+  write_ink ();
   write_bubbles ();
   write_sparks ();
   write_backdrop ();
   write_ground ();
   print_endline
-    "playcanvas_ink_outline: house_scaled/bubbles/sparks/backdrop/ground ready"
+    "playcanvas_ink_outline: house_scaled/ink/bubbles/sparks/backdrop/ground ready"
