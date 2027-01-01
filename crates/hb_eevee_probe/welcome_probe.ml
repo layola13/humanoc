@@ -206,7 +206,7 @@ let () =
       "[0]scale=854:480[a];[1]scale=854:480[b];\
        [a][b]hstack[c]"
       ^ (if labeled then
-           ";[c]" ^ label "eevee probe (non-acceptance)" 12
+           ";[c]" ^ label "eevee composite planar+env (non-acc.)" 12
            ^ "," ^ label "bob traced (acceptance)" 878
            ^ "[out]"
          else "")
@@ -214,7 +214,7 @@ let () =
     let ffmpeg labeled =
       let args =
         [ "ffmpeg"; "-y"; "-loglevel"; "error";
-          "-i"; "build/eevee-probe-welcome.ppm";
+          "-i"; "build/eevee-probe-welcome-composite.ppm";
           "-i"; bob; "-filter_complex"; filter labeled;
           "-map"; (if labeled then "[out]" else "[c]");
           "-frames:v"; "1"; side ]

@@ -198,3 +198,53 @@ preview/台账，eevee 帧非验收。
   yaw）未接本帧；CPU 对拍本轮未做（以 on/off/env
   三对照像素差隔离 + 阈值断言为据，不冒充 CPU
   等价）。
+
+## Welcome 合成全帧反射段（线4 合成轮，2027-01-01 本地实测）
+
+上轮三对照（开/planar 关/env 关）有一个口径漏洞：
+env 关帧采样的 planar capture 本身是 env 开着渲染的，
+env 光经镜像漏进对照帧，env 贡献被低估（+0.0515）。
+本轮补成完整 planar×env 2×2 全因子合成：新增
+env 关的镜像 capture 双生 RT（`planar_capture_glsl`
+加 env_on，capture 内物体着色与背景 env 项同关）与
+双关基线帧，合成帧 = planar 地板反射 + octahedral
+env probe 真采样同帧合成（854×480 SwiftShader 真
+draw+readback，入口同 welcome_probe.ml，5 项断言）。
+证据 `build/eevee-probe-welcome-composite.ppm`（合成
+帧）、`-both-off.ppm`、`-composite-diff.ppm`
+（合成-双关 ×2）、`-interaction-diff.ppm`（耦合项
+×8+中灰偏置）、`-sidebyside.png`（左 eevee 合成
+非验收 / 右 bob traced 唯一验收）；只进 build/，
+不进 preview/台账。
+
+- 量化（全帧平均亮度分解，恒等式
+  combined = planar alone + env alone + interaction）：
+  合成帧 0.2384，双关基线 0.1549，合成总贡献
+  +0.0835 = planar 单独 +0.0351 + env 单独 +0.0427
+  + 耦合 interaction +0.0057。耦合项即 env 照亮的
+  body/softbox 经 planar 镜像带进地板的那部分
+  （abs mean 同为 0.0057、全为正，242040 px 超
+  0.002 阈值）；capture 双生 RT 的 env 差均值
+  +0.0236 为其来源。地板口径不变：地板 273644 px、
+  planar 反射贡献均值 +0.0612（橙镜像 25395 /
+  teal 12508 / logo 1278 / warm 0）；env 贡献修正
+  后 339472 px、均值 +0.0585（旧 +0.0515 为漏光
+  口径，已 supersede，不再引用）。planar 与 env
+  贡献重叠像素 273644 = 全部地板像素（地板同吃
+  planar 镜像与 env spec）。断言：合成 > 任一单独
+  贡献、耦合 abs < 合成一半（耦合是修正项非主项，
+  否则对照漏光）、capture env 差 > 0。
+- 目检并排：合成帧 body/眼/腮红/顶 logo/左
+  softbox 及其地板镜像、body 地板镜像均在；
+  与 bob traced 差异同上轮登记（地平线地板带偏灰、
+  侧 chevron 只露边、无 bloom/vignette/光晕、
+  地板反射无 roughness 模糊、饱和/曝光校准近似），
+  不冒充 bob 等价。负向探针：无 ICD 运行 exit 3
+  loud BLOCKED、无帧。
+- Blocked（如实登记）：GLB 网格光栅不在 probe 面
+  （几何仍 gen.ml 解析形，不冒充网格等价）；welcome
+  clip 动画（hop/squash/blink/yaw）未接，合成帧为
+  静止姿态；真场景 cubemap capture（atlas 仍解析
+  环境求值）、GGX convolve、roughness 模糊 planar、
+  clip plane、parallax/influence、probe select、
+  SH shader、volume bake 同前登记未变。

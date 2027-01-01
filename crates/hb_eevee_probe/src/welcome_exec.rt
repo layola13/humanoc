@@ -8,9 +8,10 @@
 // (welcome_shaders.rt), lowered through hb_pc_spirv and
 // really drawn on Vulkan (SwiftShader ICD): welcome env
 // atlas capture + mip convolve, planar mirrored-camera
-// capture, main frame with reflection on / planar off /
-// env-probe off controls so each contribution is
-// isolated by pixel difference. Geometry is the
+// capture (+ env-off twin), composite main frame in a
+// full planar x env 2x2 factorial so each contribution
+// and their coupling are isolated by pixel difference.
+// Geometry is the
 // analytic form of gen.ml shapes; GLB mesh
 // rasterisation stays loud blocked (registered in
 // docs/EEVEE_PROBE_EXEC.md). Bob traced welcome is the
@@ -57,6 +58,7 @@ pub struct WelcomeStats {
     pub capture_orange_px: usize,
     pub capture_teal_px: usize,
     pub capture_warm_px: usize,
+    pub capture_env_delta_mean: f64,
     pub floor_px: usize,
     pub floor_contrib_mean: f64,
     pub frame_contrib: f64,
@@ -68,6 +70,15 @@ pub struct WelcomeStats {
     pub env_contrib_mean: f64,
     pub main_mean_lum: f64,
     pub off_mean_lum: f64,
+    pub env_off_mean_lum: f64,
+    pub both_off_mean_lum: f64,
+    pub combined_contrib: f64,
+    pub planar_alone_contrib: f64,
+    pub env_alone_contrib: f64,
+    pub interaction_mean: f64,
+    pub interaction_abs_mean: f64,
+    pub interaction_px: usize,
+    pub overlap_px: usize,
     pub checks: usize,
 }
 
@@ -673,10 +684,29 @@ unsafe fn run_chain(
     let gpu_capture = run_pass(
         chain, dev, vertex, rp_sampled, rp_color,
         rb_buffer, rb_memory, "welcome-planar-capture",
-        welcome_shaders::planar_capture_glsl(params, aspect)
+        welcome_shaders::planar_capture_glsl(params, aspect, true)
             .as_str(),
         &[atlas_view], capture_image, capture_mip0, 0,
         WELCOME_W as u32, WELCOME_H as u32, true, stats,
+    )?;
+    // Env-off twin capture: composite factorial needs the
+    // planar mirror rendered without atlas sampling, or
+    // the env-off frame keeps env light inside the mirror.
+    let capture_noenv_img = create_hdr_image(
+        device, type_flags, WELCOME_W as u32, WELCOME_H as u32,
+        1, "welcome probe planar capture env-off",
+    )?;
+    let capture_noenv_image = capture_noenv_img.image;
+    let capture_noenv_view = capture_noenv_img.view;
+    let capture_noenv_mip0 = capture_noenv_img.mip_views[0];
+    chain.images.push(capture_noenv_img);
+    let gpu_capture_noenv = run_pass(
+        chain, dev, vertex, rp_sampled, rp_color,
+        rb_buffer, rb_memory, "welcome-planar-capture-env-off",
+        welcome_shaders::planar_capture_glsl(params, aspect, false)
+            .as_str(),
+        &[atlas_view], capture_noenv_image, capture_noenv_mip0,
+        0, WELCOME_W as u32, WELCOME_H as u32, true, stats,
     )?;
     let mut i = 0usize;
     while i < gpu_capture.len() {
@@ -705,7 +735,11 @@ unsafe fn run_chain(
     }
     stats.checks += 1;
 
-    // ---- main frames: on / planar off / env off ----
+    // ---- composite main frames: full 2x2 factorial ----
+    // composite (planar+env) / planar off / env off /
+    // both off baseline. Env-off variants sample the
+    // env-off capture twin, so no env light leaks through
+    // the mirror into a control frame.
     let main_img = create_hdr_image(
         device, type_flags, WELCOME_W as u32, WELCOME_H as u32,
         1, "welcome probe main",
@@ -714,14 +748,17 @@ unsafe fn run_chain(
     let main_view = main_img.mip_views[0];
     chain.images.push(main_img);
     let variants = [
-        ("welcome-main", true, true),
+        ("welcome-composite", true, true),
         ("welcome-main-planar-off", false, true),
         ("welcome-main-env-off", true, false),
+        ("welcome-main-both-off", false, false),
     ];
     let mut frames: Vec<Vec<Vec3>> = Vec::new();
     let mut vi = 0usize;
     while vi < variants.len() {
         let (name, reflect_on, env_on) = variants[vi];
+        let cap_view =
+            if env_on { capture_view } else { capture_noenv_view };
         frames.push(run_pass(
             chain, dev, vertex, rp_sampled, rp_color,
             rb_buffer, rb_memory, name,
@@ -729,7 +766,7 @@ unsafe fn run_chain(
                 params, aspect, reflect_on, env_on,
             )
             .as_str(),
-            &[atlas_view, capture_view], main_image, main_view,
+            &[atlas_view, cap_view], main_image, main_view,
             0, WELCOME_W as u32, WELCOME_H as u32, false, stats,
         )?);
         vi += 1;
@@ -737,6 +774,7 @@ unsafe fn run_chain(
     let on = &frames[0];
     let planar_off = &frames[1];
     let env_off = &frames[2];
+    let both_off = &frames[3];
     let mean_lum = |px: &[Vec3]| {
         let mut s = 0.0;
         let mut i = 0usize;
@@ -748,12 +786,29 @@ unsafe fn run_chain(
     };
     stats.main_mean_lum = mean_lum(on);
     stats.off_mean_lum = mean_lum(planar_off);
+    stats.env_off_mean_lum = mean_lum(env_off);
+    stats.both_off_mean_lum = mean_lum(both_off);
     stats.frame_contrib = stats.main_mean_lum - stats.off_mean_lum;
+    // Composite decomposition (frame-mean luminance):
+    // combined = planar alone + env alone + interaction,
+    // where interaction is the coupling term (env light
+    // carried into the floor by the planar mirror).
+    stats.combined_contrib =
+        stats.main_mean_lum - stats.both_off_mean_lum;
+    stats.planar_alone_contrib =
+        stats.env_off_mean_lum - stats.both_off_mean_lum;
+    stats.env_alone_contrib =
+        stats.off_mean_lum - stats.both_off_mean_lum;
+    stats.interaction_mean = stats.combined_contrib
+        - stats.planar_alone_contrib - stats.env_alone_contrib;
+    stats.capture_env_delta_mean =
+        mean_lum(&gpu_capture) - mean_lum(&gpu_capture_noenv);
     // Floor pixels are exactly where the planar on/off
     // difference is non-zero (controls differ only in
     // the floor planar sample).
     let mut floor_lum_sum = 0.0f64;
     let mut env_lum_sum = 0.0f64;
+    let mut interaction_abs_sum = 0.0f64;
     i = 0;
     while i < on.len() {
         let d = on[i].sub(planar_off[i]);
@@ -778,6 +833,18 @@ unsafe fn run_chain(
         if lum(e).abs() > 0.002 {
             stats.env_px += 1;
             env_lum_sum += lum(e);
+            if lum(d).abs() > 0.002 {
+                stats.overlap_px += 1;
+            }
+        }
+        // Per-pixel coupling: on - planar_off - env_off
+        // + both_off. Non-zero only where the mirror
+        // carries env-lit shading into the floor.
+        let inter = lum(on[i]) - lum(planar_off[i])
+            - lum(env_off[i]) + lum(both_off[i]);
+        interaction_abs_sum += inter.abs();
+        if inter.abs() > 0.002 {
+            stats.interaction_px += 1;
         }
         i += 1;
     }
@@ -789,6 +856,8 @@ unsafe fn run_chain(
         stats.env_contrib_mean =
             env_lum_sum / stats.env_px as f64;
     }
+    stats.interaction_abs_mean =
+        interaction_abs_sum / on.len() as f64;
     println!(
         "gpu: welcome main {}x{} mean lum on {:.4} planar-off \
          {:.4}; floor px {} floor reflect contrib mean {:.4} \
@@ -821,13 +890,58 @@ unsafe fn run_chain(
         )));
     }
     stats.checks += 1;
+    println!(
+        "gpu: welcome composite mean lum {:.4} both-off {:.4} \
+         combined {:+.4} = planar alone {:+.4} + env alone \
+         {:+.4} + interaction {:+.4} (abs mean {:.4}, px {}); \
+         overlap px {}; capture env delta {:+.4}",
+        stats.main_mean_lum, stats.both_off_mean_lum,
+        stats.combined_contrib, stats.planar_alone_contrib,
+        stats.env_alone_contrib, stats.interaction_mean,
+        stats.interaction_abs_mean, stats.interaction_px,
+        stats.overlap_px, stats.capture_env_delta_mean
+    );
+    // Composite must beat either single contribution and
+    // the coupling term must stay a correction, not the
+    // main effect (else a control frame is leaking).
+    if stats.combined_contrib < 0.02
+        || stats.combined_contrib <= stats.planar_alone_contrib
+        || stats.combined_contrib <= stats.env_alone_contrib
+        || stats.overlap_px < 1000
+        || stats.interaction_abs_mean
+            > stats.combined_contrib * 0.5
+        || stats.capture_env_delta_mean <= 0.0
+    {
+        return Err(ProbeOutcome::Err(format!(
+            "welcome probe composite decomposition bad: \
+             combined {} planar {} env {} interaction abs {} \
+             overlap {} capture env delta {}",
+            stats.combined_contrib,
+            stats.planar_alone_contrib,
+            stats.env_alone_contrib,
+            stats.interaction_abs_mean, stats.overlap_px,
+            stats.capture_env_delta_mean
+        )));
+    }
+    stats.checks += 1;
 
     // ---- evidence PPMs (GPU readback texels) ----
     let mut diff: Vec<Vec3> = Vec::new();
+    let mut composite_diff: Vec<Vec3> = Vec::new();
+    let mut interaction_diff: Vec<Vec3> = Vec::new();
     i = 0;
     while i < on.len() {
         let d = on[i].sub(planar_off[i]);
         diff.push(vec3(d.x * 4.0, d.y * 4.0, d.z * 4.0));
+        let c = on[i].sub(both_off[i]);
+        composite_diff.push(vec3(c.x * 2.0, c.y * 2.0, c.z * 2.0));
+        // Signed coupling x8, offset to mid-grey so
+        // negative coupling stays visible in the PPM.
+        let t = on[i].sub(planar_off[i]).sub(env_off[i])
+            .add(both_off[i]);
+        interaction_diff.push(vec3(
+            0.08 + t.x * 8.0, 0.08 + t.y * 8.0, 0.08 + t.z * 8.0,
+        ));
         i += 1;
     }
     let mut strip_w = 0usize;
@@ -859,23 +973,25 @@ unsafe fn run_chain(
         x_off += extent + 2;
         mip += 1;
     }
+    let frames_out: [(&str, &Vec<Vec3>); 8] = [
+        ("eevee-probe-welcome.ppm", on),
+        ("eevee-probe-welcome-off.ppm", planar_off),
+        ("eevee-probe-welcome-diff.ppm", &diff),
+        ("eevee-probe-welcome-capture.ppm", &gpu_capture),
+        ("eevee-probe-welcome-composite.ppm", on),
+        ("eevee-probe-welcome-both-off.ppm", both_off),
+        ("eevee-probe-welcome-composite-diff.ppm", &composite_diff),
+        ("eevee-probe-welcome-interaction-diff.ppm", &interaction_diff),
+    ];
     let mut evidence: Vec<(String, Vec<u8>)> = Vec::new();
-    evidence.push((
-        String::from("eevee-probe-welcome.ppm"),
-        ppm_bytes(WELCOME_W, WELCOME_H, on),
-    ));
-    evidence.push((
-        String::from("eevee-probe-welcome-off.ppm"),
-        ppm_bytes(WELCOME_W, WELCOME_H, planar_off),
-    ));
-    evidence.push((
-        String::from("eevee-probe-welcome-diff.ppm"),
-        ppm_bytes(WELCOME_W, WELCOME_H, &diff),
-    ));
-    evidence.push((
-        String::from("eevee-probe-welcome-capture.ppm"),
-        ppm_bytes(WELCOME_W, WELCOME_H, &gpu_capture),
-    ));
+    i = 0;
+    while i < frames_out.len() {
+        evidence.push((
+            String::from(frames_out[i].0),
+            ppm_bytes(WELCOME_W, WELCOME_H, frames_out[i].1),
+        ));
+        i += 1;
+    }
     evidence.push((
         String::from("eevee-probe-welcome-atlas.ppm"),
         ppm_bytes(strip_w, ATLAS_EXTENT, &strip),
