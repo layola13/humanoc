@@ -1,0 +1,265 @@
+// CPU execution image buffer (eevee branch, post exec face).
+// Linear RGB f64 pixels, row-major, y=0 is the top row.
+// This is the shared substrate for the CPU executors
+// (exec_dof / exec_taa / exec_ao): semantic reimplementation
+// only, no upstream (GPL) code copied. GPU passes stay loud
+// BLOCKED (chain::BLOCKED_REGISTRY); nothing here enters
+// preview/ledger, bob traced remains sole acceptance.
+
+use crate::params::{clamp_f, post_err, PostResult};
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct Image {
+    pub width: u32,
+    pub height: u32,
+    /// width*height linear RGB triples, values may exceed 1
+    /// (HDR highlights for DOF scatter); PPM clamps at write.
+    pub pixels: Vec<[f64; 3]>,
+}
+
+impl Image {
+    pub fn new(width: u32, height: u32) -> PostResult<Image> {
+        if width == 0 || height == 0 {
+            return Err(post_err(
+                "hb_eevee_post: image extent must be >= 1"));
+        }
+        let mut pixels: Vec<[f64; 3]> = Vec::new();
+        let mut i = 0u32;
+        while i < width * height {
+            pixels.push([0.0, 0.0, 0.0]);
+            i += 1;
+        }
+        Ok(Image { width, height, pixels })
+    }
+
+    pub fn filled(
+        width: u32,
+        height: u32,
+        color: [f64; 3],
+    ) -> PostResult<Image> {
+        let mut img = Image::new(width, height)?;
+        let mut i = 0usize;
+        while i < img.pixels.len() {
+            img.pixels[i] = color;
+            i += 1;
+        }
+        Ok(img)
+    }
+
+    pub fn index(&self, x: u32, y: u32) -> usize {
+        (y * self.width + x) as usize
+    }
+
+    pub fn get(&self, x: u32, y: u32) -> [f64; 3] {
+        self.pixels[self.index(x, y)]
+    }
+
+    pub fn set(&mut self, x: u32, y: u32, color: [f64; 3]) {
+        let i = self.index(x, y);
+        self.pixels[i] = color;
+    }
+
+    /// Edge-clamped fetch (signed coords), the border mode
+    /// every CPU executor below uses; documented so stats
+    /// near borders are explainable, not hidden.
+    pub fn get_clamped(&self, x: i32, y: i32) -> [f64; 3] {
+        let cx = clamp_i(x, 0, self.width as i32 - 1);
+        let cy = clamp_i(y, 0, self.height as i32 - 1);
+        self.get(cx as u32, cy as u32)
+    }
+
+    /// Bilinear sample at pixel-space coords (pixel centers
+    /// at integer coords), edge-clamped.
+    pub fn sample_bilinear(&self, fx: f64, fy: f64) -> [f64; 3] {
+        let x0 = fx.floor() as i32;
+        let y0 = fy.floor() as i32;
+        let tx = fx - x0 as f64;
+        let ty = fy - y0 as f64;
+        let c00 = self.get_clamped(x0, y0);
+        let c10 = self.get_clamped(x0 + 1, y0);
+        let c01 = self.get_clamped(x0, y0 + 1);
+        let c11 = self.get_clamped(x0 + 1, y0 + 1);
+        let mut out = [0.0; 3];
+        let mut k = 0usize;
+        while k < 3 {
+            let top = c00[k] * (1.0 - tx) + c10[k] * tx;
+            let bot = c01[k] * (1.0 - tx) + c11[k] * tx;
+            out[k] = top * (1.0 - ty) + bot * ty;
+            k += 1;
+        }
+        out
+    }
+
+    pub fn validate_finite(&self) -> PostResult<()> {
+        let mut i = 0usize;
+        while i < self.pixels.len() {
+            let p = self.pixels[i];
+            if !p[0].is_finite()
+                || !p[1].is_finite()
+                || !p[2].is_finite()
+            {
+                return Err(post_err(
+                    "hb_eevee_post: image pixel non-finite"));
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// P6 PPM bytes, linear values clamped to [0,1] and
+    /// gamma 1/2.2 encoded so blur/AO gradients are visible.
+    pub fn ppm_bytes(&self) -> Vec<u8> {
+        let header =
+            format!("P6\n{} {}\n255\n", self.width, self.height);
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(header.as_bytes());
+        let mut i = 0usize;
+        while i < self.pixels.len() {
+            let mut k = 0usize;
+            while k < 3 {
+                let v = clamp_f(self.pixels[i][k], 0.0, 1.0);
+                let g = v.powf(1.0 / 2.2);
+                out.push((g * 255.0 + 0.5) as u8);
+                k += 1;
+            }
+            i += 1;
+        }
+        out
+    }
+
+    pub fn write_ppm(&self, path: &str) -> PostResult<()> {
+        match std::fs::write(path, &self.ppm_bytes()[..]) {
+            Ok(()) => Ok(()),
+            Err(_) => Err(post_err(
+                "hb_eevee_post: ppm write failed")),
+        }
+    }
+}
+
+pub fn clamp_i(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+pub fn luminance(c: [f64; 3]) -> f64 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
+/// Pixel statistics used by the exec checks / demo report.
+/// gradient_energy = mean squared forward-difference of
+/// luminance (blur lowers it); all values linear HDR.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImageStats {
+    pub mean: [f64; 3],
+    pub mean_luminance: f64,
+    pub min_luminance: f64,
+    pub max_luminance: f64,
+    pub gradient_energy: f64,
+}
+
+pub fn image_stats(img: &Image) -> ImageStats {
+    let mut sum = [0.0; 3];
+    let mut lum_sum = 0.0;
+    let mut min_l = f64::MAX;
+    let mut max_l = f64::MIN;
+    let mut i = 0usize;
+    while i < img.pixels.len() {
+        let p = img.pixels[i];
+        sum[0] += p[0];
+        sum[1] += p[1];
+        sum[2] += p[2];
+        let l = luminance(p);
+        lum_sum += l;
+        if l < min_l {
+            min_l = l;
+        }
+        if l > max_l {
+            max_l = l;
+        }
+        i += 1;
+    }
+    let n = img.pixels.len() as f64;
+    let mut grad = 0.0;
+    let mut grad_n = 0u64;
+    let mut y = 0u32;
+    while y < img.height {
+        let mut x = 0u32;
+        while x < img.width {
+            let l = luminance(img.get(x, y));
+            if x + 1 < img.width {
+                let d = luminance(img.get(x + 1, y)) - l;
+                grad += d * d;
+                grad_n += 1;
+            }
+            if y + 1 < img.height {
+                let d = luminance(img.get(x, y + 1)) - l;
+                grad += d * d;
+                grad_n += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    ImageStats {
+        mean: [sum[0] / n, sum[1] / n, sum[2] / n],
+        mean_luminance: lum_sum / n,
+        min_luminance: min_l,
+        max_luminance: max_l,
+        gradient_energy: if grad_n > 0 {
+            grad / grad_n as f64
+        } else {
+            0.0
+        },
+    }
+}
+
+/// Mean luminance over an inclusive rectangle (region probes
+/// for the analytic assertions: sharp vs blurred bands,
+/// AO crease vs flat, TAA ghost region).
+pub fn region_mean_luminance(
+    img: &Image,
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+) -> PostResult<f64> {
+    if x1 >= img.width || y1 >= img.height || x1 < x0 || y1 < y0 {
+        return Err(post_err(
+            "hb_eevee_post: region out of image bounds"));
+    }
+    let mut sum = 0.0;
+    let mut n = 0u64;
+    let mut y = y0;
+    while y <= y1 {
+        let mut x = x0;
+        while x <= x1 {
+            sum += luminance(img.get(x, y));
+            n += 1;
+            x += 1;
+        }
+        y += 1;
+    }
+    Ok(sum / n as f64)
+}
+
+/// Mean absolute luminance error between two same-size
+/// images (TAA convergence / reprojection checks).
+pub fn mean_abs_error(a: &Image, b: &Image) -> PostResult<f64> {
+    if a.width != b.width || a.height != b.height {
+        return Err(post_err(
+            "hb_eevee_post: mae extent mismatch"));
+    }
+    let mut sum = 0.0;
+    let mut i = 0usize;
+    while i < a.pixels.len() {
+        sum += (luminance(a.pixels[i]) - luminance(b.pixels[i]))
+            .abs();
+        i += 1;
+    }
+    Ok(sum / a.pixels.len() as f64)
+}

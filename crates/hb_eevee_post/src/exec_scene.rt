@@ -1,0 +1,627 @@
+// Synthetic scenes + analytic assertions + PPM demo for
+// the CPU post executors (exec_dof / exec_taa / exec_ao).
+// Scenes are procedural and deterministic (integer hash
+// noise, no RNG state, no external assets). Assertions are
+// analytic properties, not golden images: constant-image
+// invariance, sharp-band identity, scatter energy
+// conservation, TAA convergence / clamp / reset, flat
+// plane AO = 1, corner AO darkening. Demo PPMs land in
+// build/ (gitignored) and never enter preview/ledger;
+// bob traced remains sole acceptance.
+
+use crate::exec_ao::{
+    execute_ao_cpu, AoExecParams,
+};
+use crate::exec_dof::{execute_dof_cpu, DofExecParams};
+use crate::exec_taa::{TaaExecParams, TaaHistory};
+use crate::image::{
+    image_stats, mean_abs_error, region_mean_luminance,
+    Image,
+};
+use crate::params::{post_err, PostResult};
+
+fn check(cond: bool, msg: &'static str) -> PostResult<usize> {
+    if cond {
+        Ok(1)
+    } else {
+        Err(post_err(msg))
+    }
+}
+
+/// Deterministic hash noise in [-1,1).
+fn hash_noise(x: u32, y: u32, t: u32) -> f64 {
+    let mut h = x.wrapping_mul(0x9E3779B1)
+        ^ y.wrapping_mul(0x85EBCA6B)
+        ^ t.wrapping_mul(0x27D4EB2F);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xC2B2AE35);
+    h ^= h >> 16;
+    (h % 2048) as f64 / 1024.0 - 1.0
+}
+
+// ---- DOF scene: bg checker+HDR dots / sharp stripes /
+// ---- fg color blocks, horizontal bands.
+fn dof_scene(w: u32, h: u32) -> PostResult<(Image, Vec<f64>)> {
+    let mut img = Image::new(w, h)?;
+    let mut coc: Vec<f64> = Vec::new();
+    let bg_end = h / 3;
+    let sharp_end = 2 * h / 3;
+    let mut y = 0u32;
+    while y < h {
+        let mut x = 0u32;
+        while x < w {
+            let (col, c) = if y < bg_end {
+                let checker =
+                    ((x / 8) + (y / 8)) % 2 == 0;
+                let mut col = if checker {
+                    [0.75, 0.72, 0.68]
+                } else {
+                    [0.12, 0.14, 0.20]
+                };
+                // HDR highlight dots for scatter bokeh.
+                let dx = (x % 64) as i32 - 32;
+                let dy = (y % 48) as i32 - 24;
+                if dx * dx + dy * dy <= 9 {
+                    col = [4.0, 3.6, 3.0];
+                }
+                (col, 10.0)
+            } else if y < sharp_end {
+                let stripe = (x / 6) % 2 == 0;
+                let col = if stripe {
+                    [0.85, 0.30, 0.25]
+                } else {
+                    [0.92, 0.90, 0.85]
+                };
+                (col, 0.0)
+            } else {
+                let block = (x / 32) % 3;
+                let col = if block == 0 {
+                    [0.10, 0.35, 0.85]
+                } else if block == 1 {
+                    [0.10, 0.70, 0.35]
+                } else {
+                    [0.85, 0.65, 0.10]
+                };
+                (col, -8.0)
+            };
+            img.set(x, y, col);
+            coc.push(c);
+            x += 1;
+        }
+        y += 1;
+    }
+    Ok((img, coc))
+}
+
+// ---- TAA scene: smooth pattern + hard shapes, sampled
+// ---- with a horizontal shift (camera pan).
+fn taa_pattern(fx: f64, fy: f64, w: u32, h: u32) -> [f64; 3] {
+    let u = fx / w as f64;
+    let v = fy / h as f64;
+    let mut col = [0.25 + 0.5 * u, 0.30 + 0.4 * v, 0.55];
+    // Diagonal edge + disc: reprojection/clamp fodder.
+    if fx + fy > (w + h) as f64 * 0.62 {
+        col = [0.85, 0.45, 0.20];
+    }
+    let dx = fx - w as f64 * 0.35;
+    let dy = fy - h as f64 * 0.45;
+    let r = h as f64 * 0.22;
+    if dx * dx + dy * dy < r * r {
+        col = [0.15, 0.75, 0.65];
+    }
+    col
+}
+
+fn taa_frame(
+    w: u32,
+    h: u32,
+    shift: f64,
+    noise_amp: f64,
+    t: u32,
+) -> PostResult<Image> {
+    let mut img = Image::new(w, h)?;
+    let mut y = 0u32;
+    while y < h {
+        let mut x = 0u32;
+        while x < w {
+            let mut col =
+                taa_pattern(x as f64 + shift, y as f64, w, h);
+            let n = hash_noise(x, y, t) * noise_amp;
+            col[0] += n;
+            col[1] += n;
+            col[2] += n;
+            img.set(x, y, col);
+            x += 1;
+        }
+        y += 1;
+    }
+    Ok(img)
+}
+
+fn const_motion(
+    n: usize,
+    mv: [f64; 2],
+) -> Vec<[f64; 2]> {
+    let mut out: Vec<[f64; 2]> = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        out.push(mv);
+        i += 1;
+    }
+    out
+}
+
+fn const_depth(n: usize, d: f64) -> Vec<f64> {
+    let mut out: Vec<f64> = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        out.push(d);
+        i += 1;
+    }
+    out
+}
+
+// ---- AO scene: concave room corner (vertical crease +
+// ---- floor junction), view-space positions/normals.
+fn ao_scene(
+    w: u32,
+    h: u32,
+    corner: bool,
+) -> (Vec<[f64; 3]>, Vec<[f64; 3]>) {
+    let focal = h as f64 * 1.4;
+    let mut pos: Vec<[f64; 3]> = Vec::new();
+    let mut y = 0u32;
+    while y < h {
+        let mut x = 0u32;
+        while x < w {
+            let u = (x as f64 - w as f64 * 0.5) / focal;
+            let v = (y as f64 - h as f64 * 0.5) / focal;
+            let mut depth = 6.0;
+            if corner {
+                // Valley: crease farthest at u=0, walls
+                // come toward camera; floor rises below
+                // v=0.08. Both junctions are concave.
+                depth -= 4.2 * u.abs();
+                if v > 0.08 {
+                    depth -= 3.4 * (v - 0.08);
+                }
+            }
+            pos.push([u * depth, -v * depth, -depth]);
+            x += 1;
+        }
+        y += 1;
+    }
+    // Normals from finite-difference tangents, oriented
+    // toward the camera at the origin.
+    let mut normals: Vec<[f64; 3]> = Vec::new();
+    let mut yy = 0u32;
+    while yy < h {
+        let mut xx = 0u32;
+        while xx < w {
+            let xm = if xx > 0 { xx - 1 } else { xx };
+            let xp = if xx + 1 < w { xx + 1 } else { xx };
+            let ym = if yy > 0 { yy - 1 } else { yy };
+            let yp = if yy + 1 < h { yy + 1 } else { yy };
+            let pxm = pos[(yy * w + xm) as usize];
+            let pxp = pos[(yy * w + xp) as usize];
+            let pym = pos[(ym * w + xx) as usize];
+            let pyp = pos[(yp * w + xx) as usize];
+            let tx = [
+                pxp[0] - pxm[0],
+                pxp[1] - pxm[1],
+                pxp[2] - pxm[2],
+            ];
+            let ty = [
+                pyp[0] - pym[0],
+                pyp[1] - pym[1],
+                pyp[2] - pym[2],
+            ];
+            let mut n = [
+                ty[1] * tx[2] - ty[2] * tx[1],
+                ty[2] * tx[0] - ty[0] * tx[2],
+                ty[0] * tx[1] - ty[1] * tx[0],
+            ];
+            let p = pos[(yy * w + xx) as usize];
+            if n[0] * -p[0] + n[1] * -p[1] + n[2] * -p[2]
+                < 0.0
+            {
+                n = [-n[0], -n[1], -n[2]];
+            }
+            normals.push(n);
+            xx += 1;
+        }
+        yy += 1;
+    }
+    (pos, normals)
+}
+
+fn ao_albedo(w: u32, h: u32) -> PostResult<Image> {
+    let mut img = Image::new(w, h)?;
+    let mut y = 0u32;
+    while y < h {
+        let mut x = 0u32;
+        while x < w {
+            let checker = ((x / 16) + (y / 16)) % 2 == 0;
+            let base = if checker { 0.82 } else { 0.62 };
+            img.set(x, y, [base, base * 0.96, base * 0.90]);
+            x += 1;
+        }
+        y += 1;
+    }
+    Ok(img)
+}
+
+/// Analytic assertion suite for the three executors.
+/// Small extents: this runs inside the crate selftest.
+pub fn run_exec_checks() -> PostResult<usize> {
+    let mut n = 0usize;
+
+    // ---- DOF: constant invariance under mixed CoC ----
+    let img = Image::filled(40, 30, [0.4, 0.5, 0.6])?;
+    let mut coc: Vec<f64> = Vec::new();
+    let mut i = 0usize;
+    while i < img.pixels.len() {
+        coc.push(hash_noise(i as u32, 7, 3) * 11.0);
+        i += 1;
+    }
+    let (out, _) =
+        execute_dof_cpu(&img, &coc, DofExecParams::defaults())?;
+    n += check(
+        mean_abs_error(&img, &out)? < 1.0e-9,
+        "exec dof constant invariance")?;
+
+    // ---- DOF: scene bands ----
+    let (scene, scene_coc) = dof_scene(128, 96)?;
+    let (blurred, dstats) = execute_dof_cpu(
+        &scene, &scene_coc, DofExecParams::defaults())?;
+    // Sharp band interior (kernel cannot reach fg/bg
+    // bands from y in [44,52] at h=96: bands end 32/64).
+    let sharp_in =
+        region_mean_luminance(&scene, 8, 44, 119, 52)?;
+    let sharp_out =
+        region_mean_luminance(&blurred, 8, 44, 119, 52)?;
+    n += check(
+        (sharp_in - sharp_out).abs() < 1.0e-9,
+        "exec dof sharp band identity")?;
+    // Background checker contrast collapses under blur.
+    let bg_in = image_stats(&scene).gradient_energy;
+    let bg_out = image_stats(&blurred).gradient_energy;
+    n += check(
+        bg_out < bg_in * 0.65,
+        "exec dof gradient energy drops")?;
+    // Foreground bleeds over the sharp band just above
+    // the fg boundary (y=63, fg starts 64): blue block
+    // region gains blue vs input.
+    let bleed_in = scene.get(16, 63);
+    let bleed_out = blurred.get(16, 63);
+    n += check(
+        bleed_out[2] > bleed_in[2] + 0.05,
+        "exec dof foreground bleed")?;
+    // Solid foreground interior stays its own color.
+    let fg_in = scene.get(16, 88);
+    let fg_out = blurred.get(16, 88);
+    n += check(
+        (fg_in[2] - fg_out[2]).abs() < 0.02,
+        "exec dof foreground interior opaque")?;
+    n += check(
+        dstats.scatter_sources > 0
+            && dstats.foreground_pixels > 0
+            && dstats.background_pixels > 0
+            && dstats.sharp_pixels > 0,
+        "exec dof stats populated")?;
+
+    // ---- DOF: scatter impulse energy + peak ----
+    let mut impulse = Image::filled(64, 64, [0.0, 0.0, 0.0])?;
+    impulse.set(32, 32, [4.0, 4.0, 4.0]);
+    let impulse_coc = const_depth(64 * 64, 8.0);
+    let (imp_out, imp_stats) = execute_dof_cpu(
+        &impulse, &impulse_coc, DofExecParams::defaults())?;
+    n += check(
+        imp_stats.scatter_sources == 1
+            && (imp_stats.scatter_energy_in - 3.0).abs()
+                < 1.0e-9
+            && imp_stats.scatter_energy_out
+                > imp_stats.scatter_energy_in * 0.99,
+        "exec dof scatter energy conserved")?;
+    n += check(
+        image_stats(&imp_out).max_luminance < 0.5,
+        "exec dof impulse peak spread")?;
+    // Negative probe: coc below scatter threshold (4.0)
+    // must not scatter even when bright.
+    let low_coc = const_depth(64 * 64, 3.0);
+    let (_, low_stats) = execute_dof_cpu(
+        &impulse, &low_coc, DofExecParams::defaults())?;
+    n += check(
+        low_stats.scatter_sources == 0,
+        "exec dof scatter coc gate")?;
+    // Loud validation.
+    let mut bad = DofExecParams::defaults();
+    bad.max_radius = 0.0;
+    n += check(
+        execute_dof_cpu(&impulse, &impulse_coc, bad).is_err(),
+        "exec dof param validation loud")?;
+
+    // ---- TAA: static noisy convergence ----
+    let (tw, th) = (96u32, 64u32);
+    let clean = taa_frame(tw, th, 0.0, 0.0, 0)?;
+    let depth = const_depth((tw * th) as usize, 5.0);
+    let motion0 = const_motion((tw * th) as usize, [0.0, 0.0]);
+    let mut hist = TaaHistory::new(tw, th)?;
+    let mut mae_first = 0.0;
+    let mut mae_mid = 0.0;
+    let mut mae_last = 0.0;
+    let mut t = 0u32;
+    while t < 32 {
+        let frame = taa_frame(tw, th, 0.0, 0.15, t)?;
+        hist.accumulate(
+            &frame, &motion0, &depth,
+            TaaExecParams::defaults())?;
+        if t == 0 {
+            mae_first = mean_abs_error(&hist.image, &clean)?;
+        }
+        if t == 7 {
+            mae_mid = mean_abs_error(&hist.image, &clean)?;
+        }
+        if t == 31 {
+            mae_last = mean_abs_error(&hist.image, &clean)?;
+        }
+        t += 1;
+    }
+    n += check(
+        mae_mid < mae_first && mae_last < mae_mid,
+        "exec taa convergence monotonic")?;
+    n += check(
+        mae_last < mae_first * 0.35,
+        "exec taa convergence ratio")?;
+
+    // ---- TAA: reprojection beats no-reprojection ----
+    // Clamp disabled here to isolate the variable: with
+    // rectification on, the neighborhood box already
+    // bounds no-reprojection ghosting (measured ratio
+    // ~0.65 instead of the isolated effect below).
+    let run_pan = |mv: [f64; 2]| -> PostResult<f64> {
+        let mut hst = TaaHistory::new(tw, th)?;
+        let motion = const_motion((tw * th) as usize, mv);
+        let mut pan_params = TaaExecParams::defaults();
+        pan_params.clamp_history = false;
+        let mut tt = 0u32;
+        while tt < 16 {
+            let frame = taa_frame(
+                tw, th, tt as f64 * 2.0, 0.03, tt)?;
+            hst.accumulate(
+                &frame, &motion, &depth, pan_params)?;
+            tt += 1;
+        }
+        let clean_last = taa_frame(tw, th, 30.0, 0.0, 0)?;
+        mean_abs_error(&hst.image, &clean_last)
+    };
+    let mae_reproj = run_pan([2.0, 0.0])?;
+    let mae_noreproj = run_pan([0.0, 0.0])?;
+    n += check(
+        mae_reproj < mae_noreproj * 0.6,
+        "exec taa reprojection wins")?;
+
+    // ---- TAA: clamp kills scene-cut ghost, unclamped
+    // ---- keeps it (negative probe) ----
+    let white = Image::filled(tw, th, [1.0, 1.0, 1.0])?;
+    let black = Image::filled(tw, th, [0.0, 0.0, 0.0])?;
+    let mut h_clamp = TaaHistory::new(tw, th)?;
+    let mut wf = 0u32;
+    while wf < 4 {
+        h_clamp.accumulate(
+            &white, &motion0, &depth,
+            TaaExecParams::defaults())?;
+        wf += 1;
+    }
+    let cstats = h_clamp.accumulate(
+        &black, &motion0, &depth, TaaExecParams::defaults())?;
+    n += check(
+        mean_abs_error(&h_clamp.image, &black)? < 1.0e-12
+            && cstats.clamped_pixels
+                == (tw * th) as u64,
+        "exec taa clamp rectifies cut")?;
+    let mut no_clamp = TaaExecParams::defaults();
+    no_clamp.clamp_history = false;
+    let mut h_ghost = TaaHistory::new(tw, th)?;
+    let mut wg = 0u32;
+    while wg < 4 {
+        h_ghost.accumulate(&white, &motion0, &depth, no_clamp)?;
+        wg += 1;
+    }
+    h_ghost.accumulate(&black, &motion0, &depth, no_clamp)?;
+    n += check(
+        mean_abs_error(&h_ghost.image, &black)? > 0.5,
+        "exec taa unclamped ghost probe")?;
+
+    // ---- TAA: depth disocclusion resets ----
+    let far_depth = const_depth((tw * th) as usize, 9.0);
+    let mut h_depth = TaaHistory::new(tw, th)?;
+    h_depth.accumulate(
+        &white, &motion0, &depth, TaaExecParams::defaults())?;
+    let dstats2 = h_depth.accumulate(
+        &black, &motion0, &far_depth,
+        TaaExecParams::defaults())?;
+    n += check(
+        dstats2.reset_pixels == (tw * th) as u64
+            && mean_abs_error(&h_depth.image, &black)?
+                < 1.0e-12,
+        "exec taa depth reset")?;
+
+    // ---- AO: flat plane unoccluded ----
+    let (aw, ah) = (96u32, 64u32);
+    let (flat_pos, flat_n) = ao_scene(aw, ah, false);
+    let mut ao_params = AoExecParams::defaults();
+    ao_params.radius_px = 28.0;
+    ao_params.distance = 3.0;
+    let (flat_ao, flat_stats) = execute_ao_cpu(
+        &flat_pos, &flat_n, aw, ah, ao_params)?;
+    n += check(
+        flat_stats.min_ao > 0.999
+            && flat_stats.occluded_pixels == 0,
+        "exec ao flat plane clear")?;
+    let _ = flat_ao;
+
+    // ---- AO: corner darkens at crease, not at walls ----
+    let (corner_pos, corner_n) = ao_scene(aw, ah, true);
+    let (corner_ao, corner_stats) = execute_ao_cpu(
+        &corner_pos, &corner_n, aw, ah, ao_params)?;
+    let ao_at = |x: u32, y: u32| -> f64 {
+        corner_ao[(y * aw + x) as usize]
+    };
+    let crease = ao_at(aw / 2, ah / 3);
+    let wall = ao_at(6, ah / 3);
+    n += check(
+        crease < wall - 0.08 && corner_stats.min_ao < 0.87,
+        "exec ao corner crease darkens")?;
+    n += check(
+        corner_stats.mean_ao > 0.6
+            && corner_stats.mean_ao < 0.99
+            && corner_stats.occluded_pixels > 0,
+        "exec ao corner mean sane")?;
+    // Monotonic recovery away from the crease.
+    n += check(
+        ao_at(aw / 2 + 4, ah / 3)
+            <= ao_at(aw / 2 + 16, ah / 3) + 0.02,
+        "exec ao crease recovery")?;
+    // Strength 0 disables; larger angle_bias occludes at
+    // least as much.
+    let mut zero = ao_params;
+    zero.strength = 0.0;
+    let (_, zero_stats) = execute_ao_cpu(
+        &corner_pos, &corner_n, aw, ah, zero)?;
+    n += check(
+        zero_stats.min_ao > 0.999,
+        "exec ao strength zero")?;
+    let mut biased = ao_params;
+    biased.angle_bias = 1.6;
+    let (_, biased_stats) = execute_ao_cpu(
+        &corner_pos, &corner_n, aw, ah, biased)?;
+    n += check(
+        biased_stats.mean_ao <= corner_stats.mean_ao + 1.0e-9,
+        "exec ao angle bias monotonic")?;
+    // Loud validation.
+    let mut bad_ao = ao_params;
+    bad_ao.distance = 0.0;
+    n += check(
+        execute_ao_cpu(
+            &corner_pos, &corner_n, aw, ah, bad_ao)
+        .is_err(),
+        "exec ao param validation loud")?;
+
+    Ok(n)
+}
+
+/// Demo: 256x144 scenes, PPMs into out_dir, report text
+/// with pixel statistics. Assertions run first; a failed
+/// assertion fails the demo loudly.
+pub fn run_exec_demo(out_dir: &str) -> PostResult<String> {
+    let checks = run_exec_checks()?;
+    match std::fs::create_dir_all(out_dir) {
+        Ok(()) => {}
+        Err(_) => {
+            return Err(post_err(
+                "hb_eevee_post: exec demo out dir failed"))
+        }
+    }
+    let (w, h) = (256u32, 144u32);
+    let mut report = String::new();
+    report.push_str(&format!(
+        "eevee post CPU exec demo {}x{} checks={}\n",
+        w, h, checks));
+
+    // DOF
+    let (scene, coc) = dof_scene(w, h)?;
+    let (blurred, dstats) = execute_dof_cpu(
+        &scene, &coc, DofExecParams::defaults())?;
+    scene.write_ppm(&format!("{}/dof_input.ppm", out_dir))?;
+    blurred.write_ppm(&format!("{}/dof_output.ppm", out_dir))?;
+    let s_in = image_stats(&scene);
+    let s_out = image_stats(&blurred);
+    report.push_str(&format!(
+        "dof: grad_energy {:.6} -> {:.6} mean_lum {:.4} -> {:.4} max_lum {:.3} -> {:.3}\n",
+        s_in.gradient_energy, s_out.gradient_energy,
+        s_in.mean_luminance, s_out.mean_luminance,
+        s_in.max_luminance, s_out.max_luminance));
+    report.push_str(&format!(
+        "dof: fg={} bg={} sharp={} scatter_sources={} scatter_energy {:.4} -> {:.4}\n",
+        dstats.foreground_pixels, dstats.background_pixels,
+        dstats.sharp_pixels, dstats.scatter_sources,
+        dstats.scatter_energy_in, dstats.scatter_energy_out));
+    report.push_str(&format!(
+        "dof: bg_band_mean {:.4} -> {:.4} sharp_band_mean {:.4} -> {:.4} fg_band_mean {:.4} -> {:.4}\n",
+        region_mean_luminance(&scene, 8, 8, w - 9, h / 3 - 9)?,
+        region_mean_luminance(&blurred, 8, 8, w - 9, h / 3 - 9)?,
+        region_mean_luminance(&scene, 8, h / 2 - 8, w - 9, h / 2 + 8)?,
+        region_mean_luminance(&blurred, 8, h / 2 - 8, w - 9, h / 2 + 8)?,
+        region_mean_luminance(&scene, 8, h - 24, w - 9, h - 9)?,
+        region_mean_luminance(&blurred, 8, h - 24, w - 9, h - 9)?));
+
+    // TAA: 32-frame pan + noise, convergence checkpoints.
+    let depth = const_depth((w * h) as usize, 5.0);
+    let motion = const_motion((w * h) as usize, [1.0, 0.0]);
+    let mut hist = TaaHistory::new(w, h)?;
+    let mut last_frame = Image::new(w, h)?;
+    let mut mae_line = String::new();
+    let mut t = 0u32;
+    while t < 32 {
+        let frame = taa_frame(w, h, t as f64, 0.15, t)?;
+        let st = hist.accumulate(
+            &frame, &motion, &depth,
+            TaaExecParams::defaults())?;
+        last_frame = frame;
+        if t == 0 || t == 1 || t == 3 || t == 7 || t == 15
+            || t == 31
+        {
+            let clean = taa_frame(w, h, t as f64, 0.0, 0)?;
+            let mae = mean_abs_error(&hist.image, &clean)?;
+            mae_line.push_str(&format!(
+                " f{}={:.5}(a={:.3},clamp={},reset={})",
+                t + 1, mae, st.alpha, st.clamped_pixels,
+                st.reset_pixels));
+        }
+        t += 1;
+    }
+    last_frame
+        .write_ppm(&format!("{}/taa_input.ppm", out_dir))?;
+    hist.image
+        .write_ppm(&format!("{}/taa_output.ppm", out_dir))?;
+    report.push_str(&format!("taa mae vs clean:{}\n", mae_line));
+    report.push_str(&format!(
+        "taa: grad_energy input {:.6} -> output {:.6}\n",
+        image_stats(&last_frame).gradient_energy,
+        image_stats(&hist.image).gradient_energy));
+
+    // AO corner.
+    let (pos, normals) = ao_scene(w, h, true);
+    let mut ao_params = AoExecParams::defaults();
+    ao_params.radius_px = 36.0;
+    ao_params.step_count = 16;
+    ao_params.distance = 3.0;
+    let (ao, astats) =
+        execute_ao_cpu(&pos, &normals, w, h, ao_params)?;
+    let albedo = ao_albedo(w, h)?;
+    let mut ao_img = Image::new(w, h)?;
+    let mut ao_map = Image::new(w, h)?;
+    let mut i = 0usize;
+    while i < ao.len() {
+        let a = albedo.pixels[i];
+        ao_img.pixels[i] =
+            [a[0] * ao[i], a[1] * ao[i], a[2] * ao[i]];
+        ao_map.pixels[i] = [ao[i], ao[i], ao[i]];
+        i += 1;
+    }
+    albedo.write_ppm(&format!("{}/ao_albedo.ppm", out_dir))?;
+    ao_img.write_ppm(&format!("{}/ao_output.ppm", out_dir))?;
+    ao_map.write_ppm(&format!("{}/ao_map.ppm", out_dir))?;
+    let crease = ao[((h / 3) * w + w / 2) as usize];
+    let wall = ao[((h / 3) * w + 8) as usize];
+    report.push_str(&format!(
+        "ao: mean {:.4} min {:.4} max {:.4} occluded_px {} crease {:.4} wall {:.4}\n",
+        astats.mean_ao, astats.min_ao, astats.max_ao,
+        astats.occluded_pixels, crease, wall));
+    report.push_str(&format!(
+        "ao: albedo_mean_lum {:.4} -> shaded {:.4}\n",
+        image_stats(&albedo).mean_luminance,
+        image_stats(&ao_img).mean_luminance));
+    Ok(report)
+}

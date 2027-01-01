@@ -1,0 +1,280 @@
+// CPU TAA / film history execution: motion-vector
+// reprojection + neighborhood rectification (clamp) +
+// exponential accumulation. Semantic reimplementation of
+// the upstream viewport interactive mode (film history
+// reprojection/rectification, velocity surface); no
+// upstream (GPL) code copied. GPU film accumulate /
+// history rectification stay loud BLOCKED
+// (chain::BLOCKED_REGISTRY); this CPU face exists so the
+// convergence/clamp behavior is executable and checkable.
+//
+// Motion vectors are per-pixel pixel-space offsets from
+// the current frame into the previous frame
+// (prev_pos = cur_pos + mv), matching the velocity
+// surface convention of "where this surface was".
+// Rectification clamps reprojected history into the 3x3
+// neighborhood min/max box of the current frame (per
+// channel), which bounds ghosting after disocclusion or
+// scene cuts: clamped history can never leave the local
+// color range of the current frame.
+// Blend: out = history_clamped * (1-alpha) + cur * alpha,
+// alpha = max(min_alpha, 1/(frames+1)) so a static scene
+// starts as an exact running average and settles into an
+// EMA with time constant 1/min_alpha frames.
+// Disocclusion reset (alpha = 1, history ignored) when the
+// reprojected position leaves the frame or the depth
+// test |depth_cur - depth_prev_reprojected| exceeds the
+// tolerance (depths are positive view distances).
+
+use crate::image::Image;
+use crate::params::{clamp_f, post_err, PostResult};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TaaExecParams {
+    /// EMA floor for the current-frame weight, in (0,1].
+    pub min_alpha: f64,
+    /// Depth disocclusion tolerance (view-distance units).
+    pub depth_tolerance: f64,
+    /// Neighborhood clamp on/off (off = negative-probe
+    /// surface: ghosting must measurably return).
+    pub clamp_history: bool,
+}
+
+impl TaaExecParams {
+    pub fn defaults() -> TaaExecParams {
+        TaaExecParams {
+            min_alpha: 0.1,
+            depth_tolerance: 0.5,
+            clamp_history: true,
+        }
+    }
+    pub fn validate(self) -> PostResult<()> {
+        if !(self.min_alpha > 0.0) || self.min_alpha > 1.0 {
+            return Err(post_err(
+                "hb_eevee_post: taa exec min_alpha out of (0,1]"));
+        }
+        if !(self.depth_tolerance >= 0.0)
+            || !self.depth_tolerance.is_finite()
+        {
+            return Err(post_err(
+                "hb_eevee_post: taa exec depth_tolerance invalid"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TaaExecStats {
+    pub frames_accumulated: u64,
+    /// Pixels whose history was clamped this frame.
+    pub clamped_pixels: u64,
+    /// Pixels reset by disocclusion / out-of-frame.
+    pub reset_pixels: u64,
+    /// Alpha actually used this frame.
+    pub alpha: f64,
+}
+
+/// History state. Owns the accumulated image + its depth;
+/// feed frames with accumulate(), read result().
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct TaaHistory {
+    pub image: Image,
+    pub depth: Vec<f64>,
+    pub frames: u64,
+    pub valid: bool,
+}
+
+impl TaaHistory {
+    pub fn new(width: u32, height: u32) -> PostResult<TaaHistory> {
+        let image = Image::new(width, height)?;
+        let mut depth: Vec<f64> = Vec::new();
+        let mut i = 0usize;
+        while i < image.pixels.len() {
+            depth.push(0.0);
+            i += 1;
+        }
+        Ok(TaaHistory {
+            image,
+            depth,
+            frames: 0,
+            valid: false,
+        })
+    }
+
+    pub fn reset(&mut self) {
+        self.frames = 0;
+        self.valid = false;
+    }
+
+    /// One TAA frame. motion: per-pixel [dx,dy] into the
+    /// previous frame; depth: current positive view
+    /// distances. First frame (or after reset) stores the
+    /// current frame verbatim.
+    pub fn accumulate(
+        &mut self,
+        current: &Image,
+        motion: &Vec<[f64; 2]>,
+        depth: &Vec<f64>,
+        p: TaaExecParams,
+    ) -> PostResult<TaaExecStats> {
+        p.validate()?;
+        current.validate_finite()?;
+        if current.width != self.image.width
+            || current.height != self.image.height
+            || motion.len() != current.pixels.len()
+            || depth.len() != current.pixels.len()
+        {
+            return Err(post_err(
+                "hb_eevee_post: taa exec extent mismatch"));
+        }
+        let mut i = 0usize;
+        while i < motion.len() {
+            if !motion[i][0].is_finite()
+                || !motion[i][1].is_finite()
+                || !depth[i].is_finite()
+            {
+                return Err(post_err(
+                    "hb_eevee_post: taa exec motion/depth non-finite"));
+            }
+            i += 1;
+        }
+        if !self.valid {
+            self.image = current.clone();
+            self.depth = depth.clone();
+            self.frames = 1;
+            self.valid = true;
+            return Ok(TaaExecStats {
+                frames_accumulated: 1,
+                clamped_pixels: 0,
+                reset_pixels: current.pixels.len() as u64,
+                alpha: 1.0,
+            });
+        }
+        let running = 1.0 / (self.frames as f64 + 1.0);
+        let alpha = if running > p.min_alpha {
+            running
+        } else {
+            p.min_alpha
+        };
+        let mut out = Image::new(current.width, current.height)?;
+        let mut clamped = 0u64;
+        let mut reset = 0u64;
+        let mut y = 0u32;
+        while y < current.height {
+            let mut x = 0u32;
+            while x < current.width {
+                let idx = current.index(x, y);
+                let cur = current.pixels[idx];
+                let mv = motion[idx];
+                let px = x as f64 + mv[0];
+                let py = y as f64 + mv[1];
+                let in_frame = px >= 0.0
+                    && py >= 0.0
+                    && px <= (current.width - 1) as f64
+                    && py <= (current.height - 1) as f64;
+                let mut use_history = in_frame;
+                if use_history {
+                    let prev_depth =
+                        sample_scalar(&self.depth, current, px, py);
+                    if (depth[idx] - prev_depth).abs()
+                        > p.depth_tolerance
+                    {
+                        use_history = false;
+                    }
+                }
+                if !use_history {
+                    reset += 1;
+                    out.pixels[idx] = cur;
+                } else {
+                    let mut hist =
+                        self.image.sample_bilinear(px, py);
+                    if p.clamp_history {
+                        let (lo, hi) =
+                            neighborhood_box(current, x, y);
+                        let mut was_clamped = false;
+                        let mut k = 0usize;
+                        while k < 3 {
+                            let c =
+                                clamp_f(hist[k], lo[k], hi[k]);
+                            if c != hist[k] {
+                                was_clamped = true;
+                            }
+                            hist[k] = c;
+                            k += 1;
+                        }
+                        if was_clamped {
+                            clamped += 1;
+                        }
+                    }
+                    out.pixels[idx] = [
+                        hist[0] * (1.0 - alpha) + cur[0] * alpha,
+                        hist[1] * (1.0 - alpha) + cur[1] * alpha,
+                        hist[2] * (1.0 - alpha) + cur[2] * alpha,
+                    ];
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+        self.image = out;
+        self.depth = depth.clone();
+        self.frames += 1;
+        Ok(TaaExecStats {
+            frames_accumulated: self.frames,
+            clamped_pixels: clamped,
+            reset_pixels: reset,
+            alpha,
+        })
+    }
+}
+
+/// 3x3 per-channel min/max of the current frame (edge
+/// clamped), the rectification box.
+fn neighborhood_box(
+    img: &Image,
+    x: u32,
+    y: u32,
+) -> ([f64; 3], [f64; 3]) {
+    let mut lo = [f64::MAX; 3];
+    let mut hi = [f64::MIN; 3];
+    let mut dy = -1i32;
+    while dy <= 1 {
+        let mut dx = -1i32;
+        while dx <= 1 {
+            let c = img.get_clamped(x as i32 + dx, y as i32 + dy);
+            let mut k = 0usize;
+            while k < 3 {
+                if c[k] < lo[k] {
+                    lo[k] = c[k];
+                }
+                if c[k] > hi[k] {
+                    hi[k] = c[k];
+                }
+                k += 1;
+            }
+            dx += 1;
+        }
+        dy += 1;
+    }
+    (lo, hi)
+}
+
+fn sample_scalar(
+    buf: &Vec<f64>,
+    img: &Image,
+    fx: f64,
+    fy: f64,
+) -> f64 {
+    let x0 = fx.floor() as i32;
+    let y0 = fy.floor() as i32;
+    let tx = fx - x0 as f64;
+    let ty = fy - y0 as f64;
+    let g = |x: i32, y: i32| -> f64 {
+        let cx = crate::image::clamp_i(x, 0, img.width as i32 - 1);
+        let cy = crate::image::clamp_i(y, 0, img.height as i32 - 1);
+        buf[img.index(cx as u32, cy as u32)]
+    };
+    let top = g(x0, y0) * (1.0 - tx) + g(x0 + 1, y0) * tx;
+    let bot = g(x0, y0 + 1) * (1.0 - tx) + g(x0 + 1, y0 + 1) * tx;
+    top * (1.0 - ty) + bot * ty
+}

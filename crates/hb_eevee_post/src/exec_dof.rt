@@ -1,0 +1,392 @@
+// CPU depth-of-field execution: gather (fg/bg split) +
+// scatter (bright bokeh sprites), semantic reimplementation
+// of the upstream post-fx method ("Life of a Bokeh" style:
+// gather for the general blur, scatter only for bright
+// highlights past the CoC/color thresholds). No upstream
+// (GPL) code copied; GPU gather/scatter/resolve passes stay
+// loud BLOCKED (chain::BLOCKED_REGISTRY).
+//
+// CoC convention of this CPU face: signed radius in pixels,
+// coc > 0 background (behind focus), coc < 0 foreground,
+// coc = 0 sharp. Gather weight of a sample is its disk
+// coverage of the center pixel,
+//   w = clamp(|coc_sample| - dist + 0.5, 0, 1),
+// over a deterministic golden-angle spiral kernel of radius
+// max_radius. Background gather excludes foreground samples
+// (they must not bleed into blurred background); foreground
+// is gathered as its own layer with coverage alpha
+//   alpha = sum(w_fg) / sum(w_full(r_ref)),
+// r_ref = largest foreground |coc| in the kernel, so solid
+// foreground is opaque (alpha 1), a straight fg edge gives
+// alpha ~0.5 at the edge and a soft ramp outside it.
+// Scatter splats the above-threshold part of bright,
+// strongly defocused pixels over their CoC disk (polygon
+// shaped when blades >= 3, via dof::circle_to_polygon_radius),
+// normalized by the full disk pixel count: energy is
+// preserved for interior sources, clipped at image borders.
+
+use crate::dof::{
+    circle_to_polygon_radius, DOF_SCATTER_COC_THRESHOLD,
+};
+use crate::image::{luminance, Image};
+use crate::params::{clamp_f, post_err, PostResult};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DofExecParams {
+    /// Kernel radius cap in pixels (upstream bokeh_max_size
+    /// analog for this CPU face).
+    pub max_radius: f64,
+    /// Spiral samples per pixel for gather.
+    pub gather_samples: u32,
+    /// |coc| must exceed this to scatter (upstream
+    /// scatter_coc_threshold, hard-coded 4.0 there).
+    pub scatter_coc_threshold: f64,
+    /// Luminance above this part scatters (upstream
+    /// scatter_color_threshold / bokeh_threshold).
+    pub scatter_color_threshold: f64,
+    /// Bokeh blades; >= 3 polygonizes scatter sprites,
+    /// 0 = circular.
+    pub blades: f64,
+    pub rotation: f64,
+}
+
+impl DofExecParams {
+    pub fn defaults() -> DofExecParams {
+        DofExecParams {
+            max_radius: 12.0,
+            gather_samples: 128,
+            scatter_coc_threshold: DOF_SCATTER_COC_THRESHOLD,
+            scatter_color_threshold: 1.0,
+            blades: 0.0,
+            rotation: 0.0,
+        }
+    }
+    pub fn validate(self) -> PostResult<()> {
+        if !(self.max_radius > 0.0) || self.max_radius > 256.0 {
+            return Err(post_err(
+                "hb_eevee_post: dof exec max_radius out of (0,256]"));
+        }
+        if self.gather_samples == 0 || self.gather_samples > 4096 {
+            return Err(post_err(
+                "hb_eevee_post: dof exec gather_samples out of range"));
+        }
+        if !(self.scatter_coc_threshold >= 0.0)
+            || !self.scatter_color_threshold.is_finite()
+            || !self.blades.is_finite()
+            || !self.rotation.is_finite()
+        {
+            return Err(post_err(
+                "hb_eevee_post: dof exec scatter params invalid"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DofExecStats {
+    pub foreground_pixels: u64,
+    pub background_pixels: u64,
+    pub sharp_pixels: u64,
+    pub scatter_sources: u64,
+    /// Sum of scattered excess luminance before splatting.
+    pub scatter_energy_in: f64,
+    /// Sum actually deposited (<= in; border clipping).
+    pub scatter_energy_out: f64,
+}
+
+fn coverage(coc_abs: f64, dist: f64) -> f64 {
+    clamp_f(coc_abs - dist + 0.5, 0.0, 1.0)
+}
+
+/// Spiral kernel offsets (dx, dy, dist), golden angle,
+/// area-uniform radius. Deterministic: no RNG state.
+fn kernel_offsets(
+    radius: f64,
+    samples: u32,
+) -> Vec<[f64; 3]> {
+    let mut out: Vec<[f64; 3]> = Vec::new();
+    let golden = std::f64::consts::PI * (3.0 - (5.0f64).sqrt());
+    let mut i = 0u32;
+    while i < samples {
+        let r = radius
+            * (((i as f64) + 0.5) / samples as f64).sqrt();
+        let theta = golden * i as f64;
+        out.push([r * theta.cos(), r * theta.sin(), r]);
+        i += 1;
+    }
+    out
+}
+
+/// Gather one layer. foreground=true keeps coc < -0.5
+/// samples, else coc >= -0.5. Returns (color, weight_sum,
+/// max_fg_coc_abs) with color normalized by weight_sum
+/// (zero weight -> black, caller composites).
+fn gather_layer(
+    img: &Image,
+    coc: &Vec<f64>,
+    x: u32,
+    y: u32,
+    offsets: &Vec<[f64; 3]>,
+    foreground: bool,
+) -> ([f64; 3], f64, f64) {
+    let mut acc = [0.0; 3];
+    let mut w_sum = 0.0;
+    let mut max_fg = 0.0;
+    // Center sample: a sharp center keeps weight 0.5 so
+    // blurred background does not swallow it whole; a
+    // defocused center has weight 1 like its neighbors.
+    let center_coc = coc[img.index(x, y)];
+    if (center_coc < -0.5) == foreground {
+        let w = coverage(center_coc.abs(), 0.0);
+        let col = img.get(x, y);
+        acc[0] += w * col[0];
+        acc[1] += w * col[1];
+        acc[2] += w * col[2];
+        w_sum += w;
+    }
+    if center_coc < -0.5 && center_coc.abs() > max_fg {
+        max_fg = center_coc.abs();
+    }
+    let mut i = 0usize;
+    while i < offsets.len() {
+        let o = offsets[i];
+        let sx = (x as f64 + o[0]).round() as i32;
+        let sy = (y as f64 + o[1]).round() as i32;
+        if sx >= 0
+            && sy >= 0
+            && sx < img.width as i32
+            && sy < img.height as i32
+        {
+            let c = coc[img.index(sx as u32, sy as u32)];
+            let is_fg = c < -0.5;
+            if is_fg && c.abs() > max_fg {
+                max_fg = c.abs();
+            }
+            if is_fg == foreground {
+                let w = coverage(c.abs(), o[2]);
+                if w > 0.0 {
+                    let col = img.get(sx as u32, sy as u32);
+                    acc[0] += w * col[0];
+                    acc[1] += w * col[1];
+                    acc[2] += w * col[2];
+                    w_sum += w;
+                }
+            }
+        }
+        i += 1;
+    }
+    if w_sum > 0.0 {
+        acc[0] /= w_sum;
+        acc[1] /= w_sum;
+        acc[2] /= w_sum;
+    }
+    (acc, w_sum, max_fg)
+}
+
+/// Expected foreground weight sum if the whole kernel were
+/// foreground with radius r_ref (alpha denominator).
+fn full_coverage_weight(
+    offsets: &Vec<[f64; 3]>,
+    r_ref: f64,
+) -> f64 {
+    // + center sample weight, matching gather_layer.
+    let mut sum = coverage(r_ref, 0.0);
+    let mut i = 0usize;
+    while i < offsets.len() {
+        sum += coverage(r_ref, offsets[i][2]);
+        i += 1;
+    }
+    sum
+}
+
+/// Scatter pass: deposit above-threshold excess of bright
+/// defocused pixels into `out` additively. Returns
+/// (sources, energy_in, energy_out) in luminance units.
+fn scatter(
+    img: &Image,
+    coc: &Vec<f64>,
+    p: DofExecParams,
+    out: &mut Image,
+) -> PostResult<(u64, f64, f64)> {
+    let mut sources = 0u64;
+    let mut energy_in = 0.0;
+    let mut energy_out = 0.0;
+    let mut y = 0u32;
+    while y < img.height {
+        let mut x = 0u32;
+        while x < img.width {
+            let c = coc[img.index(x, y)];
+            let col = img.get(x, y);
+            let lum = luminance(col);
+            if c.abs() > p.scatter_coc_threshold
+                && lum > p.scatter_color_threshold
+                && lum > 0.0
+            {
+                sources += 1;
+                let excess_frac =
+                    (lum - p.scatter_color_threshold) / lum;
+                let excess = [
+                    col[0] * excess_frac,
+                    col[1] * excess_frac,
+                    col[2] * excess_frac,
+                ];
+                energy_in += luminance(excess);
+                let radius = if c.abs() < p.max_radius {
+                    c.abs()
+                } else {
+                    p.max_radius
+                };
+                let r_i = radius.ceil() as i32;
+                // Count full disk first (normalization),
+                // then deposit in-bounds part only.
+                let mut disk_n = 0u64;
+                let mut dy = -r_i;
+                while dy <= r_i {
+                    let mut dx = -r_i;
+                    while dx <= r_i {
+                        if in_bokeh(dx, dy, radius, p)? {
+                            disk_n += 1;
+                        }
+                        dx += 1;
+                    }
+                    dy += 1;
+                }
+                if disk_n > 0 {
+                    let scale = 1.0 / disk_n as f64;
+                    let mut dy2 = -r_i;
+                    while dy2 <= r_i {
+                        let mut dx2 = -r_i;
+                        while dx2 <= r_i {
+                            let tx = x as i32 + dx2;
+                            let ty = y as i32 + dy2;
+                            if tx >= 0
+                                && ty >= 0
+                                && tx < img.width as i32
+                                && ty < img.height as i32
+                                && in_bokeh(dx2, dy2, radius, p)?
+                            {
+                                let idx = out.index(
+                                    tx as u32, ty as u32);
+                                out.pixels[idx][0] +=
+                                    excess[0] * scale;
+                                out.pixels[idx][1] +=
+                                    excess[1] * scale;
+                                out.pixels[idx][2] +=
+                                    excess[2] * scale;
+                                energy_out +=
+                                    luminance(excess) * scale;
+                            }
+                            dx2 += 1;
+                        }
+                        dy2 += 1;
+                    }
+                }
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    Ok((sources, energy_in, energy_out))
+}
+
+fn in_bokeh(
+    dx: i32,
+    dy: i32,
+    radius: f64,
+    p: DofExecParams,
+) -> PostResult<bool> {
+    let dist = ((dx * dx + dy * dy) as f64).sqrt();
+    if p.blades >= 3.0 {
+        let theta = (dy as f64).atan2(dx as f64)
+            - p.rotation;
+        let mut t = theta;
+        while t < 0.0 {
+            t += 2.0 * std::f64::consts::PI;
+        }
+        let poly = circle_to_polygon_radius(p.blades, t)?;
+        Ok(dist <= radius * poly + 0.5)
+    } else {
+        Ok(dist <= radius + 0.5)
+    }
+}
+
+/// Full CPU DOF: bg gather, fg gather + alpha composite,
+/// scatter added on top. Input image/coc are not mutated.
+pub fn execute_dof_cpu(
+    img: &Image,
+    coc: &Vec<f64>,
+    p: DofExecParams,
+) -> PostResult<(Image, DofExecStats)> {
+    p.validate()?;
+    img.validate_finite()?;
+    if coc.len() != img.pixels.len() {
+        return Err(post_err(
+            "hb_eevee_post: dof exec coc extent mismatch"));
+    }
+    let mut i = 0usize;
+    while i < coc.len() {
+        if !coc[i].is_finite() {
+            return Err(post_err(
+                "hb_eevee_post: dof exec coc non-finite"));
+        }
+        i += 1;
+    }
+    let offsets = kernel_offsets(p.max_radius, p.gather_samples);
+    let mut out = Image::new(img.width, img.height)?;
+    let mut stats = DofExecStats {
+        foreground_pixels: 0,
+        background_pixels: 0,
+        sharp_pixels: 0,
+        scatter_sources: 0,
+        scatter_energy_in: 0.0,
+        scatter_energy_out: 0.0,
+    };
+    let mut y = 0u32;
+    while y < img.height {
+        let mut x = 0u32;
+        while x < img.width {
+            let c = coc[img.index(x, y)];
+            if c < -0.5 {
+                stats.foreground_pixels += 1;
+            } else if c > 0.5 {
+                stats.background_pixels += 1;
+            } else {
+                stats.sharp_pixels += 1;
+            }
+            let (bg, bg_w, _) =
+                gather_layer(img, coc, x, y, &offsets, false);
+            let (fg, fg_w, max_fg) =
+                gather_layer(img, coc, x, y, &offsets, true);
+            // Background hole (solid fg): bg layer empty,
+            // composite is pure fg via alpha below.
+            let bg_col = if bg_w > 0.0 {
+                bg
+            } else {
+                img.get(x, y)
+            };
+            let alpha = if fg_w > 0.0 && max_fg > 0.0 {
+                let denom =
+                    full_coverage_weight(&offsets, max_fg);
+                if denom > 0.0 {
+                    clamp_f(fg_w / denom, 0.0, 1.0)
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            out.set(x, y, [
+                fg[0] * alpha + bg_col[0] * (1.0 - alpha),
+                fg[1] * alpha + bg_col[1] * (1.0 - alpha),
+                fg[2] * alpha + bg_col[2] * (1.0 - alpha),
+            ]);
+            x += 1;
+        }
+        y += 1;
+    }
+    let (sources, e_in, e_out) = scatter(img, coc, p, &mut out)?;
+    stats.scatter_sources = sources;
+    stats.scatter_energy_in = e_in;
+    stats.scatter_energy_out = e_out;
+    Ok((out, stats))
+}
