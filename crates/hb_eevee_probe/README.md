@@ -12,7 +12,7 @@ no code copied verbatim). Constants are anchored in
 
 Probe: `ocaml -I tools crates/hb_eevee_probe/probe.ml`
 (rattle `--unproved`, precompiled std `.rti` reuse via
-`tools/rattle_std.ml`). Selftest: 114 checks (semantic +
+`tools/rattle_std.ml`). Selftest: 123 checks (semantic +
 exec + planar blur + aniso GGX + reflection bloom +
 bright core + lit diffuse + cubemap + GGX convolve +
 planar coverage/Smith lobe/GGX mip kernel).
@@ -461,6 +461,59 @@ Residual: right warm halo still under (finite-
 panel fog scatter / envAtlas asset), centre
 body-mirror -17.8, top-mid +5.4 over, SH
 extraction/volume bake blocked.
+
+Panel-glare round (line 4): diagnosis first --
+the warm panel projects off-frame at px
+~(995, 69), so its bob-traced halo is
+finite-panel fog in-scatter / glare centred
+on the observer-to-panel direction; the
+origin-centred env lobe cannot shape it
+(warm origin dot 0.62 at TR / 0.55 at
+right-mid, right columns flat 53-54 while
+bob rises 45 -> 76 toward the edge, teal
+origin tail over-lighting top-mid +5.3).
+Wide observer kernels were rejected in the
+skybox round (pow6/pow12 top wash); the
+skybox lobe is now two-component: broad
+origin kernel gain 0.257143 -> 0.10 plus
+narrow observer-centred panel glare
+cos^20 gain 0.15 (same panel colours /
+emission, CPU + GLSL single source,
+welcomeEnvSky(dir, obs); IBL atlas form
+unchanged, glare gain 0). Total lobe energy
+drops (0.10/4 + 0.15/21 = 0.032 vs 0.064):
+concentration, never injection. Offline
+background-pass simulation (validated
+against measured TL/top-mid/TR within 0.1)
+ranked splits: 0.20+0.10 best region sum
+but top-mid further over bob (rejected),
+0.257+0.05 / 0.15+0.15 / pure glare 0+0.20
+worse (rejected). Measured shipped
+(SwiftShader software Vulkan, not real GPU,
+854x480): background TL 80.2 -> 80.5 (bob
+87.3), top-mid 63.8 -> 61.7 (58.4), TR
+54.8 -> 64.4 (66.6), right-top 52.3 ->
+60.8 (63.3), right x700-854/y60-300 34.9 ->
+37.3 (55.9, region includes dark floor);
+floor-left +8.9 -> +8.4, centre -17.9
+unchanged, reflect+bloom zone 38.01 ->
+37.96 vs bob traced 39.59, planar +15.08 /
+env +2.76 / interaction +2.17 /
+bloom_planar +15.66 / p999 gap +39.8,
+reflection plainly visible, planar-off
+none (side-by-side visual check); env-off
+34.60 / both-off 21.69 bit-unchanged.
+Selftest 122 -> 123, welcome checks 19,
+gpu_probe 6 green. Negative probes: glare
+gain 0 trips selftest (panel glare shape),
+bad ICD BLOCKED exit 3, frame mtime
+unchanged. Residual: right-mid floor halo
+-25.9 (reflected skybox at ENV_I fraction
+in capture, not background), left-mid
+-24.9, centre body-mirror -17.9, TL -6.8,
+top-mid +3.3, SH extraction/volume bake
+blocked; frames build/ only, bob traced
+sole acceptance.
 
 ## Loud blocked / residuals
 
