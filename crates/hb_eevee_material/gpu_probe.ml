@@ -505,6 +505,49 @@ let () =
           lum=%.1f\n%!" n r g b (lum (r, g, b)))
     ball;
   let ball_lum n = lum (List.assoc n ball) in
+  (* GPU disc highlight peak (display byte lum, same
+     disc mask): the specular needle must survive on
+     the GPU readback itself, not only in the CPU
+     overshoot stats. Measured compose retest:
+     floor 255.0, body 254.0, logo 242.6,
+     softbox_l 222.2, backdrop 72.2 (unlit, = disc
+     mean). *)
+  let disc_max_lum ppm =
+    let mx = ref 0. in
+    for y = 0 to 159 do
+      for x = 0 to 159 do
+        let u = (float_of_int x +. 0.5 -. 80.) /. 80.
+                /. 0.92 in
+        let w = (80. -. (float_of_int y +. 0.5)) /. 80.
+                /. 0.92 in
+        if u *. u +. w *. w <= 1. then begin
+          let o = hlen + (y * 160 + x) * 3 in
+          let l = lum (float_of_int (Char.code ppm.[o]),
+                       float_of_int (Char.code ppm.[o+1]),
+                       float_of_int (Char.code ppm.[o+2])) in
+          if l > !mx then mx := l
+        end
+      done
+    done;
+    !mx in
+  let ball_peak n =
+    disc_max_lum (List.assoc n welcome_ppms) in
+  List.iter
+    (fun n -> Printf.printf
+       "welcome_ball_%s_display_disc_peak=%.1f\n%!"
+       n (ball_peak n))
+    [ "floor"; "body"; "logo"; "backdrop";
+      "softbox_l"; "softbox_r" ];
+  check "welcome GPU highlight peak kept (body/floor/logo/softbox)"
+    (ball_peak "floor" >= 250.
+     && ball_peak "body" >= 248.
+     && ball_peak "logo" >= 236.
+     && ball_peak "softbox_l" >= 216.
+     && ball_peak "backdrop" < ball_lum "body")
+    (Printf.sprintf "floor %.1f body %.1f logo %.1f softbox_l %.1f backdrop %.1f"
+       (ball_peak "floor") (ball_peak "body")
+       (ball_peak "logo") (ball_peak "softbox_l")
+       (ball_peak "backdrop"));
   let (br, bg, bb) = List.assoc "body" ball in
   let (fr, fg, fb) = List.assoc "floor" ball in
   check "welcome ball display: body orange, floor dark teal"
@@ -627,14 +670,34 @@ let () =
     show "softbox_region" bob_soft;
     show "logo_region" bob_logo;
     let ratio name ball_name bob =
+      let r = ball_lum ball_name /. lum bob in
       Printf.printf
         "welcome_vs_bob_%s_ball_over_bob_lum=%.3f\n%!"
-        name (ball_lum ball_name /. lum bob) in
-    ratio "body" "body" bob_body;
-    ratio "floor" "floor" bob_floor;
-    ratio "backdrop" "backdrop" bob_bg;
-    ratio "softbox_l" "softbox_l" bob_soft;
-    ratio "logo" "logo" bob_logo;
+        name r;
+      r in
+    (* Regression pins around the compose-retest
+       measured ratios (body 0.939, floor 1.188,
+       backdrop 1.257, softbox_l 0.899, logo 0.960;
+       identical to the 8255bda overshoot round --
+       core/light compose changes did not move the
+       material face). Previously logo/softbox/
+       backdrop were printed but ungated and
+       body/floor only had a loose 0.8..1.4 band, so
+       a silent drift back toward the pre-calibration
+       overshoot would pass. Bands are measured
+       +/-~0.06; if the bob traced preview itself
+       changes, this fails loudly for re-measure,
+       it is not widened silently. *)
+    let pin name ball_name bob lo hi =
+      let r = ratio name ball_name bob in
+      check ("welcome vs bob ratio pin " ^ name)
+        (r >= lo && r <= hi)
+        (Printf.sprintf "%.3f in [%.2f,%.2f]" r lo hi) in
+    pin "body" "body" bob_body 0.88 1.00;
+    pin "floor" "floor" bob_floor 1.10 1.27;
+    pin "backdrop" "backdrop" bob_bg 1.18 1.34;
+    pin "softbox_l" "softbox_l" bob_soft 0.84 0.96;
+    pin "logo" "logo" bob_logo 0.90 1.02;
     (* Overshoot before/after on GPU readback PPMs:
        baseline (pre-calibration) vs calibrated disc
        ratio to bob; calibrated must be closer to 1

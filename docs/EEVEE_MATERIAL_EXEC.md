@@ -502,3 +502,60 @@ preview/台账，比值不是相似度分数。
   0.25/neutral，core 线面），不再用材质增益追；
   area LTC 积分、envAtlas IBL 仍 blocked（light/probe
   线面）；真显卡未验（SwiftShader）。
+
+## Compose 复测（core/light 显示面变更后，材质面）
+
+core 线 shoulder/highlight softcap（72dcda9）与 light 线
+specular soft-knee（deab8c2）落地后复测材质面：材质
+自 8255bda 未改，复跑三 probe 数字与该轮逐项一致，
+compose 变更未移动材质面。bob traced 仍唯一验收；
+帧只进 `build/`，不进 preview/台账，比值不是相似度
+分数。SwiftShader 软件 Vulkan，非真显卡。
+
+- 亮度比（球 disc 显示亮度 / bob traced 区域，GPU
+  readback PPM 独立重解析）：body **0.939**（球
+  121.8,74.0,39.8 vs bob 131.7,79.4,29.8）、floor
+  **1.188**（25.2,30.1,31.3 vs 32.3,23.3,14.5）、
+  logo **0.960**（222.6,221.2,219.6 vs
+  242.2,229.1,211.1）、softbox_l **0.899**
+  （216.0,224.0,222.0 vs 241.0,249.0,248.0）、
+  backdrop **1.257**（64.0,74.0,78.0 vs
+  64.1,56.6,46.3）。before/after 仍 body
+  1.302→0.939、floor 1.818→1.188。
+- highlight peak 保留：线性峰 body 197.9（显示
+  0.9977）、floor 869.3（显示 0.9995）；GPU disc
+  显示峰（byte 亮度）floor 255.0、body 254.0、logo
+  242.6、softbox_l 222.2、backdrop 72.2（unlit，
+  等于 disc 均值）。
+- CPU/GPU mirror 复跑（SwiftShader）：welcome 9 球
+  mean 0.17–0.67B、max 1B、bad 0；overshoot
+  baseline 两臂 0.418/0.417B；frame 0.4304B；
+  lambert/ON 0.2496/0.2515B；HDR linear mirror
+  mean 0.000046；transmission car/opaque/ior-one/
+  rerun 0.3696/0.3682/0.3686/0.3696B max 1 bad 0；
+  坏 ICD BLOCKED exit 3、无帧。
+- 小回归/口径修复：`welcome_stats` 硬编码 96 网格、
+  忽略 `params.size`，与 overshoot/GPU 球 160 网格
+  双口径——同一 gpu_probe 输出 body 峰 35.0 vs
+  197.9、floor 19.1 vs 869.3，针高光被粗网格欠采样，
+  可掩盖 highlight 回归。改为 `params.size` 单一
+  口径，overshoot selftest 钉 `welcome_stats` =
+  calibrated 臂 disc/peak（selftest 82→84）。修复后
+  线性 disc/峰：floor 0.086319/869.29、body
+  0.192584/197.92、logo 2.772413/8.904、backdrop
+  0.066466/0.066、softbox_l 2.829743/2.830；
+  上文旧节 96 网格线性 disc/峰数字为旧口径，
+  显示域比值不受影响。
+- 门补齐：logo/softbox/backdrop 比值此前只打印
+  不设门，body/floor 只有 0.8–1.4 宽带；gpu_probe
+  新增五比值回归钉（实测 ±约 0.06）+ GPU disc
+  峰值门（floor ≥250、body ≥248、logo ≥236、
+  softbox_l ≥216）。bob 预览本身变更时大声失败
+  提示重测，不静默放宽。
+- 残余（loud 登记，未变）：floor 1.188 / backdrop
+  1.257 与色相差（floor 球暗青 vs bob 暖暗反射区、
+  backdrop 球冷 vs bob 暖辉光区、body 蓝通道
+  39.8 vs 29.8）是几何/反射/显示变换残余
+  （planar/env-atlas 属 probe 线、exposure/neutral
+  属 core 线），不以材质增益追；area LTC、envAtlas
+  IBL 仍 blocked；真显卡未验（SwiftShader）。
