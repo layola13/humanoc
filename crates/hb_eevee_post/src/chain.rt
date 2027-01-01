@@ -1,0 +1,202 @@
+// Post chain plan: combines DOF / motion blur / AO / film
+// TAA / velocity into one validated plan with explicit
+// BLOCKED registry. Init order mirrors Instance (film, AO,
+// velocity, DOF, motion blur); sync order mirrors
+// render_sync (velocity begin, DOF, motion blur, film, AO,
+// velocity end, film end). Execution order inside a sample
+// is view/pipeline-line surface: stages below are dependency
+// stages, not a claimed upstream submit sequence.
+
+use crate::ambient_occlusion::{build_data as ao_build, AoData};
+use crate::dof::{aperture_split, ApertureSplit};
+use crate::film::{render_extent, sample_table_kind, SampleTableKind};
+use crate::motion_blur::{build_data as mb_build, MotionBlurData};
+use crate::params::{gpu_blocked, PostConfig, PostResult, Size};
+use crate::sampling::{sample_counts, SampleCounts};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostStage {
+    VelocitySync,
+    AoData,
+    DofSync,
+    MotionBlurSync,
+    FilmSync,
+    SampleRender,
+    PostFx,
+    FilmAccumulate,
+}
+
+pub const INIT_ORDER: [&'static str; 5] = [
+    "film", "ambient_occlusion", "velocity", "depth_of_field",
+    "motion_blur",
+];
+
+pub const SYNC_ORDER: [&'static str; 7] = [
+    "velocity.begin_sync", "depth_of_field.sync",
+    "motion_blur.sync", "film.sync", "ambient_occlusion.sync",
+    "velocity.end_sync", "film.end_sync",
+];
+
+/// One blocked GPU surface entry. blocked=true always in
+/// this crate; executor lines flip entries only with true
+/// GPU evidence, never by editing this registry alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockedEntry {
+    pub name: &'static str,
+    pub blocked: bool,
+    pub reason: &'static str,
+}
+
+pub const BLOCKED_REGISTRY: [BlockedEntry; 8] = [
+    BlockedEntry {
+        name: "dof_gather_scatter_resolve",
+        blocked: true,
+        reason: "GPU compute passes not wired",
+    },
+    BlockedEntry {
+        name: "motion_blur_tiles_gather",
+        blocked: true,
+        reason: "GPU compute passes not wired",
+    },
+    BlockedEntry {
+        name: "ao_horizon_scan",
+        blocked: true,
+        reason: "GPU hiz horizon scan not wired",
+    },
+    BlockedEntry {
+        name: "film_accumulate_copy",
+        blocked: true,
+        reason: "GPU accumulation textures not wired",
+    },
+    BlockedEntry {
+        name: "velocity_prepass_vertex_copy",
+        blocked: true,
+        reason: "GPU prepass/vertex copy not wired",
+    },
+    BlockedEntry {
+        name: "dof_bokeh_lut",
+        blocked: true,
+        reason: "GPU LUT precompute not wired",
+    },
+    BlockedEntry {
+        name: "film_cryptomatte_sort",
+        blocked: true,
+        reason: "GPU cryptomatte sort not wired",
+    },
+    BlockedEntry {
+        name: "taa_history_reprojection",
+        blocked: true,
+        reason: "GPU history rectification not wired",
+    },
+];
+
+pub fn blocked_count() -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < BLOCKED_REGISTRY.len() {
+        if BLOCKED_REGISTRY[i].blocked {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+/// Validated whole-post plan (CPU surface only).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PostPlan {
+    pub render_extent: Size,
+    pub overscan_px: u32,
+    pub dof_enabled: bool,
+    pub dof_postfx: bool,
+    pub dof_jitter: bool,
+    pub aperture: ApertureSplit,
+    pub motion_enabled: bool,
+    pub motion_fx: bool,
+    pub motion_data: Option<MotionBlurData>,
+    pub ao_data: AoData,
+    pub ao_render_pass: bool,
+    pub counts: SampleCounts,
+    pub sample_table: SampleTableKind,
+    pub velocity_next_is_previous: bool,
+}
+
+/// Build plan. frame_delta/was_navigating feed viewport
+/// motion scale; motion_data None = upstream one-frame
+/// navigation wait (skip post-fx this frame), not an error.
+pub fn build_plan(
+    cfg: PostConfig,
+    frame_delta_between_steps: f64,
+    was_navigating: bool,
+) -> PostResult<PostPlan> {
+    cfg.validate()?;
+    let (render, overscan) = render_extent(cfg.film)?;
+    let aperture = aperture_split(
+        cfg.dof, cfg.dof_ring_count, cfg.dof_sample_count)?;
+    let motion_enabled = cfg.motion_blur.upstream_enabled();
+    // Viewport: enabled_ downgraded, post-fx stays on.
+    let motion_fx = motion_enabled;
+    let motion_data = if motion_fx {
+        mb_build(
+            cfg.motion_blur,
+            render,
+            frame_delta_between_steps,
+            was_navigating,
+        )?
+    } else {
+        None
+    };
+    let ao_data = ao_build(cfg.ao, render)?;
+    let counts = sample_counts(
+        cfg.film,
+        cfg.motion_blur.is_image_render,
+        cfg.film.scaling_factor as u64,
+        cfg.motion_blur.render_flag,
+        cfg.motion_blur.steps as u64,
+        cfg.dof.do_jitter && cfg.dof.upstream_enabled(),
+    )?;
+    let filter_radius = crate::film::effective_filter_radius(
+        cfg.film, false);
+    Ok(PostPlan {
+        render_extent: render,
+        overscan_px: overscan,
+        dof_enabled: cfg.dof.upstream_enabled(),
+        dof_postfx: aperture.postfx_enabled(),
+        dof_jitter: aperture.jitter_radius > 0.0,
+        aperture,
+        motion_enabled,
+        motion_fx,
+        motion_data,
+        ao_data,
+        ao_render_pass: cfg.ao.render_pass_enabled,
+        counts,
+        sample_table: sample_table_kind(cfg.film, filter_radius),
+        velocity_next_is_previous: cfg.film.is_viewport,
+    })
+}
+
+/// Stage list for one sample given plan gates. AO shading
+/// use is always present via AoData (fast-GI), render pass
+/// only when enabled; PostFx present iff DOF fx or motion fx.
+pub fn stages(plan: PostPlan) -> Vec<PostStage> {
+    let mut out: Vec<PostStage> = Vec::new();
+    out.push(PostStage::VelocitySync);
+    out.push(PostStage::AoData);
+    if plan.dof_enabled {
+        out.push(PostStage::DofSync);
+    }
+    if plan.motion_fx {
+        out.push(PostStage::MotionBlurSync);
+    }
+    out.push(PostStage::FilmSync);
+    out.push(PostStage::SampleRender);
+    if plan.dof_postfx || plan.motion_fx {
+        out.push(PostStage::PostFx);
+    }
+    out.push(PostStage::FilmAccumulate);
+    out
+}
+
+pub fn execute_gpu() -> PostResult<()> {
+    Err(gpu_blocked("eevee post chain"))
+}

@@ -1,0 +1,395 @@
+// Sampling / TAA count surface (eevee_sampling.{cc,hh},
+// eevee_sampling_shared.hh). Low-discrepancy dimensions,
+// sample-count derivation incl. motion-blur steps and DOF
+// web pattern, interactive (reprojection) mode thresholds,
+// disk/spiral/ball/hemisphere/sphere patterns, shutter CDF.
+// RNG sequence itself is sampling-line surface: dimension
+// indices + pattern math here, values passed in.
+
+use crate::params::{divide_ceil, FilmParams, PostResult};
+
+pub const SAMPLING_DIMENSION_COUNT: usize = 36;
+pub const DOF_WEB_DENSITY: u64 = 6;
+pub const INFINITE_SAMPLE_COUNT: u64 = 0xFFFFFF;
+pub const INTERACTIVE_SAMPLE_AA: u64 = 8;
+pub const INTERACTIVE_SAMPLE_RAYTRACE: u64 = 32;
+pub const INTERACTIVE_SAMPLE_VOLUME: u64 = 32;
+pub const INTERACTIVE_SAMPLE_MAX: u64 =
+    INTERACTIVE_SAMPLE_AA * INTERACTIVE_SAMPLE_RAYTRACE
+        * INTERACTIVE_SAMPLE_VOLUME;
+pub const INTERACTIVE_MODE_THRESHOLD: u64 = 3;
+
+/// eSamplingDimension indices (shared header order).
+pub const DIM_FILTER_U: usize = 0;
+pub const DIM_FILTER_V: usize = 1;
+pub const DIM_LENS_U: usize = 2;
+pub const DIM_LENS_V: usize = 3;
+pub const DIM_TIME: usize = 4;
+pub const DIM_SHADOW_U: usize = 5;
+pub const DIM_CLOSURE: usize = 10;
+pub const DIM_LIGHTPROBE: usize = 11;
+pub const DIM_TRANSPARENCY: usize = 12;
+pub const DIM_SSS_U: usize = 13;
+pub const DIM_RAYTRACE_U: usize = 15;
+pub const DIM_AO_U: usize = 19;
+pub const DIM_AO_V: usize = 20;
+pub const DIM_AO_W: usize = 21;
+pub const DIM_CURVES_U: usize = 22;
+pub const DIM_VOLUME_U: usize = 23;
+pub const DIM_GBUFFER_U: usize = 29;
+pub const DIM_FILM_U: usize = 32;
+pub const DIM_PANORAMIC_U: usize = 33;
+pub const DIM_PANORAMIC_V: usize = 34;
+
+/// SamplingData: 36 LDS values in [0,1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SamplingData {
+    pub dimensions: [f64; SAMPLING_DIMENSION_COUNT],
+}
+
+impl SamplingData {
+    pub fn zeros() -> SamplingData {
+        SamplingData {
+            dimensions: [0.0; SAMPLING_DIMENSION_COUNT],
+        }
+    }
+    pub fn get(self, dim: usize) -> PostResult<f64> {
+        if dim >= SAMPLING_DIMENSION_COUNT {
+            Err(crate::params::post_err(
+                "hb_eevee_post: sampling dimension out of range"))
+        } else {
+            Ok(self.dimensions[dim])
+        }
+    }
+    pub fn rng_2d(self, dim_u: usize) -> PostResult<[f64; 2]> {
+        Ok([self.get(dim_u)?, self.get(dim_u + 1)?])
+    }
+}
+
+/// sampling_web_sample_count_get:
+/// ((ring^2+ring)/2)*density + 1.
+pub fn web_sample_count(density: u64, ring_count: u64) -> u64 {
+    ((ring_count * ring_count + ring_count) / 2) * density + 1
+}
+
+/// sampling_web_ring_count_get: lowest ring count holding at
+/// least sample_count (quadratic inversion, ceil).
+pub fn web_ring_count(density: u64, sample_count: u64) -> u64 {
+    if density == 0 || sample_count <= 1 {
+        return 0;
+    }
+    let x = 2.0 * (sample_count as f64 - 1.0) / density as f64;
+    let discriminant = 1.0 + 4.0 * x;
+    let r = (0.5 * (discriminant.sqrt() - 1.0)).ceil();
+    if r < 0.0 {
+        0
+    } else {
+        r as u64
+    }
+}
+
+/// Derived sample counts (Sampling::init).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SampleCounts {
+    pub sample_count: u64,
+    pub motion_blur_steps: u64,
+    pub dof_ring_count: u64,
+    pub dof_sample_count: u64,
+}
+
+/// sample_count derivation: viewport taa_samples else
+/// view-layer override or taa_render_samples; image render
+/// floors at 1; 0 (viewport only) => infinite; viewport
+/// pixel_size>1 floors at pixel_size^2; divide by motion
+/// steps, round up to full DOF web per step, multiply back.
+/// dof_jitter = SCE_EEVEE_DOF_JITTER; infinite + jitter
+/// clamps ring count to 6.
+pub fn sample_counts(
+    film: FilmParams,
+    is_image_render: bool,
+    pixel_size: u64,
+    motion_blur_render_flag: bool,
+    motion_blur_steps: u64,
+    dof_jitter: bool,
+) -> PostResult<SampleCounts> {
+    film.validate()?;
+    let render_count = if film.view_layer_samples > 0 {
+        film.view_layer_samples
+    } else {
+        film.taa_render_samples
+    };
+    let mut count = if film.is_viewport {
+        film.taa_samples
+    } else {
+        render_count
+    };
+    if is_image_render && count < 1 {
+        count = 1;
+    }
+    if count == 0 {
+        if !film.is_viewport {
+            return Err(crate::params::post_err(
+                "hb_eevee_post: zero samples outside viewport"));
+        }
+        count = INFINITE_SAMPLE_COUNT;
+    }
+    if film.is_viewport && pixel_size > 1 {
+        let floor = pixel_size * pixel_size;
+        if count < floor {
+            count = floor;
+        }
+    }
+    let steps = if !film.is_viewport && motion_blur_render_flag {
+        if motion_blur_steps < 1 {
+            1
+        } else {
+            motion_blur_steps
+        }
+    } else {
+        1
+    };
+    count = divide_ceil(count as u32, steps as u32) as u64;
+    let mut ring_count = 0u64;
+    let mut dof_samples = 1u64;
+    if dof_jitter {
+        if count == INFINITE_SAMPLE_COUNT {
+            ring_count = 6;
+        } else {
+            ring_count = web_ring_count(DOF_WEB_DENSITY, count);
+        }
+        dof_samples = web_sample_count(DOF_WEB_DENSITY, ring_count);
+        count = divide_ceil(count as u32, dof_samples as u32) as u64
+            * dof_samples;
+    }
+    count *= steps;
+    Ok(SampleCounts {
+        sample_count: count,
+        motion_blur_steps: steps,
+        dof_ring_count: ring_count,
+        dof_sample_count: dof_samples,
+    })
+}
+
+/// Interactive mode: viewport_sample < threshold(3), unless
+/// TAA reprojection disabled. Sample index wraps into
+/// interactive range upstream; counts exposed for film.
+pub fn interactive_mode(
+    viewport_sample: u64,
+    taa_reprojection_enabled: bool,
+) -> bool {
+    taa_reprojection_enabled
+        && viewport_sample < INTERACTIVE_MODE_THRESHOLD
+}
+
+pub fn finished(sample: u64, sample_count: u64) -> bool {
+    sample >= sample_count
+}
+
+pub fn finished_viewport(
+    viewport_sample: u64,
+    sample_count: u64,
+    interactive: bool,
+) -> bool {
+    viewport_sample >= sample_count && !interactive
+}
+
+/// do_render_sync: sample % (sample_count/motion_steps)==0.
+/// Division by zero upstream-impossible; loud here.
+pub fn do_render_sync(
+    sample: u64,
+    sample_count: u64,
+    motion_blur_steps: u64,
+) -> PostResult<bool> {
+    if motion_blur_steps == 0 || sample_count / motion_blur_steps == 0 {
+        return Err(crate::params::post_err(
+            "hb_eevee_post: sampling sync period zero"));
+    }
+    Ok(sample % (sample_count / motion_blur_steps) == 0)
+}
+
+/// sample_disk: sqrt(rand.x) radius, rand.y angle turns.
+pub fn sample_disk(rand: [f64; 2]) -> [f64; 2] {
+    let omega = rand[1] * 2.0 * std::f64::consts::PI;
+    let r = rand[0].sqrt();
+    [r * omega.cos(), r * omega.sin()]
+}
+
+/// sample_spiral: Fibonacci spiral, golden-angle turns.
+pub fn sample_spiral(rand: [f64; 2]) -> [f64; 2] {
+    let pi = std::f64::consts::PI;
+    let mut omega = 4.0 * pi * (1.0 + (5.0f64).sqrt()) * rand[0];
+    let r = rand[0].sqrt();
+    omega += rand[1] * 2.0 * pi;
+    [r * omega.cos(), r * omega.sin()]
+}
+
+/// sample_hemisphere: cos_theta=rand.x.
+pub fn sample_hemisphere(rand: [f64; 2]) -> [f64; 3] {
+    let omega = rand[1] * 2.0 * std::f64::consts::PI;
+    let cos_theta = rand[0];
+    let sin_theta =
+        (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
+    [
+        sin_theta * omega.cos(),
+        sin_theta * omega.sin(),
+        cos_theta,
+    ]
+}
+
+/// sample_sphere: cos_theta=2*rand.x-1.
+pub fn sample_sphere(rand: [f64; 2]) -> [f64; 3] {
+    let omega = rand[1] * 2.0 * std::f64::consts::PI;
+    let cos_theta = rand[0] * 2.0 - 1.0;
+    let sin_theta =
+        (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
+    [
+        sin_theta * omega.cos(),
+        sin_theta * omega.sin(),
+        cos_theta,
+    ]
+}
+
+/// sample_ball: sphere direction * rand.z^(1/4).
+pub fn sample_ball(rand: [f64; 3]) -> [f64; 3] {
+    let z = rand[0] * 2.0 - 1.0;
+    let r = (1.0 - z * z).max(0.0).sqrt();
+    let omega = rand[1] * 2.0 * std::f64::consts::PI;
+    let scale = rand[2].sqrt().sqrt();
+    [
+        r * omega.cos() * scale,
+        r * omega.sin() * scale,
+        z * scale,
+    ]
+}
+
+/// dof_disk_sample_get: web pattern radius/theta for sample
+/// index (1-based sample_ upstream; pass sample_index as
+/// upstream sample_ value). ring 0 => (0,0).
+pub fn dof_disk_sample(
+    sample: u64,
+    ring_count: u64,
+    dof_sample_count: u64,
+) -> (f64, f64) {
+    if ring_count == 0 || dof_sample_count == 0 {
+        return (0.0, 0.0);
+    }
+    let mut s = (sample as i64 - 1) * (DOF_WEB_DENSITY as i64 - 1);
+    s = s % dof_sample_count as i64;
+    if s < 0 {
+        s += dof_sample_count as i64;
+    }
+    let mut ring = 0u64;
+    let mut ring_sample_count = 1u64;
+    let mut ring_sample = 1u64;
+    let mut samples_passed = 1i64;
+    while s >= samples_passed {
+        ring += 1;
+        ring_sample_count = ring * DOF_WEB_DENSITY;
+        ring_sample =
+            ((s - samples_passed) as u64 + 1) % ring_sample_count;
+        samples_passed += ring_sample_count as i64;
+    }
+    (
+        ring as f64 / ring_count as f64,
+        2.0 * std::f64::consts::PI * ring_sample as f64
+            / ring_sample_count as f64,
+    )
+}
+
+/// cdf_from_curvemapping: cumulative sum of curve values at
+/// x=(u+1)/(n-1), normalized, last exactly 1. Curve values
+/// passed in (curvemapping evaluation is color line surface).
+/// All-zero curve is loud (upstream divides by zero).
+pub fn cdf_from_values(values: &[f64]) -> PostResult<Vec<f64>> {
+    if values.len() < 2 {
+        return Err(crate::params::post_err(
+            "hb_eevee_post: cdf needs at least 2 entries"));
+    }
+    let mut cdf: Vec<f64> = Vec::new();
+    cdf.push(0.0);
+    let mut acc = 0.0;
+    let mut i = 0usize;
+    while i < values.len() {
+        let v = values[i];
+        if !v.is_finite() || v < 0.0 {
+            return Err(crate::params::post_err(
+                "hb_eevee_post: cdf curve value negative/non-finite"));
+        }
+        acc += v;
+        cdf.push(acc);
+        i += 1;
+    }
+    if acc <= 0.0 {
+        return Err(crate::params::post_err(
+            "hb_eevee_post: cdf curve total zero"));
+    }
+    let mut j = 0usize;
+    while j < cdf.len() {
+        cdf[j] /= acc;
+        j += 1;
+    }
+    let last = cdf.len() - 1;
+    cdf[last] = 1.0;
+    Ok(cdf)
+}
+
+/// cdf_invert: for each output u, x=clamp(u/(n-1),1e-5,
+/// 1-1e-5), first cdf[i]>=x, linear interp (i+t)/(cdf_len-1)
+/// with t=(x-cdf[i])/(cdf[i]-cdf[i-1]) (upstream form).
+pub fn cdf_invert(
+    cdf: &[f64],
+    out_len: usize,
+) -> PostResult<Vec<f64>> {
+    if cdf.len() < 2 || out_len < 2 {
+        return Err(crate::params::post_err(
+            "hb_eevee_post: cdf invert needs lengths >= 2"));
+    }
+    if cdf[0] != 0.0 || cdf[cdf.len() - 1] != 1.0 {
+        return Err(crate::params::post_err(
+            "hb_eevee_post: cdf must span [0,1]"));
+    }
+    let mut out: Vec<f64> = Vec::new();
+    let mut u = 0usize;
+    while u < out_len {
+        let mut x = u as f64 / (out_len - 1) as f64;
+        if x < 1.0e-5 {
+            x = 1.0e-5;
+        }
+        if x > 1.0 - 1.0e-5 {
+            x = 1.0 - 1.0e-5;
+        }
+        let mut found = false;
+        let mut i = 1usize;
+        while i < cdf.len() {
+            if cdf[i] >= x {
+                let denom = cdf[i] - cdf[i - 1];
+                let t = if denom == 0.0 {
+                    0.0
+                } else {
+                    (x - cdf[i]) / denom
+                };
+                out.push(
+                    (i as f64 + t) / (cdf.len() - 1) as f64);
+                found = true;
+                break;
+            }
+            i += 1;
+        }
+        if !found {
+            return Err(crate::params::post_err(
+                "hb_eevee_post: cdf invert found no segment"));
+        }
+        u += 1;
+    }
+    Ok(out)
+}
+
+/// Clamp load: value>0 ? value : unclamped_max (sampling
+/// clamp_data sun/surface direct/indirect).
+pub fn clamp_value_load(value: f64, unclamped_max: f64) -> f64 {
+    if value > 0.0 {
+        value
+    } else {
+        unclamped_max
+    }
+}

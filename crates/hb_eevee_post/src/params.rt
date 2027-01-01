@@ -1,0 +1,451 @@
+// hb_eevee_post params — EEVEE post parameter surface
+// (eevee branch, line 7/8). Semantic reimplementation from
+// Blender EEVEE reference (GPL-2.0-or-later, Blender Authors;
+// read-only at ~/workspace/refs/blender/source/blender/draw/
+// engines/eevee/{depth_of_field,motion_blur,ambient_occlusion,
+// film,velocity,sampling}* + makesdna defaults). No upstream
+// code copied; field names/defaults/formulas restated so a
+// future executor matches upstream numbers. GPU execution is
+// loud BLOCKED everywhere in this crate (see chain.rt).
+// Validation is loud (no silent clamp) except where upstream
+// itself clamps at use site, noted per field/function.
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PostError {
+    pub msg: &'static str,
+}
+
+pub type PostResult<T> = Result<T, PostError>;
+
+pub fn post_err(msg: &'static str) -> PostError {
+    PostError { msg }
+}
+
+pub fn gpu_blocked(what: &'static str) -> PostError {
+    let _ = what;
+    post_err("hb_eevee_post: BLOCKED GPU execution not wired")
+}
+
+pub fn finite(v: f64, msg: &'static str) -> PostResult<()> {
+    if v.is_finite() {
+        Ok(())
+    } else {
+        Err(post_err(msg))
+    }
+}
+
+pub fn range(v: f64, lo: f64, hi: f64, msg: &'static str) -> PostResult<()> {
+    finite(v, msg)?;
+    if v < lo || v > hi {
+        Err(post_err(msg))
+    } else {
+        Ok(())
+    }
+}
+
+pub fn clamp_f(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+pub fn saturate(v: f64) -> f64 {
+    clamp_f(v, 0.0, 1.0)
+}
+
+pub fn divide_ceil(a: u32, b: u32) -> u32 {
+    (a + b - 1) / b
+}
+
+pub fn ceil_to_multiple(a: u32, b: u32) -> u32 {
+    divide_ceil(a, b) * b
+}
+
+/// Render-target extent in texels (upstream int2 extent).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Size {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Size {
+    pub fn new(width: u32, height: u32) -> PostResult<Size> {
+        if width == 0 || height == 0 {
+            Err(post_err("hb_eevee_post: extent must be non-zero"))
+        } else {
+            Ok(Size { width, height })
+        }
+    }
+    pub fn half_ceil(self) -> Size {
+        Size {
+            width: divide_ceil(self.width, 2),
+            height: divide_ceil(self.height, 2),
+        }
+    }
+    pub fn quarter_ceil(self) -> Size {
+        Size {
+            width: divide_ceil(self.width, 4),
+            height: divide_ceil(self.height, 4),
+        }
+    }
+    pub fn tiles_ceil(self, tile: u32) -> Size {
+        Size {
+            width: divide_ceil(self.width, tile),
+            height: divide_ceil(self.height, tile),
+        }
+    }
+    pub fn dispatch_ceil(self, group: u32) -> Size {
+        self.tiles_ceil(group)
+    }
+    pub fn diagonal(self) -> f64 {
+        let w = self.width as f64;
+        let h = self.height as f64;
+        (w * w + h * h).sqrt()
+    }
+}
+
+/// eCameraType subset relevant to post (eevee_camera_shared.hh).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CameraType {
+    Perspective,
+    Ortho,
+    Panoramic,
+    PanoEquirect,
+}
+
+impl CameraType {
+    pub fn is_panoramic(self) -> bool {
+        self == CameraType::Panoramic || self == CameraType::PanoEquirect
+    }
+    pub fn is_ortho(self) -> bool {
+        self == CameraType::Ortho
+    }
+}
+
+/// RenderData::motion_blur_position (SCE_MB_*).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShutterPosition {
+    Start,  // 0
+    Center, // 1
+    End,    // 2
+}
+
+/// World mist type -> Film mist_exponent (eevee_film.cc).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MistType {
+    Quadratic, // exponent 2
+    Linear,    // exponent 1
+    InverseQuadratic, // exponent 0.5
+}
+
+/// DepthOfField scene+camera inputs. Defaults: DNA
+/// CameraDOFSettings (focus 10, fstop 2.8, ratio 1, blades 0)
+/// + SceneEEVEE bokeh_* (overblur 5%, max 100, threshold 1,
+/// neighbor_max 10). enabled=false mirrors CAM_DOF_ENABLED off;
+/// panoramic camera disables DOF upstream (TODO upstream).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DofParams {
+    pub enabled: bool,
+    pub camera_type: CameraType,
+    pub focus_distance: f64,
+    pub aperture_fstop: f64,
+    pub aperture_blades: u32,
+    pub aperture_rotation: f64,
+    pub aperture_ratio: f64,
+    /// Camera lens in mm (perspective aperture scale lens*1e-3).
+    pub lens_mm: f64,
+    /// SCE_EEVEE_DOF_JITTER.
+    pub do_jitter: bool,
+    pub is_viewport: bool,
+    /// SceneEEVEE::bokeh_overblur, percent (upstream /100).
+    pub bokeh_overblur_percent: f64,
+    /// SceneEEVEE::bokeh_max_size (fx_max_coc, px).
+    pub bokeh_max_size: f64,
+    pub bokeh_threshold: f64,
+    pub bokeh_neighbor_max: f64,
+}
+
+impl DofParams {
+    pub fn defaults() -> DofParams {
+        DofParams {
+            enabled: false,
+            camera_type: CameraType::Perspective,
+            focus_distance: 10.0,
+            aperture_fstop: 2.8,
+            aperture_blades: 0,
+            aperture_rotation: 0.0,
+            aperture_ratio: 1.0,
+            lens_mm: 50.0,
+            do_jitter: false,
+            is_viewport: false,
+            bokeh_overblur_percent: 5.0,
+            bokeh_max_size: 100.0,
+            bokeh_threshold: 1.0,
+            bokeh_neighbor_max: 10.0,
+        }
+    }
+    /// Upstream DepthOfField::init enabled gate.
+    pub fn upstream_enabled(self) -> bool {
+        self.enabled && !self.camera_type.is_panoramic()
+    }
+    pub fn validate(self) -> PostResult<()> {
+        range(self.focus_distance, 0.0, 1.0e9,
+              "hb_eevee_post: dof focus_distance out of range")?;
+        // fstop is max(fstop,1e-5) upstream, but <=0 is a user
+        // error here: loud instead of silently huge aperture.
+        range(self.aperture_fstop, 1.0e-5, 1.0e6,
+              "hb_eevee_post: dof aperture_fstop out of range")?;
+        range(self.aperture_ratio, 1.0e-5, 1.0e6,
+              "hb_eevee_post: dof aperture_ratio out of range")?;
+        finite(self.aperture_rotation,
+               "hb_eevee_post: dof aperture_rotation non-finite")?;
+        range(self.lens_mm, 0.0, 1.0e6,
+              "hb_eevee_post: dof lens_mm out of range")?;
+        range(self.bokeh_overblur_percent, 0.0, 1.0e6,
+              "hb_eevee_post: dof bokeh_overblur out of range")?;
+        range(self.bokeh_max_size, 0.0, 1.0e9,
+              "hb_eevee_post: dof bokeh_max_size out of range")?;
+        finite(self.bokeh_threshold,
+               "hb_eevee_post: dof bokeh_threshold non-finite")?;
+        finite(self.bokeh_neighbor_max,
+               "hb_eevee_post: dof bokeh_neighbor_max non-finite")?;
+        Ok(())
+    }
+}
+
+/// MotionBlur scene inputs. Defaults: shutter 0.5, position
+/// Start(0), SceneEEVEE motion_blur_steps 1,
+/// motion_blur_depth_scale 100.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MotionBlurParams {
+    /// R_MBLUR render flag.
+    pub render_flag: bool,
+    /// SCE_LAY_MOTION_BLUR view-layer flag.
+    pub layer_flag: bool,
+    pub is_image_render: bool,
+    pub is_playback: bool,
+    pub is_viewport: bool,
+    pub is_navigating: bool,
+    pub steps: u32,
+    pub shutter_time: f64,
+    pub shutter_position: ShutterPosition,
+    pub depth_scale: f64,
+    pub frame: f64,
+    pub subframe: f64,
+    pub camera_type: CameraType,
+    /// Panoramic overscan factor (>1) for max-offset clamp.
+    pub panoramic_overscan: f64,
+}
+
+impl MotionBlurParams {
+    pub fn defaults() -> MotionBlurParams {
+        MotionBlurParams {
+            render_flag: false,
+            layer_flag: true,
+            is_image_render: true,
+            is_playback: false,
+            is_viewport: false,
+            is_navigating: false,
+            steps: 1,
+            shutter_time: 0.5,
+            shutter_position: ShutterPosition::Start,
+            depth_scale: 100.0,
+            frame: 1.0,
+            subframe: 0.0,
+            camera_type: CameraType::Perspective,
+            panoramic_overscan: 1.0,
+        }
+    }
+    /// MotionBlurModule::init enabled gate (before viewport
+    /// post-fx-only downgrade).
+    pub fn upstream_enabled(self) -> bool {
+        self.render_flag
+            && (self.is_image_render || self.is_playback)
+            && self.layer_flag
+    }
+    pub fn frame_time(self) -> f64 {
+        self.frame + self.subframe
+    }
+    pub fn validate(self) -> PostResult<()> {
+        range(self.shutter_time, 0.0, 1.0e6,
+              "hb_eevee_post: motion shutter_time out of range")?;
+        finite(self.depth_scale,
+               "hb_eevee_post: motion depth_scale non-finite")?;
+        finite(self.frame_time(),
+               "hb_eevee_post: motion frame_time non-finite")?;
+        if self.camera_type.is_panoramic() {
+            range(self.panoramic_overscan, 1.0, 1.0e6,
+                  "hb_eevee_post: motion panoramic_overscan < 1")?;
+        }
+        Ok(())
+    }
+}
+
+/// AmbientOcclusion / fast-GI inputs. Defaults: SceneEEVEE
+/// fast_gi_* (bias 0.05, step 8, ray 2, quality 0.25,
+/// distance 0=auto, thickness_near 0.1) + view-layer
+/// ambient_occlusion_distance 10. thickness_far lives in
+/// AOData but is set by raytrace line, not AO init: carried
+/// here, default 0 = unset, never invented.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AoParams {
+    pub render_pass_enabled: bool,
+    pub fast_gi_bias: f64,
+    pub fast_gi_quality: f64,
+    pub fast_gi_distance: f64,
+    pub fast_gi_thickness_near: f64,
+    pub thickness_far: f64,
+    pub ray_count: u32,
+    pub step_count: u32,
+    pub ambient_occlusion_distance: f64,
+    /// Camera bound radius; auto distance = 2*radius upstream.
+    pub camera_bound_radius: f64,
+}
+
+impl AoParams {
+    pub fn defaults() -> AoParams {
+        AoParams {
+            render_pass_enabled: false,
+            fast_gi_bias: 0.05,
+            fast_gi_quality: 0.25,
+            fast_gi_distance: 0.0,
+            fast_gi_thickness_near: 0.1,
+            thickness_far: 0.0,
+            ray_count: 2,
+            step_count: 8,
+            ambient_occlusion_distance: 10.0,
+            camera_bound_radius: 0.0,
+        }
+    }
+    pub fn validate(self) -> PostResult<()> {
+        range(self.fast_gi_bias, 0.0, 1.0,
+              "hb_eevee_post: ao fast_gi_bias out of [0,1]")?;
+        range(self.fast_gi_quality, 0.0, 1.0,
+              "hb_eevee_post: ao fast_gi_quality out of [0,1]")?;
+        range(self.fast_gi_distance, 0.0, 1.0e9,
+              "hb_eevee_post: ao fast_gi_distance out of range")?;
+        range(self.ambient_occlusion_distance, 0.0, 1.0e9,
+              "hb_eevee_post: ao distance out of range")?;
+        range(self.camera_bound_radius, 0.0, 1.0e9,
+              "hb_eevee_post: ao camera_bound_radius out of range")?;
+        finite(self.fast_gi_thickness_near,
+               "hb_eevee_post: ao thickness_near non-finite")?;
+        finite(self.thickness_far,
+               "hb_eevee_post: ao thickness_far non-finite")?;
+        if self.ray_count == 0 || self.step_count == 0 {
+            return Err(post_err(
+                "hb_eevee_post: ao ray/step count must be >= 1"));
+        }
+        Ok(())
+    }
+}
+
+/// Film / TAA accumulation inputs. Defaults: taa_samples 16
+/// (viewport), taa_render_samples 64, filter gauss 1.5.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FilmParams {
+    pub extent: Size,
+    pub offset_x: i32,
+    pub offset_y: i32,
+    pub is_viewport: bool,
+    pub camera_type: CameraType,
+    pub taa_samples: u64,
+    pub taa_render_samples: u64,
+    /// View-layer sample override; 0 = use taa_render_samples.
+    pub view_layer_samples: u64,
+    /// RenderData::gauss, clamped [0,100] upstream.
+    pub filter_radius: f64,
+    pub scaling_factor: u32,
+    /// Camera overscan fraction (overscan_pixels_get input).
+    pub overscan_fraction: f64,
+    pub background_opacity: f64,
+    /// View-settings exposure; exposure_scale = 2^exposure.
+    pub exposure: f64,
+    pub mist_type: MistType,
+    pub mist_start: f64,
+    pub mist_distance: f64,
+    /// SCE_EEVEE_TAA_REPROJECTION.
+    pub taa_reprojection: bool,
+}
+
+impl FilmParams {
+    pub fn defaults(extent: Size) -> FilmParams {
+        FilmParams {
+            extent,
+            offset_x: 0,
+            offset_y: 0,
+            is_viewport: false,
+            camera_type: CameraType::Perspective,
+            taa_samples: 16,
+            taa_render_samples: 64,
+            view_layer_samples: 0,
+            filter_radius: 1.5,
+            scaling_factor: 1,
+            overscan_fraction: 0.0,
+            background_opacity: 1.0,
+            exposure: 0.0,
+            mist_type: MistType::Linear,
+            mist_start: 0.0,
+            mist_distance: 1.0,
+            taa_reprojection: true,
+        }
+    }
+    pub fn validate(self) -> PostResult<()> {
+        let _ = Size::new(self.extent.width, self.extent.height)?;
+        finite(self.filter_radius,
+               "hb_eevee_post: film filter_radius non-finite")?;
+        if self.scaling_factor == 0 {
+            return Err(post_err(
+                "hb_eevee_post: film scaling_factor must be >= 1"));
+        }
+        finite(self.overscan_fraction,
+               "hb_eevee_post: film overscan non-finite")?;
+        range(self.background_opacity, 0.0, 1.0,
+              "hb_eevee_post: film background_opacity out of [0,1]")?;
+        finite(self.exposure,
+               "hb_eevee_post: film exposure non-finite")?;
+        if !(self.mist_distance > 0.0) || !self.mist_distance.is_finite() {
+            return Err(post_err(
+                "hb_eevee_post: film mist_distance must be > 0"));
+        }
+        finite(self.mist_start,
+               "hb_eevee_post: film mist_start non-finite")?;
+        Ok(())
+    }
+}
+
+/// Whole post configuration handed to chain::build_plan.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PostConfig {
+    pub dof: DofParams,
+    pub motion_blur: MotionBlurParams,
+    pub ao: AoParams,
+    pub film: FilmParams,
+    /// DOF jitter sample count input (sampling.dof_sample_count).
+    pub dof_sample_count: u64,
+    pub dof_ring_count: u64,
+}
+
+impl PostConfig {
+    pub fn defaults(extent: Size) -> PostConfig {
+        PostConfig {
+            dof: DofParams::defaults(),
+            motion_blur: MotionBlurParams::defaults(),
+            ao: AoParams::defaults(),
+            film: FilmParams::defaults(extent),
+            dof_sample_count: 1,
+            dof_ring_count: 0,
+        }
+    }
+    pub fn validate(self) -> PostResult<()> {
+        self.dof.validate()?;
+        self.motion_blur.validate()?;
+        self.ao.validate()?;
+        self.film.validate()?;
+        Ok(())
+    }
+}

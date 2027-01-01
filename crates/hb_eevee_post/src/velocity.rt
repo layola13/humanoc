@@ -1,0 +1,331 @@
+// Velocity surface (eevee_velocity.{cc,hh},
+// eevee_velocity_shared.hh, shaders/eevee_velocity.bsl.hh).
+// Motion vectors for temporal reprojection + motion blur:
+// object matrices + deform geometry at PREVIOUS/NEXT/CURRENT
+// steps, camera data per step. Packed *0.01 in vector_tx,
+// VELOCITY_INVALID marks unresolved. CPU plan/math only;
+// vertex-copy/prepass GPU work loud BLOCKED.
+
+use crate::params::{gpu_blocked, CameraType, PostResult};
+
+pub const VELOCITY_INVALID: f64 = 512.0;
+pub const VERTEX_COPY_GROUP_SIZE: u32 = 64;
+
+/// eVelocityStep: PREVIOUS=0, NEXT=1, CURRENT=2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VelocityStep {
+    Previous,
+    Next,
+    Current,
+}
+
+impl VelocityStep {
+    pub fn index(self) -> usize {
+        match self {
+            VelocityStep::Previous => 0,
+            VelocityStep::Next => 1,
+            VelocityStep::Current => 2,
+        }
+    }
+    pub fn from_index(i: usize) -> PostResult<VelocityStep> {
+        match i {
+            0 => Ok(VelocityStep::Previous),
+            1 => Ok(VelocityStep::Next),
+            2 => Ok(VelocityStep::Current),
+            _ => Err(crate::params::post_err(
+                "hb_eevee_post: velocity step index out of range")),
+        }
+    }
+}
+
+/// VelocityObjectIndex: per-step offsets, -1 = absent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VelocityObjectIndex {
+    pub ofs: [i32; 3],
+    pub resource_index: i32,
+}
+
+impl VelocityObjectIndex {
+    pub fn empty() -> VelocityObjectIndex {
+        VelocityObjectIndex {
+            ofs: [-1, -1, -1],
+            resource_index: -1,
+        }
+    }
+}
+
+/// VelocityGeometryIndex: per-step offsets/lengths + deform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VelocityGeometryIndex {
+    pub ofs: [i32; 3],
+    pub do_deform: bool,
+    pub len: [i32; 3],
+}
+
+impl VelocityGeometryIndex {
+    pub fn empty() -> VelocityGeometryIndex {
+        VelocityGeometryIndex {
+            ofs: [-1, -1, -1],
+            do_deform: false,
+            len: [-1, -1, -1],
+        }
+    }
+    /// end_sync deform gate: pos buffer present, current len
+    /// non-zero, and prev/next/current vertex counts match
+    /// (mismatch disables deform upstream).
+    pub fn deform_gate(
+        has_pos_buf: bool,
+        len_prev: i32,
+        len_next: i32,
+        len_curr: i32,
+    ) -> bool {
+        has_pos_buf
+            && len_curr != 0
+            && len_prev == len_curr
+            && len_next == len_curr
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VelocityIndex {
+    pub obj: VelocityObjectIndex,
+    pub geo: VelocityGeometryIndex,
+}
+
+impl VelocityIndex {
+    pub fn empty() -> VelocityIndex {
+        VelocityIndex {
+            obj: VelocityObjectIndex::empty(),
+            geo: VelocityGeometryIndex::empty(),
+        }
+    }
+}
+
+/// pack/unpack: stored velocity = data*0.01, read = *100.
+pub fn pack_velocity(data: [f64; 4]) -> [f64; 4] {
+    [
+        data[0] * 0.01,
+        data[1] * 0.01,
+        data[2] * 0.01,
+        data[3] * 0.01,
+    ]
+}
+
+pub fn unpack_velocity(data: [f64; 4]) -> [f64; 4] {
+    [
+        data[0] * 100.0,
+        data[1] * 100.0,
+        data[2] * 100.0,
+        data[3] * 100.0,
+    ]
+}
+
+pub fn is_invalid(packed_x: f64) -> bool {
+    packed_x == VELOCITY_INVALID
+}
+
+/// surface_velocity from projected UVs (non-panoramic path
+/// takes NDC xy, halves to UV; panoramic takes UV directly).
+/// motion = (prev-curr, curr-next), same direction both
+/// pairs for RGRG viewport reuse. NaN prev/next falls back
+/// to curr (perspective-division fix).
+pub fn surface_velocity_from_uv(
+    prev_uv: [f64; 2],
+    curr_uv: [f64; 2],
+    next_uv: [f64; 2],
+    panoramic: bool,
+) -> [f64; 4] {
+    let prev = if prev_uv[0].is_nan() || prev_uv[1].is_nan() {
+        curr_uv
+    } else {
+        prev_uv
+    };
+    let next = if next_uv[0].is_nan() || next_uv[1].is_nan() {
+        curr_uv
+    } else {
+        next_uv
+    };
+    let mut motion = [
+        prev[0] - curr_uv[0],
+        prev[1] - curr_uv[1],
+        curr_uv[0] - next[0],
+        curr_uv[1] - next[1],
+    ];
+    if !panoramic {
+        let mut i = 0usize;
+        while i < 4 {
+            motion[i] *= 0.5;
+            i += 1;
+        }
+    }
+    motion
+}
+
+/// equirect_motion_wrap: U periodic, motion.xz -=
+/// period*round(motion.xz/period), period=|tau*scale_inv.x|.
+pub fn equirect_motion_wrap(
+    motion: [f64; 4],
+    camera_type: CameraType,
+    equirect_scale_inv_x: f64,
+) -> [f64; 4] {
+    if camera_type != CameraType::PanoEquirect {
+        return motion;
+    }
+    let period =
+        (2.0 * std::f64::consts::PI * equirect_scale_inv_x).abs();
+    if period == 0.0 {
+        return motion;
+    }
+    let mut m = motion;
+    m[0] -= period * (m[0] / period).round();
+    m[2] -= period * (m[2] / period).round();
+    m
+}
+
+/// Step times + next-step aliasing: viewport/baking bind
+/// PREVIOUS as next; render binds NEXT. Init (render):
+/// prev=t-1, next=t+1, current=t.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StepTimes {
+    pub time: [f64; 3],
+    pub next_step: VelocityStep,
+}
+
+impl StepTimes {
+    pub fn init_render(initial_time: f64) -> StepTimes {
+        StepTimes {
+            time: [
+                initial_time - 1.0,
+                initial_time + 1.0,
+                initial_time,
+            ],
+            next_step: VelocityStep::Next,
+        }
+    }
+    pub fn init_viewport(initial_time: f64) -> StepTimes {
+        StepTimes {
+            time: [initial_time, initial_time, initial_time],
+            next_step: VelocityStep::Previous,
+        }
+    }
+    pub fn delta(self, start: VelocityStep, end: VelocityStep) -> f64 {
+        self.time[end.index()] - self.time[start.index()]
+    }
+    /// step_swap (render): NEXT becomes PREVIOUS, NEXT
+    /// invalidated (times here; buffer/offset swap in
+    /// swap_index). Viewport: CURRENT becomes PREVIOUS.
+    pub fn swap_render(self) -> StepTimes {
+        StepTimes {
+            time: [self.time[1], self.time[1], self.time[2]],
+            next_step: self.next_step,
+        }
+    }
+}
+
+/// Offset swap half of step_swap for one VelocityIndex:
+/// prev <- next, next <- -1 (obj ofs, geo ofs/len).
+pub fn swap_index_render(idx: VelocityIndex) -> VelocityIndex {
+    let mut out = idx;
+    out.obj.ofs[0] = idx.obj.ofs[1];
+    out.obj.ofs[1] = -1;
+    out.geo.ofs[0] = idx.geo.ofs[1];
+    out.geo.len[0] = idx.geo.len[1];
+    out.geo.ofs[1] = -1;
+    out.geo.len[1] = -1;
+    out
+}
+
+/// object_has_velocity inputs: dupli/rigid-body/moves-in-time
+/// (non-render fallback: always true upstream).
+pub fn object_has_velocity(
+    is_dupli: bool,
+    has_active_rigidbody: bool,
+    moves_in_time: bool,
+    is_render: bool,
+) -> bool {
+    if is_render {
+        is_dupli || has_active_rigidbody || moves_in_time
+    } else {
+        true
+    }
+}
+
+/// step_object_sync early-out: no motion and no deform =>
+/// no velocity entry. Deform = deform-modified or geometry
+/// recalc tag.
+pub fn needs_velocity_entry(
+    has_motion: bool,
+    is_deform_modified: bool,
+    geometry_recalc: bool,
+) -> bool {
+    has_motion || is_deform_modified || geometry_recalc
+}
+
+/// Velocity-capable object types in render sync:
+/// curves/mesh/pointcloud (+ visible particle systems).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VelocityObjectKind {
+    Curves,
+    Mesh,
+    PointCloud,
+    Other,
+}
+
+pub fn is_velocity_type(kind: VelocityObjectKind) -> bool {
+    kind != VelocityObjectKind::Other
+}
+
+/// camera_has_motion: viewport prev!=curr; render also
+/// requires next!=curr. Equality is camera-data compare on
+/// camera line; booleans passed in.
+pub fn camera_has_motion(
+    is_viewport: bool,
+    prev_differs_curr: bool,
+    next_differs_curr: bool,
+) -> bool {
+    if is_viewport {
+        prev_differs_curr
+    } else {
+        prev_differs_curr && next_differs_curr
+    }
+}
+
+pub fn camera_changed_projection(
+    prev_type: CameraType,
+    curr_type: CameraType,
+) -> bool {
+    prev_type != curr_type
+}
+
+/// Geometry buffer sizing: resize max(16,total) float4;
+/// storage-buffer byte cap check (dst_ofs*16 bytes) fails
+/// loud here instead of upstream silent len/ofs=-1 disable.
+pub fn geometry_buffer_len(total_verts: u32) -> u32 {
+    if total_verts < 16 {
+        16
+    } else {
+        total_verts
+    }
+}
+
+pub fn geometry_fits(
+    total_verts: u32,
+    max_storage_bytes: u64,
+) -> PostResult<()> {
+    if total_verts as u64 * 16 > max_storage_bytes {
+        Err(crate::params::post_err(
+            "hb_eevee_post: velocity geometry exceeds storage buffer cap"))
+    } else {
+        Ok(())
+    }
+}
+
+/// Vertex-copy dispatch: groups = ceil(count/64) split is
+/// GPU-side; CPU plan is workgroup count for one dispatch.
+pub fn vertex_copy_groups(vertex_count: u32) -> u32 {
+    crate::params::divide_ceil(vertex_count, VERTEX_COPY_GROUP_SIZE)
+}
+
+pub fn execute_gpu() -> PostResult<()> {
+    Err(gpu_blocked("velocity prepass / vertex copy"))
+}

@@ -1,0 +1,348 @@
+// Motion blur post surface (eevee_motion_blur.{cc,hh},
+// eevee_motion_blur_shared.hh, shaders/eevee_motion_blur.
+// bsl.hh gather weights + tile payload packing).
+// Post-fx gather over velocity tiles; render-time shutter
+// steps additionally re-evaluate the scene at time_steps.
+// CPU plan/math only; GPU passes loud BLOCKED (chain.rt).
+
+use crate::params::{
+    gpu_blocked, saturate, MotionBlurParams, PostResult,
+    ShutterPosition, Size,
+};
+
+pub const MOTION_BLUR_TILE_SIZE: u32 = 32;
+pub const MOTION_BLUR_MAX_TILE: u32 = 512; // 16384/32
+pub const MOTION_BLUR_GROUP_SIZE: u32 = 32;
+pub const MOTION_BLUR_DILATE_GROUP_SIZE: u32 = 512;
+
+/// MotionBlurData uniform mirror (shared header field order).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MotionBlurData {
+    pub target_size_inv: [f64; 2],
+    pub motion_scale: [f64; 2],
+    pub depth_scale: f64,
+    pub motion_max_offset_px: f64,
+}
+
+/// steps_count = max(1, steps)*2+1 (prev/current/next triples
+/// per shutter step; step_id starts 1, advances by 2).
+pub fn steps_count(steps: u32) -> u32 {
+    let s = if steps < 1 { 1 } else { steps };
+    s * 2 + 1
+}
+
+/// shutter_time_to_scene_time: Start +0, Center -0.5,
+/// End -1, then *shutter_time + frame_time.
+pub fn shutter_time_to_scene_time(
+    p: MotionBlurParams,
+    time: f64,
+) -> f64 {
+    let mut t = time;
+    match p.shutter_position {
+        ShutterPosition::Start => {}
+        ShutterPosition::Center => {
+            t -= 0.5;
+        }
+        ShutterPosition::End => {
+            t -= 1.0;
+        }
+    }
+    t * p.shutter_time + p.frame_time()
+}
+
+/// Time steps from inverted shutter CDF values in [0,1]
+/// (Sampling::cdf_invert output), mapped to scene time.
+/// Uniform shutter curve => evenly spaced inputs; caller
+/// supplies CDF inversion (sampling::cdf_invert).
+pub fn time_steps(
+    p: MotionBlurParams,
+    inverted_cdf: &[f64],
+) -> PostResult<Vec<f64>> {
+    p.validate()?;
+    let want = steps_count(p.steps) as usize;
+    if inverted_cdf.len() != want {
+        return Err(crate::params::post_err(
+            "hb_eevee_post: motion time_steps length != 2*steps+1"));
+    }
+    let mut out: Vec<f64> = Vec::new();
+    let mut i = 0usize;
+    while i < inverted_cdf.len() {
+        let v = inverted_cdf[i];
+        if !v.is_finite() || v < 0.0 || v > 1.0 {
+            return Err(crate::params::post_err(
+                "hb_eevee_post: motion cdf value out of [0,1]"));
+        }
+        out.push(shutter_time_to_scene_time(p, v));
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// Uniform-curve time steps (identity CDF inversion).
+pub fn time_steps_uniform(
+    p: MotionBlurParams,
+) -> PostResult<Vec<f64>> {
+    let n = steps_count(p.steps);
+    let mut cdf: Vec<f64> = Vec::new();
+    let mut i = 0u32;
+    while i < n {
+        cdf.push(i as f64 / (n - 1) as f64);
+        i += 1;
+    }
+    time_steps(p, &cdf)
+}
+
+/// Step advancement state (MotionBlurModule::step): step_id
+/// starts 1; on render-sync boundary +=2, velocity step_swap
+/// + sync NEXT at time_steps[step_id+1], scene time =
+/// time_steps[step_id]. Finished => restore initial frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepState {
+    pub step_id: u32,
+    pub steps_total: u32,
+}
+
+impl StepState {
+    pub fn init(steps: u32) -> StepState {
+        StepState {
+            step_id: 1,
+            steps_total: steps_count(steps),
+        }
+    }
+    /// Returns next state, or None when no further sync step
+    /// (sampling finished / not a sync boundary handled by
+    /// caller via sampling::do_render_sync).
+    pub fn advance(self) -> Option<StepState> {
+        let next = self.step_id + 2;
+        if next + 1 < self.steps_total {
+            Some(StepState {
+                step_id: next,
+                steps_total: self.steps_total,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// motion_scale (MotionBlurModule::render). Render: (1,-1)
+/// after second-vector inversion. Viewport with time delta
+/// and not navigating: 0.5*shutter/delta both axes, y negated.
+/// Viewport navigating/no delta: (1,0) (blur to last frame
+/// only; y stays -0.0 upstream, normalized to 0.0 here).
+/// Returns None for the one-frame navigation wait upstream
+/// (was_navigating toggled: skip this frame).
+pub fn motion_scale(
+    p: MotionBlurParams,
+    frame_delta_between_steps: f64,
+    was_navigating: bool,
+) -> Option<[f64; 2]> {
+    if !p.is_viewport {
+        return Some([1.0, -1.0]);
+    }
+    let delta = frame_delta_between_steps.abs();
+    if delta > 0.0 && !p.is_navigating {
+        let s = 0.5 * (p.shutter_time / delta);
+        Some([s, -s])
+    } else {
+        if was_navigating != p.is_navigating {
+            return None;
+        }
+        Some([1.0, 0.0])
+    }
+}
+
+/// motion_max_offset_px: panoramic clamps to overscan margin
+/// (1-1/overscan)*0.5*extent_x*0.7; else extent diagonal.
+pub fn motion_max_offset_px(
+    p: MotionBlurParams,
+    extent: Size,
+) -> PostResult<f64> {
+    p.validate()?;
+    if p.camera_type.is_panoramic() {
+        Ok((1.0 - 1.0 / p.panoramic_overscan)
+            * 0.5
+            * extent.width as f64
+            * 0.7)
+    } else {
+        Ok(extent.diagonal())
+    }
+}
+
+pub fn build_data(
+    p: MotionBlurParams,
+    extent: Size,
+    frame_delta_between_steps: f64,
+    was_navigating: bool,
+) -> PostResult<Option<MotionBlurData>> {
+    p.validate()?;
+    let _ = Size::new(extent.width, extent.height)?;
+    match motion_scale(p, frame_delta_between_steps, was_navigating) {
+        None => Ok(None),
+        Some(scale) => Ok(Some(MotionBlurData {
+            target_size_inv: [
+                1.0 / extent.width as f64,
+                1.0 / extent.height as f64,
+            ],
+            motion_scale: scale,
+            depth_scale: p.depth_scale,
+            motion_max_offset_px: motion_max_offset_px(p, extent)?,
+        })),
+    }
+}
+
+/// Tile/dispatch extents: tiles=ceil(extent/32),
+/// dilate=ceil(tiles/32), gather=ceil(extent/32) groups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MotionBlurDispatch {
+    pub tiles: Size,
+    pub flatten: Size,
+    pub dilate: Size,
+    pub gather: Size,
+}
+
+pub fn dispatch(extent: Size) -> PostResult<MotionBlurDispatch> {
+    let _ = Size::new(extent.width, extent.height)?;
+    let tiles = extent.tiles_ceil(MOTION_BLUR_TILE_SIZE);
+    if tiles.width > MOTION_BLUR_MAX_TILE
+        || tiles.height > MOTION_BLUR_MAX_TILE
+    {
+        return Err(crate::params::post_err(
+            "hb_eevee_post: motion tiles exceed 512x512 cap"));
+    }
+    Ok(MotionBlurDispatch {
+        tiles,
+        flatten: tiles,
+        dilate: tiles.dispatch_ceil(MOTION_BLUR_GROUP_SIZE),
+        gather: extent.dispatch_ceil(MOTION_BLUR_GROUP_SIZE),
+    })
+}
+
+/// Tile indirection payload packing (shader pack_payload):
+/// velocity magnitude (ceil length, clamp 0x3FFF) in MSB for
+/// atomicMax, tile xy in 9 bits each (512 tiles max).
+pub fn pack_tile_payload(motion_px: [f64; 2], tile: [u32; 2]) -> u32 {
+    let len = (motion_px[0] * motion_px[0]
+        + motion_px[1] * motion_px[1])
+        .sqrt();
+    let mut velocity = len.ceil() as u32;
+    if velocity > 0x3FFF {
+        velocity = 0x3FFF;
+    }
+    (velocity << 18) | ((tile[0] & 0x1FF) << 9) | (tile[1] & 0x1FF)
+}
+
+pub fn unpack_tile_payload(data: u32) -> [u32; 2] {
+    [(data >> 9) & 0x1FF, data & 0x1FF]
+}
+
+pub fn tile_payload_velocity(data: u32) -> u32 {
+    data >> 18
+}
+
+/// indirection_index: x + y*512 + step*512*512
+/// (step 0=prev, 1=next in tile buffer).
+pub fn tile_indirection_index(step: u32, tile: [u32; 2]) -> u32 {
+    tile[0]
+        + tile[1] * MOTION_BLUR_MAX_TILE
+        + step * MOTION_BLUR_MAX_TILE * MOTION_BLUR_MAX_TILE
+}
+
+/// clamp_motion_and_get_length: scale motion to max_offset
+/// when longer; returns resulting length.
+pub fn clamp_motion(
+    max_offset: f64,
+    motion: [f64; 2],
+) -> ([f64; 2], f64) {
+    let len_sqr = motion[0] * motion[0] + motion[1] * motion[1];
+    if len_sqr > max_offset * max_offset {
+        let s = max_offset / len_sqr.sqrt();
+        ([motion[0] * s, motion[1] * s], max_offset)
+    } else {
+        (motion, len_sqr.sqrt())
+    }
+}
+
+/// UV velocity -> pixel motion (motion_blur_sample_velocity):
+/// unpack(*100) * extent * motion_scale per pair.
+pub fn sample_velocity_px(
+    packed: [f64; 4],
+    extent: Size,
+    scale: [f64; 2],
+) -> [f64; 4] {
+    [
+        packed[0] * 100.0 * extent.width as f64 * scale[0],
+        packed[1] * 100.0 * extent.height as f64 * scale[1],
+        packed[2] * 100.0 * extent.width as f64 * scale[0],
+        packed[3] * 100.0 * extent.height as f64 * scale[1],
+    ]
+}
+
+/// Gather weights (shader sample_weights): depth_compare
+/// saturate(0.5 + (-depth_scale,+depth_scale)*(sample-center))
+/// gives (bg,fg); spread saturate(len-offset+1) per center/
+/// sample; product is (bg,fg) weight before dir_compare.
+pub fn sample_weights(
+    depth_scale: f64,
+    center_depth: f64,
+    sample_depth: f64,
+    center_motion_len: f64,
+    sample_motion_len: f64,
+    offset_len: f64,
+) -> [f64; 2] {
+    let d = sample_depth - center_depth;
+    let depth_w = [
+        saturate(0.5 - depth_scale * d),
+        saturate(0.5 + depth_scale * d),
+    ];
+    let spread_w = [
+        saturate(center_motion_len - offset_len + 1.0),
+        saturate(sample_motion_len - offset_len + 1.0),
+    ];
+    [depth_w[0] * spread_w[0], depth_w[1] * spread_w[1]]
+}
+
+/// dir_compare: 1 when sample motion <0.5px or offset aligns
+/// with sample motion, else 0.
+pub fn dir_compare(
+    offset: [f64; 2],
+    sample_motion: [f64; 2],
+    sample_motion_len: f64,
+) -> f64 {
+    if sample_motion_len < 0.5 {
+        1.0
+    } else if offset[0] * sample_motion[0]
+        + offset[1] * sample_motion[1]
+        > 0.0
+    {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// FX gate: camera projection change, or viewport overscan/
+/// camera change, disables post-fx motion blur (sync()).
+pub fn fx_enabled(
+    base_fx_enabled: bool,
+    camera_changed_projection: bool,
+    is_viewport: bool,
+    overscan_changed: bool,
+    camera_changed: bool,
+) -> bool {
+    if camera_changed_projection
+        || (is_viewport && (overscan_changed || camera_changed))
+    {
+        false
+    } else {
+        base_fx_enabled
+    }
+}
+
+pub const MOTION_BLUR_PASS_ORDER: [&'static str; 3] = [
+    "TilesFlatten", "TilesDilate", "ConvolveGather",
+];
+
+pub fn execute_gpu() -> PostResult<()> {
+    Err(gpu_blocked("motion blur tile flatten/dilate/gather"))
+}

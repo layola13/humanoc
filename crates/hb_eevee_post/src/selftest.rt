@@ -1,0 +1,537 @@
+// Selftest: defaults, derived math, gates, negative probes.
+// Expected values hand-derived from upstream formulas read
+// 2027-01-01 (see module headers); GPU paths must stay loud.
+
+use crate::ambient_occlusion::{
+    biased_theta, build_data as ao_build, gi_weight_factor,
+    ray_lod, render_pass_dispatch, samples_per_pixel,
+    search_distance, slice_angle_turns, vn_angle_jitter,
+    AoConsumer,
+};
+use crate::chain::{
+    blocked_count, build_plan, stages, PostStage,
+    BLOCKED_REGISTRY, INIT_ORDER, SYNC_ORDER,
+};
+use crate::dof::{
+    aperture_split, build_data as dof_build, circle_to_polygon_angle,
+    circle_to_polygon_radius, coc_abs_max, coc_mul_bias,
+    coc_radius_checked, dof_dispatch, dof_extents,
+    filter_weights, jitter_sample_xy, regular_polygon_side_length,
+    use_bokeh_lut, DOF_PASS_ORDER,
+};
+use crate::film::{
+    build_sample_table, effective_filter_radius, exposure_scale,
+    film_filter_weight, mist_factor, mist_params,
+    overscan_pixels, pixel_jitter, render_extent,
+    rounded_samples_len, sample_table_kind, AccumulationState,
+    PassIds, SampleTableKind,
+};
+use crate::motion_blur::{
+    build_data as mb_build, clamp_motion, dir_compare, dispatch,
+    fx_enabled, motion_max_offset_px, motion_scale,
+    pack_tile_payload, sample_velocity_px, sample_weights,
+    shutter_time_to_scene_time, steps_count, time_steps_uniform,
+    tile_indirection_index, tile_payload_velocity,
+    unpack_tile_payload, StepState, MOTION_BLUR_PASS_ORDER,
+};
+use crate::params::{
+    post_err, AoParams, CameraType, DofParams, FilmParams,
+    MistType, MotionBlurParams, PostConfig, PostResult,
+    ShutterPosition, Size,
+};
+use crate::sampling::{
+    cdf_from_values, cdf_invert, clamp_value_load,
+    dof_disk_sample, do_render_sync, finished, finished_viewport,
+    interactive_mode, sample_ball, sample_counts, sample_disk,
+    sample_hemisphere, sample_sphere, sample_spiral,
+    web_ring_count, web_sample_count, SamplingData,
+    DIM_AO_U, DIM_FILTER_U,
+};
+use crate::velocity::{
+    camera_changed_projection, camera_has_motion,
+    equirect_motion_wrap, geometry_buffer_len,
+    geometry_fits, is_invalid, is_velocity_type,
+    needs_velocity_entry, object_has_velocity, pack_velocity,
+    surface_velocity_from_uv, swap_index_render,
+    unpack_velocity, vertex_copy_groups, StepTimes,
+    VelocityGeometryIndex, VelocityIndex, VelocityObjectKind,
+    VelocityStep,
+    VELOCITY_INVALID,
+};
+
+fn approx(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1.0e-9
+}
+
+fn check(cond: bool, msg: &'static str) -> PostResult<usize> {
+    if cond {
+        Ok(1)
+    } else {
+        Err(post_err(msg))
+    }
+}
+
+pub fn run_all() -> PostResult<usize> {
+    let mut n = 0usize;
+    let extent = Size::new(854, 480)?;
+
+    // ---- defaults (DNA) ----
+    let dof = DofParams::defaults();
+    n += check(dof.focus_distance == 10.0
+        && dof.aperture_fstop == 2.8
+        && dof.bokeh_max_size == 100.0
+        && dof.bokeh_overblur_percent == 5.0,
+        "dof defaults")?;
+    let mb = MotionBlurParams::defaults();
+    n += check(mb.shutter_time == 0.5 && mb.steps == 1
+        && mb.depth_scale == 100.0, "motion defaults")?;
+    let ao = AoParams::defaults();
+    n += check(ao.fast_gi_bias == 0.05 && ao.ray_count == 2
+        && ao.step_count == 8 && ao.fast_gi_quality == 0.25,
+        "ao defaults")?;
+    let film = FilmParams::defaults(extent);
+    n += check(film.taa_samples == 16
+        && film.taa_render_samples == 64
+        && film.filter_radius == 1.5, "film defaults")?;
+
+    // ---- DOF aperture split ----
+    let mut d = dof;
+    d.enabled = true;
+    let split = aperture_split(d, 0, 1)?;
+    // aperture = 1/(2*2.8)*50e-3 = 0.008928571...
+    n += check(approx(split.aperture, 0.05 / 5.6)
+        && approx(split.fx_radius, split.aperture)
+        && split.jitter_radius == 0.0 && split.postfx_enabled(),
+        "dof aperture perspective")?;
+    let mut dj = d;
+    dj.do_jitter = true;
+    let split_j = aperture_split(dj, 2, 25)?;
+    // fx=(1/5+0.05)*aperture=0.25*aperture, jitter=0.75*aperture
+    n += check(approx(split_j.fx_radius, 0.25 * split.aperture)
+        && approx(split_j.jitter_radius, 0.75 * split.aperture),
+        "dof jitter split")?;
+    let mut dsmall = d;
+    dsmall.bokeh_max_size = 0.5;
+    n += check(aperture_split(dsmall, 0, 1)?.fx_radius == 0.0,
+        "dof fx disabled max_coc<=0.5")?;
+    let mut dpano = d;
+    dpano.camera_type = CameraType::Panoramic;
+    n += check(!dpano.upstream_enabled()
+        && aperture_split(dpano, 0, 1)?.fx_radius == 0.0,
+        "dof panoramic disabled")?;
+    let mut dratio = d;
+    dratio.aperture_ratio = 2.0;
+    let sr = aperture_split(dratio, 0, 1)?;
+    n += check(approx(sr.anisotropic_scale[0], 0.5)
+        && approx(sr.anisotropic_scale[1], 1.0)
+        && approx(sr.anisotropic_scale_inv[0], 2.0),
+        "dof anisotropic ratio 2")?;
+    n += check(use_bokeh_lut(sr.anisotropic_scale, 0.0)
+        && !use_bokeh_lut([1.0, 1.0], 0.0)
+        && use_bokeh_lut([1.0, 1.0], 6.0), "dof bokeh lut gate")?;
+
+    // ---- DOF CoC ----
+    let (mul, bias) = coc_mul_bias(
+        CameraType::Perspective, 0.01, 1000, 10.0);
+    n += check(approx(bias, -5.0) && approx(mul, -50.0),
+        "coc mul/bias perspective")?;
+    // at focus depth -10: -50*(1/-10)-5 = 0
+    n += check(approx(
+        coc_radius_checked(mul, bias, CameraType::Perspective, -10.0)?,
+        0.0), "coc zero at focus")?;
+    n += check(approx(
+        coc_radius_checked(mul, bias, CameraType::Perspective, -20.0)?,
+        -2.5), "coc background sign")?;
+    let (omul, obias) = coc_mul_bias(
+        CameraType::Ortho, 0.01, 1000, 10.0);
+    n += check(approx(omul, 5.0) && approx(obias, 50.0)
+        && approx(coc_radius_checked(
+            omul, obias, CameraType::Ortho, -10.0)?, 0.0),
+        "coc ortho")?;
+    // fg coc(-0.1)=495, bg limit bias=-5 => min(495,100)=100
+    n += check(approx(coc_abs_max(
+        mul, bias, CameraType::Perspective, 0.1, 100.0, 100.0)?,
+        100.0), "coc abs max clamped")?;
+    n += check(coc_radius_checked(
+        mul, bias, CameraType::Perspective, 0.0).is_err(),
+        "coc depth zero loud")?;
+
+    // ---- bokeh polygon ----
+    n += check(approx(regular_polygon_side_length(6.0), 1.0),
+        "polygon side hexagon")?;
+    n += check(approx(
+        circle_to_polygon_radius(6.0, 0.0)?,
+        (std::f64::consts::PI / 6.0).cos()), "polygon radius theta0")?;
+    n += check(approx(circle_to_polygon_angle(6.0, 0.0)?,
+        -(std::f64::consts::PI / 6.0).atan2(1.0) * 0.0
+            + circle_to_polygon_angle(6.0, 0.0)?),
+        "polygon angle finite")?;
+    n += check(circle_to_polygon_radius(2.0, 0.0).is_err(),
+        "polygon blades<3 loud")?;
+    let xy = jitter_sample_xy(1.0, 0.0, 0.0, 0.01, 0.0, [1.0, 1.0])?;
+    n += check(approx(xy[0], 0.01) && approx(xy[1], 0.0),
+        "jitter sample xy")?;
+
+    // ---- DOF extents / weights / data ----
+    let e = dof_extents(extent)?;
+    n += check(e.half.width == 427 && e.half.height == 240
+        && e.quarter.width == 214 && e.tile.width == 54
+        && e.reduce.width == 432 && e.reduce.height == 240
+        && e.scatter_max_rect == 12960, "dof extents 854x480")?;
+    let (w, center) = filter_weights([0.0, 0.0]);
+    n += check(w[0] == w[1] && w[1] == w[2] && w[2] == w[3]
+        && center > w[0] && approx(center, 1.0),
+        "dof filter weights")?;
+    let data = dof_build(d, extent, split, mul, bias, 100.0,
+        [0.0, 0.0])?;
+    n += check(data.scatter_coc_threshold == 4.0
+        && data.scatter_max_rect == 12960
+        && approx(data.texel_size[0], 1.0 / 854.0), "dof data")?;
+    let disp = dof_dispatch(extent)?;
+    n += check(disp.resolve.width == 54 && disp.gather.width == 54,
+        "dof dispatch")?;
+    n += check(DOF_PASS_ORDER.len() == 12
+        && DOF_PASS_ORDER[0] == "BokehLut"
+        && DOF_PASS_ORDER[11] == "Resolve", "dof pass order")?;
+
+    // ---- motion blur ----
+    n += check(steps_count(1) == 3 && steps_count(0) == 3
+        && steps_count(4) == 9, "motion steps count")?;
+    let mut m = mb;
+    m.render_flag = true;
+    m.frame = 10.0;
+    m.shutter_position = ShutterPosition::Center;
+    n += check(approx(shutter_time_to_scene_time(m, 0.5), 10.0)
+        && approx(shutter_time_to_scene_time(m, 0.0), 9.75)
+        && approx(shutter_time_to_scene_time(m, 1.0), 10.25),
+        "motion shutter center")?;
+    let ts = time_steps_uniform(m)?;
+    n += check(ts.len() == 3 && approx(ts[0], 9.75)
+        && approx(ts[2], 10.25), "motion time steps")?;
+    let st = StepState::init(4);
+    n += check(st.step_id == 1
+        && st.advance().map(|s| s.step_id) == Some(3),
+        "motion step advance")?;
+    n += check(motion_scale(m, 0.0, false) == Some([1.0, -1.0]),
+        "motion scale render")?;
+    let mut mv = m;
+    mv.is_viewport = true;
+    mv.is_image_render = false;
+    mv.is_playback = true;
+    n += check(motion_scale(mv, 1.0, false) == Some([0.25, -0.25]),
+        "motion scale viewport delta")?;
+    let mut mnav = mv;
+    mnav.is_navigating = true;
+    n += check(motion_scale(mnav, 0.0, false).is_none()
+        && motion_scale(mnav, 0.0, true) == Some([1.0, 0.0]),
+        "motion navigation wait")?;
+    n += check(approx(motion_max_offset_px(m, extent)?,
+        extent.diagonal()), "motion max offset diag")?;
+    let mut mpano = m;
+    mpano.camera_type = CameraType::Panoramic;
+    mpano.panoramic_overscan = 2.0;
+    n += check(approx(motion_max_offset_px(mpano, extent)?,
+        0.5 * 0.5 * 854.0 * 0.7), "motion max offset pano")?;
+    let md = mb_build(m, extent, 0.0, false)?;
+    n += check(md.is_some()
+        && approx(md.unwrap().target_size_inv[1], 1.0 / 480.0),
+        "motion data")?;
+    let mdisp = dispatch(extent)?;
+    n += check(mdisp.tiles.width == 27 && mdisp.tiles.height == 15
+        && mdisp.gather.width == 27, "motion dispatch")?;
+    let payload = pack_tile_payload([3.0, 4.0], [5, 7]);
+    n += check(tile_payload_velocity(payload) == 5
+        && unpack_tile_payload(payload) == [5, 7],
+        "motion tile payload")?;
+    n += check(tile_indirection_index(1, [1, 2])
+        == 1 + 2 * 512 + 512 * 512, "motion tile index")?;
+    let (clamped, len) = clamp_motion(5.0, [6.0, 8.0]);
+    n += check(approx(len, 5.0) && approx(clamped[0], 3.0)
+        && approx(clamped[1], 4.0), "motion clamp")?;
+    let px = sample_velocity_px(
+        [0.001, 0.0, 0.0, 0.002], extent, [1.0, -1.0]);
+    n += check(approx(px[0], 85.4) && approx(px[3], -96.0),
+        "motion sample velocity px")?;
+    let weights = sample_weights(100.0, 10.0, 10.0, 10.0, 10.0, 5.0);
+    n += check(approx(weights[0], 0.5) && approx(weights[1], 0.5),
+        "motion sample weights equal depth")?;
+    n += check(dir_compare([1.0, 0.0], [2.0, 0.0], 2.0) == 1.0
+        && dir_compare([1.0, 0.0], [-2.0, 0.0], 2.0) == 0.0
+        && dir_compare([1.0, 0.0], [0.0, 0.0], 0.0) == 1.0,
+        "motion dir compare")?;
+    n += check(!fx_enabled(true, true, false, false, false)
+        && fx_enabled(true, false, false, true, true),
+        "motion fx gate")?;
+    n += check(MOTION_BLUR_PASS_ORDER[2] == "ConvolveGather",
+        "motion pass order")?;
+
+    // ---- AO ----
+    let ad = ao_build(ao, extent)?;
+    n += check(approx(ad.lod_factor_ao, 0.5)
+        && approx(ad.lod_factor, 0.15)
+        && approx(ad.angle_bias, 1.0 / 0.95)
+        && approx(ad.pixel_size[0], 2.0 / 854.0)
+        && ad.distance == 10.0, "ao data defaults")?;
+    let mut ao_auto = ao;
+    ao_auto.ambient_occlusion_distance = 0.0;
+    ao_auto.camera_bound_radius = 30.0;
+    let ad2 = ao_build(ao_auto, extent)?;
+    n += check(ad2.distance == 60.0 && ad2.gi_distance == 60.0
+        && search_distance(ad2, AoConsumer::RenderPass) == 60.0,
+        "ao auto distance")?;
+    n += check(render_pass_dispatch(ao, extent)?.is_none(),
+        "ao pass off")?;
+    let mut ao_pass = ao;
+    ao_pass.render_pass_enabled = true;
+    n += check(render_pass_dispatch(ao_pass, extent)?
+        .map(|s| (s.width, s.height)) == Some((54, 30)),
+        "ao pass dispatch")?;
+    n += check(samples_per_pixel(ao)? == 16, "ao samples px")?;
+    n += check(approx(slice_angle_turns(0, 2, 0.5)?, 0.125)
+        && approx(slice_angle_turns(1, 4, 0.0)?, 0.125),
+        "ao slice angles")?;
+    n += check(approx(vn_angle_jitter(0.5, 2.0), 0.0),
+        "ao vn jitter center")?;
+    let bt = biased_theta([1.0, -1.0], 0.0, 1.0 / 0.95);
+    n += check(approx(bt[0], 1.0 / 0.95), "ao biased theta")?;
+    n += check(approx(ray_lod(10.0, 0.1)?, 0.0), "ao ray lod")?;
+    n += check(ray_lod(0.0, 0.1).is_err(), "ao ray lod loud")?;
+    // angle_bias=1: 1/(1.5-cos(pi/2))=2/3
+    n += check(approx(gi_weight_factor(1.0)?, 2.0 / 3.0),
+        "ao gi weight")?;
+    let mut ao_bad = ao;
+    ao_bad.fast_gi_bias = 2.0;
+    n += check(ao_build(ao_bad, extent).is_err(), "ao bias loud")?;
+
+    // ---- film / TAA ----
+    n += check(approx(film_filter_weight(1.5, 0.0), 1.0)
+        && film_filter_weight(1.5, 2.25) < 0.01,
+        "film filter weight")?;
+    n += check(overscan_pixels(0.1, extent) == 86
+        && overscan_pixels(-1.0, extent) == 0, "film overscan")?;
+    let (render, ov) = render_extent(film)?;
+    n += check(render == extent && ov == 0, "film render extent")?;
+    let mut fscale = film;
+    fscale.scaling_factor = 2;
+    let (render2, _) = render_extent(fscale)?;
+    n += check(render2.width == 427 && render2.height == 240,
+        "film scaling extent")?;
+    n += check(approx(effective_filter_radius(film, false), 1.5),
+        "film filter radius")?;
+    let mut fpano = film;
+    fpano.camera_type = CameraType::Panoramic;
+    n += check(effective_filter_radius(fpano, false) == 0.0,
+        "film pano filter zero")?;
+    let (ms, mbs, me) = mist_params(film)?;
+    n += check(approx(ms, 1.0) && approx(mbs, 0.0)
+        && approx(me, 1.0) && approx(mist_factor(0.5, ms, mbs, me), 0.5),
+        "film mist linear")?;
+    let mut fquad = film;
+    fquad.mist_type = MistType::Quadratic;
+    n += check(approx(mist_params(fquad)?.2, 2.0), "film mist quad")?;
+    n += check(approx(exposure_scale(1.0), 2.0)
+        && approx(exposure_scale(-1.0), 0.5), "film exposure")?;
+    let jit = pixel_jitter(film, 1.5, [0.75, 0.25], [0.0, 0.0],
+        false, 0);
+    n += check(approx(jit[0], 0.25) && approx(jit[1], -0.25),
+        "film jitter whole pixel")?;
+    let jit_small = pixel_jitter(film, 0.5, [0.0, 0.0],
+        [1.0, 0.0], false, 0);
+    n += check(approx(jit_small[0], 0.25) && approx(jit_small[1], 0.0),
+        "film jitter disk")?;
+    n += check(sample_table_kind(film, 1.5)
+        == SampleTableKind::SmallFilter
+        && sample_table_kind(film, 0.001) == SampleTableKind::BoxSingle
+        && sample_table_kind(film, 3.0) == SampleTableKind::LargeFilter,
+        "film sample table kinds")?;
+    n += check(rounded_samples_len(1)? == 1
+        && rounded_samples_len(3)? == 4
+        && rounded_samples_len(9)? == 9
+        && rounded_samples_len(10)? == 16
+        && rounded_samples_len(17).is_err(), "film rounded len")?;
+    let (table, total, tlen) = build_sample_table(film, 1.5,
+        [0.0, 0.0])?;
+    // offsets with d2<2.25: center + 4 edge + 4 diagonal = 9
+    n += check(table.len() == 9 && tlen == 9 && total > 1.0
+        && table[0].texel_x == 0 && table[0].texel_y == 0,
+        "film small table")?;
+    let (box_table, box_total, box_len) =
+        build_sample_table(film, 0.001, [0.0, 0.0])?;
+    n += check(box_table.len() == 1 && box_total == 1.0
+        && box_len == 1, "film box table")?;
+    n += check(build_sample_table(film, 3.0, [0.0, 0.0]).is_err(),
+        "film large table loud blocked")?;
+    let acc = AccumulationState::init()
+        .end_sync(true, false, true, false);
+    n += check(acc.use_reprojection && !acc.use_history,
+        "film reprojection state")?;
+    let acc2 = acc.after_accumulate();
+    n += check(acc2.use_history && acc2.samples_accumulated == 1
+        && approx(acc2.running_average_weight(), 0.5),
+        "film accumulate state")?;
+    let acc3 = AccumulationState::init()
+        .end_sync(false, false, true, true);
+    n += check(!acc3.use_history && !acc3.use_reprojection,
+        "film reset state")?;
+    n += check(PassIds::all_disabled().cryptomatte_layer_len() == 0,
+        "film pass ids disabled")?;
+
+    // ---- velocity ----
+    n += check(VelocityStep::Previous.index() == 0
+        && VelocityStep::Next.index() == 1
+        && VelocityStep::Current.index() == 2
+        && VelocityStep::from_index(3).is_err(), "velocity steps")?;
+    let packed = pack_velocity([1.0, -2.0, 3.0, -4.0]);
+    n += check(approx(packed[0], 0.01)
+        && approx(unpack_velocity(packed)[3], -4.0),
+        "velocity pack roundtrip")?;
+    n += check(is_invalid(VELOCITY_INVALID) && !is_invalid(0.0),
+        "velocity invalid marker")?;
+    let motion = surface_velocity_from_uv(
+        [0.6, 0.5], [0.5, 0.5], [0.4, 0.5], false);
+    n += check(approx(motion[0], 0.05) && approx(motion[2], 0.05),
+        "velocity surface ndc halved")?;
+    let motion_pano = surface_velocity_from_uv(
+        [0.6, 0.5], [0.5, 0.5], [0.4, 0.5], true);
+    n += check(approx(motion_pano[0], 0.1), "velocity pano uv")?;
+    let motion_nan = surface_velocity_from_uv(
+        [f64::NAN, 0.5], [0.5, 0.5], [0.4, 0.5], false);
+    n += check(approx(motion_nan[0], 0.0), "velocity nan fallback")?;
+    let wrapped = equirect_motion_wrap(
+        [0.6, 0.0, -0.6, 0.0], CameraType::PanoEquirect,
+        1.0 / (2.0 * std::f64::consts::PI));
+    n += check(approx(wrapped[0], -0.4) && approx(wrapped[2], 0.4),
+        "velocity equirect wrap")?;
+    let times = StepTimes::init_render(10.0);
+    n += check(times.time == [9.0, 11.0, 10.0]
+        && approx(times.delta(
+            VelocityStep::Previous, VelocityStep::Current), 1.0),
+        "velocity step times")?;
+    n += check(StepTimes::init_viewport(10.0).next_step
+        == VelocityStep::Previous, "velocity viewport next alias")?;
+    let mut idx = VelocityIndex::empty();
+    idx.obj.ofs[1] = 7;
+    idx.geo.ofs[1] = 9;
+    idx.geo.len[1] = 11;
+    let swapped = swap_index_render(idx);
+    n += check(swapped.obj.ofs == [7, -1, -1]
+        && swapped.geo.ofs[0] == 9 && swapped.geo.len[0] == 11
+        && swapped.geo.len[1] == -1, "velocity swap index")?;
+    n += check(object_has_velocity(false, false, false, true) == false
+        && object_has_velocity(false, false, false, false),
+        "velocity object gate")?;
+    n += check(needs_velocity_entry(false, false, true)
+        && !needs_velocity_entry(false, false, false),
+        "velocity entry gate")?;
+    n += check(is_velocity_type(VelocityObjectKind::Mesh)
+        && !is_velocity_type(VelocityObjectKind::Other),
+        "velocity object kinds")?;
+    n += check(camera_has_motion(true, true, false)
+        && !camera_has_motion(false, true, false)
+        && camera_has_motion(false, true, true),
+        "velocity camera motion")?;
+    n += check(camera_changed_projection(
+        CameraType::Perspective, CameraType::Ortho),
+        "velocity projection change")?;
+    n += check(VelocityGeometryIndex::deform_gate(true, 10, 10, 10)
+        && !VelocityGeometryIndex::deform_gate(true, 9, 10, 10)
+        && !VelocityGeometryIndex::deform_gate(false, 10, 10, 10), "velocity deform gate")?;
+    n += check(geometry_buffer_len(3) == 16
+        && geometry_buffer_len(100) == 100
+        && geometry_fits(100, 1600).is_ok()
+        && geometry_fits(101, 1600).is_err(), "velocity geo buffer")?;
+    n += check(vertex_copy_groups(129) == 3, "velocity copy groups")?;
+
+    // ---- sampling / TAA counts ----
+    n += check(web_sample_count(6, 0) == 1
+        && web_sample_count(6, 2) == 19
+        && web_ring_count(6, 19) == 2
+        && web_ring_count(6, 20) == 3, "sampling web pattern")?;
+    let counts = sample_counts(film, true, 1, false, 1, false)?;
+    n += check(counts.sample_count == 64
+        && counts.dof_sample_count == 1, "sampling render 64")?;
+    let counts_mb = sample_counts(film, true, 1, true, 2, false)?;
+    n += check(counts_mb.sample_count == 64
+        && counts_mb.motion_blur_steps == 2, "sampling motion steps")?;
+    let counts_dof = sample_counts(film, true, 1, false, 1, true)?;
+    // ring for 64: web(6,4)=61, web(6,5)=91 => ring5, count 91
+    n += check(counts_dof.dof_ring_count == 5
+        && counts_dof.dof_sample_count == 91
+        && counts_dof.sample_count == 91, "sampling dof web roundup")?;
+    let mut fview = film;
+    fview.is_viewport = true;
+    fview.taa_samples = 0;
+    let counts_inf = sample_counts(fview, false, 1, false, 1, true)?;
+    n += check(counts_inf.dof_ring_count == 6, "sampling infinite dof")?;
+    n += check(interactive_mode(2, true)
+        && !interactive_mode(3, true)
+        && !interactive_mode(0, false), "sampling interactive")?;
+    n += check(finished(64, 64) && !finished(63, 64)
+        && finished_viewport(64, 64, false)
+        && !finished_viewport(64, 64, true), "sampling finished")?;
+    n += check(do_render_sync(0, 64, 2)? && do_render_sync(32, 64, 2)?
+        && !do_render_sync(16, 64, 2)?, "sampling render sync")?;
+    let disk = sample_disk([0.25, 0.0]);
+    n += check(approx(disk[0], 0.5) && approx(disk[1], 0.0),
+        "sampling disk")?;
+    let spiral = sample_spiral([0.0, 0.0]);
+    n += check(approx(spiral[0], 0.0) && approx(spiral[1], 0.0),
+        "sampling spiral origin")?;
+    n += check(approx(sample_hemisphere([1.0, 0.0])[2], 1.0)
+        && approx(sample_sphere([0.0, 0.0])[2], -1.0)
+        && approx(sample_ball([1.0, 0.0, 1.0])[2], 1.0),
+        "sampling sphere family")?;
+    let (radius, theta) = dof_disk_sample(1, 2, 19);
+    n += check(approx(radius, 0.0) && approx(theta, 2.0 * std::f64::consts::PI),
+        "sampling dof disk center")?;
+    n += check(dof_disk_sample(5, 0, 1) == (0.0, 0.0),
+        "sampling dof disk no ring")?;
+    let cdf = cdf_from_values(&[1.0, 1.0, 1.0])?;
+    n += check(cdf == vec![0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0],
+        "sampling cdf")?;
+    let inv = cdf_invert(&cdf, 3)?;
+    n += check(inv[0] > 0.0 && inv[1] > inv[0] && inv[2] < 1.0,
+        "sampling cdf invert monotone")?;
+    n += check(cdf_from_values(&[0.0, 0.0]).is_err(),
+        "sampling cdf zero loud")?;
+    n += check(clamp_value_load(0.0, 99.0) == 99.0
+        && clamp_value_load(2.0, 99.0) == 2.0, "sampling clamp load")?;
+    let sd = SamplingData::zeros();
+    n += check(sd.get(DIM_FILTER_U)? == 0.0
+        && sd.rng_2d(DIM_AO_U)? == [0.0, 0.0]
+        && sd.get(36).is_err(), "sampling dimensions")?;
+
+    // ---- chain plan + blocked registry ----
+    n += check(INIT_ORDER[0] == "film" && SYNC_ORDER.len() == 7,
+        "chain orders")?;
+    n += check(blocked_count() == BLOCKED_REGISTRY.len()
+        && blocked_count() == 8, "chain blocked registry")?;
+    n += check(crate::chain::execute_gpu().is_err()
+        && crate::dof::execute_gpu().is_err()
+        && crate::motion_blur::execute_gpu().is_err()
+        && crate::ambient_occlusion::execute_gpu().is_err()
+        && crate::film::execute_gpu().is_err()
+        && crate::velocity::execute_gpu().is_err(),
+        "gpu execution loud blocked")?;
+    let mut cfg = PostConfig::defaults(extent);
+    cfg.dof.enabled = true;
+    cfg.motion_blur.render_flag = true;
+    cfg.ao.render_pass_enabled = true;
+    let plan = build_plan(cfg, 0.0, false)?;
+    n += check(plan.dof_postfx && plan.motion_fx
+        && plan.motion_data.is_some() && plan.ao_render_pass
+        && plan.counts.sample_count == 64, "chain plan enabled")?;
+    let st = stages(plan);
+    n += check(st.len() == 8 && st[0] == PostStage::VelocitySync
+        && st[7] == PostStage::FilmAccumulate, "chain stages")?;
+    let plan_off = build_plan(PostConfig::defaults(extent), 0.0, false)?;
+    n += check(!plan_off.dof_postfx && !plan_off.motion_fx
+        && stages(plan_off).len() == 5, "chain plan defaults off")?;
+    let mut cfg_bad = PostConfig::defaults(extent);
+    cfg_bad.dof.aperture_fstop = 0.0;
+    n += check(build_plan(cfg_bad, 0.0, false).is_err(),
+        "chain invalid config loud")?;
+    n += check(Size::new(0, 10).is_err(), "size zero loud")?;
+
+    Ok(n)
+}

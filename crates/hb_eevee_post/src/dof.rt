@@ -1,0 +1,455 @@
+// Depth of field post surface (eevee_depth_of_field.{cc,hh},
+// eevee_depth_of_field_shared.hh, eevee_defines.hh DOF_*).
+// Two upstream methods: jittered camera accumulation
+// (reference quality, many samples) + post-fx gather/scatter
+// ("Life of a Bokeh" SIGGRAPH 2018, quality-prioritized
+// variant). This module is the CPU plan/math surface only:
+// pass order, extents, CoC derivation, bokeh polygon shape,
+// filter weights. Every GPU pass is loud BLOCKED (chain.rt).
+
+use crate::film::film_filter_weight;
+use crate::params::{
+    ceil_to_multiple, clamp_f, gpu_blocked, CameraType,
+    DofParams, PostResult, Size,
+};
+
+pub const DOF_FAST_GATHER_COC_ERROR: f64 = 0.05;
+pub const DOF_GATHER_RING_COUNT: u32 = 5;
+pub const DOF_DILATE_RING_COUNT: u32 = 3;
+pub const DOF_TILES_SIZE: u32 = 8;
+pub const DOF_BOKEH_LUT_SIZE: u32 = 32;
+pub const DOF_MAX_SLIGHT_FOCUS_RADIUS: u32 = 5;
+pub const DOF_SLIGHT_FOCUS_SAMPLE_MAX: u32 = 16;
+pub const DOF_MIP_COUNT: u32 = 4;
+pub const DOF_REDUCE_GROUP_SIZE: u32 = 8; // 1 << (4-1)
+pub const DOF_DEFAULT_GROUP_SIZE: u32 = 32;
+pub const DOF_STABILIZE_GROUP_SIZE: u32 = 16;
+pub const DOF_FILTER_GROUP_SIZE: u32 = 8;
+pub const DOF_GATHER_GROUP_SIZE: u32 = DOF_TILES_SIZE;
+pub const DOF_RESOLVE_GROUP_SIZE: u32 = DOF_TILES_SIZE * 2;
+/// scatter_coc_threshold is hard-coded 4.0 upstream (TODO
+/// upstream: make dependent on gather quality).
+pub const DOF_SCATTER_COC_THRESHOLD: f64 = 4.0;
+
+/// DepthOfFieldData uniform mirror (shared header field order).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DepthOfFieldData {
+    pub extent: Size,
+    pub texel_size: [f64; 2],
+    pub bokeh_anisotropic_scale: [f64; 2],
+    pub bokeh_anisotropic_scale_inv: [f64; 2],
+    pub gather_uv_fac: [f64; 2],
+    pub scatter_coc_threshold: f64,
+    pub scatter_color_threshold: f64,
+    pub scatter_neighbor_max_color: f64,
+    pub scatter_sprite_per_row: i32,
+    pub bokeh_blades: f64,
+    pub bokeh_rotation: f64,
+    pub coc_mul: f64,
+    pub coc_bias: f64,
+    pub coc_abs_max: f64,
+    pub camera_type: CameraType,
+    pub filter_samples_weight: [f64; 4],
+    pub filter_center_weight: f64,
+    pub scatter_max_rect: u32,
+}
+
+/// ScatterRect mirror: 4 pixels' color+CoC, half-pixel-space
+/// center offset and half extent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScatterRect {
+    pub color_and_coc: [[f64; 4]; 4],
+    pub offset: [f64; 2],
+    pub half_extent: [f64; 2],
+}
+
+/// Aperture split result (DepthOfField::sync).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ApertureSplit {
+    pub aperture: f64,
+    pub fx_radius: f64,
+    pub jitter_radius: f64,
+    pub anisotropic_scale: [f64; 2],
+    pub anisotropic_scale_inv: [f64; 2],
+}
+
+impl ApertureSplit {
+    pub fn postfx_enabled(self) -> bool {
+        self.fx_radius > 0.0
+    }
+}
+
+/// anisotropic_scale = {clamp(1/ratio,1e-5,1), clamp(ratio,
+/// 1e-5,1)}; aperture = 1/(2*fstop), *lens*1e-3 perspective,
+/// *0.04 ortho, /max(ratio,1e-5) when ratio<1. Jitter split
+/// only when do_jitter && ring_count>0 && !panoramic &&
+/// !viewport: fx=(1/sqrt(dof_samples)+overblur)*aperture,
+/// jitter=max(0,aperture-fx). fx_max_coc<=0.5 disables fx.
+pub fn aperture_split(
+    p: DofParams,
+    dof_ring_count: u64,
+    dof_sample_count: u64,
+) -> PostResult<ApertureSplit> {
+    p.validate()?;
+    let ratio = p.aperture_ratio;
+    let scale = [
+        clamp_f(1.0 / ratio, 1.0e-5, 1.0),
+        clamp_f(ratio, 1.0e-5, 1.0),
+    ];
+    if !p.upstream_enabled() {
+        return Ok(ApertureSplit {
+            aperture: 0.0,
+            fx_radius: 0.0,
+            jitter_radius: 0.0,
+            anisotropic_scale: scale,
+            anisotropic_scale_inv: [1.0 / scale[0], 1.0 / scale[1]],
+        });
+    }
+    let fstop = if p.aperture_fstop > 1.0e-5 {
+        p.aperture_fstop
+    } else {
+        1.0e-5
+    };
+    let mut aperture = 1.0 / (2.0 * fstop);
+    if p.camera_type == CameraType::Perspective {
+        aperture *= p.lens_mm * 1.0e-3;
+    }
+    if p.camera_type.is_ortho() {
+        aperture *= 0.04;
+    }
+    if ratio < 1.0 {
+        aperture /= if ratio > 1.0e-5 { ratio } else { 1.0e-5 };
+    }
+    let mut fx_radius = aperture;
+    let mut jitter_radius = 0.0;
+    if p.do_jitter
+        && dof_ring_count > 0
+        && !p.camera_type.is_panoramic()
+        && !p.is_viewport
+    {
+        if dof_sample_count == 0 {
+            return Err(crate::params::post_err(
+                "hb_eevee_post: dof jitter needs sample_count >= 1"));
+        }
+        let minimal_overblur =
+            1.0 / (dof_sample_count as f64).sqrt();
+        let user_overblur = p.bokeh_overblur_percent / 100.0;
+        fx_radius = (minimal_overblur + user_overblur) * aperture;
+        jitter_radius = aperture - fx_radius;
+        if jitter_radius < 0.0 {
+            jitter_radius = 0.0;
+        }
+    }
+    if p.bokeh_max_size <= 0.5 {
+        fx_radius = 0.0;
+    }
+    Ok(ApertureSplit {
+        aperture,
+        fx_radius,
+        jitter_radius,
+        anisotropic_scale: scale,
+        anisotropic_scale_inv: [1.0 / scale[0], 1.0 / scale[1]],
+    })
+}
+
+/// CoC MADD derivation (DepthOfField::render). Caller supplies
+/// projected center.x - jitter.x (winmat projection of
+/// (fx_radius,0,-focus) vs (0,0,-focus)); projection itself is
+/// camera-line surface, not duplicated here.
+/// ortho: coc_mul=delta*0.5*extent_x, coc_bias=focus*coc_mul.
+/// else:  coc_bias=-delta*0.5*extent_x, coc_mul=focus*coc_bias.
+pub fn coc_mul_bias(
+    camera_type: CameraType,
+    projected_delta_x: f64,
+    extent_x: u32,
+    focus_distance: f64,
+) -> (f64, f64) {
+    if camera_type.is_ortho() {
+        let coc_mul = projected_delta_x * 0.5 * extent_x as f64;
+        (coc_mul, focus_distance * coc_mul)
+    } else {
+        let coc_bias = -projected_delta_x * 0.5 * extent_x as f64;
+        (focus_distance * coc_bias, coc_bias)
+    }
+}
+
+/// coc_radius_from_camera_depth (shared header). depth is
+/// view-space z (negative in front); non-ortho uses 1/depth.
+/// Caller must not pass depth=0 for non-ortho (loud in
+/// coc_radius_checked).
+pub fn coc_radius_from_camera_depth(
+    coc_mul: f64,
+    coc_bias: f64,
+    camera_type: CameraType,
+    depth: f64,
+) -> f64 {
+    let d = if camera_type.is_ortho() {
+        depth
+    } else {
+        1.0 / depth
+    };
+    coc_mul * d + coc_bias
+}
+
+pub fn coc_radius_checked(
+    coc_mul: f64,
+    coc_bias: f64,
+    camera_type: CameraType,
+    depth: f64,
+) -> PostResult<f64> {
+    if !depth.is_finite() || (!camera_type.is_ortho() && depth == 0.0) {
+        return Err(crate::params::post_err(
+            "hb_eevee_post: dof depth zero/non-finite for CoC"));
+    }
+    Ok(coc_radius_from_camera_depth(
+        coc_mul, coc_bias, camera_type, depth))
+}
+
+/// coc_abs_max = min(max(|coc(-near)|, |coc(-far)|), fx_max);
+/// perspective background at infinity => max_bg = coc_bias.
+pub fn coc_abs_max(
+    coc_mul: f64,
+    coc_bias: f64,
+    camera_type: CameraType,
+    clip_near: f64,
+    clip_far: f64,
+    fx_max_coc: f64,
+) -> PostResult<f64> {
+    if !(clip_near > 0.0) || !(clip_far > clip_near) {
+        return Err(crate::params::post_err(
+            "hb_eevee_post: dof clip near/far invalid"));
+    }
+    let min_fg = coc_radius_from_camera_depth(
+        coc_mul, coc_bias, camera_type, -clip_near);
+    let mut max_bg = coc_radius_from_camera_depth(
+        coc_mul, coc_bias, camera_type, -clip_far);
+    if !camera_type.is_ortho() {
+        max_bg = coc_bias;
+    }
+    let m = if min_fg.abs() > max_bg.abs() {
+        min_fg.abs()
+    } else {
+        max_bg.abs()
+    };
+    Ok(if m < fx_max_coc { m } else { fx_max_coc })
+}
+
+/// regular_polygon_side_length = 2*sin(pi/sides).
+pub fn regular_polygon_side_length(sides: f64) -> f64 {
+    2.0 * (std::f64::consts::PI / sides).sin()
+}
+
+/// circle_to_polygon_radius (CryENGINE3 SIGGRAPH 2013 slide
+/// 36, via shared header). sides>=3 required by caller gate
+/// (bokeh_blades>=3); loud below that.
+pub fn circle_to_polygon_radius(
+    sides: f64,
+    theta: f64,
+) -> PostResult<f64> {
+    if !(sides >= 3.0) || !theta.is_finite() {
+        return Err(crate::params::post_err(
+            "hb_eevee_post: bokeh polygon needs blades >= 3"));
+    }
+    let pi = std::f64::consts::PI;
+    let side_angle = 2.0 * pi / sides;
+    let denom = (theta
+        - side_angle
+            * ((sides * theta + pi) / (2.0 * pi)).floor())
+    .cos();
+    Ok((side_angle * 0.5).cos() / denom)
+}
+
+/// circle_to_polygon_angle: homogeneous spacing along polygon
+/// edge; theta expected in [0,2pi].
+pub fn circle_to_polygon_angle(
+    sides: f64,
+    theta: f64,
+) -> PostResult<f64> {
+    if !(sides >= 3.0) || !theta.is_finite() {
+        return Err(crate::params::post_err(
+            "hb_eevee_post: bokeh polygon needs blades >= 3"));
+    }
+    let pi = std::f64::consts::PI;
+    let side_angle = 2.0 * pi / sides;
+    let halfside_angle = side_angle * 0.5;
+    let side = (theta / side_angle).floor();
+    let adjacent = circle_to_polygon_radius(sides, 0.0)?;
+    let local_theta = theta - side * side_angle;
+    let ratio = (local_theta - halfside_angle) / halfside_angle;
+    let halfside_len = regular_polygon_side_length(sides) * 0.5;
+    let opposite = ratio * halfside_len;
+    let final_local_theta = (opposite / adjacent).atan();
+    Ok(side * side_angle + final_local_theta)
+}
+
+/// Jitter disk sample -> view-space sample xy
+/// (DepthOfField::jitter_apply, before winmat skew):
+/// polygon remap when blades>=3, radius*=jitter_radius,
+/// theta+=rotation, xy=radius*(cos,sin)*anisotropic_scale.
+/// Ortho caller multiplies sample by focus_distance after
+/// projection (upstream order preserved in jitter_apply_plan).
+pub fn jitter_sample_xy(
+    mut radius: f64,
+    mut theta: f64,
+    blades: f64,
+    jitter_radius: f64,
+    rotation: f64,
+    anisotropic_scale: [f64; 2],
+) -> PostResult<[f64; 2]> {
+    if blades >= 3.0 {
+        theta = circle_to_polygon_angle(blades, theta)?;
+        radius *= circle_to_polygon_radius(blades, theta)?;
+    }
+    radius *= jitter_radius;
+    theta += rotation;
+    Ok([
+        radius * theta.cos() * anisotropic_scale[0],
+        radius * theta.sin() * anisotropic_scale[1],
+    ])
+}
+
+/// Bokeh LUT needed iff anisotropy or blades != 0
+/// (bokeh_lut_pass_sync early-out).
+pub fn use_bokeh_lut(
+    anisotropic_scale: [f64; 2],
+    blades: f64,
+) -> bool {
+    !(anisotropic_scale[0] == 1.0
+        && anisotropic_scale[1] == 1.0
+        && blades == 0.0)
+}
+
+/// Extent plan: half/quarter/tile/reduce sizes from render
+/// extent (sync + render). reduce = ceil_to_multiple(half,8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DofExtents {
+    pub half: Size,
+    pub quarter: Size,
+    pub tile: Size,
+    pub reduce: Size,
+    pub scatter_max_rect: u32,
+}
+
+pub fn dof_extents(render_extent: Size) -> PostResult<DofExtents> {
+    let _ = Size::new(render_extent.width, render_extent.height)?;
+    let half = render_extent.half_ceil();
+    let reduce = Size {
+        width: ceil_to_multiple(half.width, DOF_REDUCE_GROUP_SIZE),
+        height: ceil_to_multiple(half.height, DOF_REDUCE_GROUP_SIZE),
+    };
+    Ok(DofExtents {
+        half,
+        quarter: render_extent.quarter_ceil(),
+        tile: half.tiles_ceil(DOF_TILES_SIZE),
+        reduce,
+        // (reduce.x*reduce.y/4)/2, integer order upstream.
+        scatter_max_rect: (reduce.width * reduce.height / 4) / 2,
+    })
+}
+
+pub fn gather_uv_fac(reduce: Size) -> [f64; 2] {
+    [1.0 / reduce.width as f64, 1.0 / reduce.height as f64]
+}
+
+/// Stabilize spatial filter weights (update_sample_table):
+/// plus offsets, radius 1.5, film jitter halved (half res).
+/// Returns ([w_left,w_down,w_right,w_up], center).
+pub fn filter_weights(
+    film_jitter: [f64; 2],
+) -> ([f64; 4], f64) {
+    let sub = [film_jitter[0] * 0.5, film_jitter[1] * 0.5];
+    let offsets = [[-1.0, 0.0], [0.0, -1.0], [1.0, 0.0], [0.0, 1.0]];
+    let mut w = [0.0; 4];
+    let mut i = 0usize;
+    while i < 4 {
+        let dx = offsets[i][0] - sub[0];
+        let dy = offsets[i][1] - sub[1];
+        w[i] = film_filter_weight(1.5, dx * dx + dy * dy);
+        i += 1;
+    }
+    let center = film_filter_weight(
+        1.5, sub[0] * sub[0] + sub[1] * sub[1]);
+    (w, center)
+}
+
+/// Post-fx pass order (sync order; render submits in this
+/// sequence with fg/bg variants). Names are upstream pass
+/// names, for plan/ledger matching only.
+pub const DOF_PASS_ORDER: [&'static str; 12] = [
+    "BokehLut", "Setup", "Stabilize", "Downsample", "Reduce",
+    "TilesFlatten", "TilesDilate", "GatherFgBg", "FilterFgBg",
+    "ScatterFgBg", "HoleFill", "Resolve",
+];
+
+/// Dispatch sizes per pass family (group sizes from defines).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DofDispatch {
+    pub setup: Size,
+    pub stabilize: Size,
+    pub gather: Size,
+    pub filter: Size,
+    pub resolve: Size,
+    pub tiles_flatten: Size,
+    pub tiles_dilate: Size,
+}
+
+pub fn dof_dispatch(extent: Size) -> PostResult<DofDispatch> {
+    let e = dof_extents(extent)?;
+    Ok(DofDispatch {
+        setup: e.half.dispatch_ceil(DOF_DEFAULT_GROUP_SIZE),
+        stabilize: e.half.dispatch_ceil(DOF_STABILIZE_GROUP_SIZE),
+        gather: e.half.dispatch_ceil(DOF_GATHER_GROUP_SIZE),
+        filter: e.half.dispatch_ceil(DOF_FILTER_GROUP_SIZE),
+        resolve: extent.dispatch_ceil(DOF_RESOLVE_GROUP_SIZE),
+        tiles_flatten: e.tile.dispatch_ceil(DOF_TILES_SIZE),
+        tiles_dilate: e.tile.dispatch_ceil(8),
+    })
+}
+
+/// Assemble DepthOfFieldData from params + derived CoC.
+/// scatter_sprite_per_row is set by scatter pass sync upstream
+/// (not in read surface): carried as 0 = unset, not invented.
+pub fn build_data(
+    p: DofParams,
+    extent: Size,
+    split: ApertureSplit,
+    coc_mul: f64,
+    coc_bias: f64,
+    coc_abs_max_v: f64,
+    film_jitter: [f64; 2],
+) -> PostResult<DepthOfFieldData> {
+    p.validate()?;
+    let e = dof_extents(extent)?;
+    let (weights, center) = filter_weights(film_jitter);
+    Ok(DepthOfFieldData {
+        extent,
+        texel_size: [
+            1.0 / extent.width as f64,
+            1.0 / extent.height as f64,
+        ],
+        bokeh_anisotropic_scale: split.anisotropic_scale,
+        bokeh_anisotropic_scale_inv: split.anisotropic_scale_inv,
+        gather_uv_fac: gather_uv_fac(e.reduce),
+        scatter_coc_threshold: DOF_SCATTER_COC_THRESHOLD,
+        scatter_color_threshold: if p.upstream_enabled() {
+            p.bokeh_threshold
+        } else {
+            -1.0 // upstream invalid marker when disabled
+        },
+        scatter_neighbor_max_color: p.bokeh_neighbor_max,
+        scatter_sprite_per_row: 0,
+        bokeh_blades: p.aperture_blades as f64,
+        bokeh_rotation: p.aperture_rotation,
+        coc_mul,
+        coc_bias,
+        coc_abs_max: coc_abs_max_v,
+        camera_type: p.camera_type,
+        filter_samples_weight: weights,
+        filter_center_weight: center,
+        scatter_max_rect: e.scatter_max_rect,
+    })
+}
+
+pub fn execute_gpu() -> PostResult<()> {
+    Err(gpu_blocked("dof gather/scatter/resolve"))
+}
