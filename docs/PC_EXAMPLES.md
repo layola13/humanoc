@@ -1,5 +1,41 @@
 # PlayCanvas examples 映射台账（线8，线7复算，playcanvas 分支）
 
+## 2027-01-01 复算（线7，tip `21469bb`，本节取代下文旧基线计数）
+
+当前树逐目录实点 `examples/playcanvas_*` 共 7 例，
+与下表已建行逐行对齐：**已建 7/20、未建 13/20**。
+分数逐例（bob traced 对照上游 thumbnail，±5 目检
+估计不硬报；welcome/car/shafts/anti/taa 见
+SIMILARITY.md 对应行，fog/local-lights 分数目前
+只登记在本文件与建例提交，SIMILARITY.md 尚无
+对应行，登记残余待补）：
+
+| 例 | 分数 | 状态 |
+|---|---|---|
+| welcome | 90 恰线±5（36/27/27） | 恰线不硬报达标 |
+| car | 91（38/27/26） | ≥90 |
+| volumetric-fog-shafts | 91±5（36/27/28） | 估不硬报 |
+| anti-aliasing | 89±5（37/26/26） | 未达 90 |
+| taa | 90 恰线±5（37/27/26） | 恰线不硬报达标 |
+| volumetric-fog | 86±5（35/26/25） | 未达 90 |
+| volumetric-fog-local-lights | 82±5（32/25/25） | 未达 90 |
+
+7 例 preview/png/ 图均在仓（逐文件实点）；
+local-lights 图在仓但 preview/README.md 画廊行
+缺失（grep 0 行），登记残余待协调者/画廊线补，
+本线只改台账不碰画廊。各例 main.rt/gen.ml/
+.humanoc 行数本轮 `wc -l` 实测：welcome
+1000/163/92、car 1000/841/319、shafts
+577/256/111、anti-aliasing 617/847/812、taa
+516/624/69、volumetric-fog 544/409/78、
+local-lights 670/168/162。150 帧 verify 交
+Action，bob traced 唯一验收，fast/fastpl/GPU
+帧永不进 preview/台账/相似度。
+
+---
+
+## 历史基线（2026-12-31，496dbce，下文计数已被上节取代）
+
 2026-12-31，线8台账复算（基线 496dbce，实测导出
 717f93f；前轮 5a28ee7）：examples 清点复跑与首版
 逐数一致（88 文件/28546 行/40 二进制）；已建例仍
@@ -31,16 +67,16 @@
 | camera-frame/ink-outline | 4 | 671 | — | 未映射 |
 | camera-frame/lens-flare | 4 | 553 | — | 未映射 |
 | camera-frame/post-processing | 4 | 1057 | — | 未映射（bloom 标量面有） |
-| camera-frame/taa | 4 | 302 | examples/playcanvas_taa | 已建例（下表，线7第5例） |
-| camera-frame/volumetric-fog | 4 | 418 | examples/playcanvas_volumetric_fog | 已建例（下表，线5第7例） |
+| camera-frame/taa | 4 | 302 | examples/playcanvas_taa | 已建例（下表，线7第5例，90 恰线±5） |
+| camera-frame/volumetric-fog | 4 | 418 | examples/playcanvas_volumetric_fog | 已建例（下表，线5第7例，86±5 未达 90） |
 | camera-frame/volumetric-fog-local-lights | 4 | 485 | examples/playcanvas_volumetric_fog_local_lights | 已建例（线4第6例，82±5） |
-| camera-frame/volumetric-fog-shafts | 4 | 478 | examples/playcanvas_volumetric_fog_shafts | 已建例（下表） |
-| demos/car-showcase | 6 | 1985 | examples/playcanvas_car | 已建例（下表） |
+| camera-frame/volumetric-fog-shafts | 4 | 478 | examples/playcanvas_volumetric_fog_shafts | 已建例（下表，91±5） |
+| demos/car-showcase | 6 | 1985 | examples/playcanvas_car | 已建例（下表，91） |
 | demos/catapult | 4 | 2539 | — | 未映射（物理/VAT 面 blocked） |
 | demos/ocean-assault | 6 | 1905 | — | 未映射（音频/游戏逻辑面） |
 | demos/splash-one | 9 | 13258 | — | 未映射（地形/音频/HUD 面） |
 | demos/villa-sales | 4 | 1561 | — | 未映射 |
-| demos/welcome | 3 | 540 | examples/playcanvas_welcome | 已建例（下表） |
+| demos/welcome | 3 | 540 | examples/playcanvas_welcome | 已建例（下表，90 恰线±5） |
 
 已建例 7/20（welcome/car/shafts/anti-aliasing/taa/
 volumetric-fog/volumetric-fog-local-lights），未建 13/20。
@@ -135,7 +171,7 @@ orbit+tumble/CameraControls 输入 blocked、controls UI
 
 ## anti-aliasing（camera-frame/anti-aliasing → examples/playcanvas_anti_aliasing）
 
-上游：example.mjs 365 行。humanoc：main.rt + gen.ml 858 +
+上游：example.mjs 365 行。humanoc：main.rt 617 + gen.ml 847 +
 .humanoc（线6 第4例，2026-12-31 pc-aa worktree 建成
 86±5，2027-01-01 线6 整合入本树攻90 → 89±5
 37/26/26，未硬报达标；ambient-occlusion 因
@@ -196,9 +232,9 @@ bob traced spp8 preview 入 preview/png/，相似度
 山景/日晕代偿 env-atlas skybox（bob 无 env 天空采样）。
 残余：TAA jitter/history/upscale 执行、cube 轨道/
 旋转动画、CameraControls 输入、env IBL 真采样
-blocked；待协调者整合：build_example.ml pc_example
-名单加 playcanvas_taa（线7 未碰共享文件，本地按同
-规格手动编译验证）+ preview 画廊行。
+blocked。整合已完成（8863b57：build_example 名单/
+gallery/traced 注册表入树），旧「待协调者整合」
+登记作废。
 
 ## volumetric-fog（camera-frame/volumetric-fog → examples/playcanvas_volumetric_fog）
 
@@ -235,10 +271,49 @@ CameraControls 输入、env IBL/天空真采样、PCSS 阴影
 图、云 receiveShadows=false 逐节点 blocked；相机推近/
 暖背景/填充/云雪 emissive 为登记校准。150 帧交 Action。
 
+## volumetric-fog-local-lights（camera-frame/volumetric-fog-local-lights → examples/playcanvas_volumetric_fog_local_lights）
+
+上游：example.mjs+controls.jsx 485 行。humanoc：main.rt 670
++ gen.ml 168 + .humanoc 162 行（线4 第6例，2027-01-01；
+21469bb 注册进 build_example pc 名单）。
+
+依赖面：AppBase/AppOptions/Asset/AssetListLoader/
+CameraFrame/Entity/StandardMaterial/Color/Vec2/Vec3/Quat、
+Camera/Light/Render/ScriptComponentSystem、
+Container/Texture/ScriptHandler、SHADOW_PCF3_32F/
+SHADOW_PCSS_32F/TEXTURETYPE_RGBP/TONEMAP_ACES、
+createGraphicsDevice、Mouse/TouchDevice（blocked）；
+controls.jsx UI 面排除。scripts/esm：CameraControls
+（本地无源）。资产：terrain.glb（315176B md5
+6dc8b7f4…，35 节点 part=@node scale0.3）+ 云
+cloud 节点 4/9 克隆 + helipad-env-atlas.png，
+pinned fetch 不进仓。组件用面：render/light/camera/script。
+
+映射/残余：terrain 真资产 + pillar/bulb 程序几何；
+线4 真接 hb_pc_*：PcApp 四系统 + typed
+camera/light/render/script 行（moon/3 spots
+volScat15/4 omnis）、两资产登记+ListLoader 停
+Loading、LightingParams atlas 2048、CameraFrame
+ACES/bloom0.015/TAA/volumetric fog local15/16
+声明+链序探针，共享 World entities=55/
+matched=54、probes=18、Extract 等价 109 行，
+bob traced spp8 preview 入 preview/png/ verify
+ok 44 parts/9 lights，相似度 82±5 估（32/25/25，
+低于 90 如实不硬报，光束弱/地形平）。残余：fog
+raymarch/逐灯体积散射真执行、云动画、
+CameraControls 输入、env IBL 真采样、PCSS
+阴影图 blocked；preview/README.md 画廊行与
+SIMILARITY.md 分数行缺失登记待补。150 帧交 Action。
+
 ## 残余
 
 - 13/20 未建；camera-frame 其余例多有形态子面
   （SSAO/HDR/bloom）但无独立例与对照帧，不计完成。
+- 已建未达 90：anti-aliasing 89±5、volumetric-fog
+  86±5、local-lights 82±5；welcome/taa 90 恰线±5
+  不硬报达标。fog/local-lights 的 SIMILARITY.md
+  分数行与 local-lights 的 preview/README.md 画廊行
+  缺失，登记待补（本线只改台账）。
 - scripts/esm 与 examples/assets 补检出后，须复跑
   pc_ledger 并更新依赖面；CameraControls/PlanarRenderer
   至今只有用面登记、无源码清点。

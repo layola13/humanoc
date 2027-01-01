@@ -1,44 +1,45 @@
 # PlayCanvas 全量清单台账（线7复算，playcanvas 分支）
 
-## 2027-01-01 复算（线7，本节取代下文旧基线计数）
+## 2027-01-01 复算（线7，tip `21469bb`，本节取代下文旧基线计数）
 
-快照：本地 HEAD `f08d5d3`、origin/playcanvas tip
-`9a85495`，merge-base `f05cb4b`，分叉本地 14 /
-远端 13。两树用 `git archive` 导出实数（不碰工作树
-hb_pc_graphics WIP，WIP 不计数、不预支；db53089
-台账复算对远端 tip 已过期，本节为其后继复算）。
-**两树未合并，下列分口径报，禁止把两树独有项拼成
-「当前树已具备」**：真本地独有 = hb_gpu SPIR-V 消费
-门 `738ff95` + 本台账线；真远端独有 = feature
-shadow/area + particle/gsplat body + examples
-#4/#5 建例。其余 renderer/framework/post/spirv 等
-两树 crate 树逐文件一致（导出 diff 实证，仅
-hb_gpu 消费门文件与 hb_pc_graphics feature 文件
-不同），等价提交不重复计数。rebase/推送归协调者，
-本线只提交不推送。
+快照：playcanvas 分支 HEAD `21469bb`（rebase 到
+origin/playcanvas 后整合提交：9 个等价提交跳过、
+db53089 台账复算被后继取代、feature chunk WIP 与
+远端等价已入树）。前轮本地/远端分叉口径（f08d5d3
+vs 9a85495）已合并为单树，本节全部按当前 tip
+工作树实数：crate 文件/行逐 crate `find`+`wc`
+实测，模块状态逐行点下文 55 行台账表，examples
+逐目录点 `examples/playcanvas_*`。selftest 数：
+graphics 334 / spirv 213 / framework 1010 为
+`21469bb` 提交实跑登记；其余 crate 文件/行与
+前轮复算逐数相同，selftest 沿用前轮实跑数并
+标注，不冒充本轮重跑。
 
-模块状态不变：**55 = 语义抄入（子面）44 / 形态
-落地（未抄）2 / 未抄 0 / blocked 9**。未抄 0 ≠
-抄完：44 均为子面，执行 blocked 一项未因本轮
-深化出清。数字不跨类/跨线求和，不给完成率。
+模块状态不变：**55 = 语义抄入（子面）44（含
+执行 blocked 标注 2：framework/physics、
+platform/graphics）/ 形态落地（未抄）2 / 未抄
+0 / blocked 9**。逐行点表：语义 42 + 语义
+（执行 blocked）2 = 44，形态 2，blocked 9，
+合计 55。未抄 0 ≠ 抄完：44 均为子面，执行
+blocked 一项未因本轮深化出清。数字不跨类/
+跨线求和，不给完成率。
 
-crate 实数（本地 / 远端，.rt 文件 / 行 / selftest
-提交实跑数，逐 crate 报不求和）：
+crate 实数（当前 tip，.rt 文件 / 行 / selftest）：
 
-| crate | 本地 | 远端 | selftest |
-|---|---|---|---:|
-| hb_pc_core | 24 / 7329 | 同左 | 115 |
-| hb_pc_graphics | 51 / 28418 | 67 / 36549 | 本地 314 / 远端 334 |
-| hb_pc_material | 10 / 5447 | 同左 | 83 |
-| hb_pc_renderer | 13 / 6816 | 同左 | 81（51→81，CPU 执行计划层 79d1106） |
-| hb_pc_framework | 47 / 16019 | 同左 | 1010（981→1010，球-球接触/睡眠/script 生命周期 0f1d737） |
-| hb_pc_asset | 19 / 10758 | 同左 | 507 |
-| hb_pc_post | 9 / 3652 | 同左 | 113（63→113，exec-plan/uniforms/CPU 参考 c641937，executed=false） |
-| hb_pc_extras | 16 / 4853 | 同左 | 162 |
-| hb_pc_scene_ext | 16 / 6483 | 同左 | 106 |
-| hb_pc_spirv | 14 / 4331 | 12 / 3671 | 本地 153 / 远端 120（emitter 核心等价 + 本地 contract guard f08d5d3） |
+| crate | 文件 / 行 | selftest |
+|---|---|---:|
+| hb_pc_core | 24 / 7329 | 115（前轮实跑，树未变） |
+| hb_pc_graphics | 67 / 36549 | 334（21469bb 实跑） |
+| hb_pc_material | 10 / 5447 | 83（前轮实跑，树未变） |
+| hb_pc_renderer | 13 / 6816 | 81（前轮实跑，树未变） |
+| hb_pc_framework | 47 / 16019 | 1010（21469bb 实跑） |
+| hb_pc_asset | 19 / 10758 | 507（前轮实跑，树未变） |
+| hb_pc_post | 9 / 3652 | 113（前轮实跑，树未变） |
+| hb_pc_extras | 16 / 4853 | 162（前轮实跑，树未变） |
+| hb_pc_scene_ext | 16 / 6483 | 106（前轮实跑，树未变） |
+| hb_pc_spirv | 20 / 7904 | 213（21469bb 实跑；153→213 为 GLSL lowering 前端 f2a71a4） |
 
-feature chunk body：远端已清零——shadow 8/8 +
+feature chunk body：当前树已清零——shadow 8/8 +
 areaLight 2/2（GLSL/WGSL 各一份，20 条）+
 localShadow 2/1 + directionalShadow 1/1 +
 directionalPcss 1/1（7 条）+ particle 41/41
@@ -46,64 +47,73 @@ directionalPcss 1/1（7 条）+ particle 41/41
 台账未转写 0、OCaml 校验器逐字节 bad=0；上游
 WGSL 无 shadowPCSSPS loud unknown 不冒充，
 gsplat compute 源与 gsplatUser hook 非 collection
-成员 loud 登记。**本地已提交树只有
-local/directional/pcss 7 条**，shadow/area/
-particle/gsplat 在本地是未提交 WIP（与远端多为
-逐字节同），提交/rebase 前本地口径不清零。
-转写清零 ≠ 编译/执行：shader 编译仍 blocked。
+成员 loud 登记。转写清零 ≠ 编译/执行：shader
+编译仍 blocked（见下）。
 
-SPIR-V：emitter 核心两树均有（builder/validator/
-disasm，SwiftShader vkCreateShaderModule+pipeline
-返回 0，PC_SPIRV.md），本地另有 compile-face
-contract guard（f08d5d3，lower_assembled 三阶段
-GLSL/WGSL 全 blocked、ready 正路径无 frontend
-不可达、伪造 ready/executed 负探针）；hb_gpu 消费门仅本地
-（`738ff95`，spirv_consume 严格词流校验 +
-HAND_MODULES 23 手写模块 + --spirv-module 真
-vkCreateShaderModule 最小对，hb_gpu selftest
-646→717）。残余：emitter 词流尚未被消费门
-消费/比对、GLSL/WGSL→SPIR-V lowering 未做
-（compile_*_to_spirv loud blocked）、无
-spirv-val 类型检查、SPIR-V>1.0 create 被
-Vulkan 1.0 pin 挡、extension opcode>332 loud
-不支持。emitter+消费门 ≠ shader 编译出清，
-Shader.ready 仍 false。
+SPIR-V / lit lowering 进展（如实分层）：emitter
+核心（builder/validator/disasm）+ compile-face
+contract guard + **GLSL 子集→SPIR-V lowering
+最小真链已落（f2a71a4，spirv selftest
+153→213）**：glsl_lex/glsl_lower/glsl_global/
+glsl_stmt/glsl_expr 前端（常量/赋值/向量构造/
+interface in-out + builtin 输出、#define
+gl_FragColor 别名、attribute/varying、const
+全局、swizzle/index lvalue、三元/算术/比较/
+逻辑/位运算、隐式转换、标量广播、SSA 局部、
+used-only entry interface）；子集外构造 loud
+blocked 点名 construct+line（uniform/buffer/
+shared、mat/sampler/texture 类型、数组、struct、
+用户/builtin 调用、控制流、++/--、指令、
+compute）。`lower_assembled` 为 LoweredFromAssembly
+唯一构造门（provenance+hash pin）；**子集内
+ShaderCompileUnit 可 ready=true、executed=false；
+完整 lit 程序（uniform block 布局/mat4/texture+
+builtin 库/控制流）仍不可 lowering，WGSL 前端
+缺席、compute/非 main 入口仍 blocked**。
+hb_gpu SPIR-V 消费门已消费 emitter 证明模块
+（956b10a，hb_gpu selftest 717→756，emitter
+fullscreen/triangle/solid 经严格 plan + 真
+vkCreateShaderModule，SwiftShader CPU 非真 GPU）。
+**hb_pc_graphics 的 Shader.ready 仍恒 false、
+compile_blocked=true**（shader.rt 构造与失败路径
+均置 false，lowering 未接此面）；子集 unit 的
+ready 不等于 graphics Shader ready，更不等于
+lit 编译出清。残余：无 spirv-val 类型检查、
+SPIR-V>1.0 create 被 Vulkan 1.0 pin 挡、
+extension opcode>332 loud、mediump 未建模
+（f32/i32）、emitter 模块未进 pipeline draw。
 
-examples：远端已建 **5/20**（welcome/car/shafts/
-anti-aliasing/taa），本地已提交 4/20（缺
-anti-aliasing，其文件在工作树已暂存未提交，
-不计数）；合并后口径 5/20、未建 15/20。
-anti-aliasing 相似度 86±5（37/24/25）、taa
-89±5（36/27/26），**两例均未达 90，如实登记
-未完成**，不因建例/verify ok 冒充达标；150 帧
-verify 交 Action。认领行（#6/#7 等他线）以
-PC_EXAMPLES.md 为准，本节不覆盖；远端
-PC_EXAMPLES.md 残留一处冲突标记行（`>>>>>>>`
-29f0d1b）登记待协调者清理，本线不碰他线暂存。
+examples：当前树已建 **7/20**（welcome/car/
+shafts/anti-aliasing/taa/volumetric-fog/
+volumetric-fog-local-lights），未建 13/20，
+逐例分数见 PC_EXAMPLES.md：welcome 90 恰线±5、
+car 91、shafts 91±5、anti-aliasing 89±5、
+taa 90 恰线±5、volumetric-fog 86±5、
+local-lights 82±5。恰线/低于 90 均不硬报达标；
+150 帧 verify 交 Action。
 
 blocked 总表逐项出清条件（下文总表同口径，
-本轮状态更新）：shader 编译——lowering 真编译
-装配源 + 坏源负向探针 + hb_gpu 真执行，emitter/
-消费门/Mesa oracle 均不出清；GPU 执行——
-hb_pc_graphics Null 后端 BLOCKED_ITEMS 10 项，
-hb_gpu 接线定版 + 逐项真执行/负向探针；feature
-body——远端已清零，本地待 rebase 后复算入账
-（出清仅指转写面）；Ammo——CPU 子集已扩
-球-球接触/睡眠（0f1d737），island/joint/CCD/
-非球接触/trigger/Ammo wasm 仍 blocked，
+本轮状态更新）：shader 编译——完整 lit 装配源
+真 lowering + 坏源负向探针 + hb_gpu 真执行，
+子集 lowering/emitter/消费门/Mesa oracle 均不
+出清，Shader.ready 仍 false；GPU 执行——
+hb_pc_graphics Null 后端 BLOCKED_ITEMS 10 项
+（backend.rt 逐项点数），hb_gpu 接线定版 +
+逐项真执行/负向探针；feature body——转写面
+已清零（出清仅指转写面）；Ammo——CPU 子集
+球-球接触/睡眠已落，island/joint/CCD/非球
+接触/trigger/Ammo wasm 仍 blocked，
 simulation_enabled 仍 false；GPU 粒子/gsplat
 GPU·streaming·Worker/SOG——hb_gpu compute/上传
 真执行；资产 fetch/Draco/WebP/meshopt——解码面
 决策 + pinned fetch 逐例，禁代理冒充；exporters
 活遍历/canvas/zip——活接线 + 面决策；post/
 lightmapper/picker GPU——计划面已深化
-（c641937 合同注册 6 项 executed_here 全
-false，bloom/taa 无执行器 BLOCKED），真消费
-对拍才出清；DOM/XR/WebAudio/UI/net 9 模块——
-除非用户改口径；examples 未建 15/20（合并
-口径）——逐例建例 + bob traced 对照 ≥90。
-bob traced 唯一验收，fast/fastpl/GPU 帧永不进
-preview/台账/相似度。
+（executed_here 全 false），真消费对拍才出清；
+DOM/XR/WebAudio/UI/net 9 模块——除非用户改
+口径；examples 未建 13/20——逐例建例 + bob
+traced 对照 ≥90。bob traced 唯一验收，
+fast/fastpl/GPU 帧永不进 preview/台账/相似度。
 
 ---
 
@@ -285,7 +295,7 @@ extras 214/47156、framework 275/84756、platform
 | scene/materials | 16 | 6718 | 16 | 15 | 语义抄入（子面） | hb_pc_material：279 参数注册表（removed 23 loud 拒）/typed 值面/options 派生/env 解析/chunk 名计划（executed=false）+ StandardMaterialValues→bob mat() 片段 exact-or-loud + map 名落地 + bob_fragment 解析、welcome/car host 真消费（颜色舍入/emissive 校准/拒绝面 loud，67e9639）；其余参数无 typed 槽、序列化/uniform 上传未做，lit-shader 文本装配已落 hb_pc_graphics（c322086，compile_blocked=true，装配 ≠ 编译/执行），iridescence 无 bob 轴 blocked |
 | scene/particle-system | 4 | 1822 | 4 | 4 | 语义抄入（子面） | hb_pc_scene_ext particle_system.rt：emitter 选项默认全表、useCpu 决策、tex 尺寸、spawn/prewarm 计划、packers、graph 归一、CPU life step/sort keys；GPU sim/upload BLOCKED（framework CPU 粒子模拟另在 components 行） |
 | scene/renderer | 21 | 6778 | 21 | 25 | 语义抄入（子面） | hb_pc_renderer frame pass 序/layer composition/mesh-instance sort/shadow 组织/env-planar 选择；forward 执行归 bob，shadow/envAtlas 烘焙/planar RT/culler/picker blocked，fast 帧非验收 |
-| scene/shader-lib | 558 | 29948 | 572 | 16 | 语义抄入（子面） | chunk 名登记 237（双语 230/GLSL-only 2/WGSL-only 5，hb_pc_material）；body 转写（hb_pc_graphics，OCaml 校验器逐字节比对 bad=0）：scene GLSL 170/170（158 非空+12 空钩子）、scene WGSL 173/173（161 非空+12 空钩子，173/173/12/0 清零）、device header 14/14；preprocessor（#if/#define/count）+ runtime_chunks 生成安装 + lit 程序装配（litMainVS/PS 静态 include 闭包，c322086）已落文本装配面；feature local/directional/pcss 7 body 已转写（717f93f，台账 7/7/0/0，WGSL 无 shadowPCSSPS loud unknown）；残余（2027-01-01 更新）：feature 全 collection 远端已清零（shadow/area 20 + local/directional/pcss 7 + particle 82 + gsplat 51，见首节），本地已提交仅 7、其余 WIP 不计；shader 编译 blocked，装配 ≠ 编译 |
+| scene/shader-lib | 558 | 29948 | 572 | 16 | 语义抄入（子面） | chunk 名登记 237（双语 230/GLSL-only 2/WGSL-only 5，hb_pc_material）；body 转写（hb_pc_graphics，OCaml 校验器逐字节比对 bad=0）：scene GLSL 170/170（158 非空+12 空钩子）、scene WGSL 173/173（161 非空+12 空钩子，173/173/12/0 清零）、device header 14/14；preprocessor（#if/#define/count）+ runtime_chunks 生成安装 + lit 程序装配（litMainVS/PS 静态 include 闭包，c322086）已落文本装配面；feature local/directional/pcss 7 body 已转写（717f93f，台账 7/7/0/0，WGSL 无 shadowPCSSPS loud unknown）；残余（2027-01-01 tip 21469bb 更新）：feature 全 collection 当前树已清零（shadow/area 20 + local/directional/pcss 7 + particle 82 + gsplat 51，见首节）；shader 编译 blocked（GLSL 子集 lowering 已落、完整 lit/WGSL 未通，Shader.ready 仍 false），装配 ≠ 编译 |
 | scene/skybox | 3 | 536 | 3 | 3 | 语义抄入（子面） | envAtlas/skyboxIntensity/box 投影解析与源选择已落（welcome 0.25/car 2.6 两例接声明）；atlas 真采样残差（ENV_IBL_GUARD），skybox 旋转矩阵本体未做 |
 
 ## 执行 blocked 总登记（线8，2026-12-31 按 HEAD 复核）
@@ -298,16 +308,16 @@ bob traced 唯一验收。
 
 | 面 | 现状（HEAD 实据） | 出清条件 / 预期落点 |
 |---|---|---|
-| shader 编译 GLSL/WGSL→SPIR-V | BLOCKED_ITEMS 在册，Shader.ready 恒 false、compile_blocked=true；COMPILE_PATHS 实测（4446c02）：glslangValidator/glslc/spirv-val/tint/naga PATH 无，SwiftShader 只执行 SPIR-V 不编译，ANGLE 无可用导出，Mesa GLX llvmpipe 真编译 GLSL ES 3.00 且拒坏源但只作校验 oracle（`tools/pc_glsl_probe.ml`，不产 SPIR-V、extern 隔离进不了 hb_pc_graphics）；lit 文本装配已通（c322086）≠ 编译 | **SPIR-V emitter 已落两树（98fbf7e/15c0e67，120 检查，SwiftShader 加载真证）+ hb_gpu 消费门仅本地（738ff95，717 检查）；emitter 词流未被消费门消费/比对，GLSL/WGSL lowering 未做 loud blocked**；仍须真编译装配源 + 坏源负向探针 + hb_gpu 真执行才出清；或 glslang 级工具决策。WGSL→SPIR-V 无路径同此 |
+| shader 编译 GLSL/WGSL→SPIR-V | BLOCKED_ITEMS 在册，hb_pc_graphics Shader.ready 恒 false、compile_blocked=true（lowering 未接此面）；COMPILE_PATHS 实测（4446c02）：glslangValidator/glslc/spirv-val/tint/naga PATH 无，SwiftShader 只执行 SPIR-V 不编译，ANGLE 无可用导出，Mesa GLX llvmpipe 真编译 GLSL ES 3.00 且拒坏源但只作校验 oracle（`tools/pc_glsl_probe.ml`，不产 SPIR-V）；lit 文本装配已通（c322086）≠ 编译 | **进展（tip 21469bb）：SPIR-V emitter + contract guard + GLSL 子集 lowering 最小真链已落（f2a71a4，spirv 213，子集内 ShaderCompileUnit ready=true/executed=false，子集外 loud blocked 点名；SwiftShader 真加载 lowered lit-minimal 对 vkCreateShaderModule+pipeline 返回 0 + 损坏拒绝）；hb_gpu 消费门已消费 emitter 证明模块（956b10a，hb_gpu 756）**；完整 lit（uniform block/mat4/texture+builtin 库/控制流）与 WGSL lowering 仍 blocked，仍须完整装配源真编译 + 坏源负向探针 + hb_gpu 真执行才出清。WGSL→SPIR-V 无前端同此 |
 | GPU 执行（draw/buffer·纹理上传/RT framebuffer/compute/MRT/uniform·bind-group 上传/present） | hb_pc_graphics 唯一后端 Null、executed=false，BLOCKED_ITEMS 10 项（backend.rt 单一数据源）；hb_gpu Vulkan 面（geometry_upload/pipeline 等）存在但未接此面、extern 隔离 | hb_gpu 接线方案定版（协调者）+ 逐项真执行/负向探针；WebGL/WebGPU/XR bridge 除非用户重开 web 路线 |
-| feature chunk body 残余 | 远端已清零（shadow/area 20 + local/directional/pcss 7 + particle 82 + gsplat 51，逐字节 bad=0）；本地已提交仅 7，其余未提交 WIP 不计数、不预支 | 本地 rebase/提交后复算入账；转写清零 ≠ 编译/执行 |
+| feature chunk body 残余 | 当前树已清零（shadow/area 20 + local/directional/pcss 7 + particle 82 + gsplat 51，逐字节 bad=0，tip 21469bb 复算入账） | 转写面出清；转写清零 ≠ 编译/执行，编译项见上行 |
 | Ammo/Bullet 物理 | CPU 刚体步进子集已落并扩球-球接触/睡眠（f40f5cd、0f1d737）；Ammo wasm 求解器、capsule/compound/mesh 接触、joints、CCD、islands、trigger 全 blocked，simulation_enabled=false | wasm/原生求解器决策 + 真步进对拍；子集不冒充 Ammo |
 | GPU 粒子 / gsplat GPU·streaming·Worker / SOG | CPU 粒子模拟、CPU sort worker 算法进程内已落；GPU sim/upload、gsplat processor 执行、streaming、Worker、SOG 解码 blocked | hb_gpu compute/上传面 + 真执行探针 |
 | 资产抓取与解码 | handler 注册/缓存/去重 + glTF 字节级解码已落；fetch/外部 uri/data uri、Draco、WebP、meshopt、GPU 上传 blocked（ambient-occlusion 例 laboratory.glb Draco 拒载登记，禁代理冒充）；examples/assets 与 scripts/esm 稀疏检出缺席 | pinned fetch 校验不进仓的既有口径逐例落地；Draco/WebP 解码面决策；补检出后 pc_ledger 复跑 |
 | exporters 活面 / canvas / zip | 写侧纯逻辑已深化（f05cb4b）；活场景遍历、canvas 纹理、USD 模板、zip、build(实体) blocked | 活 Entity 遍历接线 + canvas/zip 面决策 |
 | post/effects·lightmapper·picker GPU 面 | CameraFrame/effects 参数+计划、lightmapper 尺寸/状态/denoise 核、picker/depth-reader 计划与生命周期已落；GPU 执行、bake、RenderPassPicker/SceneDepthReader 真读回 blocked；planar/LTC/PCF/envAtlas 真采样残差在三例登记 | hb_gpu/bob 真消费逐项对拍；计划面不冒充执行 |
 | DOM/XR/WebAudio/UI/net 等模块面 | blocked 9 模块不变：deprecated、extras/input、extras/mini-stats、framework/font、framework/i18n、framework/xr、platform/input、platform/net、platform/sound；JS script 运行时、controls.jsx/pcui UI 铁律排除 | 除非用户改口径；input 语义子面（framework/input）已抄不等于 DOM 执行 |
-| examples 未建 | 远端 5/20 已建、本地已提交 4/20，合并口径未建 15/20；anti 86±5 / taa 89±5 均未达 90；catapult 物理/VAT、ocean-assault/splash-one 音频/HUD 等面 blocked 登记 | 逐例建例 + bob traced 对照 ≥90；±5 不硬报 |
+| examples 未建 | 当前树 7/20 已建、未建 13/20（tip 21469bb）；分数 welcome 90 恰线±5 / car 91 / shafts 91±5 / anti 89±5 / taa 90 恰线±5 / fog 86±5 / local-lights 82±5，恰线与低于 90 不硬报达标；catapult 物理/VAT、ocean-assault/splash-one 音频/HUD 等面 blocked 登记 | 逐例建例 + bob traced 对照 ≥90；±5 不硬报 |
 
 ## 残余与下一步口径
 
@@ -321,12 +331,13 @@ bob traced 唯一验收。
   framework/components 各 kind 执行面（UI/音频/sprite/
   gsplat streaming，物理/粒子仅 CPU 子集）、
   platform/graphics GPU 执行接 hb_gpu、scene/shader-lib
-  feature shadow/area/particle/gsplat body + shader
-  编译（SPIR-V emitter 进行中不预支，见 blocked 总表）、
+  shader 编译（feature body 转写已清零；GLSL 子集
+  lowering 已落、完整 lit/WGSL 未通，见 blocked 总表）、
   extras/effects 其余 effect 参数面、framework/parsers
   抓取与 GPU 资源面、scene/gsplat+gsplat-unified GPU/
-  streaming、extras/gizmo 对齐、examples 合并口径
-  15/20 未建（anti/taa 已建未达 90）。
+  streaming、extras/gizmo 对齐、examples 13/20 未建
+  （anti 89±5/fog 86±5/local-lights 82±5 已建未达 90，
+  welcome/taa 90 恰线±5 不硬报）。
   platform/input、xr、sound、font/i18n、extras/input、
   mini-stats、net、deprecated 维持 blocked（9），
   除非用户改口径。
