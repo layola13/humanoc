@@ -145,9 +145,11 @@ pub unsafe fn run_inner(
     }
     // Motion attachments 27/28 (loc5 main+mirror) +
     // 29 motion-blur out + 30 hiz-march out +
-    // 31 denoise out + 32 resolved reflection.
+    // 31 denoise out + 32 resolved reflection +
+    // 33 velocity prepass (drawn before GBuffer,
+    // motion-blur producer; loc5 cross-check).
     let mut i = 0;
-    while i < 6 {
+    while i < 7 {
         let img = create_image(
             device, type_flags, FORMAT_RGBA16F, sampled_color,
             VK_IMAGE_ASPECT_COLOR, WELCOME_W, WELCOME_H, 1,
@@ -157,6 +159,15 @@ pub unsafe fn run_inner(
         res.images.push(img);
         i += 1;
     }
+    // 34 velocity prepass depth.
+    let prepass_depth = create_image(
+        device, type_flags, FORMAT_D32,
+        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT,
+        VK_IMAGE_ASPECT_DEPTH, WELCOME_W, WELCOME_H, 1,
+        "welcome velocity prepass depth",
+    )
+    .map_err(outcome_string)?;
+    res.images.push(prepass_depth);
     // Bloom pyramid images (pipelines below).
     res.bloom = Some(
         BloomPyramid::new(device, type_flags).map_err(outcome_string)?,
@@ -200,29 +211,22 @@ pub unsafe fn run_inner(
 
     // Modules: 0/1 gbuffer, 2 fullscreen, 3/4 hiz, 5/6
     // combine, 7 planar, 8 env, 9..16 composite, 17 blur,
-    // 18 march, 19 denoise, 20 reflection resolve.
-    let module_words: [&[u32]; 21] = [
-        &words.gbuffer_vs[..],
-        &words.gbuffer_fs[..],
-        &words.fullscreen_vs[..],
-        &words.hiz_seed_fs[..],
-        &words.hiz_down_fs[..],
-        &words.combine_fs[..],
-        &words.combine_mirror_fs[..],
-        &words.planar_fs[..],
-        &words.env_fs[..],
-        &words.composite_fs[0][..],
-        &words.composite_fs[1][..],
-        &words.composite_fs[2][..],
-        &words.composite_fs[3][..],
-        &words.composite_fs[4][..],
-        &words.composite_fs[5][..],
-        &words.composite_fs[6][..],
-        &words.composite_fs[7][..],
-        &words.motion_blur_fs[..],
-        &words.hiz_march_fs[..],
-        &words.hiz_denoise_fs[..],
+    // 18 march, 19 denoise, 20 reflection resolve,
+    // 21/22 velocity prepass vs/fs.
+    let module_words: [&[u32]; 23] = [
+        &words.gbuffer_vs[..], &words.gbuffer_fs[..],
+        &words.fullscreen_vs[..], &words.hiz_seed_fs[..],
+        &words.hiz_down_fs[..], &words.combine_fs[..],
+        &words.combine_mirror_fs[..], &words.planar_fs[..],
+        &words.env_fs[..], &words.composite_fs[0][..],
+        &words.composite_fs[1][..], &words.composite_fs[2][..],
+        &words.composite_fs[3][..], &words.composite_fs[4][..],
+        &words.composite_fs[5][..], &words.composite_fs[6][..],
+        &words.composite_fs[7][..], &words.motion_blur_fs[..],
+        &words.hiz_march_fs[..], &words.hiz_denoise_fs[..],
         &words.reflection_resolve_fs[..],
+        &words.velocity_prepass_vs[..],
+        &words.velocity_prepass_fs[..],
     ];
     let module_names = [
         "gbuffer vs", "gbuffer fs", "fullscreen vs", "hiz seed fs",
@@ -232,10 +236,11 @@ pub unsafe fn run_inner(
         "composite bloom fs", "composite planar+bloom fs",
         "composite env+bloom fs", "composite all fs",
         "motion blur fs", "hiz march fs", "hiz denoise fs",
-        "reflection resolve fs",
+        "reflection resolve fs", "velocity prepass vs",
+        "velocity prepass fs",
     ];
     let mut i = 0usize;
-    while i < 21 {
+    while i < 23 {
         let module = create_shader_module(device, module_words[i], module_names[i])
             .map_err(outcome_string)?;
         res.modules.push(module);
@@ -324,10 +329,11 @@ pub unsafe fn run_inner(
         ]],
     )
     .map_err(outcome_string)?;
-    // Motion-blur set: 0 factorial-all main, 1 motion.
+    // Motion-blur set: 0 factorial-all main,
+    // 1 velocity prepass (image 33 producer).
     let blur_sets = create_sampler_sets(
         device, res.sampler,
-        &[vec![res.images[16].view, res.images[27].view]],
+        &[vec![res.images[16].view, res.images[33].view]],
     ).map_err(outcome_string)?;
     // March set: header/normal/hiz-mip1/combined.
     let march_sets = create_sampler_sets(device, res.sampler,
@@ -644,15 +650,21 @@ pub unsafe fn run_inner(
         WELCOME_W, WELCOME_H, 1, false, 0, &[]).map_err(outcome_string)?;
     res.pipelines.push(resolve_pipe);
 
+    // Draw 0: velocity/motion prepass (before
+    // GBuffer; setup+draw in gpu_velocity_prepass).
+    let (prepass_vs, prepass_fs) = (res.modules[21], res.modules[22]);
+    crate::gpu_velocity_prepass::setup_and_draw(
+        device, queue, family, res,
+        prepass_vs, prepass_fs, gbuffer_layout,
+        vbuf.buffer, vertex_count, scene.triangles,
+    )?;
+
     // Draw 1: GBuffer MRT (motion clear zero velocity).
-    let mut clears: Vec<f32> = vec![0.0, 0.0, 0.0, 1.0];
-    let mut i = 0;
-    while i < 4 {
-        clears.extend_from_slice(&[0.0, 0.0, 0.0, 0.0]);
-        i += 1;
-    }
-    clears.extend_from_slice(&[0.0, 0.0, 1.0, 0.0]); // motion
-    clears.extend_from_slice(&[1.0, 0.0, 0.0, 0.0]); // D32
+    // header, albedo/spec/normal/emissive, motion, D32
+    // clears: header, albedo/spec/normal/emissive, motion, D32
+    let clears: Vec<f32> = vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0];
     submit_draw(
         device, queue, family,
         &DrawPass {
@@ -737,14 +749,11 @@ pub unsafe fn run_inner(
     println!("eevee-deferred-welcome: combine draw ok");
 
     // Draw 10: mirrored-scene GBuffer MRT (floor-reflected verts).
-    let mut clears: Vec<f32> = vec![0.0, 0.0, 0.0, 1.0];
-    let mut i = 0;
-    while i < 4 {
-        clears.extend_from_slice(&[0.0, 0.0, 0.0, 0.0]);
-        i += 1;
-    }
-    clears.extend_from_slice(&[0.0, 0.0, 1.0, 0.0]); // motion
-    clears.extend_from_slice(&[1.0, 0.0, 0.0, 0.0]); // D32
+    // header, albedo/spec/normal/emissive, motion, D32
+    // clears: header, albedo/spec/normal/emissive, motion, D32
+    let clears: Vec<f32> = vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0];
     submit_draw(
         device, queue, family,
         &DrawPass {
@@ -864,7 +873,7 @@ pub unsafe fn run_inner(
     }
     println!("eevee-deferred-welcome: {}", composite::slot_status());
     // Motion-blur consumer: gather factorial all along
-    // loc5 velocity into image 29 (main untouched).
+    // velocity-prepass into image 29 (main untouched).
     submit_draw(device, queue, family, &DrawPass {
         render_pass: layer_rp, framebuffer: blur_fb,
         pipeline: blur_pipe, layout: blur_layout,
@@ -911,6 +920,7 @@ pub unsafe fn run_inner(
     let gpu_march = copy_rgba(30, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)?;
     let gpu_denoise = copy_rgba(31, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)?;
     let gpu_resolved = copy_rgba(32, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)?;
+    let gpu_prepass = copy_rgba(33, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)?;
     // Bloom bright/layer full-res + each blurred
     // pyramid level at its own size (per-level
     // contribution quantification in stats).
@@ -961,7 +971,7 @@ pub unsafe fn run_inner(
     let gpu_hiz2 = copy_hiz(2)?;
     let gpu_hiz6 = copy_hiz(6)?;
     println!(
-        "eevee-deferred-welcome: readbacks ok (gbuffer x5+motion x2, combine x2, factorial mains x8, mirror, planar/env/bloom layers + bloom levels x3, march/denoise/resolved, hiz mip2/6)"
+        "eevee-deferred-welcome: readbacks ok (velocity prepass, gbuffer x5+motion x2, combine x2, factorial mains x8, mirror, planar/env/bloom layers + bloom levels x3, march/denoise/resolved, hiz mip2/6)"
     );
 
     let report = crate::gpu_welcome_stats::stats_and_write(
@@ -972,14 +982,17 @@ pub unsafe fn run_inner(
         &gpu_bloom_bright, &gpu_bloom, &gpu_bloom_levels,
         &gpu_hiz2, &gpu_hiz6, &gpu_motion, &gpu_mirror_motion,
     )?;
+    let prepass = crate::gpu_velocity_prepass::check_velocity_prepass(
+        out_dir, &gpu_prepass, &gpu_motion,
+    ).map_err(|e| format!("{}\n{}", report, e))?;
     let blur = crate::gpu_motion_blur::check_motion_blur(
         out_dir, &gpu_mains[7], &gpu_motion, &gpu_blur,
-    ).map_err(|e| format!("{}\n{}", report, e))?;
+    ).map_err(|e| format!("{}\n{}\n{}", report, prepass, e))?;
     let march = crate::gpu_hiz_march::check_hiz_march(
         out_dir, &scene.params, &gpu_header, &gpu_normal,
         &gpu_spec, &gpu_combined, &gpu_planar, &gpu_march,
         &gpu_denoise, &gpu_resolved,
-    ).map_err(|e| format!("{}\n{}\n{}", report, blur, e))?;
-    Ok(format!("{}\n{}\n{}", report, blur, march))
+    ).map_err(|e| format!("{}\n{}\n{}\n{}", report, prepass, blur, e))?;
+    Ok(format!("{}\n{}\n{}\n{}", report, prepass, blur, march))
 }
 

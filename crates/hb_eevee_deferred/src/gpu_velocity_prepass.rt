@@ -1,0 +1,278 @@
+// Velocity/motion PREPASS (eevee branch line 7):
+// a dedicated geometry pass that runs BEFORE the
+// GBuffer MRT and exports only screen-space
+// velocity (rg = px/frame current fragCoord minus
+// previous-frame position of the same surface
+// point, b = prev depth01, a = 0 background /
+// 1 static covered / 2 object-moving covered --
+// the same contract as the GBuffer loc5 motion
+// attachment, composite::motion_pixel_prev).
+// Previous position composes prev-model aPrevPos
+// (clip yaw one frame earlier for boned parts,
+// exact repeat for static parts) with the camera
+// displaced by -PREV_CAM_SHIFT. The prepass reads
+// only aPos/aPrevPos/aObjFlag from the shared
+// 20-f32 vertex buffer (stride 80, attribute
+// subset), writes one RGBA16F + D32, and is the
+// producer the motion-blur gather now samples;
+// loc5 stays as the cross-check the prepass
+// readback must match per pixel. Own GLSL, no
+// upstream (GPL) text; bob traced sole
+// acceptance, evidence build/ only.
+
+use hb_gpu::sys::*;
+
+use hb_eevee_deferred::{composite, exec};
+
+use crate::gpu_device::*;
+use crate::gpu_shaders::{f6, v3, WelcomeParams, WELCOME_H, WELCOME_W};
+use crate::gpu_submit::{submit_draw, DrawPass};
+use crate::gpu_welcome::outcome_string;
+use crate::gpu_welcome_res::Res;
+
+/// Prepass vertex shader: current clip position
+/// plus previous-frame clip position / prev info
+/// varyings (same projection as the GBuffer VS).
+pub fn velocity_prepass_vs_src(p: &WelcomeParams) -> String {
+    format!(
+        "layout(location = 0) in vec3 aPos;\n\
+         layout(location = 6) in vec3 aPrevPos;\n\
+         layout(location = 7) in float aObjFlag;\n\
+         layout(location = 0) out vec4 vPrevClip;\n\
+         layout(location = 1) out vec2 vPrevInfo;\n\
+         void main() {{\n\
+         gl_Position = vec4(2.0 * {focal} * aPos.x / 854.0,\n\
+         -2.0 * {focal} * aPos.y / 480.0,\n\
+         aPos.z * {za} - {zb}, aPos.z);\n\
+         vPrevInfo = vec2(aPrevPos.z, aObjFlag);\n\
+         vec3 prevPos = aPrevPos + {shift};\n\
+         vPrevClip = vec4(2.0 * {focal} * prevPos.x / 854.0,\n\
+         -2.0 * {focal} * prevPos.y / 480.0,\n\
+         prevPos.z * {za} - {zb}, prevPos.z);\n\
+         }}\n",
+        za = f6(p.far / (p.far - p.near)),
+        zb = f6(p.near * p.far / (p.far - p.near)),
+        focal = f6(p.focal),
+        shift = v3(composite::PREV_CAM_SHIFT),
+    )
+}
+
+/// Prepass fragment shader: reproject the
+/// interpolated previous clip position (Vulkan
+/// NDC y is framebuffer-down, prevPx uses +ndc.y,
+/// same convention as loc5) and write velocity.
+pub fn velocity_prepass_fs_src(p: &WelcomeParams) -> String {
+    format!(
+        "layout(location = 0) in vec4 vPrevClip;\n\
+         layout(location = 1) in vec2 vPrevInfo;\n\
+         layout(location = 0) out vec4 oVelocity;\n\
+         void main() {{\n\
+         vec2 prevNdc = vPrevClip.xy / vPrevClip.w;\n\
+         vec2 prevPx = vec2((prevNdc.x * 0.5 + 0.5) * 854.0,\n\
+         (prevNdc.y * 0.5 + 0.5) * 480.0);\n\
+         float prevD01 = clamp((vPrevInfo.x + {shiftz} - {near}) / {span},\n\
+         0.0, 1.0);\n\
+         oVelocity = vec4(gl_FragCoord.xy - prevPx, prevD01,\n\
+         1.0 + vPrevInfo.y);\n\
+         }}\n",
+        near = f6(p.near),
+        span = f6(p.far - p.near),
+        shiftz = f6(composite::PREV_CAM_SHIFT[2]),
+    )
+}
+
+/// Verify the prepass export against the GBuffer
+/// loc5 motion attachment readback: same covered
+/// set (a > 0.5), same object segment (a > 1.5),
+/// per-pixel velocity agreement, background
+/// cleared to zero velocity, mean_abs alive (a
+/// dead/clear-only prepass fails covered and
+/// mean_abs gates loud). Writes the velocity
+/// evidence PPM (rg mapped to byte, build/ only).
+pub fn check_velocity_prepass(
+    out_dir: &str,
+    prepass: &Vec<[f32; 4]>,
+    loc5: &Vec<[f32; 4]>,
+) -> Result<String, String> {
+    let (w, h) = (WELCOME_W as usize, WELCOME_H as usize);
+    let npix = w * h;
+    if prepass.len() != npix || loc5.len() != npix {
+        return Err(format!(
+            "velocity prepass size {} loc5 {} != {}",
+            prepass.len(),
+            loc5.len(),
+            npix
+        ));
+    }
+    let mut covered = 0usize;
+    let mut object = 0usize;
+    let mut cov_bad = 0usize;
+    let mut bg_bad = 0usize;
+    let mut sum_abs = 0.0f32;
+    let mut max_abs = 0.0f32;
+    let mut diff_sum = 0.0f32;
+    let mut diff_max = 0.0f32;
+    let mut wrong_sum = 0.0f32;
+    let mut img: Vec<[f32; 3]> = Vec::new();
+    let mut i = 0usize;
+    while i < npix {
+        let v = prepass[i];
+        let m = loc5[i];
+        let cov = v[3] > 0.5;
+        if cov != (m[3] > 0.5) || (v[3] > 1.5) != (m[3] > 1.5) {
+            cov_bad += 1;
+        }
+        if cov {
+            covered += 1;
+            if v[3] > 1.5 {
+                object += 1;
+            }
+            let a = (v[0] * v[0] + v[1] * v[1]).sqrt();
+            sum_abs += a;
+            max_abs = max_abs.max(a);
+            let d = ((v[0] - m[0]) * (v[0] - m[0])
+                + (v[1] - m[1]) * (v[1] - m[1]))
+                .sqrt();
+            diff_sum += d;
+            diff_max = diff_max.max(d);
+            // Wrong-sign probe: negated prepass
+            // velocity must disagree with loc5 by
+            // ~2x mean_abs, proving the sign is a
+            // true export, not a magnitude field.
+            wrong_sum += ((v[0] + m[0]) * (v[0] + m[0])
+                + (v[1] + m[1]) * (v[1] + m[1]))
+                .sqrt();
+        } else if v[0] != 0.0 || v[1] != 0.0 {
+            bg_bad += 1;
+        }
+        img.push([
+            (v[0] / 16.0 + 0.5).clamp(0.0, 1.0),
+            (v[1] / 16.0 + 0.5).clamp(0.0, 1.0),
+            if v[3] > 1.5 { 1.0 } else { 0.0 },
+        ]);
+        i += 1;
+    }
+    let mean_abs = if covered > 0 {
+        sum_abs / covered as f32
+    } else {
+        0.0
+    };
+    let diff_mean = if covered > 0 {
+        diff_sum / covered as f32
+    } else {
+        0.0
+    };
+    let wrong_mean = if covered > 0 {
+        wrong_sum / covered as f32
+    } else {
+        0.0
+    };
+    let path = format!("{}/eevee-deferred-welcome-velocity-prepass.ppm", out_dir);
+    std::fs::write(
+        path.as_str(),
+        exec::ppm_bytes(&img, w, h, false).as_slice(),
+    )
+    .map_err(|_| String::from("velocity prepass ppm write failed"))?;
+    let line = format!(
+        "velocity prepass (dedicated pass before GBuffer, \
+         prev-cam shift + prev-model clip-yaw, px/frame, \
+         motion-blur producer): covered={} ({:.4}) object={} \
+         mean_abs={:.3} max_abs={:.3} vs loc5 diff_mean={:.6} \
+         diff_max={:.6} cov_bad={} bg_bad={} \
+         wrong_sign_probe_mean={:.3}; evidence {}",
+        covered,
+        covered as f32 / npix as f32,
+        object,
+        mean_abs,
+        max_abs,
+        diff_mean,
+        diff_max,
+        cov_bad,
+        bg_bad,
+        wrong_mean,
+        path
+    );
+    if covered == 0
+        || object == 0
+        || mean_abs <= 1.0
+        || cov_bad != 0
+        || bg_bad != 0
+        || diff_mean > 0.01
+        || diff_max > 0.05
+        || wrong_mean < 5.0
+    {
+        return Err(format!("velocity prepass gate: {}", line));
+    }
+    Ok(line)
+}
+
+/// Build the prepass render pass / framebuffer /
+/// pipeline (images 33 velocity + 34 depth already
+/// created by the caller, modules 21/22) and draw
+/// it -- the first geometry draw of the frame,
+/// before the GBuffer MRT. Same vertex buffer,
+/// attribute subset aPos/aPrevPos/aObjFlag,
+/// stride 80. Clear is zero velocity, a=0
+/// background. Resources land in `res` for
+/// teardown with the rest of the frame.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn setup_and_draw(
+    device: VkHandle,
+    queue: VkHandle,
+    family: u32,
+    res: &mut Res,
+    vs_module: VkHandle,
+    fs_module: VkHandle,
+    layout: VkHandle,
+    vertex_buffer: VkHandle,
+    vertex_count: u32,
+    triangles: usize,
+) -> Result<(), String> {
+    let rp = create_render_pass(
+        device,
+        &[FORMAT_RGBA16F],
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        true,
+    )
+    .map_err(outcome_string)?;
+    res.render_passes.push(rp);
+    let fb = create_framebuffer(
+        device, rp,
+        &[res.images[33].view, res.images[34].view],
+        WELCOME_W, WELCOME_H,
+    )
+    .map_err(outcome_string)?;
+    res.framebuffers.push(fb);
+    let pipe = create_pipeline(
+        device, vs_module, fs_module, layout, rp,
+        WELCOME_W, WELCOME_H, 1, true, 80,
+        &[
+            (0, VK_FORMAT_R32G32B32_SFLOAT, 0),
+            (6, VK_FORMAT_R32G32B32_SFLOAT, 64),
+            (7, FORMAT_R32F, 76),
+        ],
+    )
+    .map_err(outcome_string)?;
+    res.pipelines.push(pipe);
+    submit_draw(
+        device, queue, family,
+        &DrawPass {
+            render_pass: rp,
+            framebuffer: fb,
+            pipeline: pipe,
+            layout,
+            set: 0,
+            vertex_buffer,
+            vertex_count,
+            width: WELCOME_W,
+            height: WELCOME_H,
+            clears: vec![0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+        },
+    )
+    .map_err(outcome_string)?;
+    println!(
+        "eevee-deferred-welcome: velocity prepass draw ok tris={} verts={}",
+        triangles, vertex_count
+    );
+    Ok(())
+}

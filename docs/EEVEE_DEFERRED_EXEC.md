@@ -816,3 +816,80 @@ G>R 分离）；320×180 CPU exec 同轮绿。负向探针：
 firefly-Karis/anamorphic 同前登记。SwiftShader
 是 CPU Vulkan，真 GPU 帧率未验；帧只进
 build/，不进 preview/台账，bob traced 唯一验收。
+
+## GGX 镜面 + velocity prepass（线 7，2027-01-01 实测）
+
+空间/通道诊断先行：all 过冲 +1.8%（71.70 vs bob traced
+70.41）是抵消——顶带 all [69.6,79.1,81.9] vs bob
+[82.5,96.5,89.8] 不足、底带 [52.9,59.5,60.0] vs
+[30.0,32.0,27.3] 过亮，且 none 格底带已
+[48.5,56.2,57.6]，过亮在 combine 不在三槽。根因：
+combine 镜面是 Blinn-Phong（shininess=4+220(1-r)²，
+地板 rough 0.07→194），瓣宽远超 GGX alpha=r²=0.0049，
+ndh 0.98 处因子 ~0.17 vs GGX ~0.002，softbox 镜面
+摊满前景地板（登记残余「Blinn-Phong 代 GGX」）。
+
+本轮真接 GGX（`composite::ggx_spec_factor` 单源
+CPU/GLSL，welcome combine + mini 场景 CPU/GPU 三面
+同换）：Cook-Torrance D·G/(4·ndv)，alpha=r²
+（r clamp [0.03,1]），Smith G1 双侧；area 灯按角宽
+展宽 alpha2 += area/(π·dist2) 并乘 alpha2/alpha2_eff
+能量归一（代表点形，area=0 精确点光形），ndl/ndv≤0
+精确 0。GPL 一行不抄。单变量实测（SwiftShader 软件
+Vulkan 非真 GPU，854×480）：all 71.70→**67.57
+（-4.0%，出 ±3% 带门 loud FAILED）**，none 底带
+[48.5,56.2,57.6]→[35.6,42.7,44.8]（bob
+[30.0,32.0,27.3]），三槽 byte planar +5.83 / env
++2.58 / bloom +1.18 全 >0。供资不砍 composite gain：
+(1) WELCOME_LIGHT_SCALE 0.8→0.92（area→point 校准
+常数，Blinn 时代定标、GGX 去掉摊开的镜面能量后
+重定标）all→69.24（-1.7%）；(2) FOG_GLOW_STRENGTH
+0.006→0.015（此前被均值过冲压小，辉光落顶带/背景）
+all→**71.09 vs bob traced 70.41（+1.0%，开工
++1.8% 收敛）**，none 63.37、三槽 byte reflection
+**+5.10** / env **+2.17** / bloom **+1.02**、线性
++0.0086/+0.0010/+0.0166 双口径全 >0 未修没，
+interaction -0.000067。空间：顶带 delta
+[-12.9,-17.4,-7.8]→[-9.6,-14.0,-4.9]、底带
+[+22.9,+27.4,+32.7]→[+15.2,+20.2,+25.6] 双向收敛
+（仍抵消、如实登记），mean_rgb [70.6,71.5,68.0] vs
+bob [70.4,71.4,60.1]（B +7.9，较开工 +9.0 收窄），
+corner [56,64,67] vs [46,65,60]、nonbg12 0.526 vs
+0.912 残余不变。mini 场景 combine mean_lum
+0.1811→0.1667、max 9.22→14.10（真 GGX 亮核）、
+distinct 321→266，CPU/GPU 对拍 mean 0.1667/0.1666
+dominance 逐项等；selftest exec 尺寸 160×90→320×180
+（GGX 窄瓣 distinct 184<200 门，不降门改尺寸）。
+
+Velocity/motion prepass 真导出（此前只有 GBuffer
+loc5 附件）：新 `gpu_velocity_prepass.rt` 独立几何
+pass 在 GBuffer MRT **之前** draw（image 33
+RGBA16F + 34 D32，只读 aPos/aPrevPos/aObjFlag 属性
+子集、stride 80 同顶点缓冲），rg=px/frame
+（prev-model clip yaw + prev-cam shift 复合）、
+b=prev depth01、a=0 背景/1 静止/2 物体运动，与
+loc5 同契约；motion-blur gather 改采 prepass
+（生产者），loc5 留作逐像素对拍。实测：covered
+330521（0.8063）object 53773 mean_abs 5.923
+max_abs 10.267，**vs loc5 diff_mean/diff_max
+0.000000**、cov_bad=0 bg_bad=0、wrong-sign 探针
+11.846（符号真导出），motion-blur 消费 prepass
+cpu/gpu diff_mean 5.2e-5。证据
+`build/eevee-deferred-welcome-velocity-prepass.ppm`
+只进 build/。gpu_welcome 达行数上限，prepass
+setup+draw 拆入新模块（998 行）。
+
+selftest 61→62（GGX ndl/ndv 精确零、地板因子
+<0.01、粗瓣宽于光滑瓣、area 峰值压制/瓣形压平、
+rough0 clamp 有限）；320×180 CPU exec 同轮绿。
+负向探针：未知槽 ssao exit 1、坏 ICD exit 3
+BLOCKED 无假帧（同轮复跑见 commit）。
+
+残余（loud/简化登记）：GGX 为代表点 area 展宽非
+LTC 面积积分、clearcoat 独立瓣未做；空间抵消未消
+（顶带/主体不足、底带地板仍过亮、B 过量、corner/
+nonbg）；prepass 与 GBuffer 两遍几何（无 early-z
+复用/深度共享）、TAA/jitter 未接；外部 envAtlas
+资产、firefly-Karis/anamorphic 同前登记。
+SwiftShader 是 CPU Vulkan，真 GPU 帧率未验；帧只
+进 build/，不进 preview/台账，bob traced 唯一验收。
