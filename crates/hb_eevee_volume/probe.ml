@@ -596,14 +596,14 @@ let () =
      0.40, car 0.177/0.40, cap 0.365); cap-truncated
      geometry honestly worse, bounded below pre-fix. *)
   check "pcss half-plane oracle audit"
-    (value "pcss_audit_welcome_mae" < 0.02
-     && value "pcss_audit_welcome_max" < 0.05
+    (value "pcss_audit_welcome_mae" < 0.006
+     && value "pcss_audit_welcome_max" < 0.025
      && value "pcss_audit_welcome_jump" < 0.25
-     && value "pcss_audit_car_mae" < 0.035
-     && value "pcss_audit_car_max" < 0.10
-     && value "pcss_audit_car_jump" < 0.35
-     && value "pcss_audit_cap_max" < 0.365
-     && value "pcss_audit_cap_jump" < 0.40)
+     && value "pcss_audit_car_mae" < 0.006
+     && value "pcss_audit_car_max" < 0.025
+     && value "pcss_audit_car_jump" < 0.29
+     && value "pcss_audit_cap_max" < 0.25
+     && value "pcss_audit_cap_jump" < 0.25)
     (Printf.sprintf
        "welcome mae %.4f max %.4f jump %.4f car %.4f/%.4f/%.4f \
         cap %.4f/%.4f/%.4f"

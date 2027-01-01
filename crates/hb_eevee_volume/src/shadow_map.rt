@@ -35,8 +35,20 @@
 // at the receiver, converted to atlas texels through
 // the cone footprint 2*dist*tan_outer/RES and capped
 // at SHADOW_PENUMBRA_MAX_TEXELS -- then a disc-
-// marginal weighted PCF (taps i*r/4, i=-3..3) gives
-// contact hardening (blocker at the receiver -> r ->
+// marginal weighted PCF (taps i*r/6, i=-5..5, each
+// tap bilinear in visibility over its 2x2 texel
+// neighbourhood so tap positions are continuous --
+// floored taps quantised the car-like penumbra to a
+// 0.306 adjacent-receiver jump; bilinear weights sum
+// to 1 per tap, uniform lit/occluded stays exact,
+// texel-centre taps are the old single-texel form;
+// 7-tap floored -> 11-tap bilinear oracle: welcome
+// mae/max 0.0047/0.0218 -> 0.0027/0.0106, car
+// 0.0117/0.0665 -> 0.0015/0.0082, jump 0.167/0.306
+// -> 0.199/0.236 vs true max slopes 0.181/0.227;
+// 15-tap bilinear rejected on tap cost, 9-tap and
+// 15-tap floored measured worse) gives contact
+// hardening (blocker at the receiver -> r ->
 // 0 -> hard) and distance softening from one formula,
 // instead of the old fixed 3x3 texel blur at every
 // depth. Emitter radius <= 0 is the point-light twin:
@@ -74,16 +86,17 @@ pub const SHADOW_PENUMBRA_MAX_TEXELS: f32 = 4.0;
 /// error 0.236 welcome-like, adjacent jump 0.40).
 pub const SHADOW_BLOCKER_SEARCH_TEXELS: i32 = 4;
 /// Disc-marginal PCF weights for tap offsets
-/// i*radius/4, i = -3..3: w_i = sqrt(1-(i/4)^2), the
+/// i*radius/6, i = -5..5: w_i = sqrt(1-(i/6)^2), the
 /// emitter disc's lateral marginal profile (taps at
-/// +-radius have weight exactly 0, so -3..3 is the
+/// +-radius have weight exactly 0, so -5..5 is the
 /// full kernel). Continuous limit is the exact
 /// circular-segment visibility; the old 5x5 box PCF
 /// overestimated penumbra tails. GPU mirrors these
 /// constants (gpu_shadow + gpu_plan GLSL).
-pub const SHADOW_PCF_DISC_WEIGHTS: [f32; 7] = [
-    0.66143783, 0.86602540, 0.96824584, 1.0, 0.96824584,
-    0.86602540, 0.66143783,
+pub const SHADOW_PCF_DISC_WEIGHTS: [f32; 11] = [
+    0.55277080, 0.74535599, 0.86602540, 0.94280904,
+    0.98601330, 1.0, 0.98601330, 0.94280904, 0.86602540,
+    0.74535599, 0.55277080,
 ];
 
 /// PCSS penumbra radius in atlas texels (header
@@ -401,6 +414,51 @@ fn atlas_texel(atlas: &ShadowAtlas, li: usize, tx: f32, ty: f32) -> f32 {
         + ix]
 }
 
+/// Bilinear-visibility PCF tap at continuous texel
+/// position (tx_f, ty_f) (texel i spans [i, i+1),
+/// centre i+0.5): q = t - 0.5 puts integer q on texel
+/// centres, the four surrounding texels' lit compares
+/// blend with weights summing to exactly 1, so the
+/// tap is continuous in receiver position, exact at
+/// texel centres (old floored form) and exact on
+/// uniform lit/occluded fields. GPU mirrors this
+/// (gpu_shadow SPIR-V + gpu_plan GLSL scatter/sss).
+fn pcf_tap_lit(
+    atlas: &ShadowAtlas,
+    li: usize,
+    tx_f: f32,
+    ty_f: f32,
+    dist: f32,
+) -> f32 {
+    let qx = tx_f - 0.5;
+    let qy = ty_f - 0.5;
+    let ix = qx.floor();
+    let iy = qy.floor();
+    let fx = qx - ix;
+    let fy = qy - iy;
+    let mut lit = 0.0f32;
+    let mut j = 0i32;
+    while j <= 1 {
+        let wy = if j == 0 { 1.0 - fy } else { fy };
+        let mut i = 0i32;
+        while i <= 1 {
+            let wx = if i == 0 { 1.0 - fx } else { fx };
+            let stored = atlas_texel(
+                atlas,
+                li,
+                ix + i as f32,
+                iy + j as f32,
+            );
+            if stored + SHADOW_BIAS >= dist {
+                lit += wx * wy;
+            }
+            i += 1;
+        }
+        j += 1;
+    }
+    lit
+}
+
 /// PCSS shadow factor for froxel centre p from light
 /// li: 1 = fully lit, SHADOW_FLOOR = fully occluded.
 /// emitter_radius is the descriptor panel radius
@@ -483,33 +541,37 @@ pub fn sample_atlas(
         blocker,
         frame.tan_outer,
     );
-    // Disc-marginal weighted PCF, taps at i*radius/4
-    // (weights SHADOW_PCF_DISC_WEIGHTS, separable).
-    let step = radius * 0.25;
+    // Disc-marginal weighted PCF, taps at i*radius/6
+    // (weights SHADOW_PCF_DISC_WEIGHTS, separable),
+    // each tap bilinear in visibility (pcf_tap_lit).
+    let step = radius / 6.0;
     let mut lit_w = 0.0f32;
     let mut w_sum = 0.0f32;
-    let mut ky = -3i32;
-    while ky <= 3 {
-        let wy = SHADOW_PCF_DISC_WEIGHTS[(ky + 3) as usize];
+    let mut ky = -5i32;
+    while ky <= 5 {
+        let wy = SHADOW_PCF_DISC_WEIGHTS[(ky + 5) as usize];
         w_sum += wy;
-        let mut kx = -3i32;
-        while kx <= 3 {
-            let stored = atlas_texel(
+        let mut kx = -5i32;
+        while kx <= 5 {
+            let tap = pcf_tap_lit(
                 atlas,
                 li,
-                (cx_f + kx as f32 * step).floor(),
-                (cy_f + ky as f32 * step).floor(),
+                cx_f + kx as f32 * step,
+                cy_f + ky as f32 * step,
+                dist,
             );
-            if stored + SHADOW_BIAS >= dist {
-                lit_w += SHADOW_PCF_DISC_WEIGHTS[(kx + 3) as usize]
-                    * wy;
-            }
+            lit_w += SHADOW_PCF_DISC_WEIGHTS[(kx + 5) as usize]
+                * wy
+                * tap;
             kx += 1;
         }
         ky += 1;
     }
+    // Clamp: bilinear/disc weight sums can round a
+    // uniform-lit field a hair above 1.
     SHADOW_FLOOR
-        + (1.0 - SHADOW_FLOOR) * (lit_w / (w_sum * w_sum))
+        + (1.0 - SHADOW_FLOOR)
+            * (lit_w / (w_sum * w_sum)).min(1.0)
 }
 
 /// Analytic disc-emitter visibility oracle audit: a

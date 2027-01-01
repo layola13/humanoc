@@ -28,12 +28,16 @@ window returned exactly lit inside the true penumbra)
 radius for the descriptor emitter/panel radius
 (welcome 0.38, car 0.07; representative 2.50/2.81
 texels, cap 4) -> disc-marginal weighted PCF taps
-i*radius/4 (i=-3..3, w=sqrt(1-(i/4)^2), continuous
-receiver texel position; continuous limit is the exact
-circular-segment disc visibility -- half-plane oracle
-audit welcome mae/max/jump 0.0047/0.022/0.167 vs old
-0.0246/0.236/0.40, car 0.0117/0.067/0.306 vs
-0.0134/0.177/0.40), contact hardening + distance
+i*radius/6 (i=-5..5, w=sqrt(1-(i/6)^2), each tap
+bilinear in visibility over its 2x2 texels, weights
+sum to 1 per tap, uniform fields exact; continuous
+limit is the exact circular-segment disc visibility
+-- half-plane oracle audit welcome mae/max/jump
+0.0027/0.0106/0.199, car 0.0015/0.0082/0.236, cap
+0.0673/0.1763/0.1804 vs 7-tap floored
+0.0047/0.0218/0.167, 0.0117/0.0665/0.306,
+0.0705/0.1963/0.1669; jump vs true max slopes
+0.181/0.227), contact hardening + distance
 softening; emitter <= 0 is exactly the old 3x3 PCF
 point-light twin (inner search subset), no-blocker
 exactly lit; synthetic keeps analytic sphere),
