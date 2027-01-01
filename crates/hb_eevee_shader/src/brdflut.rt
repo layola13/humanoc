@@ -23,21 +23,44 @@
 // (Hammersley, 1024 samples/texel, deterministic:
 // same input, same bytes).
 //
-// Storage is RGBA16F (R = A, G = B, B = 0, A = 1)
-// via crate::envhdr's f16 codec, uploaded by
-// probe.ml at set 0 / binding 4 next to the
+// Storage is RGBA16F (R = A, G = B, B = Eavg,
+// A = 1) via crate::envhdr's f16 codec, uploaded
+// by probe.ml at set 0 / binding 4 next to the
 // RGBA16F envAtlas (binding 1); the fragment
 // samples texture(brdfLut, vec2(NdotV, roughness)).
 // sample_cpu below is the bilinear CPU mirror of
 // that GPU fetch (linear filtering, clamp-to-edge).
 //
+// Multi-scatter energy compensation (own semantic
+// reimplementation of the published Kulla-Conty
+// form, integrated against a constant environment
+// so it composes with split-sum): single-scatter
+// GGX loses the A+B < 1 deficit at high roughness
+// to masking/shadowing; the lost share re-enters
+// through further bounces. With directional albedo
+// E = A + B (F0 = 1) and its cosine-weighted
+// hemispherical average Eavg(roughness) baked per
+// LUT row into the B channel, the integrated
+// multi-scatter factor per channel is
+//   ms = (1 - E) * Favg^2 * Eavg
+//        / (1 - Favg * (1 - Eavg)),
+// Favg = F0 + (1 - F0) / 21 the Schlick
+// hemispherical-average fresnel. White-furnace
+// check: F0 = 1 gives Favg = 1 and ms = 1 - E, so
+// the compensated factor is exactly 1 at every
+// texel (selftest-pinned); dielectric F0 = 0.04
+// gets only the small grazing-bounce share. The
+// env factor is F0*A + B + ms in GLSL
+// (env_term_glsl) and CPU (specular_factor_ms),
+// same formula both sides.
+//
 // Residuals stay loud in the ledger (blocked #12):
-// single-scattering only -- multi-scatter energy
-// compensation (the A+B < 1 deficit at high
-// roughness is lost, not re-added), no sheen /
-// clearcoat / transmission LUTs, no Eevee pass
-// wiring. bob traced remains the sole acceptance
-// truth; frames land in build/ only.
+// compensation assumes a constant environment for
+// the multi-scatter integral (split-sum limit, no
+// directional multi-bounce), no sheen / clearcoat
+// / transmission LUTs, no Eevee pass wiring. bob
+// traced remains the sole acceptance truth; frames
+// land in build/ only.
 
 use crate::envhdr::{f16_bits_to_f32, f32_to_f16_bits};
 
@@ -48,6 +71,13 @@ pub const LUT_SAMPLES: usize = 1024;
 pub struct BrdfLut {
     // Row-major (A, B) per texel, v = roughness row.
     pub ab: Vec<[f32; 2]>,
+    // Cosine-weighted hemispherical average of
+    // E = A + B per roughness row (LUT_SIZE rows):
+    // Eavg = 2 * int_0^1 E(mu) * mu dmu over the
+    // row texels. Baked into the RGBA16F B channel
+    // (constant across the row) for the fragment's
+    // multi-scatter term.
+    pub eavg: Vec<f32>,
     // RGBA16F little-endian half bits, 8B/texel:
     // what probe.ml uploads at binding 4.
     pub rgba16f: Vec<u8>,
@@ -150,7 +180,6 @@ pub fn integrate_texel(
 
 pub fn bake_brdf_lut() -> BrdfLut {
     let mut ab: Vec<[f32; 2]> = Vec::new();
-    let mut rgba16f: Vec<u8> = Vec::new();
     let mut max_a_plus_b = 0.0f32;
     let mut min_a = f32::MAX;
     let mut min_b = f32::MAX;
@@ -170,7 +199,27 @@ pub fn bake_brdf_lut() -> BrdfLut {
                 min_b = texel[1];
             }
             ab.push(texel);
-            for value in [texel[0], texel[1], 0.0, 1.0] {
+        }
+    }
+    // Eavg per roughness row from the integrated
+    // texels themselves (no second integration, no
+    // transcribed table): midpoint rule over mu
+    // texel centres, weight 2*mu/LUT_SIZE.
+    let mut eavg: Vec<f32> = Vec::new();
+    for y in 0..LUT_SIZE {
+        let mut acc = 0.0f32;
+        for x in 0..LUT_SIZE {
+            let mu = (x as f32 + 0.5) / LUT_SIZE as f32;
+            let texel = ab[y * LUT_SIZE + x];
+            acc += (texel[0] + texel[1]) * mu;
+        }
+        eavg.push(2.0 * acc / LUT_SIZE as f32);
+    }
+    let mut rgba16f: Vec<u8> = Vec::new();
+    for y in 0..LUT_SIZE {
+        for x in 0..LUT_SIZE {
+            let texel = ab[y * LUT_SIZE + x];
+            for value in [texel[0], texel[1], eavg[y], 1.0] {
                 let half = f32_to_f16_bits(value);
                 rgba16f.push((half & 0xff) as u8);
                 rgba16f.push((half >> 8) as u8);
@@ -179,6 +228,7 @@ pub fn bake_brdf_lut() -> BrdfLut {
     }
     BrdfLut {
         ab,
+        eavg,
         rgba16f,
         max_a_plus_b,
         min_a,
@@ -232,6 +282,87 @@ pub fn specular_factor(
         f0[1] * ab[0] + ab[1],
         f0[2] * ab[0] + ab[1],
     ]
+}
+
+// CPU mirror of the fragment's brdfABE.z fetch:
+// Eavg depends on roughness only, linear over row
+// centres, clamp-to-edge (the B channel is constant
+// across each row, so the 2D bilinear fetch reduces
+// to this 1D interpolation).
+pub fn sample_eavg_cpu(lut: &BrdfLut, roughness: f32) -> f32 {
+    let fy = clamp01(roughness) * LUT_SIZE as f32 - 0.5;
+    let y0 = floor_i32(fy);
+    let ty = fy - y0 as f32;
+    let at = |y: i32| -> f32 {
+        lut.eavg[clamp_i32(y, 0, LUT_SIZE as i32 - 1) as usize]
+    };
+    at(y0) * (1.0 - ty) + at(y0 + 1) * ty
+}
+
+// Multi-scatter compensated factor F0*A + B + ms
+// per channel (Kulla-Conty integrated form in the
+// module header). E and Eavg clamp to [0, 1] so
+// importance-sampling noise above 1 never invents
+// a negative deficit; a zero Eavg (no average
+// albedo to bounce) adds exactly nothing.
+pub fn specular_factor_ms(
+    f0: [f32; 3],
+    ab: [f32; 2],
+    eavg: f32,
+) -> [f32; 3] {
+    let e = clamp01(ab[0] + ab[1]);
+    let ea = clamp01(eavg);
+    let mut out = specular_factor(f0, ab);
+    if ea <= 0.0 {
+        return out;
+    }
+    for k in 0..3 {
+        let favg = f0[k] + (1.0 - f0[k]) / 21.0;
+        let denom = (1.0 - favg * (1.0 - ea)).max(0.001);
+        out[k] += (1.0 - e) * favg * favg * ea / denom;
+    }
+    out
+}
+
+// GLSL env term for crate::channels' prelude:
+// octahedral envAtlas sample (roughness lod) times
+// envIntensity times the compensated factor above,
+// same formula as specular_factor_ms. Requires n,
+// v, roughness, channelF0, envIntensity and the
+// envAtlas/brdfLut samplers in scope; defines
+// envTerm (vec3).
+pub fn env_term_glsl() -> String {
+    String::from(
+        "    vec3 envDir = reflect(-v, n);\n\
+         \x20   float envDenom = abs(envDir.x) + \
+         abs(envDir.y) + abs(envDir.z);\n\
+         \x20   vec2 envP = envDir.xy / \
+         max(envDenom, 0.001);\n\
+         \x20   vec2 envFold = (vec2(1.0) - \
+         abs(envP.yx)) * sign(envP + vec2(0.0001));\n\
+         \x20   float envFoldF = 1.0 - \
+         step(0.0, envDir.z);\n\
+         \x20   envP = mix(envP, envFold, envFoldF);\n\
+         \x20   vec2 envUv = envP * 0.5 + 0.5;\n\
+         \x20   vec3 envSample = textureLod(envAtlas, \
+         envUv, clamp(roughness, 0.0, 1.0) * 4.0).rgb;\n\
+         \x20   vec3 brdfABE = texture(brdfLut, \
+         vec2(clamp(dot(n, v), 0.0, 1.0), \
+         clamp(roughness, 0.0, 1.0))).rgb;\n\
+         \x20   float brdfE = clamp(brdfABE.x + \
+         brdfABE.y, 0.0, 1.0);\n\
+         \x20   float brdfEavg = clamp(brdfABE.z, \
+         0.0, 1.0);\n\
+         \x20   vec3 brdfFavg = channelF0 + \
+         (vec3(1.0) - channelF0) * 0.047619;\n\
+         \x20   vec3 brdfMs = vec3(1.0 - brdfE) * \
+         brdfFavg * brdfFavg * brdfEavg / \
+         max(vec3(1.0) - brdfFavg * (1.0 - brdfEavg), \
+         vec3(0.001));\n\
+         \x20   vec3 envTerm = envSample * \
+         envIntensity * (channelF0 * brdfABE.x + \
+         vec3(brdfABE.y) + brdfMs);\n",
+    )
 }
 
 fn floor_i32(x: f32) -> i32 {
@@ -299,12 +430,11 @@ pub fn selftest() -> Result<usize, &'static str> {
     }
     n += 1;
 
-    // Roughness energy loss (single scatter, no
-    // multi-scatter compensation): head-on A + B
-    // falls with roughness, well below the old
-    // ad-hoc (1 - 0.5 * roughness) attenuation at
-    // roughness 1 (0.5) -- the deficit is the
-    // registered blocked multi-scatter term.
+    // Roughness energy loss (single scatter):
+    // head-on A + B falls with roughness, well below
+    // the old ad-hoc (1 - 0.5 * roughness)
+    // attenuation at roughness 1 (0.5) -- the
+    // deficit the multi-scatter term below re-adds.
     let total = |r: f32| {
         let ab = sample_cpu(&lut, 1.0, r);
         ab[0] + ab[1]
@@ -318,8 +448,8 @@ pub fn selftest() -> Result<usize, &'static str> {
     n += 1;
 
     // Stored RGBA16F decodes back to the integrated
-    // texels (f16 quantisation only), B channel 0,
-    // A channel 1.
+    // texels (f16 quantisation only), B channel the
+    // row Eavg, A channel 1.
     for (x, y) in [(0usize, 0usize), (63, 0), (32, 32), (63, 63)]
     {
         let at = (y * LUT_SIZE + x) * 8;
@@ -330,7 +460,11 @@ pub fn selftest() -> Result<usize, &'static str> {
         let want = lut.ab[y * LUT_SIZE + x];
         if !near(f16_bits_to_f32(half(0)), want[0], 0.001)
             || !near(f16_bits_to_f32(half(1)), want[1], 0.001)
-            || f16_bits_to_f32(half(2)) != 0.0
+            || !near(
+                f16_bits_to_f32(half(2)),
+                lut.eavg[y],
+                0.001,
+            )
             || f16_bits_to_f32(half(3)) != 1.0
         {
             return Err("brdf lut f16 stored");
@@ -368,6 +502,76 @@ pub fn selftest() -> Result<usize, &'static str> {
         != sample_cpu(&lut, 0.0, 1.0)
     {
         return Err("brdf sample clamp");
+    }
+    n += 1;
+
+    // Multi-scatter: Eavg is a true average albedo
+    // (in (0, 1], falling with roughness), and the
+    // white furnace closes -- at F0 = 1 the
+    // compensated factor is 1 at sampled texels
+    // across the table, including roughness 1 where
+    // single scatter keeps under 0.45 head-on.
+    if lut.eavg.len() != LUT_SIZE
+        || !(lut.eavg[0] > 0.9 && lut.eavg[0] <= 1.01)
+        || !(lut.eavg[LUT_SIZE - 1] > 0.1
+            && lut.eavg[LUT_SIZE - 1] < lut.eavg[0] - 0.2)
+    {
+        return Err("brdf eavg range");
+    }
+    for (ndv, r) in
+        [(1.0f32, 0.0f32), (1.0, 0.5), (1.0, 1.0),
+         (0.5, 1.0), (0.1, 0.8), (0.02, 0.07)]
+    {
+        let ab = sample_cpu(&lut, ndv, r);
+        let ea = sample_eavg_cpu(&lut, r);
+        let f = specular_factor_ms([1.0, 1.0, 1.0], ab, ea);
+        if !near(f[0], 1.0, 0.02) {
+            return Err("brdf white furnace");
+        }
+    }
+    n += 1;
+
+    // Dielectric share stays small and ordered:
+    // rough head-on ms lifts F0 = 0.04 above single
+    // scatter but far below the metal furnace value;
+    // smooth head-on (E ~= 1, no deficit) adds ~0;
+    // zero Eavg adds exactly nothing (no invented
+    // bounce energy).
+    let rough_ab = sample_cpu(&lut, 1.0, 1.0);
+    let rough_ea = sample_eavg_cpu(&lut, 1.0);
+    let diel_ss =
+        specular_factor([0.04, 0.04, 0.04], rough_ab)[0];
+    let diel_ms = specular_factor_ms(
+        [0.04, 0.04, 0.04],
+        rough_ab,
+        rough_ea,
+    )[0];
+    if !(diel_ms > diel_ss && diel_ms < diel_ss + 0.02) {
+        return Err("brdf dielectric ms share");
+    }
+    let head_ms = specular_factor_ms(
+        [1.0, 1.0, 1.0],
+        head,
+        sample_eavg_cpu(&lut, 0.0),
+    )[0];
+    if !near(head_ms, head[0] + head[1], 0.02) {
+        return Err("brdf smooth ms near zero");
+    }
+    if specular_factor_ms([1.0, 1.0, 1.0], rough_ab, 0.0)
+        != specular_factor([1.0, 1.0, 1.0], rough_ab)
+    {
+        return Err("brdf zero eavg no-op");
+    }
+    // GLSL mirror carries the same term (the strict
+    // gate + SwiftShader draw in probe.ml prove it
+    // lowers and samples; a dropped ms term trips
+    // this pin first).
+    let glsl = env_term_glsl();
+    if !glsl.contains("brdfMs")
+        || !glsl.contains("brdfABE.z")
+        || !glsl.contains("0.047619")
+    {
+        return Err("brdf ms glsl pin");
     }
     n += 1;
 

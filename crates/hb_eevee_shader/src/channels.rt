@@ -34,12 +34,13 @@
 // decode, generated planar/shadow textures -- NOT a
 // planar pass / shadow atlas; binding-1 upload is
 // crate::envbake's scene bake), pcf_cpu mirroring
-// the GLSL taps. Residuals loud in the ledger:
-// Extract-geometry env bake, multi-scatter energy
-// compensation (BRDF LUT single-scatter), planar
-// pass, shadow atlas/tilemap/VSM, Eevee pass wiring
-// blocked; SwiftShader (software Vulkan), build/
-// only, bob traced sole acceptance truth.
+// the GLSL taps. The env factor is the BRDF LUT's
+// multi-scatter compensated F0*A + B + ms
+// (crate::brdflut). Residuals loud in the ledger:
+// Extract-geometry env bake, planar pass, shadow
+// atlas/tilemap/VSM, Eevee pass wiring blocked;
+// SwiftShader (software Vulkan), build/ only, bob
+// traced sole acceptance truth.
 
 use crate::variant::{
     FEATURE_ENV_ATLAS, FEATURE_PLANAR, FEATURE_SHADOW_PCF,
@@ -156,28 +157,11 @@ pub fn prelude_glsl(features: u32, albedo: &str) -> String {
          (vec3(1.0) - channelF0) * channelFres;\n",
     );
     if features & FEATURE_ENV_ATLAS != 0 {
-        // Octahedral encode of the reflection dir
-        // (mirror of octa_encode below), roughness lod.
+        // Octahedral env sample x compensated
+        // split-sum factor: single source in
+        // crate::brdflut (GLSL + CPU same formula).
         s.push_str(
-            "    vec3 envDir = reflect(-v, n);\n\
-             \x20   float envDenom = abs(envDir.x) + \
-             abs(envDir.y) + abs(envDir.z);\n\
-             \x20   vec2 envP = envDir.xy / \
-             max(envDenom, 0.001);\n\
-             \x20   vec2 envFold = (vec2(1.0) - \
-             abs(envP.yx)) * sign(envP + vec2(0.0001));\n\
-             \x20   float envFoldF = 1.0 - \
-             step(0.0, envDir.z);\n\
-             \x20   envP = mix(envP, envFold, envFoldF);\n\
-             \x20   vec2 envUv = envP * 0.5 + 0.5;\n\
-             \x20   vec3 envSample = textureLod(envAtlas, \
-             envUv, clamp(roughness, 0.0, 1.0) * 4.0).rgb;\n\
-             \x20   vec2 brdfAB = texture(brdfLut, \
-             vec2(clamp(dot(n, v), 0.0, 1.0), \
-             clamp(roughness, 0.0, 1.0))).rg;\n\
-             \x20   vec3 envTerm = envSample * \
-             envIntensity * (channelF0 * brdfAB.x + \
-             vec3(brdfAB.y));\n",
+            crate::brdflut::env_term_glsl().as_str(),
         );
     }
     if features & FEATURE_PLANAR != 0 {
@@ -529,17 +513,20 @@ fn sample_rgba(
 
 // CPU mirrors of the reflection terms (prelude_glsl
 // arithmetic at bound values): env is split-sum
-// (prefiltered sample x (F0*A + B) from the BRDF
-// LUT), planar keeps Schlick fresnel x roughness
+// (prefiltered sample x multi-scatter compensated
+// F0*A + B + ms from the BRDF LUT), planar keeps
+// Schlick fresnel x roughness
 // attenuation (sharp mirror image, not prefiltered);
 // together they partition, never sum full strength.
 pub fn env_term_cpu(
     sample: [f32; 3],
     f0: [f32; 3],
     brdf_ab: [f32; 2],
+    brdf_eavg: f32,
 ) -> [f32; 3] {
-    let factor =
-        crate::brdflut::specular_factor(f0, brdf_ab);
+    let factor = crate::brdflut::specular_factor_ms(
+        f0, brdf_ab, brdf_eavg,
+    );
     [
         sample[0] * ENV_INTENSITY * factor[0],
         sample[1] * ENV_INTENSITY * factor[1],
@@ -566,10 +553,13 @@ pub fn reflect_both_cpu(
     planar_sample: [f32; 3],
     f0: [f32; 3],
     brdf_ab: [f32; 2],
+    brdf_eavg: f32,
     fresnel: [f32; 3],
     roughness: f32,
 ) -> [f32; 3] {
-    let env = env_term_cpu(env_sample, f0, brdf_ab);
+    let env = env_term_cpu(
+        env_sample, f0, brdf_ab, brdf_eavg,
+    );
     let planar =
         planar_term_cpu(planar_sample, fresnel, roughness);
     let keep = 1.0 - PLANAR_ENV_SHARE;
@@ -835,7 +825,8 @@ pub fn selftest() -> Result<usize, &'static str> {
     for needle in [
         "textureLod(envAtlas",
         "texture(brdfLut",
-        "channelF0 * brdfAB.x",
+        "channelF0 * brdfABE.x",
+        "brdfMs",
         "texture(planarReflection",
         "texture(shadowMap",
         "shadowSum / 9.0",
@@ -854,9 +845,10 @@ pub fn selftest() -> Result<usize, &'static str> {
 
     // Overshoot convergence: planar/env share one
     // intensity scale, env weighted by the split-sum
-    // BRDF factor F0*A + B (not the old ad-hoc
+    // BRDF factor F0*A + B + ms (not the old ad-hoc
     // Schlick x (1 - 0.5r): at F0 = 0.04, A = 0.9,
-    // B = 0.01 the factor is 0.046, far below a
+    // B = 0.01, Eavg = 0.85 the factor is
+    // 0.046 + ms 0.000569, far below a
     // fresnel 0.2 term), the combined term
     // partitions (strictly below the full sum, above
     // either alone), and the GLSL prelude carries
@@ -864,13 +856,14 @@ pub fn selftest() -> Result<usize, &'static str> {
     let fres = [0.2, 0.2, 0.2];
     let f0 = [0.04, 0.04, 0.04];
     let ab = [0.9, 0.01];
-    let env_t = env_term_cpu([0.4, 0.5, 0.6], f0, ab);
+    let env_t =
+        env_term_cpu([0.4, 0.5, 0.6], f0, ab, 0.85);
     let pla_t =
         planar_term_cpu([0.4, 0.5, 0.6], fres, 0.07);
     if PLANAR_STRENGTH != ENV_INTENSITY
         || !near(
             env_t[0],
-            0.4 * ENV_INTENSITY * (0.04 * 0.9 + 0.01),
+            0.4 * ENV_INTENSITY * 0.0465694,
             0.000001,
         )
         || !(env_t[0] < pla_t[0])
@@ -882,6 +875,7 @@ pub fn selftest() -> Result<usize, &'static str> {
         [0.4, 0.5, 0.6],
         f0,
         ab,
+        0.85,
         fres,
         0.07,
     );

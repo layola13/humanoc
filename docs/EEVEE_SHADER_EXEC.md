@@ -168,3 +168,50 @@ sheen/clearcoat/transmission LUT、Extract
 几何 probe 烘焙、planar pass、shadow
 atlas/tilemap/VSM、bloom RGBA8/no-HDR；
 bob traced 唯一验收。
+
+## multi-scatter compensation + 专家求助文档（2027-01-01，blocked #12 再出清一项）
+
+语义面（与执行面分开，语义抄入仍 0、未抄 0 ≠
+抄完）：`brdflut` 补 Kulla-Conty 多重散射能量
+补偿自有重实现（公开公式、非上游 body/LUT 数据）：
+Eavg(roughness)=2∫E(μ)μdμ 自 LUT 行 texel 导出、
+打包进 RGBA16F B 通道（原 0），env 因子
+F0*A+B → F0*A+B+ms，
+ms=(1-E)*Favg^2*Eavg/(1-Favg(1-Eavg))，
+Favg=F0+(1-F0)/21；GLSL 单源 `env_term_glsl`
+（channels 预lude 改调用，守 1000 行）与 CPU
+`specular_factor_ms` 同式，channels CPU 镜像
+签名带 eavg。
+
+执行面（SwiftShader 软件 Vulkan 非真显卡，
+854×480，帧只落 `build/`）：eavg_r0 1.0000、
+eavg_r1 0.3843、rough1 单散射 A+B 0.3164、
+白炉补偿 furnace_rough1 1.0000（自测六点
+ndv/r 网格 ±0.02、介电份额 <0.02、零 Eavg
+exact no-op、GLSL pin）；env/all words
+2343/3826 → 2551/4034（+208，严格门 sampler
+binding/used 不变）；五带 lum
+17.5/26.2/26.7/16.2/28.5 逐数不变——通道场景
+低粗糙介电 ms 量级 <0.1 lum 舍入，如实登记，
+执行证据为 words/严格门/白炉自测非画面增亮。
+负向探针 `HB_ENV_MAX_LOD=0` env 26.0/delta
++8.5 复现 mip 证伪臂；selftest 84→86，
+probe+bloom_probe 双 exit 0、bloom 数字不变
+（halo_gain 5.08/255、core_px 10774）。
+残余 blocked #12：常数环境积分极限（无方向性
+多 bounce）、sheen/clearcoat/transmission LUT、
+Extract 几何 probe 烘焙、planar pass、shadow
+atlas/tilemap/VSM、bloom RGBA8/no-HDR；
+bob traced 唯一验收。
+
+同轮交付 `docs/EEVEE_EXPERT_HELP.md` 专家求助
+需求说明（用户问「文档呢」优先交付）：背景
+（Rattle+Vulkan/SwiftShader、bob traced 唯一
+验收、PlayCanvas 卡 device 层、Eevee 语义重
+实现 GPL 不抄）、当前实测数（welcome/car
+mean/bright/core/halo/dark vs bob、bloom/
+reflect、floor zone、五带与本轮 ms）、难点
+（源面积/env 双计/tonemap/floor zone 超额/
+G 缺口/car 反射 core 等）、已试方法与负结果表、
+Q1–Q18 逐条求助问题、约束与验收判据；数据
+以仓内 docs 与 git log 实测为准不编数。

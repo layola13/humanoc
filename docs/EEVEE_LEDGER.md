@@ -46,8 +46,17 @@
   env 项由 ad-hoc Schlick×(1-0.5r) 改
   F0*A+B，env delta +9.0→+8.7、all
   +11.0→+10.9，清零 LUT 负向探针 delta 0.0
-  被门抓住；多重散射补偿仍 blocked；见
-  「BRDF LUT」节）。语义抄入仍 0，未抄 0 ≠
+  被门抓住；见「BRDF LUT」节）。本轮再出清
+  #12 一项：multi-scatter compensation 真执行
+  （Kulla-Conty 自有重实现，Eavg 自 LUT 行导出
+  打包 B 通道，env 因子 F0*A+B+ms，白炉
+  rough1 0.3164→1.0000，env/all words
+  2343/3826→2551/4034，五带逐数不变如实登记
+  低粗糙介电量级；见 EEVEE_SHADER_EXEC 末节）。
+  同轮交付 docs/EEVEE_EXPERT_HELP.md 专家求助
+  需求说明（背景/实测/难点/负结果/Q1–Q18/
+  约束/验收判据，数据以仓内 docs 与 git log
+  为准）。语义抄入仍 0，未抄 0 ≠
   抄完。本线 bloom 已从
   extract 单项扩到自有 GLSL 金字塔真执行
   （extract→4×down tent→4×up-add→composite，
@@ -270,8 +279,9 @@ crate 名为 2027-01-01 工作树实测的各线 crate（他线未提交文件
     仍 blocked：
     Extract 几何 sphere-probe 烘焙（body/logo 网格
     不在烘焙场景、无 Eevee probe pass）、
-    多重散射能量补偿（LUT 单散射 A+B<1 缺额
-    不回补）、sheen/clearcoat/transmission LUT、
+    sheen/clearcoat/transmission LUT（multi-
+    scatter 补偿已真执行，常数环境积分极限
+    登记）、
     planar pass 真渲染反射图、shadow atlas/tilemap/
     VSM 生成与更新、welcome 行请求通道位与场景
     纹理绑定。bloom blur/composite 本线已自有
