@@ -12,7 +12,7 @@ no code copied verbatim). Constants are anchored in
 
 Probe: `ocaml -I tools crates/hb_eevee_probe/probe.ml`
 (rattle `--unproved`, precompiled std `.rti` reuse via
-`tools/rattle_std.ml`). Selftest: 135 checks (semantic +
+`tools/rattle_std.ml`). Selftest: 142 checks (semantic +
 exec + planar blur + aniso GGX + reflection bloom +
 bright core + lit diffuse + cubemap + GGX convolve +
 planar coverage/Smith lobe/GGX mip kernel).
@@ -802,6 +802,62 @@ visibility / panel width-axis quadrature / SH
 spatial variation / mix-to-SH specular / volume
 bake blocked, real GPU unverified; frames
 build/ only, bob traced sole acceptance.
+
+## Area-quadrature + per-tap visibility round (line 4)
+
+Diagnosis: baseline exact (reflect+bloom zone
+41.66 vs bob traced 39.59, planar +17.85, env
++5.11, interaction +4.06; centre x300-450
+-13.0, left floor +18.2, right-mid halo -11.8,
+fg-centre +15.6 byte lum). The finite-panel
+form was still 1D: the 3.0-wide front fill read
+as a centre column, and occlusion was evaluated
+at the panel centre only (registered residual).
+Offline form-factor audit: tensor-product
+Simpson over both panel axes (3x3 taps, weights
+outer product sum 1, half_width = parsed
+size_x/2) moves front-fill energy centre ->
+sides (fg-centre direct -4.6%, body-front
+-4.5%, body sides +3.5%, fg corners +3.6%
+registered regression); per-tap body visibility
+lets panel ends see past the body (far-centre
+floor behind the body direct +10.9%).
+Landed: panel_right/panel_tap_pos2 in
+panel_taps.rt shared by direct diffuse
+(direct_light.rt, split out of reflect_core.rt
+at the 1000-line cap, re-exported) and direct
+specular, CPU + GLSL single source, exact
+segment-box early-out in body_visibility
+(nonzero weight needs |coord| < 0.509; box
+0.52 miss = visibility exactly 1; vectorised
+slab form -- dynamic vec indexing segfaulted
+SwiftShader). Eevee GPL nothing copied.
+Measured (SwiftShader software Vulkan, not
+real GPU, 854x480): zone 41.66 -> 41.31 vs bob
+39.59, on 41.06 -> 40.72, planar-off 23.21 ->
+22.82, env-off 35.95 -> 35.60, both-off 22.16
+-> 21.79, planar +17.85 -> +17.90 (reflection
+not trimmed), env +5.12, interaction +4.08,
+p999 gap +38.9 -> +41.9, planar-off no
+reflection (bloom-planar-off p999 102.0 vs
+on 155.7); body-mirror +16.9 -> +15.2,
+fg-centre +15.6 -> +14.6, left +18.2 -> +18.1,
+right +2.4 -> +2.3 toward bob, centre -13.0 ->
+-14.2 and full -11.8 -> -12.1 registered
+regressions (centre deficit is the registered
+panel-streak scene-version skew; centre-column
+diffuse was compensating it), right-mid halo
+-11.8 unchanged. Selftest 140 -> 142, welcome
+21, gpu_probe 6 green. Negative probes:
+width-axis reversion trips panel area
+quadrature, centre-vis reversion trips reflect
+core area quadrature, bad ICD BLOCKED exit 3
+frame mtime unchanged. Residual: centre
+-14.2, right-mid halo -11.8, left streak
++18.1, SH spatial variation / mix-to-SH
+specular / volume bake blocked, real GPU
+unverified; frames build/ only, bob traced
+sole acceptance.
 
 ## Loud blocked / residuals
 

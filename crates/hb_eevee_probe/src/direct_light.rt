@@ -1,0 +1,382 @@
+// Direct area-light form factor + body occlusion
+// (eevee line 4): split out of reflect_core.rt
+// (1000-line cap) with no semantic change;
+// reflect_core re-exports this surface so
+// callers keep one path. Finite-panel area
+// quadrature (panel_taps) with per-tap body
+// visibility; CPU reference + GLSL single
+// source. Own formulation, Eevee GPL nothing
+// copied. Bob traced sole acceptance; frames
+// build/ only.
+use crate::panel_taps::{panel_tap_pos2, PANEL_TAP_WEIGHTS};
+use crate::types::{clamp, Vec3};
+
+/// Direct-light weights (softbox L/R, front fill):
+/// named calibration shares, single-sourced, same
+/// sum for body/panels/floor; spatial variation
+/// from form factor + occlusion. Parsed
+/// intensities (70/70/42) not folded in
+/// (radiance-vs-power unverified, registered).
+pub const DIRECT_WEIGHTS: [f64; 3] = [0.85, 0.85, 0.75];
+
+/// Near-field clamp for the solid-angle
+/// attenuation: a surface point arbitrarily close
+/// to an emitter centre (the emissive panel under
+/// its own co-located area light) must not blow
+/// up; the emitter-cosine factor already kills
+/// the self term there, this bounds the rest.
+pub const DIRECT_ATT_MAX: f64 = 2.0;
+
+/// Body occluder for direct-light shadowing
+/// (superellipsoid round): the welcome body mesh
+/// is a superellipsoid, centre (0, 0, 0.48), half
+/// extent 0.5, exponent e = 0.38 in gen.ml, i.e.
+/// implicit |x/a|^(2/e) + |y/a|^(2/e) +
+/// |z/a|^(2/e) = 1. The old occluder was an AABB
+/// widened to 0.56 in x/y for the turn-clip yaw;
+/// its square corners false-shadowed the body's
+/// own rounded corners (diagnosis: side-front
+/// point visibility toward the front fill 0.25,
+/// toward the warm softbox 0.76, top-front edge
+/// 0.80, while the front centre already read
+/// over bob traced and top/side read under --
+/// a corner-occlusion defect, not a gain defect).
+/// The occluder is now the body's own implicit
+/// form; clip yaw stays unplumbed (registered:
+/// the soup itself is unyawed, so occluder and
+/// geometry agree). Not a shadow map.
+pub const BODY_OCCLUDER_CENTER: [f64; 3] = [0.0, 0.0, 0.48];
+pub const BODY_OCCLUDER_HALF: [f64; 3] = [0.5, 0.5, 0.5];
+/// Implicit exponent 2/e for e = 0.38 (gen.ml).
+pub const BODY_OCCLUDER_EXPONENT: f64 = 5.263158;
+/// Segment samples for the chord estimate; the
+/// smooth inside weight below keeps the estimate
+/// continuous as samples cross the surface.
+pub const BODY_VIS_SAMPLES: usize = 32;
+/// Exact early-out box half extent: the smooth
+/// inside weight is nonzero only where the
+/// implicit f < 1.10, which needs every
+/// |coord| < half * 1.10^(1/exponent) = 0.509;
+/// a segment missing the 0.52 box therefore
+/// samples exactly zero weight everywhere and
+/// visibility is exactly 1 (no approximation;
+/// pays for the per-tap visibility below).
+pub const BODY_VIS_BOX_HALF: f64 = 0.52;
+
+/// Segment-vs-body visibility in [0, 1]: 1 =
+/// fully lit, 0 = fully shadowed. Origin offset
+/// along the normal so body-surface points do
+/// not self-shadow. Occlusion is graded by the
+/// chord length through the superellipsoid
+/// (sampled, smooth inside weight
+/// clamp((1.10 - f)/0.20)), a cheap area-light
+/// penumbra; the last 0.05 before the emitter
+/// does not count (panel self-occlusion guard).
+/// CPU mirror of the GLSL bodyVisibility.
+pub fn body_visibility(
+    point: Vec3,
+    normal: Vec3,
+    light_pos: Vec3,
+) -> f64 {
+    let origin = point.add(normal.mul_scalar(0.06));
+    let to_light = light_pos.sub(origin);
+    let dist = to_light.length();
+    if dist <= 0.0 {
+        return 1.0;
+    }
+    let dir = to_light.mul_scalar(1.0 / dist);
+    let seg = (dist - 0.05).max(0.0);
+    // Exact box early-out (BODY_VIS_BOX_HALF):
+    // slab test of [0, seg] against the box.
+    {
+        let o = [
+            origin.x - BODY_OCCLUDER_CENTER[0],
+            origin.y - BODY_OCCLUDER_CENTER[1],
+            origin.z - BODY_OCCLUDER_CENTER[2],
+        ];
+        let d = [dir.x, dir.y, dir.z];
+        let mut t_lo = 0.0f64;
+        let mut t_hi = seg;
+        let mut axis = 0usize;
+        while axis < 3 {
+            if d[axis].abs() <= 1e-12 {
+                if o[axis].abs() > BODY_VIS_BOX_HALF {
+                    return 1.0;
+                }
+            } else {
+                let inv = 1.0 / d[axis];
+                let mut ta =
+                    (-BODY_VIS_BOX_HALF - o[axis]) * inv;
+                let mut tb =
+                    (BODY_VIS_BOX_HALF - o[axis]) * inv;
+                if ta > tb {
+                    let tmp = ta;
+                    ta = tb;
+                    tb = tmp;
+                }
+                t_lo = t_lo.max(ta);
+                t_hi = t_hi.min(tb);
+                if t_lo > t_hi {
+                    return 1.0;
+                }
+            }
+            axis += 1;
+        }
+    }
+    let mut inside = 0.0f64;
+    let mut i = 0usize;
+    while i < BODY_VIS_SAMPLES {
+        let t = (i as f64 + 0.5)
+            / BODY_VIS_SAMPLES as f64
+            * seg;
+        let q = origin.add(dir.mul_scalar(t));
+        let dx = (q.x - BODY_OCCLUDER_CENTER[0])
+            / BODY_OCCLUDER_HALF[0];
+        let dy = (q.y - BODY_OCCLUDER_CENTER[1])
+            / BODY_OCCLUDER_HALF[1];
+        let dz = (q.z - BODY_OCCLUDER_CENTER[2])
+            / BODY_OCCLUDER_HALF[2];
+        let f = dx.abs().powf(BODY_OCCLUDER_EXPONENT)
+            + dy.abs().powf(BODY_OCCLUDER_EXPONENT)
+            + dz.abs().powf(BODY_OCCLUDER_EXPONENT);
+        inside += clamp((1.10 - f) / 0.20, 0.0, 1.0);
+        i += 1;
+    }
+    let chord = seg * inside / BODY_VIS_SAMPLES as f64;
+    1.0 - clamp(chord / 0.35, 0.0, 1.0)
+}
+
+/// Area-light form factor for one parsed light:
+/// weight x max(dot(n, l), 0) x emitter cosine
+/// max(dot(-l, aim), 0) x solid-angle attenuation
+/// (ref_d2 + r2) / (d2 + r2), r2 = area / pi (the
+/// disc-equivalent radius squared), normalised so
+/// a point at the light's aim target reads
+/// attenuation exactly 1, clamped at
+/// DIRECT_ATT_MAX, times body visibility. Before
+/// this round the shader used direction-only
+/// lambert: the emissive panels were diffuse-lit
+/// at full strength by the far front fill and by
+/// each other (about a third of capture panel
+/// radiance, inflating the floor mirror streak),
+/// the foreground floor read the softboxes as if
+/// it sat under the body, and nothing shadowed
+/// the floor behind the body.
+///
+/// Finite-panel round: the form factor is Simpson-
+/// integrated over the panel long axis (taps at
+/// +-half_height along panel_up, emitter cosine
+/// against the panel normal = aim for every tap).
+/// Diagnosis: a point-centre panel over-reads the
+/// floor beside the panel (all its energy at the
+/// closest centre distance: floor-left diffuse
+/// factor 0.86 point vs 0.76 integrated, left
+/// floor byte +13.0 over bob traced) and under-
+/// reads surfaces the panel ends reach (body top
+/// softbox factor 0.086 -> 0.105 warm, far right
+/// floor 0.30 -> 0.33) -- the centre body-mirror /
+/// right warm halo spatial shape, not a gain
+/// defect.
+///
+/// Area-quadrature round: tensor-product Simpson
+/// over both axes (3x3 taps at +-half_height /
+/// +-half_width, weights outer product sum 1;
+/// front fill 3.0 wide no longer a centre column)
+/// with PER-TAP body visibility (panel ends see
+/// past the body; centre-only visibility read a
+/// partly visible panel fully shadowed -- far-
+/// centre floor behind the body direct +10.9%
+/// in the offline audit, fg-centre -4.6%, body
+/// sides +3.5%). Both halves 0 = point form.
+/// CPU mirror of the GLSL directLight; colour is
+/// applied by the caller.
+#[allow(clippy::too_many_arguments)]
+pub fn direct_light_factor(
+    point: Vec3,
+    normal: Vec3,
+    light_pos: Vec3,
+    light_aim: Vec3,
+    area: f64,
+    ref_d2: f64,
+    weight: f64,
+    half_height: f64,
+    half_width: f64,
+) -> f64 {
+    if area <= 0.0 || ref_d2 <= 0.0 {
+        return 0.0;
+    }
+    let r2 = area / std::f64::consts::PI;
+    let mut sum = 0.0f64;
+    let mut row = 0usize;
+    while row < 3 {
+        let mut col = 0usize;
+        while col < 3 {
+            let tap_pos = panel_tap_pos2(
+                light_pos,
+                light_aim,
+                half_height,
+                half_width,
+                row,
+                col,
+            );
+            let to_light = tap_pos.sub(point);
+            let d2 = to_light.length_sq();
+            if d2 > 0.0 {
+                let l =
+                    to_light.mul_scalar(1.0 / d2.sqrt());
+                let ndl = normal.dot(l).max(0.0);
+                let emit =
+                    l.neg().dot(light_aim).max(0.0);
+                if ndl > 0.0 && emit > 0.0 {
+                    let att = ((ref_d2 + r2) / (d2 + r2))
+                        .min(DIRECT_ATT_MAX);
+                    let vis = body_visibility(
+                        point, normal, tap_pos,
+                    );
+                    sum += PANEL_TAP_WEIGHTS[row]
+                        * PANEL_TAP_WEIGHTS[col]
+                        * weight
+                        * ndl
+                        * emit
+                        * att
+                        * vis;
+                }
+            }
+            col += 1;
+        }
+        row += 1;
+    }
+    sum
+}
+
+/// Direct area-light shading (capture-brightness
+/// round): form factor + body-box occlusion,
+/// constants injected from reflect_core (single
+/// source, CPU mirrors direct_light_factor /
+/// body_visibility). Replaces direction-only
+/// lambert x1.15, which diffuse-lit the emissive
+/// panels at full strength from far lights
+/// (inflating the planar capture and the floor
+/// mirror streak) and never shadowed the floor.
+pub fn direct_light_glsl() -> String {
+    let mut s = crate::panel_taps::panel_up_glsl();
+    s.push_str(
+        format!(
+        "float bodyVisibility(vec3 p, vec3 n,\n\
+             vec3 lpos) {{\n\
+             vec3 o = p + n * 0.06;\n\
+             vec3 lv = lpos - o;\n\
+             float dist = length(lv);\n\
+             vec3 d = lv / max(dist, 0.000001);\n\
+             float seg = max(dist - 0.05, 0.0);\n\
+             vec3 ctr = vec3({:.6}, {:.6}, {:.6});\n\
+             vec3 bo = o - ctr;\n\
+             float bh = {:.6};\n\
+             vec3 invd = 1.0 / d;\n\
+             vec3 ta3 = (-bh - bo) * invd;\n\
+             vec3 tb3 = (bh - bo) * invd;\n\
+             vec3 tmin3 = min(ta3, tb3);\n\
+             vec3 tmax3 = max(ta3, tb3);\n\
+             float tlo = max(0.0, max(tmin3.x,\n\
+                 max(tmin3.y, tmin3.z)));\n\
+             float thi = min(seg, min(tmax3.x,\n\
+                 min(tmax3.y, tmax3.z)));\n\
+             if (tlo > thi) {{ return 1.0; }}\n\
+             vec3 half_ = vec3({:.6}, {:.6}, {:.6});\n\
+             float inside = 0.0;\n\
+             for (int i = 0; i < {}; i++) {{\n\
+                 float t = (float(i) + 0.5)\n\
+                     / {:.1} * seg;\n\
+                 vec3 q = (o + d * t - ctr) / half_;\n\
+                 vec3 aq = abs(q);\n\
+                 float f = pow(aq.x, {:.6})\n\
+                     + pow(aq.y, {:.6})\n\
+                     + pow(aq.z, {:.6});\n\
+                 inside += clamp(\n\
+                     (1.10 - f) / 0.20, 0.0, 1.0);\n\
+             }}\n\
+             float chord = seg * inside / {:.1};\n\
+             return 1.0 - clamp(chord / 0.35, 0.0, 1.0);\n\
+         }}\n\
+         vec3 directLight(vec3 p, vec3 n, vec3 lpos,\n\
+             vec3 laim, vec3 lcol, float area,\n\
+             float refD2, float w, float halfH,\n\
+             float halfW) {{\n\
+             vec3 up = panelUp(laim);\n\
+             vec3 right = panelRight(laim);\n\
+             float r2 = area / 3.14159265;\n\
+             float sum = 0.0;\n\
+             for (int i = 0; i < 3; i++) {{\n\
+                 float rw = i == 1 ? {:.6} : {:.6};\n\
+                 for (int j = 0; j < 3; j++) {{\n\
+                     float tw = rw\n\
+                         * (j == 1 ? {:.6} : {:.6});\n\
+                     vec3 tp = lpos + up\n\
+                         * ((float(i) - 1.0)\n\
+                             * max(halfH, 0.0))\n\
+                         + right\n\
+                         * ((float(j) - 1.0)\n\
+                             * max(halfW, 0.0));\n\
+                     vec3 lv = tp - p;\n\
+                     float d2 = dot(lv, lv);\n\
+                     vec3 l = lv\n\
+                         / sqrt(max(d2, 0.000001));\n\
+                     float ndl = max(dot(n, l), 0.0);\n\
+                     float emit = max(dot(-l, laim),\n\
+                         0.0);\n\
+                     if (ndl > 0.0 && emit > 0.0) {{\n\
+                         float att = min(\n\
+                             (refD2 + r2) / (d2 + r2),\n\
+                             {:.6});\n\
+                         sum += tw * w * ndl * emit\n\
+                             * att\n\
+                             * bodyVisibility(p, n, tp);\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+             return lcol * sum;\n\
+         }}\n\
+         vec3 directSum(vec3 p, vec3 n) {{\n\
+             return directLight(p, n, LIGHT_POS_0,\n\
+                     LIGHT_AIM_0, LIGHT_COL_0,\n\
+                     LIGHT_AREA_0, LIGHT_REFD2_0,\n\
+                     {:.6}, LIGHT_HALF_H_0,\n\
+                     LIGHT_HALF_W_0)\n\
+                 + directLight(p, n, LIGHT_POS_1,\n\
+                     LIGHT_AIM_1, LIGHT_COL_1,\n\
+                     LIGHT_AREA_1, LIGHT_REFD2_1,\n\
+                     {:.6}, LIGHT_HALF_H_1,\n\
+                     LIGHT_HALF_W_1)\n\
+                 + directLight(p, n, LIGHT_POS_2,\n\
+                     LIGHT_AIM_2, LIGHT_COL_2,\n\
+                     LIGHT_AREA_2, LIGHT_REFD2_2,\n\
+                     {:.6}, LIGHT_HALF_H_2,\n\
+                     LIGHT_HALF_W_2);\n\
+         }}\n",
+        BODY_OCCLUDER_CENTER[0],
+        BODY_OCCLUDER_CENTER[1],
+        BODY_OCCLUDER_CENTER[2],
+        BODY_VIS_BOX_HALF,
+        BODY_OCCLUDER_HALF[0],
+        BODY_OCCLUDER_HALF[1],
+        BODY_OCCLUDER_HALF[2],
+        BODY_VIS_SAMPLES,
+        BODY_VIS_SAMPLES as f64,
+        BODY_OCCLUDER_EXPONENT,
+        BODY_OCCLUDER_EXPONENT,
+        BODY_OCCLUDER_EXPONENT,
+        BODY_VIS_SAMPLES as f64,
+        PANEL_TAP_WEIGHTS[1],
+        PANEL_TAP_WEIGHTS[0],
+        PANEL_TAP_WEIGHTS[1],
+        PANEL_TAP_WEIGHTS[0],
+        DIRECT_ATT_MAX,
+        DIRECT_WEIGHTS[0],
+        DIRECT_WEIGHTS[1],
+        DIRECT_WEIGHTS[2],
+        )
+        .as_str(),
+    );
+    s
+}
+
