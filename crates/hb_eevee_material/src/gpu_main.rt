@@ -27,6 +27,12 @@ use hb_eevee_material::glsl::{
     compare_rgba, ppm_from_rgba, render_cpu_rgba, GpuBallParams,
     FRAGMENT_GLSL, UNIFORM_BYTES, UNIFORM_OFFSETS, VERTEX_GLSL,
 };
+use hb_eevee_material::frame::{
+    frame_fragment_glsl, frame_params,
+    pack_frame_uniform, render_frame_cpu_rgba,
+    FRAME_SIZE, FRAME_UNIFORM_BYTES,
+    FRAME_UNIFORM_VEC4S,
+};
 use hb_eevee_material::welcome::{
     welcome_params, welcome_stats, welcome_surfaces,
 };
@@ -98,7 +104,20 @@ fn lower(source: &str, stage: ShaderStage, what: &str) -> Vec<u32> {
                 );
             }
             if what == "fragment" {
-                check_uniform_layout(&lowered);
+                check_uniform_layout(
+                    &lowered,
+                    UNIFORM_BYTES,
+                    UNIFORM_OFFSETS.len(),
+                    "ball",
+                );
+            }
+            if what == "frame_fragment" {
+                check_uniform_layout(
+                    &lowered,
+                    FRAME_UNIFORM_BYTES,
+                    FRAME_UNIFORM_VEC4S,
+                    "frame",
+                );
             }
             say(format!(
                 "spirv_{}_words={}",
@@ -121,11 +140,14 @@ fn lower(source: &str, stage: ShaderStage, what: &str) -> Vec<u32> {
 }
 
 /// The fragment uniform block must be exactly the
-/// std140 layout glsl::pack_uniform writes: one block,
-/// set 0 binding 0, fourteen vec4 members at the pinned
+/// std140 layout the packer writes: one block,
+/// set 0 binding 0, vec4 members at 16-byte
 /// offsets. Anything else is loud, never guessed.
 fn check_uniform_layout(
     lowered: &hb_pc_spirv::glsl_lower::LoweredGlsl,
+    expect_bytes: usize,
+    expect_members: usize,
+    label: &str,
 ) {
     if lowered.uniform_blocks.len() != 1 {
         fail(
@@ -148,42 +170,46 @@ fn check_uniform_layout(
             1,
         );
     }
-    if block.size as usize != UNIFORM_BYTES
-        || block.members.len() != UNIFORM_OFFSETS.len()
+    if block.size as usize != expect_bytes
+        || block.members.len() != expect_members
     {
         fail(
             format!(
-                "eevee material gpu: uniform block size {} \
+                "eevee material gpu: {} uniform block size {} \
                  members {} != {} bytes / {} members",
+                label,
                 block.size,
                 block.members.len(),
-                UNIFORM_BYTES,
-                UNIFORM_OFFSETS.len()
+                expect_bytes,
+                expect_members
             ),
             1,
         );
     }
     let mut i = 0usize;
-    while i < UNIFORM_OFFSETS.len() {
+    while i < expect_members {
         let member = &block.members[i];
-        if member.offset != UNIFORM_OFFSETS[i] || member.size != 16 {
+        if member.offset != (i as u32) * 16
+            || member.size != 16
+        {
             fail(
                 format!(
-                    "eevee material gpu: uniform member {} \
+                    "eevee material gpu: {} uniform member {} \
                      ({}) offset {} size {} != offset {} size 16",
+                    label,
                     i,
                     member.name,
                     member.offset,
                     member.size,
-                    UNIFORM_OFFSETS[i]
+                    i * 16
                 ),
                 1,
             );
         }
         i += 1;
     }
-    say(format!("uniform_block_bytes={}", block.size).as_str());
-    say(format!("uniform_members={}", block.members.len()).as_str());
+    say(format!("{}_uniform_block_bytes={}", label, block.size).as_str());
+    say(format!("{}_uniform_members={}", label, block.members.len()).as_str());
 }
 
 /// Every handle the draw chain creates; zero = not
@@ -348,10 +374,225 @@ unsafe fn draw_and_judge(
     Ok(pixels)
 }
 
+/// Synthetic composite frame: all nine welcome
+/// materials in one 1008-byte uniform buffer, one
+/// 480x480 draw (3x3 balls), readback judged pixel
+/// by pixel against render_frame_cpu_rgba. Own
+/// chain/buffers, destroyed on every path.
+unsafe fn draw_frame(
+    dev: &FogDevice,
+    vertex_words: &[u32],
+    frame_words: &[u32],
+) -> Result<(), ProbeOutcome> {
+    let params = frame_params();
+    let uniform = map_geometry(upload_host_buffer(
+        dev.device,
+        &dev.type_flags[..],
+        VK_BUFFER_USAGE_UNIFORM_BUFFER,
+        &pack_frame_uniform(&params)[..],
+        "eevee material frame uniform",
+    ))?;
+    let readback = match map_geometry(upload_host_buffer(
+        dev.device,
+        &dev.type_flags[..],
+        VK_BUFFER_USAGE_TRANSFER_DST,
+        &vec![0u8; (FRAME_SIZE * FRAME_SIZE * 4) as usize][..],
+        "eevee material frame readback",
+    )) {
+        Ok(b) => b,
+        Err(outcome) => {
+            uniform.destroy(dev.device);
+            return Err(outcome);
+        }
+    };
+    let mut chain = Chain::new();
+    let outcome = draw_frame_inner(
+        dev,
+        &mut chain,
+        &uniform,
+        &readback,
+        vertex_words,
+        frame_words,
+        &params,
+    );
+    chain.destroy(dev.device);
+    readback.destroy(dev.device);
+    uniform.destroy(dev.device);
+    outcome
+}
+
+unsafe fn draw_frame_inner(
+    dev: &FogDevice,
+    chain: &mut Chain,
+    uniform: &HostBuffer,
+    readback: &HostBuffer,
+    vertex_words: &[u32],
+    frame_words: &[u32],
+    params: &[GpuBallParams; 9],
+) -> Result<(), ProbeOutcome> {
+    chain.color_img = create_fog_image(
+        dev.device,
+        &dev.type_flags[..],
+        VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT
+            | VK_IMAGE_USAGE_TRANSFER_SRC,
+        VK_IMAGE_ASPECT_COLOR,
+        FRAME_SIZE,
+        FRAME_SIZE,
+        "eevee material frame colour out",
+    )?;
+    let buffer_info = DescriptorBufferInfo {
+        buffer: uniform.buffer,
+        offset: 0,
+        range: uniform.size,
+    };
+    let bindings = [(
+        0u32,
+        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        VK_SHADER_STAGE_FRAGMENT,
+    )];
+    let writes = [buffer_write(0, &buffer_info)];
+    chain.descriptor =
+        create_pass_descriptor(dev.device, &bindings, &writes, 0)?;
+    chain.layout =
+        create_pipeline_layout(dev.device, chain.descriptor.layout)?;
+    chain.vertex_module = create_shader_module(
+        dev.device,
+        vertex_words,
+        "vkCreateShaderModule(eevee material frame vertex)",
+    )?;
+    chain.fragment_module = create_shader_module(
+        dev.device,
+        frame_words,
+        "vkCreateShaderModule(eevee material frame fragment)",
+    )?;
+    chain.render_pass = create_color_render_pass(
+        dev.device,
+        VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    )?;
+    chain.framebuffer = create_framebuffer(
+        dev.device,
+        chain.render_pass,
+        &[chain.color_img.view],
+        FRAME_SIZE,
+        FRAME_SIZE,
+    )?;
+    chain.pipeline = create_pass_pipeline(
+        dev.device,
+        chain.vertex_module,
+        chain.fragment_module,
+        chain.layout,
+        chain.render_pass,
+        FRAME_SIZE,
+        FRAME_SIZE,
+        1,
+        false,
+        false,
+    )?;
+    say("gpu_frame_pipeline_created=1");
+    let submit = PassSubmit {
+        render_pass: chain.render_pass,
+        framebuffer: chain.framebuffer,
+        pipeline: chain.pipeline,
+        layout: chain.layout,
+        set: chain.descriptor.set,
+        vertex_buffer: 0,
+        vertex_count: 3,
+        clear: [1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+                0.0, 0.0, 0.0, 0.0],
+        clear_count: 1,
+        copy_image: chain.color_img.image,
+    };
+    let pixels = match submit_pass(
+        dev.device,
+        dev.queue,
+        dev.family,
+        &submit,
+        FRAME_SIZE,
+        FRAME_SIZE,
+        readback.buffer,
+        readback.memory,
+    )? {
+        Some(p) => p,
+        None => {
+            return Err(ProbeOutcome::Err(String::from(
+                "eevee material gpu: frame pass produced no \
+                 readback pixels (bug)",
+            )));
+        }
+    };
+    if pixels.len() != (FRAME_SIZE * FRAME_SIZE * 4) as usize {
+        return Err(ProbeOutcome::Err(format!(
+            "eevee material gpu: frame readback {} bytes != {}",
+            pixels.len(),
+            FRAME_SIZE * FRAME_SIZE * 4
+        )));
+    }
+    let cpu = render_frame_cpu_rgba(params);
+    let m = compare_rgba(&pixels[..], &cpu[..]);
+    say(format!("gpu_frame_mean_err={:.4}", m.mean_err).as_str());
+    say(format!("gpu_frame_max_err={:.0}", m.max_err).as_str());
+    say(format!("gpu_frame_bad_pixels={}", m.bad_pixels).as_str());
+    say(format!("gpu_frame_pixels={}", m.pixels).as_str());
+    let _ = std::fs::create_dir_all("build");
+    let ppm_early = ppm_from_rgba(&pixels[..], FRAME_SIZE);
+    let _ = std::fs::write(
+        "build/eevee-material-welcome-frame.ppm",
+        &ppm_early,
+    );
+    if m.mean_err > 1.0 || m.max_err > 4.0 || m.bad_pixels > 0 {
+        return Err(ProbeOutcome::Err(format!(
+            "eevee material gpu: frame readback vs CPU mirror \
+             mean {:.4}B max {:.0}B bad {}px exceeds \
+             mean<=1 max<=4 bad=0",
+            m.mean_err, m.max_err, m.bad_pixels
+        )));
+    }
+    // Per-cell centre display RGB from the GPU
+    // readback itself (quantification, not a score).
+    let names = [
+        "floor", "body", "logo", "pupil", "cheek",
+        "backdrop", "softbox_l", "softbox_r", "sparkle",
+    ];
+    let mut i = 0usize;
+    while i < 9 {
+        let x = (i % 3) * 160 + 80;
+        let y = (i / 3) * 160 + 80;
+        let o = (y * 480 + x) * 4;
+        say(format!(
+            "frame_cell_{}_center_rgb={},{},{}",
+            names[i], pixels[o], pixels[o + 1],
+            pixels[o + 2]
+        )
+        .as_str());
+        i += 1;
+    }
+    let _ = std::fs::create_dir_all("build");
+    let ppm = ppm_from_rgba(&pixels[..], FRAME_SIZE);
+    match std::fs::write(
+        "build/eevee-material-welcome-frame.ppm",
+        &ppm,
+    ) {
+        Ok(()) => {
+            say(format!("gpu_frame_ppm_bytes={}", ppm.len()).as_str());
+            say("gpu_frame_ppm=build/eevee-material-welcome-frame.ppm");
+        }
+        Err(_) => {
+            return Err(ProbeOutcome::Err(String::from(
+                "eevee material gpu: cannot write frame ppm",
+            )));
+        }
+    }
+    say("gpu_frame_ok=1");
+    Ok(())
+}
+
 unsafe fn run(
     dev: &FogDevice,
     vertex_words: &[u32],
     fragment_words: &[u32],
+    frame_words: &[u32],
 ) -> Result<(), ProbeOutcome> {
     let lambert = GpuBallParams::reference_lambert(SIZE);
     let oren_nayar = GpuBallParams::reference_oren_nayar(SIZE);
@@ -385,6 +626,7 @@ unsafe fn run(
         fragment_words,
         &lambert,
         &oren_nayar,
+        frame_words,
     );
     chain.destroy(dev.device);
     readback.destroy(dev.device);
@@ -401,6 +643,7 @@ unsafe fn run_inner(
     fragment_words: &[u32],
     lambert: &GpuBallParams,
     oren_nayar: &GpuBallParams,
+    frame_words: &[u32],
 ) -> Result<(), ProbeOutcome> {
     chain.color_img = create_fog_image(
         dev.device,
@@ -513,9 +756,10 @@ unsafe fn run_inner(
         )));
     }
     say("gpu_lambert_rerun_identical=1");
-    // Welcome scene wiring: eight real Extract surfaces
+    // Welcome scene wiring: nine real materials
     // (floor/body/logo/pupil/cheek/backdrop/softbox_l/
-    // softbox_r, all metallic=0) under the two-softbox
+    // softbox_r/sparkle, all metallic=0, body vcolor)
+    // under the two-softbox
     // + fill rig, each drawn and judged vs CPU mirror.
     let surfaces = welcome_surfaces();
     let mut welcome_pixels: Vec<Vec<u8>> = Vec::new();
@@ -577,6 +821,7 @@ unsafe fn run_inner(
     if welcome_pixels[0] == welcome_pixels[5]
         || welcome_pixels[1] == welcome_pixels[2]
         || welcome_pixels[6] == welcome_pixels[7]
+        || welcome_pixels[8] == welcome_pixels[2]
     {
         return Err(ProbeOutcome::Err(String::from(
             "eevee material gpu: welcome readbacks collapsed \
@@ -586,6 +831,9 @@ unsafe fn run_inner(
     }
     say("gpu_welcome_distinct=1");
     say(format!("gpu_welcome_surfaces={}", surfaces.len()).as_str());
+    // Synthetic composite frame: one uniform buffer
+    // with all nine materials, one draw.
+    draw_frame(dev, vertex_words, frame_words)?;
     Ok(())
 }
 
@@ -602,6 +850,12 @@ fn main() {
     let vertex_words = lower(VERTEX_GLSL, ShaderStage::Vertex, "vertex");
     let fragment_words =
         lower(FRAGMENT_GLSL, ShaderStage::Fragment, "fragment");
+    let frame_glsl = frame_fragment_glsl();
+    let frame_words = lower(
+        frame_glsl.as_str(),
+        ShaderStage::Fragment,
+        "frame_fragment",
+    );
     let dev = unsafe {
         match bring_up_fog_device(b"humanoc-eevee-material\0") {
             Ok(dev) => dev,
@@ -625,7 +879,12 @@ fn main() {
     say(format!("gpu_api_version={}", dev.api_version).as_str());
     say(format!("gpu_queue_family={}", dev.family).as_str());
     let outcome = unsafe {
-        run(&dev, &vertex_words[..], &fragment_words[..])
+        run(
+            &dev,
+            &vertex_words[..],
+            &fragment_words[..],
+            &frame_words[..],
+        )
     };
     unsafe { teardown_fog_device(&dev) };
     match outcome {

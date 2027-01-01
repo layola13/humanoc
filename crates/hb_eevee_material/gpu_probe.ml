@@ -249,9 +249,22 @@ let () =
      && value "spirv_fragment_words" > 500.)
     (Printf.sprintf "vert %.0f frag %.0f"
        (value "spirv_vertex_words") (value "spirv_fragment_words"));
-  check "uniform block 224B / 14 members"
-    (value "uniform_block_bytes" = 224.
-     && value "uniform_members" = 14.) "";
+  check "ball uniform block 240B / 15 members (vcolor)"
+    (value "ball_uniform_block_bytes" = 240.
+     && value "ball_uniform_members" = 15.) "";
+  check "frame uniform block 1008B / 63 members (9 mats)"
+    (value "frame_uniform_block_bytes" = 1008.
+     && value "frame_uniform_members" = 63.) "";
+  check "frame draw readback vs CPU mean<=1 max<=4 bad=0"
+    (value "gpu_frame_mean_err" <= 1.
+     && value "gpu_frame_max_err" <= 4.
+     && value "gpu_frame_bad_pixels" = 0.
+     && value "gpu_frame_pixels" = 230400.
+     && value "gpu_frame_ok" = 1.)
+    (Printf.sprintf "mean %.4f max %.0f bad %.0f"
+       (value "gpu_frame_mean_err")
+       (value "gpu_frame_max_err")
+       (value "gpu_frame_bad_pixels"));
   check "pipeline created" (value "gpu_pipeline_created" = 1.) "";
   List.iter
     (fun label ->
@@ -268,9 +281,9 @@ let () =
       "welcome_floor"; "welcome_body"; "welcome_logo";
       "welcome_pupil"; "welcome_cheek";
       "welcome_backdrop"; "welcome_softbox_l";
-      "welcome_softbox_r" ];
+      "welcome_softbox_r"; "welcome_sparkle" ];
   check "welcome surfaces drawn + distinct"
-    (value "gpu_welcome_surfaces" = 8.
+    (value "gpu_welcome_surfaces" = 9.
      && value "gpu_welcome_distinct" = 1.) "";
   (* Linear disc-mean ordering from the CPU mirror
      stats the probe binary prints (GPU readback above
@@ -347,7 +360,8 @@ let () =
      bob traced remains sole acceptance). *)
   let welcome_names =
     [ "floor"; "body"; "logo"; "pupil"; "cheek";
-      "backdrop"; "softbox_l"; "softbox_r" ] in
+      "backdrop"; "softbox_l"; "softbox_r";
+      "sparkle" ] in
   let welcome_ppms =
     List.map
       (fun n ->
@@ -394,25 +408,50 @@ let () =
      && ball_lum "backdrop" < ball_lum "body")
     (Printf.sprintf "body %.0f,%.0f,%.0f floor %.0f,%.0f,%.0f"
        br bg bb fr fg fb);
-  (* Contact sheet 640x320 (4x2 balls, order as above). *)
-  let contact = Bytes.make (640 * 320 * 3) '\000' in
+  (* Contact sheet 480x480 (3x3 balls, order as
+     above; the GPU frame PPM below is the same
+     layout from one draw + one uniform buffer). *)
+  let contact = Bytes.make (480 * 480 * 3) '\000' in
   List.iteri
     (fun idx (_, ppm) ->
-       let ox = (idx mod 4) * 160 and oy = (idx / 4) * 160 in
+       let ox = (idx mod 3) * 160 and oy = (idx / 3) * 160 in
        for y = 0 to 159 do
          Bytes.blit_string ppm (hlen + y * 160 * 3)
-           contact (((oy + y) * 640 + ox) * 3) (160 * 3)
+           contact (((oy + y) * 480 + ox) * 3) (160 * 3)
        done)
     welcome_ppms;
   let contact_path = "build/eevee-material-welcome-contact.ppm" in
   let oc = open_out_bin contact_path in
-  output_string oc "P6\n640 320\n255\n";
+  output_string oc "P6\n480 480\n255\n";
   output_bytes oc contact;
   close_out oc;
   check "welcome contact sheet written"
     ((Unix.stat contact_path).Unix.st_size
-     = String.length "P6\n640 320\n255\n" + 640 * 320 * 3)
+     = String.length "P6\n480 480\n255\n" + 480 * 480 * 3)
     contact_path;
+  (* GPU composite frame PPM: independent parse,
+     exact size, cell centres vs contact sheet
+     (same materials, one-buffer frame vs per-ball
+     draws must agree within UNORM rounding). *)
+  let frame_ppm =
+    read_file "build/eevee-material-welcome-frame.ppm" in
+  let frame_header = "P6\n480 480\n255\n" in
+  check "frame ppm header + exact size"
+    (String.length frame_ppm
+     = String.length frame_header + 480 * 480 * 3
+     && String.sub frame_ppm 0
+          (String.length frame_header) = frame_header)
+    (Printf.sprintf "%d bytes" (String.length frame_ppm));
+  let frame_max_diff = ref 0 in
+  for i = 0 to 480 * 480 * 3 - 1 do
+    let d =
+      abs (Char.code frame_ppm.[String.length frame_header + i]
+           - Char.code (Bytes.get contact i)) in
+    if d > !frame_max_diff then frame_max_diff := d
+  done;
+  check "frame ppm vs per-ball contact max diff <=1B"
+    (!frame_max_diff <= 1)
+    (Printf.sprintf "max %dB" !frame_max_diff);
   (* bob traced对照: decode preview PNG via ffmpeg if
      present; absence is loud BLOCKED for this compare
      only, never a fake number. Regions picked on the
@@ -506,6 +545,7 @@ let () =
        check ("<=1000 lines " ^ f) (n <= 1000)
          (Printf.sprintf "%d" n))
     [ "src/glsl.rt"; "src/gpu_main.rt"; "src/welcome.rt";
+      "src/frame.rt";
       "src/lib.rt"; "gpu_probe.ml" ];
   if !failures > 0 then begin
     Printf.printf "gpu_probe FAILED: %d failures\n" !failures;

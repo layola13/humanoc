@@ -1,0 +1,595 @@
+// Synthetic composite frame (eevee branch, material
+// line): all nine welcome materials bound in ONE
+// std140 uniform buffer and drawn in ONE fullscreen
+// pass as a 3x3 grid of material balls (480x480,
+// 160px cells, same ball geometry/display as
+// glsl.rt), judged pixel by pixel against the CPU
+// mirror. This is the material uniform binding the
+// composite full frame consumes: base colour /
+// metallic / roughness / clearcoat / emission /
+// unlit / vcolor per material, plus the shared
+// two-softbox + fill rig, env constant and
+// background in the header. Values are the real
+// welcome values from welcome.rt (single source);
+// nothing is retyped here.
+//
+// Uniform layout (63 vec4, 1008 bytes, offsets
+// 0,16,...,992; asserted against the hb_pc_spirv
+// lowering layout in gpu_main.rt, never trusted):
+//   header 9 vec4: light_dir, light_color,
+//     light2_dir, light2_color, light3_dir,
+//     light3_color, env_color, background,
+//     view_cell (x frame px, y cell px)
+//   per material i (0..8) 6 vec4: m{i}_base_metal,
+//     m{i}_rough_ior, m{i}_coat_sheen,
+//     m{i}_sheen_color, m{i}_emissive_unlit,
+//     m{i}_vcolor_enable (field meanings exactly as
+//     the glsl.rt ball block; rows are taken from
+//     GpuBallParams::vec4s so ball and frame packing
+//     cannot drift). Uniform arrays are outside the
+//     lowering subset (loud blocked there), so the
+//     nine materials are named members selected by
+//     cell index into Private globals.
+//
+// Loud gaps (registered, not faked): body gradient
+// is one vcolor uniform value (linear midpoint of
+// #ffab45/#f06530), NOT per-vertex/per-pixel
+// gradient texture sampling, and vertexColorGamma
+// has no slot; area lights are directional
+// power/d^2 calibration, not area integration;
+// envAtlas IBL is the constant studio 0.25 term,
+// no atlas sampling; planar floor reflection,
+// shadow, fog/bloom/neutral tonemap absent. The
+// frame is synthetic (balls, not scene geometry),
+// enters build/ only, never preview/ledger; bob
+// traced remains sole acceptance. GPL: Eevee code
+// not copied; formulas are the published ones in
+// bxdf.rt/glsl.rt.
+
+use crate::error::{expect, EeveeMaterialResult};
+use crate::glsl::{shade_cpu, GpuBallParams};
+use crate::welcome::{welcome_params, welcome_surfaces};
+
+pub const FRAME_SIZE: u32 = 480;
+pub const FRAME_CELL: u32 = 160;
+pub const FRAME_MATERIALS: usize = 9;
+/// 9 header + 9 materials x 6 vec4.
+pub const FRAME_UNIFORM_VEC4S: usize = 63;
+pub const FRAME_UNIFORM_BYTES: usize = 1008;
+
+/// The nine welcome material parameter sets in
+/// welcome_surfaces order (floor, body, logo,
+/// pupil, cheek, backdrop, softbox_l, softbox_r,
+/// sparkle), shared light rig in every entry.
+pub fn frame_params() -> [GpuBallParams; 9] {
+    let s = welcome_surfaces();
+    [
+        welcome_params(&s[0], FRAME_CELL),
+        welcome_params(&s[1], FRAME_CELL),
+        welcome_params(&s[2], FRAME_CELL),
+        welcome_params(&s[3], FRAME_CELL),
+        welcome_params(&s[4], FRAME_CELL),
+        welcome_params(&s[5], FRAME_CELL),
+        welcome_params(&s[6], FRAME_CELL),
+        welcome_params(&s[7], FRAME_CELL),
+        welcome_params(&s[8], FRAME_CELL),
+    ]
+}
+
+fn push_vec4(out: &mut Vec<u8>, row: [f32; 4]) {
+    let mut j = 0usize;
+    while j < 4 {
+        let bytes = row[j].to_le_bytes();
+        let mut k = 0usize;
+        while k < 4 {
+            out.push(bytes[k]);
+            k += 1;
+        }
+        j += 1;
+    }
+}
+
+/// std140 frame uniform bytes. Header rig rows come
+/// from params[0] (all nine share the welcome rig;
+/// selftest pins that), material rows from each
+/// entry's vec4s (base/rough/coat/sheen/emissive/
+/// vcolor), so a value change in welcome.rt flows
+/// into both ball and frame bindings.
+pub fn pack_frame_uniform(
+    params: &[GpuBallParams; 9],
+) -> Vec<u8> {
+    let head = params[0].vec4s();
+    let mut out: Vec<u8> = Vec::new();
+    // light, light2, light3, env, background, view.
+    push_vec4(&mut out, head[4]);
+    push_vec4(&mut out, head[5]);
+    push_vec4(&mut out, head[9]);
+    push_vec4(&mut out, head[10]);
+    push_vec4(&mut out, head[11]);
+    push_vec4(&mut out, head[12]);
+    push_vec4(&mut out, head[6]);
+    push_vec4(&mut out, head[7]);
+    push_vec4(
+        &mut out,
+        [FRAME_SIZE as f32, FRAME_CELL as f32, 0.0, 0.0],
+    );
+    let mut i = 0usize;
+    while i < FRAME_MATERIALS {
+        let rows = params[i].vec4s();
+        push_vec4(&mut out, rows[0]);
+        push_vec4(&mut out, rows[1]);
+        push_vec4(&mut out, rows[2]);
+        push_vec4(&mut out, rows[3]);
+        push_vec4(&mut out, rows[13]);
+        push_vec4(&mut out, rows[14]);
+        i += 1;
+    }
+    out
+}
+
+/// CPU mirror of the frame fragment: cell from
+/// top-left (readback row 0 is gl_FragCoord.y
+/// low, the convention the ball shader w term
+/// already relies on; frame main rows by fragY
+/// directly, measured cell permutation otherwise), ball normal inside the cell, shade_cpu
+/// per material, background outside the disc,
+/// Reinhard+gamma truncation as glsl.rt.
+pub fn render_frame_cpu_rgba(
+    params: &[GpuBallParams; 9],
+) -> Vec<u8> {
+    let size = FRAME_SIZE as usize;
+    let cell = FRAME_CELL as usize;
+    let half = FRAME_CELL as f32 * 0.5;
+    let mut out: Vec<u8> = Vec::new();
+    let mut y = 0usize;
+    while y < size {
+        let mut x = 0usize;
+        while x < size {
+            let idx = (y / cell) * 3 + (x / cell);
+            let lx = (x % cell) as f32 + 0.5;
+            let ly = (y % cell) as f32 + 0.5;
+            let u = (lx - half) / half / 0.92;
+            let w = (half - ly) / half / 0.92;
+            let r2 = u * u + w * w;
+            let linear = if r2 <= 1.0 {
+                shade_cpu(
+                    &params[idx],
+                    [u, w, (1.0 - r2).sqrt()],
+                )
+            } else {
+                params[idx].scene.background
+            };
+            let mut c = 0usize;
+            while c < 3 {
+                let t = linear[c].max(0.0);
+                let mapped =
+                    (t / (1.0 + t)).powf(1.0 / 2.2);
+                out.push(
+                    (mapped.clamp(0.0, 1.0) * 255.0) as u8,
+                );
+                c += 1;
+            }
+            out.push(255);
+            x += 1;
+        }
+        y += 1;
+    }
+    out
+}
+
+const FRAME_GLSL_HEAD: &str = "#version 450\n\
+layout(location = 0) out vec4 out_color;\n\
+layout(std140, set = 0, binding = 0) uniform Frm {\n\
+    vec4 light_dir;\n\
+    vec4 light_color;\n\
+    vec4 light2_dir;\n\
+    vec4 light2_color;\n\
+    vec4 light3_dir;\n\
+    vec4 light3_color;\n\
+    vec4 env_color;\n\
+    vec4 background;\n\
+    vec4 view_cell;\n";
+
+const FRAME_GLSL_BODY: &str = "} frm;\n\
+vec3 g_base = vec3(0.0);\n\
+float g_metallic = 0.0;\n\
+float g_roughness = 1.0;\n\
+float g_ior = 1.5;\n\
+float g_specular = 1.0;\n\
+float g_clearcoat = 0.0;\n\
+float g_coat_rough = 0.1;\n\
+float g_sheen = 0.0;\n\
+float g_sheen_rough = 0.5;\n\
+float g_diffuse_rough = 0.0;\n\
+vec3 g_sheen_color = vec3(1.0);\n\
+vec3 g_emissive = vec3(0.0);\n\
+float g_unlit = 0.0;\n\
+vec3 g_vcolor = vec3(1.0);\n\
+float g_vcolor_on = 0.0;\n\
+const float PI_G = 3.141592653589793;\n\
+float sat(float x) { return clamp(x, 0.0, 1.0); }\n\
+vec3 safe_normalize(vec3 v) {\n\
+    float len = sqrt(dot(v, v));\n\
+    if (len <= 0.0) { return vec3(0.0, 0.0, 1.0); }\n\
+    return v / len;\n\
+}\n\
+float fzero_from_ior(float ior) {\n\
+    float t = (ior - 1.0) / (ior + 1.0);\n\
+    return t * t;\n\
+}\n\
+vec3 fresnel_schlick(float cos_theta, vec3 f0) {\n\
+    float m = 1.0 - sat(cos_theta);\n\
+    float m2 = m * m;\n\
+    float m5 = m2 * m2 * m;\n\
+    return f0 + (vec3(1.0) - f0) * m5;\n\
+}\n\
+vec3 surface_fzero(vec3 base, float metallic,\n\
+                 float ior, float specular) {\n\
+    float dielectric = fzero_from_ior(ior) * specular;\n\
+    float m = sat(metallic);\n\
+    return vec3(dielectric)\n\
+        + (base - vec3(dielectric)) * m;\n\
+}\n\
+vec3 oren_nayar(vec3 albedo, float roughness,\n\
+                vec3 n, vec3 l, vec3 v) {\n\
+    float sigma = sat(roughness) * PI_G * 0.5;\n\
+    float s2 = sigma * sigma;\n\
+    float a = 1.0 - 0.5 * s2 / (s2 + 0.33);\n\
+    float b = 0.45 * s2 / (s2 + 0.09);\n\
+    float no_l = sat(dot(n, l));\n\
+    float no_v = sat(dot(n, v));\n\
+    vec3 tl = l - n * dot(n, l);\n\
+    vec3 tv = v - n * dot(n, v);\n\
+    float cos_phi = sat(dot(safe_normalize(tl),\n\
+                            safe_normalize(tv)));\n\
+    float mx = max(no_l, no_v);\n\
+    float mn = min(no_l, no_v);\n\
+    float sin_alpha = sqrt(max(1.0 - mx * mx, 0.0));\n\
+    float tan_beta = sqrt(max(1.0 - mn * mn, 0.0))\n\
+        / max(mn, 0.0001);\n\
+    return albedo\n\
+        * ((a + b * cos_phi * sin_alpha * tan_beta) / PI_G);\n\
+}\n\
+float ggx_alpha(float roughness) {\n\
+    float r = max(sat(roughness), 0.02);\n\
+    return r * r;\n\
+}\n\
+float ggx_d(float no_h, float roughness) {\n\
+    float alpha = ggx_alpha(roughness);\n\
+    float a2 = alpha * alpha;\n\
+    float d = no_h * no_h * (a2 - 1.0) + 1.0;\n\
+    return a2 / (PI_G * d * d);\n\
+}\n\
+float smith_g(float no_l, float no_v, float roughness) {\n\
+    float alpha = ggx_alpha(roughness);\n\
+    float a2 = alpha * alpha;\n\
+    float l = sat(no_l);\n\
+    float v = sat(no_v);\n\
+    float lambda_l = (-1.0 + sqrt(1.0 + a2\n\
+        * (1.0 - l * l) / max(l * l, 0.00000001))) * 0.5;\n\
+    float lambda_v = (-1.0 + sqrt(1.0 + a2\n\
+        * (1.0 - v * v) / max(v * v, 0.00000001))) * 0.5;\n\
+    return 1.0 / (1.0 + lambda_l + lambda_v);\n\
+}\n\
+vec3 ggx_brdf(vec3 f0, float roughness,\n\
+              vec3 n, vec3 l, vec3 v) {\n\
+    float no_l = dot(n, l);\n\
+    float no_v = dot(n, v);\n\
+    if (no_l <= 0.0 || no_v <= 0.0) {\n\
+        return vec3(0.0);\n\
+    }\n\
+    vec3 h = safe_normalize(l + v);\n\
+    float no_h = sat(dot(n, h));\n    float vo_h = sat(dot(v, h));\n\
+    float d = ggx_d(no_h, roughness);\n\
+    float g = smith_g(no_l, no_v, roughness);\n\
+    vec3 f = fresnel_schlick(vo_h, f0);\n\
+    return f * (d * g / (4.0 * no_l * no_v));\n\
+}\n\
+float charlie_d(float no_h, float roughness) {\n\
+    float alpha = ggx_alpha(roughness);\n\
+    float inv_alpha = 1.0 / alpha;\n\
+    float sin2 = max(1.0 - no_h * no_h, 0.000001);\n\
+    return (2.0 + inv_alpha)\n\
+        * pow(sin2, inv_alpha * 0.5) / (2.0 * PI_G);\n\
+}\n\
+vec3 sheen_brdf(vec3 color, float roughness,\n\
+                vec3 n, vec3 l, vec3 v) {\n\
+    float no_l = dot(n, l);\n\
+    float no_v = dot(n, v);\n\
+    if (no_l <= 0.0 || no_v <= 0.0) {\n\
+        return vec3(0.0);\n\
+    }\n\
+    vec3 h = safe_normalize(l + v);\n\
+    float no_h = sat(dot(n, h));\n\
+    float d = charlie_d(no_h, roughness);\n\
+    float vis = 1.0 / (4.0\n\
+        * max(no_l + no_v - no_l * no_v, 0.000001));\n\
+    return color * (d * vis);\n\
+}\n\
+vec3 eval_surface(vec3 n, vec3 l, vec3 v) {\n\
+    float no_l = dot(n, l);\n\
+    float no_v = dot(n, v);\n\
+    if (no_l <= 0.0 || no_v <= 0.0) {\n\
+        return vec3(0.0);\n\
+    }\n\
+    float m = sat(g_metallic);\n\
+    vec3 base_c = g_base;\n\
+    if (g_vcolor_on > 0.5) {\n\
+        base_c = base_c * g_vcolor;\n\
+    }\n\
+    vec3 f0 = surface_fzero(base_c, g_metallic,\n\
+        g_ior, g_specular);\n\
+    vec3 f_l = fresnel_schlick(no_l, f0);\n\
+    vec3 f_v = fresnel_schlick(no_v, f0);\n\
+    vec3 diffuse_base = base_c / PI_G;\n\
+    if (g_diffuse_rough > 0.0) {\n\
+        diffuse_base = oren_nayar(base_c,\n\
+            g_diffuse_rough, n, l, v);\n\
+    }\n\
+    vec3 diffuse = diffuse_base\n\
+        * (vec3(1.0) - 0.5 * (f_l + f_v)) * (1.0 - m);\n\
+    vec3 specular = ggx_brdf(f0, g_roughness, n, l, v);\n\
+    vec3 sheen = sheen_brdf(g_sheen_color,\n\
+        g_sheen_rough, n, l, v)\n\
+        * (sat(g_sheen) * (1.0 - m));\n\
+    vec3 below = diffuse + specular + sheen;\n\
+    float coat_w = sat(g_clearcoat);\n\
+    if (coat_w > 0.0) {\n\
+        float coat_f0 = fzero_from_ior(1.5);\n\
+        vec3 coat = ggx_brdf(vec3(coat_f0),\n\
+            g_coat_rough, n, l, v);\n\
+        float f_coat = 0.5 * (fresnel_schlick(no_l,\n\
+                vec3(coat_f0)).x\n\
+            + fresnel_schlick(no_v, vec3(coat_f0)).x);\n\
+        below = below * (1.0 - coat_w * f_coat)\n\
+            + coat * coat_w;\n\
+    }\n\
+    return below;\n\
+}\n\
+vec3 direct_light(vec3 n, vec3 v, vec3 dir,\n\
+                  vec3 color) {\n\
+    vec3 l = safe_normalize(dir);\n\
+    float no_l = max(dot(n, l), 0.0);\n\
+    return eval_surface(n, l, v) * color * no_l;\n\
+}\n\
+vec3 shade_ball(vec3 n) {\n\
+    if (g_unlit > 0.5) {\n\
+        return g_emissive;\n\
+    }\n\
+    vec3 v = vec3(0.0, 0.0, 1.0);\n\
+    vec3 out_c = direct_light(n, v, frm.light_dir.xyz,\n\
+        frm.light_color.rgb);\n\
+    out_c += direct_light(n, v, frm.light2_dir.xyz,\n\
+        frm.light2_color.rgb);\n\
+    out_c += direct_light(n, v, frm.light3_dir.xyz,\n\
+        frm.light3_color.rgb);\n\
+    float m = sat(g_metallic);\n\
+    float rim = 0.35 + 0.65 * sat(dot(n, v));\n\
+    vec3 base_c = g_base;\n\
+    if (g_vcolor_on > 0.5) {\n\
+        base_c = base_c * g_vcolor;\n\
+    }\n\
+    vec3 fzero = surface_fzero(base_c,\n\
+        g_metallic, g_ior, g_specular);\n\
+    vec3 env_albedo = base_c * (1.0 - m)\n\
+        + fzero * 0.4\n\
+        + g_sheen_color * sat(g_sheen) * 0.15;\n\
+    out_c += frm.env_color.rgb * env_albedo * rim;\n\
+    out_c += g_emissive;\n\
+    return out_c;\n\
+}\n";
+
+/// Frame fragment GLSL: header + nine named
+/// material member groups + BxDF body + generated
+/// cell select + main. Generated from the same
+/// count the packer writes, so member count and
+/// pack size cannot drift apart silently (layout
+/// still asserted against lowering in gpu_main).
+pub fn frame_fragment_glsl() -> String {
+    let mut s = String::from(FRAME_GLSL_HEAD);
+    let mut i = 0usize;
+    while i < FRAME_MATERIALS {
+        s.push_str(
+            format!(
+                "    vec4 m{}_base_metal;\n\
+                  vec4 m{}_rough_ior;\n\
+                  vec4 m{}_coat_sheen;\n\
+                  vec4 m{}_sheen_color;\n\
+                  vec4 m{}_emissive_unlit;\n\
+                  vec4 m{}_vcolor_enable;\n",
+                i, i, i, i, i, i
+            )
+            .as_str(),
+        );
+        i += 1;
+    }
+    s.push_str(FRAME_GLSL_BODY);
+    s.push_str("void select_material(float idx) {\n");
+    let mut i = 0usize;
+    while i < FRAME_MATERIALS {
+        s.push_str(
+            format!(
+                "    if (idx == {}.0) {{\n\
+                  g_base = frm.m{}_base_metal.rgb;\n\
+                  g_metallic = frm.m{}_base_metal.w;\n\
+                  g_roughness = frm.m{}_rough_ior.x;\n\
+                  g_ior = frm.m{}_rough_ior.y;\n\
+                  g_specular = frm.m{}_rough_ior.z;\n\
+                  g_clearcoat = frm.m{}_rough_ior.w;\n\
+                  g_coat_rough = frm.m{}_coat_sheen.x;\n\
+                  g_sheen = frm.m{}_coat_sheen.y;\n\
+                  g_sheen_rough = frm.m{}_coat_sheen.z;\n\
+                  g_diffuse_rough = frm.m{}_coat_sheen.w;\n\
+                  g_sheen_color = frm.m{}_sheen_color.rgb;\n\
+                  g_emissive = frm.m{}_emissive_unlit.rgb;\n\
+                  g_unlit = frm.m{}_emissive_unlit.w;\n\
+                  g_vcolor = frm.m{}_vcolor_enable.rgb;\n\
+                  g_vcolor_on = frm.m{}_vcolor_enable.w;\n\
+                  }}\n",
+                i, i, i, i, i, i, i, i, i, i, i, i, i,
+                i, i, i
+            )
+            .as_str(),
+        );
+        i += 1;
+    }
+    s.push_str(
+        "}\n\
+         void main() {\n\
+          float cell = frm.view_cell.y;\n\
+          float half_cell = cell * 0.5;\n\
+          float col = 0.0;\n\
+          if (gl_FragCoord.x >= cell) { col = 1.0; }\n\
+          if (gl_FragCoord.x >= cell * 2.0) {\n\
+          col = 2.0;\n\
+          }\n\
+          float row = 0.0;\n\
+          if (gl_FragCoord.y >= cell) { row = 1.0; }\n\
+          if (gl_FragCoord.y >= cell * 2.0) { row = 2.0; }\n\
+          select_material(row * 3.0 + col);\n\
+          float lx = gl_FragCoord.x - col * cell;\n\
+          float ly = gl_FragCoord.y - row * cell;\n\
+          float u = (lx - half_cell) / half_cell / 0.92;\n\
+          float w = (half_cell - ly) / half_cell / 0.92;\n\
+          float r2 = u * u + w * w;\n\
+          vec3 linear = frm.background.rgb;\n\
+          if (r2 <= 1.0) {\n\
+          vec3 n = vec3(u, w, sqrt(1.0 - r2));\n\
+          linear = shade_ball(n);\n\
+          }\n\
+          vec3 t = max(linear, vec3(0.0));\n\
+          vec3 mapped = pow(t / (vec3(1.0) + t),\n\
+          vec3(1.0 / 2.2));\n\
+          out_color = vec4(clamp(mapped, vec3(0.0),\n\
+          vec3(1.0)), 1.0);\n\
+         }\n",
+    );
+    s
+}
+
+fn contains(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + n.len() <= h.len() {
+        let mut same = true;
+        let mut j = 0usize;
+        while j < n.len() {
+            if h[i + j] != n[j] {
+                same = false;
+            }
+            j += 1;
+        }
+        if same {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn f32_at(bytes: &[u8], offset: usize) -> f32 {
+    f32::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
+}
+
+pub fn selftest() -> EeveeMaterialResult<usize> {
+    let mut passed = 0usize;
+    let params = frame_params();
+    // Shared rig: header rows identical across all
+    // nine (packer takes them from params[0]).
+    let head = params[0].vec4s();
+    let mut rig_same = true;
+    let mut i = 1usize;
+    while i < FRAME_MATERIALS {
+        let rows = params[i].vec4s();
+        if rows[4] != head[4]
+            || rows[5] != head[5]
+            || rows[9] != head[9]
+            || rows[11] != head[11]
+            || rows[6] != head[6]
+            || rows[7] != head[7]
+        {
+            rig_same = false;
+        }
+        i += 1;
+    }
+    expect(rig_same, "frame shared light rig")?;
+    passed += 1;
+    // Pack shape + real values at pinned offsets:
+    // view at 128, floor roughness 0.07 at first
+    // material rough row (144+16), body clearcoat
+    // 0.6 + vcolor enable 1, logo emissive, sparkle
+    // emissive 2 + unlit 1 in the last group.
+    let packed = pack_frame_uniform(&params);
+    let body = 144 + 96;
+    let logo = 144 + 192;
+    let sparkle = 144 + 8 * 96;
+    expect(
+        packed.len() == FRAME_UNIFORM_BYTES
+            && f32_at(&packed[..], 128) == 480.0
+            && f32_at(&packed[..], 132) == 160.0
+            && f32_at(&packed[..], 160) == 0.07
+            && f32_at(&packed[..], body + 16 + 12) == 0.6
+            && f32_at(&packed[..], body + 80 + 12) == 1.0
+            && f32_at(&packed[..], body) == 1.0
+            && f32_at(&packed[..], logo + 64) > 2.4
+            && f32_at(&packed[..], sparkle + 64) == 2.0
+            && f32_at(&packed[..], sparkle + 64 + 12)
+                == 1.0,
+        "frame pack offsets carry welcome values",
+    )?;
+    passed += 1;
+    // GLSL carries all nine member groups + select.
+    let glsl = frame_fragment_glsl();
+    expect(
+        contains(glsl.as_str(), "m0_base_metal")
+            && contains(glsl.as_str(), "m8_vcolor_enable")
+            && contains(glsl.as_str(), "select_material")
+            && contains(glsl.as_str(), "g_vcolor_on")
+            && !contains(glsl.as_str(), "m9_"),
+        "frame glsl nine material groups",
+    )?;
+    passed += 1;
+    // CPU frame: shape, cell centres distinct in the
+    // expected direction (sparkle/logo bright, floor
+    // dark), and a vcolor mutation on body really
+    // moves its cell (binding is live, not baked).
+    let rgba = render_frame_cpu_rgba(&params);
+    expect(
+        rgba.len() == 480 * 480 * 4,
+        "frame cpu rgba shape",
+    )?;
+    let centre = |col: usize, row: usize| -> usize {
+        let x = col * 160 + 80;
+        let y = row * 160 + 80;
+        rgba[(y * 480 + x) * 4] as usize
+            + rgba[(y * 480 + x) * 4 + 1] as usize
+            + rgba[(y * 480 + x) * 4 + 2] as usize
+    };
+    expect(
+        centre(2, 2) > centre(0, 0)
+            && centre(2, 0) > centre(0, 0)
+            && centre(1, 0) > centre(0, 0),
+        "frame cpu cell ordering sparkle/logo/body>floor",
+    )?;
+    let mut mutated = frame_params();
+    mutated[1].vcolor = [0.0, 0.0, 1.0];
+    let rgba2 = render_frame_cpu_rgba(&mutated);
+    let body_centre = (80 * 480 + 240) * 4;
+    expect(
+        rgba2[body_centre] < rgba[body_centre]
+            && rgba2[body_centre + 2]
+                > rgba[body_centre + 2],
+        "frame body vcolor mutation moves cell",
+    )?;
+    passed += 1;
+    Ok(passed)
+}

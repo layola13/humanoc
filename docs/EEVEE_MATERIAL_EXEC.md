@@ -215,3 +215,65 @@ bob 区域是反射像+暗部混合，球 disc 含 env 常数项与
   Extract 消费）不在本线，球面量化不冒充场景一致。
 - 无金属/受光墙表面可接（welcome 本身没有），金属
   BxDF 仍只有参考球验证。
+
+## 合成全帧材质 uniform 真绑定（9 材质一 buffer 一 draw）
+
+为合成全帧补材质绑定面：welcome **9 材质**（main.rt MatDecl
+表 floor/backdrop/body/logo/pupil/cheek/sparkle/glow_l/
+glow_r；glow 面板保留 Extract part 名 softbox_l/r）真实值
+baseColor/metallic/roughness/clearcoat/emission/unlit/
+vcolor 全部经 uniform buffer 进自有 GLSL BxDF，SwiftShader
+真 draw，CPU 逐像素对拍。bob traced 仍唯一验收；帧只进
+`build/`，不进 preview/台账，不是相似度分数。
+
+- 补齐第 9 材质 sparkle（上节 8 球缺它）：unlit emissive
+  白 × Extract emission 2；glow_l/r base 改 MatDecl 真值
+  黑（unlit 不改画面）。9 球逐个 draw 对拍 mean
+  0.17–0.67B、max 1B、bad 0（25600px/球）。
+- **vcolor 真通道**：ball uniform 14→15 vec4（240B，
+  `vcolor_enable` offset 224）；body 改上游真形态白底
+  diffuse (1,1,1) × vcolor，vcolor = 渐变 #ffab45→#f06530
+  线性中点，GLSL `base_c` 与 CPU `effective_material`
+  同步乘。负向探针：禁用忽略值、启用真改变、pack offset
+  钉住（glsl selftest）；frame body vcolor 变异真移动该格
+  （frame selftest）。body 球 disc 均值与改前一致
+  （0.3537，数值等价、形态变真）。
+- `src/frame.rt`（595 行）：合成全帧 480×480、3×3 球
+  （160px/格，同 ball 几何/显示），**一个 1008B uniform
+  buffer**（63 vec4：9 header = 双 softbox+fill 灯 rig/
+  env/background/view + 9 材质 ×6 vec4，行取自
+  `GpuBallParams::vec4s` 与 ball 打包同源防漂移）、
+  **一次 draw**。uniform 数组在 lowering 子集外（loud
+  blocked），故 9 材质为命名成员 m0..m8_* 按格选入
+  Private globals；GLSL 由表生成，layout 与 lowering
+  逐项断言（63 member、offset 0..992 步长 16）。
+  readback 首行对应 gl_FragCoord.y 低端（ball w 项同
+  约定，实测行置换后修正，frame main 按 fragY 分行）。
+- 量化（2027-01-01 本机 SwiftShader 实测）：frame
+  fragment SPIR-V 8547 词（ball fragment 4886 词）；
+  frame readback vs CPU mirror 230400px mean 0.4354B、
+  max 1B、bad 0；frame PPM 与逐球 contact sheet
+  独立重解析逐字节最大差 **0B**（一 buffer 帧 =
+  九次单球 draw）。格中心显示 RGB：floor 41,47,50、
+  body 169,113,57、logo 226,223,220、pupil 59,54,62、
+  cheek 174,98,105、backdrop 64,74,78、softbox_l
+  216,224,222、softbox_r 224,220,215、sparkle
+  212,212,212。产物 `build/eevee-material-welcome-
+  frame.ppm`（691215B）+ contact 480×480（3×3）。
+  crate selftest 48→53（glsl vcolor +1、frame +4）；
+  CPU probe 与 gpu_probe 全绿；坏 ICD 负向探针
+  BLOCKED exit 3、无帧。
+
+### 缺口 loud 登记（不假执行）
+
+- **gradient texture**：body 渐变只绑一个 vcolor uniform
+  值（中点），逐顶点/逐像素渐变采样未做；
+  vertexColorGamma 无 typed slot（上游登记残余）。
+- **area 灯**：方向光 power/d² 命名校准，非 area 积分、
+  无 LTC/阴影；**envAtlas**：常数 studio 0.25 env 项，
+  无 atlas 采样/IBL；planar 地板反射、fog/bloom/
+  neutral/exposure 未施加。合成帧是材质球阵列、非场景
+  几何帧，场景级合成（真几何/Extract 消费）不在本线。
+- welcome 无金属（9 材质 metallic 全 0，selftest 钉住），
+  金属 BxDF 仍只有参考球验证；真显卡未验（SwiftShader
+  软件 Vulkan）。
