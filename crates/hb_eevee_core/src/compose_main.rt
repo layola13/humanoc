@@ -1,0 +1,602 @@
+// hb_eevee_core compose_main: full-frame composition
+// root (eevee branch, line 1/8, composition round).
+//
+// Strings the real welcome scene (Extract + 18 GLB
+// parts) through the Eevee stage order sync -> shadow
+// -> GBuffer/deferred -> lighting -> probe/planar ->
+// volume -> post -> film at 854x480, reusing every
+// sibling hb_eevee_* crate's public face read-only
+// (compose_stages.rt) and finishing with the core GPU
+// film accumulate/resolve/display on Vulkan
+// (SwiftShader here) compared against the CPU film
+// oracle. This root is the only place the sibling
+// crates link together; hb_eevee_core lib stays
+// core/std-only and no sibling crate is modified.
+//
+//   eevee-compose [example_dir] [out_prefix] [samples] [ev]
+//     writes <prefix>.ppm (GPU film), <prefix>-cpu.ppm,
+//     <prefix>-diff.ppm under build/. Exit 3 = loud
+//     BLOCKED (missing GLB part / no Vulkan device),
+//     never a proxy scene or fake frame.
+//
+// Stage sub-face placement (Eevee plan anchors in
+// hb_eevee_core::compose::COMPOSE_STAGES): sync,
+// shadow plan, probe capture and froxel grid build run
+// once; GBuffer/lighting/probe-apply/volume-resolve/
+// AO/film-accumulate run per jittered sample. Blocked
+// faces print verbatim from COMPOSE_BLOCKED. bob
+// traced remains the sole acceptance truth; the
+// composed frame enters no preview/gallery/ledger.
+
+mod compose_stages;
+mod gpu_device;
+mod gpu_device_pipeline;
+mod gpu_device_resources;
+mod gpu_device_submit;
+
+use compose_stages::{H, W};
+use gpu_device::{run_gpu_film, GpuFilmOutcome};
+use hb_eevee_core::compose::{
+    frame_delta, ComposeStage, ComposeTrace, StageDelta,
+    COMPOSE_BLOCKED, COMPOSE_STAGES,
+};
+use hb_eevee_core::executor::FrameReport;
+use hb_eevee_core::film_accum::{
+    sample_rng, to_rgba8, DisplayTransform, FilmAccumulator,
+};
+use hb_eevee_core::film_sample::{pixel_jitter, update_sample_table};
+use hb_eevee_core::gpu_film::{
+    compare_rgba8, diff_rgba8, CapturedFrame, CapturedSample,
+};
+use hb_eevee_core::welcome_glb::attach_glb;
+use hb_eevee_core::welcome_scene::{
+    parse_humanoc, rasterize_welcome_layers, WelcomeScene,
+};
+
+fn fail(msg: String) -> ! {
+    use std::io::Write;
+    let s = format!("eevee-compose FAILED: {}\n", msg);
+    let _ = std::io::stderr().write_all(s.as_bytes());
+    std::process::exit(1);
+}
+
+fn blocked_exit(msg: String) -> ! {
+    use std::io::Write;
+    let s = format!("eevee-compose BLOCKED: {}\n", msg);
+    let _ = std::io::stderr().write_all(s.as_bytes());
+    std::process::exit(3);
+}
+
+fn print_line(s: String) {
+    use std::io::Write;
+    let _ = std::io::stdout().write_all(s.as_bytes());
+}
+
+fn parse_or<T: std::str::FromStr + Drop>(
+    args: &[String],
+    idx: usize,
+    default: T,
+    what: &str,
+) -> T {
+    if idx >= args.len() {
+        return default;
+    }
+    match args[idx].parse::<T>() {
+        Ok(v) => v,
+        Err(_) => fail(format!("bad {}: {}", what, args[idx])),
+    }
+}
+
+fn load_scene(dir: &str) -> WelcomeScene {
+    let extract_path =
+        format!("{}/playcanvas_welcome.humanoc", dir);
+    let text = match std::fs::read_to_string(extract_path.as_str()) {
+        Ok(t) => t,
+        Err(e) => fail(format!("read {}: {}", extract_path, e)),
+    };
+    let mut scene = match parse_humanoc(text.as_str()) {
+        Ok(s) => s,
+        Err(e) => fail(String::from(e.msg)),
+    };
+    let mut pi = 0usize;
+    while pi < scene.parts.len() {
+        let file = scene.parts[pi].file.clone();
+        let path = format!("{}/{}", dir, file);
+        let bytes = match std::fs::read(path.as_str()) {
+            Ok(b) => b,
+            Err(e) => blocked_exit(format!(
+                "welcome part {} unreadable ({}); regenerate \
+                 via examples/playcanvas_welcome/gen.ml, \
+                 no proxy scene",
+                path, e
+            )),
+        };
+        if let Err(e) = attach_glb(&mut scene, file.as_str(), &bytes[..])
+        {
+            fail(String::from(e.msg));
+        }
+        pi += 1;
+    }
+    if scene.missing_geometry() > 0 {
+        blocked_exit(String::from(
+            "welcome part GLB geometry not attached",
+        ));
+    }
+    scene
+}
+
+fn zero_delta() -> StageDelta {
+    StageDelta {
+        mean_abs_rgb: [0.0; 3],
+        changed_fraction: 0.0,
+    }
+}
+
+fn delta_of(before: &[[f64; 4]], after: &[[f64; 4]]) -> StageDelta {
+    match frame_delta(before, after) {
+        Ok(d) => d,
+        Err(e) => fail(String::from(e.msg)),
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let dir = if args.is_empty() {
+        String::from("examples/playcanvas_welcome")
+    } else {
+        args[0].clone()
+    };
+    let prefix = if args.len() > 1 {
+        args[1].clone()
+    } else {
+        String::from("build/eevee-compose")
+    };
+    let samples: u64 = parse_or(&args, 2, 8u64, "samples");
+    let exposure: f64 = parse_or(&args, 3, 0.0f64, "exposure_ev");
+    if samples == 0 || samples > 64 {
+        fail(String::from("samples must be in 1..=64"));
+    }
+
+    // Sibling selftests first: composition never runs
+    // on a red crate.
+    let core_n = match hb_eevee_core::selftest() {
+        Ok(n) => n,
+        Err(e) => fail(format!("hb_eevee_core selftest: {}", e.msg)),
+    };
+    let light_n = hb_eevee_light::selftest::run_all()
+        .unwrap_or_else(|e| fail(format!("hb_eevee_light selftest: {}", e)));
+    let deferred_n = hb_eevee_deferred::selftest::run_all()
+        .unwrap_or_else(|e| {
+            fail(format!("hb_eevee_deferred selftest: {}", e))
+        });
+    let material_n = match hb_eevee_material::selftest() {
+        Ok(n) => n,
+        Err(e) => fail(format!("hb_eevee_material selftest: {}", e.message)),
+    };
+    let probe_n = hb_eevee_probe::selftest::run_all()
+        .unwrap_or_else(|e| fail(format!("hb_eevee_probe selftest: {}", e)));
+    let volume_n = hb_eevee_volume::selftest::run_all()
+        .unwrap_or_else(|e| fail(format!("hb_eevee_volume selftest: {}", e)));
+    let post_n = match hb_eevee_post::selftest() {
+        Ok(n) => n,
+        Err(e) => fail(format!("hb_eevee_post selftest: {}", e.msg)),
+    };
+    let shader_n = hb_eevee_shader::selftest::run_all()
+        .unwrap_or_else(|e| fail(format!("hb_eevee_shader selftest: {}", e)));
+    print_line(format!(
+        "eevee-compose selftests: core {} light {} deferred {} \
+         material {} probe {} volume {} post {} shader {}\n",
+        core_n, light_n, deferred_n, material_n, probe_n, volume_n,
+        post_n, shader_n
+    ));
+
+    let mut scene = load_scene(dir.as_str());
+    print_line(format!(
+        "eevee-compose scene: parts {} lights {} triangles {} \
+         vertices {} camera [{:.2}, {:.2}, {:.2}] fov {:.1} \
+         fog {:.3} env {:.2} {}x{} samples {}\n",
+        scene.parts.len(),
+        scene.lights.len(),
+        scene.total_triangles(),
+        scene.total_vertices(),
+        scene.camera_pos[0],
+        scene.camera_pos[1],
+        scene.camera_pos[2],
+        scene.fov_deg,
+        scene.fog_density,
+        scene.env_intensity,
+        W,
+        H,
+        samples
+    ));
+
+    let mut trace = ComposeTrace::new();
+    let mut dispatch = |trace: &mut ComposeTrace,
+                        stage: ComposeStage,
+                        delta: StageDelta| {
+        if let Err(e) = trace.dispatch(stage, delta) {
+            fail(String::from(e.msg));
+        }
+    };
+
+    // ---- sync (once) ----
+    let sync = match compose_stages::sync_once(&scene) {
+        Ok(r) => r,
+        Err(e) => fail(e),
+    };
+    print_line(format!(
+        "stage sync: plan_steps {} anchors {} shader_rows {} \
+         variants {} lowered_words {} material_surfaces {} \
+         post_stages {} post_blocked {}\n",
+        sync.plan_steps,
+        sync.anchors_checked,
+        sync.shader_rows,
+        sync.shader_variants,
+        sync.lowered_words,
+        sync.material_surfaces,
+        sync.post_stages,
+        sync.post_blocked
+    ));
+    dispatch(&mut trace, ComposeStage::Sync, zero_delta());
+
+    // ---- shadow plan (once; factor sampled in lighting) ----
+    let shadow = compose_stages::shadow_plan();
+    if shadow.leaks != 0 {
+        fail(format!("shadow culling leaks {}", shadow.leaks));
+    }
+    print_line(format!(
+        "stage shadow: visible {} tiles {} leaks {} \
+         floor_shadow_any_ref {} floor_px_ref {} \
+         (analytic body-box factor, floor {})\n",
+        shadow.visible,
+        shadow.tiles,
+        shadow.leaks,
+        shadow.floor_shadow_any_ref,
+        shadow.floor_px_ref,
+        compose_stages::SHADOW_FLOOR
+    ));
+
+    // ---- probe capture + froxel grid (once) ----
+    let capture = match compose_stages::probe_capture(&scene) {
+        Ok(c) => c,
+        Err(e) => fail(e),
+    };
+    let volume = match compose_stages::volume_build(&scene) {
+        Ok(v) => v,
+        Err(e) => fail(e),
+    };
+    print_line(format!(
+        "probe capture: env_radiance {:.4} sample_max_err {:.2e} \
+         planar_reflect_err {:.2e} planar_layers {}\n",
+        capture.env_radiance,
+        capture.sample_max_err,
+        capture.planar_reflect_err,
+        capture.planar_layers
+    ));
+    print_line(format!(
+        "volume grid: tex {}x{}x{} sigma {:.5} \
+         mean_transmittance {:.4} sss_channel {}\n",
+        volume.tex[0],
+        volume.tex[1],
+        volume.tex[2],
+        volume.sigma,
+        volume.mean_transmittance,
+        volume.sss_channel
+    ));
+
+    // ---- per-sample stages ----
+    let transform = match DisplayTransform::new(exposure) {
+        Ok(t) => t,
+        Err(e) => fail(String::from(e.msg)),
+    };
+    let mut film = match FilmAccumulator::new(W, H) {
+        Ok(f) => f,
+        Err(e) => fail(String::from(e.msg)),
+    };
+    let mut captured: Vec<CapturedSample> = Vec::new();
+    // Sample-0 stage deltas (linear combined units).
+    let mut d_shadow = zero_delta();
+    let mut d_gbuffer = zero_delta();
+    let mut d_lighting = zero_delta();
+    let mut d_probe = zero_delta();
+    let mut d_volume = zero_delta();
+    let mut d_post = zero_delta();
+    let mut last_stats = None;
+    let mut s = 0u64;
+    while s < samples {
+        let jitter =
+            pixel_jitter(sample_rng(s), 1.5, false, false, 1, s);
+        let table = match update_sample_table(
+            jitter,
+            1.5,
+            false,
+            1,
+            &[],
+            &[],
+        ) {
+            Ok(t) => t,
+            Err(e) => fail(String::from(e.msg)),
+        };
+        let mut combined = vec![[0.0, 0.0, 0.0, 1.0]; W * H];
+        let mut gbuffer: Vec<hb_eevee_core::cpu_scene::GBufferPixel> =
+            Vec::new();
+        let mut reflection: Vec<[f64; 4]> = Vec::new();
+        let mut reflection_weight: Vec<f64> = Vec::new();
+        let stats = match rasterize_welcome_layers(
+            &mut scene,
+            W,
+            H,
+            jitter,
+            &mut combined,
+            &mut gbuffer,
+            &mut reflection,
+            &mut reflection_weight,
+        ) {
+            Ok(v) => v,
+            Err(e) => fail(String::from(e.msg)),
+        };
+        last_stats = Some(stats);
+        // Deferred: core fused shading in `combined` is
+        // superseded by GBuffer lighting below; only the
+        // reflection layer is carried forward.
+        let gbuf = match compose_stages::gbuffer_pack(&gbuffer) {
+            Ok(r) => r,
+            Err(e) => fail(e),
+        };
+        if s == 0 {
+            print_line(format!(
+                "stage gbuffer_deferred: hit {} coverage {:.4} \
+                 header_nonempty {} normal_roundtrip_max_err {:.2e} \
+                 hiz_levels {} hiz_mip_max {:.4} floor_px {} \
+                 reflection_px {} emissive_px {}\n",
+                gbuf.hit,
+                gbuf.hit as f64 / (W * H) as f64,
+                gbuf.header_nonempty,
+                gbuf.normal_roundtrip_max_err,
+                gbuf.hiz_levels,
+                gbuf.hiz_mip_max,
+                stats.floor_px,
+                stats.reflection_px,
+                stats.emissive_px
+            ));
+            let mut albedo_img = vec![[0.0, 0.0, 0.0, 1.0]; W * H];
+            let mut i = 0usize;
+            while i < gbuffer.len() {
+                if gbuffer[i].hit {
+                    albedo_img[i] = [
+                        gbuffer[i].albedo[0],
+                        gbuffer[i].albedo[1],
+                        gbuffer[i].albedo[2],
+                        1.0,
+                    ];
+                }
+                i += 1;
+            }
+            let cleared = vec![[0.0, 0.0, 0.0, 1.0]; W * H];
+            d_gbuffer = delta_of(&cleared, &albedo_img);
+        }
+        // Lighting (shadow factor sampled here; sample 0
+        // also lights without shadow for the delta).
+        let mut lit = vec![[0.0, 0.0, 0.0, 1.0]; W * H];
+        compose_stages::lighting(&scene, &gbuffer, true, &mut lit);
+        if s == 0 {
+            let mut lit_no_shadow =
+                vec![[0.0, 0.0, 0.0, 1.0]; W * H];
+            compose_stages::lighting(
+                &scene,
+                &gbuffer,
+                false,
+                &mut lit_no_shadow,
+            );
+            d_shadow = delta_of(&lit_no_shadow, &lit);
+            let cleared = vec![[0.0, 0.0, 0.0, 1.0]; W * H];
+            d_lighting = delta_of(&cleared, &lit);
+        }
+        combined = lit;
+        // Probe/planar apply.
+        let before = combined.clone();
+        let reflected_px = match compose_stages::probe_planar_apply(
+            &scene,
+            &gbuffer,
+            &reflection,
+            &reflection_weight,
+            &capture,
+            &mut combined,
+        ) {
+            Ok(n) => n,
+            Err(e) => fail(e),
+        };
+        if s == 0 {
+            d_probe = delta_of(&before, &combined);
+            print_line(format!(
+                "stage probe_planar: reflected_px {}\n",
+                reflected_px
+            ));
+        }
+        // Volume resolve.
+        let before = combined.clone();
+        compose_stages::volume_resolve(&volume, &gbuffer, &mut combined);
+        if s == 0 {
+            d_volume = delta_of(&before, &combined);
+        }
+        // Post AO.
+        let before = combined.clone();
+        let post = match compose_stages::post_ao(
+            &scene,
+            &gbuffer,
+            &mut combined,
+        ) {
+            Ok(r) => r,
+            Err(e) => fail(e),
+        };
+        if s == 0 {
+            d_post = delta_of(&before, &combined);
+            print_line(format!(
+                "stage post: ao mean {:.4} min {:.4} \
+                 occluded_px {}\n",
+                post.mean_ao, post.min_ao, post.occluded_px
+            ));
+        }
+        // Film accumulate (CPU oracle + GPU capture).
+        if let Err(e) = film.add_sample_filtered(&combined, &table, 1.0)
+        {
+            fail(String::from(e.msg));
+        }
+        captured.push(CapturedSample {
+            combined,
+            table,
+        });
+        s += 1;
+    }
+
+    dispatch(&mut trace, ComposeStage::Shadow, d_shadow);
+    dispatch(&mut trace, ComposeStage::GBufferDeferred, d_gbuffer);
+    dispatch(&mut trace, ComposeStage::Lighting, d_lighting);
+    dispatch(&mut trace, ComposeStage::ProbePlanar, d_probe);
+    dispatch(&mut trace, ComposeStage::Volume, d_volume);
+    dispatch(&mut trace, ComposeStage::Post, d_post);
+
+    // ---- film resolve/display on GPU (SwiftShader) ----
+    let resolved = match film.resolve() {
+        Ok(r) => r,
+        Err(e) => fail(String::from(e.msg)),
+    };
+    let (cpu_rgba8, cpu_stats) = match to_rgba8(&resolved, &transform) {
+        Ok(v) => v,
+        Err(e) => fail(String::from(e.msg)),
+    };
+    let linear_mean = match hb_eevee_core::film_accum::mean_rgb(&resolved)
+    {
+        Ok(m) => m,
+        Err(e) => fail(String::from(e.msg)),
+    };
+    let frame = CapturedFrame {
+        report: FrameReport {
+            steps_executed: 0,
+            steps_skipped: 0,
+            samples: film.samples,
+            width: W,
+            height: H,
+            linear_mean_rgb: linear_mean,
+            stats: cpu_stats,
+        },
+        samples: captured,
+        cpu_rgba8: cpu_rgba8.clone(),
+        cpu_stats,
+    };
+    let report = match run_gpu_film(
+        &frame,
+        W,
+        H,
+        transform.exposure_scale(),
+    ) {
+        GpuFilmOutcome::Ok(r) => r,
+        GpuFilmOutcome::Blocked(r) => blocked_exit(r),
+        GpuFilmOutcome::Err(r) => fail(r),
+    };
+    let cmp = match compare_rgba8(&report.pixels[..], &cpu_rgba8[..]) {
+        Ok(c) => c,
+        Err(e) => fail(String::from(e.msg)),
+    };
+    if cmp.max_byte_diff > 2 || cmp.mean_abs_byte_diff > 0.05 {
+        fail(format!(
+            "GPU/CPU film compare out of tolerance: max {} mean {:.4}",
+            cmp.max_byte_diff, cmp.mean_abs_byte_diff
+        ));
+    }
+    let d_film = {
+        // Film delta: resolved linear vs sample-0 combined
+        // is not retained; report resolved mean magnitude
+        // as the stage effect size (documented in docs).
+        StageDelta {
+            mean_abs_rgb: linear_mean,
+            changed_fraction: 1.0,
+        }
+    };
+    dispatch(&mut trace, ComposeStage::Film, d_film);
+    let stages_done = match trace.finish() {
+        Ok(n) => n,
+        Err(e) => fail(String::from(e.msg)),
+    };
+
+    let write_ppm = |path: &str, rgba8: &[u8]| {
+        let bytes =
+            match hb_eevee_core::film_accum::ppm_bytes(W, H, rgba8) {
+                Ok(b) => b,
+                Err(e) => fail(String::from(e.msg)),
+            };
+        if let Err(e) = std::fs::write(path, &bytes[..]) {
+            fail(format!("write {}: {}", path, e));
+        }
+    };
+    let gpu_ppm = format!("{}.ppm", prefix);
+    let cpu_ppm = format!("{}-cpu.ppm", prefix);
+    let diff_ppm = format!("{}-diff.ppm", prefix);
+    write_ppm(&gpu_ppm, &report.pixels[..]);
+    write_ppm(&cpu_ppm, &cpu_rgba8[..]);
+    let diff = match diff_rgba8(&report.pixels[..], &cpu_rgba8[..]) {
+        Ok(d) => d,
+        Err(e) => fail(String::from(e.msg)),
+    };
+    write_ppm(&diff_ppm, &diff[..]);
+
+    // Stage trace + blocked registry, verbatim.
+    let mut i = 0usize;
+    while i < trace.deltas.len() {
+        let (stage, delta) = trace.deltas[i];
+        let spec = COMPOSE_STAGES[i];
+        print_line(format!(
+            "trace {} {} owner={} delta_mean_abs=({:.5},{:.5},{:.5}) \
+             changed={:.4}\n",
+            i,
+            spec.name,
+            spec.owner,
+            delta.mean_abs_rgb[0],
+            delta.mean_abs_rgb[1],
+            delta.mean_abs_rgb[2],
+            delta.changed_fraction
+        ));
+        let _ = stage;
+        i += 1;
+    }
+    let mut b = 0usize;
+    while b < COMPOSE_BLOCKED.len() {
+        let (stage, face, why) = COMPOSE_BLOCKED[b];
+        print_line(format!(
+            "BLOCKED {:?}: {} -- {}\n",
+            stage, face, why
+        ));
+        b += 1;
+    }
+    let stats = last_stats.unwrap();
+    print_line(format!(
+        "eevee-compose: stages {} device \"{}\" type {} api {:#x} \
+         {}x{} samples {} draws {} descriptors {} atlas_texels {} \
+         coverage {:.4} reflection_px {} linear_mean=({:.4},{:.4},{:.4}) \
+         gpu_cpu exact {:.2}% max_byte_diff {} mean_abs_byte_diff {:.4} \
+         cpu_checksum {:016x} -> {} {} {} (composed eevee frame, \
+         build/ only; bob traced sole acceptance, no preview/ledger)\n",
+        stages_done,
+        report.device_name,
+        report.device_type,
+        report.api_version,
+        W,
+        H,
+        samples,
+        report.draws,
+        report.descriptors,
+        report.atlas_texels,
+        stats.covered as f64 / (W * H) as f64,
+        stats.reflection_px,
+        linear_mean[0],
+        linear_mean[1],
+        linear_mean[2],
+        100.0 * cmp.exact_pixels as f64 / cmp.pixels as f64,
+        cmp.max_byte_diff,
+        cmp.mean_abs_byte_diff,
+        cpu_stats.checksum,
+        gpu_ppm,
+        cpu_ppm,
+        diff_ppm
+    ));
+}

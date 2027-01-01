@@ -1,45 +1,27 @@
 // hb_eevee_core welcome_scene: real-scene wiring for the
 // frame executor (eevee branch, line 1/8, scene wiring).
 //
-// Source of truth is the committed Extract package
+// Source of truth: committed Extract
 // examples/playcanvas_welcome/playcanvas_welcome.humanoc
-// (the same declaration set main.rt materialises and bob
-// traced renders for preview/png/playcanvas_welcome.png)
-// plus the true GLB parts gen.ml regenerates beside it
-// (tools/glb.ml layout: glTF y-up positions/normals,
-// uint32 indices, one primitive). This module parses that
-// Extract text and those GLB bytes (caller supplies file
-// contents; lib stays core/std-only, no IO), converts
-// geometry back to the bob z-up scene frame
-// (x,y,z)_gltf -> (x,-z,y)_bob, and rasterises it on CPU
-// into the executor's combined/gbuffer at the
-// DeferredRender step: z-buffered triangles, per-pixel
-// Lambert + Blinn specular + clearcoat lobe, emissive,
-// area lights approximated as points with inverse-square
-// falloff (named calibration scale), studio env ambient
-// from the Extract environment declaration, body vertex
-// gradient (#ffab45 -> #f06530 by height, the gradient.png
-// ramp), and planar floor reflection by rendering the
-// non-floor geometry mirrored across z=0 with the same
-// camera (equivalent to a mirrored camera for a planar
-// reflector) and Fresnel-blending it into floor texels.
-// Background fill, contact AO and exponential fog run at
-// their own executor steps (BackgroundRender /
-// AmbientOcclusionPass / VolumeResolve), so the pass
-// order and resource dependencies stay the passes.rt
-// contract; film accumulate/resolve/display then execute
-// on GPU via gpu_film/gpu_main (SwiftShader).
+// (same declarations main.rt materialises and bob traced
+// renders) plus true GLB parts gen.ml regenerates beside
+// it. Parses Extract + GLB bytes (caller supplies file
+// contents; lib core/std-only, no IO), converts geometry
+// to bob z-up (x,y,z)_gltf -> (x,-z,y)_bob, rasterises on
+// CPU into combined/gbuffer at DeferredRender: z-buffer,
+// Lambert + Blinn + clearcoat, emissive, area lights as
+// points (named calibration), studio env ambient, body
+// gradient (#ffab45 -> #f06530), planar floor reflection
+// (non-floor geometry mirrored across z=0, Fresnel blend).
+// Background/contact AO/fog run at their own executor
+// steps; film runs on GPU via gpu_film/gpu_main.
 //
 // Honest bounds: CPU raster shading is NOT Eevee GPU
-// shading (still loud BLOCKED, GpuStrict unchanged) and
-// not bob path tracing: no shadows, no env-atlas IBL
-// sampling (ambient term only), no bloom/vignette, area
-// lights are points, reflection is unblurred planar.
-// Blender Eevee is GPL-2.0-or-later; nothing is copied,
-// the algorithms are textbook rasterisation/planar
-// reflection. bob traced remains the sole acceptance
-// truth; welcome eevee frames enter no preview/gallery/
-// similarity ledger.
+// shading (loud BLOCKED, GpuStrict unchanged) and not bob
+// path tracing: no shadows, no env-atlas IBL sampling,
+// no bloom/vignette, area lights are points, reflection
+// unblurred. Eevee is GPL-2.0-or-later; nothing copied.
+// bob traced sole acceptance; frames enter no ledger.
 
 use crate::cpu_scene::{GBufferPixel, SCENE_FAR};
 use crate::defines::{blocked, eevee_err, EeveeResult};
@@ -776,6 +758,41 @@ pub fn rasterize_welcome(
     combined: &mut [[f64; 4]],
     gbuffer: &mut Vec<GBufferPixel>,
 ) -> EeveeResult<WelcomeStats> {
+    let mut reflection: Vec<[f64; 4]> = Vec::new();
+    let mut reflection_weight: Vec<f64> = Vec::new();
+    rasterize_welcome_layers(
+        scene,
+        width,
+        height,
+        jitter,
+        combined,
+        gbuffer,
+        &mut reflection,
+        &mut reflection_weight,
+    )
+}
+
+/// Layer-separated form for the compose pipeline
+/// (compose.rt): same raster and same combined output as
+/// rasterize_welcome, plus the planar reflection layer
+/// before blending — `reflection[i]` is the mirrored
+/// scene shaded at floor texel i (alpha 1 where present,
+/// 0 elsewhere) and `reflection_weight[i]` is the blend
+/// weight w with combined = lit*(1-w) + reflection*0.75*w
+/// already applied. Compose re-lights from the GBuffer
+/// and re-applies this layer at its probe/planar stage;
+/// the reflection shading itself stays shade_pixel (CPU
+/// raster, unblurred), registered in docs.
+pub fn rasterize_welcome_layers(
+    scene: &mut WelcomeScene,
+    width: usize,
+    height: usize,
+    jitter: [f64; 2],
+    combined: &mut [[f64; 4]],
+    gbuffer: &mut Vec<GBufferPixel>,
+    reflection: &mut Vec<[f64; 4]>,
+    reflection_weight: &mut Vec<f64>,
+) -> EeveeResult<WelcomeStats> {
     if scene.missing_geometry() > 0 {
         return Err(blocked(
             "BLOCKED: hb_eevee_core welcome part GLB \
@@ -801,6 +818,8 @@ pub fn rasterize_welcome(
         vertices: scene.total_vertices(),
     };
     gbuffer.clear();
+    reflection.clear();
+    reflection_weight.clear();
     scene.scratch_world = vec![[0.0; 3]; n];
     scene.scratch_floor = vec![false; n];
     let mut i = 0usize;
@@ -813,7 +832,14 @@ pub fn rasterize_welcome(
                 depth: SCENE_FAR,
                 hit: false,
                 is_ground: false,
+                world: [0.0; 3],
+                roughness: 1.0,
+                clearcoat: 0.0,
+                emissive: [0.0; 3],
+                part_index: -1,
             });
+            reflection.push([0.0, 0.0, 0.0, 0.0]);
+            reflection_weight.push(0.0);
             i += 1;
             continue;
         }
@@ -823,6 +849,8 @@ pub fn rasterize_welcome(
         let is_floor = part.name == "floor";
         let mut rgb =
             shade_pixel(scene, world, normal, &part.material);
+        let mut refl_layer = [0.0, 0.0, 0.0, 0.0];
+        let mut refl_weight = 0.0f64;
         if is_floor && refl_buf.part[i] >= 0 {
             let rp = &scene.parts[refl_buf.part[i] as usize];
             let refl = shade_pixel(
@@ -849,8 +877,12 @@ pub fn rasterize_welcome(
                     rgb[c] * (1.0 - w) + refl[c] * 0.75 * w;
                 c += 1;
             }
+            refl_layer = [refl[0], refl[1], refl[2], 1.0];
+            refl_weight = w;
             stats.reflection_px += 1;
         }
+        reflection.push(refl_layer);
+        reflection_weight.push(refl_weight);
         combined[i] = [rgb[0], rgb[1], rgb[2], 1.0];
         stats.covered += 1;
         if is_floor {
@@ -867,6 +899,15 @@ pub fn rasterize_welcome(
             depth: main_buf.depth[i],
             hit: true,
             is_ground: is_floor,
+            world,
+            roughness: part.material.roughness,
+            clearcoat: part.material.clearcoat,
+            emissive: [
+                part.material.emissive[0] * part.material.emission,
+                part.material.emissive[1] * part.material.emission,
+                part.material.emissive[2] * part.material.emission,
+            ],
+            part_index: pi,
         });
         i += 1;
     }

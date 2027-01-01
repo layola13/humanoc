@@ -485,3 +485,214 @@ let () =
      raster, GPU film SwiftShader) and compared against \
      bob traced preview under build/; bob traced sole \
      acceptance, eevee frame in no preview/ledger"
+
+(* ---- Full-frame composition stage (compose_main.rt) ----
+   All eight hb_eevee_* crates linked read-only into one
+   standalone root: welcome Extract+GLB through sync ->
+   shadow -> GBuffer/deferred -> lighting -> probe/
+   planar -> volume -> post -> film (GPU film on
+   SwiftShader) at 854x480, quantified against the bob
+   traced preview under build/ only. Difference report,
+   not a similarity score; bob traced sole acceptance,
+   composed frame in no preview/gallery/ledger. *)
+let compose_bin = "build/eevee-compose"
+
+let compose_crates = [
+  ("hb_pc_spirv", "crates/hb_pc_spirv/src/lib.rt",
+   ["core"; "std"]);
+  ("hb_pc_graphics", "crates/hb_pc_graphics/src/lib.rt",
+   ["core"; "std"; "hb_pc_spirv"]);
+  ("hb_eevee_core", "crates/hb_eevee_core/src/lib.rt",
+   ["core"; "std"]);
+  ("hb_eevee_light", "crates/hb_eevee_light/src/lib.rt",
+   ["core"; "std"]);
+  ("hb_eevee_probe", "crates/hb_eevee_probe/src/lib.rt",
+   ["core"; "std"]);
+  ("hb_eevee_deferred", "crates/hb_eevee_deferred/src/lib.rt",
+   ["core"; "std"]);
+  ("hb_eevee_volume", "crates/hb_eevee_volume/src/lib.rt",
+   ["core"; "std"]);
+  ("hb_eevee_material", "crates/hb_eevee_material/src/lib.rt",
+   ["core"; "std"]);
+  ("hb_eevee_post", "crates/hb_eevee_post/src/lib.rt",
+   ["core"; "std"]);
+  ("hb_eevee_shader", "crates/hb_eevee_shader/src/lib.rt",
+   ["core"; "std"; "hb_pc_spirv"]);
+  ("hb_gpu", "crates/hb_gpu/src/lib.rt",
+   ["core"; "std"; "hb_pc_spirv"; "hb_pc_graphics"]);
+  ("eevee_compose", "crates/hb_eevee_core/src/compose_main.rt",
+   ["core"; "std"; "hb_eevee_core"; "hb_eevee_light";
+    "hb_eevee_probe"; "hb_eevee_deferred"; "hb_eevee_volume";
+    "hb_eevee_material"; "hb_eevee_post"; "hb_eevee_shader";
+    "hb_pc_spirv"; "hb_gpu"]);
+]
+
+(* build_gpu_crate/gpu_deps read gpu_crates; the compose
+   graph is a superset with the same per-crate deps, so
+   register it by rebuilding the lookup through a
+   shadow list the helpers consult first. *)
+let compose_deps name =
+  match List.find_opt (fun (n, _, _) -> n = name) compose_crates with
+  | Some (_, _, deps) -> deps
+  | None -> gpu_deps name
+
+let rec compose_transitive name =
+  let below =
+    List.concat_map
+      (fun d -> compose_transitive d @ [d]) (compose_deps name)
+  in
+  List.fold_left
+    (fun acc d -> if List.mem d acc then acc else acc @ [d])
+    [] below
+
+let build_compose_crate (name, root, deps) =
+  let rti = gpu_artifact name ".rti" in
+  let rtc = gpu_artifact name ".rtc" in
+  let rtb = gpu_artifact name ".rtb" in
+  let rtg = gpu_artifact name ".rtg" in
+  let rts = gpu_artifact name ".rts" in
+  let stale =
+    not (Sys.file_exists rts)
+    || dir_newer (Filename.dirname root) rts
+    || List.exists
+         (fun d -> newer (gpu_artifact d ".rti") rts)
+         (compose_transitive name)
+  in
+  if not stale then
+    Printf.printf "eevee-compose probe: %s cached\n%!" name
+  else begin
+    let dep_args =
+      List.concat_map
+        (fun d -> [ "--interface"; gpu_artifact d ".rti";
+                    "--codegen-interface"; gpu_artifact d ".rtc" ])
+        deps
+    in
+    let step s extra =
+      run ([ rattle; s; "--crate-name"; name;
+             "--library-crates"; Rattle_std.library_crates ] @ extra)
+    in
+    step "interface"
+      ([ "--output"; rti; "--codegen-output"; rtc ] @ dep_args @ [ root ]);
+    step "bodies"
+      ([ "--output"; rtb; "--export-output"; rtg ] @ dep_args @ [ root ]);
+    step "object"
+      ([ "--output"; rts; rtb ]
+       @ List.map (fun d -> gpu_artifact d ".rtg")
+           (compose_transitive name))
+  end
+
+let () =
+  ignore (Sys.command ("mkdir -p " ^ Filename.quote gpu_obj_dir));
+  ignore (Rattle_std.ensure ~rattle ~lib);
+  List.iter build_compose_crate compose_crates;
+  let objects =
+    List.map (fun (name, _) -> gpu_artifact name ".rts")
+      Rattle_std.crates
+    @ List.map (fun (name, _, _) -> gpu_artifact name ".rts")
+        compose_crates
+  in
+  let imports_o = gpu_obj_dir ^ "/eevee_compose.imports.o" in
+  let image = gpu_obj_dir ^ "/eevee_compose.image" in
+  run ([ rattle; "imports"; "--crate-name"; "eevee_compose";
+         "--library-crates"; Rattle_std.library_crates;
+         "--output"; imports_o ] @ objects);
+  run [ cc; imports_o; "-o"; image; vulkan_flag ();
+        "-lpthread"; "-ldl"; "-lm" ];
+  run ([ rattle; "link"; "--crate-name"; "eevee_compose";
+         "--library-crates"; Rattle_std.library_crates;
+         "--output"; compose_bin; "--unproved"; "--image"; image ]
+       @ objects);
+  let icd =
+    getenv_or "EEVEE_GPU_ICD"
+      "/opt/meta-chromium/vk_swiftshader_icd.json"
+  in
+  let samples = getenv_or "EEVEE_COMPOSE_SAMPLES" "8" in
+  let cmd =
+    "VK_ICD_FILENAMES=" ^ Filename.quote icd ^ " "
+    ^ String.concat " "
+        (List.map Filename.quote
+           [ compose_bin; "examples/playcanvas_welcome";
+             "build/eevee-compose"; samples; "0.0" ])
+  in
+  Printf.printf "+ %s\n%!" cmd;
+  let code = Sys.command cmd in
+  if code <> 0 then begin
+    Printf.eprintf
+      "eevee-compose probe FAILED: binary exit %d \
+       (3 = no Vulkan ICD/device or missing GLB part, \
+       loud BLOCKED)\n%!"
+      code;
+    exit code
+  end;
+  verify_ppm "build/eevee-compose.ppm" 854 480;
+  verify_ppm "build/eevee-compose-cpu.ppm" 854 480;
+  let eevee = read_ppm "build/eevee-compose.ppm" in
+  let (bw, bh, bob) =
+    decode_png "preview/png/playcanvas_welcome.png"
+  in
+  if bw <> 854 || bh <> 480 then
+    failwith
+      (Printf.sprintf "bob preview %dx%d, want 854x480" bw bh);
+  let n = 854 * 480 in
+  let mae = Array.make 3 0.0 in
+  let mse = ref 0.0 in
+  for i = 0 to n - 1 do
+    for ch = 0 to 2 do
+      let d =
+        float_of_int (Char.code eevee.[i * 3 + ch])
+        -. float_of_int (Char.code bob.[i * 3 + ch])
+      in
+      mae.(ch) <- mae.(ch) +. abs_float d;
+      mse := !mse +. (d *. d)
+    done
+  done;
+  let mae = Array.map (fun s -> s /. float_of_int n) mae in
+  let rmse = sqrt (!mse /. float_of_int (n * 3)) in
+  let (bmean, bcov, bzone, bbright) = frame_stats 854 480 bob in
+  let (emean, ecov, ezone, ebright) =
+    frame_stats 854 480 eevee
+  in
+  let side = Bytes.create (854 * 2 * 480 * 3) in
+  for y = 0 to 479 do
+    Bytes.blit_string bob (y * 854 * 3) side
+      (y * 854 * 2 * 3) (854 * 3);
+    Bytes.blit_string eevee (y * 854 * 3) side
+      ((y * 854 * 2 * 3) + (854 * 3)) (854 * 3)
+  done;
+  Png_palette.write_png_rgb8
+    "build/eevee-compose-side-by-side.png" (854 * 2) 480
+    (Bytes.to_string side);
+  let lines =
+    [ "eevee compose vs bob traced (854x480, build/ only)";
+      "left=bob traced preview/png/playcanvas_welcome.png \
+       right=eevee compose (sync->shadow->gbuffer->lighting\
+       ->probe/planar->volume->post->film, SwiftShader)";
+      Printf.sprintf
+        "bob   mean_rgb=(%.1f,%.1f,%.1f) coverage_proxy=%.4f \
+         reflection_zone_mean_lum=%.1f bright_frac=%.4f"
+        bmean.(0) bmean.(1) bmean.(2) bcov bzone bbright;
+      Printf.sprintf
+        "eevee mean_rgb=(%.1f,%.1f,%.1f) coverage_proxy=%.4f \
+         reflection_zone_mean_lum=%.1f bright_frac=%.4f"
+        emean.(0) emean.(1) emean.(2) ecov ezone ebright;
+      Printf.sprintf
+        "diff mae_rgb=(%.2f,%.2f,%.2f) rmse=%.2f \
+         mean_delta=(%.1f,%.1f,%.1f) coverage_delta=%.4f \
+         zone_lum_delta=%.1f zone_bright_delta=%.4f (byte \
+         units; different renderer/lighting, not a \
+         similarity score, no ledger)"
+        mae.(0) mae.(1) mae.(2) rmse
+        (emean.(0) -. bmean.(0))
+        (emean.(1) -. bmean.(1))
+        (emean.(2) -. bmean.(2))
+        (ecov -. bcov) (ezone -. bzone) (ebright -. bbright) ]
+  in
+  List.iter print_endline lines;
+  let oc = open_out "build/eevee-compose-stats.txt" in
+  List.iter (fun l -> output_string oc (l ^ "\n")) lines;
+  close_out oc;
+  print_endline
+    "probe ok: eevee compose frame executed (all eight \
+     hb_eevee_* crates, GPU film SwiftShader) and compared \
+     against bob traced preview under build/; bob traced \
+     sole acceptance, eevee frame in no preview/ledger"

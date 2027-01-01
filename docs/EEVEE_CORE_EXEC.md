@@ -31,7 +31,10 @@ GPU shading 仍大声 BLOCKED（`GpuStrict` 在第一个 backend 步失败，
 | `src/gpu_device_resources.rt` | 299 | Vulkan handle 所有权 + image/buffer 创建 |
 | `src/gpu_device_pipeline.rt` | 177 | graphics pipeline 创建 |
 | `src/gpu_device_submit.rt` | 282 | 上传 barrier/copy + draw + readback 提交 |
-| `probe.ml` | 487 | CPU probe + GPU 构建链/运行/PPM 校验 + welcome 对照（OCaml） |
+| `probe.ml` | 698 | CPU probe + GPU 构建链/运行/PPM 校验 + welcome/compose 对照（OCaml） |
+| `src/compose.rt` | 595 | 合成编排契约：阶段表/blocked 登记/trace 状态机/delta 与帧量化（lib 内纯面） |
+| `src/compose_stages.rt` | 991 | 各阶段 apply 面（只读复用 sibling hb_eevee_* 公开面；不进 lib） |
+| `src/compose_main.rt` | 602 | 合成独立 root：八 crate 链接 + GPU film + trace/blocked 打印 |
 
 `gpu_device*.rt`/`gpu_main.rt` 不进 `lib.rt`：`hb_eevee_core` 库保持
 core/std only（hb_cli 依赖不变），extern 声明仍只在 `hb_gpu::sys`
@@ -188,6 +191,93 @@ exact 100.00%、max_byte_diff 1）：
   左 softbox/地板反射对位；eevee 背景无 teal/warm 辉光
   梯度、body 更暗偏红、反射未模糊（softbox 反射整块）、
   无 bloom/vignette、无阴影
+
+## 合成全帧管线编排（八 crate 一帧，854×480）
+
+welcome 真场景（Extract + 18 GLB parts）按 Eevee 顺序串成一帧：
+sync→shadow→GBuffer/deferred→lighting→probe/planar→volume→
+post→film。跨 crate 链接不能进 lib（core/std only、共享
+build 图不由本线改），故执行面是独立 root
+`compose_main.rt`+`compose_stages.rt`（同 gpu_main 纪律），
+只读调用 sibling crate 公开面、不改他线 crate；lib 内
+`compose.rt` 是共享契约：阶段表（owner/anchors/mode）、
+blocked 登记（15 条，root 逐字打印）、trace 状态机
+（乱序/缺阶段大声失败锁存）、delta/帧量化。anchors 全部
+在 passes 全特性 frame plan 内校验（25 个）。
+GBufferPixel 扩通道（world/roughness/clearcoat/emissive/
+part_index），welcome 光栅另出 reflection layer
+（`rasterize_welcome_layers`，combined 与原函数逐像素同式），
+合成 lighting 从 GBuffer 真重打光、core 融合着色被取代、
+仅 reflection layer 保留（core shade_pixel、未模糊，登记）。
+
+各阶段真执行面：sync=plan 校验+shader 5 variant
+select/emit/lower（2645 words）+material 9 surfaces 与
+Extract roughness 对拍+post chain plan（5 stages/
+blocked 8）；shadow=light cull（visible 3/tiles 405/
+leaks 0）+解析 body-box shadow factor（floor 0.15 命名
+标定，lighting 内采样）；GBuffer=CPU 光栅+deferred
+header/normal pack（roundtrip max err 3.16e-7）+HiZ
+7 mip；lighting=material GGX/clearcoat + deferred
+two-bin combine（diffuse×albedo、reflection 预乘、
+emissive seed、clamp 16；辐照度标定 power×0.13×π/d²
+使 Lambert 1/π 落回 core 尺度，cone 用 PC 40/60）；
+probe/planar=常数 env（0.25×0.55=0.1375）octahedral
+capture+SH（sample max err 8.47e-7）ambient/env-spec
+（ENV_SPEC_SCALE 0.30 命名标定）+planar 数学校验
+（reflect err 0）+reflection layer 混合；volume=
+froxel grid 214×120×64（σ=0.0098，mean T 0.8956，
+SSS 通道 0 登记）CPU integrate/resolve，per-froxel
+解析 shadow+cone+HG scatter；post=post GTAO
+（slices2/steps8，mean AO 0.9973/min 0.2967/
+occluded 12520）；film=8 samples jitter 累积+
+SwiftShader GPU accumulate/resolve/display，CPU oracle
+对拍 exact 100.00%、max_byte_diff 1。
+
+```text
+ocaml -I tools crates/hb_eevee_core/probe.ml   # 含 compose 阶段
+build/eevee-compose examples/playcanvas_welcome \
+  build/eevee-compose 8 0.0                    # VK_ICD 钉 SwiftShader
+```
+
+产物只在 `build/`：`eevee-compose.ppm`（GPU film）、
+`-cpu.ppm`、`-diff.ppm`、`eevee-compose-side-by-side.png`
+（左 bob traced / 右 compose）、`eevee-compose-stats.txt`。
+不进 preview/画廊/相似度台账，bob traced 仍唯一验收。
+负例已验：缺 GLB exit 3、无 ICD exit 3，均无帧产出。
+
+实测（2027-01-01，SwiftShader 软件 Vulkan，8 samples）：
+selftests core 151（144+compose 7）light 39 deferred 45
+material 53 probe 62 volume 120 post 144 shader 41；
+coverage 0.8070，reflection_px 39542，linear mean
+(0.1909,0.1999,0.1830)，cpu checksum f86ff709a987e010。
+阶段 delta（sample0 线性 combined mean_abs/changed）：
+sync 0/0、shadow (0.0002,0.0003,0.0004)/0.2729、
+gbuffer albedo (0.140,0.082,0.059)/0.8060、lighting
+(0.146,0.160,0.149)/0.9997、probe/planar
+(0.050,0.045,0.039)/0.8060、volume
+(0.013,0.015,0.015)/1.0、post (0.0019,0.0016,0.0015)/
+0.1670、film 为 resolved 线性均值（非 delta，登记）。
+与 bob traced 量化对照（byte 单位，差异报告不是
+相似度分）：mean_rgb bob (70.4,71.4,60.1) vs compose
+(73.4,70.3,65.7)，delta (+3.0,-1.1,+5.6)；
+coverage_proxy bob 0.3580 vs 0.1679（背景平坦无
+softbox 辉光梯度）；反射区 mean_lum bob 40.0 vs
+58.2（+18.2，未模糊反射+env 掠射高估），bright_frac
+0.2152 vs 0.2223；MAE (32.0,34.7,35.9)，RMSE 51.4。
+目检：构图/主体/眼睛腮红/softbox/地板反射对位，
+body 更暗偏红、背景无 teal/warm 辉光、无 bloom/
+vignette、阴影仅解析 factor（地板影弱）。
+
+合成 blocked（15 条全表在 compose.rt COMPOSE_BLOCKED，
+root 逐字打印）：depsgraph/object_sync 执行与
+nodetree codegen、BSL body 执行、VSM GPU/PCF 与
+圆角/logo/眼/腮 caster（box proxy）、GPU GBuffer
+MRT/tile classify、area LTC、diffuse Fresnel 与
+clearcoat 层衰减、envAtlas 资产 capture、planar
+GPU capture/模糊、froxel GPU compute、welcome SSS
+（无声明，零通道）、motion blur/DOF（静态帧无
+velocity/focus 输入）、bloom/vignette、AgX/Filmic、
+>64 samples。缺口大声登记，不假装执行。
 
 ## blocked 残余（不注水）
 

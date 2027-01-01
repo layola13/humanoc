@@ -1,0 +1,595 @@
+// hb_eevee_core compose: full-frame pipeline
+// orchestration contract (eevee branch, line 1/8,
+// composition round).
+//
+// One welcome frame is strung through the Eevee stage
+// order sync -> shadow -> GBuffer/deferred -> lighting
+// -> probe/planar -> volume -> post -> film, reusing
+// the public faces of the sibling hb_eevee_* crates
+// read-only. Cross-crate linking cannot live in this
+// lib (hb_eevee_core stays core/std-only in hb_cli, no
+// shared build-graph edit from this line), so the
+// executable composition is the standalone root
+// compose_main.rt, exactly like gpu_main.rt links
+// hb_pc_spirv + hb_gpu. This module is the pure part
+// both sides share: the stage table (owner crate,
+// passes.rt anchor steps, execution mode), the loud
+// blocked registry for faces no crate executes yet, a
+// trace state machine that refuses out-of-order or
+// repeated stages, and the per-stage frame-delta /
+// frame-compare quantification the root reports.
+//
+// Honest bounds: stage order here is the composition
+// order. Inside Eevee's own plan (passes.rt) capture
+// and planar set_view run before the deferred pass and
+// shadow maps are rendered during sync; the anchors
+// below name those steps so the mapping is auditable,
+// and the root documents where each sub-face actually
+// runs (plan/capture once, apply per sample). A stage
+// marked Partial executes a real CPU/SwiftShader face
+// with registered gaps; Blocked faces never produce
+// pixels and are never silently approximated. Blender
+// Eevee is GPL-2.0-or-later: stage names/order are
+// interface facts, no upstream code is copied. bob
+// traced remains the sole acceptance truth; composed
+// eevee frames enter no preview/gallery/ledger.
+
+use crate::defines::{eevee_err, EeveeResult};
+use crate::passes::{build_frame_plan, plan_index, FrameConfig, PassStep};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComposeStage {
+    Sync,
+    Shadow,
+    GBufferDeferred,
+    Lighting,
+    ProbePlanar,
+    Volume,
+    Post,
+    Film,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageMode {
+    /// Real execution face, no registered gap in the
+    /// welcome configuration.
+    Executed,
+    /// Real execution with loud registered gaps
+    /// (COMPOSE_BLOCKED entries for this stage).
+    Partial,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StageSpec {
+    pub stage: ComposeStage,
+    pub name: &'static str,
+    /// Owning sibling crate(s) whose public face runs.
+    pub owner: &'static str,
+    /// passes.rt steps this stage corresponds to.
+    pub anchors: &'static [PassStep],
+    pub mode: StageMode,
+}
+
+pub const COMPOSE_STAGES: &[StageSpec] = &[
+    StageSpec {
+        stage: ComposeStage::Sync,
+        name: "sync",
+        owner: "hb_eevee_core+hb_eevee_shader+hb_eevee_material+hb_eevee_post",
+        anchors: &[
+            PassStep::InitModules,
+            PassStep::RequestStaticShaders,
+            PassStep::BeginSyncModules,
+            PassStep::ObjectSyncWalk,
+            PassStep::EndSyncModules,
+        ],
+        mode: StageMode::Partial,
+    },
+    StageSpec {
+        stage: ComposeStage::Shadow,
+        name: "shadow",
+        owner: "hb_eevee_light",
+        anchors: &[PassStep::ShadowsSetView, PassStep::LightsSetView],
+        mode: StageMode::Partial,
+    },
+    StageSpec {
+        stage: ComposeStage::GBufferDeferred,
+        name: "gbuffer_deferred",
+        owner: "hb_eevee_core+hb_eevee_deferred",
+        anchors: &[
+            PassStep::GBufferAcquire,
+            PassStep::HizSetSource,
+            PassStep::DeferredRender,
+            PassStep::GBufferRelease,
+        ],
+        mode: StageMode::Partial,
+    },
+    StageSpec {
+        stage: ComposeStage::Lighting,
+        name: "lighting",
+        owner: "hb_eevee_material+hb_eevee_deferred+hb_eevee_light",
+        anchors: &[PassStep::DeferredRender, PassStep::BackgroundRender],
+        mode: StageMode::Partial,
+    },
+    StageSpec {
+        stage: ComposeStage::ProbePlanar,
+        name: "probe_planar",
+        owner: "hb_eevee_probe+hb_eevee_core",
+        anchors: &[
+            PassStep::CaptureWorld,
+            PassStep::CaptureProbes,
+            PassStep::PlanarProbesSetView,
+        ],
+        mode: StageMode::Partial,
+    },
+    StageSpec {
+        stage: ComposeStage::Volume,
+        name: "volume",
+        owner: "hb_eevee_volume",
+        anchors: &[
+            PassStep::VolumeSetView,
+            PassStep::VolumePrepass,
+            PassStep::VolumeCompute,
+            PassStep::VolumeResolve,
+        ],
+        mode: StageMode::Partial,
+    },
+    StageSpec {
+        stage: ComposeStage::Post,
+        name: "post",
+        owner: "hb_eevee_post",
+        anchors: &[
+            PassStep::AmbientOcclusionPass,
+            PassStep::PostFxMotionBlur,
+            PassStep::PostFxDepthOfField,
+        ],
+        mode: StageMode::Partial,
+    },
+    StageSpec {
+        stage: ComposeStage::Film,
+        name: "film",
+        owner: "hb_eevee_core",
+        anchors: &[PassStep::FilmAccumulate, PassStep::RenderReadResult],
+        mode: StageMode::Partial,
+    },
+];
+
+/// Loud blocked registry: (stage, face, why). Every
+/// entry is a face the composition does NOT execute;
+/// the root prints this table verbatim so a composed
+/// frame can never be read as full Eevee execution.
+pub const COMPOSE_BLOCKED: &[(ComposeStage, &'static str, &'static str)] = &[
+    (
+        ComposeStage::Sync,
+        "depsgraph/object_sync execution + material nodetree codegen",
+        "core routes sync kinds only; hb_eevee_material nodetree_codegen_blocked",
+    ),
+    (
+        ComposeStage::Sync,
+        "Eevee BSL shader body execution",
+        "hb_eevee_shader body() loud NotTranscribed; own-GLSL variant lowering only",
+    ),
+    (
+        ComposeStage::Shadow,
+        "virtual shadow map GPU render/PCF sampling",
+        "analytic body-box shadow factor (hb_eevee_light point_shadowed); \
+         shadow atlas GPU face is the light line's standalone root, not composable here",
+    ),
+    (
+        ComposeStage::Shadow,
+        "rounded-cube/logo/eye/cheek shadow casters",
+        "body box proxy only, registered in hb_eevee_light welcome",
+    ),
+    (
+        ComposeStage::GBufferDeferred,
+        "GPU GBuffer MRT raster + tile classify/compact",
+        "CPU raster (core welcome) + header/normal pack + HiZ pyramid CPU faces",
+    ),
+    (
+        ComposeStage::Lighting,
+        "area-light LTC / rect shape integration",
+        "point approximation with named irradiance calibration; cone falloff from PC numbers",
+    ),
+    (
+        ComposeStage::Lighting,
+        "diffuse Fresnel attenuation + clearcoat layer attenuation",
+        "two-bin combine (diffuse/reflection); clearcoat folded into reflection bin",
+    ),
+    (
+        ComposeStage::ProbePlanar,
+        "envAtlas asset capture (studio HDRI)",
+        "constant-env octahedral capture + SH; Extract environment intensity only",
+    ),
+    (
+        ComposeStage::ProbePlanar,
+        "planar probe GPU capture + roughness blur",
+        "core mirrored raster layer, unblurred; hb_eevee_probe planar math validated",
+    ),
+    (
+        ComposeStage::Volume,
+        "froxel GPU compute + per-froxel shadow/probe scatter",
+        "CPU froxel grid/integrate/resolve; analytic shadow factor per froxel",
+    ),
+    (
+        ComposeStage::Volume,
+        "SSS gather for welcome",
+        "welcome declares no SSS material; channel registered zero",
+    ),
+    (
+        ComposeStage::Post,
+        "motion blur + depth of field postfx",
+        "static welcome frame, no velocity/focus declaration consumed; GTAO AO only",
+    ),
+    (
+        ComposeStage::Post,
+        "bloom/vignette",
+        "Extract declares bloom; no eevee post face executes it in composition",
+    ),
+    (
+        ComposeStage::Film,
+        "AgX/Filmic view transform",
+        "Reinhard+sRGB reference, CPU/GPU same formula, not AgX",
+    ),
+    (
+        ComposeStage::Film,
+        ">64 film samples / scaled-panoramic GPU table weights",
+        "fused GPU accumulate bound, loud in gpu_film",
+    ),
+];
+
+pub fn stage_spec(stage: ComposeStage) -> &'static StageSpec {
+    let mut i = 0usize;
+    while i < COMPOSE_STAGES.len() {
+        if COMPOSE_STAGES[i].stage == stage {
+            return &COMPOSE_STAGES[i];
+        }
+        i += 1;
+    }
+    &COMPOSE_STAGES[0]
+}
+
+pub fn blocked_for(stage: ComposeStage) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < COMPOSE_BLOCKED.len() {
+        if COMPOSE_BLOCKED[i].0 == stage {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+/// Per-stage frame effect, measured on the linear
+/// combined buffer before/after the stage's apply face
+/// (sample 0 in the root; sync/shadow-plan/probe-capture
+/// sub-faces run once and report their own counters).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StageDelta {
+    pub mean_abs_rgb: [f64; 3],
+    pub changed_fraction: f64,
+}
+
+pub fn frame_delta(
+    before: &[[f64; 4]],
+    after: &[[f64; 4]],
+) -> EeveeResult<StageDelta> {
+    if before.is_empty() || before.len() != after.len() {
+        return Err(eevee_err(
+            "hb_eevee_core: compose delta extent mismatch",
+        ));
+    }
+    let mut sum = [0.0f64; 3];
+    let mut changed = 0usize;
+    let mut i = 0usize;
+    while i < before.len() {
+        let mut any = false;
+        let mut c = 0usize;
+        while c < 3 {
+            let d = (after[i][c] - before[i][c]).abs();
+            if !d.is_finite() {
+                return Err(eevee_err(
+                    "hb_eevee_core: compose delta non-finite",
+                ));
+            }
+            sum[c] += d;
+            if d > 1e-9 {
+                any = true;
+            }
+            c += 1;
+        }
+        if any {
+            changed += 1;
+        }
+        i += 1;
+    }
+    let inv = 1.0 / before.len() as f64;
+    Ok(StageDelta {
+        mean_abs_rgb: [sum[0] * inv, sum[1] * inv, sum[2] * inv],
+        changed_fraction: changed as f64 * inv,
+    })
+}
+
+/// Whole-frame comparison in display byte units (the
+/// probe quantifies the composed frame against the bob
+/// traced preview with the same definitions in OCaml;
+/// this is the in-crate twin used by selftest and by
+/// the root for GPU-vs-CPU film bytes).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrameCompare {
+    pub mean_rgb_a: [f64; 3],
+    pub mean_rgb_b: [f64; 3],
+    pub mae_rgb: [f64; 3],
+    pub rmse: f64,
+    /// Fraction of texels with luminance above the
+    /// corner texel luminance + 12 (byte units).
+    pub coverage_a: f64,
+    pub coverage_b: f64,
+}
+
+fn lum255(px: &[u8], i: usize) -> f64 {
+    0.2126 * px[i * 3] as f64
+        + 0.7152 * px[i * 3 + 1] as f64
+        + 0.0722 * px[i * 3 + 2] as f64
+}
+
+pub fn compare_rgb8(
+    a: &[u8],
+    b: &[u8],
+    width: usize,
+    height: usize,
+) -> EeveeResult<FrameCompare> {
+    let n = width * height;
+    if n == 0 || a.len() != n * 3 || b.len() != n * 3 {
+        return Err(eevee_err(
+            "hb_eevee_core: compose compare extent mismatch",
+        ));
+    }
+    let mut mean_a = [0.0f64; 3];
+    let mut mean_b = [0.0f64; 3];
+    let mut mae = [0.0f64; 3];
+    let mut mse = 0.0f64;
+    let corner_a = lum255(a, 0);
+    let corner_b = lum255(b, 0);
+    let mut cov_a = 0usize;
+    let mut cov_b = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        let mut c = 0usize;
+        while c < 3 {
+            let va = a[i * 3 + c] as f64;
+            let vb = b[i * 3 + c] as f64;
+            mean_a[c] += va;
+            mean_b[c] += vb;
+            mae[c] += (va - vb).abs();
+            mse += (va - vb) * (va - vb);
+            c += 1;
+        }
+        if lum255(a, i) > corner_a + 12.0 {
+            cov_a += 1;
+        }
+        if lum255(b, i) > corner_b + 12.0 {
+            cov_b += 1;
+        }
+        i += 1;
+    }
+    let inv = 1.0 / n as f64;
+    Ok(FrameCompare {
+        mean_rgb_a: [mean_a[0] * inv, mean_a[1] * inv, mean_a[2] * inv],
+        mean_rgb_b: [mean_b[0] * inv, mean_b[1] * inv, mean_b[2] * inv],
+        mae_rgb: [mae[0] * inv, mae[1] * inv, mae[2] * inv],
+        rmse: (mse * inv / 3.0).sqrt(),
+        coverage_a: cov_a as f64 * inv,
+        coverage_b: cov_b as f64 * inv,
+    })
+}
+
+/// Trace state machine: stages must be dispatched in
+/// COMPOSE_STAGES order, each exactly once, and the
+/// frame is complete only when every stage ran. Any
+/// other order fails loud and latches Failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComposeState {
+    Idle,
+    Running,
+    Done,
+    Failed,
+}
+
+#[derive(Drop)]
+pub struct ComposeTrace {
+    pub state: ComposeState,
+    next: usize,
+    pub deltas: Vec<(ComposeStage, StageDelta)>,
+}
+
+impl ComposeTrace {
+    pub fn new() -> ComposeTrace {
+        ComposeTrace {
+            state: ComposeState::Idle,
+            next: 0,
+            deltas: Vec::new(),
+        }
+    }
+
+    pub fn dispatch(
+        &mut self,
+        stage: ComposeStage,
+        delta: StageDelta,
+    ) -> EeveeResult<()> {
+        if self.state == ComposeState::Failed {
+            return Err(eevee_err(
+                "hb_eevee_core: compose trace failed, dispatch refused",
+            ));
+        }
+        if self.next >= COMPOSE_STAGES.len()
+            || COMPOSE_STAGES[self.next].stage != stage
+        {
+            self.state = ComposeState::Failed;
+            return Err(eevee_err(
+                "hb_eevee_core: compose stage out of order",
+            ));
+        }
+        self.state = ComposeState::Running;
+        self.next += 1;
+        self.deltas.push((stage, delta));
+        Ok(())
+    }
+
+    pub fn finish(&mut self) -> EeveeResult<usize> {
+        if self.state == ComposeState::Failed {
+            return Err(eevee_err("hb_eevee_core: compose trace failed"));
+        }
+        if self.next != COMPOSE_STAGES.len() {
+            self.state = ComposeState::Failed;
+            return Err(eevee_err(
+                "hb_eevee_core: compose frame finished with stages missing",
+            ));
+        }
+        self.state = ComposeState::Done;
+        Ok(self.deltas.len())
+    }
+}
+
+/// Every anchor step of every stage must exist in the
+/// full-feature frame plan (volume + raycast + postfx
+/// + debug), so the stage table can never drift from
+/// the passes.rt ordering contract.
+pub fn validate_stage_anchors() -> EeveeResult<usize> {
+    let mut cfg = FrameConfig::defaults();
+    cfg.has_raycast = true;
+    cfg.volume_enabled = true;
+    cfg.motion_blur_postfx = true;
+    cfg.depth_of_field_postfx = true;
+    cfg.debug_draws = true;
+    let plan = build_frame_plan(&cfg)?;
+    let mut checked = 0usize;
+    let mut s = 0usize;
+    while s < COMPOSE_STAGES.len() {
+        let anchors = COMPOSE_STAGES[s].anchors;
+        if anchors.is_empty() {
+            return Err(eevee_err(
+                "hb_eevee_core: compose stage without anchors",
+            ));
+        }
+        let mut a = 0usize;
+        while a < anchors.len() {
+            if plan_index(&plan, anchors[a]).is_none() {
+                return Err(eevee_err(
+                    "hb_eevee_core: compose anchor missing from frame plan",
+                ));
+            }
+            checked += 1;
+            a += 1;
+        }
+        s += 1;
+    }
+    Ok(checked)
+}
+
+fn check(cond: bool, msg: &'static str) -> EeveeResult<usize> {
+    if cond {
+        Ok(1)
+    } else {
+        Err(eevee_err(msg))
+    }
+}
+
+pub fn selftest() -> EeveeResult<usize> {
+    let mut n = 0usize;
+    // Stage table: task order, unique names, every
+    // Partial stage carries at least one blocked entry
+    // and no stage claims Executed while blocked.
+    let order = [
+        ComposeStage::Sync,
+        ComposeStage::Shadow,
+        ComposeStage::GBufferDeferred,
+        ComposeStage::Lighting,
+        ComposeStage::ProbePlanar,
+        ComposeStage::Volume,
+        ComposeStage::Post,
+        ComposeStage::Film,
+    ];
+    let mut ok = COMPOSE_STAGES.len() == order.len();
+    let mut i = 0usize;
+    while i < order.len() && ok {
+        let spec = COMPOSE_STAGES[i];
+        ok = spec.stage == order[i]
+            && stage_spec(order[i]).name == spec.name
+            && (spec.mode == StageMode::Partial)
+                == (blocked_for(order[i]) > 0);
+        let mut j = i + 1;
+        while j < order.len() {
+            if COMPOSE_STAGES[j].name == spec.name {
+                ok = false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    n += check(ok, "compose stage order/mode/blocked registry")?;
+    n += check(
+        validate_stage_anchors()? >= 20,
+        "compose anchors exist in frame plan",
+    )?;
+    // Trace: in-order completes, out-of-order and
+    // missing-stage finish fail loud, failed latches.
+    let zero = StageDelta {
+        mean_abs_rgb: [0.0; 3],
+        changed_fraction: 0.0,
+    };
+    let mut trace = ComposeTrace::new();
+    let mut i = 0usize;
+    while i < order.len() {
+        trace.dispatch(order[i], zero)?;
+        i += 1;
+    }
+    n += check(
+        trace.finish()? == order.len()
+            && trace.state == ComposeState::Done,
+        "compose trace in-order completes",
+    )?;
+    let mut bad = ComposeTrace::new();
+    n += check(
+        bad.dispatch(ComposeStage::Lighting, zero).is_err()
+            && bad.state == ComposeState::Failed
+            && bad.dispatch(ComposeStage::Sync, zero).is_err(),
+        "compose trace out-of-order loud + latched",
+    )?;
+    let mut short = ComposeTrace::new();
+    short.dispatch(ComposeStage::Sync, zero)?;
+    n += check(
+        short.finish().is_err(),
+        "compose trace missing stages loud",
+    )?;
+    // Delta quantification exact on synthetic buffers,
+    // extent mismatch loud.
+    let before = vec![[0.0, 0.0, 0.0, 1.0]; 4];
+    let mut after = before.clone();
+    after[0] = [0.4, 0.2, 0.0, 1.0];
+    after[1] = [0.0, 0.0, 0.8, 1.0];
+    let d = frame_delta(&before, &after)?;
+    n += check(
+        (d.mean_abs_rgb[0] - 0.1).abs() < 1e-12
+            && (d.mean_abs_rgb[1] - 0.05).abs() < 1e-12
+            && (d.mean_abs_rgb[2] - 0.2).abs() < 1e-12
+            && (d.changed_fraction - 0.5).abs() < 1e-12
+            && frame_delta(&before, &after[..2]).is_err(),
+        "compose frame delta exact + loud mismatch",
+    )?;
+    // Compare quantification exact: identical frames
+    // zero MAE/RMSE, coverage from corner rule.
+    let a: Vec<u8> = vec![10, 10, 10, 200, 200, 200, 10, 10, 10, 10, 10, 10];
+    let cmp = compare_rgb8(&a, &a, 2, 2)?;
+    let b: Vec<u8> = vec![10, 10, 10, 100, 100, 100, 10, 10, 10, 10, 10, 10];
+    let cmp2 = compare_rgb8(&a, &b, 2, 2)?;
+    n += check(
+        cmp.mae_rgb == [0.0; 3]
+            && cmp.rmse == 0.0
+            && (cmp.coverage_a - 0.25).abs() < 1e-12
+            && (cmp2.mae_rgb[0] - 25.0).abs() < 1e-12
+            && (cmp2.mean_rgb_a[0] - 57.5).abs() < 1e-12
+            && compare_rgb8(&a, &b, 3, 2).is_err(),
+        "compose frame compare exact + loud mismatch",
+    )?;
+    Ok(n)
+}
