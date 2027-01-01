@@ -620,19 +620,17 @@ let () =
        (value "pcss_audit_cap_max") (value "pcss_audit_cap_jump")
        (value "pcss_audit_cap2_mae") (value "pcss_audit_cap2_max")
        (value "pcss_audit_cap2_jump"));
-  (* Resolve trilinear vs nearest-column oracle:
-     linear field exact under trilinear, quantised
-     under the old nearest tile column. *)
-  check "resolve trilinear linear-field oracle"
-    (value "trilinear_audit_mae_trilinear" < 1e-6
-     && value "trilinear_audit_jump_trilinear" < 0.002
-     && value "trilinear_audit_mae_nearest" > 0.005
-     && value "trilinear_audit_jump_nearest" > 0.02)
-    (Printf.sprintf "mae near %.6f tri %.6f jump near %.4f tri %.4f"
-       (value "trilinear_audit_mae_nearest")
-       (value "trilinear_audit_mae_trilinear")
-       (value "trilinear_audit_jump_nearest")
-       (value "trilinear_audit_jump_trilinear"));
+  (* Geometric-XY resolve vs linear XY mix oracle:
+     tau-bilinear field exact under geometric mixing,
+     linear mix over-reads T between unlike columns. *)
+  check "resolve geometric-xy oracle"
+    (value "exp_xy_mae_linear" > 0.002
+     && value "exp_xy_max_linear" > 0.01
+     && value "exp_xy_mae_geo" < 1e-6
+     && value "exp_xy_mae_geo_l" < 1e-6)
+    (Printf.sprintf "mae lin %.6f geo %.6f max lin %.4f L %.6f"
+       (value "exp_xy_mae_linear") (value "exp_xy_mae_geo")
+       (value "exp_xy_max_linear") (value "exp_xy_mae_geo_l"));
   (* Partial-slice Z resolve: exact sub-slice form vs
      linear texture mix on a thick-slice uniform column
      (analytic T/L oracle in integration::exp_z_audit). *)

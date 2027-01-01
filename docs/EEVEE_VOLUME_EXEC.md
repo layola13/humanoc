@@ -1328,3 +1328,79 @@ occluder 代理非真 GLB 深度、SSS cone 入射未
 （module execute GPU_BLOCKED、temporal
 reprojection、froxel 3D 纹理形态、真 GPU 帧率
 未验）。resolve 最近列采样一项残余本轮解除。
+
+## Resolve XY 几何（tau 双线性）混（线5，本轮）
+
+攻登记残余「XY trilinear 线性混」：Z 向已是精确
+partial-slice 步（上一节 7d2f491f，exp_z oracle
+linear mae 0.004412/max 0.0310 → exact <1e-6），
+XY 却仍线性混 T/L。诊断：相邻 froxel 列间若
+extinction 双线性变化，线性的是光学深度
+tau=-ln T，不是 T 本身；线性混 T 在 unlike 列间
+系统性高估（exp 凸），scatter 同理偏离平衡形。
+基线先复现（同树 probe 全绿）：selftest 229、
+welcome occupied 1,240,344 meanT 0.924561 glow
+32.6835 bloom bright 45702/cover 40286 scatter
+max 0.044525、car occupied 975,346 meanT
+0.547654 beam 6.9314（probe 口径）bloom
+1224/1306。
+
+**形态**：`integration::slice_partial` 通用化为
+partial 步/列混单源——r=T_b/T_a 可 >1（向更清列，
+a=-ln r ∈ [-30,30]，级数 |a|<1e-3，端点精确，
+不透明 a 向清 b 内点 factor 恰 0、T 恰 0，真空
+r=1 恰线性）；resolve 四角先 Z exact 步，再 XY
+顺序几何混（x 逐行、后 y），tau 双线性时 T 与
+平衡 scatter L=L_inf(1-T) 逐点精确，真空列
+scatter 恰线性（薄雾恒等不压暗）。CPU
+scene/exec 两面共用 sample_integrated_trilinear
++ GLSL column_mix helper + 手发 SPIR-V
+gpu_kernels slice_partial 三面同步。Eevee GPL
+一行不抄。旧 linear-field oracle 随形态退役
+（线性场不再是模型假设），换 exp_xy_audit。
+
+验证（SwiftShader 软件 Vulkan，非真 GPU、不报
+帧率，854×480 全帧 welcome/car）：
+
+    ocaml -I tools crates/hb_eevee_volume/probe.ml
+    ocaml -I tools crates/hb_eevee_volume/gpu_probe.ml
+
+- oracle（tau=0.1+0.6cx+0.384cy 双线性、
+  L_inf=0.6、子列扫描）：linear XY mae
+  **0.003935**/max **0.0170** → 几何 mae
+  <1e-6（打印 0.000000）、L mae <1e-6。
+  selftest 229→**230**（+1 列混方向/不透明端/
+  真空线性负向探针：r=4 中点 T 恰几何均值
+  0.4 非线性 0.5、factor 1/3；exp_xy 门替换
+  linear 门；GLSL column_mix 存在 + 线性 XY
+  形缺席负向探针）；probe 全绿、gpu_probe
+  **72 ok**。
+- 帧 GPU=CPU（重分布量级小，如实登记非画面
+  增益：welcome 薄雾列间 tau 差小、car 列差
+  大但均值抵消）：welcome occupied/meanT 逐位
+  不变（1,240,344、gpu 0.924560/cpu 0.924561），
+  glow gpu 32.6834/cpu 32.6835 不变，scatter
+  max gpu 0.044525→0.044526，bloom bright
+  gpu 45703/cpu 45701、cover 40287；car
+  occupied/meanT 不变（975,346、gpu
+  0.547655/cpu 0.547654），beam 6.9312 双侧
+  一致，mean RGB (0.043251,0.018024,0.020881)
+  双侧一致（基线各 -1e-6），bloom 1224/1306
+  不变。resolve SPIR-V 123571→126018w
+  （每通道 +3 次 slice_partial 求值成本登记）。
+- 负向探针：bad ICD → BLOCKED exit 3、帧
+  mtime 不变、无假帧不回退 CPU；unknown
+  scene loud exit 1（gpu_probe 内）；空/错形
+  网格 dummy、中心精确、边缘 clamp 既有门保持。
+
+残余（大声登记，不假修）：froxel XY 分辨率
+本身（tile 4）仍限 shaft 锐度，几何混只去
+形态误差不增分辨率；scatter 因子是平衡假设
+（S/sigma 沿混段恒定），源强独立变化时非逐点
+精确；penumbra cap 8 截断（cap2 oracle mae
+0.1206）、atlas analytic occluder 代理非真
+GLB 深度、SSS cone 入射未耦合、SH 只到 L2
+解析代理烘焙；其余同上（module execute
+GPU_BLOCKED、temporal reprojection、froxel
+3D 纹理形态、真 GPU 帧率未验）。XY 线性混
+一项残余本轮解除。
