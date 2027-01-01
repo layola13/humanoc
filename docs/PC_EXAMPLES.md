@@ -227,7 +227,7 @@ atlas 4096、CameraFrame ACES/bloom0.02/TAA
 jitter1/sharpness1/scale1 声明+链序探针，共享 World
 matched=8/foreign=1，probes=16、Extract 等价 20 行，
 bob traced spp8 preview 入 preview/png/，相似度
-90 恰线±5（37/27/26，不硬报；2027-01-01 线6 整合攻90：相机略近、backdrop 去金）。backdrop 程序天空/
+90 恰线±5（37/27/26，不硬报>90；2027-01-01 线6 攻90轮：机位回上游真值、backdrop 淡蓝天空+日晕右上+山脊提亮+前景 tan-olive+平面延 z[-18,20] 消底边带、bloom 0.04，AA 光照移植试弃白爆）。backdrop 程序天空/
 山景/日晕代偿 env-atlas skybox（bob 无 env 天空采样）。
 残余：TAA jitter/history/upscale 执行、cube 轨道/
 旋转动画、CameraControls 输入、env IBL 真采样

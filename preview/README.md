@@ -557,7 +557,9 @@ bob 1.4 854×480 traced spp8 单帧入
 png/playcanvas_taa.png（verify ok 5 parts/2 lights，
 Extract 等价 ok 20 行，traced 注册表 spp8）；
 150 帧交 Action。相似度 90 恰线±5（37/27/26，
-不硬报）登记 docs/SIMILARITY.md 非 bevy 节。
+不硬报>90；线6 攻90轮机位回上游真值+backdrop
+淡蓝天空/日晕右上/消底边带，preview 重渲）
+登记 docs/SIMILARITY.md 非 bevy 节。
 
 PlayCanvas ink-outline（2027-01-01 线4 第8例）：
 examples/playcanvas_ink_outline（house 真 GLB scale100
