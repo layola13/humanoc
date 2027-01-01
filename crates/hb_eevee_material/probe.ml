@@ -124,8 +124,8 @@ let () =
      && value "albedo_white_diffuse" <= 1.02)
     (Printf.sprintf "got %.6f" (value "albedo_white_diffuse"));
   check "energy white metal r0.5 in (0.3, 1.0]"
-    (value "albedo_white_metal_r05" > 0.3
-     && value "albedo_white_metal_r05" <= 1.0)
+    (value "albedo_white_metal_r05" > 0.9
+     && value "albedo_white_metal_r05" <= 1.02)
     (Printf.sprintf "got %.6f" (value "albedo_white_metal_r05"));
   (* LUT: raw Charlie sheen E > 1 at grazing/low
      roughness (the defect), normalized env albedo
@@ -240,6 +240,25 @@ let () =
        (value "base_rough_albedo_rim")
        (value "base_rough_albedo_head")
        (value "base_e_rim_r1") (value "base_att_rim_r1"));
+  (* Multiscatter split (env.rt): E_total+T_total=1,
+     black rough head recovers over single-scatter
+     E~0.046, white rough metal furnace near 1 *)
+  check "base multiscatter split totals + furnace"
+    (near (value "base_e_total_head_r1"
+           +. value "base_t_total_head_r1") 1. 0.002
+     && value "base_ms_sr_r1" > 0.
+     && value "base_ms_sr_r1" < 0.5
+     && value "base_black_rough_albedo_head" > 0.04
+     && value "base_black_rough_albedo_head" <= 1.02
+     && value "base_white_metal_r1_albedo_head" > 0.9
+     && value "base_white_metal_r1_albedo_head" <= 1.02)
+    (Printf.sprintf
+       "sr %.4f davg %.4f Etot %.4f Ttot %.4f black %.4f metal %.4f"
+       (value "base_ms_sr_r1") (value "base_ms_davg_r1")
+       (value "base_e_total_head_r1")
+       (value "base_t_total_head_r1")
+       (value "base_black_rough_albedo_head")
+       (value "base_white_metal_r1_albedo_head"));
   check "energy cloth grazing in (0.5, 1.02]"
     (value "albedo_cloth_graze" > 0.5
      && value "albedo_cloth_graze" <= 1.02)
@@ -459,6 +478,7 @@ let () =
       "src/albedo.rt"; "src/glass_configs.rt";
       "src/gpu_main.rt"; "src/multilayer.rt";
       "src/lut.rt"; "src/mirror.rt";
+      "src/env.rt"; "src/env_glsl.rt";
       "src/transmission_glsl.rt";
       "src/transmission_lut.rt"; "src/multiscatter.rt";
       "probe.ml";

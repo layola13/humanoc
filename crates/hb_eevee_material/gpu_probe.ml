@@ -326,16 +326,19 @@ let () =
      19056 -> 10621 measured before base env
      integration; base env integration (env.rt
      GLSL twin) measured frag 8471 / frame 12334 /
-     HDR 12250, so caps raised to 9000/13000/13000
-     -- still far under the const-array sizes and
-     the 19k SwiftShader abort, and a const-array
-     regression still trips here *)
+     HDR 12250, caps 9000/13000/13000; multiscatter
+     split (env_glsl.rt avg-shared forms) measured
+     frag 10528 / frame 14351 / HDR 14267 before
+     wrapper removal, caps raised to
+     11000/15000/15000 -- still under the
+     const-array sizes and the 19k SwiftShader
+     abort, const-array regression still trips *)
   check "lut texture uploaded, spirv words under caps"
     (value "gpu_lut_texture_uploaded" = 1.
      && value "gpu_lut_texel_bytes" = 1224.
-     && value "spirv_fragment_words" < 9000.
-     && value "spirv_frame_fragment_words" < 13000.
-     && value "spirv_frame_hdr_fragment_words" < 13000.)
+     && value "spirv_fragment_words" < 11000.
+     && value "spirv_frame_fragment_words" < 15000.
+     && value "spirv_frame_hdr_fragment_words" < 15000.)
     (Printf.sprintf "frag %.0f frame %.0f hdr %.0f"
        (value "spirv_fragment_words")
        (value "spirv_frame_fragment_words")
@@ -765,6 +768,7 @@ let () =
       "src/bright_core.rt";
       "src/hdr_gpu.rt"; "src/multilayer.rt";
       "src/lut.rt"; "src/mirror.rt";
+      "src/env.rt"; "src/env_glsl.rt";
       "src/transmission_glsl.rt";
       "src/lib.rt"; "gpu_probe.ml" ];
   if !failures > 0 then begin

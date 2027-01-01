@@ -1202,3 +1202,62 @@ specular 瓣从未返还；clearcoat 缺陷的 base 层
 - 方向性 envAtlas/LTC/G-buffer SSS 仍 blocked
   （他线面）；sheen/coat env 耦合仍嵌套近似；
   真显卡未验（SwiftShader 软件 Vulkan）。
+
+## base multiscatter split + diffuse coupling（masked 分流，SwiftShader）
+
+上一节残余「masked 份额 D 计作透射、直接 GGX 瓣单散射」
+本节攻掉。诊断：界面可精确分解 E+T+D=1，E=F0·A+ceiling·B
+（单散射反射）、T=(1-F0)·A+(1-ceiling)·B（单散射透射）、
+D=1-A-B（masked）；旧 (1-E) 乘积把 D 全计透射（每侧过透射
+D·sr），且 specular 瓣从未回收 D——rough 黑基底 head 单散射
+E=0.0123、白金属 rough1 head 远低于炉温 1。bob traced 仍
+唯一验收；帧只进 `build/`，不进 preview/台账。GPL 不抄。
+
+- 形态（`env.rt` 单一数据源，GLSL twin 拆 `env_glsl.rt`
+  保 1000 行上限，avg 共享形防 SPIR-V 膨胀）：masked 以
+  半球平均逸出份额分流 sr=E_avg/(A_avg+B_avg)、st=1-sr
+  （A_avg/B_avg 9 节点表，selftest 全节点再生；两出口
+  Kulla-Conty 结构同 multiscatter.rt）。总量
+  E_total=E+D·sr、T_total=T+D·st 恰和 1；diffuse 衰减
+  T_total(NoL)·T_total(NoV)；直接 multiscatter 瓣
+  f_ms=D(NoL)·D(NoV)/(π·D_avg)·sr（互易、积分 D(NoL)·sr）；
+  env specular=E_total、env diffuse=T_total·st；界面/基底
+  互反射耦合 1/(1-ρ_eff·sr)（白叠层恰 1、黑恰 1 因子）。
+  四面接通 bxdf/mirror/glsl/frame。smooth（D=0）、
+  specular=0（sr=0、T_total=1）、白金属（sr=1、E_total=1）
+  皆精确极限。
+- 量化（2027-01-02 本机 SwiftShader 软件 Vulkan，非真
+  GPU；基线先复现 selftest 126、probe 全绿）：sr(r1)=
+  **0.0465**、D_avg(r1)=0.5905、E_total/T_total head r1
+  **0.0446/0.9554**（单散射 E 0.0123，回收 3.6×）；黑
+  rough head albedo 0.0446 与 E_total 一致；白金属 r1
+  head **1.0002**、r0.5 0.916→**1.0154**（解析 1，求积
+  slack 门 1.02）；白 diffuse albedo 0.9394→**1.0003**，
+  rough 白 rim/head 0.9821/0.9813→**0.9999/1.0002**，
+  env 白 head/graze 0.9251/0.9580→**1.0000/1.0000**，
+  黑 graze env 0.4617→0.4711；coat rough rim/head
+  0.9422/0.9402→0.9771/0.9821（base 0.9580→0.9961）；
+  ball centre/edge/disc 0.3374/0.2523/0.3009→
+  0.3485/0.2590/0.3094；welcome 五比值 body
+  0.890→**0.903**、floor 1.128→1.131、backdrop 1.072、
+  softbox 0.899、logo 0.959→0.960（pin 全过，未靠 gain
+  追）；overshoot body baseline disc 0.4594→0.4642、
+  floor 0.2200→0.2202。
+- 验证：selftest main 126→**127**（分流总量扫掠、表再生、
+  白金属/specular0/smooth 负向、瓣互易+积分、GLSL avg
+  形在场）；CPU probe 全绿（66 ok）；gpu_probe 全绿
+  （79 ok，readback mean_err ≤0.5823、bad 0，SPIR-V
+  frag 10065/frame 13888/hdr 13804，cap 按实测上调
+  11000/15000/15000 仍低于 const-array 与 19k abort）；
+  坏 ICD BLOCKED exit 3、帧 mtime 不变。
+
+### 残余（loud 登记，不假修）
+
+- sr 是半球平均逸出假设，不是 Heitz heightfield 随机
+  游走；耦合把界面下表面平均反射等同 sr（约化模型，
+  非内反射 TIR 真值）。
+- clearcoat/sheen 层仍 E 形衰减（masked 计透射，界
+  D·sr），其 multiscatter 瓣未落；sheen/coat env 耦合
+  仍嵌套近似。
+- 方向性 envAtlas/LTC/G-buffer SSS 仍 blocked
+  （他线面）；真显卡未验（SwiftShader 软件 Vulkan）。
