@@ -353,9 +353,13 @@ hb_pc_graphics lit 组装（options→defines/varyings/#include
 严格 plan + 1.0 create gate + byte round-trip + 双
 validator 一致，`--spirv-module` 真
 `vkCreateShaderModule`（SwiftShader CPU，无 ICD
-BLOCKED exit 3）。调用方供给面如实标注：scene define
-`TONEMAP=NONE`（lit options 新增 `scene_defines`，
-无它 toneMap 未定义）+ 最小 material frontend
+BLOCKED exit 3）。调用方供给面如实标注：scene defines
+`TONEMAP=NONE`/`FOG=NONE`/`GAMMA=NONE`（lit options
+`scene_defines`；无 TONEMAP toneMap 未定义，无 FOG 时
+预处理字面名比较使 `(FOG != NONE)` 真而 `(FOG == EXP)`
+假——fog uniform 声明了、fog factor 钉死 0，draw 出
+全 fog 色黑帧，线1 lit draw 实测后补齐此面）+ 最小
+material frontend
 （frontend_decl 含真 `litShaderArgsPS` chunk，
 frontend_code 赋 litArgs）；standard-material frontend
 组装（stdDeclarationPS/stdFrontEndPS 生成）未建，
@@ -376,28 +380,49 @@ PCSS directional/local define 按 _setupLightingDefines
 
 | 变体 | VS | FS |
 |---|---|---|
-| default | 580w lower+gate+create | 3031w lower+gate+create（priv46 dead1） |
-| dirlight（specular+uv+方向光） | 931w | 4851w |
-| env-omni（ENVATLASHQ+GGX+tangent+vertexColor） | 1266w | 6878w（sampler2） |
+| default | 580w lower+gate+create | 2928w lower+gate+create（priv46） |
+| dirlight（specular+uv+方向光） | 931w | 4748w |
+| env-omni（ENVATLASHQ+GGX+tangent+vertexColor） | 1266w | 6775w（sampler2） |
 | rich（clearcoat/sheen/iridescence/metalness/anisotropy/normals/heights/ao/ssao/skin/spot-shadow-cookie+omni） | 2525w | 卡 frontend 声明的 `dAnisotropy`（standard frontend 未建） |
-| clustered（cookies） | 847w lower+gate | 组装成（21491B、missing 0），卡 `TEXTURE_ACCEPT` device header 宏（不在 lit include 闭包） |
+| clustered（cookies） | 847w lower+gate | 组装成（21347B、missing 0），卡 `TEXTURE_ACCEPT` device header 宏（不在 lit include 闭包） |
 | refraction（dynamic+dispersion+diffuseTransmission） | 1089w | 卡 `getGrabScreenPos()`（device grab chunk 不在 lit include 闭包） |
-| morph-inst（morph pos/normal+instancing） | 983w | 3031w |
+| morph-inst（morph pos/normal+instancing） | 983w | 2928w |
 | shadow pass | 580w lower+gate | 650w lower+gate（litShadowMainPS 真 body） |
 
-13 个 lowered stage 共 27242w 经严格 gate，mutant
-未知 opcode 门前拒绝；SwiftShader 真创建上一轮
-10 stage 已验，本轮新增 3 stage（clustered VS +
-shadow VS/FS）的 `--spirv-module` 真创建被同树
-lit-link 线 pair-count pin（shadow pair 新增）挡在
-selftest 前，未冒充已验，待该线更新 pin 后复跑。
-残余逐项：standard frontend 组装、device
-header/grab chunk 入闭包（TEXTURE_ACCEPT /
-SHADOWMAP_ACCEPT / getGrabScreenPos）、struct
-lowering（clustered-full FS 卡 `struct`）、lit
-pipeline link/draw（descriptor/vertex-input 接线，
-现仅 module 创建）、WGSL frontend、spirv-val 缺失
-（结构 validator + SwiftShader 代替，非等价）。
+13 个 lowered stage 共 26830w 经严格 gate，mutant
+未知 opcode 门前拒绝。
+
+## lit pipeline link/draw 真接（line1，2027-01-01）
+
+双 stage 都 lower 的 5 对（default/dirlight/env-omni/
+morph-inst/shadow）经 `spirv_lit_link` 程序级 link 后
+`--lit-draw` 真画：varying 按名/location/类型对齐
+（declared-but-unused 仍占 location，drop 不移位；
+缺失/漂移 loud）；descriptor 程序级 binding 分配——
+per-stage auto binding 两边 loose 块都落 set0/binding0
+但布局不同（VS matrix_model@0 vs FS view_position@0），
+linker 给 auto binding 分最小空位并重写词流 Binding
+decoration（逐个验恰命中一个、重过严格 gate），
+explicit binding 原样保留、撞且不兼容 loud 不静默
+重编号。draw 面按 link plan 建 descriptor layout/
+pool/set、uniform buffer 按 member 名填场景值
+（未知 member/attribute loud 登记）、sampler 图
+clear 已知色（envAtlas/skybox 灰、morph 黑、cube
+6 面）、vertex input 按反射 attribute、全屏三角
+854x480 回读：5 对全覆盖 409920px，中心色解析值
+default 51（0.8×ambient0.25）/dirlight 102/env-omni
+72/morph-inst 51/shadow 255，SwiftShader CPU exit 0，
+无 ICD BLOCKED exit 3。lowering 新增 reflection 面
+（`LoweredGlsl.interface_in/out` + sampler
+`auto_binding`，词流不变）。残余逐项：standard
+frontend 组装、device header/grab chunk 入闭包
+（TEXTURE_ACCEPT / SHADOWMAP_ACCEPT /
+getGrabScreenPos）、struct lowering（clustered-full
+FS 卡 `struct`）、push-constant link/draw 面、shadow
+sampler/3D/array sampler 图像面（2D/cube 已通）、
+WGSL frontend、spirv-val 缺失（结构 validator +
+SwiftShader 代替，非等价）。GPU 帧不进 preview/
+台账/相似度，bob traced 唯一验收。
 WGSL 静态闭包 missing `cookiePS`（上游 WGSL scene
 collection 注释掉该 chunk）如实登记、不拿 GLSL
 body 冒充。

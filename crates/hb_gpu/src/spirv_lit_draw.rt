@@ -1,0 +1,641 @@
+// hb_gpu::spirv_lit_draw — the linked lit pairs drawn
+// for real (line1, 2027-01-01): spirv_lit_gate lowers
+// + gates each stage, spirv_lit_link links the pair
+// into a program (varyings matched, program descriptor
+// bindings assigned), and spirv_lit_draw_device builds
+// the Vulkan pipeline from the link plan -- descriptor
+// set layouts from the linked descriptors, vertex
+// input from the reflected attributes, uniform buffers
+// filled by member name, sampler images cleared to
+// known colours -- draws one fullscreen triangle per
+// pair and reads the frame back. This file is the
+// pure face: scene values, vertex packing, pixel
+// criteria; the device face is spirv_lit_draw_device.
+//
+// Scene (caller values, labelled as such -- the same
+// minimal-frontend scope as spirv_lit_gate: albedo
+// 0.8, normal +Z, no emission): identity model/view-
+// projection, ambient 0.25, light colour 0.25,
+// exposure 1, scene defines TONEMAP/FOG/GAMMA=NONE
+// (spirv_lit_gate caller face), so the default pair's
+// centre pixel is analytically 0.8 * 0.25 = 0.2
+// (byte 51) and a clear-
+// colour or dead pipeline cannot pass. Unknown uniform
+// members / attributes are loud by name: a variant
+// that grows a new input fails here for registration,
+// never silently zero-fed. SwiftShader is a CPU Vulkan
+// implementation: link+draw success proves the
+// module/descriptor/pipeline contract, not real-GPU
+// frame rate. bob traced remains the sole acceptance
+// truth; these frames enter no preview, gallery,
+// similarity ledger, or verify.
+
+use hb_pc_spirv::glsl_lower::InterfaceVar;
+use hb_pc_spirv::{Base, GlslType, UniformMemberLayout};
+
+use crate::probe::CLEAR_RGBA;
+use crate::spirv_lit_gate::gated_lit_pairs;
+use crate::spirv_lit_link::{link_lit_pairs, LitLinkPlan};
+
+#[derive(Drop, Clone, Debug)]
+pub struct LitPairDraw {
+    pub name: &'static str,
+    pub descriptors: usize,
+    pub remapped_bindings: usize,
+    pub matched_varyings: usize,
+    pub vertex_attributes: usize,
+    pub covered_pixels: usize,
+    pub center_rgba: [u8; 4],
+    pub corner_rgba: [u8; 4],
+    pub mean_rgb: [u32; 3],
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct LitDrawReport {
+    pub device_name: String,
+    pub device_type: u32,
+    pub api_version: u32,
+    pub width: u32,
+    pub height: u32,
+    pub pairs: Vec<LitPairDraw>,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub enum LitDrawOutcome {
+    Ok(LitDrawReport),
+    Blocked(String),
+    Err(String),
+}
+
+pub fn run_lit_draw_probe(
+    width: u32,
+    height: u32,
+) -> LitDrawOutcome {
+    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        return LitDrawOutcome::Err(format!(
+            "lit draw size {}x{} out of bounds (1..=8192)",
+            width, height
+        ));
+    }
+    // Gate + link first, device second: a link failure
+    // is an error on any machine, ICD or not.
+    let pairs = match gated_lit_pairs() {
+        Ok(p) => p,
+        Err(e) => return LitDrawOutcome::Err(e),
+    };
+    if pairs.len() != 5 {
+        return LitDrawOutcome::Err(format!(
+            "lit draw: {} gated pairs, want 5 (census \
+             regression, refusing to draw a subset)",
+            pairs.len()
+        ));
+    }
+    let plans = match link_lit_pairs(&pairs[..]) {
+        Ok(p) => p,
+        Err(e) => return LitDrawOutcome::Err(e),
+    };
+    crate::spirv_lit_draw_device::draw_plans(&plans[..], width, height)
+}
+
+fn starts_with(s: &str, prefix: &str) -> bool {
+    let a = s.as_bytes();
+    let b = prefix.as_bytes();
+    if b.len() > a.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < b.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn ends_with(s: &str, suffix: &str) -> bool {
+    let a = s.as_bytes();
+    let b = suffix.as_bytes();
+    if b.len() > a.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < b.len() {
+        if a[a.len() - b.len() + i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn contains(s: &str, needle: &str) -> bool {
+    let a = s.as_bytes();
+    let b = needle.as_bytes();
+    if b.is_empty() || b.len() > a.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + b.len() <= a.len() {
+        let mut j = 0usize;
+        let mut same = true;
+        while j < b.len() {
+            if a[i + j] != b[j] {
+                same = false;
+            }
+            j += 1;
+        }
+        if same {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+// Scene value for one uniform member as cols*comps
+// floats in column-major order (matrices), or comps
+// floats (scalar/vector). None = unregistered member.
+fn member_values(
+    name: &str,
+    ty: GlslType,
+) -> Option<Vec<f32>> {
+    if ty.cols >= 2 {
+        // Any matrix uniform in the lit shape is a
+        // transform: identity scene.
+        let mut out: Vec<f32> = Vec::new();
+        let mut c = 0u32;
+        while c < ty.cols {
+            let mut r = 0u32;
+            while r < ty.comps {
+                out.push(if c == r { 1.0 } else { 0.0 });
+                r += 1;
+            }
+            c += 1;
+        }
+        return Some(out);
+    }
+    let v: &[f32] = match name {
+        "view_position" => &[0.0, 0.0, 5.0],
+        "light_globalAmbient" => &[0.25, 0.25, 0.25],
+        "exposure" => &[1.0],
+        "fog_color" => &[0.0, 0.0, 0.0],
+        "fog_density" => &[0.0],
+        "fog_start" => &[0.0],
+        "fog_end" => &[1000.0],
+        "material_reflectivity" => &[1.0],
+        "material_twoSidedLighting" => &[0.0],
+        "material_metalness" => &[0.0],
+        "material_gloss" => &[0.5],
+        "material_opacity" => &[1.0],
+        "material_alphaTest" => &[0.0],
+        // Morph texture dimensions (the cleared 4x4
+        // morphPositionTex); zero would divide by zero
+        // in the morph uv computation.
+        "morph_tex_params" => &[4.0, 4.0],
+        "camera_near" => &[0.1],
+        "camera_far" => &[1000.0],
+        _ => {
+            if starts_with(name, "light")
+                && ends_with(name, "_color")
+            {
+                &[0.25, 0.25, 0.25]
+            } else if starts_with(name, "light")
+                && ends_with(name, "_direction")
+            {
+                // Direction light travels; diffuse is
+                // dot(normal, -direction), normal +Z.
+                &[0.0, 0.0, -1.0]
+            } else if starts_with(name, "light")
+                && ends_with(name, "_position")
+            {
+                &[0.0, 0.0, 5.0]
+            } else if starts_with(name, "light")
+                && ends_with(name, "_radius")
+            {
+                &[10.0]
+            } else if contains(name, "morph") {
+                &[0.0, 0.0, 0.0, 0.0]
+            } else {
+                return None;
+            }
+        }
+    };
+    let mut out: Vec<f32> = Vec::new();
+    let mut i = 0u32;
+    while i < ty.comps {
+        out.push(if (i as usize) < v.len() {
+            v[i as usize]
+        } else if ty.comps == 4 && i == 3 {
+            1.0
+        } else {
+            0.0
+        });
+        i += 1;
+    }
+    Some(out)
+}
+
+/// Fill one uniform block's bytes from its member
+/// layout. Unknown member = loud Err naming it.
+pub fn pack_uniform_block(
+    plan_name: &str,
+    block_name: &str,
+    block_size: u32,
+    members: &[UniformMemberLayout],
+) -> Result<Vec<u8>, String> {
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut i = 0u32;
+    while i < block_size {
+        bytes.push(0);
+        i += 1;
+    }
+    let mut m = 0usize;
+    while m < members.len() {
+        let member = &members[m];
+        let values = match member_values(
+            member.name.as_str(),
+            member.ty,
+        ) {
+            Some(v) => v,
+            None => {
+                return Err(format!(
+                    "{} lit-draw: uniform member '{}' in \
+                     block '{}' has no registered scene \
+                     value; register it, never zero-feed \
+                     silently",
+                    plan_name, member.name, block_name
+                ));
+            }
+        };
+        let elements = if member.ty.array_len > 0 {
+            member.ty.array_len
+        } else {
+            1
+        };
+        let mut e = 0u32;
+        while e < elements {
+            let base = member.offset
+                + e * member.array_stride;
+            let mut c = 0u32;
+            while c < member.ty.cols {
+                let col_base = base
+                    + c * member.matrix_stride;
+                let mut r = 0u32;
+                while r < member.ty.comps {
+                    let value = values
+                        [(c * member.ty.comps + r) as usize];
+                    let at = (col_base + r * 4) as usize;
+                    if at + 4 > bytes.len() {
+                        return Err(format!(
+                            "{} lit-draw: member '{}' at {} \
+                             overflows block '{}' size {}",
+                            plan_name, member.name, at,
+                            block_name, block_size
+                        ));
+                    }
+                    let word = match member.ty.base {
+                        Base::Float => value.to_bits(),
+                        Base::Int => (value as i32) as u32,
+                        Base::UInt | Base::Bool => {
+                            value as u32
+                        }
+                        Base::Void => 0,
+                    };
+                    let le = word.to_le_bytes();
+                    bytes[at] = le[0];
+                    bytes[at + 1] = le[1];
+                    bytes[at + 2] = le[2];
+                    bytes[at + 3] = le[3];
+                    r += 1;
+                }
+                c += 1;
+            }
+            e += 1;
+        }
+        m += 1;
+    }
+    Ok(bytes)
+}
+
+// Fullscreen triangle positions (clip space, z 0).
+pub const LIT_TRIANGLE: [[f32; 2]; 3] =
+    [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]];
+
+fn attribute_values(
+    name: &str,
+    ty: GlslType,
+    vertex: usize,
+) -> Option<Vec<f32>> {
+    let pos = LIT_TRIANGLE[vertex];
+    let v: &[f32] = match name {
+        "vertex_position" => &[pos[0], pos[1], 0.0, 1.0],
+        "vertex_normal" => &[0.0, 0.0, 1.0],
+        "vertex_texCoord0" | "vertex_texCoord1" => {
+            // Leaked-shape workaround below: uv computed
+            // in the comps loop via name check.
+            &[0.0, 0.0]
+        }
+        "vertex_color" => &[1.0, 1.0, 1.0, 1.0],
+        "vertex_tangent" => &[1.0, 0.0, 0.0, 1.0],
+        "morph_vertex_id" => &[0.0],
+        "instance_line1" => &[1.0, 0.0, 0.0, 0.0],
+        "instance_line2" => &[0.0, 1.0, 0.0, 0.0],
+        "instance_line3" => &[0.0, 0.0, 1.0, 0.0],
+        "instance_line4" => &[0.0, 0.0, 0.0, 1.0],
+        _ => return None,
+    };
+    if ty.cols >= 2 {
+        // Matrix attribute: identity columns.
+        let mut out: Vec<f32> = Vec::new();
+        let mut c = 0u32;
+        while c < ty.cols {
+            let mut r = 0u32;
+            while r < ty.comps {
+                out.push(if c == r { 1.0 } else { 0.0 });
+                r += 1;
+            }
+            c += 1;
+        }
+        return Some(out);
+    }
+    let mut out: Vec<f32> = Vec::new();
+    let mut i = 0u32;
+    while i < ty.comps {
+        let value = if name == "vertex_texCoord0"
+            || name == "vertex_texCoord1"
+        {
+            if i == 0 {
+                (pos[0] + 1.0) * 0.5
+            } else {
+                (pos[1] + 1.0) * 0.5
+            }
+        } else if (i as usize) < v.len() {
+            v[i as usize]
+        } else if ty.comps == 4 && i == 3 {
+            1.0
+        } else {
+            0.0
+        };
+        out.push(value);
+        i += 1;
+    }
+    Some(out)
+}
+
+/// One vertex-input attribute slot for the pipeline:
+/// (location, format, offset). Matrix attributes take
+/// one slot per column at consecutive locations.
+#[derive(Drop, Clone, Copy, Debug)]
+pub struct LitAttributeSlot {
+    pub location: u32,
+    pub format: u32,
+    pub offset: u32,
+}
+
+fn attribute_format(
+    plan_name: &str,
+    attr: &InterfaceVar,
+) -> Result<u32, String> {
+    // VK_FORMAT_R32*_SFLOAT/SINT/UINT families.
+    let base = match attr.ty.base {
+        Base::Float => 100u32,
+        Base::Int => 98,
+        Base::UInt => 99,
+        _ => {
+            return Err(format!(
+                "{} lit-draw: attribute '{}' base {:?} has \
+                 no vertex format face",
+                plan_name, attr.name, attr.ty.base
+            ));
+        }
+    };
+    match attr.ty.comps {
+        1 => Ok(base),
+        2 => Ok(base + 3),
+        3 => Ok(base + 6),
+        4 => Ok(base + 9),
+        _ => Err(format!(
+            "{} lit-draw: attribute '{}' comps {}",
+            plan_name, attr.name, attr.ty.comps
+        )),
+    }
+}
+
+/// Pack the 3-vertex fullscreen triangle interleaved
+/// in attribute declaration order; returns (bytes,
+/// stride, slots). Unknown attribute = loud Err.
+pub fn pack_lit_vertices(
+    plan: &LitLinkPlan,
+) -> Result<(Vec<u8>, u32, Vec<LitAttributeSlot>), String> {
+    if plan.vertex_inputs.is_empty() {
+        return Err(format!(
+            "{} lit-draw: no vertex inputs to feed",
+            plan.name
+        ));
+    }
+    let mut slots: Vec<LitAttributeSlot> = Vec::new();
+    let mut offsets: Vec<u32> = Vec::new();
+    let mut stride = 0u32;
+    let mut a = 0usize;
+    while a < plan.vertex_inputs.len() {
+        let attr = &plan.vertex_inputs[a];
+        if attr.ty.array_len > 0 {
+            return Err(format!(
+                "{} lit-draw: array attribute '{}' has no \
+                 vertex face",
+                plan.name, attr.name
+            ));
+        }
+        offsets.push(stride);
+        let format = attribute_format(plan.name, attr)?;
+        let mut c = 0u32;
+        while c < attr.ty.cols {
+            slots.push(LitAttributeSlot {
+                location: attr.location + c,
+                format,
+                offset: stride + c * attr.ty.comps * 4,
+            });
+            c += 1;
+        }
+        stride += attr.ty.cols * attr.ty.comps * 4;
+        a += 1;
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut vertex = 0usize;
+    while vertex < 3 {
+        let mut a = 0usize;
+        while a < plan.vertex_inputs.len() {
+            let attr = &plan.vertex_inputs[a];
+            let values = match attribute_values(
+                attr.name.as_str(),
+                attr.ty,
+                vertex,
+            ) {
+                Some(v) => v,
+                None => {
+                    return Err(format!(
+                        "{} lit-draw: attribute '{}' has no \
+                         registered scene value; register \
+                         it, never zero-feed silently",
+                        plan.name, attr.name
+                    ));
+                }
+            };
+            let mut i = 0usize;
+            while i < values.len() {
+                let word = match attr.ty.base {
+                    Base::Float => values[i].to_bits(),
+                    Base::Int => (values[i] as i32) as u32,
+                    Base::UInt => values[i] as u32,
+                    _ => 0,
+                };
+                bytes.extend_from_slice(&word.to_le_bytes());
+                i += 1;
+            }
+            a += 1;
+        }
+        vertex += 1;
+    }
+    Ok((bytes, stride, slots))
+}
+
+/// Clear colour for a sampler image by name: morph
+/// data black (zero displacement), environment mid
+/// grey, anything else mid grey.
+pub fn sampler_clear_color(name: &str) -> [f32; 4] {
+    if contains(name, "morph") {
+        [0.0, 0.0, 0.0, 1.0]
+    } else {
+        [0.5, 0.5, 0.5, 1.0]
+    }
+}
+
+fn clear_byte(v: f32) -> u8 {
+    (v * 255.0 + 0.5) as u8
+}
+
+/// Pixel criteria per pair (see header scene): full
+/// coverage, opaque, grey-ish centre in the analytic
+/// range -- the blue clear colour fails the grey and
+/// range checks, a dead pipeline fails coverage.
+pub fn verify_lit_pixels(
+    plan: &LitLinkPlan,
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<LitPairDraw, String> {
+    let count = (width as usize) * (height as usize);
+    if pixels.len() != count * 4 {
+        return Err(format!(
+            "{} lit-draw: readback {} bytes, want {}",
+            plan.name,
+            pixels.len(),
+            count * 4
+        ));
+    }
+    let clear = [
+        clear_byte(CLEAR_RGBA[0]),
+        clear_byte(CLEAR_RGBA[1]),
+        clear_byte(CLEAR_RGBA[2]),
+        clear_byte(CLEAR_RGBA[3]),
+    ];
+    let mut covered = 0usize;
+    let mut sum = [0u64; 3];
+    let mut i = 0usize;
+    while i < count {
+        let p = [
+            pixels[i * 4],
+            pixels[i * 4 + 1],
+            pixels[i * 4 + 2],
+            pixels[i * 4 + 3],
+        ];
+        if p != clear {
+            covered += 1;
+        }
+        sum[0] += p[0] as u64;
+        sum[1] += p[1] as u64;
+        sum[2] += p[2] as u64;
+        i += 1;
+    }
+    let center_at =
+        ((height / 2) as usize * width as usize
+            + (width / 2) as usize)
+            * 4;
+    let center = [
+        pixels[center_at],
+        pixels[center_at + 1],
+        pixels[center_at + 2],
+        pixels[center_at + 3],
+    ];
+    let corner = [
+        pixels[0],
+        pixels[1],
+        pixels[2],
+        pixels[3],
+    ];
+    let report = LitPairDraw {
+        name: plan.name,
+        descriptors: plan.descriptors.len(),
+        remapped_bindings: plan.remapped_bindings,
+        matched_varyings: plan.matched_varyings,
+        vertex_attributes: plan.vertex_inputs.len(),
+        covered_pixels: covered,
+        center_rgba: center,
+        corner_rgba: corner,
+        mean_rgb: [
+            (sum[0] / count as u64) as u32,
+            (sum[1] / count as u64) as u32,
+            (sum[2] / count as u64) as u32,
+        ],
+    };
+    if covered * 100 < count * 99 {
+        return Err(format!(
+            "{} lit-draw: covered {}/{} pixels (<99%); \
+             fullscreen triangle did not rasterize \
+             (centre {:?}, clear {:?})",
+            plan.name, covered, count, center, clear
+        ));
+    }
+    if center[3] != 255 {
+        return Err(format!(
+            "{} lit-draw: centre alpha {}, want 255",
+            plan.name, center[3]
+        ));
+    }
+    let lo = center[0].min(center[1]).min(center[2]);
+    let hi = center[0].max(center[1]).max(center[2]);
+    if hi - lo > 12 {
+        return Err(format!(
+            "{} lit-draw: centre {:?} not grey-ish \
+             (spread {}); clear colour or channel swap \
+             suspected",
+            plan.name, center, hi - lo
+        ));
+    }
+    // Analytic centre ranges per pair (header scene):
+    // default/morph 0.8*0.25=0.20 -> 51; dirlight adds
+    // 0.25 diffuse (+specular) -> ~102+; env-omni adds
+    // omni falloff + env reflection on top of ambient.
+    let (want_lo, want_hi) = match plan.name {
+        // Measured 51 / 102 / 72 centre bytes on
+        // SwiftShader (2027-01-01); ranges stay tight
+        // around the analytic values.
+        "lit default" | "lit morph-inst" => (48u8, 54u8),
+        "lit dirlight" => (96, 108),
+        "lit env-omni" => (64, 80),
+        // Shadow pass writes vec4(1) colour (depth in
+        // gl_FragDepth, no depth attachment here).
+        "lit shadow" => (250, 255),
+        _ => (1, 254),
+    };
+    if center[0] < want_lo || center[0] > want_hi {
+        return Err(format!(
+            "{} lit-draw: centre {:?} outside analytic \
+             range {}..={} (corner {:?}, mean {:?})",
+            plan.name, center, want_lo, want_hi, corner,
+            report.mean_rgb
+        ));
+    }
+    Ok(report)
+}

@@ -1,0 +1,548 @@
+// hb_gpu::spirv_lit_draw_resources — Vulkan resource
+// ownership + creation for the lit draw (line1,
+// 2027-01-01; split from spirv_lit_draw_device for the
+// 1000-line rule): every handle one pair's draw
+// creates, destroyed in reverse dependency order on
+// every path, plus host-filled buffers, cleared
+// sampler images, and descriptor layouts/pool/sets/
+// writes built from the link plan. bob traced remains
+// the sole acceptance truth; nothing here enters
+// preview, gallery, similarity ledger, or verify.
+
+use crate::fog_depth::DescriptorImageInfo;
+use crate::fog_device::FogDevice;
+use crate::geometry::{
+    DescriptorBufferInfo, DescriptorPoolCreateInfo,
+    DescriptorPoolSize, DescriptorSetAllocateInfo,
+    DescriptorSetLayoutBinding, DescriptorSetLayoutCreateInfo,
+    WriteDescriptorSet,
+};
+use crate::pipeline::err_at;
+use crate::probe::ProbeOutcome;
+use crate::resources::allocate;
+use crate::spirv_lit_link::{LinkedKind, LitLinkPlan};
+use crate::sys::*;
+
+const VK_IMAGE_VIEW_TYPE_CUBE: u32 = 3;
+const VK_IMAGE_CREATE_CUBE_COMPATIBLE: u32 = 0x10;
+
+#[derive(Drop, Clone, Debug)]
+pub struct LitHandles {
+    pub image: VkHandle,
+    pub image_memory: VkHandle,
+    pub view: VkHandle,
+    pub readback: VkHandle,
+    pub readback_memory: VkHandle,
+    pub render_pass: VkHandle,
+    pub framebuffer: VkHandle,
+    pub vertex_module: VkHandle,
+    pub fragment_module: VkHandle,
+    pub pipeline_layout: VkHandle,
+    pub pipeline: VkHandle,
+    pub command_pool: VkHandle,
+    pub descriptor_pool: VkHandle,
+    pub descriptor_layouts: Vec<VkHandle>,
+    pub buffers: Vec<(VkHandle, VkHandle)>,
+    pub textures: Vec<(VkHandle, VkHandle, VkHandle)>,
+    pub sampler: VkHandle,
+}
+
+impl LitHandles {
+    pub fn new() -> LitHandles {
+        LitHandles {
+            image: 0,
+            image_memory: 0,
+            view: 0,
+            readback: 0,
+            readback_memory: 0,
+            render_pass: 0,
+            framebuffer: 0,
+            vertex_module: 0,
+            fragment_module: 0,
+            pipeline_layout: 0,
+            pipeline: 0,
+            command_pool: 0,
+            descriptor_pool: 0,
+            descriptor_layouts: Vec::new(),
+            buffers: Vec::new(),
+            textures: Vec::new(),
+            sampler: 0,
+        }
+    }
+
+    pub unsafe fn destroy(&self, device: VkHandle) {
+        if self.command_pool != 0 {
+            vkDestroyCommandPool(
+                device,
+                self.command_pool,
+                std::ptr::null(),
+            );
+        }
+        if self.pipeline != 0 {
+            vkDestroyPipeline(device, self.pipeline, std::ptr::null());
+        }
+        if self.pipeline_layout != 0 {
+            vkDestroyPipelineLayout(
+                device,
+                self.pipeline_layout,
+                std::ptr::null(),
+            );
+        }
+        if self.descriptor_pool != 0 {
+            vkDestroyDescriptorPool(
+                device,
+                self.descriptor_pool,
+                std::ptr::null(),
+            );
+        }
+        let mut i = 0usize;
+        while i < self.descriptor_layouts.len() {
+            if self.descriptor_layouts[i] != 0 {
+                vkDestroyDescriptorSetLayout(
+                    device,
+                    self.descriptor_layouts[i],
+                    std::ptr::null(),
+                );
+            }
+            i += 1;
+        }
+        if self.fragment_module != 0 {
+            vkDestroyShaderModule(
+                device,
+                self.fragment_module,
+                std::ptr::null(),
+            );
+        }
+        if self.vertex_module != 0 {
+            vkDestroyShaderModule(
+                device,
+                self.vertex_module,
+                std::ptr::null(),
+            );
+        }
+        if self.framebuffer != 0 {
+            vkDestroyFramebuffer(
+                device,
+                self.framebuffer,
+                std::ptr::null(),
+            );
+        }
+        if self.render_pass != 0 {
+            vkDestroyRenderPass(
+                device,
+                self.render_pass,
+                std::ptr::null(),
+            );
+        }
+        if self.sampler != 0 {
+            vkDestroySampler(device, self.sampler, std::ptr::null());
+        }
+        let mut i = 0usize;
+        while i < self.textures.len() {
+            let (image, memory, view) = self.textures[i];
+            if view != 0 {
+                vkDestroyImageView(device, view, std::ptr::null());
+            }
+            if image != 0 {
+                vkDestroyImage(device, image, std::ptr::null());
+            }
+            if memory != 0 {
+                vkFreeMemory(device, memory, std::ptr::null());
+            }
+            i += 1;
+        }
+        let mut i = 0usize;
+        while i < self.buffers.len() {
+            let (buffer, memory) = self.buffers[i];
+            if buffer != 0 {
+                vkDestroyBuffer(device, buffer, std::ptr::null());
+            }
+            if memory != 0 {
+                vkFreeMemory(device, memory, std::ptr::null());
+            }
+            i += 1;
+        }
+        if self.view != 0 {
+            vkDestroyImageView(device, self.view, std::ptr::null());
+        }
+        if self.readback != 0 {
+            vkDestroyBuffer(device, self.readback, std::ptr::null());
+        }
+        if self.readback_memory != 0 {
+            vkFreeMemory(
+                device,
+                self.readback_memory,
+                std::ptr::null(),
+            );
+        }
+        if self.image != 0 {
+            vkDestroyImage(device, self.image, std::ptr::null());
+        }
+        if self.image_memory != 0 {
+            vkFreeMemory(device, self.image_memory, std::ptr::null());
+        }
+    }
+}
+
+pub unsafe fn create_filled_buffer(
+    dev: &FogDevice,
+    h: &mut LitHandles,
+    usage: u32,
+    bytes: &[u8],
+    what: &str,
+) -> Result<VkHandle, ProbeOutcome> {
+    let device = dev.device;
+    let info = BufferCreateInfo {
+        s_type: ST_BUFFER_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        size: bytes.len() as u64,
+        usage,
+        sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+        queue_family_index_count: 0,
+        p_queue_family_indices: std::ptr::null(),
+    };
+    let mut buffer: VkHandle = 0;
+    let r = vkCreateBuffer(
+        device,
+        &info,
+        std::ptr::null(),
+        &mut buffer,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateBuffer(lit draw)", r));
+    }
+    h.buffers.push((buffer, 0));
+    let slot = h.buffers.len() - 1;
+    let mut req = MemoryRequirements {
+        size: 0,
+        alignment: 0,
+        memory_type_bits: 0,
+    };
+    vkGetBufferMemoryRequirements(device, buffer, &mut req);
+    let memory = allocate(
+        device,
+        &dev.type_flags[..],
+        &req,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE
+            | VK_MEMORY_PROPERTY_HOST_COHERENT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE,
+        what,
+    )?;
+    h.buffers[slot].1 = memory;
+    let r = vkBindBufferMemory(device, buffer, memory, 0);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkBindBufferMemory(lit draw)", r));
+    }
+    let mut mapped: *mut u8 = std::ptr::null_mut();
+    let r = vkMapMemory(
+        device,
+        memory,
+        0,
+        VK_WHOLE_SIZE,
+        0,
+        &mut mapped,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkMapMemory(lit draw)", r));
+    }
+    let mut i = 0usize;
+    while i < bytes.len() {
+        *mapped.add(i) = bytes[i];
+        i += 1;
+    }
+    vkUnmapMemory(device, memory);
+    Ok(buffer)
+}
+
+// Sampler image cleared in the command buffer (known
+// colour, no staging upload): returns (image, view,
+// layers). 2D and cube faces only; other sampler
+// shapes are loud registered residuals.
+pub unsafe fn create_sampler_image(
+    dev: &FogDevice,
+    h: &mut LitHandles,
+    plan_name: &str,
+    sampler_name: &str,
+    type_name: &str,
+) -> Result<(VkHandle, VkHandle, u32), ProbeOutcome> {
+    let (view_type, layers, flags) = match type_name {
+        "sampler2D" => (VK_IMAGE_VIEW_TYPE_2D, 1u32, 0u32),
+        "samplerCube" => (
+            VK_IMAGE_VIEW_TYPE_CUBE,
+            6u32,
+            VK_IMAGE_CREATE_CUBE_COMPATIBLE,
+        ),
+        _ => {
+            return Err(ProbeOutcome::Err(format!(
+                "{} lit-draw: sampler '{}' type {} has no \
+                 image face yet (2D/cube only, blocked \
+                 named)",
+                plan_name, sampler_name, type_name
+            )));
+        }
+    };
+    let device = dev.device;
+    let info = ImageCreateInfo {
+        s_type: ST_IMAGE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags,
+        image_type: VK_IMAGE_TYPE_2D,
+        format: VK_FORMAT_R8G8B8A8_UNORM,
+        extent: Extent3D { width: 4, height: 4, depth: 1 },
+        mip_levels: 1,
+        array_layers: layers,
+        samples: VK_SAMPLE_COUNT_1,
+        tiling: VK_IMAGE_TILING_OPTIMAL,
+        usage: VK_IMAGE_USAGE_SAMPLED | VK_IMAGE_USAGE_TRANSFER_DST,
+        sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+        queue_family_index_count: 0,
+        p_queue_family_indices: std::ptr::null(),
+        initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    let mut image: VkHandle = 0;
+    let r = vkCreateImage(device, &info, std::ptr::null(), &mut image);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateImage(lit sampler)", r));
+    }
+    h.textures.push((image, 0, 0));
+    let slot = h.textures.len() - 1;
+    let mut req = MemoryRequirements {
+        size: 0,
+        alignment: 0,
+        memory_type_bits: 0,
+    };
+    vkGetImageMemoryRequirements(device, image, &mut req);
+    let memory = allocate(
+        device,
+        &dev.type_flags[..],
+        &req,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL,
+        0,
+        "lit sampler image",
+    )?;
+    h.textures[slot].1 = memory;
+    let r = vkBindImageMemory(device, image, memory, 0);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkBindImageMemory(lit sampler)", r));
+    }
+    let view_info = ImageViewCreateInfo {
+        s_type: ST_IMAGE_VIEW_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        image,
+        view_type,
+        format: VK_FORMAT_R8G8B8A8_UNORM,
+        components: ComponentMapping {
+            r: VK_COMPONENT_SWIZZLE_IDENTITY,
+            g: VK_COMPONENT_SWIZZLE_IDENTITY,
+            b: VK_COMPONENT_SWIZZLE_IDENTITY,
+            a: VK_COMPONENT_SWIZZLE_IDENTITY,
+        },
+        subresource_range: ImageSubresourceRange {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: layers,
+        },
+    };
+    let mut view: VkHandle = 0;
+    let r = vkCreateImageView(
+        device,
+        &view_info,
+        std::ptr::null(),
+        &mut view,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateImageView(lit sampler)", r));
+    }
+    h.textures[slot].2 = view;
+    Ok((image, view, layers))
+}
+
+
+/// Descriptor layouts per set (empty layouts fill
+/// gaps), pool, allocated sets and writes for every
+/// linked descriptor. Returns the sets in set order.
+pub unsafe fn create_lit_descriptors(
+    dev: &FogDevice,
+    h: &mut LitHandles,
+    plan: &LitLinkPlan,
+    image_infos: &[DescriptorImageInfo],
+    buffer_infos: &[DescriptorBufferInfo],
+) -> Result<Vec<VkHandle>, ProbeOutcome> {
+    let device = dev.device;
+// Descriptor layouts per set (empty layouts fill
+// gaps), pool, sets, writes.
+let mut max_set = 0u32;
+let mut d = 0usize;
+while d < plan.descriptors.len() {
+    if plan.descriptors[d].set > max_set {
+        max_set = plan.descriptors[d].set;
+    }
+    d += 1;
+}
+let set_count = (max_set + 1) as usize;
+let mut s = 0usize;
+while s < set_count {
+    let mut bindings: Vec<DescriptorSetLayoutBinding> =
+        Vec::new();
+    let mut d = 0usize;
+    while d < plan.descriptors.len() {
+        let desc = &plan.descriptors[d];
+        if desc.set as usize == s {
+            bindings.push(DescriptorSetLayoutBinding {
+                binding: desc.binding,
+                descriptor_type: match desc.kind {
+                    LinkedKind::UniformBuffer => {
+                        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                    }
+                    LinkedKind::CombinedSampler => {
+                        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                    }
+                },
+                descriptor_count: 1,
+                stage_flags: desc.stage_flags,
+                p_immutable_samplers: std::ptr::null(),
+            });
+        }
+        d += 1;
+    }
+    let layout_info = DescriptorSetLayoutCreateInfo {
+        s_type: ST_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        binding_count: bindings.len() as u32,
+        p_bindings: if bindings.is_empty() {
+            std::ptr::null()
+        } else {
+            bindings.as_ptr()
+        },
+    };
+    let mut layout: VkHandle = 0;
+    let r = vkCreateDescriptorSetLayout(
+        device,
+        &layout_info as *const DescriptorSetLayoutCreateInfo
+            as *const u8,
+        std::ptr::null(),
+        &mut layout,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at(
+            "vkCreateDescriptorSetLayout(lit draw)",
+            r,
+        ));
+    }
+    h.descriptor_layouts.push(layout);
+    s += 1;
+}
+let mut pool_sizes: Vec<DescriptorPoolSize> = Vec::new();
+let mut d = 0usize;
+while d < plan.descriptors.len() {
+    let ty = match plan.descriptors[d].kind {
+        LinkedKind::UniformBuffer => {
+            VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+        }
+        LinkedKind::CombinedSampler => {
+            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+        }
+    };
+    let mut merged = false;
+    let mut p = 0usize;
+    while p < pool_sizes.len() {
+        if pool_sizes[p].descriptor_type == ty {
+            pool_sizes[p].descriptor_count += 1;
+            merged = true;
+        }
+        p += 1;
+    }
+    if !merged {
+        pool_sizes.push(DescriptorPoolSize {
+            descriptor_type: ty,
+            descriptor_count: 1,
+        });
+    }
+    d += 1;
+}
+let pool_info = DescriptorPoolCreateInfo {
+    s_type: ST_DESCRIPTOR_POOL_CREATE_INFO,
+    p_next: std::ptr::null(),
+    flags: 0,
+    max_sets: set_count as u32,
+    pool_size_count: pool_sizes.len() as u32,
+    p_pool_sizes: pool_sizes.as_ptr(),
+};
+let r = vkCreateDescriptorPool(
+    device,
+    &pool_info as *const DescriptorPoolCreateInfo as *const u8,
+    std::ptr::null(),
+    &mut h.descriptor_pool,
+);
+if r != VK_SUCCESS {
+    return Err(err_at("vkCreateDescriptorPool(lit draw)", r));
+}
+let mut sets: Vec<VkHandle> = vec![0; set_count];
+let alloc_info = DescriptorSetAllocateInfo {
+    s_type: ST_DESCRIPTOR_SET_ALLOCATE_INFO,
+    p_next: std::ptr::null(),
+    descriptor_pool: h.descriptor_pool,
+    descriptor_set_count: set_count as u32,
+    p_set_layouts: h.descriptor_layouts.as_ptr(),
+};
+let r = vkAllocateDescriptorSets(
+    device,
+    &alloc_info as *const DescriptorSetAllocateInfo as *const u8,
+    sets.as_mut_ptr(),
+);
+if r != VK_SUCCESS {
+    return Err(err_at("vkAllocateDescriptorSets(lit draw)", r));
+}
+let mut writes: Vec<WriteDescriptorSet> = Vec::new();
+let mut d = 0usize;
+while d < plan.descriptors.len() {
+    let desc = &plan.descriptors[d];
+    writes.push(WriteDescriptorSet {
+        s_type: ST_WRITE_DESCRIPTOR_SET,
+        p_next: std::ptr::null(),
+        dst_set: sets[desc.set as usize],
+        dst_binding: desc.binding,
+        dst_array_element: 0,
+        descriptor_count: 1,
+        descriptor_type: match desc.kind {
+            LinkedKind::UniformBuffer => {
+                VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+            }
+            LinkedKind::CombinedSampler => {
+                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+            }
+        },
+        p_image_info: if desc.kind
+            == LinkedKind::CombinedSampler
+        {
+            &image_infos[d] as *const DescriptorImageInfo
+                as *const u8
+        } else {
+            std::ptr::null()
+        },
+        p_buffer_info: if desc.kind
+            == LinkedKind::UniformBuffer
+        {
+            &buffer_infos[d]
+        } else {
+            std::ptr::null()
+        },
+        p_texel_buffer_view: std::ptr::null(),
+    });
+    d += 1;
+}
+vkUpdateDescriptorSets(
+    device,
+    writes.len() as u32,
+    writes.as_ptr() as *const WriteDescriptorSet as *const u8,
+    0,
+    std::ptr::null(),
+);
+
+    Ok(sets)
+}

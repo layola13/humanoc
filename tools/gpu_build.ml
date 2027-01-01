@@ -205,6 +205,11 @@ let build_crate (name, root, deps, is_lib) =
                "spirv_emitter_gate_selftest.rt";
                "spirv_lit_gate.rt";
                "spirv_lit_gate_selftest.rt";
+               "spirv_lit_link.rt";
+               "spirv_lit_link_selftest.rt";
+               "spirv_lit_draw.rt";
+               "spirv_lit_draw_device.rt";
+               "spirv_lit_draw_resources.rt";
                "spirv_module_create.rt";
                "spirv_module_frame.rt";
                "sys/pipeline_types.rt" ])
