@@ -167,7 +167,8 @@ let () =
   let files =
     [ "src/lib.rt"; "src/main.rt"; "src/bxdf.rt"; "src/ball.rt";
       "src/closure.rt"; "src/error.rt"; "src/options.rt";
-      "src/surface.rt"; "src/world.rt"; "probe.ml" ]
+      "src/surface.rt"; "src/world.rt"; "src/glsl.rt";
+      "src/gpu_main.rt"; "probe.ml"; "gpu_probe.ml" ]
   in
   List.iter
     (fun f ->

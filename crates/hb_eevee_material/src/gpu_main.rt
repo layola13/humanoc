@@ -1,0 +1,575 @@
+// Standalone GPU execution root for hb_eevee_material
+// (eevee branch, material line): own GLSL BxDF fragment
+// (glsl.rt, published formulas, GPL code not copied)
+// lowered by hb_pc_spirv, drawn as a fullscreen
+// material ball through hb_gpu pass helpers on the
+// SwiftShader Vulkan ICD (pinned by gpu_probe.ml via
+// VK_ICD_FILENAMES), read back and judged pixel by
+// pixel against the CPU reference (bxdf.rt/ball.rt via
+// glsl::render_cpu_rgba). Two configurations: Lambert
+// diffuse (identical scene to ball.rt) and Oren-Nayar
+// diffuse, plus a Lambert rerun that must be
+// byte-identical. Evidence PPMs land in
+// build/eevee-material-gpu-*.ppm, never preview/ or
+// the similarity ledger; bob traced remains sole
+// acceptance.
+//
+// This root is NOT part of lib.rt: foreign code stays
+// in hb_gpu::sys (AGENTS.md extern isolation), hb_cli
+// never links it, and gpu_probe.ml builds it through
+// the rattle imports/image/link chain (gpu_build.ml
+// pattern). Exit codes: 0 verified, 3 blocked (no
+// ICD/device, loud, no frame), 1 error. Lowering or
+// layout mismatch is an error naming the construct,
+// never a silent CPU fallback.
+
+use hb_eevee_material::glsl::{
+    compare_rgba, ppm_from_rgba, render_cpu_rgba, GpuBallParams,
+    FRAGMENT_GLSL, UNIFORM_BYTES, UNIFORM_OFFSETS, VERTEX_GLSL,
+};
+use hb_gpu::fog_depth::{
+    buffer_write, create_color_render_pass, create_fog_image,
+    create_framebuffer, create_pass_descriptor,
+    create_pass_pipeline, create_pipeline_layout, submit_pass,
+    FogImage, PassDescriptor, PassSubmit,
+};
+use hb_gpu::fog_device::{
+    bring_up_fog_device, teardown_fog_device, FogDevice,
+};
+use hb_gpu::fog_pipeline::rewrite_uniform;
+use hb_gpu::geometry::{
+    upload_host_buffer, DescriptorBufferInfo, GeometryOutcome,
+    HostBuffer,
+};
+use hb_gpu::probe::ProbeOutcome;
+use hb_gpu::resources::create_shader_module;
+use hb_gpu::sys::*;
+use hb_pc_spirv::validate::validate_module;
+use hb_pc_spirv::{lower_glsl_subset, ShaderStage};
+
+const SIZE: u32 = 160;
+
+fn say(s: &str) {
+    use std::io::Write;
+    let _ = std::io::stdout().write_all(s.as_bytes());
+    let _ = std::io::stdout().write_all(b"\n");
+}
+
+fn fail(msg: String, code: i32) -> ! {
+    use std::io::Write;
+    let _ = std::io::stderr().write_all(msg.as_bytes());
+    let _ = std::io::stderr().write_all(b"\n");
+    std::process::exit(code);
+}
+
+fn map_geometry<T>(
+    r: Result<T, GeometryOutcome>,
+) -> Result<T, ProbeOutcome> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(GeometryOutcome::Blocked(reason)) => {
+            Err(ProbeOutcome::Blocked(reason))
+        }
+        Err(GeometryOutcome::Err(reason)) => {
+            Err(ProbeOutcome::Err(reason))
+        }
+        Err(GeometryOutcome::Ok(_)) => Err(ProbeOutcome::Err(
+            String::from("eevee material gpu: geometry outcome misuse"),
+        )),
+    }
+}
+
+/// Lower one stage; a blocked construct is a loud error
+/// here (our own GLSL must stay inside the subset).
+fn lower(source: &str, stage: ShaderStage, what: &str) -> Vec<u32> {
+    match lower_glsl_subset(source, stage) {
+        Ok(lowered) => {
+            if let Err(e) = validate_module(&lowered.words[..]) {
+                fail(
+                    format!(
+                        "eevee material gpu: {} SPIR-V validate \
+                         failed: {}",
+                        what, e.message
+                    ),
+                    1,
+                );
+            }
+            if what == "fragment" {
+                check_uniform_layout(&lowered);
+            }
+            say(format!(
+                "spirv_{}_words={}",
+                what,
+                lowered.words.len()
+            )
+            .as_str());
+            lowered.words
+        }
+        Err(e) => fail(
+            format!(
+                "eevee material gpu: {} GLSL lowering {}: {}",
+                what,
+                if e.blocked { "BLOCKED" } else { "failed" },
+                e.message
+            ),
+            1,
+        ),
+    }
+}
+
+/// The fragment uniform block must be exactly the
+/// std140 layout glsl::pack_uniform writes: one block,
+/// set 0 binding 0, nine vec4 members at the pinned
+/// offsets. Anything else is loud, never guessed.
+fn check_uniform_layout(
+    lowered: &hb_pc_spirv::glsl_lower::LoweredGlsl,
+) {
+    if lowered.uniform_blocks.len() != 1 {
+        fail(
+            format!(
+                "eevee material gpu: expected 1 uniform block, \
+                 lowering reported {}",
+                lowered.uniform_blocks.len()
+            ),
+            1,
+        );
+    }
+    let block = &lowered.uniform_blocks[0];
+    if block.set != 0 || block.binding != 0 || block.push_constant {
+        fail(
+            format!(
+                "eevee material gpu: uniform block set/binding \
+                 {}/{} push={} != 0/0 uniform",
+                block.set, block.binding, block.push_constant
+            ),
+            1,
+        );
+    }
+    if block.size as usize != UNIFORM_BYTES
+        || block.members.len() != UNIFORM_OFFSETS.len()
+    {
+        fail(
+            format!(
+                "eevee material gpu: uniform block size {} \
+                 members {} != {} bytes / {} members",
+                block.size,
+                block.members.len(),
+                UNIFORM_BYTES,
+                UNIFORM_OFFSETS.len()
+            ),
+            1,
+        );
+    }
+    let mut i = 0usize;
+    while i < UNIFORM_OFFSETS.len() {
+        let member = &block.members[i];
+        if member.offset != UNIFORM_OFFSETS[i] || member.size != 16 {
+            fail(
+                format!(
+                    "eevee material gpu: uniform member {} \
+                     ({}) offset {} size {} != offset {} size 16",
+                    i,
+                    member.name,
+                    member.offset,
+                    member.size,
+                    UNIFORM_OFFSETS[i]
+                ),
+                1,
+            );
+        }
+        i += 1;
+    }
+    say(format!("uniform_block_bytes={}", block.size).as_str());
+    say(format!("uniform_members={}", block.members.len()).as_str());
+}
+
+/// Every handle the draw chain creates; zero = not
+/// created yet, destroy() runs on every path.
+#[derive(Drop)]
+struct Chain {
+    color_img: FogImage,
+    descriptor: PassDescriptor,
+    layout: VkHandle,
+    vertex_module: VkHandle,
+    fragment_module: VkHandle,
+    render_pass: VkHandle,
+    framebuffer: VkHandle,
+    pipeline: VkHandle,
+}
+
+impl Chain {
+    fn new() -> Chain {
+        Chain {
+            color_img: FogImage { image: 0, memory: 0, view: 0 },
+            descriptor: PassDescriptor { layout: 0, pool: 0, set: 0 },
+            layout: 0,
+            vertex_module: 0,
+            fragment_module: 0,
+            render_pass: 0,
+            framebuffer: 0,
+            pipeline: 0,
+        }
+    }
+
+    unsafe fn destroy(&self, device: VkHandle) {
+        if self.pipeline != 0 {
+            vkDestroyPipeline(device, self.pipeline, std::ptr::null());
+        }
+        if self.framebuffer != 0 {
+            vkDestroyFramebuffer(
+                device,
+                self.framebuffer,
+                std::ptr::null(),
+            );
+        }
+        if self.render_pass != 0 {
+            vkDestroyRenderPass(
+                device,
+                self.render_pass,
+                std::ptr::null(),
+            );
+        }
+        if self.layout != 0 {
+            vkDestroyPipelineLayout(
+                device,
+                self.layout,
+                std::ptr::null(),
+            );
+        }
+        if self.fragment_module != 0 {
+            vkDestroyShaderModule(
+                device,
+                self.fragment_module,
+                std::ptr::null(),
+            );
+        }
+        if self.vertex_module != 0 {
+            vkDestroyShaderModule(
+                device,
+                self.vertex_module,
+                std::ptr::null(),
+            );
+        }
+        self.descriptor.destroy(device);
+        self.color_img.destroy(device);
+    }
+}
+
+/// Draw one configuration (uniform already uploaded),
+/// read back, judge against the CPU mirror, write the
+/// evidence PPM. Returns the raw RGBA readback.
+unsafe fn draw_and_judge(
+    dev: &FogDevice,
+    chain: &Chain,
+    readback: &HostBuffer,
+    params: &GpuBallParams,
+    label: &str,
+    ppm_path: &str,
+) -> Result<Vec<u8>, ProbeOutcome> {
+    let submit = PassSubmit {
+        render_pass: chain.render_pass,
+        framebuffer: chain.framebuffer,
+        pipeline: chain.pipeline,
+        layout: chain.layout,
+        set: chain.descriptor.set,
+        vertex_buffer: 0,
+        vertex_count: 3,
+        // Magenta clear: no ball/background pixel equals
+        // it, so an untouched attachment cannot pass.
+        clear: [1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                0.0, 0.0],
+        clear_count: 1,
+        copy_image: chain.color_img.image,
+    };
+    let pixels = match submit_pass(
+        dev.device,
+        dev.queue,
+        dev.family,
+        &submit,
+        SIZE,
+        SIZE,
+        readback.buffer,
+        readback.memory,
+    )? {
+        Some(p) => p,
+        None => {
+            return Err(ProbeOutcome::Err(String::from(
+                "eevee material gpu: pass produced no readback \
+                 pixels (bug)",
+            )));
+        }
+    };
+    if pixels.len() != (SIZE * SIZE * 4) as usize {
+        return Err(ProbeOutcome::Err(format!(
+            "eevee material gpu: readback {} bytes != {}",
+            pixels.len(),
+            SIZE * SIZE * 4
+        )));
+    }
+    let cpu = render_cpu_rgba(params);
+    let m = compare_rgba(&pixels[..], &cpu[..]);
+    say(format!(
+        "gpu_{}_mean_err={:.4}",
+        label, m.mean_err
+    )
+    .as_str());
+    say(format!("gpu_{}_max_err={:.0}", label, m.max_err).as_str());
+    say(format!("gpu_{}_bad_pixels={}", label, m.bad_pixels).as_str());
+    say(format!("gpu_{}_pixels={}", label, m.pixels).as_str());
+    // UNORM rounding vs CPU truncation accounts for
+    // <=1 byte; float pow/sqrt differences a little
+    // more at the highlight. Mean <=1, max <=4, and no
+    // pixel beyond 4 is the pass bar.
+    if m.mean_err > 1.0 || m.max_err > 4.0 || m.bad_pixels > 0 {
+        return Err(ProbeOutcome::Err(format!(
+            "eevee material gpu: {} readback vs CPU mirror \
+             mean {:.4}B max {:.0}B bad {}px exceeds \
+             mean<=1 max<=4 bad=0",
+            label, m.mean_err, m.max_err, m.bad_pixels
+        )));
+    }
+    let _ = std::fs::create_dir_all("build");
+    let ppm = ppm_from_rgba(&pixels[..], SIZE);
+    match std::fs::write(ppm_path, &ppm) {
+        Ok(()) => {
+            say(format!("gpu_{}_ppm_bytes={}", label, ppm.len()).as_str());
+            say(format!("gpu_{}_ppm={}", label, ppm_path).as_str());
+        }
+        Err(_) => {
+            return Err(ProbeOutcome::Err(format!(
+                "eevee material gpu: cannot write {}",
+                ppm_path
+            )));
+        }
+    }
+    Ok(pixels)
+}
+
+unsafe fn run(
+    dev: &FogDevice,
+    vertex_words: &[u32],
+    fragment_words: &[u32],
+) -> Result<(), ProbeOutcome> {
+    let lambert = GpuBallParams::reference_lambert(SIZE);
+    let oren_nayar = GpuBallParams::reference_oren_nayar(SIZE);
+    let uniform = map_geometry(upload_host_buffer(
+        dev.device,
+        &dev.type_flags[..],
+        VK_BUFFER_USAGE_UNIFORM_BUFFER,
+        &lambert.pack_uniform()[..],
+        "eevee material uniform",
+    ))?;
+    let readback = match map_geometry(upload_host_buffer(
+        dev.device,
+        &dev.type_flags[..],
+        VK_BUFFER_USAGE_TRANSFER_DST,
+        &vec![0u8; (SIZE * SIZE * 4) as usize][..],
+        "eevee material readback",
+    )) {
+        Ok(b) => b,
+        Err(outcome) => {
+            uniform.destroy(dev.device);
+            return Err(outcome);
+        }
+    };
+    let mut chain = Chain::new();
+    let outcome = run_inner(
+        dev,
+        &mut chain,
+        &uniform,
+        &readback,
+        vertex_words,
+        fragment_words,
+        &lambert,
+        &oren_nayar,
+    );
+    chain.destroy(dev.device);
+    readback.destroy(dev.device);
+    uniform.destroy(dev.device);
+    outcome
+}
+
+unsafe fn run_inner(
+    dev: &FogDevice,
+    chain: &mut Chain,
+    uniform: &HostBuffer,
+    readback: &HostBuffer,
+    vertex_words: &[u32],
+    fragment_words: &[u32],
+    lambert: &GpuBallParams,
+    oren_nayar: &GpuBallParams,
+) -> Result<(), ProbeOutcome> {
+    chain.color_img = create_fog_image(
+        dev.device,
+        &dev.type_flags[..],
+        VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT | VK_IMAGE_USAGE_TRANSFER_SRC,
+        VK_IMAGE_ASPECT_COLOR,
+        SIZE,
+        SIZE,
+        "eevee material colour out",
+    )?;
+    let buffer_info = DescriptorBufferInfo {
+        buffer: uniform.buffer,
+        offset: 0,
+        range: uniform.size,
+    };
+    let bindings = [(
+        0u32,
+        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        VK_SHADER_STAGE_FRAGMENT,
+    )];
+    let writes = [buffer_write(0, &buffer_info)];
+    chain.descriptor =
+        create_pass_descriptor(dev.device, &bindings, &writes, 0)?;
+    chain.layout =
+        create_pipeline_layout(dev.device, chain.descriptor.layout)?;
+    chain.vertex_module = create_shader_module(
+        dev.device,
+        vertex_words,
+        "vkCreateShaderModule(eevee material vertex)",
+    )?;
+    chain.fragment_module = create_shader_module(
+        dev.device,
+        fragment_words,
+        "vkCreateShaderModule(eevee material bxdf fragment)",
+    )?;
+    chain.render_pass = create_color_render_pass(
+        dev.device,
+        VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    )?;
+    chain.framebuffer = create_framebuffer(
+        dev.device,
+        chain.render_pass,
+        &[chain.color_img.view],
+        SIZE,
+        SIZE,
+    )?;
+    chain.pipeline = create_pass_pipeline(
+        dev.device,
+        chain.vertex_module,
+        chain.fragment_module,
+        chain.layout,
+        chain.render_pass,
+        SIZE,
+        SIZE,
+        1,
+        false,
+        false,
+    )?;
+    say("gpu_pipeline_created=1");
+    // Lambert ball: identical scene to ball.rt.
+    let lambert_pixels = draw_and_judge(
+        dev,
+        chain,
+        readback,
+        lambert,
+        "lambert",
+        "build/eevee-material-gpu-lambert.ppm",
+    )?;
+    // Oren-Nayar diffuse ball: same layering, ON lobe.
+    rewrite_uniform(
+        dev.device,
+        uniform,
+        &oren_nayar.pack_uniform()[..],
+    )?;
+    let on_pixels = draw_and_judge(
+        dev,
+        chain,
+        readback,
+        oren_nayar,
+        "oren_nayar",
+        "build/eevee-material-gpu-oren-nayar.ppm",
+    )?;
+    if on_pixels == lambert_pixels {
+        return Err(ProbeOutcome::Err(String::from(
+            "eevee material gpu: Oren-Nayar readback identical \
+             to Lambert (diffuse lobe not executing)",
+        )));
+    }
+    say("gpu_oren_nayar_differs=1");
+    // Determinism: Lambert again, byte-identical.
+    rewrite_uniform(
+        dev.device,
+        uniform,
+        &lambert.pack_uniform()[..],
+    )?;
+    let rerun = draw_and_judge(
+        dev,
+        chain,
+        readback,
+        lambert,
+        "lambert_rerun",
+        "build/eevee-material-gpu-lambert.ppm",
+    )?;
+    if rerun != lambert_pixels {
+        return Err(ProbeOutcome::Err(String::from(
+            "eevee material gpu: Lambert rerun not \
+             byte-identical (nondeterminism)",
+        )));
+    }
+    say("gpu_lambert_rerun_identical=1");
+    Ok(())
+}
+
+fn main() {
+    match hb_eevee_material::selftest() {
+        Ok(n) => {
+            say(format!("selftest hb_eevee_material: {}", n).as_str())
+        }
+        Err(e) => fail(
+            format!("selftest FAILED: {}", e.message),
+            1,
+        ),
+    }
+    let vertex_words = lower(VERTEX_GLSL, ShaderStage::Vertex, "vertex");
+    let fragment_words =
+        lower(FRAGMENT_GLSL, ShaderStage::Fragment, "fragment");
+    let dev = unsafe {
+        match bring_up_fog_device(b"humanoc-eevee-material\0") {
+            Ok(dev) => dev,
+            Err(ProbeOutcome::Blocked(reason)) => {
+                fail(format!("BLOCKED: {}", reason), 3)
+            }
+            Err(ProbeOutcome::Err(reason)) => {
+                fail(format!("FAILED: {}", reason), 1)
+            }
+            Err(ProbeOutcome::Ok(_)) => fail(
+                String::from(
+                    "eevee material gpu: device bring-up outcome \
+                     misuse",
+                ),
+                1,
+            ),
+        }
+    };
+    say(format!("gpu_device={}", dev.name).as_str());
+    say(format!("gpu_device_type={}", dev.device_type).as_str());
+    say(format!("gpu_api_version={}", dev.api_version).as_str());
+    say(format!("gpu_queue_family={}", dev.family).as_str());
+    let outcome = unsafe {
+        run(&dev, &vertex_words[..], &fragment_words[..])
+    };
+    unsafe { teardown_fog_device(&dev) };
+    match outcome {
+        Ok(()) => {
+            say("gpu_material_ok=1");
+            say(
+                "eevee material gpu: BxDF fragment drawn + \
+                 readback verified vs CPU; bob traced remains \
+                 sole acceptance",
+            );
+        }
+        Err(ProbeOutcome::Blocked(reason)) => {
+            fail(format!("BLOCKED: {}", reason), 3)
+        }
+        Err(ProbeOutcome::Err(reason)) => {
+            fail(format!("FAILED: {}", reason), 1)
+        }
+        Err(ProbeOutcome::Ok(_)) => fail(
+            String::from("eevee material gpu: outcome misuse"),
+            1,
+        ),
+    }
+}

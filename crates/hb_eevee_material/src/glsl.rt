@@ -1,0 +1,649 @@
+// Own GLSL for the BxDF GPU execution face (eevee
+// branch, material line). GPL red line: Eevee is
+// GPL-2.0-or-later, not one line copied; this shader is
+// written here from the same published formulas as
+// bxdf.rt (Lambert, Oren-Nayar 1994, GGX Trowbridge-
+// Reitz + Smith height-correlated G + Schlick Fresnel,
+// clearcoat GGX layer, Charlie sheen) and mirrors
+// bxdf.rt / ball.rt arithmetic operation for operation
+// so GPU readback can be judged against the CPU
+// reference pixel by pixel.
+//
+// This module is pure: GLSL source text, uniform
+// packing, CPU mirror shade/render and readback
+// comparison. Lowering (hb_pc_spirv) and Vulkan
+// execution (hb_gpu helpers, SwiftShader ICD) live in
+// the standalone gpu_main.rt root, never in lib.rt, so
+// hb_cli stays free of foreign code exactly like
+// hb_gpu itself. bob traced remains sole acceptance;
+// GPU frames here enter no preview/ledger.
+
+use crate::ball::{shade, BallScene};
+use crate::bxdf::{
+    dot, fresnel_schlick, ggx_brdf, normalize, oren_nayar_brdf,
+    saturate, sheen_brdf, MaterialBxdf, Rgb, Vec3,
+};
+use crate::error::{expect, EeveeMaterialResult};
+
+/// Fullscreen-triangle vertex shader (gl_VertexID only,
+/// no vertex buffer): (-1,-1) (3,-1) (-1,3).
+pub const VERTEX_GLSL: &str = "#version 450\n\
+void main() {\n\
+    vec2 p = vec2(-1.0, -1.0);\n\
+    if (gl_VertexID == 1) { p = vec2(3.0, -1.0); }\n\
+    if (gl_VertexID == 2) { p = vec2(-1.0, 3.0); }\n\
+    gl_Position = vec4(p, 0.0, 1.0);\n\
+}\n";
+
+/// Material-ball fragment shader. One std140 uniform
+/// block of nine vec4s (offsets 0,16,...,128; the
+/// lowering layout is asserted against this in
+/// gpu_main.rt, never trusted blindly):
+///   base_metal    rgb = base color, w = metallic
+///   rough_ior     x roughness, y ior, z specular,
+///                 w clearcoat
+///   coat_sheen    x clearcoat roughness, y sheen,
+///                 z sheen roughness,
+///                 w diffuse roughness (0 = Lambert,
+///                 >0 = Oren-Nayar with that sigma map)
+///   sheen_color   rgb, w unused
+///   light_dir     xyz (normalised in shader), w unused
+///   light_color   rgb, w unused
+///   env_color     rgb, w unused
+///   background    rgb, w unused
+///   view_size     x = image size px, yzw unused
+pub const FRAGMENT_GLSL: &str = "#version 450\n\
+layout(location = 0) out vec4 out_color;\n\
+layout(std140, set = 0, binding = 0) uniform Mat {\n\
+    vec4 base_metal;\n\
+    vec4 rough_ior;\n\
+    vec4 coat_sheen;\n\
+    vec4 sheen_color;\n\
+    vec4 light_dir;\n\
+    vec4 light_color;\n\
+    vec4 env_color;\n\
+    vec4 background;\n\
+    vec4 view_size;\n\
+} mat;\n\
+const float PI_G = 3.141592653589793;\n\
+float sat(float x) { return clamp(x, 0.0, 1.0); }\n\
+vec3 safe_normalize(vec3 v) {\n\
+    float len = sqrt(dot(v, v));\n\
+    if (len <= 0.0) { return vec3(0.0, 0.0, 1.0); }\n\
+    return v / len;\n\
+}\n\
+float fzero_from_ior(float ior) {\n\
+    float t = (ior - 1.0) / (ior + 1.0);\n\
+    return t * t;\n\
+}\n\
+vec3 fresnel_schlick(float cos_theta, vec3 f0) {\n\
+    float m = 1.0 - sat(cos_theta);\n\
+    float m2 = m * m;\n\
+    float m5 = m2 * m2 * m;\n\
+    return f0 + (vec3(1.0) - f0) * m5;\n\
+}\n\
+vec3 surface_fzero(vec3 base, float metallic,\n\
+                 float ior, float specular) {\n\
+    float dielectric = fzero_from_ior(ior) * specular;\n\
+    float m = sat(metallic);\n\
+    return vec3(dielectric)\n\
+        + (base - vec3(dielectric)) * m;\n\
+}\n\
+vec3 oren_nayar(vec3 albedo, float roughness,\n\
+                vec3 n, vec3 l, vec3 v) {\n\
+    float sigma = sat(roughness) * PI_G * 0.5;\n\
+    float s2 = sigma * sigma;\n\
+    float a = 1.0 - 0.5 * s2 / (s2 + 0.33);\n\
+    float b = 0.45 * s2 / (s2 + 0.09);\n\
+    float no_l = sat(dot(n, l));\n\
+    float no_v = sat(dot(n, v));\n\
+    vec3 tl = l - n * dot(n, l);\n\
+    vec3 tv = v - n * dot(n, v);\n\
+    float cos_phi = sat(dot(safe_normalize(tl),\n\
+                            safe_normalize(tv)));\n\
+    float mx = max(no_l, no_v);\n\
+    float mn = min(no_l, no_v);\n\
+    float sin_alpha = sqrt(max(1.0 - mx * mx, 0.0));\n\
+    float tan_beta = sqrt(max(1.0 - mn * mn, 0.0))\n\
+        / max(mn, 0.0001);\n\
+    return albedo\n\
+        * ((a + b * cos_phi * sin_alpha * tan_beta) / PI_G);\n\
+}\n\
+float ggx_alpha(float roughness) {\n\
+    float r = max(sat(roughness), 0.02);\n\
+    return r * r;\n\
+}\n\
+float ggx_d(float no_h, float roughness) {\n\
+    float alpha = ggx_alpha(roughness);\n\
+    float a2 = alpha * alpha;\n\
+    float d = no_h * no_h * (a2 - 1.0) + 1.0;\n\
+    return a2 / (PI_G * d * d);\n\
+}\n\
+float smith_g(float no_l, float no_v, float roughness) {\n\
+    float alpha = ggx_alpha(roughness);\n\
+    float a2 = alpha * alpha;\n\
+    float l = sat(no_l);\n\
+    float v = sat(no_v);\n\
+    float lambda_l = (-1.0 + sqrt(1.0 + a2\n\
+        * (1.0 - l * l) / max(l * l, 0.00000001))) * 0.5;\n\
+    float lambda_v = (-1.0 + sqrt(1.0 + a2\n\
+        * (1.0 - v * v) / max(v * v, 0.00000001))) * 0.5;\n\
+    return 1.0 / (1.0 + lambda_l + lambda_v);\n\
+}\n\
+vec3 ggx_brdf(vec3 f0, float roughness,\n\
+              vec3 n, vec3 l, vec3 v) {\n\
+    float no_l = dot(n, l);\n\
+    float no_v = dot(n, v);\n\
+    if (no_l <= 0.0 || no_v <= 0.0) {\n\
+        return vec3(0.0);\n\
+    }\n\
+    vec3 h = safe_normalize(l + v);\n\
+    float no_h = sat(dot(n, h));\n\
+    float vo_h = sat(dot(v, h));\n\
+    float d = ggx_d(no_h, roughness);\n\
+    float g = smith_g(no_l, no_v, roughness);\n\
+    vec3 f = fresnel_schlick(vo_h, f0);\n\
+    return f * (d * g / (4.0 * no_l * no_v));\n\
+}\n\
+float charlie_d(float no_h, float roughness) {\n\
+    float alpha = ggx_alpha(roughness);\n\
+    float inv_alpha = 1.0 / alpha;\n\
+    float sin2 = max(1.0 - no_h * no_h, 0.000001);\n\
+    return (2.0 + inv_alpha)\n\
+        * pow(sin2, inv_alpha * 0.5) / (2.0 * PI_G);\n\
+}\n\
+vec3 sheen_brdf(vec3 color, float roughness,\n\
+                vec3 n, vec3 l, vec3 v) {\n\
+    float no_l = dot(n, l);\n\
+    float no_v = dot(n, v);\n\
+    if (no_l <= 0.0 || no_v <= 0.0) {\n\
+        return vec3(0.0);\n\
+    }\n\
+    vec3 h = safe_normalize(l + v);\n\
+    float no_h = sat(dot(n, h));\n\
+    float d = charlie_d(no_h, roughness);\n\
+    float vis = 1.0 / (4.0\n\
+        * max(no_l + no_v - no_l * no_v, 0.000001));\n\
+    return color * (d * vis);\n\
+}\n\
+vec3 eval_surface(vec3 n, vec3 l, vec3 v) {\n\
+    float no_l = dot(n, l);\n\
+    float no_v = dot(n, v);\n\
+    if (no_l <= 0.0 || no_v <= 0.0) {\n\
+        return vec3(0.0);\n\
+    }\n\
+    float m = sat(mat.base_metal.w);\n\
+    vec3 f0 = surface_fzero(mat.base_metal.rgb, mat.base_metal.w,\n        mat.rough_ior.y, mat.rough_ior.z);\n\
+    vec3 f_l = fresnel_schlick(no_l, f0);\n\
+    vec3 f_v = fresnel_schlick(no_v, f0);\n\
+    vec3 diffuse_base = mat.base_metal.rgb / PI_G;\n\
+    if (mat.coat_sheen.w > 0.0) {\n\
+        diffuse_base = oren_nayar(mat.base_metal.rgb,\n\
+            mat.coat_sheen.w, n, l, v);\n\
+    }\n\
+    vec3 diffuse = diffuse_base\n\
+        * (vec3(1.0) - 0.5 * (f_l + f_v)) * (1.0 - m);\n\
+    vec3 specular = ggx_brdf(f0, mat.rough_ior.x, n, l, v);\n\
+    vec3 sheen = sheen_brdf(mat.sheen_color.rgb,\n\
+        mat.coat_sheen.z, n, l, v)\n\
+        * (sat(mat.coat_sheen.y) * (1.0 - m));\n\
+    vec3 below = diffuse + specular + sheen;\n\
+    float coat_w = sat(mat.rough_ior.w);\n\
+    if (coat_w > 0.0) {\n\
+        float coat_f0 = fzero_from_ior(1.5);\n\
+        vec3 coat = ggx_brdf(vec3(coat_f0),\n\
+            mat.coat_sheen.x, n, l, v);\n\
+        float f_coat = 0.5 * (fresnel_schlick(no_l,\n\
+                vec3(coat_f0)).x\n\
+            + fresnel_schlick(no_v, vec3(coat_f0)).x);\n\
+        below = below * (1.0 - coat_w * f_coat)\n\
+            + coat * coat_w;\n\
+    }\n\
+    return below;\n\
+}\n\
+vec3 shade_ball(vec3 n) {\n\
+    vec3 v = vec3(0.0, 0.0, 1.0);\n\
+    vec3 l = safe_normalize(mat.light_dir.xyz);\n\
+    float no_l = max(dot(n, l), 0.0);\n\
+    vec3 f = eval_surface(n, l, v);\n\
+    vec3 out_c = f * mat.light_color.rgb * no_l;\n\
+    float m = sat(mat.base_metal.w);\n\
+    float rim = 0.35 + 0.65 * sat(dot(n, v));\n\
+    vec3 fzero = surface_fzero(mat.base_metal.rgb,\n\
+        mat.base_metal.w, mat.rough_ior.y, mat.rough_ior.z);\n\
+    vec3 env_albedo = mat.base_metal.rgb * (1.0 - m)\n\
+        + fzero * 0.4\n\
+        + mat.sheen_color.rgb * sat(mat.coat_sheen.y)\n\
+            * 0.15;\n\
+    out_c += mat.env_color.rgb * env_albedo * rim;\n\
+    return out_c;\n\
+}\n\
+void main() {\n\
+    float size = mat.view_size.x;\n\
+    float half_size = size * 0.5;\n\
+    float u = (gl_FragCoord.x - half_size) / half_size\n\
+        / 0.92;\n\
+    float w = (half_size - gl_FragCoord.y) / half_size\n\
+        / 0.92;\n\
+    float r2 = u * u + w * w;\n\
+    vec3 linear = mat.background.rgb;\n\
+    if (r2 <= 1.0) {\n\
+        vec3 n = vec3(u, w, sqrt(1.0 - r2));\n\
+        linear = shade_ball(n);\n\
+    }\n\
+    vec3 t = max(linear, vec3(0.0));\n\
+    vec3 mapped = pow(t / (vec3(1.0) + t),\n\
+                      vec3(1.0 / 2.2));\n\
+    out_color = vec4(clamp(mapped, vec3(0.0), vec3(1.0)),\n\
+                     1.0);\n\
+}\n";
+
+/// Uniform block byte size: nine std140 vec4 members.
+pub const UNIFORM_BYTES: usize = 144;
+/// Expected std140 member offsets, asserted against the
+/// hb_pc_spirv lowering layout in gpu_main.rt.
+pub const UNIFORM_OFFSETS: [u32; 9] =
+    [0, 16, 32, 48, 64, 80, 96, 112, 128];
+
+/// One GPU material-ball configuration: the CPU ball
+/// scene plus the diffuse-lobe selector the CPU
+/// MaterialBxdf does not carry (0 = Lambert, exactly
+/// ball.rt; >0 = Oren-Nayar diffuse at that roughness,
+/// layered identically otherwise).
+#[derive(Clone, Copy, Debug)]
+pub struct GpuBallParams {
+    pub scene: BallScene,
+    pub diffuse_roughness: f32,
+    pub size: u32,
+}
+
+impl GpuBallParams {
+    /// Reference ball (red dielectric + clearcoat +
+    /// sheen), Lambert diffuse: must match ball.rt.
+    pub fn reference_lambert(size: u32) -> GpuBallParams {
+        GpuBallParams {
+            scene: BallScene::reference(),
+            diffuse_roughness: 0.0,
+            size,
+        }
+    }
+
+    /// Same ball, Oren-Nayar diffuse roughness 0.85:
+    /// exercises the ON lobe on GPU against the CPU
+    /// mirror below (retro-reflective brightening).
+    pub fn reference_oren_nayar(size: u32) -> GpuBallParams {
+        GpuBallParams {
+            scene: BallScene::reference(),
+            diffuse_roughness: 0.85,
+            size,
+        }
+    }
+
+    fn vec4s(&self) -> [[f32; 4]; 9] {
+        let mat: &MaterialBxdf = &self.scene.material;
+        [
+            [
+                mat.base_color[0],
+                mat.base_color[1],
+                mat.base_color[2],
+                mat.metallic,
+            ],
+            [
+                mat.roughness,
+                mat.ior,
+                mat.specular,
+                mat.clearcoat,
+            ],
+            [
+                mat.clearcoat_roughness,
+                mat.sheen,
+                mat.sheen_roughness,
+                self.diffuse_roughness,
+            ],
+            [
+                mat.sheen_color[0],
+                mat.sheen_color[1],
+                mat.sheen_color[2],
+                0.0,
+            ],
+            [
+                self.scene.light_dir[0],
+                self.scene.light_dir[1],
+                self.scene.light_dir[2],
+                0.0,
+            ],
+            [
+                self.scene.light_color[0],
+                self.scene.light_color[1],
+                self.scene.light_color[2],
+                0.0,
+            ],
+            [
+                self.scene.env_color[0],
+                self.scene.env_color[1],
+                self.scene.env_color[2],
+                0.0,
+            ],
+            [
+                self.scene.background[0],
+                self.scene.background[1],
+                self.scene.background[2],
+                0.0,
+            ],
+            [self.size as f32, 0.0, 0.0, 0.0],
+        ]
+    }
+
+    /// std140 uniform bytes (little-endian f32, vec4
+    /// members at UNIFORM_OFFSETS).
+    pub fn pack_uniform(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        let rows = self.vec4s();
+        let mut i = 0usize;
+        while i < 9 {
+            let mut j = 0usize;
+            while j < 4 {
+                let bytes = rows[i][j].to_le_bytes();
+                let mut k = 0usize;
+                while k < 4 {
+                    out.push(bytes[k]);
+                    k += 1;
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        out
+    }
+}
+
+/// Layered BRDF mirror of the fragment eval_surface:
+/// Lambert path is MaterialBxdf::eval itself; the
+/// Oren-Nayar path replicates its layering with the
+/// diffuse lobe swapped (same Fresnel attenuation,
+/// specular, sheen, clearcoat terms from bxdf.rt).
+pub fn eval_cpu(
+    params: &GpuBallParams,
+    n: Vec3,
+    l: Vec3,
+    v: Vec3,
+) -> Rgb {
+    let mat = &params.scene.material;
+    if params.diffuse_roughness <= 0.0 {
+        return mat.eval(n, l, v);
+    }
+    let no_l = dot(n, l);
+    let no_v = dot(n, v);
+    if no_l <= 0.0 || no_v <= 0.0 {
+        return [0.0, 0.0, 0.0];
+    }
+    let m = saturate(mat.metallic);
+    let f_l = fresnel_schlick(no_l, mat.f0());
+    let f_v = fresnel_schlick(no_v, mat.f0());
+    let on = oren_nayar_brdf(
+        mat.base_color,
+        params.diffuse_roughness,
+        n,
+        l,
+        v,
+    );
+    let mut below = [0.0f32; 3];
+    let specular = ggx_brdf(mat.f0(), mat.roughness, n, l, v);
+    let sheen = sheen_brdf(mat.sheen_color, mat.sheen_roughness, n, l, v);
+    let sheen_w = saturate(mat.sheen) * (1.0 - m);
+    let mut c = 0usize;
+    while c < 3 {
+        let diffuse =
+            on[c] * (1.0 - 0.5 * (f_l[c] + f_v[c])) * (1.0 - m);
+        below[c] = diffuse + specular[c] + sheen[c] * sheen_w;
+        c += 1;
+    }
+    let coat_w = saturate(mat.clearcoat);
+    if coat_w > 0.0 {
+        let coat_f0 = crate::bxdf::f0_from_ior(1.5);
+        let coat = ggx_brdf(
+            [coat_f0, coat_f0, coat_f0],
+            mat.clearcoat_roughness,
+            n,
+            l,
+            v,
+        );
+        let f_coat = 0.5
+            * (fresnel_schlick(no_l, [coat_f0; 3])[0]
+                + fresnel_schlick(no_v, [coat_f0; 3])[0]);
+        let mut c = 0usize;
+        while c < 3 {
+            below[c] =
+                below[c] * (1.0 - coat_w * f_coat) + coat[c] * coat_w;
+            c += 1;
+        }
+    }
+    below
+}
+
+/// CPU mirror of the fragment shade_ball (direct +
+/// constant env, ball.rt shape). Lambert configuration
+/// is ball::shade itself, asserted in selftest.
+pub fn shade_cpu(params: &GpuBallParams, n: Vec3) -> Rgb {
+    if params.diffuse_roughness <= 0.0 {
+        return shade(&params.scene, n);
+    }
+    let scene = &params.scene;
+    let v = [0.0, 0.0, 1.0];
+    let l = normalize(scene.light_dir);
+    let no_l = dot(n, l).max(0.0);
+    let f = eval_cpu(params, n, l, v);
+    let mat = &scene.material;
+    let f0 = mat.f0();
+    let m = saturate(mat.metallic);
+    let rim = 0.35 + 0.65 * saturate(dot(n, v));
+    let mut out = [0.0f32; 3];
+    let mut c = 0usize;
+    while c < 3 {
+        let env_albedo = mat.base_color[c] * (1.0 - m)
+            + f0[c] * 0.4
+            + mat.sheen_color[c] * saturate(mat.sheen) * 0.15;
+        out[c] = f[c] * scene.light_color[c] * no_l
+            + scene.env_color[c] * env_albedo * rim;
+        c += 1;
+    }
+    out
+}
+
+/// CPU display RGBA bytes for the whole ball, same
+/// geometry and Reinhard+gamma truncation as ball.rt.
+/// GPU UNORM readback rounds instead of truncating, so
+/// a <=1 byte per-channel difference is expected even
+/// for bit-identical linear values.
+pub fn render_cpu_rgba(params: &GpuBallParams) -> Vec<u8> {
+    let size = params.size as usize;
+    let mut out: Vec<u8> = Vec::new();
+    let half = params.size as f32 * 0.5;
+    let mut y = 0usize;
+    while y < size {
+        let mut x = 0usize;
+        while x < size {
+            let u = ((x as f32 + 0.5) - half) / half / 0.92;
+            let w = (half - (y as f32 + 0.5)) / half / 0.92;
+            let r2 = u * u + w * w;
+            let linear = if r2 <= 1.0 {
+                shade_cpu(params, [u, w, (1.0 - r2).sqrt()])
+            } else {
+                params.scene.background
+            };
+            let mut c = 0usize;
+            while c < 3 {
+                let t = linear[c].max(0.0);
+                let mapped = (t / (1.0 + t)).powf(1.0 / 2.2);
+                out.push((saturate(mapped) * 255.0) as u8);
+                c += 1;
+            }
+            out.push(255);
+            x += 1;
+        }
+        y += 1;
+    }
+    out
+}
+
+/// Readback comparison metrics (byte units).
+#[derive(Clone, Copy, Debug)]
+pub struct CompareMetrics {
+    pub mean_err: f32,
+    pub max_err: f32,
+    /// Pixels with any channel off by more than 4 bytes.
+    pub bad_pixels: usize,
+    pub pixels: usize,
+}
+
+pub fn compare_rgba(gpu: &[u8], cpu: &[u8]) -> CompareMetrics {
+    let pixels = gpu.len() / 4;
+    let mut sum = 0.0f32;
+    let mut max_err = 0.0f32;
+    let mut bad = 0usize;
+    let mut i = 0usize;
+    while i < pixels {
+        let mut pixel_bad = false;
+        let mut c = 0usize;
+        while c < 4 {
+            let g = gpu[i * 4 + c] as f32;
+            let cpu_v = if i * 4 + c < cpu.len() {
+                cpu[i * 4 + c] as f32
+            } else {
+                0.0
+            };
+            let err = (g - cpu_v).abs();
+            sum += err;
+            if err > max_err {
+                max_err = err;
+            }
+            if err > 4.0 {
+                pixel_bad = true;
+            }
+            c += 1;
+        }
+        if pixel_bad {
+            bad += 1;
+        }
+        i += 1;
+    }
+    CompareMetrics {
+        mean_err: if pixels > 0 {
+            sum / (pixels as f32 * 4.0)
+        } else {
+            0.0
+        },
+        max_err,
+        bad_pixels: bad,
+        pixels,
+    }
+}
+
+/// PPM P6 bytes from RGBA readback (alpha dropped).
+pub fn ppm_from_rgba(rgba: &[u8], size: u32) -> Vec<u8> {
+    let header = format!("P6\n{} {}\n255\n", size, size);
+    let mut out: Vec<u8> = Vec::new();
+    let hb = header.as_bytes();
+    let mut i = 0usize;
+    while i < hb.len() {
+        out.push(hb[i]);
+        i += 1;
+    }
+    let mut p = 0usize;
+    while p + 4 <= rgba.len() {
+        out.push(rgba[p]);
+        out.push(rgba[p + 1]);
+        out.push(rgba[p + 2]);
+        p += 4;
+    }
+    out
+}
+
+fn contains(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + n.len() <= h.len() {
+        let mut same = true;
+        let mut j = 0usize;
+        while j < n.len() {
+            if h[i + j] != n[j] {
+                same = false;
+            }
+            j += 1;
+        }
+        if same {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub fn selftest() -> EeveeMaterialResult<usize> {
+    let mut passed = 0usize;
+    // GLSL carries every lobe by name (the lowering /
+    // execution proof is gpu_main.rt + gpu_probe.ml).
+    expect(
+        contains(FRAGMENT_GLSL, "oren_nayar")
+            && contains(FRAGMENT_GLSL, "ggx_brdf")
+            && contains(FRAGMENT_GLSL, "smith_g")
+            && contains(FRAGMENT_GLSL, "fresnel_schlick")
+            && contains(FRAGMENT_GLSL, "charlie_d")
+            && contains(FRAGMENT_GLSL, "coat_w")
+            && contains(VERTEX_GLSL, "gl_VertexID"),
+        "glsl lobes present",
+    )?;
+    passed += 1;
+    // Uniform packing: exact size, size member at 128.
+    let params = GpuBallParams::reference_lambert(160);
+    let packed = params.pack_uniform();
+    expect(packed.len() == UNIFORM_BYTES, "uniform bytes")?;
+    let size_bytes = [
+        packed[128],
+        packed[129],
+        packed[130],
+        packed[131],
+    ];
+    expect(
+        f32::from_le_bytes(size_bytes) == 160.0,
+        "uniform view_size at offset 128",
+    )?;
+    passed += 1;
+    // Lambert mirror is ball::shade exactly; ON mirror
+    // differs (diffuse lobe really swapped) and stays
+    // finite/non-negative at centre and rim.
+    let n = [0.0, 0.0, 1.0];
+    let lam = shade_cpu(&params, n);
+    let ball = shade(&params.scene, n);
+    expect(lam == ball, "lambert mirror == ball shade")?;
+    let on_params = GpuBallParams::reference_oren_nayar(160);
+    let on = shade_cpu(&on_params, n);
+    expect(
+        on[0] > 0.0 && (on[0] - lam[0]).abs() > 1e-4,
+        "oren-nayar mirror differs from lambert",
+    )?;
+    passed += 1;
+    // CPU render shape + compare identity / mutation.
+    let small = GpuBallParams::reference_lambert(32);
+    let rgba = render_cpu_rgba(&small);
+    expect(rgba.len() == 32 * 32 * 4, "cpu rgba shape")?;
+    let same = compare_rgba(&rgba[..], &rgba[..]);
+    expect(
+        same.mean_err == 0.0 && same.max_err == 0.0
+            && same.bad_pixels == 0,
+        "compare identity",
+    )?;
+    let mut mutated = rgba.clone();
+    mutated[0] = mutated[0].wrapping_add(40);
+    let diff = compare_rgba(&mutated[..], &rgba[..]);
+    expect(
+        diff.max_err >= 40.0 && diff.bad_pixels == 1,
+        "compare mutation detected",
+    )?;
+    passed += 1;
+    Ok(passed)
+}
