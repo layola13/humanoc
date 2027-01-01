@@ -47,19 +47,45 @@
 // child cycles / shared children / out-of-range children),
 // skins/animations/morph targets present -- refuses loudly
 // instead of silently rendering a different mesh.
-// Attributes beyond
-// POSITION/NORMAL (TEXCOORD_0, COLOR_0, JOINTS_0, ...) are
-// NOT consumed (no texture/skin pipeline yet): they are
-// counted and named in GlbMesh::unconsumed_attributes so
-// the drop is registered in every report, never silent.
-// GLB material is likewise not read: scene.json material
-// (Extract) is the single material source, the GLB default
-// material tools/glb.ml writes is overridden there exactly
-// as bob's mat() chain overrides it.
+// TEXCOORD_0 is consumed (float or normalized u8/u16
+// VEC2) into GlbMesh::uvs for the texture pipeline;
+// attributes beyond POSITION/NORMAL/TEXCOORD_0
+// (COLOR_0, JOINTS_0, ...) are NOT consumed: counted
+// and named in GlbMesh::unconsumed_attributes so the
+// drop is registered in every report, never silent.
+// Primitive material is read into GlbPrimitive::
+// material (pbrMetallicRoughness baseColorFactor +
+// baseColorTexture image decoded via scene_image,
+// metallic/roughness factors, emissiveFactor,
+// alphaMode/alphaCutoff, doubleSided, sampler wrap/
+// filter, KHR_texture_transform on the base colour
+// map). Normal/metallic-roughness/occlusion/emissive
+// texture maps are named in the material's unconsumed
+// list, never silently dropped. Whether the GLB
+// material or the package material shades a part is
+// the consumer's call (preset=gltf keeps the node's
+// own material, bob load(part=) semantics; any other
+// preset's mat() overrides it).
 // bob remains the sole acceptance truth.
 
+use crate::scene_glb_material::read_material;
+pub use crate::scene_glb_material::{
+    GlbAlphaMode, GlbMaterial,
+};
 use crate::scene_node::{node_graph, scene_instances, selected_instance};
 use crate::scene_package::{parse_json, Json};
+/// One merged primitive's slice of GlbMesh::indices
+/// plus its material/UV face, so the consumer can
+/// split draws per primitive material.
+#[derive(Drop, Clone, Debug)]
+pub struct GlbPrimitive {
+    pub index_start: usize,
+    pub index_count: usize,
+    pub has_uv: bool,
+    /// None = no material index stated (glTF default
+    /// material; consumer resolves the spec default).
+    pub material: Option<GlbMaterial>,
+}
 
 #[derive(Drop, Clone, Debug)]
 pub struct GlbMesh {
@@ -70,7 +96,12 @@ pub struct GlbMesh {
     /// world transform, renormalised (zero stays zero so
     /// mesh validation downstream fails loudly).
     pub normals: Vec<[f32; 3]>,
+    /// TEXCOORD_0 per vertex, same length as positions;
+    /// (0,0) where the primitive stated none (its
+    /// GlbPrimitive::has_uv says which).
+    pub uvs: Vec<[f32; 2]>,
     pub indices: Vec<u32>,
+    pub primitives: Vec<GlbPrimitive>,
     pub primitive_count: usize,
     /// Mesh instances read (selected node = 1; whole-scene
     /// traversal = one per mesh node in the default scene).
@@ -84,11 +115,11 @@ pub struct GlbMesh {
     pub unconsumed_attributes: Vec<String>,
 }
 
-fn err(msg: &str) -> String {
+pub(crate) fn err(msg: &str) -> String {
     format!("gpu scene glb: {}", msg)
 }
 
-fn err_at(what: &str, name: &str) -> String {
+pub(crate) fn err_at(what: &str, name: &str) -> String {
     format!("gpu scene glb: {}: {}", what, name)
 }
 
@@ -106,7 +137,7 @@ fn f32_le(bytes: &[u8], off: usize) -> Result<f32, String> {
     Ok(f32::from_bits(u32_le(bytes, off)?))
 }
 
-fn as_arr<'a>(v: Option<&'a Json>, what: &str)
+pub(crate) fn as_arr<'a>(v: Option<&'a Json>, what: &str)
     -> Result<&'a Vec<Json>, String>
 {
     match v {
@@ -115,14 +146,14 @@ fn as_arr<'a>(v: Option<&'a Json>, what: &str)
     }
 }
 
-fn as_num(v: Option<&Json>, what: &str) -> Result<f64, String> {
+pub(crate) fn as_num(v: Option<&Json>, what: &str) -> Result<f64, String> {
     match v {
         Some(Json::Num(n)) => Ok(*n),
         _ => Err(err_at("missing or not a number", what)),
     }
 }
 
-fn as_count(v: Option<&Json>, what: &str) -> Result<usize, String> {
+pub(crate) fn as_count(v: Option<&Json>, what: &str) -> Result<usize, String> {
     let n = as_num(v, what)?;
     if n < 0.0 || n != n.floor() || n > 1.0e9 {
         return Err(err_at("not a non-negative integer", what));
@@ -130,7 +161,7 @@ fn as_count(v: Option<&Json>, what: &str) -> Result<usize, String> {
     Ok(n as usize)
 }
 
-fn opt_count(v: Option<&Json>, what: &str) -> Result<usize, String> {
+pub(crate) fn opt_count(v: Option<&Json>, what: &str) -> Result<usize, String> {
     match v {
         None => Ok(0),
         Some(_) => as_count(v, what),
@@ -143,7 +174,8 @@ struct Accessor {
     byte_offset: usize,
     component_type: usize,
     count: usize,
-    vec3: bool,
+    comps: usize,
+    normalized: bool,
 }
 
 fn read_accessor(root: &Json, index: usize, what: &str)
@@ -157,16 +189,20 @@ fn read_accessor(root: &Json, index: usize, what: &str)
     if a.get("sparse").is_some() {
         return Err(err_at("sparse accessor unsupported", what));
     }
-    if let Some(Json::Bool(true)) = a.get("normalized") {
-        return Err(err_at("normalized accessor unsupported", what));
-    }
+    let normalized = match a.get("normalized") {
+        Some(Json::Bool(b)) => *b,
+        Some(_) => return Err(err_at(
+            "accessor.normalized not a boolean", what)),
+        None => false,
+    };
     let type_s = match a.get("type") {
         Some(Json::Str(s)) => s.as_str(),
         _ => return Err(err_at("accessor type missing", what)),
     };
-    let vec3 = match type_s {
-        "VEC3" => true,
-        "SCALAR" => false,
+    let comps = match type_s {
+        "VEC3" => 3usize,
+        "VEC2" => 2,
+        "SCALAR" => 1,
         _ => return Err(err_at("accessor type unsupported", type_s)),
     };
     Ok(Accessor {
@@ -175,18 +211,19 @@ fn read_accessor(root: &Json, index: usize, what: &str)
         component_type: as_count(a.get("componentType"),
             "accessor.componentType")?,
         count: as_count(a.get("count"), "accessor.count")?,
-        vec3,
+        comps,
+        normalized,
     })
 }
 
 #[derive(Clone, Copy)]
-struct BufferView {
-    byte_offset: usize,
-    byte_length: usize,
-    byte_stride: usize,
+pub(crate) struct BufferView {
+    pub(crate) byte_offset: usize,
+    pub(crate) byte_length: usize,
+    pub(crate) byte_stride: usize,
 }
 
-fn read_buffer_view(root: &Json, index: usize)
+pub(crate) fn read_buffer_view(root: &Json, index: usize)
     -> Result<BufferView, String>
 {
     let views = as_arr(root.get("bufferViews"), "bufferViews")?;
@@ -236,7 +273,9 @@ fn read_vec3(root: &Json, bin: &[u8], index: usize, what: &str)
     -> Result<Vec<[f32; 3]>, String>
 {
     let acc = read_accessor(root, index, what)?;
-    if !acc.vec3 || acc.component_type != 5126 {
+    if acc.comps != 3 || acc.component_type != 5126
+        || acc.normalized
+    {
         return Err(err_at(
             "attribute must be float VEC3 (5126)", what));
     }
@@ -267,7 +306,7 @@ fn read_indices(root: &Json, bin: &[u8], index: usize,
     vertex_count: usize) -> Result<Vec<u32>, String>
 {
     let acc = read_accessor(root, index, "indices")?;
-    if acc.vec3 {
+    if acc.comps != 1 || acc.normalized {
         return Err(err("indices accessor must be SCALAR"));
     }
     let elem = match acc.component_type {
@@ -291,6 +330,54 @@ fn read_indices(root: &Json, bin: &[u8], index: usize,
         };
         if v as usize >= vertex_count {
             return Err(err("index out of range for its primitive"));
+        }
+        out.push(v);
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// TEXCOORD_0: float VEC2, or normalized u8/u16 VEC2
+/// (glTF-legal forms). Anything else refuses.
+fn read_uv(root: &Json, bin: &[u8], index: usize)
+    -> Result<Vec<[f32; 2]>, String>
+{
+    let acc = read_accessor(root, index, "TEXCOORD_0")?;
+    if acc.comps != 2 {
+        return Err(err("TEXCOORD_0 accessor must be VEC2"));
+    }
+    let (elem, scale) = match (acc.component_type,
+                                acc.normalized) {
+        (5126, false) => (8usize, 0.0f32),
+        (5121, true) => (2, 255.0),
+        (5123, true) => (4, 65535.0),
+        _ => return Err(err(
+            "TEXCOORD_0 must be float or normalized \
+             u8/u16 VEC2")),
+    };
+    if acc.count == 0 {
+        return Err(err("TEXCOORD_0 count is zero"));
+    }
+    let view = read_buffer_view(root, acc.buffer_view)?;
+    let mut out: Vec<[f32; 2]> = Vec::new();
+    let mut i = 0;
+    while i < acc.count {
+        let off = element_offset(&view, &acc, i, elem,
+                                 bin.len())?;
+        let v = if scale == 0.0 {
+            [f32_le(bin, off)?, f32_le(bin, off + 4)?]
+        } else if elem == 2 {
+            [bin[off] as f32 / scale,
+             bin[off + 1] as f32 / scale]
+        } else {
+            let a = (bin[off] as u32)
+                | ((bin[off + 1] as u32) << 8);
+            let b = (bin[off + 2] as u32)
+                | ((bin[off + 3] as u32) << 8);
+            [a as f32 / scale, b as f32 / scale]
+        };
+        if !v[0].is_finite() || !v[1].is_finite() {
+            return Err(err("non-finite TEXCOORD_0 value"));
         }
         out.push(v);
         i += 1;
@@ -409,7 +496,9 @@ pub fn parse_glb_node(
     }
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut normals: Vec<[f32; 3]> = Vec::new();
+    let mut uvs: Vec<[f32; 2]> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
+    let mut primitives: Vec<GlbPrimitive> = Vec::new();
     let mut primitive_count = 0usize;
     let mut node_transform_applied = false;
     let mut unconsumed: Vec<String> = Vec::new();
@@ -449,7 +538,8 @@ pub fn parse_glb_node(
                 let mut k = 0;
                 while k < pairs.len() {
                     let name = pairs[k].0.as_str();
-                    if name != "POSITION" && name != "NORMAL" {
+                    if name != "POSITION" && name != "NORMAL"
+                        && name != "TEXCOORD_0" {
                         let mut known = false;
                         let mut u = 0;
                         while u < unconsumed.len() {
@@ -481,6 +571,26 @@ pub fn parse_glb_node(
                         "POSITION/NORMAL count mismatch"));
                 }
             }
+            let stated_uv = match attrs.get("TEXCOORD_0") {
+                Some(v) => Some(read_uv(
+                    &root, bin,
+                    as_count(Some(v),
+                             "attributes.TEXCOORD_0")?)?),
+                None => None,
+            };
+            if let Some(uv) = &stated_uv {
+                if pos.len() != uv.len() {
+                    return Err(err(
+                        "POSITION/TEXCOORD_0 count mismatch"));
+                }
+            }
+            let material = match prim.get("material") {
+                Some(v) => Some(read_material(
+                    &root, bin,
+                    as_count(Some(v),
+                             "primitive.material")?)?),
+                None => None,
+            };
             let base = positions.len() as u32;
             let prim_indices = match prim.get("indices") {
                 Some(v) => read_indices(&root, bin,
@@ -623,10 +733,15 @@ pub fn parse_glb_node(
                 } else {
                     normals.push([0.0, 0.0, 0.0]);
                 }
+                uvs.push(match &stated_uv {
+                    Some(uv) => uv[v],
+                    None => [0.0, 0.0],
+                });
                 v += 1;
             }
             // Mirrored node: swap winding so front faces
             // stay front under backface culling.
+            let index_start = indices.len();
             let mut t = 0;
             while t < prim_indices.len() {
                 if mirrored {
@@ -640,6 +755,12 @@ pub fn parse_glb_node(
                 }
                 t += 3;
             }
+            primitives.push(GlbPrimitive {
+                index_start,
+                index_count: prim_indices.len(),
+                has_uv: stated_uv.is_some(),
+                material,
+            });
             primitive_count += 1;
             p += 1;
         }
@@ -649,7 +770,8 @@ pub fn parse_glb_node(
         return Err(err("GLB geometry is empty"));
     }
     Ok(GlbMesh {
-        positions, normals, indices, primitive_count,
+        positions, normals, uvs, indices, primitives,
+        primitive_count,
         node_instances: instances.len(),
         node_transform_applied,
         unconsumed_attributes: unconsumed,
