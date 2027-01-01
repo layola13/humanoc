@@ -160,7 +160,7 @@ let vulkan_flag () =
       else "-l:libvulkan.so.1"
 
 let () =
-  (* [out_dir] [welcome_dir] [bob_ppm]: extra args are
+  (* [out_dir] [welcome_dir] [bob_ppm] [composite_slot]: extra args are
      forwarded to the binary (welcome deferred frame +
      bob traced side-by-side quantification). *)
   let run_args = List.tl (Array.to_list Sys.argv) in
@@ -169,9 +169,9 @@ let () =
     | [] -> "build"
     | d :: _ -> d
   in
-  if List.length run_args > 3 then
+  if List.length run_args > 4 then
     fail "usage: ocaml -I tools crates/hb_eevee_deferred/build_gpu.ml \
-          [out_dir] [welcome_dir] [bob_ppm]";
+          [out_dir] [welcome_dir] [bob_ppm] [composite_slot]";
   if not (Sys.file_exists rattle) then
     fail "rattle not found at %s (set $RATTLE)" rattle;
   ignore (Sys.command ("mkdir -p " ^ Filename.quote obj_dir));

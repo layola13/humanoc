@@ -1,0 +1,390 @@
+// Welcome deferred frame statistics + evidence writer
+// (eevee branch line 7), split from gpu_welcome.rt:
+// coverage / dominance / HiZ checks, composite main
+// color vs combine identity check, bob traced
+// side-by-side quantification (same byte thresholds),
+// evidence PPMs under build/eevee-deferred-welcome*
+// only. bob traced sole acceptance; eevee main-color
+// frame enters no preview/ledger.
+
+use hb_eevee_deferred::exec;
+use hb_eevee_deferred::{composite, gbuffer, hiz};
+
+use crate::gpu_shaders::{WELCOME_H, WELCOME_W};
+use crate::gpu_welcome::{mip_size, tone_byte};
+use crate::gpu_welcome_scene::WelcomeScene;
+
+/// Parse a binary P6 PPM (bob traced still converted
+/// from PNG) into RGB bytes; loud on anything else.
+fn read_ppm(path: &str) -> Result<(usize, usize, Vec<u8>), String> {
+    let bytes = std::fs::read(path)
+        .map_err(|_| format!("bob PPM unreadable: {}", path))?;
+    let mut i = 0usize;
+    let mut toks: Vec<String> = Vec::new();
+    while toks.len() < 4 {
+        while i < bytes.len() && bytes[i] <= b' ' {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i] > b' ' {
+            i += 1;
+        }
+        if start == i {
+            return Err(format!("bob PPM bad header: {}", path));
+        }
+        let mut tok = String::new();
+        let mut k = start;
+        while k < i {
+            tok.push(bytes[k] as char);
+            k += 1;
+        }
+        toks.push(tok);
+    }
+    i += 1; // single whitespace after maxval
+    if toks[0] != "P6" || toks[3] != "255" {
+        return Err(format!("bob PPM not P6/255: {}", path));
+    }
+    let w: usize = toks[1].parse().map_err(|_| String::from("bob PPM bad width"))?;
+    let h: usize = toks[2].parse().map_err(|_| String::from("bob PPM bad height"))?;
+    if bytes.len() < i + w * h * 3 {
+        return Err(format!("bob PPM truncated: {}", path));
+    }
+    Ok((w, h, bytes[i..i + w * h * 3].to_vec()))
+}
+
+#[derive(Drop, Clone, Copy, Default)]
+struct ByteStats {
+    mean_lum: f32,
+    mean_rgb: [f32; 3],
+    nonbg12: f32,
+    nonbg24: f32,
+    corner: [u8; 3],
+}
+
+fn byte_stats(rgb: &[u8], npix: usize) -> ByteStats {
+    let corner = [rgb[0], rgb[1], rgb[2]];
+    let mut sum = [0.0f32; 3];
+    let mut lum = 0.0f32;
+    let mut n12 = 0usize;
+    let mut n24 = 0usize;
+    let mut i = 0usize;
+    while i < npix {
+        let px = [rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]];
+        let mut c = 0usize;
+        let mut dmax = 0i32;
+        while c < 3 {
+            sum[c] += px[c] as f32;
+            let d = (px[c] as i32 - corner[c] as i32).abs();
+            if d > dmax {
+                dmax = d;
+            }
+            c += 1;
+        }
+        lum += 0.2126 * px[0] as f32
+            + 0.7152 * px[1] as f32
+            + 0.0722 * px[2] as f32;
+        if dmax > 12 {
+            n12 += 1;
+        }
+        if dmax > 24 {
+            n24 += 1;
+        }
+        i += 1;
+    }
+    ByteStats {
+        mean_lum: lum / npix as f32,
+        mean_rgb: [
+            sum[0] / npix as f32,
+            sum[1] / npix as f32,
+            sum[2] / npix as f32,
+        ],
+        nonbg12: n12 as f32 / npix as f32,
+        nonbg24: n24 as f32 / npix as f32,
+        corner,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn stats_and_write(
+    out_dir: &str,
+    scene: &WelcomeScene,
+    bob_ppm: Option<&str>,
+    device_name: &str,
+    gpu_header: &Vec<[f32; 4]>,
+    gpu_albedo: &Vec<[f32; 4]>,
+    gpu_normal: &Vec<[f32; 4]>,
+    gpu_emissive: &Vec<[f32; 4]>,
+    gpu_combined: &Vec<[f32; 4]>,
+    gpu_contrib: &Vec<[f32; 4]>,
+    gpu_main: &Vec<[f32; 4]>,
+    gpu_hiz2: &Vec<f32>,
+    gpu_hiz6: &Vec<f32>,
+) -> Result<String, String> {
+    let (w, h) = (WELCOME_W as usize, WELCOME_H as usize);
+    let npix = w * h;
+    let mut failures: Vec<String> = Vec::new();
+    let mut check = |ok: bool, msg: String| {
+        if !ok {
+            failures.push(msg);
+        }
+    };
+
+    let mut covered = 0usize;
+    let mut bad_header = 0usize;
+    let mut emissive_px = 0usize;
+    let mut lum_sum = 0.0f32;
+    let mut max_lum = 0.0f32;
+    let mut dominance = [0usize; 3];
+    // Composite identity check: with reserved slots at
+    // weight 0, main color must equal safe-clamped
+    // combined pixel for pixel (f16 roundtrip only).
+    let mut main_diff_max = 0.0f32;
+    let mut main_diff_sum = 0.0f32;
+    let mut combine_lum_sum = 0.0f32;
+    let mut seen: Vec<u32> = Vec::new();
+    let mut deferred_bytes: Vec<u8> = Vec::new();
+    let mut idx = 0usize;
+    while idx < npix {
+        let hdr = gpu_header[idx];
+        if hdr[0] > 0.5 {
+            covered += 1;
+            if (hdr[0] - 33.0).abs() > 0.5 {
+                bad_header += 1;
+            }
+            let k = gpu_contrib[idx];
+            let best = if k[0] >= k[1] && k[0] >= k[2] {
+                0
+            } else if k[1] >= k[2] {
+                1
+            } else {
+                2
+            };
+            dominance[best] += 1;
+            let e = gbuffer::closure_color_unpack(gpu_emissive[idx]);
+            if e[0] + e[1] + e[2] > 0.5 {
+                emissive_px += 1;
+            }
+        }
+        let comb = gpu_combined[idx];
+        combine_lum_sum += 0.2126 * comb[0] + 0.7152 * comb[1] + 0.0722 * comb[2];
+        // The synthesized frame is main color, not the
+        // combine intermediate: all frame stats / bytes /
+        // evidence below read gpu_main.
+        let c = gpu_main[idx];
+        let mut ch = 0usize;
+        while ch < 3 {
+            let d = (c[ch] - comb[ch].max(0.0)).abs();
+            main_diff_max = main_diff_max.max(d);
+            main_diff_sum += d;
+            ch += 1;
+        }
+        let lum = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        lum_sum += lum;
+        max_lum = max_lum.max(lum);
+        deferred_bytes.push(tone_byte(c[0]));
+        deferred_bytes.push(tone_byte(c[1]));
+        deferred_bytes.push(tone_byte(c[2]));
+        let key = ((deferred_bytes[idx * 3] as u32) >> 3) << 10
+            | ((deferred_bytes[idx * 3 + 1] as u32) >> 3) << 5
+            | ((deferred_bytes[idx * 3 + 2] as u32) >> 3);
+        if !seen.contains(&key) {
+            seen.push(key);
+        }
+        idx += 1;
+    }
+    let coverage = covered as f32 / npix as f32;
+    let mean_lum = lum_sum / npix as f32;
+    let dom = [
+        dominance[0] as f32 / covered.max(1) as f32,
+        dominance[1] as f32 / covered.max(1) as f32,
+        dominance[2] as f32 / covered.max(1) as f32,
+    ];
+    check(bad_header == 0, format!("bad header pixels {}", bad_header));
+    check(
+        coverage > 0.3 && coverage < 0.99,
+        format!("welcome coverage {:.4}", coverage),
+    );
+    check(mean_lum > 0.01, format!("welcome mean lum {:.4}", mean_lum));
+    check(
+        main_diff_max <= 0.001,
+        format!(
+            "composite main vs combined max diff {:.6} (slots weight 0, must be identity)",
+            main_diff_max
+        ),
+    );
+    check(seen.len() > 100, format!("distinct colors {}", seen.len()));
+    check(
+        emissive_px > 100,
+        format!("emissive pixels {} (logo/softbox glow)", emissive_px),
+    );
+    let mut li = 0usize;
+    while li < 3 {
+        check(
+            dom[li] > 0.005,
+            format!("light {} dominance {:.3}", li, dom[li]),
+        );
+        li += 1;
+    }
+
+    // HiZ: front texels (view z < 3.5m, body/near floor)
+    // at mip2 and an occlusion query against a real texel.
+    let front_d01 = (3.5 - scene.params.near) / (scene.params.far - scene.params.near);
+    let mut front2 = 0usize;
+    let mut occlusion_ok = false;
+    for d in gpu_hiz2 {
+        if *d < front_d01 {
+            front2 += 1;
+            if !occlusion_ok {
+                occlusion_ok = 0.9 > *d && 0.0 <= *d;
+            }
+        }
+    }
+    check(front2 > 0, String::from("welcome hiz mip2 no front texels"));
+    check(occlusion_ok, String::from("welcome hiz occlusion query wrong"));
+    let hiz6_max = gpu_hiz6.iter().fold(0.0f32, |a, b| a.max(*b));
+
+    let deferred_byte = byte_stats(&deferred_bytes[..], npix);
+
+    // Evidence images (build/eevee-deferred-welcome*).
+    std::fs::create_dir_all(out_dir)
+        .map_err(|_| String::from("create evidence dir failed"))?;
+    // Evidence frame is the composite main color.
+    let combined_img: Vec<[f32; 3]> =
+        gpu_main.iter().map(|c| [c[0], c[1], c[2]]).collect();
+    let albedo_img: Vec<[f32; 3]> = gpu_albedo
+        .iter()
+        .map(|c| gbuffer::closure_color_unpack(*c))
+        .collect();
+    let mut normal_img: Vec<[f32; 3]> = Vec::new();
+    let mut idx = 0usize;
+    while idx < npix {
+        if gpu_header[idx][0] > 0.5 {
+            let c = gpu_normal[idx];
+            let n = gbuffer::normal_unpack([c[0], c[1]]);
+            normal_img.push([
+                (n[0] + 1.0) * 0.5,
+                (n[1] + 1.0) * 0.5,
+                (n[2] + 1.0) * 0.5,
+            ]);
+        } else {
+            normal_img.push([0.0, 0.0, 0.0]);
+        }
+        idx += 1;
+    }
+    let depth_img: Vec<[f32; 3]> =
+        gpu_header.iter().map(|c| [1.0 - c[3]; 3]).collect();
+    let (mip2_w, mip2_h) = mip_size(2);
+    let hiz_img: Vec<[f32; 3]> = gpu_hiz2.iter().map(|d| [1.0 - *d; 3]).collect();
+    let files: [(&str, &Vec<[f32; 3]>, usize, usize, bool); 5] = [
+        ("eevee-deferred-welcome.ppm", &combined_img, w, h, true),
+        ("eevee-deferred-welcome-albedo.ppm", &albedo_img, w, h, false),
+        ("eevee-deferred-welcome-normal.ppm", &normal_img, w, h, false),
+        ("eevee-deferred-welcome-depth.ppm", &depth_img, w, h, false),
+        (
+            "eevee-deferred-welcome-hiz.ppm",
+            &hiz_img,
+            mip2_w as usize,
+            mip2_h as usize,
+            false,
+        ),
+    ];
+    for (name, img, iw, ih, tonemap) in files {
+        let path = format!("{}/{}", out_dir, name);
+        std::fs::write(path.as_str(), exec::ppm_bytes(img, iw, ih, tonemap).as_slice())
+            .map_err(|_| format!("write {} failed", path))?;
+    }
+
+    // Bob traced side-by-side quantification (optional
+    // input; absence is reported, never faked).
+    let mut bob_report = String::from(
+        "bob traced: not supplied (pass welcome bob PPM path); \
+         no side-by-side numbers claimed",
+    );
+    if let Some(path) = bob_ppm {
+        let (bw, bh, bob_bytes) = read_ppm(path)?;
+        if bw != w || bh != h {
+            return Err(format!(
+                "bob PPM {}x{} != deferred {}x{}",
+                bw, bh, w, h
+            ));
+        }
+        let bob_byte = byte_stats(&bob_bytes[..], npix);
+        // Side-by-side: deferred main color (left) | bob traced.
+        let mut side: Vec<u8> = format!("P6\n{} {}\n255\n", w * 2, h).into_bytes();
+        let mut y = 0usize;
+        while y < h {
+            side.extend_from_slice(&deferred_bytes[y * w * 3..(y + 1) * w * 3]);
+            side.extend_from_slice(&bob_bytes[y * w * 3..(y + 1) * w * 3]);
+            y += 1;
+        }
+        let side_path = format!("{}/eevee-deferred-welcome-vs-bob.ppm", out_dir);
+        std::fs::write(side_path.as_str(), side.as_slice())
+            .map_err(|_| format!("write {} failed", side_path))?;
+        bob_report = format!(
+            "bob traced ({}): byte mean_lum={:.2} mean_rgb=[{:.1},{:.1},{:.1}] \
+             corner=[{},{},{}] nonbg12={:.4} nonbg24={:.4}\n\
+             deferred main-color byte: mean_lum={:.2} mean_rgb=[{:.1},{:.1},{:.1}] \
+             corner=[{},{},{}] nonbg12={:.4} nonbg24={:.4}\n\
+             delta byte mean_lum deferred-bob={:+.2} ({:+.1}%), \
+             nonbg12 delta={:+.4}, nonbg24 delta={:+.4}; \
+             side-by-side {} (left deferred main color, right bob traced)",
+            path,
+            bob_byte.mean_lum,
+            bob_byte.mean_rgb[0], bob_byte.mean_rgb[1], bob_byte.mean_rgb[2],
+            bob_byte.corner[0], bob_byte.corner[1], bob_byte.corner[2],
+            bob_byte.nonbg12, bob_byte.nonbg24,
+            deferred_byte.mean_lum,
+            deferred_byte.mean_rgb[0], deferred_byte.mean_rgb[1],
+            deferred_byte.mean_rgb[2],
+            deferred_byte.corner[0], deferred_byte.corner[1],
+            deferred_byte.corner[2],
+            deferred_byte.nonbg12, deferred_byte.nonbg24,
+            deferred_byte.mean_lum - bob_byte.mean_lum,
+            100.0 * (deferred_byte.mean_lum - bob_byte.mean_lum)
+                / bob_byte.mean_lum.max(1.0),
+            deferred_byte.nonbg12 - bob_byte.nonbg12,
+            deferred_byte.nonbg24 - bob_byte.nonbg24,
+            side_path,
+        );
+    }
+
+    let report = format!(
+        "eevee-deferred-welcome device={} {}x{} parts={} tris={} yaw={:.0} {}\n\
+         coverage header={:.4} ({}/{}) bad_header={} emissive_px={}\n\
+         combine mean_lum_linear={:.4} dominance=[{:.3},{:.3},{:.3}]\n\
+         composite main-color mean_lum_linear={:.4} max_lum={:.4} \
+         distinct_colors={} main_vs_combined max_diff={:.6} mean_diff={:.6}\n\
+         {}\n\
+         hiz mips={} front_texels_mip2(z<3.5m)={} occlusion_ok={} mip6_max={:.4}\n\
+         {}\n\
+         evidence {}/eevee-deferred-welcome.ppm (main color; +albedo/normal/depth/hiz, stats txt)",
+        device_name, w, h, scene.parts, scene.triangles, scene.yaw_deg,
+        scene.camera_desc,
+        coverage, covered, npix, bad_header, emissive_px,
+        combine_lum_sum / npix as f32, dom[0], dom[1], dom[2],
+        mean_lum, max_lum, seen.len(), main_diff_max,
+        main_diff_sum / (npix * 3) as f32,
+        composite::slot_status(),
+        hiz::HIZ_MIP_COUNT, front2, occlusion_ok, hiz6_max,
+        bob_report,
+        out_dir,
+    );
+    let stats_path = format!("{}/eevee-deferred-welcome-stats.txt", out_dir);
+    std::fs::write(stats_path.as_str(), report.as_bytes())
+        .map_err(|_| format!("write {} failed", stats_path))?;
+    if failures.is_empty() {
+        Ok(report)
+    } else {
+        Err(format!(
+            "{}\nASSERT FAILURES: {}",
+            report,
+            failures.join("; ")
+        ))
+    }
+}

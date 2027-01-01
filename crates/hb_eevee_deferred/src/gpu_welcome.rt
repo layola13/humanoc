@@ -20,7 +20,7 @@ use hb_gpu::resources::create_shader_module;
 use hb_gpu::sys::*;
 
 use hb_eevee_deferred::exec;
-use hb_eevee_deferred::{gbuffer, hiz};
+use hb_eevee_deferred::{composite, gbuffer, hiz};
 
 use crate::gpu_device::*;
 use crate::gpu_frame::GpuOutcome;
@@ -89,7 +89,7 @@ fn outcome_string(e: ProbeOutcome) -> String {
 fn ceil_div(a: u32, b: u32) -> u32 {
     (a + b - 1) / b
 }
-fn mip_size(mip: u32) -> (u32, u32) {
+pub fn mip_size(mip: u32) -> (u32, u32) {
     (
         ceil_div(WELCOME_W, 1u32 << mip),
         ceil_div(WELCOME_H, 1u32 << mip),
@@ -148,7 +148,7 @@ fn decode_r32f(bytes: &[u8], pixels: usize) -> Vec<f32> {
 
 /// Tonemapped byte exactly as exec::ppm_bytes(tonemap)
 /// writes, for byte-mean comparison against bob's PNG.
-fn tone_byte(c: f32) -> u8 {
+pub fn tone_byte(c: f32) -> u8 {
     let c = c.max(0.0);
     let t = c / (1.0 + c);
     (t.powf(1.0 / 2.2).clamp(0.0, 1.0) * 255.0).round() as u8
@@ -158,7 +158,15 @@ pub fn run_welcome(
     out_dir: &str,
     welcome_dir: &str,
     bob_ppm: Option<&str>,
+    plan: composite::CompositePlan,
 ) -> GpuOutcome {
+    // Loud gate first: requesting a reserved planar /
+    // env / bloom slot with no producer connected is
+    // Blocked before any scene load or device work, so
+    // it can never degrade into a silent zero effect.
+    if let Err(e) = composite::validate(plan) {
+        return GpuOutcome::Blocked(String::from(e));
+    }
     let scene = match load_welcome(welcome_dir) {
         Ok(s) => s,
         Err(e) => {
@@ -173,15 +181,21 @@ pub fn run_welcome(
         scene.parts, scene.triangles, scene.yaw_deg, scene.camera_desc
     );
     println!("eevee-deferred-welcome: parts {}", scene.part_report);
-    let words = match lower_welcome(&scene.params) {
+    let words = match lower_welcome(&scene.params, plan) {
         Ok(w) => w,
-        Err(e) => return GpuOutcome::Err(e),
+        Err(e) => {
+            if e.starts_with("BLOCKED") {
+                return GpuOutcome::Blocked(e);
+            }
+            return GpuOutcome::Err(e);
+        }
     };
     println!(
-        "eevee-deferred-welcome: glsl lowered words gbuffer_vs={} gbuffer_fs={} combine_fs={}",
+        "eevee-deferred-welcome: glsl lowered words gbuffer_vs={} gbuffer_fs={} combine_fs={} composite_fs={}",
         words.gbuffer_vs.len(),
         words.gbuffer_fs.len(),
-        words.combine_fs.len()
+        words.combine_fs.len(),
+        words.composite_fs.len()
     );
     let dev = match unsafe { bring_up_fog_device(b"eevee-deferred-welcome\0") } {
         Ok(d) => d,
@@ -223,7 +237,9 @@ unsafe fn run_inner(
         | VK_IMAGE_USAGE_TRANSFER_SRC;
 
     // Images: 0..4 GBuffer (header/albedo/spec/normal/
-    // emissive), 5 depth, 6 HiZ, 7..8 combine.
+    // emissive), 5 depth, 6 HiZ, 7..8 combine (sampled
+    // by composite), 9 main color (composite output,
+    // the synthesized full frame).
     let mut i = 0;
     while i < 5 {
         let img = create_image(
@@ -251,14 +267,20 @@ unsafe fn run_inner(
     let mut i = 0;
     while i < 2 {
         let img = create_image(
-            device, type_flags, FORMAT_RGBA16F,
-            VK_IMAGE_USAGE_COLOR_ATTACHMENT | VK_IMAGE_USAGE_TRANSFER_SRC,
+            device, type_flags, FORMAT_RGBA16F, sampled_color,
             VK_IMAGE_ASPECT_COLOR, WELCOME_W, WELCOME_H, 1, "welcome combine",
         )
         .map_err(outcome_string)?;
         res.images.push(img);
         i += 1;
     }
+    let main_img = create_image(
+        device, type_flags, FORMAT_RGBA16F,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT | VK_IMAGE_USAGE_TRANSFER_SRC,
+        VK_IMAGE_ASPECT_COLOR, WELCOME_W, WELCOME_H, 1, "welcome main color",
+    )
+    .map_err(outcome_string)?;
+    res.images.push(main_img);
     let mut hiz_views: Vec<VkHandle> = Vec::new();
     let mut m = 0u32;
     while m < hiz::HIZ_MIP_COUNT as u32 {
@@ -283,13 +305,14 @@ unsafe fn run_inner(
     .map_err(outcome_string)?;
     res.buffers.push(readback);
 
-    let module_words: [&[u32]; 6] = [
+    let module_words: [&[u32]; 7] = [
         &words.gbuffer_vs[..],
         &words.gbuffer_fs[..],
         &words.fullscreen_vs[..],
         &words.hiz_seed_fs[..],
         &words.hiz_down_fs[..],
         &words.combine_fs[..],
+        &words.composite_fs[..],
     ];
     let module_names = [
         "vkCreateShaderModule(welcome gbuffer vs)",
@@ -298,9 +321,10 @@ unsafe fn run_inner(
         "vkCreateShaderModule(welcome hiz seed fs)",
         "vkCreateShaderModule(welcome hiz down fs)",
         "vkCreateShaderModule(welcome combine fs)",
+        "vkCreateShaderModule(welcome composite fs)",
     ];
     let mut i = 0usize;
-    while i < 6 {
+    while i < 7 {
         let module = create_shader_module(device, module_words[i], module_names[i])
             .map_err(outcome_string)?;
         res.modules.push(module);
@@ -328,19 +352,45 @@ unsafe fn run_inner(
         ]],
     )
     .map_err(outcome_string)?;
+    // Composite set: binding 0 = combined HDR; bindings
+    // 1/2/3 = reserved planar/env/bloom slots. No
+    // producer is connected, so the reserved descriptors
+    // alias the combined view ONLY to keep the interface
+    // path valid and exercised -- their shader weights
+    // are 0 (composite::slot_weights) and requesting a
+    // slot already failed loud in run_welcome. This is
+    // a placeholder descriptor, never claimed as a
+    // reflection/IBL/bloom texture.
+    let composite_sets = create_sampler_sets(
+        device,
+        res.sampler,
+        &[vec![
+            res.images[7].view,
+            res.images[7].view,
+            res.images[7].view,
+            res.images[7].view,
+        ]],
+    )
+    .map_err(outcome_string)?;
     let hiz_layout_handle = hiz_sets.layout;
     let combine_layout_handle = combine_sets.layout;
+    let composite_layout_handle = composite_sets.layout;
     res.sets.push(hiz_sets);
     res.sets.push(combine_sets);
+    res.sets.push(composite_sets);
 
     let gbuffer_layout = create_pipeline_layout(device, 0).map_err(outcome_string)?;
     let hiz_layout =
         create_pipeline_layout(device, hiz_layout_handle).map_err(outcome_string)?;
     let combine_layout = create_pipeline_layout(device, combine_layout_handle)
         .map_err(outcome_string)?;
+    let composite_layout =
+        create_pipeline_layout(device, composite_layout_handle)
+            .map_err(outcome_string)?;
     res.pipeline_layouts.push(gbuffer_layout);
     res.pipeline_layouts.push(hiz_layout);
     res.pipeline_layouts.push(combine_layout);
+    res.pipeline_layouts.push(composite_layout);
 
     let gbuffer_rp = create_render_pass(
         device,
@@ -359,9 +409,18 @@ unsafe fn run_inner(
         false,
     )
     .map_err(outcome_string)?;
+    // Combine leaves its attachments shader-readable:
+    // composite samples combined HDR as binding 0.
     let combine_rp = create_render_pass(
         device,
         &[FORMAT_RGBA16F, FORMAT_RGBA16F],
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        false,
+    )
+    .map_err(outcome_string)?;
+    let composite_rp = create_render_pass(
+        device,
+        &[FORMAT_RGBA16F],
         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
         false,
     )
@@ -369,6 +428,7 @@ unsafe fn run_inner(
     res.render_passes.push(gbuffer_rp);
     res.render_passes.push(hiz_rp);
     res.render_passes.push(combine_rp);
+    res.render_passes.push(composite_rp);
 
     let gbuffer_fb = create_framebuffer(
         device,
@@ -405,6 +465,15 @@ unsafe fn run_inner(
     )
     .map_err(outcome_string)?;
     res.framebuffers.push(combine_fb);
+    let composite_fb = create_framebuffer(
+        device,
+        composite_rp,
+        &[res.images[9].view],
+        WELCOME_W,
+        WELCOME_H,
+    )
+    .map_err(outcome_string)?;
+    res.framebuffers.push(composite_fb);
 
     let vec3 = VK_FORMAT_R32G32B32_SFLOAT;
     let gbuffer_pipe = create_pipeline(
@@ -446,6 +515,12 @@ unsafe fn run_inner(
     )
     .map_err(outcome_string)?;
     res.pipelines.push(combine_pipe);
+    let composite_pipe = create_pipeline(
+        device, res.modules[2], res.modules[6], composite_layout,
+        composite_rp, WELCOME_W, WELCOME_H, 1, false, 0, &[],
+    )
+    .map_err(outcome_string)?;
+    res.pipelines.push(composite_pipe);
 
     // Draw 1: GBuffer MRT (header clear depth01 = 1).
     let mut clears: Vec<f32> = vec![0.0, 0.0, 0.0, 1.0];
@@ -538,6 +613,30 @@ unsafe fn run_inner(
     .map_err(outcome_string)?;
     println!("eevee-deferred-welcome: combine draw ok");
 
+    // Draw 10: full-frame composite -> main color
+    // (combined + reserved planar/env/bloom slots at
+    // weight 0; requesting a slot was loud Blocked).
+    submit_draw(
+        device, queue, family,
+        &DrawPass {
+            render_pass: composite_rp,
+            framebuffer: composite_fb,
+            pipeline: composite_pipe,
+            layout: composite_layout,
+            set: res.sets[2].sets[0],
+            vertex_buffer: 0,
+            vertex_count: 3,
+            width: WELCOME_W,
+            height: WELCOME_H,
+            clears: vec![0.0, 0.0, 0.0, 1.0],
+        },
+    )
+    .map_err(outcome_string)?;
+    println!(
+        "eevee-deferred-welcome: composite main-color draw ok; {}",
+        composite::slot_status()
+    );
+
     let npix = (WELCOME_W * WELCOME_H) as usize;
     let mut copy_rgba = |img_idx: usize, from_layout: u32| -> Result<Vec<[f32; 4]>, String> {
         submit_copy_to_buffer(
@@ -553,8 +652,9 @@ unsafe fn run_inner(
     let gpu_albedo = copy_rgba(1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)?;
     let gpu_normal = copy_rgba(3, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)?;
     let gpu_emissive = copy_rgba(4, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)?;
-    let gpu_combined = copy_rgba(7, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)?;
-    let gpu_contrib = copy_rgba(8, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)?;
+    let gpu_combined = copy_rgba(7, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)?;
+    let gpu_contrib = copy_rgba(8, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)?;
+    let gpu_main = copy_rgba(9, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)?;
     let mut copy_hiz = |mip: u32| -> Result<Vec<f32>, String> {
         let (mw, mh) = mip_size(mip);
         submit_copy_to_buffer(
@@ -568,354 +668,14 @@ unsafe fn run_inner(
     };
     let gpu_hiz2 = copy_hiz(2)?;
     let gpu_hiz6 = copy_hiz(6)?;
-    println!("eevee-deferred-welcome: readbacks ok (gbuffer x4, combine x2, hiz mip2/6)");
+    println!(
+        "eevee-deferred-welcome: readbacks ok (gbuffer x4, combine x2, main color, hiz mip2/6)"
+    );
 
-    stats_and_write(
+    crate::gpu_welcome_stats::stats_and_write(
         out_dir, scene, bob_ppm, &dev.name,
         &gpu_header, &gpu_albedo, &gpu_normal, &gpu_emissive,
-        &gpu_combined, &gpu_contrib, &gpu_hiz2, &gpu_hiz6,
+        &gpu_combined, &gpu_contrib, &gpu_main, &gpu_hiz2, &gpu_hiz6,
     )
 }
 
-/// Parse a binary P6 PPM (bob traced still converted
-/// from PNG) into RGB bytes; loud on anything else.
-fn read_ppm(path: &str) -> Result<(usize, usize, Vec<u8>), String> {
-    let bytes = std::fs::read(path)
-        .map_err(|_| format!("bob PPM unreadable: {}", path))?;
-    let mut i = 0usize;
-    let mut toks: Vec<String> = Vec::new();
-    while toks.len() < 4 {
-        while i < bytes.len() && bytes[i] <= b' ' {
-            i += 1;
-        }
-        if i < bytes.len() && bytes[i] == b'#' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        let start = i;
-        while i < bytes.len() && bytes[i] > b' ' {
-            i += 1;
-        }
-        if start == i {
-            return Err(format!("bob PPM bad header: {}", path));
-        }
-        let mut tok = String::new();
-        let mut k = start;
-        while k < i {
-            tok.push(bytes[k] as char);
-            k += 1;
-        }
-        toks.push(tok);
-    }
-    i += 1; // single whitespace after maxval
-    if toks[0] != "P6" || toks[3] != "255" {
-        return Err(format!("bob PPM not P6/255: {}", path));
-    }
-    let w: usize = toks[1].parse().map_err(|_| String::from("bob PPM bad width"))?;
-    let h: usize = toks[2].parse().map_err(|_| String::from("bob PPM bad height"))?;
-    if bytes.len() < i + w * h * 3 {
-        return Err(format!("bob PPM truncated: {}", path));
-    }
-    Ok((w, h, bytes[i..i + w * h * 3].to_vec()))
-}
-
-#[derive(Drop, Clone, Copy, Default)]
-struct ByteStats {
-    mean_lum: f32,
-    mean_rgb: [f32; 3],
-    nonbg12: f32,
-    nonbg24: f32,
-    corner: [u8; 3],
-}
-
-fn byte_stats(rgb: &[u8], npix: usize) -> ByteStats {
-    let corner = [rgb[0], rgb[1], rgb[2]];
-    let mut sum = [0.0f32; 3];
-    let mut lum = 0.0f32;
-    let mut n12 = 0usize;
-    let mut n24 = 0usize;
-    let mut i = 0usize;
-    while i < npix {
-        let px = [rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]];
-        let mut c = 0usize;
-        let mut dmax = 0i32;
-        while c < 3 {
-            sum[c] += px[c] as f32;
-            let d = (px[c] as i32 - corner[c] as i32).abs();
-            if d > dmax {
-                dmax = d;
-            }
-            c += 1;
-        }
-        lum += 0.2126 * px[0] as f32
-            + 0.7152 * px[1] as f32
-            + 0.0722 * px[2] as f32;
-        if dmax > 12 {
-            n12 += 1;
-        }
-        if dmax > 24 {
-            n24 += 1;
-        }
-        i += 1;
-    }
-    ByteStats {
-        mean_lum: lum / npix as f32,
-        mean_rgb: [
-            sum[0] / npix as f32,
-            sum[1] / npix as f32,
-            sum[2] / npix as f32,
-        ],
-        nonbg12: n12 as f32 / npix as f32,
-        nonbg24: n24 as f32 / npix as f32,
-        corner,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn stats_and_write(
-    out_dir: &str,
-    scene: &WelcomeScene,
-    bob_ppm: Option<&str>,
-    device_name: &str,
-    gpu_header: &Vec<[f32; 4]>,
-    gpu_albedo: &Vec<[f32; 4]>,
-    gpu_normal: &Vec<[f32; 4]>,
-    gpu_emissive: &Vec<[f32; 4]>,
-    gpu_combined: &Vec<[f32; 4]>,
-    gpu_contrib: &Vec<[f32; 4]>,
-    gpu_hiz2: &Vec<f32>,
-    gpu_hiz6: &Vec<f32>,
-) -> Result<String, String> {
-    let (w, h) = (WELCOME_W as usize, WELCOME_H as usize);
-    let npix = w * h;
-    let mut failures: Vec<String> = Vec::new();
-    let mut check = |ok: bool, msg: String| {
-        if !ok {
-            failures.push(msg);
-        }
-    };
-
-    let mut covered = 0usize;
-    let mut bad_header = 0usize;
-    let mut emissive_px = 0usize;
-    let mut lum_sum = 0.0f32;
-    let mut max_lum = 0.0f32;
-    let mut dominance = [0usize; 3];
-    let mut seen: Vec<u32> = Vec::new();
-    let mut deferred_bytes: Vec<u8> = Vec::new();
-    let mut idx = 0usize;
-    while idx < npix {
-        let hdr = gpu_header[idx];
-        if hdr[0] > 0.5 {
-            covered += 1;
-            if (hdr[0] - 33.0).abs() > 0.5 {
-                bad_header += 1;
-            }
-            let k = gpu_contrib[idx];
-            let best = if k[0] >= k[1] && k[0] >= k[2] {
-                0
-            } else if k[1] >= k[2] {
-                1
-            } else {
-                2
-            };
-            dominance[best] += 1;
-            let e = gbuffer::closure_color_unpack(gpu_emissive[idx]);
-            if e[0] + e[1] + e[2] > 0.5 {
-                emissive_px += 1;
-            }
-        }
-        let c = gpu_combined[idx];
-        let lum = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
-        lum_sum += lum;
-        max_lum = max_lum.max(lum);
-        deferred_bytes.push(tone_byte(c[0]));
-        deferred_bytes.push(tone_byte(c[1]));
-        deferred_bytes.push(tone_byte(c[2]));
-        let key = ((deferred_bytes[idx * 3] as u32) >> 3) << 10
-            | ((deferred_bytes[idx * 3 + 1] as u32) >> 3) << 5
-            | ((deferred_bytes[idx * 3 + 2] as u32) >> 3);
-        if !seen.contains(&key) {
-            seen.push(key);
-        }
-        idx += 1;
-    }
-    let coverage = covered as f32 / npix as f32;
-    let mean_lum = lum_sum / npix as f32;
-    let dom = [
-        dominance[0] as f32 / covered.max(1) as f32,
-        dominance[1] as f32 / covered.max(1) as f32,
-        dominance[2] as f32 / covered.max(1) as f32,
-    ];
-    check(bad_header == 0, format!("bad header pixels {}", bad_header));
-    check(
-        coverage > 0.3 && coverage < 0.99,
-        format!("welcome coverage {:.4}", coverage),
-    );
-    check(mean_lum > 0.01, format!("welcome mean lum {:.4}", mean_lum));
-    check(seen.len() > 100, format!("distinct colors {}", seen.len()));
-    check(
-        emissive_px > 100,
-        format!("emissive pixels {} (logo/softbox glow)", emissive_px),
-    );
-    let mut li = 0usize;
-    while li < 3 {
-        check(
-            dom[li] > 0.005,
-            format!("light {} dominance {:.3}", li, dom[li]),
-        );
-        li += 1;
-    }
-
-    // HiZ: front texels (view z < 3.5m, body/near floor)
-    // at mip2 and an occlusion query against a real texel.
-    let front_d01 = (3.5 - scene.params.near) / (scene.params.far - scene.params.near);
-    let mut front2 = 0usize;
-    let mut occlusion_ok = false;
-    for d in gpu_hiz2 {
-        if *d < front_d01 {
-            front2 += 1;
-            if !occlusion_ok {
-                occlusion_ok = 0.9 > *d && 0.0 <= *d;
-            }
-        }
-    }
-    check(front2 > 0, String::from("welcome hiz mip2 no front texels"));
-    check(occlusion_ok, String::from("welcome hiz occlusion query wrong"));
-    let hiz6_max = gpu_hiz6.iter().fold(0.0f32, |a, b| a.max(*b));
-
-    let deferred_byte = byte_stats(&deferred_bytes[..], npix);
-
-    // Evidence images (build/eevee-deferred-welcome*).
-    std::fs::create_dir_all(out_dir)
-        .map_err(|_| String::from("create evidence dir failed"))?;
-    let combined_img: Vec<[f32; 3]> =
-        gpu_combined.iter().map(|c| [c[0], c[1], c[2]]).collect();
-    let albedo_img: Vec<[f32; 3]> = gpu_albedo
-        .iter()
-        .map(|c| gbuffer::closure_color_unpack(*c))
-        .collect();
-    let mut normal_img: Vec<[f32; 3]> = Vec::new();
-    let mut idx = 0usize;
-    while idx < npix {
-        if gpu_header[idx][0] > 0.5 {
-            let c = gpu_normal[idx];
-            let n = gbuffer::normal_unpack([c[0], c[1]]);
-            normal_img.push([
-                (n[0] + 1.0) * 0.5,
-                (n[1] + 1.0) * 0.5,
-                (n[2] + 1.0) * 0.5,
-            ]);
-        } else {
-            normal_img.push([0.0, 0.0, 0.0]);
-        }
-        idx += 1;
-    }
-    let depth_img: Vec<[f32; 3]> =
-        gpu_header.iter().map(|c| [1.0 - c[3]; 3]).collect();
-    let (mip2_w, mip2_h) = mip_size(2);
-    let hiz_img: Vec<[f32; 3]> = gpu_hiz2.iter().map(|d| [1.0 - *d; 3]).collect();
-    let files: [(&str, &Vec<[f32; 3]>, usize, usize, bool); 5] = [
-        ("eevee-deferred-welcome.ppm", &combined_img, w, h, true),
-        ("eevee-deferred-welcome-albedo.ppm", &albedo_img, w, h, false),
-        ("eevee-deferred-welcome-normal.ppm", &normal_img, w, h, false),
-        ("eevee-deferred-welcome-depth.ppm", &depth_img, w, h, false),
-        (
-            "eevee-deferred-welcome-hiz.ppm",
-            &hiz_img,
-            mip2_w as usize,
-            mip2_h as usize,
-            false,
-        ),
-    ];
-    for (name, img, iw, ih, tonemap) in files {
-        let path = format!("{}/{}", out_dir, name);
-        std::fs::write(path.as_str(), exec::ppm_bytes(img, iw, ih, tonemap).as_slice())
-            .map_err(|_| format!("write {} failed", path))?;
-    }
-
-    // Bob traced side-by-side quantification (optional
-    // input; absence is reported, never faked).
-    let mut bob_report = String::from(
-        "bob traced: not supplied (pass welcome bob PPM path); \
-         no side-by-side numbers claimed",
-    );
-    if let Some(path) = bob_ppm {
-        let (bw, bh, bob_bytes) = read_ppm(path)?;
-        if bw != w || bh != h {
-            return Err(format!(
-                "bob PPM {}x{} != deferred {}x{}",
-                bw, bh, w, h
-            ));
-        }
-        let bob_byte = byte_stats(&bob_bytes[..], npix);
-        // Side-by-side: deferred (left) | bob traced.
-        let mut side: Vec<u8> = format!("P6\n{} {}\n255\n", w * 2, h).into_bytes();
-        let mut y = 0usize;
-        while y < h {
-            side.extend_from_slice(&deferred_bytes[y * w * 3..(y + 1) * w * 3]);
-            side.extend_from_slice(&bob_bytes[y * w * 3..(y + 1) * w * 3]);
-            y += 1;
-        }
-        let side_path = format!("{}/eevee-deferred-welcome-vs-bob.ppm", out_dir);
-        std::fs::write(side_path.as_str(), side.as_slice())
-            .map_err(|_| format!("write {} failed", side_path))?;
-        bob_report = format!(
-            "bob traced ({}): byte mean_lum={:.2} mean_rgb=[{:.1},{:.1},{:.1}] \
-             corner=[{},{},{}] nonbg12={:.4} nonbg24={:.4}\n\
-             deferred byte: mean_lum={:.2} mean_rgb=[{:.1},{:.1},{:.1}] \
-             corner=[{},{},{}] nonbg12={:.4} nonbg24={:.4}\n\
-             delta byte mean_lum deferred-bob={:+.2} ({:+.1}%), \
-             nonbg12 delta={:+.4}, nonbg24 delta={:+.4}; \
-             side-by-side {} (left deferred, right bob traced)",
-            path,
-            bob_byte.mean_lum,
-            bob_byte.mean_rgb[0], bob_byte.mean_rgb[1], bob_byte.mean_rgb[2],
-            bob_byte.corner[0], bob_byte.corner[1], bob_byte.corner[2],
-            bob_byte.nonbg12, bob_byte.nonbg24,
-            deferred_byte.mean_lum,
-            deferred_byte.mean_rgb[0], deferred_byte.mean_rgb[1],
-            deferred_byte.mean_rgb[2],
-            deferred_byte.corner[0], deferred_byte.corner[1],
-            deferred_byte.corner[2],
-            deferred_byte.nonbg12, deferred_byte.nonbg24,
-            deferred_byte.mean_lum - bob_byte.mean_lum,
-            100.0 * (deferred_byte.mean_lum - bob_byte.mean_lum)
-                / bob_byte.mean_lum.max(1.0),
-            deferred_byte.nonbg12 - bob_byte.nonbg12,
-            deferred_byte.nonbg24 - bob_byte.nonbg24,
-            side_path,
-        );
-    }
-
-    let report = format!(
-        "eevee-deferred-welcome device={} {}x{} parts={} tris={} yaw={:.0} {}\n\
-         coverage header={:.4} ({}/{}) bad_header={} emissive_px={}\n\
-         combine mean_lum_linear={:.4} max_lum={:.4} distinct_colors={} \
-         dominance=[{:.3},{:.3},{:.3}]\n\
-         hiz mips={} front_texels_mip2(z<3.5m)={} occlusion_ok={} mip6_max={:.4}\n\
-         {}\n\
-         evidence {}/eevee-deferred-welcome.ppm (+albedo/normal/depth/hiz, stats txt)",
-        device_name, w, h, scene.parts, scene.triangles, scene.yaw_deg,
-        scene.camera_desc,
-        coverage, covered, npix, bad_header, emissive_px,
-        mean_lum, max_lum, seen.len(), dom[0], dom[1], dom[2],
-        hiz::HIZ_MIP_COUNT, front2, occlusion_ok, hiz6_max,
-        bob_report,
-        out_dir,
-    );
-    let stats_path = format!("{}/eevee-deferred-welcome-stats.txt", out_dir);
-    std::fs::write(stats_path.as_str(), report.as_bytes())
-        .map_err(|_| format!("write {} failed", stats_path))?;
-    if failures.is_empty() {
-        Ok(report)
-    } else {
-        Err(format!(
-            "{}\nASSERT FAILURES: {}",
-            report,
-            failures.join("; ")
-        ))
-    }
-}

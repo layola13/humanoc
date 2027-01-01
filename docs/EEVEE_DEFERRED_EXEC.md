@@ -214,3 +214,54 @@ hop/squash/blink 动画无通道（只 frame 0 yaw，与
 Extract 登记一致）；fog 为 exp2 混背景色，无体积
 散射辉光。eevee 帧非验收、不进 preview/台账，
 bob traced 唯一验收。
+
+## 合成全帧：composite 主 color（线 7，2027-01-01 实测）
+
+延迟段合成全帧：welcome 真 GLB GBuffer MRT×5 → HiZ
+7 mip → lighting combine → **composite 全屏 pass 输出
+主 color attachment**（RGBA16F，`build/eevee-deferred-
+welcome.ppm` 自此为主 color 帧，非 combine 中间量；
+byte 量化与并排图左幅同读主 color）。combine 附件改
+sampled + shader-read final layout 供 composite 采样。
+
+接口预留（`src/composite.rt` 单一契约，GPL 一行不抄）：
+`main = safe(combined + w_planar·planar + w_env·env +
+w_bloom·bloom)`，descriptor binding combined=0 /
+planar=1 / env=2 / bloom=3。composite shader 真采样
+四路 descriptor（接口路径端到端行使），但三槽无生产者
+连接：权重由 `composite::slot_weights` 单源生成恒 0，
+预留 descriptor 暂 alias combined view 仅保接口有效，
+**不冒充反射/IBL/bloom 纹理**；请求任一槽
+（`build_gpu.ml build <welcome> <bob.ppm> planar|env|
+bloom`）在场景加载/设备 bring-up 前 loud BLOCKED
+exit 3 并点名槽位，未知槽名 exit 1，绝不静默零效应。
+生产者线连接时在此契约上给真纹理 + 非零权重即可，
+pass 形态不变。stats 拆 `gpu_welcome_stats.rt`
+（gpu_welcome.rt 1055→681 行，≤1000 铁律）。
+
+实测（SwiftShader，854×480，composite_fs lowering
+436 words）：coverage header 0.8063（330521/409920）、
+bad_header 0、emissive_px 15737、dominance
+[0.331,0.397,0.272]、HiZ mip2 front 8796 遮挡 true
+——与上轮逐项一致；combine mean_lum 线性 0.2440，
+**主 color mean_lum 线性 0.2440、max 25.7084、
+distinct 494，main_vs_combined max_diff=0.000000 /
+mean_diff=0.000000**（槽权重 0 时 composite 为恒等，
+逐像素断言 ≤0.001，实测精确 0；这是合成结构落地，
+不是画面改进，不注水）。与 bob traced 并排量化
+（主 color byte）：mean_lum 78.90 vs 76.58
+（+2.32，+3.0%）、mean_rgb [77.7,79.6,75.9] vs
+[75.4,78.0,66.3]、nonbg12 0.6985 vs 0.9171、
+nonbg24 0.3934 vs 0.6509——差仍主因 bob fog 辉光
+背景 + floor 真反射（planar/env/bloom 三槽 blocked
+即此差的登记处）。selftest 42→45（composite 恒等/
+安全钳/NaN 品红、三槽 loud blocked、binding 契约）；
+320×180 CPU/GPU 对拍同轮复跑无回归。负向探针：
+planar/env/bloom 各 exit 3 点名 BLOCKED、未知槽
+ssao exit 1、坏 ICD exit 3 无假帧。
+
+Blocked（如实）：planar 平面反射 / env-atlas IBL /
+bloom 三生产者未连接（接口已预留、请求 loud）；
+shadow、area 面积积分、gradient 纹理采样、动画
+通道、体积 fog 辉光同上轮登记。eevee 主 color 帧
+只进 build/、不进 preview/台账，bob traced 唯一验收。
