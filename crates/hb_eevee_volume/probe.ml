@@ -240,6 +240,28 @@ let () =
        (value "car_sss_rgb_body_changed_px")
        (value "car_sss_rgb_body_mean_before_r")
        (value "car_sss_rgb_body_mean_after_r"));
+  (* SSS convolve frame-loop delta census (preview):
+     welcome weight 0 delta exactly 0, car body-only
+     red-widest delta. *)
+  check "sss frame delta welcome zero car body-only"
+    (value "welcome_sss_frame_weight" = 0.
+     && value "welcome_sss_frame_body_changed_px" = 0.
+     && value "welcome_sss_frame_nonbody_changed_px" = 0.
+     && value "welcome_sss_frame_delta_max_r" = 0.
+     && value "car_sss_frame_weight" > 0.
+     && value "car_sss_frame_body_changed_px" > 0.
+     && value "car_sss_frame_nonbody_changed_px" = 0.
+     && value "car_sss_frame_delta_max_r"
+        > value "car_sss_frame_delta_max_g"
+     && value "car_sss_frame_delta_max_g"
+        > value "car_sss_frame_delta_max_b"
+     && value "car_sss_frame_delta_max_b" > 0.)
+    (Printf.sprintf "car delta max rgb %.6f/%.6f/%.6f mean r %.8f changed %.0f"
+       (value "car_sss_frame_delta_max_r")
+       (value "car_sss_frame_delta_max_g")
+       (value "car_sss_frame_delta_max_b")
+       (value "car_sss_frame_delta_mean_r")
+       (value "car_sss_frame_body_changed_px"));
   (* Exec frame: stat lines + independent PPM byte audit *)
   check "exec grid 80x45x64"
     (value "exec_tex_x" = 80. && value "exec_tex_y" = 45.
@@ -578,7 +600,7 @@ let () =
       "src/selftest_light_probe.rt";
       "src/gpu_sss.rt"; "src/selftest_sss_reject.rt";
       "src/gbuffer.rt"; "src/selftest_gbuffer.rt";
-      "src/sss_rgb.rt"; "src/selftest_sss_rgb.rt";
+      "src/sss_rgb.rt"; "src/selftest_sss_rgb.rt"; "src/sss_frame.rt"; "src/selftest_sss_frame.rt"; "src/scene_desc.rt";
       "src/gpu_main.rt"; "probe.ml"; "gpu_probe.ml" ]
   in
   List.iter

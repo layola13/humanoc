@@ -955,3 +955,81 @@ SPIR-V 1104→1505w，通道尺度读 params radius 92..94。
 execute GPU_BLOCKED、temporal reprojection、froxel
 3D 纹理形态、真 GPU 帧率未验）。SSS RGB convolve
 一项残余本轮解除（帧接线登记为新残余）。
+
+## SSS RGB convolve 帧循环接线（线5，本轮）
+
+攻上轮残余「帧循环接线未做（CPU scene resolve + GPU
+resolve kernel 需消费 gbuffer/samples binding）」：
+convolve 不再只是全 body CPU 审计 + GPU 256 探针，
+真进帧循环，CPU/GPU 同一 delta 形态。
+
+**形态（delta 接线）**：新模块 `src/sss_frame.rt`
+（142 行）物化 G-buffer → `resolve_scene_rgb`（场景
+SSS channel 权重）→ delta = resolved − gbuffer rgb
+（body-only，非 body 逐位 0）→
+`scene::render_scene_frame_delta` 在体积混合**前**
+把 delta 加到解析场景色（hdr = scatter +
+(scene+delta)·T）。解析色与 gbuffer rgb 同一着色
+（selftest_gbuffer 已证 ≤1e-6），故 delta 形态 =
+resolved 场至该登记容差，且孪生精确：权重 0 时
+delta 恰 0、帧与未接线 `render_scene_frame` 逐位
+相同；scatter 图（bloom 喂入）/透射率/occupied
+任意权重逐位不变，不进 scatter/bloom 双计，只扩散
+既有 SSS 辐射（diffuse/SSS lumped 限制不变）。
+channel >1 作 convolve 权重、delta 形状错/NaN 均
+大声。scene 描述符拆 `scene_desc.rt`（311 行，
+scene 重导出保 API，1000 行上限）。
+
+**GPU**：新 stage `sss_resolve`（stage 3，resolve
+之前，七 stage）：全帧逐像素 rejected RGB gather
+（binding samples/delta/gbuffer，同盘采样/通道尺度/
+同 id+深度拒绝），写 delta = p[90]·(gathered −
+centre)，非 body/权重 0 恰 0；resolve 新增
+binding 4 消费 delta（GLSL 镜像 + 手发 SPIR-V
+sss_resolve 1447w、resolve 4208w，groups 全帧
+6405）。gpu_run CPU 参考（cpu/clear/sss-off/
+shadow-off）全切 `render_scene_sss_frame`，delta
+buffer sentinel 预填 + 全帧对拍断言进报告。
+
+验证（SwiftShader 软件 Vulkan，非真 GPU、不报帧率，
+854×480 全帧 welcome/car）：
+
+    ocaml -I tools crates/hb_eevee_volume/probe.ml
+    ocaml -I tools crates/hb_eevee_volume/gpu_probe.ml
+
+- selftest 208→**212**（+4 selftest_sss_frame：
+  welcome 恒等逐位、car body-only hdr/scatter/meanT
+  精确、负探针、GPU chain）；probe 全绿（+1 delta
+  census 检查），gpu_probe **71 ok**（+welcome/car
+  delta 检查与 stage 组数）。
+- welcome full：delta max/mean 三通道恰 **0**、
+  body/nonbody changed 0、GPU−CPU delta diff 0；
+  occupied GPU=CPU=1,240,344、meanT
+  0.924560/0.924561、bloom bright 45694/cover
+  40290——与上轮逐位一致（权重 0 不发明 SSS）。
+- car full：delta max R **0.00272181** / G
+  0.00003830 / B 0.00000884（红最宽序成立），mean
+  R −1.5e-7（能量近守恒如实小），GPU body changed
+  **31350/31350** = CPU、nonbody changed **0**，
+  GPU−CPU delta max diff R **5e-8**/G/B 0；
+  occupied 975,346、meanT 0.547655/0.547654、
+  bloom bright 1232/cover 1371 不变（scatter 喂入
+  未动）；GPU/CPU mean RGB 六位一致
+  (0.043250, 0.018023, 0.020879)。
+- preview delta census（probe）：car delta max
+  0.007376/0.000105/0.000024、changed 4402。
+- 证据 build/eevee-volume-{welcome,car}-full-gpu.ppm
+  + .txt（含 sss_frame_* 全统计），只在 build/，
+  不进 preview/台账；bob traced 唯一验收。负探针：
+  bad ICD → BLOCKED exit 3 无帧不回退 CPU；delta
+  形状/NaN、channel 1.5 大声。hb_cli 构建核查 ok
+  （sss_frame/scene_desc 纯模块不链 libvulkan）。
+
+残余（大声登记，不假修）：diffuse/SSS 出射未分离
+（lumped 辐射扩散）；场是 analytic 几何真场，跨线
+deferred/GLB G-buffer 合并未接（body cube 代理，
+G-buffer 仍 CPU 物化上传，GPU 消费其 id/depth/rgb
+做全帧 gather）；SH 只到 L2、探针烘焙自解析代理非
+cubemap GI；其余同上（module execute GPU_BLOCKED、
+temporal reprojection、froxel 3D 纹理形态、真 GPU
+帧率未验）。SSS 帧循环接线一项残余本轮解除。

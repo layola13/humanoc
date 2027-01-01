@@ -81,9 +81,18 @@ G-buffer -- `gbuffer` id/depth/radiance field from the
 same SceneDesc geometry resolve shades, whole-field
 no-bleed bound + constant conservation audit, GPU probe
 gather outputs 128..640 field/constant twin),
+`sss_rgb` + `sss_frame` (per-channel RGB convolve over
+the G-buffer wired into the frame loop as a body-only
+delta added to scene colour before the volume blend:
+CPU `render_scene_sss_frame`, GPU `sss_resolve` stage
+writing the full-frame delta resolve consumes;
+welcome weight 0 delta exactly 0 / frame bit-identical,
+car body 31350/31350 changed, non-body 0, GPU delta =
+CPU within 5e-8, scatter/bloom feed untouched),
 and the GPU
 compute face: `gpu_plan` (own GLSL for occupancy /
-scatter / integrate / resolve / sss_gather / bloom +
+scatter / integrate / sss_resolve / resolve /
+sss_gather / bloom +
 stage and buffer plan, params 2152 floats with bloom
 chain at 118..125 + light-probe DC 127..352 + SH L1
 352..1027 + SH L2 1027..2152), `gpu_spirv` (own SPIR-V 1.0 compute
@@ -103,7 +112,7 @@ Verify (repo root, precompiled std `.rti`, `--unproved`):
     ocaml -I tools crates/hb_eevee_volume/gpu_probe.ml
 
 The GPU probe builds via the hb_gpu imports/image/link
-chain and dispatches all six kernels on SwiftShader
+chain and dispatches all seven kernels on SwiftShader
 Vulkan (synthetic preview, welcome preview/full, car
 full 854x480 — same modules, frame + SSS channel via
 params chain), asserting readback vs CPU (occupied

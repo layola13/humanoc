@@ -1,0 +1,159 @@
+// SSS convolve frame-loop wiring selftests (eevee
+// line 5): CPU wired frame vs unwired twin (welcome
+// weight 0 bit-identical; car body-only hdr change,
+// non-body/scatter/transmittance exact, delta bounded
+// by the scene delta), loud negatives (delta shape /
+// NaN, channel above 1), GPU chain (sss_resolve stage
+// plan + GLSL delta text + SPIR-V sane/deterministic,
+// resolve bindings). Split from selftest.rt (1000-line
+// cap); counts add into the same total. bob traced
+// sole acceptance.
+
+use crate::composite::preview_frame;
+use crate::gbuffer::{materialize, GB_BODY};
+use crate::gpu_kernels::gpu_modules;
+use crate::gpu_plan::{gpu_glsl, gpu_stages, GPU_PIXELS};
+use crate::gpu_spirv::spirv_sane;
+use crate::scene::{
+    car_scene, render_scene_frame, render_scene_frame_delta,
+    welcome_scene,
+};
+use crate::sss_frame::{render_scene_sss_frame, sss_delta_field};
+
+pub fn run() -> Result<usize, &'static str> {
+    let mut n = 0usize;
+    let frame = preview_frame();
+    // Welcome weight 0: delta exactly 0 everywhere and
+    // the wired frame is bit-identical to the unwired
+    // twin (hdr, pixels, scatter, stats).
+    let welcome = welcome_scene();
+    let (wdelta, wstats) = sss_delta_field(&welcome, frame)?;
+    let (wired, _) = render_scene_sss_frame(&welcome, frame, 1.0, 1.0)?;
+    let twin = render_scene_frame(&welcome, frame, 1.0, 1.0)?;
+    let mut delta_zero = true;
+    let mut i = 0usize;
+    while i < wdelta.len() {
+        if wdelta[i] != 0.0 {
+            delta_zero = false;
+        }
+        i += 1;
+    }
+    if !delta_zero
+        || wstats.weight != 0.0
+        || wstats.body_px == 0
+        || wstats.body_changed_px != 0
+        || wstats.nonbody_changed_px != 0
+        || wired.hdr != twin.hdr
+        || wired.pixels != twin.pixels
+        || wired.scatter != twin.scatter
+        || wired.stats.mean_rgb != twin.stats.mean_rgb
+        || wired.stats.occupied != twin.stats.occupied
+    {
+        return Err("sss frame welcome identity");
+    }
+    n += 1;
+    // Car weight 0.65: delta body-only, wired hdr
+    // changes on body pixels only (non-body exact),
+    // scatter image and transmittance exact (convolve
+    // pre-blend, no scatter/bloom double count), hdr
+    // delta bounded by scene delta (T <= 1) and real.
+    let car = car_scene();
+    let gb = materialize(&car, frame)?;
+    let (cdelta, cstats) = sss_delta_field(&car, frame)?;
+    let (cwired, cstats2) =
+        render_scene_sss_frame(&car, frame, 1.0, 1.0)?;
+    let ctwin = render_scene_frame(&car, frame, 1.0, 1.0)?;
+    let mut body_hdr_changed = 0usize;
+    let mut nonbody_hdr_changed = 0usize;
+    let mut hdr_delta_max = 0.0f32;
+    let mut at = 0usize;
+    while at < gb.pixels() {
+        let mut changed = false;
+        let mut c = 0usize;
+        while c < 3 {
+            let d = (cwired.hdr[at * 3 + c] - ctwin.hdr[at * 3 + c]).abs();
+            hdr_delta_max = hdr_delta_max.max(d);
+            if d != 0.0 {
+                changed = true;
+            }
+            c += 1;
+        }
+        if gb.id[at] == GB_BODY {
+            if changed {
+                body_hdr_changed += 1;
+            }
+        } else if changed {
+            nonbody_hdr_changed += 1;
+        }
+        at += 1;
+    }
+    if cstats != cstats2
+        || cstats.body_px != gb.count_of(GB_BODY)
+        || cstats.body_changed_px == 0
+        || cstats.nonbody_changed_px != 0
+        || body_hdr_changed == 0
+        || nonbody_hdr_changed != 0
+        || cwired.scatter != ctwin.scatter
+        || cwired.stats.occupied != ctwin.stats.occupied
+        || cwired.stats.mean_transmittance
+            != ctwin.stats.mean_transmittance
+        || !(hdr_delta_max > 0.0)
+        || hdr_delta_max > cstats.delta_max[0] + 1.0e-6
+        || !(cstats.delta_max[0] > cstats.delta_max[2])
+        || cdelta.len() != gb.pixels() * 3
+    {
+        return Err("sss frame car body-only wiring");
+    }
+    n += 1;
+    // Negative probes loud: delta shape / NaN entry,
+    // SSS channel above 1 as convolve weight, negative
+    // density through the wired entry.
+    let short = vec![0.0f32; 12];
+    let mut nan_delta = vec![0.0f32; gb.pixels() * 3];
+    nan_delta[7] = f32::NAN;
+    let mut bad = car;
+    bad.sss_channel = 1.5;
+    if render_scene_frame_delta(&car, frame, 1.0, 1.0, Some(&short))
+        .is_ok()
+        || render_scene_frame_delta(
+            &car,
+            frame,
+            1.0,
+            1.0,
+            Some(&nan_delta),
+        )
+        .is_ok()
+        || render_scene_sss_frame(&bad, frame, 1.0, 1.0).is_ok()
+        || render_scene_sss_frame(&car, frame, -1.0, 1.0).is_ok()
+    {
+        return Err("sss frame negative probes not loud");
+    }
+    n += 1;
+    // GPU chain: sss_resolve is stage 3 (full frame,
+    // 4 bindings) before resolve (5 bindings, delta),
+    // GLSL carries the delta stage + resolve consumption,
+    // SPIR-V sane and deterministic.
+    let stages = gpu_stages();
+    let glsl_delta = gpu_glsl(3).ok_or("sss frame glsl delta")?;
+    let glsl_resolve = gpu_glsl(4).ok_or("sss frame glsl resolve")?;
+    let modules = gpu_modules();
+    if stages.len() != 7
+        || stages[3].name != "sss_resolve"
+        || stages[3].bindings != 4
+        || stages[3].invocations != GPU_PIXELS
+        || stages[3].groups * 64 < GPU_PIXELS
+        || stages[4].name != "resolve"
+        || stages[4].bindings != 5
+        || !glsl_delta.contains("sss_resolve")
+        || !glsl_delta.contains("binding = 3")
+        || !glsl_resolve.contains("binding = 4")
+        || !glsl_resolve.contains("delta[gid * 3u]")
+        || !spirv_sane(&modules[3])
+        || modules[3] != gpu_modules()[3]
+        || !spirv_sane(&modules[4])
+    {
+        return Err("sss frame gpu chain");
+    }
+    n += 1;
+    Ok(n)
+}

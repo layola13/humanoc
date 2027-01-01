@@ -1,0 +1,142 @@
+// SSS RGB convolve frame-loop wiring (eevee line 5).
+// Previous round executed the per-channel Burley gather
+// over the materialised scene G-buffer (sss_rgb) as a
+// resolve-stage form audited whole-body on CPU + GPU
+// probes, but the frame loop never consumed it: CPU
+// scene resolve and the GPU resolve kernel shaded the
+// analytic transmit term alone. This module is the CPU
+// frame entry that closes that wiring, and gpu_sss
+// kernel_sss_resolve + the resolve delta binding are
+// its GPU twin (same delta, same order):
+//
+//   materialise gbuffer (id/depth/rgb, scene geometry)
+//   -> resolve_scene_rgb at the scene SSS channel
+//      weight (body pixels blended toward the rejected
+//      per-channel gather, non-body exact copies)
+//   -> delta = resolved - gbuffer rgb (body-only,
+//      exact 0 on every non-body pixel)
+//   -> scene::render_scene_frame_delta adds delta to
+//      the analytic scene colour BEFORE the froxel
+//      volume blend (hdr = scatter + (scene+delta)*T).
+//
+// Why delta form: the analytic resolve colour and the
+// gbuffer rgb are the same shading (proven <= 1e-6 in
+// selftest_gbuffer), so adding the convolve delta to
+// the analytic colour is the resolved field up to that
+// registered tolerance, while keeping the unwired twin
+// exact: weight 0 (welcome/synthetic) gives delta
+// exactly 0 and the frame is bit-identical to
+// render_scene_frame; non-body hdr, the scatter image
+// (bloom feed) and transmittance are untouched at any
+// weight, so nothing is double-counted into scatter /
+// bloom and the convolve only diffuses existing
+// SSS-bearing body radiance (lumped diffuse+SSS
+// exitance, sss_rgb registered limitation). The SSS
+// channel doubles as convolve blend weight (registered
+// in sss_rgb); a channel above 1 is loud here, never
+// clamped. bob traced sole acceptance; frames build/
+// only, never preview/ledger. GPL: semantics only.
+
+use crate::composite::FrameDesc;
+use crate::exec::ExecFrame;
+use crate::gbuffer::{materialize, GB_BODY};
+use crate::scene::{render_scene_frame_delta, SceneDesc};
+use crate::sss_kernel::{self, SSS_REJECT_DEPTH_THRESHOLD};
+use crate::sss_rgb::resolve_scene_rgb;
+
+/// Disk sample pairs, identical to the GPU SSS stage
+/// (gpu_plan GPU_SSS_PAIRS = 64, 128 samples).
+pub const SSS_FRAME_SAMPLE_PAIRS: usize = 64;
+
+/// Convolve delta census of one wired frame: body /
+/// changed counts (non-body must be exactly 0), delta
+/// mean over the whole frame and max |delta| per
+/// channel, at the scene channel weight.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SssFrameStats {
+    pub weight: f32,
+    pub body_px: usize,
+    pub body_changed_px: usize,
+    pub nonbody_changed_px: usize,
+    pub delta_mean: [f32; 3],
+    pub delta_max: [f32; 3],
+}
+
+/// Delta field + census for one descriptor/frame,
+/// without rendering: resolved convolve minus gbuffer
+/// rgb. Shared by the CPU frame entry and the GPU
+/// delta audit (gpu_sss), so both consume one delta.
+pub fn sss_delta_field(
+    s: &SceneDesc,
+    frame: FrameDesc,
+) -> Result<(Vec<f32>, SssFrameStats), &'static str> {
+    let gb = materialize(s, frame)?;
+    let samples = sss_kernel::disk_samples(SSS_FRAME_SAMPLE_PAIRS)?;
+    let resolved = resolve_scene_rgb(
+        &gb,
+        &samples,
+        SSS_REJECT_DEPTH_THRESHOLD,
+        s.sss_radius,
+        s.sss_channel,
+    )?;
+    let mut delta: Vec<f32> = Vec::new();
+    let mut stats = SssFrameStats {
+        weight: s.sss_channel,
+        body_px: 0,
+        body_changed_px: 0,
+        nonbody_changed_px: 0,
+        delta_mean: [0.0; 3],
+        delta_max: [0.0; 3],
+    };
+    let mut at = 0usize;
+    while at < gb.pixels() {
+        let mut changed = false;
+        let mut c = 0usize;
+        while c < 3 {
+            let d = resolved[at * 3 + c] - gb.rgb[at * 3 + c];
+            delta.push(d);
+            stats.delta_mean[c] += d;
+            stats.delta_max[c] = stats.delta_max[c].max(d.abs());
+            if d != 0.0 {
+                changed = true;
+            }
+            c += 1;
+        }
+        if gb.id[at] == GB_BODY {
+            stats.body_px += 1;
+            if changed {
+                stats.body_changed_px += 1;
+            }
+        } else if changed {
+            stats.nonbody_changed_px += 1;
+        }
+        at += 1;
+    }
+    let n = gb.pixels() as f32;
+    let mut c = 0usize;
+    while c < 3 {
+        stats.delta_mean[c] /= n;
+        c += 1;
+    }
+    Ok((delta, stats))
+}
+
+/// Full CPU frame with the SSS convolve wired into
+/// resolve (the frame entry gpu_run compares GPU
+/// against; render_scene_frame stays the unwired twin).
+pub fn render_scene_sss_frame(
+    s: &SceneDesc,
+    frame: FrameDesc,
+    density_scale: f32,
+    light_scale: f32,
+) -> Result<(ExecFrame, SssFrameStats), &'static str> {
+    let (delta, stats) = sss_delta_field(s, frame)?;
+    let img = render_scene_frame_delta(
+        s,
+        frame,
+        density_scale,
+        light_scale,
+        Some(&delta),
+    )?;
+    Ok((img, stats))
+}

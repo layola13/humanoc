@@ -1,18 +1,16 @@
 // GPU compute plan for the froxel volume + SSS gather
-// (eevee line 5). Six own GLSL compute kernels mirror
+// (eevee line 5). Seven own GLSL compute kernels mirror
 // the CPU stages one to one: occupancy (froxel flag),
 // scatter (source/extinction/thickness, 7 floats),
-// integrate (scatter+transmittance, 6 floats), resolve
-// (linear RGB out), sss_gather (synthetic taps + lum/RGB
-// G-buffer probe gathers with id/depth rejection),
-// bloom (scatter-fed halo). GLSL is original work (GPL
-// upstream semantics only, nothing copied); the hb_pc
-// GLSL frontend loud-blocks compute/SSBO, so modules are
-// emitted by gpu_spirv/gpu_kernels and this GLSL text is
-// the auditable source form of the same formulas.
-// Execution is the gpu_main binary root only (hb_cli /
-// library never link libvulkan); bob traced sole
-// acceptance, GPU frames never enter preview/ledger.
+// integrate (scatter+transmittance, 6 floats),
+// sss_resolve (full-frame convolve delta), resolve
+// (linear RGB out, consumes delta), sss_gather (taps +
+// probe gathers), bloom (halo). GLSL original (GPL
+// semantics only); hb_pc frontend loud-blocks
+// compute/SSBO, modules emitted by gpu_spirv/
+// gpu_kernels, GLSL is the auditable source form.
+// Execution gpu_main only (hb_cli never links
+// libvulkan); bob traced sole acceptance.
 
 use crate::composite::{preview_frame, FrameDesc};
 use crate::depth::{resolve_range, DepthMapping, RangeInputs};
@@ -126,7 +124,7 @@ pub const PARAM_SHADOW_LIGHT_STRIDE: usize = 8;
 pub const GPU_LIGHT0_PARAM: usize = 52;
 pub const GPU_LIGHT_STRIDE: usize = 14;
 
-pub const GPU_STAGE_COUNT: usize = 6;
+pub const GPU_STAGE_COUNT: usize = 7;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GpuStage {
@@ -146,43 +144,16 @@ fn groups_for(n: u32) -> u32 {
 /// Stage dispatch plan for one composite frame: counts
 /// come from the frame descriptor, never baked extents.
 pub fn gpu_stages_frame(frame: FrameDesc) -> [GpuStage; GPU_STAGE_COUNT] {
+    let fr = frame.froxels(); let px = frame.pixels(); let col = frame.columns();
     [
-        GpuStage {
-            name: "occupancy",
-            bindings: 2,
-            groups: groups_for(frame.froxels()),
-            invocations: frame.froxels(),
-        },
-        GpuStage {
-            name: "scatter",
-            bindings: 4,
-            groups: groups_for(frame.froxels()),
-            invocations: frame.froxels(),
-        },
-        GpuStage {
-            name: "integrate",
-            bindings: 3,
-            groups: groups_for(frame.columns()),
-            invocations: frame.columns(),
-        },
-        GpuStage {
-            name: "resolve",
-            bindings: 4,
-            groups: groups_for(frame.pixels()),
-            invocations: frame.pixels(),
-        },
-        GpuStage {
-            name: "sss_gather",
-            bindings: 5,
-            groups: groups_for(GPU_SSS_OUT),
-            invocations: GPU_SSS_OUT,
-        },
-        GpuStage {
-            name: "bloom",
-            bindings: 3,
-            groups: groups_for(frame.pixels()),
-            invocations: frame.pixels(),
-        },
+        GpuStage { name: "occupancy", bindings: 2, groups: groups_for(fr), invocations: fr },
+        GpuStage { name: "scatter", bindings: 4, groups: groups_for(fr), invocations: fr },
+        GpuStage { name: "integrate", bindings: 3, groups: groups_for(col), invocations: col },
+        // Full-frame SSS convolve delta (gpu_sss), before resolve.
+        GpuStage { name: "sss_resolve", bindings: 4, groups: groups_for(px), invocations: px },
+        GpuStage { name: "resolve", bindings: 5, groups: groups_for(px), invocations: px },
+        GpuStage { name: "sss_gather", bindings: 5, groups: groups_for(GPU_SSS_OUT), invocations: GPU_SSS_OUT },
+        GpuStage { name: "bloom", bindings: 3, groups: groups_for(px), invocations: px },
     ]
 }
 
@@ -210,7 +181,7 @@ pub fn gpu_stages() -> [GpuStage; GPU_STAGE_COUNT] {
 /// 91 SSS thickness, 92..95 SSS radius RGB,
 /// 95..98 SSS albedo RGB.
 /// One wiring entry: any SceneDesc at any composite
-/// frame drives the same six kernels; depth mapping
+/// frame drives the same seven kernels; depth mapping
 /// resolves through the semantic modules the CPU path
 /// uses, never re-derived. sss_channel is the scene's
 /// registered SSS material weight in this frame
@@ -669,11 +640,56 @@ void main() {
 }
 "#;
 
+// Full-frame SSS convolve delta (sss_frame/gpu_sss):
+// per-pixel rejected RGB gather over the gbuffer field,
+// delta = p[90] * (gathered - centre), exact 0 on
+// non-body (id != 2) and at weight 0; resolve adds it.
+pub const GLSL_SSS_RESOLVE: &'static str = r#"
+// sss_resolve: full-frame SSS convolve delta stage.
+layout(std430, binding = 1) readonly buffer Samp { float samp[]; };
+layout(std430, binding = 2) writeonly buffer Delta { float delta[]; };
+layout(std430, binding = 3) readonly buffer GBuf { float gbuf[]; };
+void main() {
+  uint gid = gl_GlobalInvocationID.x;
+  if (gid >= uint(p[88])) return;
+  float cx = float(gid % uint(p[81]));
+  float cy = float(gid / uint(p[81]));
+  vec3 centre = vec3(gbuf[gid * 5u], gbuf[gid * 5u + 1u], gbuf[gid * 5u + 2u]);
+  float centre_id = gbuf[gid * 5u + 3u];
+  float centre_depth = gbuf[gid * 5u + 4u];
+  float r_max = max(p[92], max(p[93], p[94]));
+  vec3 acc = vec3(0.0); vec3 wsum = vec3(0.0);
+  for (uint i = 0u; i < 128u; i++) {
+    for (uint c = 0u; c < 3u; c++) {
+      float scale = 2.0 * p[92u + c] / r_max;
+      float nx = floor(cx + samp[i * 3u] * scale + 0.5);
+      float ny = floor(cy + samp[i * 3u + 1u] * scale + 0.5);
+      bool inside = nx >= 0.0 && ny >= 0.0 && nx < p[81] && ny < p[82];
+      uint at = inside ? uint(ny) * uint(p[81]) + uint(nx) : gid;
+      bool keep = inside && gbuf[at * 5u + 3u] == centre_id
+        && abs(gbuf[at * 5u + 4u] - centre_depth) <= 0.5;
+      float eff_w = keep ? samp[i * 3u + 2u] : 0.0;
+      acc[c] += eff_w * gbuf[at * 5u + c];
+      wsum[c] += eff_w;
+    }
+  }
+  vec3 gathered = vec3(wsum.x > 0.0 ? acc.x / wsum.x : centre.x,
+                       wsum.y > 0.0 ? acc.y / wsum.y : centre.y,
+                       wsum.z > 0.0 ? acc.z / wsum.z : centre.z);
+  vec3 out_delta = centre_id == 2.0 ? p[90] * (gathered - centre) : vec3(0.0);
+  delta[gid * 3u] = out_delta.x;
+  delta[gid * 3u + 1u] = out_delta.y;
+  delta[gid * 3u + 2u] = out_delta.z;
+}
+"#;
+
 pub const GLSL_RESOLVE: &'static str = r#"
 layout(std430, binding = 1) readonly buffer Int { float acc[]; };
 layout(std430, binding = 2) writeonly buffer Pix { float pix[]; };
 // Integrated froxel in-scatter alone (bloom feed).
 layout(std430, binding = 3) writeonly buffer Scat { float scat[]; };
+// SSS convolve delta (sss_resolve stage, body-only).
+layout(std430, binding = 4) readonly buffer Delta { float delta[]; };
 vec3 slice_at(uint col, uint z, uint off) {
   uint b = (col * tex_z() + z) * 6u + off;
   return vec3(acc[b], acc[b + 1u], acc[b + 2u]);
@@ -786,6 +802,7 @@ void main() {
   float f = x - float(z0);
   vec3 scatter = mix(slice_at(col, z0, 0u), slice_at(col, z1, 0u), f);
   vec3 trans = mix(slice_at(col, z0, 3u), slice_at(col, z1, 3u), f);
+  scene += vec3(delta[gid * 3u], delta[gid * 3u + 1u], delta[gid * 3u + 2u]);
   vec3 color = scatter + scene * trans;
   pix[gid * 3u] = color.x;
   pix[gid * 3u + 1u] = color.y;
@@ -970,9 +987,10 @@ pub fn gpu_glsl(stage: usize) -> Option<String> {
         0 => GLSL_OCCUPANCY,
         1 => GLSL_SCATTER,
         2 => GLSL_INTEGRATE,
-        3 => GLSL_RESOLVE,
-        4 => GLSL_SSS_GATHER,
-        5 => GLSL_BLOOM,
+        3 => GLSL_SSS_RESOLVE,
+        4 => GLSL_RESOLVE,
+        5 => GLSL_SSS_GATHER,
+        6 => GLSL_BLOOM,
         _ => return None,
     };
     let mut s = String::from(GLSL_PRELUDE);

@@ -241,6 +241,7 @@ let () =
     (value "gpu_stage_occupancy_groups" = 3600.
      && value "gpu_stage_scatter_groups" = 3600.
      && value "gpu_stage_integrate_groups" = 57.
+     && value "gpu_stage_sss_resolve_groups" = 900.
      && value "gpu_stage_resolve_groups" = 900.
      && value "gpu_stage_sss_gather_groups" = 34.
      && value "gpu_stage_bloom_groups" = 900.)
@@ -370,6 +371,7 @@ let () =
     (fv "gpu_stage_occupancy_groups" = 25680.
      && fv "gpu_stage_scatter_groups" = 25680.
      && fv "gpu_stage_integrate_groups" = 402.
+     && fv "gpu_stage_sss_resolve_groups" = 6405.
      && fv "gpu_stage_resolve_groups" = 6405.
      && fv "gpu_stage_sss_gather_groups" = 34.
      && fv "gpu_stage_bloom_groups" = 6405.)
@@ -618,6 +620,38 @@ let () =
        (cv "cpu_sss_rgb_body_mean_before_r")
        (cv "cpu_sss_rgb_body_mean_after_r")
        (cv "gpu_sss_rgb_field_max_diff_r"));
+  (* SSS convolve frame-loop wiring: full-frame GPU
+     delta vs CPU delta, body-only; welcome delta
+     exactly 0, car red-widest nonzero. *)
+  check "welcome full sss frame delta exact zero"
+    (fv "sss_frame_delta_max_r" = 0.
+     && fv "sss_frame_delta_max_g" = 0.
+     && fv "sss_frame_delta_max_b" = 0.
+     && fv "sss_frame_gpu_body_changed_px" = 0.
+     && fv "sss_frame_gpu_nonbody_changed_px" = 0.
+     && fv "sss_frame_delta_max_diff_r" <= 1e-5)
+    (Printf.sprintf "delta max %.8f diff %.8f"
+       (fv "sss_frame_delta_max_r")
+       (fv "sss_frame_delta_max_diff_r"));
+  check "car full sss frame delta gpu=cpu body-only"
+    (cv "sss_frame_delta_max_diff_r" <= 1e-5
+     && cv "sss_frame_delta_max_diff_g" <= 1e-5
+     && cv "sss_frame_delta_max_diff_b" <= 1e-5
+     && cv "sss_frame_gpu_body_changed_px" > 0.
+     && cv "sss_frame_gpu_body_changed_px"
+        = cv "sss_frame_cpu_body_changed_px"
+     && cv "sss_frame_gpu_nonbody_changed_px" = 0.
+     && cv "sss_frame_delta_max_r" > cv "sss_frame_delta_max_g"
+     && cv "sss_frame_delta_max_g" > cv "sss_frame_delta_max_b"
+     && cv "sss_frame_delta_max_b" > 0.)
+    (Printf.sprintf
+       "diff rgb %.8f/%.8f/%.8f delta max %.6f/%.6f/%.6f mean r %.8f changed %.0f"
+       (cv "sss_frame_delta_max_diff_r")
+       (cv "sss_frame_delta_max_diff_g")
+       (cv "sss_frame_delta_max_diff_b")
+       (cv "sss_frame_delta_max_r") (cv "sss_frame_delta_max_g")
+       (cv "sss_frame_delta_max_b") (cv "sss_frame_delta_mean_r")
+       (cv "sss_frame_gpu_body_changed_px"));
   (* Light-probe SH chain: welcome mode 3 with nonzero
      L1+L2 payload in the 2152-float params; car mode 0
      with exactly-zero L1+L2 (ambient 0 upstream). *)
@@ -742,7 +776,7 @@ let () =
       "src/selftest_bloom.rt"; "src/gpu_sss.rt";
       "src/gpu_shadow.rt";
       "src/selftest_sss_reject.rt";
-      "src/gpu_main.rt"; "gpu_probe.ml" ]
+      "src/sss_frame.rt"; "src/selftest_sss_frame.rt"; "src/scene_desc.rt"; "src/gpu_main.rt"; "gpu_probe.ml" ]
   in
   List.iter
     (fun f ->

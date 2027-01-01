@@ -558,3 +558,233 @@ pub fn rgb_probe_audit(
     }
     Ok(audit)
 }
+
+/// Full-frame SSS convolve delta stage (frame-loop
+/// wiring round): one invocation per pixel over the
+/// materialised rgb/id/depth field (binding 3, stride
+/// 5) with the identical disk samples (binding 1),
+/// per-channel radius scale from params 92..94 and
+/// same-id + depth-threshold rejection -- gather_rgb_at
+/// exactly, every pixel instead of 256 probes. Writes
+/// delta = weight * (gathered - centre) per channel
+/// (binding 2, stride 3), exact 0 on non-body pixels
+/// and at weight 0 (welcome/synthetic); the resolve
+/// stage adds it to the analytic scene colour before
+/// the volume blend (CPU twin sss_frame delta field).
+pub fn kernel_sss_resolve() -> Vec<u32> {
+    let mut m = ComputeModule::new(4);
+    let gid = m.gid_x();
+    let pixels_f = m.param(88);
+    let pixels_u = m.f_to_u(pixels_f);
+    m.guard_lt_dyn(gid, pixels_u);
+    let width_f = m.param(81);
+    let height_f = m.param(82);
+    let width_u = m.f_to_u(width_f);
+    let cx_u = m.umod(gid, width_u);
+    let cx_f = m.u_to_f(cx_u);
+    let cy_u = m.udiv(gid, width_u);
+    let cy_f = m.u_to_f(cy_u);
+    let five_u = m.uconst(5);
+    let centre_base = m.imul(gid, five_u);
+    let one_u = m.uconst(1);
+    let two_u = m.uconst(2);
+    let three_u = m.uconst(3);
+    let four_u = m.uconst(4);
+    let mut centre: [Id; 3] = [m.fconst(0.0); 3];
+    let mut c0 = 0usize;
+    while c0 < 3 {
+        let off = m.uconst(c0 as u32);
+        let idx = m.iadd(centre_base, off);
+        centre[c0] = m.buf_load(3, idx);
+        c0 += 1;
+    }
+    let centre_id_idx = m.iadd(centre_base, three_u);
+    let centre_id = m.buf_load(3, centre_id_idx);
+    let centre_depth_idx = m.iadd(centre_base, four_u);
+    let centre_depth = m.buf_load(3, centre_depth_idx);
+    let body_id = m.fconst(crate::gbuffer::GB_BODY as f32);
+    let is_body = m.feq(centre_id, body_id);
+    let weight = m.param(90);
+    let radius0 = m.param(92);
+    let radius1 = m.param(93);
+    let radius2 = m.param(94);
+    let r_max12 = m.fmax(radius1, radius2);
+    let r_max = m.fmax(radius0, r_max12);
+    let two_c = m.fconst(2.0);
+    let radii = [radius0, radius1, radius2];
+    let mut scales: [Id; 3] = [two_c; 3];
+    let mut c1 = 0usize;
+    while c1 < 3 {
+        let num = m.fmul(two_c, radii[c1]);
+        scales[c1] = m.fdiv(num, r_max);
+        c1 += 1;
+    }
+    let zero_f = m.fconst(0.0);
+    let half = m.fconst(0.5);
+    let threshold = m.fconst(sss_kernel::SSS_REJECT_DEPTH_THRESHOLD);
+    let mut acc_var: [Id; 3] = [zero_f; 3];
+    let mut wsum_var: [Id; 3] = [zero_f; 3];
+    let mut c2 = 0usize;
+    while c2 < 3 {
+        acc_var[c2] = m.local_float(zero_f);
+        wsum_var[c2] = m.local_float(zero_f);
+        c2 += 1;
+    }
+    let zero_u = m.uconst(0);
+    let counter = m.local_uint(zero_u);
+    let labels = m.loop_begin(counter, 128);
+    let i = m.load_u(counter);
+    let sbase = m.imul(i, three_u);
+    let dx = m.buf_load(1, sbase);
+    let dy_idx = m.iadd(sbase, one_u);
+    let dy = m.buf_load(1, dy_idx);
+    let w_idx = m.iadd(sbase, two_u);
+    let w = m.buf_load(1, w_idx);
+    let mut c3 = 0usize;
+    while c3 < 3 {
+        let dx_scaled = m.fmul(dx, scales[c3]);
+        let nx_raw = m.fadd(cx_f, dx_scaled);
+        let nx_h = m.fadd(nx_raw, half);
+        let nx = m.ffloor(nx_h);
+        let dy_scaled = m.fmul(dy, scales[c3]);
+        let ny_raw = m.fadd(cy_f, dy_scaled);
+        let ny_h = m.fadd(ny_raw, half);
+        let ny = m.ffloor(ny_h);
+        let nx_ge = m.fge(nx, zero_f);
+        let ny_ge = m.fge(ny, zero_f);
+        let inside_a = m.land(nx_ge, ny_ge);
+        let nx_lt = m.flt(nx, width_f);
+        let ny_lt = m.flt(ny, height_f);
+        let inside_b = m.land(nx_lt, ny_lt);
+        let inside = m.land(inside_a, inside_b);
+        let at_row = m.fmul(ny, width_f);
+        let at_raw = m.fadd(at_row, nx);
+        let gid_f = m.u_to_f(gid);
+        let at_f = m.select_f(inside, at_raw, gid_f);
+        let at_u = m.f_to_u(at_f);
+        let gbase = m.imul(at_u, five_u);
+        let tap_off = m.uconst(c3 as u32);
+        let tap_idx = m.iadd(gbase, tap_off);
+        let tap_rad = m.buf_load(3, tap_idx);
+        let tap_id_idx = m.iadd(gbase, three_u);
+        let tap_id = m.buf_load(3, tap_id_idx);
+        let tap_depth_idx = m.iadd(gbase, four_u);
+        let tap_depth = m.buf_load(3, tap_depth_idx);
+        let same_g = m.feq(tap_id, centre_id);
+        let depth_diff = m.fsub(tap_depth, centre_depth);
+        let depth_abs = m.fabs(depth_diff);
+        let depth_over = m.flt(threshold, depth_abs);
+        let depth_ok = m.lnot(depth_over);
+        let keep_a = m.land(inside, same_g);
+        let keep = m.land(keep_a, depth_ok);
+        let eff_w = m.select_f(keep, w, zero_f);
+        let acc = m.load_f(acc_var[c3]);
+        let w_rad = m.fmul(eff_w, tap_rad);
+        let acc_new = m.fadd(acc, w_rad);
+        m.store(acc_var[c3], acc_new);
+        let wsum = m.load_f(wsum_var[c3]);
+        let wsum_new = m.fadd(wsum, eff_w);
+        m.store(wsum_var[c3], wsum_new);
+        c3 += 1;
+    }
+    m.loop_end(counter, labels);
+    let out_base = m.imul(gid, three_u);
+    let mut c4 = 0usize;
+    while c4 < 3 {
+        let acc = m.load_f(acc_var[c4]);
+        let wsum = m.load_f(wsum_var[c4]);
+        let gathered_raw = m.fdiv(acc, wsum);
+        let has_weight = m.flt(zero_f, wsum);
+        let gathered = m.select_f(has_weight, gathered_raw, centre[c4]);
+        let diff = m.fsub(gathered, centre[c4]);
+        let delta = m.fmul(weight, diff);
+        let out = m.select_f(is_body, delta, zero_f);
+        let off = m.uconst(c4 as u32);
+        let idx = m.iadd(out_base, off);
+        m.buf_store(2, idx, out);
+        c4 += 1;
+    }
+    m.finish()
+}
+
+/// CPU-vs-GPU audit of the full-frame delta buffer
+/// against sss_rgb::resolve_scene_rgb - gbuffer rgb at
+/// the identical samples/radius/weight: max diff per
+/// channel, changed-pixel census on both sides
+/// (non-body must be exactly 0), delta magnitude.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SssDeltaAudit {
+    pub max_diff: [f32; 3],
+    pub delta_max: [f32; 3],
+    pub delta_mean: [f32; 3],
+    pub gpu_body_changed_px: usize,
+    pub gpu_nonbody_changed_px: usize,
+    pub cpu_body_changed_px: usize,
+}
+
+pub fn sss_delta_audit(
+    delta: &Vec<f32>,
+    gb: &GBuffer,
+    samples: &Vec<DiskSample>,
+    radius: [f32; 3],
+    weight: f32,
+) -> Result<SssDeltaAudit, &'static str> {
+    if delta.len() != gb.pixels() * 3 {
+        return Err("sss delta audit length mismatch");
+    }
+    let thr = sss_kernel::SSS_REJECT_DEPTH_THRESHOLD;
+    let resolved = crate::sss_rgb::resolve_scene_rgb(
+        gb, samples, thr, radius, weight,
+    )?;
+    let mut audit = SssDeltaAudit {
+        max_diff: [0.0; 3],
+        delta_max: [0.0; 3],
+        delta_mean: [0.0; 3],
+        gpu_body_changed_px: 0,
+        gpu_nonbody_changed_px: 0,
+        cpu_body_changed_px: 0,
+    };
+    let mut at = 0usize;
+    while at < gb.pixels() {
+        let mut gpu_changed = false;
+        let mut cpu_changed = false;
+        let mut c = 0usize;
+        while c < 3 {
+            let cpu_d = resolved[at * 3 + c] - gb.rgb[at * 3 + c];
+            let gpu_d = delta[at * 3 + c];
+            if !gpu_d.is_finite() {
+                return Err("sss delta audit gpu not finite");
+            }
+            audit.max_diff[c] =
+                audit.max_diff[c].max((gpu_d - cpu_d).abs());
+            audit.delta_max[c] =
+                audit.delta_max[c].max(gpu_d.abs());
+            audit.delta_mean[c] += gpu_d;
+            if gpu_d != 0.0 {
+                gpu_changed = true;
+            }
+            if cpu_d != 0.0 {
+                cpu_changed = true;
+            }
+            c += 1;
+        }
+        if gb.id[at] == crate::gbuffer::GB_BODY {
+            if gpu_changed {
+                audit.gpu_body_changed_px += 1;
+            }
+            if cpu_changed {
+                audit.cpu_body_changed_px += 1;
+            }
+        } else if gpu_changed {
+            audit.gpu_nonbody_changed_px += 1;
+        }
+        at += 1;
+    }
+    let n = gb.pixels() as f32;
+    let mut c = 0usize;
+    while c < 3 {
+        audit.delta_mean[c] /= n;
+        c += 1;
+    }
+    Ok(audit)
+}

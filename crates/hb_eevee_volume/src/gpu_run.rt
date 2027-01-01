@@ -1,5 +1,5 @@
 // GPU execution runner (eevee line 5): Vulkan bring-up,
-// SSBOs, six compute pipelines with barriers, readback,
+// SSBOs, seven compute pipelines with barriers, readback,
 // numeric comparison vs CPU. No ICD/device is Blocked
 // loud, never a CPU frame dressed as GPU. Evidence
 // build/ only; bob traced sole acceptance.
@@ -13,7 +13,7 @@ use crate::gpu_plan::{
     GPU_SSS_OUT, GPU_SSS_PAIRS,
 };
 use crate::scene::{
-    bake_scene_shadow, car_scene, render_scene_frame,
+    bake_scene_shadow, car_scene,
     stat_distance_frame, synthetic_scene, welcome_scene, SceneDesc,
     CAR_HEADLIGHT_INTENSITY, CAR_LOCAL_INTENSITY, CAR_SSS_CHANNEL,
     CAR_VOL_ANISOTROPY, CAR_VOL_DENSITY, WELCOME_FOG_SIGMA,
@@ -87,33 +87,27 @@ unsafe fn run_inner(
     ppm_path: &str,
     report_path: &str,
 ) -> GpuOutcome {
-    // CPU reference first (also the comparison oracle):
-    // synthetic at preview keeps the exec.rt oracle; every
-    // other scene/frame uses the generic descriptor
-    // renderer at the identical composite frame.
+    // CPU reference first (comparison oracle): synthetic
+    // preview keeps the exec.rt oracle (SSS channel 0,
+    // delta exact 0); every other scene/frame uses the
+    // SSS-convolve-wired frame entry (sss_frame), the
+    // same delta the GPU sss_resolve stage computes.
     let cpu = if desc.name == "synthetic" && frame == preview_frame() {
         match exec::render_fog_scene() {
             Ok(f) => f,
-            Err(e) => {
-                return GpuOutcome::Failed(format!("cpu exec: {}", e));
-            }
+            Err(e) => return GpuOutcome::Failed(format!("cpu exec: {}", e)),
         }
     } else {
-        match render_scene_frame(desc, frame, 1.0, 1.0) {
-            Ok(f) => f,
-            Err(e) => {
-                return GpuOutcome::Failed(format!("cpu scene: {}", e));
-            }
+        match crate::sss_frame::render_scene_sss_frame(desc, frame, 1.0, 1.0) {
+            Ok((f, _)) => f,
+            Err(e) => return GpuOutcome::Failed(format!("cpu scene: {}", e)),
         }
     };
-    // Clear-air twin (density 0) at the same frame
-    // quantifies the volume channel alone: mean-rgb
-    // delta fog vs no fog.
-    let clear = match render_scene_frame(desc, frame, 0.0, 1.0) {
-        Ok(f) => f,
-        Err(e) => {
-            return GpuOutcome::Failed(format!("cpu clear: {}", e));
-        }
+    // Clear-air twin (density 0, convolve still wired)
+    // quantifies the volume channel alone.
+    let clear = match crate::sss_frame::render_scene_sss_frame(desc, frame, 0.0, 1.0) {
+        Ok((f, _)) => f,
+        Err(e) => return GpuOutcome::Failed(format!("cpu clear: {}", e)),
     };
     let sss_d = match sss_kernel::burley_d(1.0, 1.0) {
         Ok(v) => v,
@@ -130,12 +124,9 @@ unsafe fn run_inner(
     // resolve: mean-rgb delta SSS-on minus SSS-off.
     let mut sss_off_desc = *desc;
     sss_off_desc.sss_channel = 0.0;
-    let sss_off = match render_scene_frame(&sss_off_desc, frame, 1.0, 1.0)
-    {
-        Ok(f) => f,
-        Err(e) => {
-            return GpuOutcome::Failed(format!("cpu sss-off: {}", e));
-        }
+    let sss_off = match crate::sss_frame::render_scene_sss_frame(&sss_off_desc, frame, 1.0, 1.0) {
+        Ok((f, _)) => f,
+        Err(e) => return GpuOutcome::Failed(format!("cpu sss-off: {}", e)),
     };
     // Shadow-off twin (mode 0, same frame) isolates the
     // froxel x shadow coupling: mean-rgb delta shadow-on
@@ -145,16 +136,10 @@ unsafe fn run_inner(
     // CPU scatter sampled the identical atlas.
     let mut shadow_off_desc = *desc;
     shadow_off_desc.shadow_mode = SHADOW_MODE_OFF;
-    let shadow_off =
-        match render_scene_frame(&shadow_off_desc, frame, 1.0, 1.0) {
-            Ok(f) => f,
-            Err(e) => {
-                return GpuOutcome::Failed(format!(
-                    "cpu shadow-off: {}",
-                    e
-                ));
-            }
-        };
+    let shadow_off = match crate::sss_frame::render_scene_sss_frame(&shadow_off_desc, frame, 1.0, 1.0) {
+        Ok((f, _)) => f,
+        Err(e) => return GpuOutcome::Failed(format!("cpu shadow-off: {}", e)),
+    };
     let atlas = bake_scene_shadow(desc);
     // SSS channel registration rides the params chain:
     // welcome/synthetic exactly 0, car analytic test
@@ -218,7 +203,7 @@ unsafe fn run_on_device(
     sss_d: f32,
     samples: &Vec<sss_kernel::DiskSample>,
     params: &[f32; GPU_PARAM_FLOATS],
-    modules: &[Vec<u32>; 6],
+    modules: &[Vec<u32>; 7],
     ppm_path: &str,
     report_path: &str,
 ) -> GpuOutcome {
@@ -230,7 +215,7 @@ unsafe fn run_on_device(
     // Buffers: 0 params, 1 occ, 2 scatter, 3 integrated,
     // 4 pixels, 5 sss samples, 6 sss out, 7 shadow atlas,
     // 8 scatter image (bloom feed), 9 bloom halo,
-    // 10 gbuffer rgb/id/depth stride5, 11 gbuffer probe indices.
+    // 10 gbuffer stride5, 11 probe indices, 12 sss delta.
     // Materialise the scene id/depth field (gbuffer.rt)
     // the SSS probe gather rejects over.
     let gb = match crate::gbuffer::materialize(desc, frame) {
@@ -243,7 +228,7 @@ unsafe fn run_on_device(
         Ok(v) => v,
         Err(e) => return GpuOutcome::Failed(format!("gb probes: {}", e)),
     };
-    let sizes: [usize; 12] = [
+    let sizes: [usize; 13] = [
         GPU_PARAM_FLOATS, frame.froxels() as usize,
         frame.froxels() as usize * GPU_SCATTER_STRIDE as usize,
         frame.froxels() as usize * GPU_INTEGRATED_STRIDE as usize,
@@ -251,6 +236,7 @@ unsafe fn run_on_device(
         GPU_SSS_OUT as usize, SHADOW_ATLAS_FLOATS,
         frame.pixels() as usize * 3, frame.pixels() as usize * 3,
         frame.pixels() as usize * 5, GPU_SSS_GBUFFER_PROBES as usize,
+        frame.pixels() as usize * 3,
     ];
     let mut buffers: Vec<GpuBuffer> = Vec::new();
     let mut i = 0usize;
@@ -288,6 +274,7 @@ unsafe fn run_on_device(
     upload(&buffers[6], &sentinel_sss[..]);
     upload(&buffers[8], &sentinel_pix[..]);
     upload(&buffers[9], &sentinel_pix[..]);
+    upload(&buffers[12], &sentinel_pix[..]);
 
     let pool_size = DescriptorPoolSize {
         descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -311,13 +298,14 @@ unsafe fn run_on_device(
     if r != VK_SUCCESS {
         return err_at("vkCreateDescriptorPool", r);
     }
-    let binding_map: [[usize; 5]; 6] = [
+    let binding_map: [[usize; 5]; 7] = [
         [0, 1, 0, 0, 0], [0, 1, 2, 7, 0], [0, 2, 3, 0, 0],
-        [0, 3, 4, 8, 0], [0, 5, 6, 10, 11], [0, 8, 9, 0, 0],
+        [0, 5, 12, 10, 0], [0, 3, 4, 8, 12], [0, 5, 6, 10, 11],
+        [0, 8, 9, 0, 0],
     ];
     let mut pipelines: Vec<StagePipeline> = Vec::new();
     let mut s = 0usize;
-    while s < 6 {
+    while s < 7 {
         let n = stages[s].bindings as usize;
         match create_pipeline(
             dev,
@@ -371,7 +359,7 @@ unsafe fn run_on_device(
         return err_at("vkBeginCommandBuffer", r);
     }
     let mut s2 = 0usize;
-    while s2 < 6 {
+    while s2 < 7 {
         vkCmdBindPipeline(
             cmd,
             VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -451,6 +439,7 @@ unsafe fn run_on_device(
     let sss_out = readback(&buffers[6]);
     let scat_img = readback(&buffers[8]);
     let halo = readback(&buffers[9]);
+    let sss_delta = readback(&buffers[12]);
     // Froxel-glow bloom vs CPU: halo gathered on GPU
     // from the resolve scatter image; CPU halo from the
     // CPU frame's scatter (identical descriptor/frame).
@@ -467,7 +456,7 @@ unsafe fn run_on_device(
     let mut halo_sentinel: u64 = 0;
     let mut hi = 0usize;
     while hi < halo.len() {
-        if halo[hi] < -100.0 || scat_img[hi] < -100.0 {
+        if halo[hi] < -100.0 || scat_img[hi] < -100.0 || sss_delta[hi] < -100.0 {
             halo_sentinel += 1;
         }
         hi += 1;
@@ -585,6 +574,8 @@ unsafe fn run_on_device(
     // channel weight + GPU per-channel probe twin.
     let rgb_audit = match crate::sss_rgb::audit_rgb(&gb, samples, sss_kernel::SSS_REJECT_DEPTH_THRESHOLD, desc.sss_radius, desc.sss_channel) { Ok(a) => a, Err(e) => return GpuOutcome::Failed(format!("rgb audit: {}", e)) };
     let rgb_probe = match crate::gpu_sss::rgb_probe_audit(&sss_out, &gb, &gb_probes, samples, desc.sss_radius) { Ok(a) => a, Err(e) => return GpuOutcome::Failed(format!("rgb probe audit: {}", e)) };
+    // Full-frame convolve delta vs CPU resolve delta.
+    let delta_audit = match crate::gpu_sss::sss_delta_audit(&sss_delta, &gb, samples, desc.sss_radius, desc.sss_channel) { Ok(a) => a, Err(e) => return GpuOutcome::Failed(format!("sss delta audit: {}", e)) };
 
     let cpu_stats = cpu.stats;
     let occ_diff = (occupied as f32 - cpu_stats.occupied as f32).abs()
@@ -746,6 +737,8 @@ unsafe fn run_on_device(
     lines.push(format!("cpu_sss_rgb_body_mean_before_r={:.8}", rgb_audit.body_mean_before[0])); lines.push(format!("cpu_sss_rgb_body_mean_after_r={:.8}", rgb_audit.body_mean_after[0])); lines.push(format!("cpu_sss_rgb_body_mean_before_g={:.8}", rgb_audit.body_mean_before[1])); lines.push(format!("cpu_sss_rgb_body_mean_after_g={:.8}", rgb_audit.body_mean_after[1])); lines.push(format!("cpu_sss_rgb_max_delta_r={:.8}", rgb_audit.max_delta[0]));
     lines.push(format!("gpu_sss_rgb_field_max_diff_r={:.8}", rgb_probe.field_max_diff[0])); lines.push(format!("gpu_sss_rgb_field_max_diff_g={:.8}", rgb_probe.field_max_diff[1])); lines.push(format!("gpu_sss_rgb_field_max_diff_b={:.8}", rgb_probe.field_max_diff[2]));
     lines.push(format!("gpu_sss_rgb_const_max_diff_r={:.8}", rgb_probe.const_max_diff[0])); lines.push(format!("gpu_sss_rgb_const_err_max_r={:.8}", rgb_probe.const_err_max[0])); lines.push(format!("gpu_sss_rgb_const_err_max_g={:.8}", rgb_probe.const_err_max[1])); lines.push(format!("gpu_sss_rgb_const_err_max_b={:.8}", rgb_probe.const_err_max[2])); lines.push(format!("cpu_sss_rgb_probe_plain_bleed_max_r={:.8}", rgb_probe.plain_bleed_max[0]));
+    lines.push(format!("sss_frame_delta_max_diff_r={:.8}", delta_audit.max_diff[0])); lines.push(format!("sss_frame_delta_max_diff_g={:.8}", delta_audit.max_diff[1])); lines.push(format!("sss_frame_delta_max_diff_b={:.8}", delta_audit.max_diff[2])); lines.push(format!("sss_frame_delta_max_r={:.8}", delta_audit.delta_max[0])); lines.push(format!("sss_frame_delta_max_g={:.8}", delta_audit.delta_max[1])); lines.push(format!("sss_frame_delta_max_b={:.8}", delta_audit.delta_max[2]));
+    lines.push(format!("sss_frame_delta_mean_r={:.8}", delta_audit.delta_mean[0])); lines.push(format!("sss_frame_delta_mean_g={:.8}", delta_audit.delta_mean[1])); lines.push(format!("sss_frame_delta_mean_b={:.8}", delta_audit.delta_mean[2])); lines.push(format!("sss_frame_gpu_body_changed_px={}", delta_audit.gpu_body_changed_px)); lines.push(format!("sss_frame_gpu_nonbody_changed_px={}", delta_audit.gpu_nonbody_changed_px)); lines.push(format!("sss_frame_cpu_body_changed_px={}", delta_audit.cpu_body_changed_px));
     // Froxel-glow bloom audit (params/feed/halo/visibility).
     let (bloom_byte, bloom_delta, bloom_changed) =
         crate::bloom::composite_byte_stats(&pixels, &halo);
@@ -771,7 +764,7 @@ unsafe fn run_on_device(
         sentinel_left + pix_sentinel + halo_sentinel
     ));
     let mut s3 = 0usize;
-    while s3 < 6 {
+    while s3 < 7 {
         lines.push(format!(
             "gpu_stage_{}_groups={}",
             stages[s3].name, stages[s3].groups
@@ -857,6 +850,13 @@ unsafe fn run_on_device(
         || (rgb_audit.body_px > 0 && !(rgb_audit.plain_bleed_max[0] > 0.0 && rgb_audit.plain_bleed_max[1] > 0.0 && rgb_audit.plain_bleed_max[2] > 0.0))
         || (desc.sss_channel > 0.0 && rgb_audit.body_changed_px == 0) {
         fail.push_str("sss rgb convolve bound/const/GPU drift; ");
+    }
+    if delta_audit.max_diff[0] > 1.0e-5 || delta_audit.max_diff[1] > 1.0e-5 || delta_audit.max_diff[2] > 1.0e-5
+        || delta_audit.gpu_nonbody_changed_px != 0
+        || delta_audit.gpu_body_changed_px != delta_audit.cpu_body_changed_px
+        || (desc.sss_channel > 0.0 && !(delta_audit.delta_max[0] > delta_audit.delta_max[2] && delta_audit.delta_max[2] > 0.0))
+        || (desc.sss_channel == 0.0 && delta_audit.delta_max != [0.0, 0.0, 0.0]) {
+        fail.push_str("sss frame delta wiring drift; ");
     }
     if desc.name == "welcome" {
         // Fog channel must be present but thin (exp2
