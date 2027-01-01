@@ -422,9 +422,9 @@ fn welcome_combine_src(p: &WelcomeParams, light_pos: &[[f32; 3]; 3]) -> String {
          float c1 = 0.0;\n\
          float c2 = 0.0;\n\
          {lights}\
-         float hemi = 0.05 + 0.05 * (n.y * 0.5 + 0.5);\n\
-         vec3 indirectDiff = vec3(hemi * 0.8, hemi * 0.9, hemi * 1.15);\n\
-         vec3 indirectSpec = vec3(0.025, 0.028, 0.035);\n\
+         float hemi = {hemi_base} + {hemi_slope} * (n.y * 0.5 + 0.5);\n\
+         vec3 indirectDiff = hemi * {hemi_diffuse};\n\
+         vec3 indirectSpec = {hemi_spec};\n\
          vec3 combined = (diffuseRad + indirectDiff) * albedo\n\
          + (specRad + indirectSpec) * spec + emissive;\n\
          float fogF = exp(-pow({fog} * z, 2.0));\n\
@@ -438,6 +438,13 @@ fn welcome_combine_src(p: &WelcomeParams, light_pos: &[[f32; 3]; 3]) -> String {
         focal = f6(p.focal),
         fog = f6(p.fog),
         lights = light_calls,
+        // Hemisphere placeholder single-sourced from
+        // composite::HEMI_* so the env net-delta layer
+        // subtracts exactly the term added here.
+        hemi_base = f6(composite::HEMI_BASE),
+        hemi_slope = f6(composite::HEMI_SLOPE),
+        hemi_diffuse = v3(composite::HEMI_DIFFUSE),
+        hemi_spec = v3(composite::HEMI_SPEC),
     )
 }
 
@@ -473,19 +480,25 @@ fn layer_prelude(p: &WelcomeParams) -> String {
     )
 }
 
-/// Planar reflection layer: mirrored-scene combined
-/// radiance (binding 3) masked to true reflector
-/// pixels of the main GBuffer (world height ~ floor
-/// plane z=0 AND normal ~ floor normal, both from
-/// header depth + packed normal) times Schlick
-/// Fresnel from the spec closure (binding 2).
-/// Non-reflector pixels are exactly 0.
+/// Planar reflection NET-DELTA layer:
+/// mask * F * (mirrored - combined), mirrored-scene
+/// radiance binding 3, main combined binding 4,
+/// masked to true reflector pixels of the main
+/// GBuffer (world height ~ floor plane z=0 AND
+/// normal ~ floor normal, both from header depth +
+/// packed normal), Schlick Fresnel from the spec
+/// closure (binding 2). Reflection replaces the
+/// Fresnel share of floor shading instead of
+/// stacking gross on it (composite::
+/// planar_layer_pixel). Non-reflector pixels are
+/// exactly 0; darker-than-floor mirrors go negative.
 fn planar_layer_src(p: &WelcomeParams) -> String {
     format!(
         "layout(set = 0, binding = 0) uniform sampler2D gHeader;\n\
          layout(set = 0, binding = 1) uniform sampler2D gNormal;\n\
          layout(set = 0, binding = 2) uniform sampler2D gSpec;\n\
          layout(set = 0, binding = 3) uniform sampler2D mirrorTex;\n\
+         layout(set = 0, binding = 4) uniform sampler2D combinedTex;\n\
          layout(location = 0) out vec4 oLayer;\n\
          {prelude}\
          void main() {{\n\
@@ -507,7 +520,8 @@ fn planar_layer_src(p: &WelcomeParams) -> String {
          float m = pow(1.0 - cosT, 5.0);\n\
          vec3 fres = f0 + (vec3(1.0, 1.0, 1.0) - f0) * m;\n\
          vec3 mirrored = texelFetch(mirrorTex, p, 0).rgb;\n\
-         oLayer = vec4(mirrored * fres * mask, 1.0);\n\
+         vec3 combined = texelFetch(combinedTex, p, 0).rgb;\n\
+         oLayer = vec4((mirrored - combined) * fres * mask, 1.0);\n\
          }}\n",
         prelude = layer_prelude(p),
         eye_z = f6(p.eye[2]),
@@ -517,16 +531,22 @@ fn planar_layer_src(p: &WelcomeParams) -> String {
     )
 }
 
-/// Env IBL layer: octahedral envAtlas texture sample
-/// over the main GBuffer (binding 4 = baked atlas,
-/// envatlas.rt). Diffuse irradiance = textureLod at
-/// irr LOD (box-blurred level) along the world
-/// normal through albedo;
-/// specular radiance = textureLod at roughness*maxLOD
-/// along the world reflection direction through
-/// Schlick Fresnel from the spec closure. Background
-/// pixels are exactly 0 (env lights surfaces, not
-/// the backdrop).
+/// Env IBL NET-DELTA layer: gross IBL minus
+/// hemi_placeholder/ENV_WEIGHT (composite::
+/// env_layer_pixel), octahedral envAtlas texture
+/// sample over the main GBuffer (binding 4 = baked
+/// atlas, envatlas.rt). Diffuse irradiance =
+/// textureLod at irr LOD (box-blurred level) along
+/// the world normal through albedo; specular
+/// radiance = textureLod at roughness*maxLOD along
+/// the world reflection direction through Schlick
+/// Fresnel from the spec closure. Composite folds
+/// ENV_WEIGHT*layer, so true IBL at the Extract
+/// intensity replaces the combine hemisphere
+/// placeholder instead of stacking on it; the layer
+/// may go negative. Background pixels are exactly
+/// 0 (env lights surfaces, not the backdrop; the
+/// placeholder is also absent there).
 fn env_layer_src(p: &WelcomeParams) -> String {
     format!(
         "layout(set = 0, binding = 0) uniform sampler2D gHeader;\n\
@@ -562,12 +582,19 @@ fn env_layer_src(p: &WelcomeParams) -> String {
          float cosT = clamp(dot(view, n), 0.0, 1.0);\n\
          float m = pow(1.0 - cosT, 5.0);\n\
          vec3 fres = f0 + (vec3(1.0, 1.0, 1.0) - f0) * m;\n\
-         vec3 layer = albedo * irr + rad * fres * (1.0 - 0.5 * rough);\n\
-         oLayer = vec4(max(layer, vec3(0.0, 0.0, 0.0)), 1.0);\n\
+         vec3 gross = albedo * irr + rad * fres * (1.0 - 0.5 * rough);\n\
+         float hemi = {hemi_base} + {hemi_slope} * (n.y * 0.5 + 0.5);\n\
+         vec3 hemiTerm = hemi * {hemi_diffuse} * albedo + {hemi_spec} * f0;\n\
+         oLayer = vec4(gross - hemiTerm / {env_weight}, 1.0);\n\
          }}\n",
         prelude = layer_prelude(p),
         max_lod = f6(hb_eevee_deferred::envatlas::ATLAS_MAX_LOD),
         irr_lod = f6(hb_eevee_deferred::envatlas::ATLAS_IRR_LOD),
+        hemi_base = f6(composite::HEMI_BASE),
+        hemi_slope = f6(composite::HEMI_SLOPE),
+        hemi_diffuse = v3(composite::HEMI_DIFFUSE),
+        hemi_spec = v3(composite::HEMI_SPEC),
+        env_weight = f6(composite::ENV_WEIGHT),
     )
 }
 

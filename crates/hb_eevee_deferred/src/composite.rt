@@ -22,11 +22,26 @@
 // with highlight rolloff, a 3-level downsample
 // pyramid (separable Gaussian blur H/V per level),
 // and a weighted linear-upsample mix, folded at the
-// Extract bloom intensity (bloom=0.35). The pyramid
-// spreads glow wide at bounded peak: planar/env
-// already push the frame over bob traced, so bloom
-// energy is calibrated inside the layer (rolloff +
-// level weights), never by raising the slot weight.
+// Extract bloom intensity (bloom=0.35).
+// Bright-core rebalance (line 7): planar/env layers
+// are NET DELTAS, not gross additions, so the three
+// slots stop double-counting energy already inside
+// combined -- planar emits mask*F*(mirrored-combined)
+// (reflection replaces the F share of floor shading,
+// energy-conserving (1-F)*combined + F*mirrored) and
+// env emits gross_ibl - hemi_placeholder/ENV_WEIGHT
+// (composite folds ENV_WEIGHT*layer, so the net is
+// ENV_WEIGHT*gross_ibl - hemi_placeholder: true IBL
+// replaces the combine hemisphere ambient instead of
+// stacking on it). The freed headroom funds a hotter
+// bloom core (lower highlight rolloff, core-dominant
+// level weights) at the unchanged Extract slot
+// weights: bright-core peak rises while the all-frame
+// byte overshoot vs bob traced falls. Layer textures
+// may hold negative values (RGBA16F); only the final
+// main color is clamped. Temporal accumulation,
+// firefly/Karis weighting and anamorphic streaks
+// remain loud unimplemented (blocked, not faked).
 // All layers are sampled by the composite shader at
 // nonzero weights and the frame runs a 2^3 factorial
 // (none/planar/env/bloom/planar+env/planar+bloom/
@@ -70,13 +85,27 @@ pub const BLOOM_KNEE: f32 = 0.5;
 /// 1 / (1 + ROLLOFF * knee_passed_luminance), so
 /// emissive/specular peaks asymptote at luminance
 /// 1/ROLLOFF instead of feeding the blur unbounded
-/// HDR (single-level blur peaked at layer lum 3.75
-/// on welcome, i.e. glow concentrated on already
-/// saturated pixels). Calibration knob balancing
-/// planar (+9.80 byte) / env (+3.75 byte) overshoot
-/// vs bob traced: bloom must read as halo, not as
-/// a third brightness lift.
-pub const BLOOM_HIGHLIGHT_ROLLOFF: f32 = 0.65;
+/// HDR. Bright-core rebalance: 0.65 (asymptote 1.54,
+/// welcome layer max 1.065, halo 100482px, bloom
+/// factorial byte +1.21 while planar/env gross
+/// stacking pushed all to 92.09 vs bob traced 76.58,
+/// +20.2%) -> 0.30 (asymptote 3.33): the core peak
+/// is allowed to rise because planar/env net-delta
+/// layers (above) remove their double-counted share
+/// instead of bloom being throttled to compensate.
+pub const BLOOM_HIGHLIGHT_ROLLOFF: f32 = 0.30;
+/// Combine hemisphere-indirect placeholder constants
+/// (single source for the combine GLSL, the env
+/// net-delta layer GLSL and the CPU references):
+/// hemi = HEMI_BASE + HEMI_SLOPE*(n.y*0.5+0.5) in
+/// view space, indirect diffuse = hemi*HEMI_DIFFUSE
+/// through albedo, indirect specular = HEMI_SPEC
+/// through the spec closure. The env slot replaces
+/// exactly this term with true envAtlas IBL.
+pub const HEMI_BASE: f32 = 0.05;
+pub const HEMI_SLOPE: f32 = 0.05;
+pub const HEMI_DIFFUSE: [f32; 3] = [0.8, 0.9, 1.15];
+pub const HEMI_SPEC: [f32; 3] = [0.025, 0.028, 0.035];
 /// Bloom pyramid levels below full res (level i is
 /// ceil(w/2^i) x ceil(h/2^i), i = 1..=3): separable
 /// blur sigma BLOOM_BLUR_SIGMA_TEXELS per level gives
@@ -85,9 +114,12 @@ pub const BLOOM_LEVELS: usize = 3;
 pub const BLOOM_BLUR_SIGMA_TEXELS: f32 = 2.0;
 /// Per-level mix weights (narrow/mid/wide), summing
 /// to 1.0 so the mix preserves bright-pass mean
-/// energy; the wide level carries enough weight for
-/// a visible halo, the narrow level keeps the core.
-pub const BLOOM_LEVEL_WEIGHTS: [f32; 3] = [0.45, 0.35, 0.20];
+/// energy. Bright-core rebalance: [0.45,0.35,0.20]
+/// -> [0.62,0.26,0.12] core-dominant, so the layer
+/// peak tracks the narrow level instead of being
+/// diluted by the wide halo levels; the wide level
+/// still carries a visible halo tail.
+pub const BLOOM_LEVEL_WEIGHTS: [f32; 3] = [0.62, 0.26, 0.12];
 
 /// Pixel size of bloom pyramid level `level`
 /// (1-based) for a full-res frame of w x h.
@@ -232,14 +264,24 @@ pub fn fresnel_schlick(f0: [f32; 3], cos_theta: f32) -> [f32; 3] {
     ]
 }
 
-/// Planar reflection layer pixel: mirrored-scene
-/// radiance seen through the reflector mask (world
-/// height ~ floor plane and normal ~ floor normal,
-/// computed in the layer shader from the GBuffer)
-/// times Schlick Fresnel. Mask 0 = not the reflector,
-/// layer exactly 0 there.
+/// Planar reflection NET-DELTA layer pixel:
+/// mask * F * (mirrored - combined). Reflection
+/// replaces the Fresnel share of the reflector's
+/// own shading (outgoing ~(1-F)*combined +
+/// F*mirrored) instead of stacking gross mirrored
+/// radiance on top of the full floor shading --
+/// the gross form double-counted that share over
+/// the whole floor (welcome planar factorial byte
+/// +9.80, the main all-frame overshoot term).
+/// Mask 0 = not the reflector, layer exactly 0;
+/// mirrored == combined is exactly 0 (neutral);
+/// a darker mirror than the floor shading emits a
+/// negative delta. CPU reference for the layer
+/// shader (combined sampled at planar-pass
+/// binding 4).
 pub fn planar_layer_pixel(
     mirrored: [f32; 3],
+    combined: [f32; 3],
     f0: [f32; 3],
     cos_theta: f32,
     mask: f32,
@@ -247,18 +289,46 @@ pub fn planar_layer_pixel(
     let f = fresnel_schlick(f0, cos_theta);
     let k = mask.clamp(0.0, 1.0);
     [
-        mirrored[0] * f[0] * k,
-        mirrored[1] * f[1] * k,
-        mirrored[2] * f[2] * k,
+        (mirrored[0] - combined[0]) * f[0] * k,
+        (mirrored[1] - combined[1]) * f[1] * k,
+        (mirrored[2] - combined[2]) * f[2] * k,
     ]
 }
 
-/// Env IBL layer pixel: diffuse irradiance through
-/// albedo plus specular environment radiance through
-/// Schlick Fresnel, roughness-attenuated. The layer
-/// shader samples irradiance/radiance from the
-/// envAtlas texture along the GBuffer normal /
-/// reflection direction; this is its CPU reference.
+/// Combine hemisphere-indirect placeholder pixel:
+/// indirect diffuse through albedo plus indirect
+/// specular through the spec closure, exactly the
+/// term the combine shader adds into combined.
+/// `n_y` is the view-space normal y. Single source
+/// for combine GLSL, env net-delta GLSL and CPU.
+pub fn hemi_indirect_pixel(
+    albedo: [f32; 3],
+    spec: [f32; 3],
+    n_y: f32,
+) -> [f32; 3] {
+    let hemi = HEMI_BASE + HEMI_SLOPE * (n_y * 0.5 + 0.5);
+    [
+        hemi * HEMI_DIFFUSE[0] * albedo[0] + HEMI_SPEC[0] * spec[0],
+        hemi * HEMI_DIFFUSE[1] * albedo[1] + HEMI_SPEC[1] * spec[1],
+        hemi * HEMI_DIFFUSE[2] * albedo[2] + HEMI_SPEC[2] * spec[2],
+    ]
+}
+
+/// Env IBL NET-DELTA layer pixel: gross IBL
+/// (diffuse irradiance through albedo plus specular
+/// environment radiance through Schlick Fresnel,
+/// roughness-attenuated; irradiance/radiance sampled
+/// from the envAtlas texture along the GBuffer
+/// normal / reflection direction in the layer
+/// shader) minus hemi_indirect/ENV_WEIGHT. The
+/// composite folds ENV_WEIGHT * layer, so the net
+/// frame delta is ENV_WEIGHT*gross_ibl -
+/// hemi_indirect: true IBL at the Extract intensity
+/// REPLACES the combine hemisphere placeholder
+/// instead of stacking on it (gross stacking was
+/// +3.75 byte of the all-frame overshoot). The
+/// layer may be negative where the placeholder was
+/// brighter than the scaled IBL. CPU reference.
 pub fn env_layer_pixel(
     albedo: [f32; 3],
     irradiance: [f32; 3],
@@ -266,13 +336,18 @@ pub fn env_layer_pixel(
     f0: [f32; 3],
     cos_theta: f32,
     roughness: f32,
+    n_y: f32,
 ) -> [f32; 3] {
     let f = fresnel_schlick(f0, cos_theta);
     let spec_k = 1.0 - 0.5 * roughness.clamp(0.0, 1.0);
+    let hemi = hemi_indirect_pixel(albedo, f0, n_y);
     [
-        albedo[0] * irradiance[0] + env_radiance[0] * f[0] * spec_k,
-        albedo[1] * irradiance[1] + env_radiance[1] * f[1] * spec_k,
-        albedo[2] * irradiance[2] + env_radiance[2] * f[2] * spec_k,
+        albedo[0] * irradiance[0] + env_radiance[0] * f[0] * spec_k
+            - hemi[0] / ENV_WEIGHT,
+        albedo[1] * irradiance[1] + env_radiance[1] * f[1] * spec_k
+            - hemi[1] / ENV_WEIGHT,
+        albedo[2] * irradiance[2] + env_radiance[2] * f[2] * spec_k
+            - hemi[2] / ENV_WEIGHT,
     ]
 }
 
@@ -340,7 +415,11 @@ pub fn composite_pixel(
 
 /// One-line slot status for frame reports.
 pub fn slot_status() -> &'static str {
-    "composite slots planar(binding1, mirrored-GLB layer, w=1.0) + \
-     env(binding2, envAtlas octahedral texture IBL layer, w=0.25) + \
-     bloom(binding3, threshold+rolloff 3-level pyramid blur/mix layer, w=0.35) connected"
+    "composite slots planar(binding1, mirrored-GLB net-delta layer \
+     mask*F*(mirrored-combined), w=1.0) + \
+     env(binding2, envAtlas octahedral texture IBL net-delta layer \
+     gross-hemi/0.25, w=0.25) + \
+     bloom(binding3, threshold+rolloff0.30 core-dominant 3-level \
+     pyramid blur/mix layer, w=0.35) connected; \
+     temporal/firefly-Karis/anamorphic bloom BLOCKED unimplemented"
 }
