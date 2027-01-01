@@ -1,0 +1,299 @@
+// Synthetic scenes + CPU/GPU comparison metrics for the
+// EEVEE post GPU face (line6). Scenes are deterministic
+// analytic buffers (same shapes the CPU exec checks use:
+// defocus bands + HDR dots, noisy static pattern, concave
+// corner) so GPU readback can be judged against the CPU
+// executors pixel by pixel, not eyeballed. Nothing here
+// enters preview/ledger; bob traced remains the sole
+// acceptance truth.
+
+use crate::image::{image_stats, luminance, Image};
+use crate::params::PostResult;
+
+/// Assertion collector: every check is counted, failures
+/// are named in the report (never silently dropped).
+#[derive(Drop, Clone, Debug)]
+pub struct Checks {
+    pub passed: usize,
+    pub failures: Vec<String>,
+}
+
+impl Checks {
+    pub fn new() -> Checks {
+        Checks { passed: 0, failures: Vec::new() }
+    }
+    pub fn check(&mut self, cond: bool, msg: &str) {
+        if cond {
+            self.passed += 1;
+        } else {
+            self.failures.push(String::from(msg));
+        }
+    }
+    pub fn total(&self) -> usize {
+        self.passed + self.failures.len()
+    }
+}
+
+/// DOF scene: background checker (coc +8) with HDR dots
+/// for scatter, sharp stripes (coc 0), foreground blocks
+/// (coc -6), horizontal bands like the CPU demo scene.
+pub fn dof_scene(w: u32, h: u32) -> PostResult<(Image, Vec<f64>)> {
+    let mut img = Image::new(w, h)?;
+    let mut coc: Vec<f64> = Vec::new();
+    let bg_end = h / 3;
+    let sharp_end = 2 * h / 3;
+    let mut y = 0u32;
+    while y < h {
+        let mut x = 0u32;
+        while x < w {
+            let (col, c) = if y < bg_end {
+                let checker = ((x / 8) + (y / 8)) % 2 == 0;
+                let mut col = if checker {
+                    [0.75, 0.72, 0.68]
+                } else {
+                    [0.12, 0.14, 0.20]
+                };
+                let dx = (x % 64) as i32 - 32;
+                let dy = (y % 48) as i32 - 24;
+                if dx * dx + dy * dy <= 9 {
+                    col = [4.0, 3.6, 3.0];
+                }
+                (col, 8.0)
+            } else if y < sharp_end {
+                let stripe = (x / 6) % 2 == 0;
+                let col = if stripe {
+                    [0.85, 0.30, 0.25]
+                } else {
+                    [0.92, 0.90, 0.85]
+                };
+                (col, 0.0)
+            } else {
+                let block = (x / 32) % 3;
+                let col = if block == 0 {
+                    [0.10, 0.35, 0.85]
+                } else if block == 1 {
+                    [0.10, 0.70, 0.35]
+                } else {
+                    [0.85, 0.65, 0.10]
+                };
+                (col, -6.0)
+            };
+            img.set(x, y, col);
+            coc.push(c);
+            x += 1;
+        }
+        y += 1;
+    }
+    Ok((img, coc))
+}
+
+fn hash_noise(x: u32, y: u32, t: u32) -> f64 {
+    let mut h = x.wrapping_mul(0x9E3779B1)
+        ^ y.wrapping_mul(0x85EBCA6B)
+        ^ t.wrapping_mul(0x27D4EB2F);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xC2B2AE35);
+    h ^= h >> 16;
+    (h % 2048) as f64 / 1024.0 - 1.0
+}
+
+/// TAA clean pattern: gradient + diagonal edge + disc.
+pub fn taa_clean(w: u32, h: u32) -> PostResult<Image> {
+    let mut img = Image::new(w, h)?;
+    let mut y = 0u32;
+    while y < h {
+        let mut x = 0u32;
+        while x < w {
+            let u = x as f64 / w as f64;
+            let v = y as f64 / h as f64;
+            let mut col = [0.25 + 0.5 * u, 0.30 + 0.4 * v, 0.55];
+            if x as f64 + y as f64 > (w + h) as f64 * 0.62 {
+                col = [0.85, 0.45, 0.20];
+            }
+            let dx = x as f64 - w as f64 * 0.35;
+            let dy = y as f64 - h as f64 * 0.45;
+            let r = h as f64 * 0.22;
+            if dx * dx + dy * dy < r * r {
+                col = [0.15, 0.75, 0.65];
+            }
+            img.set(x, y, col);
+            x += 1;
+        }
+        y += 1;
+    }
+    Ok(img)
+}
+
+pub fn taa_noisy_frame(
+    clean: &Image,
+    t: u32,
+    amp: f64,
+) -> Image {
+    let mut img = clean.clone();
+    let mut y = 0u32;
+    while y < clean.height {
+        let mut x = 0u32;
+        while x < clean.width {
+            let n = hash_noise(x, y, t) * amp;
+            let c = clean.get(x, y);
+            img.set(x, y, [c[0] + n, c[1] + n, c[2] + n]);
+            x += 1;
+        }
+        y += 1;
+    }
+    img
+}
+
+/// AO scene: concave corner (vertical crease + floor
+/// junction) or flat wall, view-space positions/normals
+/// (camera at origin looking down -z), normals from
+/// finite-difference tangents oriented toward camera.
+pub fn ao_scene(
+    w: u32,
+    h: u32,
+    corner: bool,
+) -> (Vec<[f64; 3]>, Vec<[f64; 3]>) {
+    let focal = h as f64 * 1.4;
+    let mut pos: Vec<[f64; 3]> = Vec::new();
+    let mut y = 0u32;
+    while y < h {
+        let mut x = 0u32;
+        while x < w {
+            let u = (x as f64 - w as f64 * 0.5) / focal;
+            let v = (y as f64 - h as f64 * 0.5) / focal;
+            let mut depth = 6.0;
+            if corner {
+                depth -= 4.2 * u.abs();
+                if v > 0.08 {
+                    depth -= 3.4 * (v - 0.08);
+                }
+            }
+            pos.push([u * depth, -v * depth, -depth]);
+            x += 1;
+        }
+        y += 1;
+    }
+    let mut normals: Vec<[f64; 3]> = Vec::new();
+    let mut yy = 0u32;
+    while yy < h {
+        let mut xx = 0u32;
+        while xx < w {
+            let xm = if xx > 0 { xx - 1 } else { xx };
+            let xp = if xx + 1 < w { xx + 1 } else { xx };
+            let ym = if yy > 0 { yy - 1 } else { yy };
+            let yp = if yy + 1 < h { yy + 1 } else { yy };
+            let pxm = pos[(yy * w + xm) as usize];
+            let pxp = pos[(yy * w + xp) as usize];
+            let pym = pos[(ym * w + xx) as usize];
+            let pyp = pos[(yp * w + xx) as usize];
+            let tx = [
+                pxp[0] - pxm[0],
+                pxp[1] - pxm[1],
+                pxp[2] - pxm[2],
+            ];
+            let ty = [
+                pyp[0] - pym[0],
+                pyp[1] - pym[1],
+                pyp[2] - pym[2],
+            ];
+            let mut n = [
+                ty[1] * tx[2] - ty[2] * tx[1],
+                ty[2] * tx[0] - ty[0] * tx[2],
+                ty[0] * tx[1] - ty[1] * tx[0],
+            ];
+            let p = pos[(yy * w + xx) as usize];
+            if n[0] * -p[0] + n[1] * -p[1] + n[2] * -p[2] < 0.0 {
+                n = [-n[0], -n[1], -n[2]];
+            }
+            normals.push(n);
+            xx += 1;
+        }
+        yy += 1;
+    }
+    (pos, normals)
+}
+
+/// GPU readback RGBA f32 -> CPU Image (rgb).
+pub fn image_of_gpu(
+    pixels: &[[f32; 4]],
+    w: u32,
+    h: u32,
+) -> PostResult<Image> {
+    let mut img = Image::new(w, h)?;
+    let mut i = 0usize;
+    while i < pixels.len() && i < img.pixels.len() {
+        img.pixels[i] = [
+            pixels[i][0] as f64,
+            pixels[i][1] as f64,
+            pixels[i][2] as f64,
+        ];
+        i += 1;
+    }
+    Ok(img)
+}
+
+/// (MAE over rgb channels, max abs channel error).
+pub fn mae_max_rgb(gpu: &[[f32; 4]], cpu: &Image) -> (f64, f64) {
+    let mut sum = 0.0;
+    let mut max_e = 0.0;
+    let mut i = 0usize;
+    while i < gpu.len() && i < cpu.pixels.len() {
+        let mut k = 0usize;
+        while k < 3 {
+            let e = (gpu[i][k] as f64 - cpu.pixels[i][k]).abs();
+            sum += e;
+            if e > max_e {
+                max_e = e;
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    (sum / (cpu.pixels.len() as f64 * 3.0), max_e)
+}
+
+/// (MAE, max abs) of GPU r channel vs a scalar CPU field.
+pub fn mae_max_scalar(gpu: &[[f32; 4]], cpu: &[f64]) -> (f64, f64) {
+    let mut sum = 0.0;
+    let mut max_e = 0.0;
+    let mut i = 0usize;
+    while i < gpu.len() && i < cpu.len() {
+        let e = (gpu[i][0] as f64 - cpu[i]).abs();
+        sum += e;
+        if e > max_e {
+            max_e = e;
+        }
+        i += 1;
+    }
+    (sum / cpu.len() as f64, max_e)
+}
+
+pub fn mean_luminance_gpu(pixels: &[[f32; 4]]) -> f64 {
+    let mut sum = 0.0;
+    let mut i = 0usize;
+    while i < pixels.len() {
+        sum += luminance([
+            pixels[i][0] as f64,
+            pixels[i][1] as f64,
+            pixels[i][2] as f64,
+        ]);
+        i += 1;
+    }
+    sum / pixels.len() as f64
+}
+
+pub fn gradient_energy(img: &Image) -> f64 {
+    image_stats(img).gradient_energy
+}
+
+/// RGB image -> RGBA f64 with constant alpha.
+pub fn rgba_of(img: &Image, alpha: f64) -> Vec<[f64; 4]> {
+    let mut out: Vec<[f64; 4]> = Vec::new();
+    let mut i = 0usize;
+    while i < img.pixels.len() {
+        let p = img.pixels[i];
+        out.push([p[0], p[1], p[2], alpha]);
+        i += 1;
+    }
+    out
+}

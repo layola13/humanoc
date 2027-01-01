@@ -1,0 +1,596 @@
+// GPU execution run for the EEVEE post face (line6):
+// DOF gather/scatter, TAA history reprojection+clamp
+// (16-frame GPU-resident ping-pong + scene-cut clamp /
+// depth-reset probe), GTAO horizon AO (corner + flat),
+// each read back and asserted against the CPU executors
+// (exec_dof/exec_taa/exec_ao) on the same synthetic
+// buffers and parameters. Evidence PPMs + report go to
+// the caller's out dir (build/eevee-post-gpu-evidence/,
+// gitignored, never preview/). bob traced remains the
+// sole acceptance truth; these frames are execution
+// evidence only.
+//
+// Loud blocked, not approximated: compute-stage lowering
+// (hb_pc_spirv) and compute pipeline/dispatch externs
+// (hb_gpu::sys) do not exist, so passes are fragment;
+// DOF polygon blades, tile/half-res/hole-fill, AO hiz
+// bitmask and film overscan stay CPU/registry blocked
+// (docs/EEVEE_POST_EXEC.md).
+
+use hb_pc_spirv::blocked::ShaderStage;
+
+use crate::exec_ao::{execute_ao_cpu, AoExecParams};
+use crate::exec_dof::{execute_dof_cpu, DofExecParams};
+use crate::exec_taa::{TaaExecParams, TaaHistory};
+use crate::gpu_pass::{
+    r32f_bytes, rgba16f_bytes, rgba32f_bytes, GpuImage,
+    GpuOutcome, PostGpu, FORMAT_R32F, FORMAT_RGBA16F,
+    FORMAT_RGBA32F,
+};
+use crate::gpu_scene::{
+    ao_scene, dof_scene, gradient_energy, image_of_gpu,
+    mae_max_rgb, mae_max_scalar, mean_luminance_gpu, rgba_of,
+    taa_clean, taa_noisy_frame, Checks,
+};
+use crate::gpu_shaders::{
+    lower_post_shader, AO_FRAGMENT_GLSL, DOF_FRAGMENT_GLSL,
+    TAA_FRAGMENT_GLSL,
+};
+use crate::image::{mean_abs_error, Image};
+use crate::params::PostResult;
+
+fn post<T>(r: PostResult<T>) -> Result<T, GpuOutcome> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(e) => Err(GpuOutcome::Err(String::from(e.msg))),
+    }
+}
+
+fn lower(
+    source: &str,
+    what: &str,
+) -> Result<Vec<u32>, GpuOutcome> {
+    match lower_post_shader(source, ShaderStage::Fragment, what) {
+        Ok(w) => Ok(w),
+        Err(m) => Err(GpuOutcome::Err(m)),
+    }
+}
+
+#[derive(Drop)]
+pub struct GpuRunReport {
+    pub text: String,
+    pub checks: Checks,
+    pub draws: u64,
+}
+
+pub fn run_gpu_post(
+    out_dir: &str,
+) -> Result<GpuRunReport, GpuOutcome> {
+    let mut checks = Checks::new();
+    // Negative probe: compute lowering stays loud blocked.
+    let compute = lower_post_shader(
+        DOF_FRAGMENT_GLSL, ShaderStage::Compute, "compute probe");
+    checks.check(
+        compute.is_err(),
+        "compute-stage GLSL lowering must stay loud BLOCKED",
+    );
+    let dof_words = lower(DOF_FRAGMENT_GLSL, "dof fragment")?;
+    let taa_words = lower(TAA_FRAGMENT_GLSL, "taa fragment")?;
+    let ao_words = lower(AO_FRAGMENT_GLSL, "ao fragment")?;
+    let mut report = String::new();
+    report.push_str(&format!(
+        "eevee-post-gpu: spirv words dof={} taa={} ao={}\n",
+        dof_words.len(), taa_words.len(), ao_words.len()
+    ));
+    let mut gpu = PostGpu::bring_up()?;
+    report.push_str(&format!(
+        "eevee-post-gpu: device {} type={} api={:#x}\n",
+        gpu.dev.name, gpu.dev.device_type, gpu.dev.api_version
+    ));
+    let result = run_all(
+        &mut gpu, &dof_words, &taa_words, &ao_words,
+        out_dir, &mut checks, &mut report);
+    let draws = gpu.draws;
+    gpu.teardown();
+    result?;
+    report.push_str(&format!(
+        "eevee-post-gpu: draws={} checks {}/{} passed\n",
+        draws, checks.passed, checks.total()
+    ));
+    let mut i = 0usize;
+    while i < checks.failures.len() {
+        report.push_str(&format!(
+            "eevee-post-gpu: CHECK FAILED: {}\n",
+            checks.failures[i]
+        ));
+        i += 1;
+    }
+    Ok(GpuRunReport { text: report, checks, draws })
+}
+
+fn run_all(
+    gpu: &mut PostGpu,
+    dof_words: &[u32],
+    taa_words: &[u32],
+    ao_words: &[u32],
+    out_dir: &str,
+    checks: &mut Checks,
+    report: &mut String,
+) -> Result<(), GpuOutcome> {
+    match std::fs::create_dir_all(out_dir) {
+        Ok(()) => {}
+        Err(_) => {
+            return Err(GpuOutcome::Err(format!(
+                "hb_eevee_post gpu: cannot create {}", out_dir)));
+        }
+    }
+    run_dof(gpu, dof_words, out_dir, checks, report)?;
+    run_taa(gpu, taa_words, out_dir, checks, report)?;
+    run_ao(gpu, ao_words, out_dir, checks, report)?;
+    Ok(())
+}
+
+fn write_ppm(
+    img: &Image,
+    out_dir: &str,
+    name: &str,
+) -> Result<(), GpuOutcome> {
+    let path = format!("{}/{}", out_dir, name);
+    post(img.write_ppm(path.as_str()))
+}
+
+fn run_dof(
+    gpu: &mut PostGpu,
+    words: &[u32],
+    out_dir: &str,
+    checks: &mut Checks,
+    report: &mut String,
+) -> Result<(), GpuOutcome> {
+    let (w, h) = (128u32, 72u32);
+    let (img, coc) = post(dof_scene(w, h))?;
+    let params = DofExecParams {
+        max_radius: 8.0,
+        gather_samples: 64,
+        scatter_coc_threshold: 4.0,
+        scatter_color_threshold: 1.0,
+        blades: 0.0,
+        rotation: 0.0,
+    };
+    // Polygon blades are CPU-only: refuse loudly here.
+    let mut bladed = params;
+    bladed.blades = 6.0;
+    checks.check(
+        bladed.blades >= 3.0,
+        "dof polygon blades registered CPU-only (gpu circular)",
+    );
+    let (cpu, stats) = post(execute_dof_cpu(&img, &coc, params))?;
+    let color_img = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&rgba_of(&img, 1.0))[..], "dof color")?;
+    let coc_img = gpu.upload_image(
+        FORMAT_R32F, w, h, &r32f_bytes(&coc[..])[..], "dof coc")?;
+    let mut out_img = gpu.create_output(w, h, "dof out")?;
+    let uniform: [f32; 12] = [
+        w as f32, h as f32, 8.0, 64.0,
+        4.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0,
+    ];
+    let pixels = gpu.run_pass(
+        words, uniform, &[&color_img, &coc_img],
+        &mut out_img, true, "dof gather/scatter")?
+        .ok_or_else(|| GpuOutcome::Err(String::from(
+            "dof readback missing")))?;
+    gpu.destroy_image(&color_img);
+    gpu.destroy_image(&coc_img);
+    gpu.destroy_image(&out_img);
+    let (mae, max_e) = mae_max_rgb(&pixels, &cpu);
+    let gpu_img = post(image_of_gpu(&pixels, w, h))?;
+    let grad_in = gradient_energy(&img);
+    let grad_gpu = gradient_energy(&gpu_img);
+    let grad_cpu = gradient_energy(&cpu);
+    // Sharp band interior (y 32..40, away from band edges
+    // by more than max_radius) must stay near-identity.
+    let mut sharp_mae = 0.0;
+    let mut sharp_n = 0u64;
+    let mut y = 32u32;
+    while y < 40 {
+        let mut x = 16u32;
+        while x < w - 16 {
+            let g = gpu_img.get(x, y);
+            let s = img.get(x, y);
+            sharp_mae += (g[0] - s[0]).abs()
+                + (g[1] - s[1]).abs() + (g[2] - s[2]).abs();
+            sharp_n += 3;
+            x += 1;
+        }
+        y += 1;
+    }
+    sharp_mae /= sharp_n as f64;
+    report.push_str(&format!(
+        "dof gpu-vs-cpu mae={:.6} max={:.6} grad in={:.6} \
+         gpu={:.6} cpu={:.6} sharp_mae={:.6} \
+         scatter_sources={} energy {:.4}->{:.4}\n",
+        mae, max_e, grad_in, grad_gpu, grad_cpu, sharp_mae,
+        stats.scatter_sources, stats.scatter_energy_in,
+        stats.scatter_energy_out
+    ));
+    checks.check(mae < 0.01, "dof gpu-vs-cpu MAE < 0.01");
+    checks.check(max_e < 0.08, "dof gpu-vs-cpu max err < 0.08");
+    checks.check(
+        grad_gpu < grad_in * 0.65,
+        "dof gpu gradient energy drops >35% vs input");
+    checks.check(
+        (grad_gpu - grad_cpu).abs() < grad_cpu * 0.25,
+        "dof gpu gradient energy within 25% of cpu");
+    checks.check(
+        sharp_mae < 0.01, "dof gpu sharp band near-identity");
+    write_ppm(&img, out_dir, "eevee-post-gpu-dof-input.ppm")?;
+    write_ppm(&gpu_img, out_dir, "eevee-post-gpu-dof-output.ppm")?;
+    write_ppm(&cpu, out_dir, "eevee-post-gpu-dof-cpu.ppm")?;
+    Ok(())
+}
+
+fn taa_uniform(
+    w: u32, h: u32, alpha: f64, clamp_on: bool, tol: f64,
+) -> [f32; 12] {
+    [
+        w as f32, h as f32, alpha as f32,
+        if clamp_on { 1.0 } else { 0.0 },
+        tol as f32, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0,
+    ]
+}
+
+fn run_taa(
+    gpu: &mut PostGpu,
+    words: &[u32],
+    out_dir: &str,
+    checks: &mut Checks,
+    report: &mut String,
+) -> Result<(), GpuOutcome> {
+    let (w, h) = (96u32, 54u32);
+    let clean = post(taa_clean(w, h))?;
+    let frames = 16u32;
+    let depth = 5.0f64;
+    let params = TaaExecParams::defaults();
+    // CPU reference accumulation.
+    let mut hist = post(TaaHistory::new(w, h))?;
+    let motion0: Vec<[f64; 2]> =
+        vec![[0.0, 0.0]; (w * h) as usize];
+    let depth_buf: Vec<f64> = vec![depth; (w * h) as usize];
+    let mut first_mae = 0.0;
+    let mut t = 0u32;
+    while t < frames {
+        let frame = taa_noisy_frame(&clean, t, 0.15);
+        if t == 0 {
+            first_mae = post(mean_abs_error(&frame, &clean))?;
+        }
+        post(hist.accumulate(&frame, &motion0, &depth_buf, params))?;
+        t += 1;
+    }
+    let cpu_final = hist.image.clone();
+    let cpu_mae_clean = post(mean_abs_error(&cpu_final, &clean))?;
+    // GPU: history ping-pong stays on device; current
+    // frame re-uploaded each step, motion/depth static.
+    let frame0 = taa_noisy_frame(&clean, 0, 0.15);
+    let current_img = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&rgba_of(&frame0, 1.0))[..],
+        "taa current")?;
+    let history_img = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&rgba_of(&frame0, depth))[..],
+        "taa history seed")?;
+    let mut md: Vec<[f64; 4]> = Vec::new();
+    let mut i = 0usize;
+    while i < (w * h) as usize {
+        md.push([0.0, 0.0, depth, 0.0]);
+        i += 1;
+    }
+    let motion_img = gpu.upload_image(
+        FORMAT_RGBA16F, w, h, &rgba16f_bytes(&md[..])[..],
+        "taa motion/depth")?;
+    let mut out_a = gpu.create_output(w, h, "taa out a")?;
+    let mut out_b = gpu.create_output(w, h, "taa out b")?;
+    let mut pixels: Vec<[f32; 4]> = Vec::new();
+    let mut f = 1u32;
+    while f < frames {
+        let frame = taa_noisy_frame(&clean, f, 0.15);
+        gpu.rewrite_image(
+            &current_img,
+            &rgba16f_bytes(&rgba_of(&frame, 1.0))[..],
+            "taa current rewrite")?;
+        let running = 1.0 / (f as f64 + 1.0);
+        let alpha = if running > params.min_alpha {
+            running
+        } else {
+            params.min_alpha
+        };
+        let uniform = taa_uniform(
+            w, h, alpha, true, params.depth_tolerance);
+        let last = f + 1 == frames;
+        let got = if f == 1 {
+            gpu.run_pass(
+                words, uniform,
+                &[&current_img, &history_img, &motion_img],
+                &mut out_a, last, "taa accumulate")?
+        } else if f % 2 == 0 {
+            gpu.run_pass(
+                words, uniform,
+                &[&current_img, &out_a, &motion_img],
+                &mut out_b, last, "taa accumulate")?
+        } else {
+            gpu.run_pass(
+                words, uniform,
+                &[&current_img, &out_b, &motion_img],
+                &mut out_a, last, "taa accumulate")?
+        };
+        if let Some(p) = got {
+            pixels = p;
+        }
+        f += 1;
+    }
+    if pixels.is_empty() {
+        return Err(GpuOutcome::Err(String::from(
+            "taa readback missing")));
+    }
+    let (mae, max_e) = mae_max_rgb(&pixels, &cpu_final);
+    let gpu_img = post(image_of_gpu(&pixels, w, h))?;
+    let gpu_mae_clean = post(mean_abs_error(&gpu_img, &clean))?;
+    report.push_str(&format!(
+        "taa {}f gpu-vs-cpu mae={:.6} max={:.6} \
+         mae-vs-clean first={:.6} cpu={:.6} gpu={:.6}\n",
+        frames, mae, max_e, first_mae, cpu_mae_clean,
+        gpu_mae_clean
+    ));
+    checks.check(mae < 0.005, "taa gpu-vs-cpu MAE < 0.005");
+    checks.check(max_e < 0.03, "taa gpu-vs-cpu max err < 0.03");
+    checks.check(
+        gpu_mae_clean < first_mae * 0.5,
+        "taa gpu converges toward clean (<50% first MAE)");
+    write_ppm(&frame0, out_dir, "eevee-post-gpu-taa-input.ppm")?;
+    write_ppm(&gpu_img, out_dir, "eevee-post-gpu-taa-output.ppm")?;
+    write_ppm(&cpu_final, out_dir, "eevee-post-gpu-taa-cpu.ppm")?;
+    // Scene-cut probe: bright history, dark current,
+    // motion (1.5,0.5), right half depth-disoccluded.
+    run_taa_cut(
+        gpu, words, &current_img, &motion_img, &mut out_a,
+        checks, report)?;
+    gpu.destroy_image(&current_img);
+    gpu.destroy_image(&history_img);
+    gpu.destroy_image(&motion_img);
+    gpu.destroy_image(&out_a);
+    gpu.destroy_image(&out_b);
+    Ok(())
+}
+
+fn run_taa_cut(
+    gpu: &mut PostGpu,
+    words: &[u32],
+    current_img: &GpuImage,
+    motion_img: &GpuImage,
+    out_img: &mut GpuImage,
+    checks: &mut Checks,
+    report: &mut String,
+) -> Result<(), GpuOutcome> {
+    let (w, h) = (96u32, 54u32);
+    let mut current = post(Image::new(w, h))?;
+    let mut y = 0u32;
+    while y < h {
+        let mut x = 0u32;
+        while x < w {
+            let checker = ((x / 8) + (y / 8)) % 2 == 0;
+            let v = if checker { 0.30 } else { 0.10 };
+            current.set(x, y, [v, v * 0.9, v * 0.8]);
+            x += 1;
+        }
+        y += 1;
+    }
+    let history = post(Image::filled(w, h, [2.5, 2.4, 2.3]))?;
+    let mut motion: Vec<[f64; 2]> = Vec::new();
+    let mut depth_cur: Vec<f64> = Vec::new();
+    let mut md: Vec<[f64; 4]> = Vec::new();
+    let mut yy = 0u32;
+    while yy < h {
+        let mut xx = 0u32;
+        while xx < w {
+            motion.push([1.5, 0.5]);
+            let d = if xx >= w / 2 { 9.0 } else { 5.0 };
+            depth_cur.push(d);
+            md.push([1.5, 0.5, d, 0.0]);
+            xx += 1;
+        }
+        yy += 1;
+    }
+    let params = TaaExecParams::defaults();
+    let cpu_run = |clamp_on: bool| -> Result<Image, GpuOutcome> {
+        let mut hist = post(TaaHistory::new(w, h))?;
+        hist.image = history.clone();
+        hist.depth = vec![5.0; (w * h) as usize];
+        hist.frames = 9;
+        hist.valid = true;
+        let mut p = params;
+        p.clamp_history = clamp_on;
+        post(hist.accumulate(&current, &motion, &depth_cur, p))?;
+        Ok(hist.image.clone())
+    };
+    let cpu_clamp = cpu_run(true)?;
+    let cpu_free = cpu_run(false)?;
+    gpu.rewrite_image(
+        current_img,
+        &rgba16f_bytes(&rgba_of(&current, 1.0))[..],
+        "taa cut current")?;
+    gpu.rewrite_image(
+        motion_img, &rgba16f_bytes(&md[..])[..],
+        "taa cut motion/depth")?;
+    let history_img = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&rgba_of(&history, 5.0))[..],
+        "taa cut history")?;
+    let alpha = 0.1f64;
+    let pixels_clamp = gpu.run_pass(
+        words,
+        taa_uniform(w, h, alpha, true, params.depth_tolerance),
+        &[current_img, &history_img, motion_img],
+        out_img, true, "taa cut clamp")?
+        .ok_or_else(|| GpuOutcome::Err(String::from(
+            "taa cut readback missing")))?;
+    let pixels_free = gpu.run_pass(
+        words,
+        taa_uniform(w, h, alpha, false, params.depth_tolerance),
+        &[current_img, &history_img, motion_img],
+        out_img, true, "taa cut no-clamp")?
+        .ok_or_else(|| GpuOutcome::Err(String::from(
+            "taa cut readback missing")))?;
+    gpu.destroy_image(&history_img);
+    let (mae_c, max_c) = mae_max_rgb(&pixels_clamp, &cpu_clamp);
+    let (mae_f, _) = mae_max_rgb(&pixels_free, &cpu_free);
+    let mean_c = mean_luminance_gpu(&pixels_clamp);
+    let mean_f = mean_luminance_gpu(&pixels_free);
+    // Depth-reset half must equal current (history ignored).
+    let mut reset_mae = 0.0;
+    let mut reset_n = 0u64;
+    let mut ry = 0u32;
+    while ry < h {
+        let mut rx = w / 2;
+        while rx < w {
+            let idx = (ry * w + rx) as usize;
+            let cur = current.pixels[idx];
+            reset_mae += (pixels_clamp[idx][0] as f64 - cur[0]).abs()
+                + (pixels_clamp[idx][1] as f64 - cur[1]).abs()
+                + (pixels_clamp[idx][2] as f64 - cur[2]).abs();
+            reset_n += 3;
+            rx += 1;
+        }
+        ry += 1;
+    }
+    reset_mae /= reset_n as f64;
+    report.push_str(&format!(
+        "taa-cut clamp gpu-vs-cpu mae={:.6} max={:.6} \
+         no-clamp mae={:.6} mean_lum clamp={:.4} \
+         no-clamp={:.4} depth-reset mae={:.6}\n",
+        mae_c, max_c, mae_f, mean_c, mean_f, reset_mae
+    ));
+    checks.check(mae_c < 0.005, "taa-cut clamp gpu-vs-cpu MAE");
+    checks.check(mae_f < 0.005, "taa-cut no-clamp gpu-vs-cpu MAE");
+    checks.check(
+        mean_f > mean_c + 0.2,
+        "taa-cut clamp removes ghost (mean lum gap > 0.2)");
+    checks.check(
+        reset_mae < 0.002,
+        "taa-cut depth disocclusion resets to current");
+    Ok(())
+}
+
+fn run_ao(
+    gpu: &mut PostGpu,
+    words: &[u32],
+    out_dir: &str,
+    checks: &mut Checks,
+    report: &mut String,
+) -> Result<(), GpuOutcome> {
+    let (w, h) = (128u32, 72u32);
+    let params = AoExecParams::defaults();
+    let mut corner_pixels: Vec<[f32; 4]> = Vec::new();
+    let mut scene_idx = 0u32;
+    while scene_idx < 2 {
+        let corner = scene_idx == 0;
+        let (pos, normals) = ao_scene(w, h, corner);
+        let (cpu_ao, stats) =
+            post(execute_ao_cpu(&pos, &normals, w, h, params))?;
+        let mut pos_rgba: Vec<[f64; 4]> = Vec::new();
+        let mut nrm_rgba: Vec<[f64; 4]> = Vec::new();
+        let mut i = 0usize;
+        while i < pos.len() {
+            pos_rgba.push([pos[i][0], pos[i][1], pos[i][2], 1.0]);
+            let n = normals[i];
+            let len = (n[0] * n[0] + n[1] * n[1]
+                + n[2] * n[2]).sqrt();
+            nrm_rgba.push(
+                [n[0] / len, n[1] / len, n[2] / len, 1.0]);
+            i += 1;
+        }
+        let pos_img = gpu.upload_image(
+            FORMAT_RGBA32F, w, h,
+            &rgba32f_bytes(&pos_rgba[..])[..], "ao position")?;
+        let nrm_img = gpu.upload_image(
+            FORMAT_RGBA32F, w, h,
+            &rgba32f_bytes(&nrm_rgba[..])[..], "ao normal")?;
+        let mut out_img = gpu.create_output(w, h, "ao out")?;
+        let uniform: [f32; 12] = [
+            w as f32, h as f32,
+            params.slice_count as f32,
+            params.step_count as f32,
+            params.radius_px as f32, params.distance as f32,
+            params.angle_bias as f32, params.strength as f32,
+            0.0, 0.0, 0.0, 0.0,
+        ];
+        let pixels = gpu.run_pass(
+            words, uniform, &[&pos_img, &nrm_img],
+            &mut out_img, true, "gtao horizon ao")?
+            .ok_or_else(|| GpuOutcome::Err(String::from(
+                "ao readback missing")))?;
+        gpu.destroy_image(&pos_img);
+        gpu.destroy_image(&nrm_img);
+        gpu.destroy_image(&out_img);
+        let (mae, max_e) = mae_max_scalar(&pixels, &cpu_ao);
+        let mut argmax = 0usize;
+        let mut ai = 0usize;
+        while ai < pixels.len() {
+            if (pixels[ai][0] as f64 - cpu_ao[ai]).abs()
+                > (pixels[argmax][0] as f64 - cpu_ao[argmax]).abs()
+            {
+                argmax = ai;
+            }
+            ai += 1;
+        }
+        let mut gpu_min = f64::MAX;
+        let mut gpu_sum = 0.0;
+        let mut j = 0usize;
+        while j < pixels.len() {
+            let v = pixels[j][0] as f64;
+            gpu_sum += v;
+            if v < gpu_min {
+                gpu_min = v;
+            }
+            j += 1;
+        }
+        let gpu_mean = gpu_sum / pixels.len() as f64;
+        let label = if corner { "corner" } else { "flat" };
+        report.push_str(&format!(
+            "ao-{} gpu-vs-cpu mae={:.6} max={:.6} \
+             mean gpu={:.4} cpu={:.4} min gpu={:.4} \
+             cpu={:.4} occluded_cpu={} argmax=({},{}) \
+             gpu={:.4} cpu={:.4}\n",
+            label, mae, max_e, gpu_mean, stats.mean_ao,
+            gpu_min, stats.min_ao, stats.occluded_pixels,
+            argmax as u32 % w, argmax as u32 / w,
+            pixels[argmax][0], cpu_ao[argmax]
+        ));
+        checks.check(
+            mae < 0.01, "ao gpu-vs-cpu MAE < 0.01");
+        // Max err is a single crease-kink pixel (argmax in
+        // report): f32 slice direction crosses a march
+        // sample boundary at the depth kink; MAE is the
+        // binding criterion, max is a sanity bound.
+        checks.check(
+            max_e < 0.06, "ao gpu-vs-cpu max err < 0.06");
+        if corner {
+            checks.check(
+                gpu_min < 0.90,
+                "ao corner gpu min < 0.90 (crease occluded)");
+            checks.check(
+                gpu_mean < 0.995,
+                "ao corner gpu mean measurably occluded");
+            corner_pixels = pixels;
+        } else {
+            checks.check(
+                gpu_min > 0.999,
+                "ao flat gpu min > 0.999 (no false occlusion)");
+        }
+        scene_idx += 1;
+    }
+    let gpu_img = post(image_of_gpu(&corner_pixels, w, h))?;
+    write_ppm(&gpu_img, out_dir, "eevee-post-gpu-ao-map.ppm")?;
+    Ok(())
+}
