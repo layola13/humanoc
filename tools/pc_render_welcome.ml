@@ -37,6 +37,16 @@ let obj_dir = "build/pc-render-obj"
 let out_dir = "build/pc-render"
 let welcome_dir = "examples/playcanvas_welcome"
 let pc_png = out_dir ^ "/playcanvas_welcome_pc.png"
+let pc_noenv_png = out_dir ^ "/playcanvas_welcome_pc_noenv.png"
+(* True envAtlas asset (line3): upstream studio atlas from
+   the refs clone, ffmpeg-decoded to raw RGBA8 (labelled
+   decode, no Python/JS); absent asset = loud failure,
+   never a silent compensation-only run. *)
+let env_atlas_png =
+  getenv_or "PC_ENV_ATLAS"
+    (home ^ "/workspace/refs/playcanvas/examples/assets/"
+     ^ "cubemaps/studio-env-atlas.png")
+let env_atlas_raw = out_dir ^ "/studio-env-atlas.rgba"
 let bob_png = "preview/png/playcanvas_welcome.png"
 let side_png = out_dir ^ "/playcanvas_welcome_side_by_side.png"
 let stats_txt = out_dir ^ "/playcanvas_welcome_stats.txt"
@@ -328,18 +338,31 @@ let () =
           "cd " ^ Filename.quote welcome_dir ^ " && ocaml gen.ml" ]
   end;
   Unix.putenv "VK_ICD_FILENAMES" icd;
-  let code =
-    Sys.command
-      (String.concat " "
-         (List.map Filename.quote
-            [ binary; "--welcome-dir"; welcome_dir;
-              "--out"; pc_png; "--size"; "854x480" ]))
+  if not (file_exists env_atlas_png) then
+    fail "env atlas asset missing: %s (set $PC_ENV_ATLAS)"
+      env_atlas_png;
+  run [ "ffmpeg"; "-v"; "error"; "-y"; "-i"; env_atlas_png;
+        "-f"; "rawvideo"; "-pix_fmt"; "rgba"; env_atlas_raw ];
+  let run_pc out extra =
+    let code =
+      Sys.command
+        (String.concat " "
+           (List.map Filename.quote
+              ([ binary; "--welcome-dir"; welcome_dir;
+                 "--out"; out; "--size"; "854x480" ] @ extra)))
+    in
+    if code = 3 then begin
+      prerr_endline
+        "BLOCKED: hb_pc_render reports no Vulkan device";
+      exit 3
+    end;
+    if code <> 0 then fail "hb_pc_render exit %d" code
   in
-  if code = 3 then begin
-    prerr_endline "BLOCKED: hb_pc_render reports no Vulkan device";
-    exit 3
-  end;
-  if code <> 0 then fail "hb_pc_render exit %d" code;
+  (* A: true envAtlas upload. B: cleared-neutral A/B. *)
+  run_pc pc_png
+    [ "--env-atlas-raw"; env_atlas_raw;
+      "--env-atlas-size"; "512" ];
+  run_pc pc_noenv_png [];
   (* Side-by-side vs bob traced preview + pixel stats. *)
   let (pw, ph, pc) = decode_png pc_png in
   let (bw, bh, bob) = decode_png bob_png in
@@ -360,6 +383,25 @@ let () =
   done;
   let mae = Array.map (fun s -> s /. float_of_int n) mae in
   let rmse = sqrt (!mse /. float_of_int (n * 3)) in
+  (* Env A/B: true atlas vs cleared-neutral compensation. *)
+  let (_, _, noenv) = decode_png pc_noenv_png in
+  let ab_mae = Array.make 3 0.0 in
+  let ab_changed = ref 0 in
+  for i = 0 to n - 1 do
+    let changed = ref false in
+    for ch = 0 to 2 do
+      let d =
+        float_of_int (Char.code pc.[i * 3 + ch])
+        -. float_of_int (Char.code noenv.[i * 3 + ch])
+      in
+      ab_mae.(ch) <- ab_mae.(ch) +. abs_float d;
+      if d <> 0.0 then changed := true
+    done;
+    if !changed then incr ab_changed
+  done;
+  let ab_mae =
+    Array.map (fun s -> s /. float_of_int n) ab_mae
+  in
   let side = Bytes.create (pw * 2 * ph * 3) in
   for y = 0 to ph - 1 do
     Bytes.blit_string bob (y * pw * 3) side (y * pw * 2 * 3) (pw * 3);
@@ -375,6 +417,13 @@ let () =
        SwiftShader draw)";
       stats "bob" bw bh bob;
       stats "pc " pw ph pc;
+      stats "pc-noenv" pw ph noenv;
+      Printf.sprintf
+        "env A/B true-atlas vs cleared-neutral: changed \
+         %d/%d px (%.1f%%) mae_rgb=(%.2f,%.2f,%.2f)"
+        !ab_changed n
+        (float_of_int !ab_changed *. 100.0 /. float_of_int n)
+        ab_mae.(0) ab_mae.(1) ab_mae.(2);
       Printf.sprintf
         "diff mae_rgb=(%.2f,%.2f,%.2f) rmse=%.2f (byte units; \
          different renderer/lighting model, not a similarity \

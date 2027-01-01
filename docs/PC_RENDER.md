@@ -65,7 +65,7 @@ tools/pc_render_welcome.ml
 |---|---|
 | RECT area light shape | **blocked**：fragment lowering 停在 area-light `struct`（实测 line 666/790 type 'struct'）。灯按 PUNCTUAL spot 执行，typed colour/intensity/cone/range 照用；colour 带 intensity/16 具名补偿（punctual `getFalloffInvSquared` 的 16/(d²+1) vs rect 仅 range-window，intensity 6 是 rect LTC 校准值） |
 | shadow（castShadow=true） | **blocked**：shadow-map sampler 在 hb_gpu resources 无 image 面，且本线未建 shadow pass；options cast_shadow=false，无阴影 |
-| env-atlas / skybox 资产 | **blocked**：welcome ListLoader 仍 Loading（资产未取）。sampler 清除为暖亮中性色 [0.9,0.86,0.8,1] 具名补偿 studio 环境，不是资产本身；正面饱和度/地板反射因此弱于原版 |
+| env-atlas 资产 | **已真采样**（线3，见下节）；无参数时清除中性色仅作 A/B 对照 |
 | planar reflection 地板 | **blocked**：floor 反射源仍 env-atlas，无 planar pass；地板近黑、无立方倒影 |
 | backdrop sphere（unlit, cull FRONT） | 未画：lit options 无 unlit 面；以 clear colour #263034 + exp2 fog 代替，具名 |
 | useLighting=false（sparkle/glow） | lit options 无 unlit 面；standard 程序黑 diffuse + emissive 执行，具名近似 |
@@ -84,3 +84,31 @@ tools/pc_render_welcome.ml
   一律大声失败，不静默零喂。
 - 文件行数均 ≤1000；无 Python/JS；Rattle 一律 `--unproved`；
   extern 仍只在 hb_gpu（本 crate 只用其 pub 面）。
+
+## envAtlas 真采样（线3，2027-01-01）
+
+welcome 的 scene envAtlas（studio-env-atlas.png，512² RGBP）
+已真上传 scene_envAtlas sampler：驱动 ffmpeg 解 PNG→raw
+RGBA8（标注解码），`--env-atlas-raw/--env-atlas-size` 传入，
+staging buffer→vkCmdCopyBufferToImage，linear/clamp/no-mips
+（上游 scene.js setter 口径），row0=v0（flipY=false，无翻转）。
+reflection 源由 ENVATLASHQ 改 ENVATLAS：scene 只有 envAtlas
+无 skybox cubemap 时上游 resolve 为非 HQ（reflectionEnv），
+descriptors body 17→16 / standard 15→14，fragment
+10473→10834w / 9776→10137w（shiny rect 分支）。skyboxIntensity
+0.25 uniform 不变。无 atlas 参数时仍清除暖亮中性色
+[0.9,0.86,0.8,1] 作 A/B 对照（驱动双跑）。
+
+实测（SwiftShader 软件 Vulkan，非真 GPU；854×480）：
+真 atlas mean_rgb (40.8,40.8,37.4) centre (138,99,71)，
+补偿对照 (53.8,57.3,53.5) centre (165,132,108)（与改前
+登记数一致），A/B changed 315985/409920 px（77.1%）
+mae_rgb (12.99,16.65,16.46)；对 bob traced MAE
+(38.73,41.32,40.97) RMSE 60.85（补偿时 31.19/35.32/36.05，
+真环境方向性强、地板 ambient 向下近黑，均匀补偿反而
+均值更近 bob——像素统计非相似度，不冒充变好）。
+重跑 byte-identical（md5 0f1ad407）；错 size 大声 exit1。
+CPU 面公式与 welcome/car 量化见 hb_gpu::env_atlas +
+tools/env_atlas_probe.ml。残余：package fastpl 绑定面
+仍程序化 studio、cubeMapRotation、planar 地板、rect
+灯形（见上表其余行）。
