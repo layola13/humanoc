@@ -64,7 +64,7 @@ use hb_gpu::spirv_lit_link::{link_lit_pair, LitLinkPlan};
 use hb_pc_graphics::{
     apply_standard_frontend, assemble_lit_program,
     LitAssemblyOptions, LitLightOptions,
-    StandardFrontendOptions,
+    StandardFrontendOptions, StandardMapOptions,
 };
 use hb_pc_render::math::{self, Mat4};
 use hb_pc_spirv::{
@@ -100,9 +100,91 @@ impl AlphaClass {
     }
 }
 
+/// Diffuse texture sampling mode of one program
+/// variant (texture line): none, TEXCOORD_0 uv, or
+/// bob boxed world-space triplanar (texture_uv
+/// unstated/false). The picture multiplies diffuse
+/// and its alpha multiplies opacity (bob texture
+/// semantics; GLB baseColorTexture the same shape).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TextureMode {
+    None,
+    Uv,
+    Boxed,
+}
+
+impl TextureMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            TextureMode::None => "notex",
+            TextureMode::Uv => "uvtex",
+            TextureMode::Boxed => "boxedtex",
+        }
+    }
+}
+
+/// One draw's resolved material values (linear
+/// diffuse/emissive), from the package material or
+/// from the GLB primitive material when the package
+/// preset is gltf (bob load() without mat()).
+#[derive(Drop, Clone, Debug)]
+pub struct ResolvedMaterial {
+    pub diffuse_lin: [f32; 3],
+    pub opacity: f32,
+    pub alpha_test: f32,
+    pub roughness: f32,
+    pub metallic: f32,
+    pub emissive_lin: [f32; 3],
+    pub emissive_intensity: f32,
+    pub double_sided: bool,
+    /// 1/tscale for boxed projection (1 otherwise).
+    pub box_scale: f32,
+}
+
+impl ResolvedMaterial {
+    pub fn from_package(
+        m: &SceneMaterial,
+        textured: bool,
+    ) -> ResolvedMaterial {
+        let glow = match (m.emissive, m.emission) {
+            (Some(c), _) => c,
+            (None, Some(_)) => m.base_color,
+            (None, None) => (0.0, 0.0, 0.0),
+        };
+        ResolvedMaterial {
+            diffuse_lin: lin3(m.base_color),
+            opacity: m.alpha as f32,
+            // Bob picture alpha masks: an opaque
+            // textured material alpha-tests at 0.5;
+            // mask class uses its stated cutoff.
+            alpha_test: match m.alpha_mode {
+                SceneAlphaMode::Mask => {
+                    m.alpha_cutoff as f32
+                }
+                SceneAlphaMode::Opaque if textured => 0.5,
+                _ => 0.0,
+            },
+            roughness: m.roughness.unwrap_or(0.6) as f32,
+            metallic: m.metallic.unwrap_or(0.0) as f32,
+            emissive_lin: lin3(glow),
+            emissive_intensity: match (m.emissive, m.emission) {
+                (_, Some(v)) => v as f32,
+                (Some(_), None) => 1.0,
+                (None, None) => 0.0,
+            },
+            double_sided: m.double_sided,
+            box_scale: match m.texture_tscale {
+                Some(t) if t > 0.0 => (1.0 / t) as f32,
+                _ => 1.0,
+            },
+        }
+    }
+}
+
 fn lit_options(
     pkg: &GpuScenePackage,
     class: AlphaClass,
+    mode: TextureMode,
 ) -> Result<LitAssemblyOptions, String> {
     let mut o = LitAssemblyOptions::new();
     o.use_specular = true;
@@ -121,7 +203,15 @@ fn lit_options(
     o.ambient_source = s("ENVALATLAS");
     o.skybox_intensity_positive = true;
     match class {
-        AlphaClass::Opaque => {}
+        AlphaClass::Opaque => {
+            // Textured opaque alpha-tests (bob picture
+            // mask / GLB MASK-in-opaque resolved by
+            // the alphaTest uniform value: 0 passes
+            // everything for GLB OPAQUE).
+            if mode != TextureMode::None {
+                o.alpha_test = true;
+            }
+        }
         AlphaClass::Mask => {
             o.alpha_test = true;
         }
@@ -161,8 +251,59 @@ fn lit_options(
     // (metalnessPS starts at 1.0; welcome pc-render
     // sets this too). Package metallic feeds it.
     std.metalness_tint = true;
+    if mode != TextureMode::None {
+        // Diffuse picture (sRGB, decodeGamma) + its
+        // alpha as the opacity map, one sampler
+        // (identifier aliasing). Boxed mode keeps
+        // the same allocation and overrides the two
+        // sampling chunks with triplanar projection.
+        let mut diffuse =
+            StandardMapOptions::textured("diffuse", "rgb");
+        diffuse.identifier = s("diffuseTex");
+        diffuse.decode = s("decodeGamma");
+        std.maps.push(diffuse);
+        let mut opacity =
+            StandardMapOptions::textured("opacity", "a");
+        opacity.identifier = s("diffuseTex");
+        std.maps.push(opacity);
+    }
     apply_standard_frontend(&mut o, &std)
         .map_err(|e| format!("standard frontend: {}", e.message))?;
+    if mode == TextureMode::Boxed {
+        // Bob boxed map: world-space triplanar at
+        // 1/tscale (boxScale uniform), the
+        // boxProject form of hb_cli playcanvas.rt.
+        // opacityPS is included before diffusePS, so
+        // it declares the sampler + boxScale.
+        o.chunk_overrides.push((
+            s("opacityPS"),
+            s("uniform float material_opacity;\n\
+               uniform float material_alphaDitherScale;\n\
+               uniform sampler2D texture_diffuseMap;\n\
+               uniform float boxScale;\n\
+               vec4 boxSample() {\n\
+                 vec3 p = vPositionW * boxScale;\n\
+                 vec3 w = abs(normalize(vNormalW));\n\
+                 w = pow(w, vec3(4.0));\n\
+                 w /= (w.x + w.y + w.z);\n\
+                 vec4 x = texture2D(texture_diffuseMap, p.yz);\n\
+                 vec4 y = texture2D(texture_diffuseMap, p.xz);\n\
+                 vec4 z = texture2D(texture_diffuseMap, p.xy);\n\
+                 return x * w.x + y * w.y + z * w.z;\n\
+               }\n\
+               void getOpacity() {\n\
+                 dAlpha = material_opacity * boxSample().a;\n\
+               }\n"),
+        ));
+        o.chunk_overrides.push((
+            s("diffusePS"),
+            s("uniform vec3 material_diffuse;\n\
+               void getAlbedo() {\n\
+                 dAlbedo = material_diffuse.rgb * \
+                   decodeGamma(boxSample()).rgb;\n\
+               }\n"),
+        ));
+    }
     Ok(o)
 }
 
@@ -231,13 +372,15 @@ fn lower_stage(
     Ok((words, plan, lowered))
 }
 
-/// Assemble + lower + gate + link one alpha class.
+/// Assemble + lower + gate + link one variant
+/// (alpha class x texture mode).
 pub fn build_program(
     pkg: &GpuScenePackage,
     class: AlphaClass,
+    mode: TextureMode,
 ) -> Result<LitLinkPlan, String> {
-    let label = class.label();
-    let options = lit_options(pkg, class)?;
+    let label = format!("{}-{}", class.label(), mode.label());
+    let options = lit_options(pkg, class, mode)?;
     let program = assemble_lit_program(&options).map_err(|e| {
         format!(
             "PCFAST-FAIL class=assemble {} blocked={}: {}",
@@ -314,7 +457,7 @@ pub fn build_program(
 #[derive(Drop)]
 pub struct DrawUniforms<'a> {
     pub pkg: &'a GpuScenePackage,
-    pub material: &'a SceneMaterial,
+    pub material: &'a ResolvedMaterial,
     pub view_projection: Mat4,
     pub model: Mat4,
     /// Inverse-transpose upper 3x3, column-major.
@@ -363,9 +506,9 @@ fn member_values(
 ) -> Option<Vec<f32>> {
     let m = u.material;
     let env = &u.pkg.environment;
-    let roughness = m.roughness.unwrap_or(0.6) as f32;
-    let metallic = m.metallic.unwrap_or(0.0) as f32;
-    let diffuse = lin3(m.base_color);
+    let roughness = m.roughness;
+    let metallic = m.metallic;
+    let diffuse = m.diffuse_lin;
     let ambient = match env.background {
         Some(bg) => {
             let lin = lin3(bg);
@@ -405,27 +548,14 @@ fn member_values(
         "light_globalAmbient" => ambient.to_vec(),
         "material_ambient" => vec![1.0, 1.0, 1.0],
         "material_diffuse" => diffuse.to_vec(),
-        // Package emissive/emission pair (additive in
-        // gpu-scene/2): colour linearised like diffuse,
-        // strength resolved as in scene_consume --
-        // stated wins, emissive-only 1, emission-only
-        // glows in base colour, unstated exactly 0.
-        "material_emissive" => {
-            let glow = match (m.emissive, m.emission) {
-                (Some(c), _) => c,
-                (None, Some(_)) => m.base_color,
-                (None, None) => (0.0, 0.0, 0.0),
-            };
-            lin3(glow).to_vec()
+        // Emissive resolved upstream (package
+        // emissive/emission pair or GLB
+        // emissiveFactor, linear either way).
+        "material_emissive" => m.emissive_lin.to_vec(),
+        "material_emissiveIntensity" => {
+            vec![m.emissive_intensity]
         }
-        "material_emissiveIntensity" => vec![match (
-            m.emissive,
-            m.emission,
-        ) {
-            (_, Some(v)) => v as f32,
-            (Some(_), None) => 1.0,
-            (None, None) => 0.0,
-        }],
+        "boxScale" => vec![m.box_scale],
         "material_gloss" => vec![(1.0 - roughness).clamp(0.0, 1.0)],
         "material_metalness" => vec![metallic.clamp(0.0, 1.0)],
         "material_reflectivity" => vec![1.0],
@@ -435,8 +565,10 @@ fn member_values(
         }
         "material_anisotropyIntensity" => vec![0.0],
         "material_anisotropyRotation" => vec![1.0, 0.0],
-        "material_opacity" => vec![m.alpha as f32],
-        "material_alphaTest" => vec![m.alpha_cutoff as f32],
+        "material_opacity" => vec![m.opacity],
+        "material_alphaTest" => vec![m.alpha_test],
+        // Alpha-test chunk's loose uniform name.
+        "alpha_ref" => vec![m.alpha_test],
         // Blend variant declares the dither scale; the
         // package has no alphaDither face (upstream
         // default null = off), identity scale registered.
