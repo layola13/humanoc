@@ -1,23 +1,26 @@
 # PlayCanvas 全量清单台账（线7复算，playcanvas 分支）
 
-## 2027-01-01 复算（线6，tip `bc96b92`，本节取代下文旧基线计数）
+## 2027-01-01 复算（线8，tip `ed9e80a`，本节取代下文旧基线计数）
 
-快照：playcanvas 分支 HEAD `bc96b92`（21469bb 后
-20 提交：spirv uniform/mat/sampler/控制流/用户
-函数/Private 全局/math builtin 六轮 lowering +
-装配 lit 程序真 lowering + hb_gpu SPIR-V 门 +
-Shader.ready 真接线；examples #8 ink-outline/
-#9 auto-exposure/#10 lens-flare/#11
-custom-compose-shader 建例 + anti/taa/fog/
-local-lights 攻90；disk guard 两轮）。crate 文件/
-行按 HEAD 归档（git archive）实测，避开他线
-工作树 WIP（dof/hdr 两例未跟踪在建，不计数、
-不预支）；模块状态逐行点下文 55 行台账表；
-examples 逐目录点归档内 `examples/playcanvas_*`。
-selftest 数：graphics 375 / spirv 464 / hb_gpu
-824 为 bc96b92 提交实跑登记；其余 crate 树未变
+快照：playcanvas 分支 HEAD `ed9e80a`（bc96b92 后
+15 提交：examples #12 hdr/#13 depth-of-field
+建例 + fog/ink/local-lights/auto-exposure/
+custom-compose/hdr/dof/lens-flare 攻90 多轮；
+feature collections 合并入 lit（bcb286d）；
+lit pipeline link/draw 真接（a152a36））。
+crate 文件/行本轮工作树实测（树干净）；
+模块状态逐行点下文 55 行台账表；examples
+逐目录点 `examples/playcanvas_*` 共 13 例。
+selftest 数：graphics 391 / spirv 467
+（bcb286d 提交实跑登记）、hb_gpu 862
+（a152a36 提交实跑登记）；其余 crate 树未变
 （文件/行与前轮逐数相同），selftest 沿用前轮
-实跑数并标注，不冒充本轮重跑。
+实跑数并标注，不冒充本轮重跑。守卫本轮实跑：
+disk_guard verdict=ok（use=59% free=61.7GiB，
+未满不清理；tier1 0.2/tier2 470.5/tier3
+394.6 MiB 可再生登记）、disk_guard selftest
+ok、gpu_truth_guard 真仓 ok（preview_png=307、
+violations=0）、truth_guard selftest 6/6。
 
 模块状态不变：**55 = 语义抄入（子面）44（含
 执行 blocked 标注 2：framework/physics、
@@ -33,7 +36,7 @@ selftest）：
 | crate | 文件 / 行 | selftest |
 |---|---|---:|
 | hb_pc_core | 24 / 7329 | 115（前轮实跑，树未变） |
-| hb_pc_graphics | 67 / 37139 | 375（bc96b92 实跑，337→375） |
+| hb_pc_graphics | 67 / 37696 | 391（bcb286d 实跑，375→391） |
 | hb_pc_material | 10 / 5447 | 83（前轮实跑，树未变） |
 | hb_pc_renderer | 13 / 6816 | 81（前轮实跑，树未变） |
 | hb_pc_framework | 47 / 16019 | 1010（前轮实跑，树未变） |
@@ -41,11 +44,11 @@ selftest）：
 | hb_pc_post | 9 / 3652 | 113（前轮实跑，树未变） |
 | hb_pc_extras | 16 / 4853 | 162（前轮实跑，树未变） |
 | hb_pc_scene_ext | 16 / 6483 | 106（前轮实跑，树未变） |
-| hb_pc_spirv | 38 / 17693 | 464（bc96b92 实跑；213→464） |
+| hb_pc_spirv | 38 / 17787 | 467（bcb286d 实跑，464→467） |
 
-上游清点复跑（tools/pc_ledger.ml，只读文本）：
-src 1434 文件 / 283817 行 / export 2860 /
-class 959，与前轮逐数一致。**稀疏检出残余
+上游清点（tools/pc_ledger.ml，只读文本；
+前轮复跑、本轮未重跑）：src 1434 文件 /
+283817 行 / export 2860 / class 959。**稀疏检出残余
 本轮出清（清点面）**：参考仓
 `~/workspace/refs/playcanvas`（c76b6ff，
 2.26.0-beta.5）已扩 sparse-checkout 至
@@ -68,8 +71,7 @@ size+md5+license+used-by 清单入仓，资产本体
 playcanvas_*/gen.ml 的 size+md5 pin 与克隆
 交叉核对 27 checked / 0 bad / 1 external
 （car 的 CarConcept.glb 为 Khronos 源，非 PC
-资产；含 dof/hdr 未跟踪 WIP 的 pin，登记不
-计数）。2D UI 资产（fonts/sprites/ui）与音频
+资产；dof/hdr 现已建例入仓，pin 口径不变）。2D UI 资产（fonts/sprites/ui）与音频
 已克隆登记、不建 UI/不播放；wasm（ammo/
 draco 等 18 文件）已克隆但不执行，bob 拒
 Draco 口径不变。克隆 ≠ 解码/执行：Draco/
@@ -123,39 +125,59 @@ loud 拒，context loss 丢弃+restore 重编；
 compile_lit_program 返回已编译 Shader
 （lit default + caller frontend VS580/FS3031
 pinned）。BLOCKED_ITEMS 仍 10 项（shader 项
-重定界为子集外/WGSL）。残余：standard
-frontend 装配、clustered+shadow feature
-collection 合并、grab chunk 闭包、lit
-pipeline link+draw、WGSL 前端、无 spirv-val
+重定界为子集外/WGSL）。**feature collections
+合并入 lit（bcb286d）**：shadow/directional/
+local/directional-pcss/area-light（app-base
+default installFeatures 集、post-order）经
+merge_under 并入 scene collection，particle/
+gsplat 仍 loud 未合并；lightBufferDefinesPS
+逐字节生成安装双语；clustered/shadow/area
+装配自真 body、GLSL 闭包 missing 0；census
+clustered VS847 降、FS 停 TEXTURE_ACCEPT，
+shadow VS580/FS650 整降。**lit pipeline
+link/draw 真接（a152a36）**：5 gated pairs
+（default/dirlight/env-omni/morph-inst/
+shadow）program-linked + drawn 854x480
+SwiftShader（CPU 软件 Vulkan，非真 GPU）
+readback 解析中心全覆盖；census 重基 FS
+2928/4748/6775 words、13 stages 26830w；
+hb_gpu selftest 862、hb_cli selftest ok
+spirv 467。残余：standard frontend 装配、
+device-grab/struct/push-constant/shadow+3D
+sampler 面、WGSL 前端、无 spirv-val
 （结构校验 + SwiftShader 仅有）、SPIR-V>1.0
 被 Vulkan 1.0 pin 挡。executed/validated
-恒 false，bob traced 唯一验收。
+恒 false，bob traced 唯一验收，GPU 帧不进
+preview/台账。
 
-examples：归档内已建 **11/20**（welcome/car/
+examples：已建 **13/20**（welcome/car/
 shafts/anti-aliasing/taa/volumetric-fog/
 volumetric-fog-local-lights/ink-outline/
 auto-exposure/lens-flare/custom-compose-
-shader），未建 9/20（ambient-occlusion Draco
-拒载、depth-of-field/hdr 他线 WIP 未跟踪、
-dynamic-sky/post-processing/catapult/
-ocean-assault/splash-one/villa-sales）。
+shader/hdr/depth-of-field），未建 7/20
+（ambient-occlusion Draco 拒载、dynamic-sky/
+post-processing/catapult/ocean-assault/
+splash-one/villa-sales）。
 分数（bob traced 对照上游 thumbnail，±5
-目检不硬报）：welcome 90 恰线、car 91、
-shafts 91±5、anti-aliasing 90 恰线、taa 90
-恰线、volumetric-fog 88±5、local-lights
-86±5、ink-outline 86±5、auto-exposure
-80±5、lens-flare 83±5、custom-compose-
-shader 85±5。恰线/低于 90 均不硬报达标；
-150 帧 verify 交 Action。
+目检不硬报，与 SIMILARITY.md 逐行对齐）：
+welcome 90 恰线±5、car 91、shafts 91±5、
+anti-aliasing/taa/volumetric-fog/local-
+lights/ink-outline/auto-exposure/lens-flare/
+custom-compose-shader/hdr 均 90 恰线±5、
+depth-of-field 88±5 低于 90 如实。恰 90 共
+10 例 ±5 不硬报达标/不硬报 >90；150 帧
+verify 交 Action。
 
 blocked 总表状态更新（下文总表同口径）：
 shader 编译——子集 lowering + 装配 lit 整降
-+ Shader.ready 子集接线已落，子集外/WGSL/
-standard frontend/clustered/shadow/grab
-仍 blocked，executed 恒 false，不出清；
++ Shader.ready 子集接线 + feature
+collections 合并 + lit link/draw（5 pairs
+SwiftShader）已落，子集外/WGSL/standard
+frontend/device-grab/struct 仍 blocked，
+executed 恒 false，不出清；
 GPU 执行——hb_pc_graphics Null 后端
 BLOCKED_ITEMS 10 项不变，hb_gpu SPIR-V 门
-已消费 lowered lit stage（create+draw
+已消费 lowered lit stage（link+draw
 readback），graphics 面 draw/上传/present
 仍未接；资产——全量克隆+清单+verify 已落
 （清点/缓存面出清），Draco/WebP/meshopt
@@ -165,8 +187,10 @@ CameraControls/PlanarRenderer 等脚本执行
 仍 blocked/未抄）；Ammo/GPU 粒子/gsplat/
 exporters/post·lightmapper·picker GPU/
 DOM·XR·WebAudio·UI·net 9 模块——不变；
-examples 未建 9/20——逐例建例 + bob traced
-对照 ≥90。bob traced 唯一验收，fast/
+examples 未建 7/20、已建 depth-of-field
+88±5 未达 90、恰 90 十例 ±5 不硬报——逐例
+建例/攻坚 + bob traced 对照。bob traced
+唯一验收，fast/
 fastpl/GPU 帧永不进 preview/台账/相似度。
 
 ---

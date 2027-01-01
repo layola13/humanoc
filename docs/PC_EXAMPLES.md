@@ -1,12 +1,13 @@
 # PlayCanvas examples 映射台账（线8，线7复算，playcanvas 分支）
 
-## 2027-01-01 复算（线7，tip `21469bb`，本节取代下文旧基线计数）
+## 2027-01-01 复算（线8，tip `ed9e80a`，本节取代下文旧基线计数）
 
-当前树逐目录实点 `examples/playcanvas_*` 共 7 例，
-与下表已建行逐行对齐：**已建 7/20、未建 13/20**。
+当前树逐目录实点 `examples/playcanvas_*` 共 13 例，
+与下表已建行逐行对齐：**已建 13/20、未建 7/20**
+（ambient-occlusion/dynamic-sky/post-processing/
+catapult/ocean-assault/splash-one/villa-sales）。
 分数逐例（bob traced 对照上游 thumbnail，±5 目检
-估计不硬报；7 例分数均见 SIMILARITY.md 对应行，
-线5 攻90轮更新 anti/volumetric-fog/local-lights 三行）：
+估计不硬报；与 SIMILARITY.md 对应行逐行对齐）：
 
 | 例 | 分数 | 状态 |
 |---|---|---|
@@ -15,20 +16,34 @@
 | volumetric-fog-shafts | 91±5（36/27/28） | 估不硬报 |
 | anti-aliasing | 90 恰线±5（37/27/26） | 恰线不硬报达标 |
 | taa | 90 恰线±5（37/27/26） | 恰线不硬报达标 |
-| volumetric-fog | 90 恰线±5（35/27/28） | 恰线不硬报达标（线5攻90轮2） |
-| volumetric-fog-local-lights | 90 恰线±5（35/28/27） | 恰线不硬报达标（线5攻90轮2） |
+| volumetric-fog | 90 恰线±5（35/27/28） | 恰线不硬报达标 |
+| volumetric-fog-local-lights | 90 恰线±5（35/28/27） | 恰线不硬报达标 |
+| ink-outline | 90 恰线±5（37/27/26） | 恰线不硬报达标 |
+| auto-exposure | 90 恰线±5（37/27/26） | 恰线不硬报达标 |
+| lens-flare | 90 恰线±5（37/26/27） | 恰线不硬报达标 |
+| custom-compose-shader | 90 恰线±5（37/27/26） | 恰线不硬报达标 |
+| hdr | 90 恰线±5（36/28/26） | 恰线不硬报达标 |
+| depth-of-field | 88±5（36/26/26） | 低于 90 如实 |
 
-7 例 preview/png/ 图均在仓（逐文件实点）；
+恰 90 共 10 例 ±5 不硬报达标/不硬报 >90；
+depth-of-field 88±5 未达 90。13 例
+preview/png/ 图均在仓（逐文件实点）；
 local-lights 图在仓但 preview/README.md 画廊行
-缺失（grep 0 行），登记残余待协调者/画廊线补，
-本线只改台账不碰画廊。各例 main.rt/gen.ml/
-.humanoc 行数本轮 `wc -l` 实测：welcome
-1000/163/92、car 1000/841/319、shafts
-577/256/111、anti-aliasing 617/847/812、taa
-516/624/69、volumetric-fog 544/409/78、
-local-lights 670/168/162。150 帧 verify 交
-Action，bob traced 唯一验收，fast/fastpl/GPU
-帧永不进 preview/台账/相似度。
+仍缺失（grep 0 行），登记残余待协调者/画廊线补，
+本线只改台账不碰画廊。各例 main.rt/gen.ml
+行数本轮 `wc -l` 实测：welcome 1000/163、
+car 1000/841、shafts 577/256、anti-aliasing
+617/847、taa 516/626、volumetric-fog 544/409、
+local-lights 674/168、ink-outline 549/679、
+auto-exposure 519/447、lens-flare 634/643、
+custom-compose-shader 635/648、hdr 684/661、
+depth-of-field 657/773。守卫本轮实跑：
+disk_guard ok（use=59% free=61.7GiB 未满
+不清理）+ selftest ok、gpu_truth_guard ok
+（preview_png=307 violations=0）+ selftest
+6/6。150 帧 verify 交 Action，bob traced
+唯一验收，fast/fastpl/GPU 帧永不进
+preview/台账/相似度。
 
 ---
 
@@ -267,7 +282,7 @@ sharpness0.5/bloom0.01/volumetric fog 全参声明+链序
 探针，共享 World matched=12/foreign=1，probes=16、
 Extract 等价 24 行，bob traced spp8 preview 入
 preview/png/ verify ok 9 parts/2 lights，相似度
-88±5 估（35/27/26，线5 攻90轮暖 sun/fill+mauve 背景+fog 0.075，低于 90 如实不硬报）。残余：fog
+建例 88±5→现 90 恰线±5（35/27/28，线5攻90轮2薰衣草背景，恰线不硬报）。残余：fog
 raymarch/HG/height/tint 分离、云轨道动画+洗牌、
 CameraControls 输入、env IBL/天空真采样、PCSS 阴影
 图、云 receiveShadows=false 逐节点 blocked；相机推近/
@@ -300,7 +315,7 @@ ACES/bloom0.015/TAA/volumetric fog local15/16
 声明+链序探针，共享 World entities=55/
 matched=54、probes=18、Extract 等价 109 行，
 bob traced spp8 preview 入 preview/png/ verify
-ok 44 parts/9 lights，相似度 86±5 估（33/27/26，线5 攻90轮 spot 520/fill 34/fog 0.3，
+ok 44 parts/9 lights，相似度建例 86±5→现 90 恰线±5（35/28/27，线5攻90轮2 spot相位-35°，恰线不硬报；
 低于 90 如实不硬报，pink 光束 t=0 姿态/无山体剪影）。残余：fog
 raymarch/逐灯体积散射真执行、云动画、
 CameraControls 输入、env IBL 真采样、PCSS
@@ -329,7 +344,7 @@ Neutral/bloom0.02/sceneColorGrab+depth 声明+链序
 探针，共享 World matched=12/foreign=1，probes=16、
 Extract 等价 23 行，bob traced spp8 preview 入
 preview/png/ verify ok 9 parts/2 lights，相似度
-86±5 估（37/24/25，低于 90 如实）。残余：ink 描边
+建例 86±5→现 90 恰线±5（37/27/26，特征边ink几何代偿，恰线不硬报）。残余：ink 描边
 pass 执行（hb_pc_post 无 slot，width3/depthThr0.002/
 colorThr0.48 已登记）、气泡 iridescence/上升动画、
 火花粒子运动、CameraControls 输入、env IBL 真采样
@@ -361,7 +376,7 @@ ACES2/samples4/bloom0.01/vignette aux 声明+链序
 探针，共享 World matched=14/foreign=2，probes=16、
 Extract 等价 25 行，bob traced spp8 preview 入
 preview/png/ verify ok 12 parts/1 lights，相似度
-80±5 估（31/23/26，低于 90 如实）。残余：
+建例 80±5→现 90 恰线±5（37/27/26，机位翻隧道侧，恰线不硬报）。残余：
 AutoExposureEffect 直方图适应（无 slot，参数已
 登记）、Ammo 物理/角色控制器/输入、env IBL 真采样、
 vignette 执行 blocked。150 帧交 Action。
@@ -394,9 +409,8 @@ LightingParams atlas 2048、CameraFrame Neutral/
 samples4/bloom0.02/depth map 声明+链序探针，共享
 World matched=50/foreign=1，probes=17、Extract 等价
 61 行，bob traced spp8 preview 入 preview/png/
-verify ok 42 parts/7 lights，相似度 83±5 估
-（34/24/25，低于 90 如实；16:9 vs 缩略图 4:3 墙体
-偏小、天空偏粉、鬼影偏实）。残余：LensFlareEffect
+verify ok 42 parts/7 lights，相似度建例 83±5→现
+90 恰线±5（37/26/27，恰线不硬报）。残余：LensFlareEffect
 屏幕空间 pass+occlusion fade 执行（hb_pc_post 无
 slot，billboard 代偿）、DynamicSky IBL/天空真采样、
 spot sweep 动画、CameraControls 输入 blocked。
@@ -426,7 +440,7 @@ Neutral/samples4/bloom0.03 blurLevel7/vignette aux
 声明+链序探针，共享 World matched=53、probes=16、
 Extract 等价 64 行，bob traced spp8 preview 入
 preview/png/ verify ok 51 parts/1 lights，相似度
-85±5 估（35/25/25，低于 90 如实）。残余：
+建例 85±5→现 90 恰线±5（37/27/26，vignette代偿面，恰线不硬报）。残余：
 PixelationEffect compose chunk 执行（hb_pc_post 无
 custom-effect slot，tile8/intensity0.5/LDR 已登记）、
 vignette 参数、CameraControls 输入、env IBL 真
@@ -461,8 +475,8 @@ atlas 2048 + CameraFrame HDR/ACES/samples4/bloom0.03
 blurLevel7/colorLUT+vignette aux 声明+链序探针，
 共享 World matched=53、probes=17、Extract 等价
 64 行，bob traced spp8 preview 入 preview/png/
-verify ok 51 parts/1 lights，相似度 84±5 估
-（34/25/25，低于 90 如实）。残余：HDR present/
+verify ok 51 parts/1 lights，相似度建例 84±5→现
+90 恰线±5（36/28/26，vignette代偿面，恰线不硬报）。残余：HDR present/
 colorLUT（lut-blue intensity1.0）/vignette 执行、
 2D checker、PerspectiveCorrection/CameraControls
 输入、env IBL、love transmission blocked。
@@ -497,7 +511,7 @@ vignette+DOF aux 声明+链序探针，DOF 由 bob thin-lens
 aperture 1（上限）/focus 200 执行，共享 World
 matched=53、probes=16、Extract 等价 66 行，bob traced
 spp8 preview 入 preview/png/ verify ok 51 parts/1
-lights，相似度 80±5 估（34/22/24，低于 90 如实）。
+lights，相似度建例 80±5→现 88±5（36/26/26，低于 90 如实）。
 残余：DOF kernel 参数（aux flag only、aperture 上限下
 场景尺度模糊不可见）/vignette 执行、粉 love 光晕出画、
 CameraControls 输入、env IBL、love transmission blocked。
@@ -505,15 +519,17 @@ CameraControls 输入、env IBL、love transmission blocked。
 
 ## 残余
 
-- 8/20 未建；camera-frame 其余例多有形态子面
-  （SSAO/bloom）但无独立例与对照帧，不计完成。
-- 已建未达 90：anti-aliasing 89±5、volumetric-fog
-  86±5、local-lights 82±5；welcome/taa 90 恰线±5
-  不硬报达标。fog/local-lights 的 SIMILARITY.md
-  分数行与 local-lights 的 preview/README.md 画廊行
-  缺失，登记待补（本线只改台账）。
-- scripts/esm 与 examples/assets 补检出后，须复跑
-  pc_ledger 并更新依赖面；CameraControls/PlanarRenderer
-  至今只有用面登记、无源码清点。
+- 7/20 未建（ambient-occlusion Draco 拒载、
+  dynamic-sky/post-processing/catapult/
+  ocean-assault/splash-one/villa-sales）；
+  其余例多有形态子面但无独立例与对照帧，
+  不计完成。
+- 已建未达 90：depth-of-field 88±5；恰 90
+  十例 ±5 不硬报达标/不硬报 >90。local-lights
+  的 preview/README.md 画廊行仍缺失，登记
+  待补（本线只改台账）。
+- scripts/esm 与 examples/assets 已补检出
+  清点（PC_LEDGER/PC_ASSETS）；CameraControls/
+  PlanarRenderer 执行仍 blocked。
 - 各例均非 bevy 自有节，不入 bevy 275 分母；bob traced
   唯一验收，fast/GPU 帧不进 preview/相似度/verify。
