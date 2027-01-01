@@ -1,0 +1,251 @@
+// Synthetic bloom probe (line6, split from
+// gpu_bloom for the 1000-line rule): scene-linear
+// HDR disc/block/firefly scene, GPU pyramid vs
+// CPU reference, Karis peak quantification.
+// Additive composite (scene-linear form);
+// ScreenDisplay is exercised by the welcome/
+// gbuffer chains + factorial control cell.
+
+use crate::gpu_bloom::{
+    bloom_cpu, bloom_cpu_variant, run_bloom,
+};
+use crate::gpu_pass::{
+    rgba16f_bytes, GpuOutcome, PostGpu, FORMAT_RGBA16F,
+};
+use crate::gpu_scene::{rgba_of, Checks};
+use crate::image::{luminance, mean_abs_error, Image};
+use crate::params::{
+    bloom_dc_gain, BloomComposite, PostResult,
+};
+
+fn post<T>(r: PostResult<T>) -> Result<T, GpuOutcome> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(e) => Err(GpuOutcome::Err(String::from(e.msg))),
+    }
+}
+
+/// Synthetic bloom check: white disc + orange block
+/// + one HDR firefly texel (lum 8) on dark ground,
+/// GPU mip pyramid vs bloom_cpu reference on
+/// identical params; halo must be visible outside
+/// the disc, the firefly must not blow out its
+/// neighbourhood (Karis), and intensity 0 must be
+/// exact identity (negative probe).
+pub fn run_bloom_synth(
+    gpu: &mut PostGpu,
+    words: &[u32],
+    out_dir: &str,
+    checks: &mut Checks,
+    report: &mut String,
+) -> Result<(), GpuOutcome> {
+    let (w, h) = (160u32, 90u32);
+    let mut img = post(Image::filled(
+        w, h, [0.04, 0.04, 0.05]))?;
+    let mut y = 0u32;
+    while y < h {
+        let mut x = 0u32;
+        while x < w {
+            let dx = x as f64 - 52.0;
+            let dy = y as f64 - 45.0;
+            if dx * dx + dy * dy < 144.0 {
+                img.set(x, y, [1.0, 1.0, 1.0]);
+            }
+            if x >= 108 && x < 132 && y >= 33 && y < 57 {
+                img.set(x, y, [1.0, 0.45, 0.08]);
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    img.set(146, 14, [8.0, 8.0, 8.0]);
+    let (thr, knee, inten, scat, levels) =
+        (0.55, 0.30, 0.45, 0.70, 6u32);
+    // Synthetic scene is scene-linear HDR (firefly
+    // lum 8): Additive composite is the correct
+    // form here; ScreenDisplay is for the
+    // display-referred welcome/gbuffer chains.
+    let cpu = post(bloom_cpu(
+        &img, thr, knee, inten, scat, levels,
+        BloomComposite::Additive))?;
+    let base_img = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&rgba_of(&img, 1.0))[..],
+        "bloom synthetic base")?;
+    let out = run_bloom(
+        gpu, words, &base_img, &img,
+        thr, knee, inten, scat, levels,
+        BloomComposite::Additive, checks)?;
+    let gpu_mae = post(mean_abs_error(&out.image, &cpu))?;
+    let mut gpu_max = 0.0f64;
+    let mut i = 0usize;
+    while i < out.image.pixels.len() {
+        let mut k = 0usize;
+        while k < 3 {
+            let d = (out.image.pixels[i][k]
+                - cpu.pixels[i][k]).abs();
+            if d > gpu_max {
+                gpu_max = d;
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    // Halo probe: 18px right of disc centre (disc
+    // radius 12), dark ground in the input.
+    let halo = crate::image::luminance(
+        out.image.get(70, 45))
+        - crate::image::luminance(img.get(70, 45));
+    let far = crate::image::luminance(
+        out.image.get(6, 6))
+        - crate::image::luminance(img.get(6, 6));
+    // Firefly neighbourhood (4px away) stays bounded.
+    let firefly_nb = crate::image::luminance(
+        out.image.get(142, 14));
+    // Negative probe: intensity 0 = identity.
+    let ident = run_bloom(
+        gpu, words, &base_img, &img,
+        thr, knee, 0.0, scat, levels,
+        BloomComposite::Additive, checks)?;
+    gpu.destroy_image(&base_img);
+    report.push_str(&format!(
+        "bloom {}x{} gpu-vs-cpu mae={:.6} max={:.6} \
+         levels_used={} bright_px={} halo_px={} \
+         strong_px={} mean_delta={:.6} \
+         max_delta={:.4} halo@18px={:.4} far={:.4} \
+         firefly_nb={:.4} ident_mean_delta={:.6}\n",
+        w, h, gpu_mae, gpu_max, out.levels_used,
+        out.bright_px, out.halo_px, out.strong_px,
+        out.mean_delta_lum, out.max_delta_lum,
+        halo, far, firefly_nb,
+        ident.mean_delta_lum));
+    checks.check(
+        gpu_mae < 0.005,
+        "bloom gpu-vs-cpu MAE < 0.005");
+    checks.check(
+        gpu_max < 0.03,
+        "bloom gpu-vs-cpu max err < 0.03");
+    checks.check(
+        halo > 0.02 && far < halo * 0.25,
+        "bloom synthetic halo visible, far field quiet");
+    checks.check(
+        firefly_nb < 0.6,
+        "bloom karis firefly neighbourhood bounded");
+    // Identity up to the RGBA16F base roundtrip
+    // (half-float ulp at the lum-8 firefly ~0.008).
+    checks.check(
+        ident.mean_delta_lum.abs() < 2.0e-5
+            && ident.max_delta_lum < 0.01,
+        "bloom intensity 0 identity (16F roundtrip)");
+    // ---- Bright-core / firefly peak probe ----
+    // There is no hard firefly cap in this pyramid;
+    // Karis group weighting is the only peak
+    // suppression, and it is a soft cap: retention
+    // (peak delta / (dc_gain * peak lum)) must fall
+    // as the single-texel peak grows, while a broad
+    // uniform core (disc centre) keeps most of the
+    // DC gain. Quantified GPU (Karis, as shipped)
+    // vs CPU Karis/no-Karis on identical scenes so
+    // the Karis share is separated from mip
+    // dilution + tent spread, which suppress a lone
+    // texel even with Karis off.
+    let dc = bloom_dc_gain(inten, scat, out.levels_used);
+    let disc_core_delta = luminance(out.image.get(52, 45))
+        - luminance(img.get(52, 45));
+    let mut peak_gpu = [0.0f64; 2];
+    let mut peak_cpu_karis = [0.0f64; 2];
+    let mut peak_cpu_plain = [0.0f64; 2];
+    let mut peak_nb_gpu = [0.0f64; 2];
+    let peak_lums = [1.0f64, 8.0f64];
+    let mut pi = 0usize;
+    while pi < 2 {
+        let peak = peak_lums[pi];
+        let mut scene = post(Image::filled(
+            w, h, [0.04, 0.04, 0.05]))?;
+        scene.set(80, 45, [peak, peak, peak]);
+        let cpu_k = post(bloom_cpu_variant(
+            &scene, thr, knee, inten, scat, levels,
+            true, BloomComposite::Additive))?;
+        let cpu_p = post(bloom_cpu_variant(
+            &scene, thr, knee, inten, scat, levels,
+            false, BloomComposite::Additive))?;
+        peak_cpu_karis[pi] = luminance(cpu_k.get(80, 45))
+            - luminance(scene.get(80, 45));
+        peak_cpu_plain[pi] = luminance(cpu_p.get(80, 45))
+            - luminance(scene.get(80, 45));
+        let scene_img = gpu.upload_image(
+            FORMAT_RGBA16F, w, h,
+            &rgba16f_bytes(&rgba_of(&scene, 1.0))[..],
+            "bloom peak probe base")?;
+        let pout = run_bloom(
+            gpu, words, &scene_img, &scene,
+            thr, knee, inten, scat, levels,
+            BloomComposite::Additive, checks)?;
+        gpu.destroy_image(&scene_img);
+        peak_gpu[pi] = luminance(pout.image.get(80, 45))
+            - luminance(scene.get(80, 45));
+        peak_nb_gpu[pi] = luminance(pout.image.get(84, 45))
+            - luminance(scene.get(84, 45));
+        if pi == 1 {
+            let ppm_peak = post(pout.image.write_ppm(
+                format!(
+                    "{}/eevee-post-gpu-bloom-peak8.ppm",
+                    out_dir).as_str()));
+            ppm_peak?;
+        }
+        pi += 1;
+    }
+    let retention = |delta: f64, peak: f64| -> f64 {
+        delta / (dc * peak)
+    };
+    report.push_str(&format!(
+        "bloom-core dc_gain={:.4} disc_core_delta={:.4} \
+         disc_retention={:.4} core_px={} \
+         core_mean_delta={:.4} peak_retention={:.4} \
+         single1 gpu_delta={:.4} retention={:.4} \
+         cpu_karis={:.4} cpu_no_karis={:.4} nb4={:.4} \
+         single8 gpu_delta={:.4} retention={:.4} \
+         cpu_karis={:.4} cpu_no_karis={:.4} nb4={:.4} \
+         karis_suppression8={:.4} (no hard firefly \
+         cap; Karis soft cap only)\n",
+        dc, disc_core_delta, retention(disc_core_delta, 1.0),
+        out.core_px, out.core_mean_delta_lum,
+        out.peak_retention,
+        peak_gpu[0], retention(peak_gpu[0], 1.0),
+        peak_cpu_karis[0], peak_cpu_plain[0],
+        peak_nb_gpu[0],
+        peak_gpu[1], retention(peak_gpu[1], 8.0),
+        peak_cpu_karis[1], peak_cpu_plain[1],
+        peak_nb_gpu[1],
+        if peak_cpu_plain[1] > 0.0 {
+            1.0 - peak_cpu_karis[1] / peak_cpu_plain[1]
+        } else {
+            0.0
+        }));
+    checks.check(
+        (peak_gpu[0] - peak_cpu_karis[0]).abs() < 0.01
+            && (peak_gpu[1] - peak_cpu_karis[1]).abs()
+                < 0.03,
+        "bloom single-peak gpu-vs-cpu karis mirror");
+    checks.check(
+        retention(peak_gpu[1], 8.0)
+            < retention(peak_gpu[0], 1.0)
+            && peak_cpu_karis[1] < peak_cpu_plain[1],
+        "bloom karis soft-cap: HDR peak retention \
+         below LDR peak, karis removes peak delta");
+    checks.check(
+        retention(disc_core_delta, 1.0) > 0.5
+            && retention(disc_core_delta, 1.0)
+                > retention(peak_gpu[0], 1.0) * 3.0,
+        "bloom broad core keeps DC gain, lone texel \
+         diluted (core != firefly)");
+    let ppm = |im: &Image, name: &str|
+        -> Result<(), GpuOutcome> {
+        post(im.write_ppm(
+            format!("{}/{}", out_dir, name).as_str()))
+    };
+    ppm(&img, "eevee-post-gpu-bloom-input.ppm")?;
+    ppm(&out.image, "eevee-post-gpu-bloom-output.ppm")?;
+    ppm(&cpu, "eevee-post-gpu-bloom-cpu.ppm")?;
+    Ok(())
+}

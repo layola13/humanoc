@@ -399,6 +399,72 @@ build/。残余 BLOCKED：renderer velocity prepass
 flatten/dilate 形态、shutter-step 场景重渲染、
 prev/next 双向量与 panoramic wrap 执行面。
 
+## film ratio double-count 真修 + AgX 真执行（2027-01-01）
+
+根因分解（welcome，additive 旧形）：traced mean_lum
+0.1164，bloom mean_delta 0.015475 = +13.3%，其中
+core 像素（lum≥0.70，14655px）core_mean_delta
+0.3448 贡献 0.0123/0.0155 ≈ 80%——底图已是
+display-referred（bob 已 tonemap、已含辉光），
+additive 合成在已近白的核上重复加光，film ratio
+1.1258、MAE 0.018530/23.23dB。降 intensity 是
+被 factorial 否定的杠杆（core/halo 同降、回
+bloom=0 形），不走。
+
+真修：合成按 color provenance 分形
+（`params::BloomComposite`）。scene-linear HDR
+用 Additive（+ 下游 AgX 收肩，Blender 序）；
+display-referred LDR 用 ScreenDisplay：
+`out = base + glow*(1-clamp(base,0,1))` 逐通道
+（screen blend 形），白核不再创能、暗部 halo
+全保留。金字塔/threshold 0.62/knee 0.08/
+intensity 0.21/scatter 0.55/levels 6 全不变；
+glow 场单独 pass 量化并按旧 additive 数设门
+（防修没），合成 delta 与 film ratio 按新实测
+设门。additive-on-display 与 AgX-on-display 在
+validate loud BLOCKED（负向探针进 checks），
+chain 参数显式声明 `color_display_referred`。
+
+实测（SwiftShader 软件 Vulkan，854×480，101/101
+checks、134 draws；CPU selftest 171→176）：
+
+```
+welcome bloom glow_mean=0.015476 glow_max=0.3995 glow_core=0.3448 retention=0.9310 (unchanged)
+welcome bloom composited mean_delta=0.002938 max=0.0900 halo=23989 strong=5218 core_mean=0.0351
+welcome film-final mae=0.007501 psnr=31.59dB ratio=1.0180 (additive 0.018530/23.23dB/1.1258)
+gbuffer bloom glow_mean=0.013277 glow_core=0.3395 composited mean_delta=0.002475 halo=20023
+gbuffer film-final mae=0.012209 psnr=29.62dB ratio=0.9311 (additive 0.020342/23.74dB/1.0239)
+factorial additive-ctl mean=0.015476 halo=26521 core=0.3448 noncore=0.003147
+factorial shipped(screen) mean=0.002938 halo=23993 core=0.0351 noncore=0.001685
+```
+
+判读：mean delta 去 81%、core 过剩去 90%，halo
+足迹保留 90%（23993/26521）、noncore wash 保留
+54%——bloom 没修没，去的是不可见的白核过剩。
+film ratio 门 [0.75,1.15]→welcome [0.90,1.06]、
+gbuffer [0.85,1.06]（gbuffer ratio 0.9311 的
+下偏来自 8bit depth GTAO 误遮挡，登记残余）；
+残余 welcome +1.8% = halo wash + motion 探针
+代价。证据 PPM 同前只进 build/。
+
+AgX 真执行（`view_transform.rt` CPU +
+`gpu_shaders` VIEW fragment + `gpu_view` 合成
+探针，chain film resolve 后可选 pass，scene-
+linear 才允许）：inset 矩阵→log2 窗口
+[-12.47393,4.026069]EV→sigmoid 多项式→outset
+（公开 AgX 常量、自有代码，GPL/OCIO 一行不抄）。
+合成 HDR 160×90（中性 ramp 0..16 + 饱和
+R8/G4/B2/橙块）GPU-vs-CPU MAE 0.000081、
+max 0.000230；ramp_out 0→0、0.18→0.4968、
+1→0.7870、8→0.9707、16→0.9979（单调、有界、
+肩压缩）；红 8→(1.0000,0.5918,0.5918) 高光
+去饱和不剪纯红；+1EV 中灰 0.4967→0.6211。
+负向探针：AgX/additive-on-display BLOCKED、
+NaN/Inf loud。残余：无 scene-linear HDR welcome
+输入（bob/deferred 无 HDR 出口），AgX 链内
+pass 已接但 welcome 不启用（启用即 BLOCKED，
+如实）；Filmic 形未做、temporal bloom 未做。
+
 ## Blocked（未假装完成）
 
 - chain 集成 GPU pass（上游形态）全部：DOF tile/
@@ -432,3 +498,8 @@ prev/next 双向量与 panoramic wrap 执行面。
   时刻姿态未记录（恒等姿态 + IoU 守卫）、HDR scatter
   在 LDR traced 帧源=0 关断。真 GPU 帧率未验
   （SwiftShader 软件 Vulkan）。
+- view transform：AgX 已真执行（上节），但
+  scene-linear HDR 帧输入未有（bob/deferred 无
+  HDR 出口），welcome 链 AgX 启用即 loud
+  BLOCKED；Filmic 形、look/OCIO 配置面、
+  temporal bloom 未做。

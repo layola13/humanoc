@@ -1,0 +1,229 @@
+// AgX view-transform GPU probe (line6): synthetic
+// scene-linear HDR frame (neutral ramp 0..16 EV
+// steps + saturated red/green/blue HDR blocks +
+// black) through VIEW_FRAGMENT_GLSL on
+// SwiftShader, read back vs view_transform::
+// agx_image CPU reference. Quantifies the AgX
+// shoulder (monotone, bounded <1, shrinking
+// increments), highlight desaturation (inset/
+// outset: saturated red HDR gains g/b instead of
+// clipping to pure red), exposure shift, and the
+// provenance negative probes (AgX on display-
+// referred BLOCKED, additive bloom on display-
+// referred BLOCKED, non-finite loud). This is
+// the scene-linear half of the double-count fix:
+// HDR + additive bloom + AgX is the correct
+// order; the welcome LDR chain must not use it.
+// Frames build/ only; bob traced sole acceptance.
+
+use crate::gpu_pass::{
+    rgba16f_bytes, GpuOutcome, PostGpu, FORMAT_RGBA16F,
+};
+use crate::gpu_scene::{image_of_gpu, rgba_of, Checks};
+use crate::image::{luminance, mean_abs_error, Image};
+use crate::params::{
+    validate_bloom_composite, BloomComposite, PostResult,
+};
+use crate::view_transform::{
+    agx_image, agx_rgb, validate_view_transform,
+    ViewTransform,
+};
+
+fn post<T>(r: PostResult<T>) -> Result<T, GpuOutcome> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(e) => Err(GpuOutcome::Err(String::from(e.msg))),
+    }
+}
+
+/// Neutral HDR ramp values (scene-linear), one
+/// column band each in the synthetic frame.
+const RAMP: [f64; 10] = [
+    0.0, 0.01, 0.05, 0.18, 0.5, 1.0, 2.0, 4.0, 8.0,
+    16.0,
+];
+
+pub fn run_view_synth(
+    gpu: &mut PostGpu,
+    words: &[u32],
+    out_dir: &str,
+    checks: &mut Checks,
+    report: &mut String,
+) -> Result<(), GpuOutcome> {
+    // Provenance negative probes first (loud, no
+    // silent double-tonemap / double-count).
+    checks.check(
+        validate_view_transform(
+            ViewTransform::AgX, true, 0.0).is_err(),
+        "AgX on display-referred loud BLOCKED");
+    checks.check(
+        validate_view_transform(
+            ViewTransform::AgX, false, 0.0).is_ok()
+            && validate_view_transform(
+                ViewTransform::None, true, 0.0).is_ok(),
+        "AgX scene-linear / None display validate ok");
+    checks.check(
+        validate_bloom_composite(
+            BloomComposite::Additive, true).is_err()
+            && validate_bloom_composite(
+                BloomComposite::ScreenDisplay, true)
+                .is_ok()
+            && validate_bloom_composite(
+                BloomComposite::Additive, false)
+                .is_ok(),
+        "additive bloom on display-referred BLOCKED, \
+         screen/scene-linear ok");
+    checks.check(
+        agx_rgb([f64::NAN, 0.0, 0.0], 0.0).is_err()
+            && agx_rgb([1.0, 1.0, 1.0], f64::INFINITY)
+                .is_err(),
+        "agx non-finite input/exposure loud");
+
+    // Synthetic HDR frame 160x90: top half neutral
+    // ramp bands, bottom half saturated HDR blocks
+    // (red 8, green 4, blue 2, orange 6/2/0.2).
+    let (w, h) = (160u32, 90u32);
+    let mut img = post(Image::filled(w, h, [0.0; 3]))?;
+    let mut y = 0u32;
+    while y < h {
+        let mut x = 0u32;
+        while x < w {
+            let c = if y < 45 {
+                let v = RAMP[(x / 16) as usize];
+                [v, v, v]
+            } else if x < 40 {
+                [8.0, 0.0, 0.0]
+            } else if x < 80 {
+                [0.0, 4.0, 0.0]
+            } else if x < 120 {
+                [0.0, 0.0, 2.0]
+            } else {
+                [6.0, 2.0, 0.2]
+            };
+            img.set(x, y, c);
+            x += 1;
+        }
+        y += 1;
+    }
+    let cpu = post(agx_image(&img, 0.0))?;
+    let base_img = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&rgba_of(&img, 1.0))[..],
+        "agx synthetic hdr base")?;
+    let mut out_img = gpu.create_output(
+        w, h, "agx view transform")?;
+    let uniform: [f32; 12] = [
+        w as f32, h as f32, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0,
+    ];
+    let got = gpu.run_pass(
+        words, uniform, &[&base_img], &mut out_img,
+        true, "agx view transform")?;
+    let pixels = match got {
+        Some(p) => p,
+        None => {
+            return Err(GpuOutcome::Err(String::from(
+                "agx view readback missing")))
+        }
+    };
+    let gpu_img = post(image_of_gpu(&pixels, w, h))?;
+    gpu.destroy_image(&base_img);
+    gpu.destroy_image(&out_img);
+    let mae = post(mean_abs_error(&gpu_img, &cpu))?;
+    let mut max_e = 0.0f64;
+    let mut i = 0usize;
+    while i < gpu_img.pixels.len() {
+        let mut k = 0usize;
+        while k < 3 {
+            let d = (gpu_img.pixels[i][k]
+                - cpu.pixels[i][k]).abs();
+            if d > max_e {
+                max_e = d;
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    // Ramp readback at band centres (y=22).
+    let mut ramp_out: Vec<f64> = Vec::new();
+    let mut bi = 0usize;
+    while bi < RAMP.len() {
+        ramp_out.push(luminance(
+            gpu_img.get(bi as u32 * 16 + 8, 22)));
+        bi += 1;
+    }
+    let red = gpu_img.get(20, 67);
+    let green = gpu_img.get(60, 67);
+    let blue = gpu_img.get(100, 67);
+    let orange = gpu_img.get(140, 67);
+    // Exposure +1EV on mid gray (CPU): brighter,
+    // still bounded.
+    let mid0 = post(agx_rgb([0.18, 0.18, 0.18], 0.0))?;
+    let mid1 = post(agx_rgb([0.18, 0.18, 0.18], 1.0))?;
+    report.push_str(&format!(
+        "agx {}x{} gpu-vs-cpu mae={:.6} max={:.6} \
+         ramp_in=[0,0.01,0.05,0.18,0.5,1,2,4,8,16] \
+         ramp_out=[{:.4},{:.4},{:.4},{:.4},{:.4},\
+         {:.4},{:.4},{:.4},{:.4},{:.4}] \
+         red8=({:.4},{:.4},{:.4}) \
+         green4=({:.4},{:.4},{:.4}) \
+         blue2=({:.4},{:.4},{:.4}) \
+         orange=({:.4},{:.4},{:.4}) \
+         midgray 0EV={:.4} +1EV={:.4} \
+         (scene-linear HDR only; display-referred \
+         BLOCKED)\n",
+        w, h, mae, max_e,
+        ramp_out[0], ramp_out[1], ramp_out[2],
+        ramp_out[3], ramp_out[4], ramp_out[5],
+        ramp_out[6], ramp_out[7], ramp_out[8],
+        ramp_out[9],
+        red[0], red[1], red[2],
+        green[0], green[1], green[2],
+        blue[0], blue[1], blue[2],
+        orange[0], orange[1], orange[2],
+        luminance(mid0), luminance(mid1)));
+    checks.check(
+        mae < 0.005 && max_e < 0.03,
+        "agx gpu-vs-cpu mirror (mae/max)");
+    // Shoulder: monotone non-decreasing, bounded
+    // by 1, black stays ~black, HDR increments
+    // shrink (8->16 step << 0.5->1 step).
+    let mut monotone = true;
+    let mut mi = 1usize;
+    while mi < ramp_out.len() {
+        if ramp_out[mi] < ramp_out[mi - 1] - 1.0e-4 {
+            monotone = false;
+        }
+        mi += 1;
+    }
+    checks.check(
+        monotone
+            && ramp_out[9] <= 1.0
+            && ramp_out[0] < 0.01
+            && ramp_out[9] - ramp_out[8]
+                < (ramp_out[5] - ramp_out[4]) * 0.5
+            && ramp_out[5] > 0.5,
+        "agx shoulder monotone bounded compressing");
+    // Highlight desaturation: saturated red HDR
+    // gains green/blue (no pure-red clip), red
+    // still dominant; same form green/blue.
+    checks.check(
+        red[0] > red[1] && red[1] > 0.05
+            && red[2] > 0.05
+            && green[1] > green[0] && green[0] > 0.05
+            && blue[2] > blue[0] && blue[0] > 0.02,
+        "agx saturated HDR desaturates, hue kept");
+    checks.check(
+        luminance(mid1) > luminance(mid0)
+            && luminance(mid1) < 1.0,
+        "agx +1EV exposure brightens, bounded");
+    let ppm = |im: &Image, name: &str|
+        -> Result<(), GpuOutcome> {
+        post(im.write_ppm(
+            format!("{}/{}", out_dir, name).as_str()))
+    };
+    ppm(&gpu_img, "eevee-post-gpu-agx-output.ppm")?;
+    ppm(&cpu, "eevee-post-gpu-agx-cpu.ppm")?;
+    Ok(())
+}

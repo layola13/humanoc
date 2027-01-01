@@ -26,7 +26,8 @@ use crate::gpu_pass::{
 };
 use crate::gpu_scene::{image_of_gpu, rgba_of, Checks};
 use crate::image::{luminance, mean_abs_error, Image};
-use crate::params::PostResult;
+use crate::params::{BloomComposite, PostResult};
+use crate::view_transform::ViewTransform;
 
 /// Where the depth/position/normal buffers came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,6 +118,20 @@ pub struct PostChainParams {
     pub bloom_intensity: f64,
     pub bloom_scatter: f64,
     pub bloom_levels: u32,
+    // Color provenance + composite/view form.
+    // display_referred=true: base already
+    // tonemapped LDR (bob-traced PNG) -> bloom
+    // composite must be ScreenDisplay and view
+    // transform must be None, else validate
+    // BLOCKs (double-count / double-tonemap).
+    // display_referred=false: scene-linear HDR ->
+    // Additive bloom + AgX view is the correct
+    // order (gpu_view synth; no HDR welcome input
+    // exists yet, registered residual).
+    pub color_display_referred: bool,
+    pub bloom_composite: BloomComposite,
+    pub view_transform: ViewTransform,
+    pub view_exposure_ev: f64,
     // Motion blur gather (exec_motion conventions:
     // shutter displacement px, depth_scale per meter).
     pub motion_samples: u32,
@@ -187,11 +202,28 @@ impl PostChainParams {
             // 0.328->0.345 and max 0.381->0.400 rise.
             // Bloom stays clearly visible: mean
             // delta 4.2x the judged-zero 0.0037 form.
+            // Double-count fix (film ratio was
+            // 1.1258): pyramid/profile above are
+            // UNCHANGED; the final composite is now
+            // ScreenDisplay because this base is
+            // display-referred (already tonemapped,
+            // already glowing). Additive on this
+            // base is loud BLOCKED in validate.
+            // Glow-field stats stay gated at the
+            // old additive numbers so bloom cannot
+            // silently修没; composited delta and
+            // film ratio are gated at the new
+            // measured form (gpu_welcome).
             bloom_threshold: 0.62,
             bloom_knee: 0.08,
             bloom_intensity: 0.21,
             bloom_scatter: 0.55,
             bloom_levels: 6,
+            color_display_referred: true,
+            bloom_composite:
+                BloomComposite::ScreenDisplay,
+            view_transform: ViewTransform::None,
+            view_exposure_ev: 0.0,
             motion_samples: 17,
             motion_max_offset_px: 32.0,
             // Per-meter depth compare (metric depth;
@@ -211,6 +243,7 @@ pub struct PostChainWords {
     pub film: Vec<u32>,
     pub bloom: Vec<u32>,
     pub motion: Vec<u32>,
+    pub view: Vec<u32>,
 }
 
 /// Stage outputs + quantified intermediates. Region
@@ -234,6 +267,9 @@ pub struct PostChainOutput {
     pub bloom_core_mean_delta_lum: f64,
     pub bloom_peak_retention: f64,
     pub bloom_levels_used: u32,
+    pub bloom_glow_mean_lum: f64,
+    pub bloom_glow_max_lum: f64,
+    pub bloom_glow_core_mean_lum: f64,
     pub taa: Image,
     pub film: Image,
     pub coc: Vec<f64>,
@@ -256,131 +292,7 @@ fn post<T>(r: PostResult<T>) -> Result<T, GpuOutcome> {
     }
 }
 
-fn blocked(what: &str) -> GpuOutcome {
-    GpuOutcome::Err(format!(
-        "hb_eevee_post post-chain: BLOCKED {} \
-         (refusing to fabricate provenance)", what))
-}
-
-/// Validate inputs + provenance. Renderer provenance
-/// is a loud BLOCKED error, never a silent downgrade
-/// to the simulated path.
-pub fn validate_post_chain(
-    color: &Image,
-    depth: &[f64],
-    pos_view: &[[f64; 3]],
-    normal_view: &[[f64; 3]],
-    velocity: &[[f64; 2]],
-    params: PostChainParams,
-) -> Result<(), GpuOutcome> {
-    if params.depth_source == DepthSource::RendererGBuffer
-        && !(params.gbuffer_coverage > 0.0
-            && params.gbuffer_coverage <= 1.0
-            && params.gbuffer_depth_quant_m > 0.0)
-    {
-        return Err(blocked(
-            "renderer GBuffer claim without provenance \
-             descriptor (coverage/quant step)"));
-    }
-    if params.jitter_source == JitterSource::RendererSamples {
-        return Err(blocked(
-            "renderer jittered samples / motion buffer"));
-    }
-    if params.motion_source
-        == MotionSource::RendererVelocity
-    {
-        return Err(blocked(
-            "renderer velocity prepass buffer"));
-    }
-    let n = (color.width * color.height) as usize;
-    if depth.len() != n || pos_view.len() != n
-        || normal_view.len() != n
-        || velocity.len() != n
-        || color.pixels.len() != n
-    {
-        return Err(GpuOutcome::Err(format!(
-            "hb_eevee_post post-chain: buffer size \
-             mismatch color={} depth={} pos={} normal={} \
-             for {}x{}", color.pixels.len(), depth.len(),
-            pos_view.len(), normal_view.len(),
-            color.width, color.height)));
-    }
-    let mut i = 0usize;
-    while i < n {
-        let d = depth[i];
-        if !d.is_finite() || d <= 0.0 {
-            return Err(GpuOutcome::Err(format!(
-                "hb_eevee_post post-chain: depth[{}]={} \
-                 not positive finite", i, d)));
-        }
-        i += 1;
-    }
-    if params.samples < 2 || params.samples > 8 {
-        return Err(GpuOutcome::Err(String::from(
-            "hb_eevee_post post-chain: samples must be \
-             2..=8 (jitter table length)")));
-    }
-    if !(params.focus_depth > 0.0)
-        || !(params.coc_max > 0.0)
-        || !(params.mist_distance > 0.0)
-        || !(params.film_filter_radius > 0.0)
-        || params.bloom_levels == 0
-        || params.bloom_levels > 8
-        || !(params.bloom_threshold >= 0.0)
-        || !(params.bloom_knee >= 0.0)
-        || !(params.bloom_intensity >= 0.0)
-        || !(params.bloom_scatter >= 0.0)
-        || params.bloom_scatter > 1.0
-        || params.dof_samples == 0
-        || params.ao_slices == 0
-        || params.ao_steps == 0
-        || params.motion_samples < 3
-        || params.motion_samples > 129
-        || params.motion_samples % 2 == 0
-        || !(params.motion_max_offset_px > 0.0)
-        || !(params.motion_depth_scale >= 0.0)
-    {
-        return Err(GpuOutcome::Err(String::from(
-            "hb_eevee_post post-chain: invalid params \
-             (focus/coc_max/mist_distance/filter_radius \
-             > 0, counts >= 1, motion taps odd)")));
-    }
-    // Velocity provenance vs field: StaticZero with a
-    // moving field, or a probe claim with no motion,
-    // is a loud mismatch, never a silent relabel.
-    let mut moving = 0u64;
-    let mut vi = 0usize;
-    while vi < n {
-        let v = velocity[vi];
-        if !v[0].is_finite() || !v[1].is_finite() {
-            return Err(GpuOutcome::Err(format!(
-                "hb_eevee_post post-chain: velocity[{}] \
-                 non-finite", vi)));
-        }
-        if (v[0] * v[0] + v[1] * v[1]).sqrt() >= 0.5 {
-            moving += 1;
-        }
-        vi += 1;
-    }
-    if params.motion_source == MotionSource::StaticZero
-        && moving > 0
-    {
-        return Err(GpuOutcome::Err(String::from(
-            "hb_eevee_post post-chain: StaticZero claim \
-             with nonzero velocity field")));
-    }
-    if params.motion_source
-        == MotionSource::AnalyticObjectProbe
-        && moving == 0
-    {
-        return Err(GpuOutcome::Err(String::from(
-            "hb_eevee_post post-chain: analytic motion \
-             probe claim with zero velocity field")));
-    }
-    Ok(())
-}
-
-
+pub use crate::gpu_chain_validate::validate_post_chain;
 pub use crate::gpu_chain_sampling::{
     coc_from_depth, film_resolve_cpu, film_sample_weights,
     hash_noise, jitter_offsets, jitter_table,
@@ -580,7 +492,8 @@ pub fn run_post_chain(
         &motion,
         params.bloom_threshold, params.bloom_knee,
         params.bloom_intensity, params.bloom_scatter,
-        params.bloom_levels, checks)?;
+        params.bloom_levels, params.bloom_composite,
+        checks)?;
     let bloom_mean_delta = bloom_out.mean_delta_lum;
     let bloom_delta_max = bloom_out.max_delta_lum;
     let bloom_bright_px = bloom_out.bright_px;
@@ -591,6 +504,10 @@ pub fn run_post_chain(
         bloom_out.core_mean_delta_lum;
     let bloom_peak_retention = bloom_out.peak_retention;
     let bloom_levels_used = bloom_out.levels_used;
+    let bloom_glow_mean = bloom_out.glow_mean_lum;
+    let bloom_glow_max = bloom_out.glow_max_lum;
+    let bloom_glow_core_mean =
+        bloom_out.glow_core_mean_lum;
     let bloom = bloom_out.image;
     gpu.destroy_image(&motion_out.gpu_image);
 
@@ -821,25 +738,47 @@ pub fn run_post_chain(
         taa_mae < jitter_mae,
         "post-chain TAA MAE below mean jittered frame MAE");
 
-    // ---- Film resolve (exposure + mist value) ----
+    // ---- Film resolve (exposure + mist value),
+    // then AgX view transform iff scene-linear
+    // (validate BLOCKs AgX on display-referred;
+    // welcome runs None, gpu_view synth exercises
+    // the AgX pass against its CPU mirror) ----
     let depth_img = gpu.upload_image(
         FORMAT_R32F, w, h, &r32f_bytes(depth)[..],
         "chain depth")?;
     let mut film_out =
         gpu.create_output(w, h, "chain film resolve")?;
-    let resolve_pixels = readback(
-        if film_latest_is_a {
-            gpu.run_pass(
-                &words.film[..], film_uniform(1.0, 0.0),
-                &[&film_a, &depth_img], &mut film_out, true,
-                "chain film resolve")?
-        } else {
-            gpu.run_pass(
-                &words.film[..], film_uniform(1.0, 0.0),
-                &[&film_b, &depth_img], &mut film_out, true,
-                "chain film resolve")?
-        },
-        "chain film resolve")?;
+    let want_view =
+        params.view_transform == ViewTransform::AgX;
+    let resolve_got = if film_latest_is_a {
+        gpu.run_pass(
+            &words.film[..], film_uniform(1.0, 0.0),
+            &[&film_a, &depth_img], &mut film_out,
+            !want_view, "chain film resolve")?
+    } else {
+        gpu.run_pass(
+            &words.film[..], film_uniform(1.0, 0.0),
+            &[&film_b, &depth_img], &mut film_out,
+            !want_view, "chain film resolve")?
+    };
+    let mut view_out: Option<crate::gpu_pass::GpuImage> =
+        None;
+    let resolve_pixels = if want_view {
+        let mut vo = gpu.create_output(
+            w, h, "chain agx view")?;
+        let uniform: [f32; 12] = [
+            w as f32, h as f32,
+            params.view_exposure_ev as f32, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        ];
+        let got = gpu.run_pass(
+            &words.view[..], uniform, &[&film_out],
+            &mut vo, true, "chain agx view")?;
+        view_out = Some(vo);
+        readback(got, "chain agx view")?
+    } else {
+        readback(resolve_got, "chain film resolve")?
+    };
     let film = post(image_of_gpu(&resolve_pixels, w, h))?;
     let mut mist_sum = 0.0;
     let mut mist_min = f64::MAX;
@@ -871,6 +810,9 @@ pub fn run_post_chain(
     gpu.destroy_image(&out_b);
     gpu.destroy_image(&depth_img);
     gpu.destroy_image(&film_out);
+    if let Some(img) = &view_out {
+        gpu.destroy_image(img);
+    }
     if let Some(img) = &motion_img {
         gpu.destroy_image(img);
     }
@@ -887,6 +829,8 @@ pub fn run_post_chain(
          core_mean_delta_lum={:.6} \
          peak_retention={:.4} \
          mean_delta_lum={:.6} max_delta_lum={:.6} \
+         glow_mean={:.6} glow_max={:.4} \
+         glow_core_mean={:.4} composite={} view={} \
          jitter_mae_vs_bloom={:.6} shimmer={:.6} \
          taa_mae_vs_bloom={:.6} film_weight_sum={:.4} \
          (expected {:.4}) mist_mean={:.4} \
@@ -905,6 +849,15 @@ pub fn run_post_chain(
         bloom_strong_px, bloom_core_px,
         bloom_core_mean_delta, bloom_peak_retention,
         bloom_mean_delta, bloom_delta_max,
+        bloom_glow_mean, bloom_glow_max,
+        bloom_glow_core_mean,
+        if params.bloom_composite
+            == BloomComposite::ScreenDisplay {
+            "screen-display"
+        } else {
+            "additive"
+        },
+        if want_view { "agx" } else { "none" },
         jitter_mae, shimmer, taa_mae, weight_sum,
         weight_expected, mist_mean, mist_min, mist_max,
         draws));
@@ -925,6 +878,9 @@ pub fn run_post_chain(
         bloom_core_mean_delta_lum: bloom_core_mean_delta,
         bloom_peak_retention: bloom_peak_retention,
         bloom_levels_used: bloom_levels_used,
+        bloom_glow_mean_lum: bloom_glow_mean,
+        bloom_glow_max_lum: bloom_glow_max,
+        bloom_glow_core_mean_lum: bloom_glow_core_mean,
         taa,
         film,
         coc,

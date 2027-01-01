@@ -1,0 +1,170 @@
+// View transform execution face (line6): AgX
+// scene-linear -> display-referred transform,
+// own implementation of the public AgX form
+// (Troy Sobotka; Blender's default view transform
+// since 4.0): inset matrix (rotate primaries
+// toward the achromatic axis so saturated HDR
+// highlights desaturate instead of hue-shifting),
+// log2 encode over the AgX exposure window
+// [-12.47393, +4.026069] EV, sigmoid contrast
+// curve (polynomial fit of the AgX sigmoid),
+// outset matrix, clamp to display range. No
+// Blender/OCIO code copied; the matrices/window
+// are the published AgX constants, restated.
+//
+// Provenance rule (the double-count lesson): a
+// view transform belongs on scene-linear HDR
+// BEFORE display. Applying AgX to an already
+// display-referred frame (bob-traced LDR PNG,
+// already tonemapped + already glowing) double-
+// tonemaps: whites crush to gray and the mean
+// collapses. validate_view_transform therefore
+// BLOCKs AgX + display-referred loudly instead
+// of silently producing a crushed frame; the
+// welcome chain runs ViewTransform::None and
+// fixes its bloom double-count in the composite
+// (params::BloomComposite::ScreenDisplay).
+// GPU mirror: gpu_shaders VIEW_FRAGMENT_GLSL,
+// asserted against this CPU face in gpu_view.
+
+use crate::image::Image;
+use crate::params::{post_err, PostResult};
+
+/// Which view transform the chain resolve applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewTransform {
+    /// No transform: input already display-referred
+    /// (welcome traced LDR) or linear passthrough.
+    None,
+    /// AgX on scene-linear HDR input only.
+    AgX,
+}
+
+/// AgX log-encode window (EV): scene values at
+/// 2^MIN_EV map to display 0, 2^MAX_EV to ~1.
+pub const AGX_MIN_EV: f64 = -12.47393;
+pub const AGX_MAX_EV: f64 = 4.026069;
+
+/// AgX sigmoid contrast approximation on the
+/// normalized log position t in [0,1]. Polynomial
+/// fit of the AgX sigmoid; f(0)~0, f(1)~1,
+/// monotone, toe + shoulder both compressed.
+pub fn agx_sigmoid(t: f64) -> f64 {
+    let x = t.clamp(0.0, 1.0);
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4
+        - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x
+        - 0.00232
+}
+
+fn inset(c: [f64; 3]) -> [f64; 3] {
+    [
+        0.842479062253094 * c[0]
+            + 0.0784335999999992 * c[1]
+            + 0.0792237451477643 * c[2],
+        0.0423282422610123 * c[0]
+            + 0.878468636469772 * c[1]
+            + 0.0791661274605434 * c[2],
+        0.0423756549057051 * c[0]
+            + 0.0784336 * c[1]
+            + 0.879142973793104 * c[2],
+    ]
+}
+
+fn outset(c: [f64; 3]) -> [f64; 3] {
+    [
+        1.19687900512017 * c[0]
+            - 0.0980208811401368 * c[1]
+            - 0.0990297440797205 * c[2],
+        -0.0528968517574562 * c[0]
+            + 1.15190312990417 * c[1]
+            - 0.0989611768448433 * c[2],
+        -0.0529716355144438 * c[0]
+            - 0.0980434501171241 * c[1]
+            + 1.15107367264116 * c[2],
+    ]
+}
+
+/// One scene-linear RGB texel -> display-linear
+/// RGB in [0,1] through AgX at `exposure_ev`
+/// (added in log space, Blender color-management
+/// exposure semantics). Negative scene values
+/// clamp to the window floor (AgX form); NaN /
+/// infinite input or exposure is loud, never a
+/// silent black texel.
+pub fn agx_rgb(
+    c: [f64; 3],
+    exposure_ev: f64,
+) -> PostResult<[f64; 3]> {
+    if !exposure_ev.is_finite()
+        || !c[0].is_finite()
+        || !c[1].is_finite()
+        || !c[2].is_finite()
+    {
+        return Err(post_err(
+            "hb_eevee_post: agx non-finite input/exposure"));
+    }
+    let v = inset([
+        c[0].max(0.0),
+        c[1].max(0.0),
+        c[2].max(0.0),
+    ]);
+    let span = AGX_MAX_EV - AGX_MIN_EV;
+    let mut t = [0.0; 3];
+    let mut i = 0usize;
+    while i < 3 {
+        let ev = if v[i] > 0.0 {
+            v[i].log2() + exposure_ev
+        } else {
+            AGX_MIN_EV
+        };
+        t[i] = agx_sigmoid(
+            (ev.clamp(AGX_MIN_EV, AGX_MAX_EV)
+                - AGX_MIN_EV)
+                / span);
+        i += 1;
+    }
+    let o = outset(t);
+    Ok([
+        o[0].clamp(0.0, 1.0),
+        o[1].clamp(0.0, 1.0),
+        o[2].clamp(0.0, 1.0),
+    ])
+}
+
+/// Whole-image CPU reference (GPU oracle).
+pub fn agx_image(
+    img: &Image,
+    exposure_ev: f64,
+) -> PostResult<Image> {
+    let mut out = Image::new(img.width, img.height)?;
+    let mut i = 0usize;
+    while i < img.pixels.len() {
+        out.pixels[i] = agx_rgb(img.pixels[i], exposure_ev)?;
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// Provenance guard: AgX requires scene-linear
+/// HDR input. Display-referred input + AgX is a
+/// loud BLOCKED error (double tonemap), as is a
+/// non-finite exposure. None always validates.
+pub fn validate_view_transform(
+    vt: ViewTransform,
+    display_referred: bool,
+    exposure_ev: f64,
+) -> PostResult<()> {
+    if !exposure_ev.is_finite() {
+        return Err(post_err(
+            "hb_eevee_post: view exposure non-finite"));
+    }
+    if vt == ViewTransform::AgX && display_referred {
+        return Err(post_err(
+            "hb_eevee_post: BLOCKED AgX on \
+             display-referred input (double tonemap; \
+             AgX needs scene-linear HDR)"));
+    }
+    Ok(())
+}
