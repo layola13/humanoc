@@ -937,3 +937,64 @@ traced 唯一验收）。同树基线先精确复现 42.09。
   shader、SH extraction、volume bake 同前
   blocked。上节「其余 part 未解码 / 多探针
   select blocked」supersede。
+
+## BG env-skybox 方向辐射真机制（线4，2027-01-01 本地实测）
+
+- 诊断先行：同树复现 492d632 基线（reflect+bloom
+  地板 zone 37.96 vs bob traced 39.59、planar-off
+  22.16、env-off 34.60、both-off 21.69；分区
+  x0-150 +10.28、x150-300 +6.45、中心 x300-450
+  -17.90）。背景区 byte lum：TL 52.6 vs bob 87.3
+  （teal）、TR 35.4 vs 66.6（warm）、top-mid
+  40.0 vs 58.0、left-mid 33.6 vs 52.9、right-mid
+  27.7 vs 65.3——bob 背景是方向辐射（左青右暖
+  halo），我们是 raw proxy 平 BG*0.30 + 5% env
+  泄漏。centre-body 88.5 vs 89.5 已对齐，非全帧
+  曝光问题，未动 panel/camera，未削 reflect。
+- 落地 `src/skybox.rt`：同一方向 env 定义（studio
+  base + 解析 light 位 softbox lobe + front fill +
+  地板 bounce，CPU 镜像 + GLSL 单一源
+  welcomeEnv/welcomeEnvSky）喂 analytic atlas
+  capture、background pass、fog colour，增益 =
+  解析 env_intensity（skyboxIntensity，
+  environment=studio:0.25 单一源，非 shader 硬编
+  标定）。planar capture 按 ENV_I 分数读（halo
+  是主射线 fog in-scatter，反射弱）；cubemap
+  capture 保持平 base（防 lobe 双计）；env-off
+  臂恰为旧平 base，skybox 项被 env 双生隔离。
+- 析因拒绝臂（如实登记）：capture 全量 skybox
+  zone 37.96 -> 45.79、左带 +31.84；capture 零
+  skybox 时 env 地板均值 delta 0.0027 跌破门
+  0.003；observer 视差 lobe 中心 top-mid
+  +43..+49（pow6/pow12、gain 0.2..0.353 均洗
+  顶）；pow12 窄 halo TL -0.05 但 TR -34.73、
+  zone 37.85；gain 0.353（base 连续）TL +18.10、
+  top-mid +8.46。定版 origin 中心 pow6 +
+  env_intensity 增益。
+- 实测（SwiftShader 软件 Vulkan 非真 GPU，
+  854x480）：reflect+bloom zone 37.96 -> 38.03
+  vs bob traced 39.59（gap -1.63 -> -1.56）、on
+  37.42、planar-off 22.10、env-off 34.60 与
+  both-off 21.69 与基线逐字不变；贡献 planar
+  +15.32、env +2.83、interaction +2.41、
+  bloom_planar +15.90、p999 gap +39.8，reflect
+  肉眼可见（并排目检 panel streak + body 镜像，
+  planar-off 无反射）。分区 x0-150 +11.17、
+  x150-300 +6.76、中心 -17.86、x450-600 -8.40、
+  x600-854 -0.33。背景 TL +3.78、top-mid -1.48、
+  TR -27.78、left-mid -16.15、right-mid -38.24。
+  selftest 118 -> 121、welcome checks 19、
+  gpu_probe 6 全绿。
+- 负向探针：env-off/both-off 格与基线逐字一致
+  （skybox 不泄漏进负向臂）；selftest 钉 env-off
+  恰平 base、env_intensity=0 恰黑、lobe 方向性；
+  坏 ICD exit 3 loud BLOCKED、无新帧（mtime
+  不变）。
+- Blocked/残余：右暖 halo 缺（有限 panel fog
+  scatter / envAtlas 资产，origin 中心 env 辐射
+  够不着，TR -27.78/right-mid -38.24）；中心
+  body-mirror -17.86（capture body 标定 + 镜像
+  位置，未移 panel/camera 凑数）；左 streak
+  +11.17；角落 diffuse 超；SH extraction/
+  volume bake/N 探针 atlas-array 同前 blocked。
+  帧只落 build/，bob traced 唯一验收。

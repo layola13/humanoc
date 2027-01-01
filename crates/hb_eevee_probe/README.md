@@ -385,6 +385,50 @@ direct/env calibration + mirror placement),
 corner diffuse over, BG env-skybox radiance
 missing, SH extraction/volume bake blocked.
 
+Env-skybox round (line 4): background was the
+raw proxy flat BG*0.30 + 5% env leak while bob
+traced background is directional (byte lum TL
+52.6 vs 87.3 teal, TR 35.4 vs 66.6 warm,
+top-mid 40.0 vs 58.0, right-mid 27.7 vs 65.3).
+Landed src/skybox.rt: one directional env
+definition (studio base + softbox lobes at
+parsed light positions + front fill + floor
+bounce, CPU mirror + GLSL single source) feeds
+analytic atlas capture, background pass and fog
+colour at the parsed env_intensity
+(skyboxIntensity, environment=studio:0.25);
+planar capture reads it at the ENV_I fraction
+(halo reflects weakly), cubemap capture keeps
+flat base (no lobe double-count), env-off arm
+is exactly the old flat base. Factorial arms
+measured and rejected: full skybox in capture
+zone 37.96 -> 45.79 left +31.84; capture zero
+env floor-mean delta 0.0027 under gate;
+observer-parallax lobe centres top-mid
++43..+49; pow12 halo TL -0.05 but TR -34.73
+zone 37.85; gain 0.353 TL +18.10 top +8.46.
+Measured shipped (SwiftShader 854x480):
+reflect+bloom zone 37.96 -> 38.03 vs bob
+traced 39.59, on 37.42, planar-off 22.10,
+env-off 34.60 and both-off 21.69 unchanged
+(skybox isolated by env twins), planar +15.32,
+env +2.83, interaction +2.41, bloom_planar
++15.90, p999 gap +39.8, reflection plainly
+visible, planar-off none; bands x0-150 +11.17,
+x150-300 +6.76, centre x300-450 -17.86,
+x450-600 -8.40, x600-854 -0.33; background TL
++3.78, top-mid -1.48, TR -27.78, left-mid
+-16.15, right-mid -38.24 vs bob. Selftest
+118 -> 121, welcome checks 19, gpu_probe 6.
+Negative probes: env-off/both-off cells
+bit-identical to baseline, bad ICD exit 3
+BLOCKED no frame (mtime unchanged). Residual:
+warm right-edge halo missing (finite-panel fog
+scatter / envAtlas asset, origin-centred env
+radiance cannot reach it), centre body-mirror
+-17.86, left streak +11.17, corner diffuse
+over, SH extraction/volume bake blocked.
+
 ## Loud blocked / residuals
 
 - GPU execution still blocked:
