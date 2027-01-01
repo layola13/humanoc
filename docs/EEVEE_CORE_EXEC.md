@@ -1314,6 +1314,77 @@ body-mirror -17.6、右部 env/
 地板缺光靠 glow clamp 补偿；eevee 帧只落 build/，
 不进 preview/台账，bob traced 唯一验收。
 
+## fog glow beam 尾（线1，2027-01-01）
+
+诊断先行（基线 e810abc 全 probe 逐数复现：
+welcome mean (72.7,69.5,63.3) vs bob traced
+(70.4,71.4,60.1)、bright 12.29/core 5.38/halo
+6.89/dark 28.37 vs 14.95/4.69/6.19/28.29，G 缺口
+-1.9；4-sample 筛选基线 12.29/5.38/6.89/28.34）：
+4x4 网格左列全行过亮（dG +9.4/+3.6/+24.4/+23.5）、
+beam 穿过的 c1 列大缺（r0c1 dG -55.3、r2c1
+-23.7、r3c1 -14.0，面板位置偏移登记不追）、右上
+r0c3 dG +23.9 过剩而右中/右下地板缺光。fog
+in-scatter 源不是面板本身而是面板到 target 的
+受照雾锥体，对称 Gaussian 云把能量堆在帧边、
+beam 路径上反而缺——分布缺陷不是增益缺陷，
+勿全局曝光凑数。
+
+机制（真分布、Eevee GPL 一行不抄）：
+`GlowSource.beam_dir/beam_reach`
+（compose_background）：beam_dir 为投影
+panel->target 单位方向（aspect-corrected 空间，
+caller compose_volume_post 投影 light.target
+相对 clamp 后云心算，target 在相机后 = 无
+beam），target 侧 texel（p=d·beam_dir>0）乘
+有界尾因子 1+amp·(p/(p+ra))·exp(-p²/(2rb²))，
+amp=reach/rb、rb=ra+reach（reach=0 精确旧形、
+峰与反 beam 侧逐位不变、负 reach/非单位 dir
+loud）。welcome reach = 0.3 x 投影
+panel->target 距离（cfg.fog_glow_beam_reach，
+car 0 不变），strength 0.089->0.082 对冲尾部
+新增投递能量。glow 中心 clamp inset 亦 cfg 化
+（bg_glow_clamp_inset，welcome/car 0.08 不变）。
+
+factorial（welcome 854x480，同二进制 A/B
+筛选 4 samples，beam0/glow0.089 格逐数复现
+基线，勿重试）：加宽/base Gaussian 比值形
+beam0.3+0.072 mean (75.4,72.1,65.7) halo
+7.51/dark 23.89 远尾平台过冲否决，改有界形；
+有界 beam0.3+0.089 mean (73.5,70.2,64.0)
+bright 12.35/halo 7.04/dark 27.90；beam0.6+
+0.082 bright 12.33/halo 6.99/dark 27.90；
+beam0.3+0.078 与基线逐数同（12.29/5.38/
+6.88/28.28，mean 同基线）；clamp inset 0
+（beam0）mean (71.2,68.3,62.2) dark 29.32、
+G 缺口扩大否决。定版 beam0.3+0.082。
+
+真编译真跑（SwiftShader 软件 Vulkan 非真 GPU，
+854x480，selftest core 224->225：beam 尾升/峰
+与反侧精确不变/负 reach 与非单位 dir loud；
+compose 八线 selftest 全绿 core225 light53
+deferred67 material138 probe128 volume223
+post248 shader99，GPU/CPU exact 100%
+max_byte_diff 1，bloom/reflect 双 present
+未削，坏 ICD exit3 loud BLOCKED 帧 mtime
+不变，全 probe exit0）：同二进制 A/B 定版格
+（4 samples）mean (72.7,69.5,63.3)->(73.0,
+69.8,63.6) vs bob (70.4,71.4,60.1)，G 缺口
+-1.9->-1.6、bright 12.29%->12.31%（14.95）
+向 bob，core 5.38%->5.39%（4.69）、halo
+6.89%->6.93%（6.19）、dark 28.34%->28.14%
+（28.29）小回退如实登记。car beam reach 0、
+glow mean_added 精确 0，数值不变（mean
+(62.1,46.8,38.0) bright 12.88/core 2.03/halo
+4.91/dark 60.26，8 samples probe）。残余：
+welcome bright/core/halo/G 缺口未闭（面板
+位置偏移+围边面积，LTC/真 GGX/envAtlas
+blocked）、halo/dark 小回退、centre
+body-mirror 缺光、右部 env/地板缺光靠 glow
+clamp 补偿（beam 尾只部分替代）；eevee 帧
+只落 build/，不进 preview/台账，bob traced
+唯一验收。
+
 ## blocked 残余（不注水）
 
 - GPU shading/capture/postfx 步执行（deferred/background/volume/
