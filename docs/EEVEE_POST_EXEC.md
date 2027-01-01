@@ -1047,6 +1047,87 @@ velocity/depth dump、OCIO LUT、真 GPU 帧率
 reset 的 flicker 代价未在真多帧上量。帧只进
 build/，bob traced 唯一验收。
 
+## Temporal bloom per-pixel reset age（线6）
+
+诊断：上节 alpha ramp 是全局 age——reset
+（disocclusion / 出帧）像素只持有 1 个样本，
+却在 settled 全局 age 以 alpha=0.25 重入：
+reset 于 glow 0.1、次帧 step 到 0.5 读
+0.75*0.1+0.25*0.5=0.2，真 2 样本平均 0.3，
+即新露表面上 -33% 滞后；reset 样本 7 帧后
+仍留 legacy 权重 0.1335。基线复现（同会话）：
+selftest 254、GPU 194/194 draws 346、
+temporal_bloom SPIR-V 3181w、welcome chain
+glow temporal 0.016159（final 0.016483）
+mae_vs_final 0.000627 alpha_eff 0.2499
+screen delta 0.002941 halo 23725、welcome
+glow-only temporal 0.015989 mae 0.000824、
+bloom glow 0.015476、film mae 0.007501
+ratio 1.0180。
+
+落地 `per_pixel_age`（默认开）：history 逐
+像素 age（reset/seed=1，重投影 nearest texel
+取 age，与 depth 同为表面身份不插值），
+alpha_px=temporal_alpha(p, age)；均匀 age
+场与全局 ramp bit-exact，`per_pixel_age=
+false` 为全局 age 对照，`alpha_ramp=false`
+仍精确 legacy EMA。统计新增 `age_mean`。
+GPU history alpha 原带 depth，现指数打包
+age+depth01：`2^age*(1+min(depth01,0.999))`
+（mantissa 带 depth、half 相对精度保 depth
+分辨率 ~2^-11；加法打包 age 大时 depth
+量化超 0.05 tol，故不用），age cap 14，
+alpha floor <1/15 时 GPU host loud 拒绝
+（cap 处 alpha_px=max(alpha,1/15) 永不
+settle、CPU 无 cap 会分叉，不静默）。
+uniform 单源 `temporal_bloom_uniform`
+（synth/welcome glow/chain 三 host 共用，
+seed alpha 打包）；age 关断 = 全局 alpha +
+plain depth alpha 精确旧形。Eevee GPL
+一行不抄。代价登记：年轻像素头几帧平滑
+更少——是正确样本权重，非注入 flicker。
+
+实测（SwiftShader 软件 Vulkan，非真 GPU）：
+CPU oracle 右半 reset step 精确 0.3、左
+settled 0.2、全局对照右 0.2（滞后复现），
+age_mean 6.0 alpha_eff 0.375；出帧 reset
+age 重启同 oracle；pack roundtrip/cap/
+远平面 clamp 0.999 不溢 age/loud 全过。
+合成 16f gpu-vs-cpu mae 0.000005 不变、
+swing out 0.001528->0.001527、mae_vs_glow
+reproj 0.004366->0.004365、cut 0.000413
+不变；disocclusion alpha 通道见证左
+38.4062（pack(5,0.2)=38.4 half 量化）右
+3.8008（reset pack(1,0.9)=3.8）legacy
+1.0000、cpu_age_mean 3.0。welcome glow-only
+打印精度不变（0.015989 / mae 0.000824，
+reset 为出帧边缘像素）；welcome chain
+glow temporal 0.016159->0.016190（final
+0.016483 更近）、mae_vs_final_glow
+0.000627->0.000590（-5.9%）、alpha_eff
+0.2499->0.2533（年轻像素 alpha 高于
+floor，旧 gate `<floor` 随之改双侧界并
+登记）、age_mean 7.7188/8、screen delta
+0.002941->0.002945 halo 23725->23876
+strong 4996->5004、gpu-vs-cpu mae 0.000004
+max 0.000480 不变；final mae_vs_traced
+0.003849->0.003853 小幅变差如实登记
+（traced 已含辉光，同 depth-reset 口径）。
+bloom 非零门保留：glow 0.015476、
+intensity0 精确 0、film mae 0.007501
+不变。selftest 254->257（reset-age step/
+出帧重启/pack roundtrip），GPU checks
+194->195（alpha 通道 age 见证），draws
+346 不变，temporal_bloom SPIR-V
+3181->3547w，坏 ICD exit3 BLOCKED 帧
+mtime 不变。残余：GPU age cap 14 +
+depth01-only 打包（CPU age 无 cap、depth
+任意单位；alpha floor <1/15 GPU loud）、
+depth 为 prev_depth01 静态场、生产方
+float velocity/depth dump、scene-linear
+HDR、OCIO LUT、真 GPU 帧率仍 blocked。
+帧只进 build/，bob traced 唯一验收。
+
 ## Blocked（未假装完成）
 
 - chain 集成 GPU pass（上游形态）全部：DOF tile/
@@ -1096,6 +1177,8 @@ build/，bob traced 唯一验收。
   float velocity/depth 通道已真执行（上节，
   饱和尾巴解析重建 + RGBA16F feed），depth
   disocclusion reset 已真执行并接 welcome
-  chain glow（上节），残余渲染器重渲染多帧
-  color + 生产方 float velocity/depth dump
-  （他线）+ 真多帧 depth。
+  chain glow（上节），per-pixel reset age
+  已真执行（上节，GPU age cap 14 +
+  depth01-only 打包），残余渲染器重渲染
+  多帧 color + 生产方 float velocity/depth
+  dump（他线）+ 真多帧 depth。

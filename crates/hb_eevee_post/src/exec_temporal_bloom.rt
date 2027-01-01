@@ -79,10 +79,34 @@
 // legacy EMA and constant glow stays exact
 // identity (weights cancel at any alpha).
 // alpha_ramp=false is the legacy control arm.
-// Per-pixel reset age is NOT tracked (history
-// alpha channel carries depth on GPU); a reset
-// pixel rejoins at the global-age alpha, named
-// residual.
+//
+// Per-pixel reset age (per_pixel_age, default
+// on): the ramp age is tracked per pixel, not
+// globally. A pixel reset by disocclusion /
+// out-of-frame holds ONE sample, but at settled
+// global age it rejoined at alpha=0.25, so its
+// next sample entered at 0.25 instead of the
+// running-average 0.5: reset at glow 0.1 then
+// step to 0.5 read 0.75*0.1+0.25*0.5 = 0.2 vs
+// the true 2-sample average 0.3 (a -33% lag on
+// exactly the newly revealed surface), and the
+// reset sample kept legacy seed weight 0.75^7 =
+// 0.1335 after 7 more frames. Now each pixel's
+// alpha = temporal_alpha(p, age at the
+// reprojected nearest texel), reset pixels
+// restart at age 1, and the step above reads
+// exactly 0.3 with seed weight 0.0791 (same
+// oracle as the global ramp, applied where the
+// history is actually young). Uniform-age
+// fields are bit-exact the global ramp;
+// per_pixel_age=false is the global-age
+// control; alpha_ramp=false stays exact legacy
+// EMA either way. Tradeoff, registered: a young
+// pixel smooths less for its first frames --
+// that is the correct sample weighting, not
+// extra flicker injected. GPU form packs age +
+// depth01 into the history alpha channel
+// (pack_age_depth below).
 //
 // Depth disocclusion reset (accumulate_depth):
 // rectification alone cannot tell a disoccluded
@@ -123,6 +147,12 @@ pub struct TemporalBloomParams {
     /// History-age alpha ramp (default on, TAA
     /// form). Off = fixed-alpha legacy EMA exact.
     pub alpha_ramp: bool,
+    /// Per-pixel ramp age (default on): reset
+    /// pixels restart the ramp at age 1 instead
+    /// of rejoining at the settled global alpha.
+    /// Off = global-age ramp control. No effect
+    /// when alpha_ramp is off (legacy EMA exact).
+    pub per_pixel_age: bool,
     /// Neighborhood rectification on/off (off =
     /// negative-probe surface: cut ghost returns).
     pub clamp_history: bool,
@@ -152,6 +182,7 @@ impl TemporalBloomParams {
         TemporalBloomParams {
             alpha: 0.25,
             alpha_ramp: true,
+            per_pixel_age: true,
             clamp_history: true,
             clamp_expand_rel: 1.0,
             clamp_expand_abs: 0.001,
@@ -210,6 +241,75 @@ pub fn temporal_alpha(
     }
 }
 
+/// GPU history-alpha packing of per-pixel age +
+/// depth01 into one RGBA16F channel: the history
+/// alpha already carried stored depth for the
+/// disocclusion reset, so age rides the exponent
+/// and depth the mantissa,
+///   packed = 2^age * (1 + min(depth01, 0.999)),
+/// age in [1, AGE_PACK_CAP]. Half-float relative
+/// precision keeps depth01 resolution ~2^-11 at
+/// any age (an additive age+depth pack would
+/// quantize depth past the 0.05 tolerance once
+/// age grew). Depth clamps at 0.999 so decode
+/// floor(log2(packed) + 1e-4) cannot spill into
+/// age+1 at the far plane (depth error 0.001,
+/// far under tolerance). Age saturates at the
+/// cap: alpha_px there is max(alpha, 1/15), so
+/// GPU hosts loud-reject alpha floors below
+/// 1/15 with per-pixel age on (the CPU form is
+/// uncapped). Depth outside [0,1] / age 0 loud:
+/// the GPU form is depth01-only, named.
+pub const AGE_PACK_CAP: u64 = 14;
+
+pub fn pack_age_depth(
+    age: u64,
+    depth01: f64,
+) -> PostResult<f64> {
+    if age == 0
+        || !(depth01 >= 0.0)
+        || depth01 > 1.0
+    {
+        return Err(post_err(
+            "hb_eevee_post: age/depth pack out of \
+             range (age>=1, depth01 in [0,1])"));
+    }
+    let a = if age > AGE_PACK_CAP {
+        AGE_PACK_CAP
+    } else {
+        age
+    };
+    let d = if depth01 > 0.999 {
+        0.999
+    } else {
+        depth01
+    };
+    Ok((2.0f64).powi(a as i32) * (1.0 + d))
+}
+
+/// Inverse of pack_age_depth (same form as the
+/// GLSL decode): (age, depth01). A legacy
+/// alpha=1.0 seed decodes age 0 / depth 0, so
+/// alpha_px = 1 that frame and the pixel
+/// self-heals to age 1 -- hosts still seed
+/// packed, named in gpu_temporal_bloom.
+pub fn unpack_age_depth(packed: f64) -> (u64, f64) {
+    if !(packed >= 1.0) || !packed.is_finite() {
+        return (0, 0.0);
+    }
+    let age_f = (packed.log2() + 0.0001).floor();
+    let age = if age_f > AGE_PACK_CAP as f64 {
+        AGE_PACK_CAP
+    } else if age_f < 0.0 {
+        0
+    } else {
+        age_f as u64
+    };
+    let depth = packed / (2.0f64).powi(age as i32)
+        - 1.0;
+    (age, depth)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TemporalBloomStats {
     pub frames_accumulated: u64,
@@ -226,6 +326,10 @@ pub struct TemporalBloomStats {
     /// Mean effective current weight after Karis
     /// weighting (== alpha when karis off).
     pub alpha_eff_mean: f64,
+    /// Mean per-pixel history age after this
+    /// frame (1 = just reset/seeded): the witness
+    /// that young pixels exist and rejoin young.
+    pub age_mean: f64,
 }
 
 /// Glow history state. Feed per-frame glow fields
@@ -238,6 +342,11 @@ pub struct TemporalBloomHistory {
     /// units), meaningful only when depth_valid.
     pub depth: Vec<f64>,
     pub depth_valid: bool,
+    /// Per-pixel history age (samples held at
+    /// that pixel; reset/seed = 1). Maintained
+    /// even with per_pixel_age off so toggling
+    /// the form mid-stream stays consistent.
+    pub age: Vec<u64>,
     pub frames: u64,
     pub valid: bool,
 }
@@ -261,6 +370,7 @@ impl TemporalBloomHistory {
         Ok(TemporalBloomHistory {
             depth: vec![0.0; glow.pixels.len()],
             depth_valid: false,
+            age: vec![0; glow.pixels.len()],
             glow,
             frames: 0,
             valid: false,
@@ -271,6 +381,11 @@ impl TemporalBloomHistory {
         self.frames = 0;
         self.valid = false;
         self.depth_valid = false;
+        let mut i = 0usize;
+        while i < self.age.len() {
+            self.age[i] = 0;
+            i += 1;
+        }
     }
 
     /// One temporal-bloom frame. `glow` is the
@@ -345,6 +460,11 @@ impl TemporalBloomHistory {
             }
             self.frames = 1;
             self.valid = true;
+            let mut i = 0usize;
+            while i < self.age.len() {
+                self.age[i] = 1;
+                i += 1;
+            }
             return Ok(TemporalBloomStats {
                 frames_accumulated: 1,
                 clamped_pixels: 0,
@@ -354,6 +474,7 @@ impl TemporalBloomHistory {
                 glow_mean_in: mean_in,
                 glow_mean_out: mean_in,
                 alpha_eff_mean: 1.0,
+                age_mean: 1.0,
             });
         }
         let mut out =
@@ -367,6 +488,9 @@ impl TemporalBloomHistory {
         let compare_depth = use_depth && self.depth_valid;
         let mut alpha_eff_sum = 0.0f64;
         let mut alpha_eff_n = 0u64;
+        let mut new_age: Vec<u64> =
+            vec![1; glow.pixels.len()];
+        let mut age_sum = 0.0f64;
         let mut y = 0u32;
         while y < glow.height {
             let mut x = 0u32;
@@ -380,18 +504,26 @@ impl TemporalBloomHistory {
                     && py >= 0.0
                     && px <= (glow.width - 1) as f64
                     && py <= (glow.height - 1) as f64;
-                // Depth disocclusion: nearest-texel
-                // history depth at the reprojected
-                // position vs current depth.
+                // Nearest-texel history identity at
+                // the reprojected position: depth
+                // (disocclusion) and age (per-pixel
+                // ramp) are surface/sample identity,
+                // never interpolated across a
+                // silhouette.
                 let mut disoccluded = false;
-                if in_frame && compare_depth {
+                let mut prev_age = 0u64;
+                if in_frame {
                     let nx = (px + 0.5).floor() as usize;
                     let ny = (py + 0.5).floor() as usize;
-                    let prev_depth = self.depth
-                        [ny * glow.width as usize + nx];
-                    disoccluded = (depth[idx] - prev_depth)
-                        .abs()
-                        > p.depth_tolerance;
+                    let nidx =
+                        ny * glow.width as usize + nx;
+                    prev_age = self.age[nidx];
+                    if compare_depth {
+                        disoccluded =
+                            (depth[idx] - self.depth[nidx])
+                                .abs()
+                                > p.depth_tolerance;
+                    }
                 }
                 if !in_frame || disoccluded {
                     reset += 1;
@@ -399,7 +531,19 @@ impl TemporalBloomHistory {
                         depth_reset += 1;
                     }
                     out.pixels[idx] = cur;
+                    new_age[idx] = 1;
+                    age_sum += 1.0;
                 } else {
+                    new_age[idx] = prev_age + 1;
+                    age_sum += new_age[idx] as f64;
+                    // Per-pixel ramp: this pixel's
+                    // own age, not the global frame
+                    // count. Off = global-age alpha.
+                    let alpha_px = if p.per_pixel_age {
+                        temporal_alpha(p, prev_age)
+                    } else {
+                        alpha
+                    };
                     let mut hist = sample_history(
                         &self.glow, px, py,
                         p.history_filter);
@@ -432,7 +576,7 @@ impl TemporalBloomHistory {
                     // Karis temporal weighting: bright
                     // current glow enters at 1/(1+lum)
                     // weight. Off = plain EMA exact.
-                    let mut a_eff = alpha;
+                    let mut a_eff = alpha_px;
                     if p.karis_weight {
                         let wc = 1.0
                             / (1.0
@@ -440,13 +584,13 @@ impl TemporalBloomHistory {
                         let wh = 1.0
                             / (1.0
                                 + luminance(hist).max(0.0));
-                        let num = alpha * wc;
+                        let num = alpha_px * wc;
                         let den = num
-                            + (1.0 - alpha) * wh;
+                            + (1.0 - alpha_px) * wh;
                         a_eff = if den > 0.0 {
                             num / den
                         } else {
-                            alpha
+                            alpha_px
                         };
                     }
                     alpha_eff_sum += a_eff;
@@ -466,6 +610,7 @@ impl TemporalBloomHistory {
         }
         let mean_out = mean_lum(&out);
         self.glow = out;
+        self.age = new_age;
         if use_depth {
             self.depth = depth.clone();
             self.depth_valid = true;
@@ -486,6 +631,8 @@ impl TemporalBloomHistory {
             } else {
                 alpha
             },
+            age_mean: age_sum
+                / glow.pixels.len() as f64,
         })
     }
 }

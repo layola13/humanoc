@@ -61,8 +61,10 @@ use crate::exec_taa::{
     TaaHistory,
 };
 use crate::exec_temporal_bloom::{
-    temporal_alpha, TemporalBloomHistory, TemporalBloomParams,
+    pack_age_depth, TemporalBloomHistory,
+    TemporalBloomParams,
 };
+use crate::gpu_temporal_bloom::temporal_bloom_uniform;
 use crate::gbuffer_artifact::STATS_NAME;
 use crate::gpu_bloom::bloom_cpu;
 use crate::gpu_pass::{
@@ -440,7 +442,8 @@ pub fn run_welcome_temporal(
         "welcome temporal glow")?;
     let history_img = gpu.upload_image(
         FORMAT_RGBA16F, w, h,
-        &rgba16f_bytes(&rgba_of(&glows[0], 1.0))[..],
+        &rgba16f_bytes(&rgba_of(
+            &glows[0], post(pack_age_depth(1, 0.0))?))[..],
         "welcome temporal history seed")?;
     // Motion z carries current depth01: ignored by
     // the legacy glow-only arm (depth enable 0),
@@ -456,26 +459,13 @@ pub fn run_welcome_temporal(
         gpu.create_output(w, h, "welcome temporal a")?;
     let mut out_b =
         gpu.create_output(w, h, "welcome temporal b")?;
-    let uniform: [f32; 12] = [
-        w as f32, h as f32, p.alpha as f32, 1.0,
-        p.clamp_expand_rel as f32,
-        p.clamp_expand_abs as f32, 0.0,
-        if p.history_filter
-            == HistoryFilter::CatmullRom
-        {
-            1.0
-        } else {
-            0.0
-        },
-        0.0, 0.0, 0.0, 0.0,
-    ];
     let mut pixels: Vec<[f32; 4]> = Vec::new();
     let mut f = 1u32;
     while f < frames {
-        // Alpha ramp mirror: frame f onto f seeded.
-        let mut uniform = uniform;
-        uniform[2] =
-            temporal_alpha(p, f as u64) as f32;
+        // Frame f onto f seeded (per-pixel age on,
+        // depth reset off on the glow-only arm).
+        let uniform = temporal_bloom_uniform(
+            w, h, p, f as u64, false)?;
         gpu.rewrite_image(
             &glow_img,
             &rgba16f_bytes(
@@ -780,6 +770,7 @@ pub fn run_welcome_temporal(
         post(TemporalBloomHistory::new(w, h))?;
     let mut glow_aeff = 1.0f64;
     let mut glow_depth_reset = 0u64;
+    let mut glow_age_mean = 1.0f64;
     let mut t = 0usize;
     while t < chain_glows.len() {
         // Chain glow carries depth disocclusion
@@ -790,6 +781,7 @@ pub fn run_welcome_temporal(
             &vb.prev_depth01, p_glow))?;
         glow_aeff = st.alpha_eff_mean;
         glow_depth_reset = st.depth_reset_pixels;
+        glow_age_mean = st.age_mean;
         post(glow_hist_plain.accumulate(
             &chain_glows[t], &mv_true, p))?;
         post(glow_hist_zero.accumulate(
@@ -811,10 +803,19 @@ pub fn run_welcome_temporal(
         FORMAT_RGBA16F, w, h,
         &rgba16f_bytes(&rgba_of(&chain_glows[0], 1.0))[..],
         "welcome chain glow")?;
-    let chist_seed: Vec<[f64; 4]> = chain_glows[0]
-        .pixels.iter().enumerate()
-        .map(|(i, c)| [c[0], c[1], c[2], vb.prev_depth01[i]])
-        .collect();
+    // Seed alpha packs age 1 + depth01 (loud if
+    // the artifact depth leaves [0,1]).
+    let mut chist_seed: Vec<[f64; 4]> = Vec::new();
+    let mut si = 0usize;
+    while si < chain_glows[0].pixels.len() {
+        let c = chain_glows[0].pixels[si];
+        chist_seed.push([
+            c[0], c[1], c[2],
+            post(pack_age_depth(
+                1, vb.prev_depth01[si]))?,
+        ]);
+        si += 1;
+    }
     let chist_img = gpu.upload_image(
         FORMAT_RGBA16F, w, h,
         &rgba16f_bytes(&chist_seed[..])[..],
@@ -827,25 +828,11 @@ pub fn run_welcome_temporal(
         gpu.create_output(w, h, "welcome chain glow a")?;
     let mut cout_b =
         gpu.create_output(w, h, "welcome chain glow b")?;
-    let cuniform: [f32; 12] = [
-        w as f32, h as f32, p_glow.alpha as f32, 1.0,
-        p_glow.clamp_expand_rel as f32,
-        p_glow.clamp_expand_abs as f32, 1.0,
-        if p_glow.history_filter
-            == HistoryFilter::CatmullRom
-        {
-            1.0
-        } else {
-            0.0
-        },
-        p_glow.depth_tolerance as f32, 1.0, 0.0, 0.0,
-    ];
     let mut cglow_pixels: Vec<[f32; 4]> = Vec::new();
     let mut f = 1u32;
     while f < frames {
-        let mut cuniform = cuniform;
-        cuniform[2] =
-            temporal_alpha(p_glow, f as u64) as f32;
+        let cuniform = temporal_bloom_uniform(
+            w, h, p_glow, f as u64, true)?;
         gpu.rewrite_image(
             &cglow_img,
             &rgba16f_bytes(&rgba_of(
@@ -926,13 +913,14 @@ pub fn run_welcome_temporal(
          single-frame mean_delta={:.6} halo={} \\
          strong={} final mae_vs_traced={:.6} \\
          intensity0_glow_mae={:.6} \\
-         depth_reset_last={}\\n",
+         depth_reset_last={} age_mean={:.4}\\n",
         chain_final_glow_mean, chain_glow_mean,
         glow_aeff, mae_glow_true, mae_glow_zero,
         mae_glow_karis_arm, mae_cglow_gpu,
         max_cglow_gpu, cdelta, chalo, cstrong,
         csdelta, cshalo, csstrong, mae_chain,
-        mae_zero_intensity, glow_depth_reset));
+        mae_zero_intensity, glow_depth_reset,
+        glow_age_mean));
     // Max is a silhouette single-pixel bound (CR
     // overshoot / half-depth01 reset flip, measured
     // max 0.075 at mae 0.000035); px_over_0.03
@@ -963,13 +951,23 @@ pub fn run_welcome_temporal(
     checks.check(
         mae_cglow_gpu < 0.005 && max_cglow_gpu < 0.03,
         "welcome chain karis glow gpu-vs-cpu MAE/max");
+    // alpha_eff_mean mixes settled Karis-
+    // suppressed pixels (below floor) with young
+    // per-pixel-age pixels (alpha up to 1/2 after
+    // a reset), so it sits near but not below the
+    // floor (measured 0.2533 vs floor 0.25);
+    // Karis suppression itself is gated on the
+    // firefly arms, arm delta here proves live.
     checks.check(
         chain_glow_mean > 0.005
             && chain_glow_mean
                 > chain_final_glow_mean * 0.7
             && chain_glow_mean
                 < chain_final_glow_mean * 1.3
-            && glow_aeff < p_glow.alpha
+            && glow_aeff > p_glow.alpha - 0.01
+            && glow_aeff < p_glow.alpha + 0.01
+            && glow_age_mean > 7.0
+            && glow_age_mean < 8.0
             && mae_glow_karis_arm > 0.0000001,
         "welcome chain bloom non-zero preserved \
          under karis temporal glow");

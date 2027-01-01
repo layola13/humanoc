@@ -19,8 +19,9 @@
 
 use crate::exec_taa::HistoryFilter;
 use crate::exec_temporal_bloom::{
-    temporal_alpha, TemporalBloomHistory,
-    TemporalBloomParams,
+    pack_age_depth, temporal_alpha,
+    TemporalBloomHistory, TemporalBloomParams,
+    AGE_PACK_CAP,
 };
 use crate::gpu_bloom::bloom_cpu;
 use crate::gpu_pass::{
@@ -38,6 +39,59 @@ fn post<T>(r: PostResult<T>) -> Result<T, GpuOutcome> {
         Ok(v) => Ok(v),
         Err(e) => Err(GpuOutcome::Err(String::from(e.msg))),
     }
+}
+
+/// Single-source temporal-bloom uniform for every
+/// GPU host (synth / welcome glow / welcome
+/// chain): u.a=(w,h,global effective alpha,
+/// clamp), u.b=(expand rel/abs, karis, catmull),
+/// u.c=(depth tol, depth enable, alpha floor,
+/// per-pixel-age enable). Age enable requires
+/// alpha_ramp (ramp off = legacy EMA exact, age
+/// channel untouched) and an alpha floor the
+/// packed age cap can settle to: at cap
+/// alpha_px = max(alpha, 1/(cap+1)), so a floor
+/// below 1/15 would never settle on GPU while
+/// CPU (uncapped) would -- loud, never silent
+/// divergence. History seeds must carry
+/// pack_age_depth(age, depth01) in alpha when
+/// age is on (legacy alpha=1 decodes age 0).
+pub fn temporal_bloom_uniform(
+    w: u32,
+    h: u32,
+    p: TemporalBloomParams,
+    frames_before: u64,
+    depth_enable: bool,
+) -> Result<[f32; 12], GpuOutcome> {
+    let age_on = p.per_pixel_age && p.alpha_ramp;
+    if age_on
+        && p.alpha < 1.0 / (AGE_PACK_CAP as f64 + 1.0)
+    {
+        return Err(GpuOutcome::Err(String::from(
+            "temporal bloom GPU per-pixel age: \
+             alpha floor below packed-age settle \
+             bound 1/15 (CPU uncapped, GPU would \
+             diverge)")));
+    }
+    Ok([
+        w as f32, h as f32,
+        temporal_alpha(p, frames_before) as f32,
+        if p.clamp_history { 1.0 } else { 0.0 },
+        p.clamp_expand_rel as f32,
+        p.clamp_expand_abs as f32,
+        if p.karis_weight { 1.0 } else { 0.0 },
+        if p.history_filter
+            == HistoryFilter::CatmullRom
+        {
+            1.0
+        } else {
+            0.0
+        },
+        p.depth_tolerance as f32,
+        if depth_enable { 1.0 } else { 0.0 },
+        p.alpha as f32,
+        if age_on { 1.0 } else { 0.0 },
+    ])
 }
 
 /// One sequence frame: dark ground + bright disc
@@ -166,9 +220,12 @@ pub fn run_temporal_bloom_synth(
         FORMAT_RGBA16F, w, h,
         &rgba16f_bytes(&rgba_of(&glows[0], 1.0))[..],
         "temporal bloom glow")?;
+    // Seed alpha packs age 1 / depth01 0 (motion
+    // z is 0 on this arm) for per-pixel age.
+    let seed_alpha = post(pack_age_depth(1, 0.0))?;
     let history_img = gpu.upload_image(
         FORMAT_RGBA16F, w, h,
-        &rgba16f_bytes(&rgba_of(&glows[0], 1.0))[..],
+        &rgba16f_bytes(&rgba_of(&glows[0], seed_alpha))[..],
         "temporal bloom history seed")?;
     let mut md: Vec<[f64; 4]> = Vec::new();
     let mut i = 0usize;
@@ -184,27 +241,13 @@ pub fn run_temporal_bloom_synth(
         gpu.create_output(w, h, "temporal bloom a")?;
     let mut out_b =
         gpu.create_output(w, h, "temporal bloom b")?;
-    let uniform: [f32; 12] = [
-        w as f32, h as f32, p.alpha as f32, 1.0,
-        p.clamp_expand_rel as f32,
-        p.clamp_expand_abs as f32, 0.0,
-        if p.history_filter
-            == HistoryFilter::CatmullRom
-        {
-            1.0
-        } else {
-            0.0
-        },
-        0.0, 0.0, 0.0, 0.0,
-    ];
     let mut pixels: Vec<[f32; 4]> = Vec::new();
     let mut f = 1u32;
     while f < frames {
-        // History-age alpha ramp mirror: frame f
-        // accumulates onto f seeded frames.
-        let mut uniform = uniform;
-        uniform[2] =
-            temporal_alpha(p, f as u64) as f32;
+        // Frame f accumulates onto f seeded
+        // frames (global alpha + per-pixel age).
+        let uniform = temporal_bloom_uniform(
+            w, h, p, f as u64, false)?;
         gpu.rewrite_image(
             &glow_img,
             &rgba16f_bytes(
@@ -250,9 +293,8 @@ pub fn run_temporal_bloom_synth(
         &glow_img,
         &rgba16f_bytes(&rgba_of(&black, 1.0))[..],
         "temporal bloom cut glow")?;
-    let mut uniform_cut = uniform;
-    uniform_cut[2] =
-        temporal_alpha(p, frames as u64) as f32;
+    let uniform_cut = temporal_bloom_uniform(
+        w, h, p, frames as u64, false)?;
     let cut_got = gpu.run_pass(
         words, uniform_cut,
         &[&glow_img, &out_a, &motion_img],
@@ -322,8 +364,8 @@ pub fn run_temporal_bloom_synth(
     }
     let mut hist_d = post(TemporalBloomHistory::new(w, h))?;
     // Settled history (age 4, alpha at floor) on
-    // both faces: the uploaded GPU seed declares
-    // the same age via temporal_alpha(p, 4).
+    // both faces: the uploaded GPU seed packs
+    // the same age + depth01 in alpha.
     let mut seed_t = 0u32;
     while seed_t < 4 {
         post(hist_d.accumulate_depth(
@@ -336,8 +378,10 @@ pub fn run_temporal_bloom_synth(
         &glow_img,
         &rgba16f_bytes(&rgba_of(&halo, 1.0))[..],
         "temporal bloom disocclusion glow")?;
-    let hist_seed: Vec<[f64; 4]> =
-        vec![[0.8, 0.8, 0.8, 0.2]; (w * h) as usize];
+    let hist_seed: Vec<[f64; 4]> = vec![
+        [0.8, 0.8, 0.8, post(pack_age_depth(4, 0.2))?];
+        (w * h) as usize
+    ];
     gpu.rewrite_image(
         &history_img,
         &rgba16f_bytes(&hist_seed[..])[..],
@@ -348,19 +392,19 @@ pub fn run_temporal_bloom_synth(
         &motion_img,
         &rgba16f_bytes(&md_depth[..])[..],
         "temporal bloom disocclusion motion depth")?;
-    let mut uniform_depth = uniform;
-    uniform_depth[2] =
-        temporal_alpha(p, 4) as f32;
-    uniform_depth[8] = p.depth_tolerance as f32;
-    uniform_depth[9] = 1.0;
+    let uniform_depth =
+        temporal_bloom_uniform(w, h, p, 4, true)?;
     let dis_got = gpu.run_pass(
         words, uniform_depth,
         &[&glow_img, &history_img, &motion_img],
         &mut out_a, true,
         "temporal bloom depth disocclusion")?;
-    let mut uniform_leg = uniform;
-    uniform_leg[2] =
-        temporal_alpha(p, 4) as f32;
+    // Legacy control: global-age form, depth and
+    // age channels both off, same uploads.
+    let mut p_leg = p;
+    p_leg.per_pixel_age = false;
+    let uniform_leg =
+        temporal_bloom_uniform(w, h, p_leg, 4, false)?;
     let leg_got = gpu.run_pass(
         words, uniform_leg,
         &[&glow_img, &history_img, &motion_img],
@@ -375,29 +419,42 @@ pub fn run_temporal_bloom_synth(
         }
     };
     let (mae_dis, _max_dis) = mae_max_rgb(&dis_px, &hist_d.glow);
-    let half_mean = |px: &Vec<[f32; 4]>, right: bool| -> f64 {
+    let half_mean = |px: &Vec<[f32; 4]>,
+                     right: bool,
+                     ch: usize|
+     -> f64 {
         let mut s = 0.0f64;
         let mut cnt = 0u64;
         let mut i = 0usize;
         while i < px.len() {
             let x = (i as u32) % w;
             if (x >= w / 2) == right {
-                s += px[i][0] as f64;
+                s += px[i][ch] as f64;
                 cnt += 1;
             }
             i += 1;
         }
         s / cnt as f64
     };
-    let dis_right = half_mean(&dis_px, true);
-    let dis_left = half_mean(&dis_px, false);
-    let leg_right = half_mean(&leg_px, true);
+    let dis_right = half_mean(&dis_px, true, 0);
+    let dis_left = half_mean(&dis_px, false, 0);
+    let leg_right = half_mean(&leg_px, true, 0);
+    // Alpha-channel age witness: left age 4->5
+    // pack(5,0.2)=38.4, right reset age 1
+    // pack(1,0.9)=3.8, legacy alpha plain 1.
+    let dis_alpha_left = half_mean(&dis_px, false, 3);
+    let dis_alpha_right = half_mean(&dis_px, true, 3);
+    let leg_alpha_right = half_mean(&leg_px, true, 3);
     report.push_str(&format!(
         "temporal-bloom-disocclusion gpu-vs-cpu \
          mae={:.6} right={:.6} left={:.6} \
-         legacy_right={:.6} cpu_depth_reset={}\n",
+         legacy_right={:.6} cpu_depth_reset={} \
+         alpha_left={:.4} alpha_right={:.4} \
+         legacy_alpha={:.4} cpu_age_mean={:.4}\n",
         mae_dis, dis_right, dis_left, leg_right,
-        st_d.depth_reset_pixels));
+        st_d.depth_reset_pixels, dis_alpha_left,
+        dis_alpha_right, leg_alpha_right,
+        st_d.age_mean));
     checks.check(
         mae_dis < 0.001
             && (dis_right - 0.1).abs() < 0.001
@@ -411,6 +468,13 @@ pub fn run_temporal_bloom_synth(
             && leg_right > dis_right + 0.05,
         "temporal bloom disocclusion legacy \
          control ghost returns");
+    checks.check(
+        (dis_alpha_left - 38.4).abs() < 0.05
+            && (dis_alpha_right - 3.8).abs() < 0.01
+            && (leg_alpha_right - 1.0).abs() < 0.001
+            && (st_d.age_mean - 3.0).abs() < 1e-12,
+        "temporal bloom per-pixel age packed in \
+         gpu alpha, reset restarts at 1");
     post(last_glow.write_ppm(
         format!(
             "{}/eevee-post-gpu-temporal-bloom-glow.ppm",
