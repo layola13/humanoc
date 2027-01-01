@@ -1,6 +1,6 @@
 # PlayCanvas examples 映射台账（线8，线7复算，playcanvas 分支）
 
-## 2027-01-01 复算（线8，tip `ed9e80a`，本节取代下文旧基线计数）
+## 2027-01-01 复算（线8，tip `389940b`，本节取代下文旧基线计数）
 
 当前树逐目录实点 `examples/playcanvas_*` 共 15 例，
 与下表已建行逐行对齐：**已建 15/20、未建 5/20**
@@ -39,11 +39,19 @@ car 1000/841、shafts 577/256、anti-aliasing
 local-lights 674/168、ink-outline 549/679、
 auto-exposure 519/447、lens-flare 634/643、
 custom-compose-shader 635/648、hdr 684/661、
-depth-of-field 657/773。守卫本轮实跑：
-disk_guard ok（use=59% free=61.7GiB 未满
-不清理）+ selftest ok、gpu_truth_guard ok
-（preview_png=307 violations=0）+ selftest
-6/6。150 帧 verify 交 Action，bob traced
+depth-of-field 657/773、post-processing
+740/946、catapult 547/832（后两例本轮实测；
+前 13 例行数沿用 ed9e80a 轮实测、树未变
+不冒充重测）。守卫本轮实跑：
+disk_guard ok（use=59% free=61.5GiB
+total=150GiB，warn85/critical92 未触发
+不清理；tier1 0.2/tier2 632.7/tier3
+435.7 MiB）+ selftest ok、gpu_truth_guard
+ok（preview_png=309 pc_render_ppm=7
+violations=0）+ selftest 8/8。GitHub
+Action 状态本轮查不到（gh 未认证、无
+GH_TOKEN），如实登记不编数。150 帧
+verify 交 Action，bob traced
 唯一验收，fast/fastpl/GPU 帧永不进
 preview/台账/相似度。
 

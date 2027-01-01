@@ -1,26 +1,35 @@
 # PlayCanvas 全量清单台账（线7复算，playcanvas 分支）
 
-## 2027-01-01 复算（线8，tip `ed9e80a`，本节取代下文旧基线计数）
+## 2027-01-01 复算（线8，tip `389940b`，本节取代下文旧基线计数）
 
-快照：playcanvas 分支 HEAD `ed9e80a`（bc96b92 后
-15 提交：examples #12 hdr/#13 depth-of-field
-建例 + fog/ink/local-lights/auto-exposure/
-custom-compose/hdr/dof/lens-flare 攻90 多轮；
-feature collections 合并入 lit（bcb286d）；
-lit pipeline link/draw 真接（a152a36））。
-crate 文件/行本轮工作树实测（树干净）；
-模块状态逐行点下文 55 行台账表；examples
-逐目录点 `examples/playcanvas_*` 共 13 例。
-selftest 数：graphics 391 / spirv 467
-（bcb286d 提交实跑登记）、hb_gpu 862
-（a152a36 提交实跑登记）；其余 crate 树未变
-（文件/行与前轮逐数相同），selftest 沿用前轮
-实跑数并标注，不冒充本轮重跑。守卫本轮实跑：
-disk_guard verdict=ok（use=59% free=61.7GiB，
-未满不清理；tier1 0.2/tier2 470.5/tier3
-394.6 MiB 可再生登记）、disk_guard selftest
-ok、gpu_truth_guard 真仓 ok（preview_png=307、
-violations=0）、truth_guard selftest 6/6。
+快照：playcanvas 分支 HEAD `389940b`（ed9e80a 后
+11 提交：examples #14 post-processing/#15
+catapult 建例 + fog/dof 攻90；standard frontend
+入 lit（1586785）、clustered/shadow 入 lowering
+（013a21a）、lit link/draw+sampler 面（1749b12）；
+pc-render 真图三线：exec（78ca9a2）、welcome
+（64b445a）、hdr（58925f8））。
+crate 文件/行本轮工作树实测（他线未跟踪资产
+2 文件不计数）；模块状态逐行点下文 55 行
+台账表；examples 逐目录点
+`examples/playcanvas_*` 共 15 例。
+selftest 数：graphics 411 / spirv 480
+（013a21a 提交实跑登记）、hb_gpu 884
+（1749b12 实跑登记）、hb_pc_render_exec 9
+（78ca9a2 登记）；hb_pc_render 新 crate
+selftest 数未在提交登记，不编数；其余 crate
+树未变，selftest 沿用前轮实跑数并标注，
+不冒充本轮重跑。守卫本轮实跑：
+disk_guard verdict=ok（use=59% free=61.5GiB
+total=150GiB，阈值 warn85/critical92 未触发
+不清理；tier1 0.2/tier2 632.7/tier3 435.7 MiB
+可再生登记，硬拒源码/preview/rattle-std）、
+disk_guard selftest ok、gpu_truth_guard 真仓
+ok（preview_png=309、pc_render_ppm=7、
+violations=0）、truth_guard selftest 8/8。
+GitHub Action 状态本轮查不到（gh 未认证，
+无 GH_TOKEN），如实登记不编数；150 帧
+verify 仍交 Action，未验不冒充。
 
 模块状态不变：**55 = 语义抄入（子面）44（含
 执行 blocked 标注 2：framework/physics、
@@ -30,13 +39,13 @@ examples 建例，无模块状态升级，执行 blocked
 一项未出清。未抄 0 ≠ 抄完：44 均为子面。
 数字不跨类/跨线求和，不给完成率。
 
-crate 实数（HEAD bc96b92 归档，.rt 文件 / 行 /
-selftest）：
+crate 实数（HEAD 389940b 工作树实测，.rt 文件 /
+行 / selftest）：
 
 | crate | 文件 / 行 | selftest |
 |---|---|---:|
 | hb_pc_core | 24 / 7329 | 115（前轮实跑，树未变） |
-| hb_pc_graphics | 67 / 37696 | 391（bcb286d 实跑，375→391） |
+| hb_pc_graphics | 69 / 38934 | 411（013a21a 实跑，391→403→411） |
 | hb_pc_material | 10 / 5447 | 83（前轮实跑，树未变） |
 | hb_pc_renderer | 13 / 6816 | 81（前轮实跑，树未变） |
 | hb_pc_framework | 47 / 16019 | 1010（前轮实跑，树未变） |
@@ -44,7 +53,10 @@ selftest）：
 | hb_pc_post | 9 / 3652 | 113（前轮实跑，树未变） |
 | hb_pc_extras | 16 / 4853 | 162（前轮实跑，树未变） |
 | hb_pc_scene_ext | 16 / 6483 | 106（前轮实跑，树未变） |
-| hb_pc_spirv | 38 / 17787 | 467（bcb286d 实跑，464→467） |
+| hb_pc_spirv | 40 / 18530 | 480（013a21a 实跑，467→480） |
+| hb_pc_render | 8 / 3108 | 未登记（64b445a/58925f8 新 crate，不编数） |
+| hb_pc_render_exec | 7 / 2822 | 9（78ca9a2 实跑登记） |
+| hb_gpu（非 hb_pc_*，pc-render 消费面） | 104 / 59797 | 884（1749b12 实跑登记） |
 
 上游清点（tools/pc_ledger.ml，只读文本；
 前轮复跑、本轮未重跑）：src 1434 文件 /
@@ -142,44 +154,65 @@ SwiftShader（CPU 软件 Vulkan，非真 GPU）
 readback 解析中心全覆盖；census 重基 FS
 2928/4748/6775 words、13 stages 26830w；
 hb_gpu selftest 862、hb_cli selftest ok
-spirv 467。残余：standard frontend 装配、
-device-grab/struct/push-constant/shadow+3D
-sampler 面、WGSL 前端、无 spirv-val
-（结构校验 + SwiftShader 仅有）、SPIR-V>1.0
-被 Vulkan 1.0 pin 挡。executed/validated
+spirv 467。**ed9e80a 后**：standard frontend
+入 lit 装配（1586785，rich missing0、停
+SHADOWMAP_ACCEPT）；sampler 参数/device 宏
+lowering（013a21a，clustered FS 停 struct
+ClusterLightData、dirshadow VS931/FS7516、
+rich shadow+cookie+ssao VS2525/FS17025 整降，
+spirv 480/graphics 411）；lit link/draw 扩
+dirshadow pair + sampler image 全形（1749b12，
+census 15 stages/35207w、hb_gpu 884）；
+pc-render 真图：ForwardRenderer 驱动一帧
+（78ca9a2）、welcome（64b445a）与 hdr
+（58925f8）真资产经 standard-frontend lit
+装配→lowering→hb_gpu link→SwiftShader
+（CPU 软件 Vulkan，非真 GPU）draw 854x480
+PNG，bob traced 仅并排对照、pc 帧不进
+preview/gallery/台账/verify。残余：struct
+lowering（clustered）、device-grab、WGSL
+前端、无 spirv-val、envAtlas 真采样/rect
+area 形/shadow pass/post（bloom/vignette/
+LUT）/alpha 玻璃/MSAA、SPIR-V>1.0 被
+Vulkan 1.0 pin 挡。executed/validated
 恒 false，bob traced 唯一验收，GPU 帧不进
 preview/台账。
 
-examples：已建 **13/20**（welcome/car/
+examples：已建 **15/20**（welcome/car/
 shafts/anti-aliasing/taa/volumetric-fog/
 volumetric-fog-local-lights/ink-outline/
 auto-exposure/lens-flare/custom-compose-
-shader/hdr/depth-of-field），未建 7/20
+shader/hdr/depth-of-field/post-processing/
+catapult），未建 5/20
 （ambient-occlusion Draco 拒载、dynamic-sky/
-post-processing/catapult/ocean-assault/
-splash-one/villa-sales）。
+ocean-assault/splash-one/villa-sales GSplat
+.sog 拒载）。
 分数（bob traced 对照上游 thumbnail，±5
 目检不硬报，与 SIMILARITY.md 逐行对齐）：
 welcome 90 恰线±5、car 91、shafts 91±5、
 anti-aliasing/taa/volumetric-fog/local-
 lights/ink-outline/auto-exposure/lens-flare/
-custom-compose-shader/hdr 均 90 恰线±5、
-depth-of-field 88±5 低于 90 如实。恰 90 共
-10 例 ±5 不硬报达标/不硬报 >90；150 帧
-verify 交 Action。
+custom-compose-shader/hdr/depth-of-field
+均 90 恰线±5（恰 90 共 11 例，不硬报达标/
+不硬报 >90）、post-processing 88±5、
+catapult 82±5 低于 90 如实；150 帧
+verify 交 Action（状态本轮查不到，见首节）。
 
 blocked 总表状态更新（下文总表同口径）：
 shader 编译——子集 lowering + 装配 lit 整降
 + Shader.ready 子集接线 + feature
-collections 合并 + lit link/draw（5 pairs
-SwiftShader）已落，子集外/WGSL/standard
-frontend/device-grab/struct 仍 blocked，
-executed 恒 false，不出清；
+collections 合并 + standard frontend +
+clustered/shadow sampler lowering + lit
+link/draw（dirshadow pair、census 15 stages）
+已落，子集外/WGSL/device-grab/struct
+（clustered）仍 blocked，executed 恒
+false，不出清；
 GPU 执行——hb_pc_graphics Null 后端
 BLOCKED_ITEMS 10 项不变，hb_gpu SPIR-V 门
 已消费 lowered lit stage（link+draw
-readback），graphics 面 draw/上传/present
-仍未接；资产——全量克隆+清单+verify 已落
+readback）且 pc-render welcome/hdr 真图
+SwiftShader draw 已落（非真 GPU、非验收），
+graphics 面 draw/上传/present 仍未接；资产——全量克隆+清单+verify 已落
 （清点/缓存面出清），Draco/WebP/meshopt
 解码与 fetch 活接线仍 blocked；scripts/esm
 与 examples 全类清点残余出清（源在本地，
@@ -187,8 +220,9 @@ CameraControls/PlanarRenderer 等脚本执行
 仍 blocked/未抄）；Ammo/GPU 粒子/gsplat/
 exporters/post·lightmapper·picker GPU/
 DOM·XR·WebAudio·UI·net 9 模块——不变；
-examples 未建 7/20、已建 depth-of-field
-88±5 未达 90、恰 90 十例 ±5 不硬报——逐例
+examples 未建 5/20、已建 post-processing
+88±5/catapult 82±5 未达 90、恰 90 十一例
+±5 不硬报——逐例
 建例/攻坚 + bob traced 对照。bob traced
 唯一验收，fast/
 fastpl/GPU 帧永不进 preview/台账/相似度。
