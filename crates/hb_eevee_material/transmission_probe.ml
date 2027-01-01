@@ -268,11 +268,25 @@ let () =
             (value ("gpu_" ^ label ^ "_max_err"))
             (value ("gpu_" ^ label ^ "_bad_pixels"))))
     [ "transmission_car"; "transmission_opaque";
-      "transmission_ior_one"; "transmission_car_rerun" ];
+      "transmission_ior_one"; "transmission_rough";
+      "transmission_car_rerun" ];
   check "negative probes differ + rerun identical"
     (value "gpu_transmission_opaque_differs" = 1.
      && value "gpu_transmission_ior_one_differs" = 1.
+     && value "gpu_transmission_rough_differs" = 1.
      && value "gpu_transmission_rerun_identical" = 1.) "";
+  check "BTDF lobe spreads: rough peak down, mean up"
+    (value "transmission_btdf_peak_lum"
+     > value "transmission_rough_btdf_peak_lum"
+     && value "transmission_rough_btdf_mean_lum"
+        > value "transmission_btdf_mean_lum"
+     && value "transmission_rough_btdf_mean_lum" > 0.)
+    (Printf.sprintf
+       "smooth peak %.4f mean %.6f rough peak %.4f mean %.6f"
+       (value "transmission_btdf_peak_lum")
+       (value "transmission_btdf_mean_lum")
+       (value "transmission_rough_btdf_peak_lum")
+       (value "transmission_rough_btdf_mean_lum"));
   check "refraction quantified: bend + transmitted diff"
     (value "transmission_glass_pixels" > 100000.
      && value "transmission_mean_offset_px" > 5.
@@ -315,9 +329,11 @@ let () =
     parse "build/eevee-material-transmission-opaque.ppm" in
   let ior_ppm =
     parse "build/eevee-material-transmission-ior-one.ppm" in
+  let rough_ppm =
+    parse "build/eevee-material-transmission-rough.ppm" in
   check "evidence PPMs pairwise differ"
     (car_ppm <> opaque_ppm && car_ppm <> ior_ppm
-     && opaque_ppm <> ior_ppm) "";
+     && opaque_ppm <> ior_ppm && rough_ppm <> car_ppm) "";
   let pixel ppm x y =
     let o = hlen + (y * 854 + x) * 3 in
     (float_of_int (Char.code ppm.[o])

@@ -18,11 +18,15 @@
 //   Sheen                      Charlie NDF + visibility
 //                              approx, Estevez & Kulla
 //                              2017 (production cloth)
+//   GGX refraction BTDF        Walter et al. 2007
+//                              microfacet transmission,
+//                              eta-weighted half vector
 // This is a CPU reference evaluator: it shades points,
 // it is not Eevee's GPU pipeline (gbuffer bins, light
 // culling, probe integration stay with their lines /
-// loud blocked in lib.rt). Refraction, thin glass and
-// BSSRDF closures refuse loudly instead of faking a
+// loud blocked in lib.rt). GGX refraction evaluates
+// truly (ggx_btdf below); thin glass and BSSRDF
+// closures still refuse loudly instead of faking a
 // transmission term. bob traced remains sole acceptance;
 // nothing here enters preview/ledger.
 
@@ -260,6 +264,136 @@ pub fn sheen_brdf(
     scale(color, d * vis)
 }
 
+// ---- GGX refraction BTDF (Walter et al. 2007) ----
+
+/// Microfacet transmission BTDF f_t(L, V): L points
+/// to the light on the FAR side of the interface
+/// (NoL < 0, inside the medium of relative IOR
+/// `ior`), V to the viewer on the near side
+/// (NoV > 0, air). Half vector is the eta-weighted
+/// form h = normalize(-(ior*L + V)); the Jacobian
+/// factor eta_i^2 / (eta_i (L.h) + eta_o (V.h))^2
+/// with eta_i = ior, eta_o = 1 is what makes the
+/// transmitted directional albedo land at 1 - F
+/// (selftest integrates it: ~0.96 at IOR 1.5,
+/// roughness 0.4 -- the eta_o^2 labelling found in
+/// some write-ups integrates to (1-F)/ior^2 here,
+/// i.e. it belongs to the swapped direction
+/// convention). Fresnel is Schlick at |V.h| with
+/// F0 from IOR; G is the same height-correlated
+/// Smith term with |NoL|. Returns 0 when L is not
+/// behind the surface or V is not in front (the
+/// reflection hemisphere is ggx_brdf's face), and
+/// when the half vector flips below the surface.
+/// Cosine factor NOT included: outgoing =
+/// f_t * Li * |NoL| for a directional back light.
+pub fn ggx_btdf(
+    tint: Rgb,
+    roughness: f32,
+    ior: f32,
+    n: Vec3,
+    l: Vec3,
+    v: Vec3,
+) -> Rgb {
+    let no_l = dot(n, l);
+    let no_v = dot(n, v);
+    if no_l >= 0.0 || no_v <= 0.0 || ior <= 0.0 {
+        return [0.0, 0.0, 0.0];
+    }
+    let h_raw = [
+        -(ior * l[0] + v[0]),
+        -(ior * l[1] + v[1]),
+        -(ior * l[2] + v[2]),
+    ];
+    if dot(h_raw, h_raw) <= 1e-12 {
+        return [0.0, 0.0, 0.0];
+    }
+    let h = normalize(h_raw);
+    let no_h = dot(n, h);
+    if no_h <= 0.0 {
+        return [0.0, 0.0, 0.0];
+    }
+    let lo_h = dot(l, h);
+    let vo_h = dot(v, h);
+    let denom = ior * lo_h + vo_h;
+    if denom.abs() <= 1e-8 {
+        return [0.0, 0.0, 0.0];
+    }
+    let f0 = f0_from_ior(ior);
+    let f = fresnel_schlick(vo_h.abs(), [f0, f0, f0])[0];
+    let d = ggx_d(saturate(no_h), roughness);
+    let g = smith_g(-no_l, no_v, roughness);
+    let jac = (lo_h * vo_h).abs() / (-no_l * no_v)
+        * (ior * ior * (1.0 - f) * g * d)
+        / (denom * denom);
+    scale(tint, jac)
+}
+
+/// Transmitted directional albedo: integral of
+/// f_t(L, V) * |NoL| over the far hemisphere,
+/// deterministic midpoint quadrature (mirror of
+/// directional_albedo on the transmission side).
+/// Energy probe: white tint must land <= 1 and,
+/// at moderate roughness, near 1 - F (single-
+/// scatter loss grows with roughness, reported
+/// not hidden; near-delta roughness under-reads
+/// on any fixed grid, so gates use roughness
+/// >= 0.2).
+pub fn transmitted_albedo(
+    tint: Rgb,
+    roughness: f32,
+    ior: f32,
+    n: Vec3,
+    v: Vec3,
+    rings: usize,
+    sectors: usize,
+) -> Rgb {
+    let helper = if n[1].abs() < 0.9 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let t = normalize([
+        helper[1] * n[2] - helper[2] * n[1],
+        helper[2] * n[0] - helper[0] * n[2],
+        helper[0] * n[1] - helper[1] * n[0],
+    ]);
+    let b = [
+        n[1] * t[2] - n[2] * t[1],
+        n[2] * t[0] - n[0] * t[2],
+        n[0] * t[1] - n[1] * t[0],
+    ];
+    let mut acc = [0.0f32, 0.0, 0.0];
+    let d_theta = (PI * 0.5) / rings as f32;
+    let d_phi = (2.0 * PI) / sectors as f32;
+    let mut i = 0usize;
+    while i < rings {
+        // Theta from the -n axis into the far side.
+        let theta = (i as f32 + 0.5) * d_theta;
+        let sin_t = theta.sin();
+        let cos_t = theta.cos();
+        let mut j = 0usize;
+        while j < sectors {
+            let phi = (j as f32 + 0.5) * d_phi;
+            let (sp, cp) = (phi.sin(), phi.cos());
+            let l = [
+                t[0] * sin_t * cp + b[0] * sin_t * sp
+                    - n[0] * cos_t,
+                t[1] * sin_t * cp + b[1] * sin_t * sp
+                    - n[1] * cos_t,
+                t[2] * sin_t * cp + b[2] * sin_t * sp
+                    - n[2] * cos_t,
+            ];
+            let f = ggx_btdf(tint, roughness, ior, n, l, v);
+            let w = cos_t * sin_t * d_theta * d_phi;
+            acc = add(acc, scale(f, w));
+            j += 1;
+        }
+        i += 1;
+    }
+    acc
+}
+
 // ---- Layered material (principled-shaped parameters) ----
 
 /// Parameter set in the shape of a principled surface:
@@ -411,9 +545,13 @@ impl MaterialBxdf {
 /// Evaluate one typed closure from closure.rt. The
 /// closure color is albedo for diffuse/sheen and F0
 /// for GGX reflection (the convention the closure
-/// table's data fields imply). Transmission closures
-/// (refraction / thin glass / BSSRDF) and NONE refuse
-/// loudly: no fake transmission term. Translucent is
+/// table's data fields imply). GGX refraction
+/// evaluates the Walter BTDF (color = transmitted
+/// tint, ior from the closure data; a refraction
+/// closure without an ior refuses loudly rather
+/// than inventing one). Thin glass / BSSRDF and
+/// NONE still refuse loudly: no fake term.
+/// Translucent is
 /// the wrap-diffuse back term, labelled approximation.
 pub fn eval_closure(
     p: ClosureSurfaceParams,
@@ -448,11 +586,21 @@ pub fn eval_closure(
             // not a transmission solve.
             Ok(scale(lambert_brdf(p.color), saturate(-dot(n, l))))
         }
+        ClosureType::BsdfMicrofacetGgxRefraction => {
+            if !p.has_ior || p.ior <= 0.0 {
+                Err(EeveeMaterialError::blocked(
+                    "GGX refraction closure without ior data",
+                ))
+            } else {
+                Ok(ggx_btdf(
+                    p.color, p.roughness, p.ior, n, l, v,
+                ))
+            }
+        }
         ClosureType::None
-        | ClosureType::BsdfMicrofacetGgxRefraction
         | ClosureType::BsdfThinGlassTransmission
         | ClosureType::BssrdfBurley => Err(EeveeMaterialError::blocked(
-            "closure transmission/BSSRDF evaluation (CPU reference covers diffuse/GGX/sheen/clearcoat only)",
+            "thin glass/BSSRDF closure evaluation (GGX refraction BTDF evaluates; thin/BSSRDF not done)",
         )),
     }
 }
@@ -703,8 +851,9 @@ pub fn selftest() -> EeveeMaterialResult<usize> {
         "clearcoat highlight",
     )?;
     passed += 1;
-    // Closure dispatch: diffuse/GGX/sheen evaluate,
-    // transmission family refuses loudly.
+    // Closure dispatch: diffuse/GGX/sheen and GGX
+    // refraction evaluate; thin glass/BSSRDF/NONE
+    // still refuse loudly.
     let mk = |ty: ClosureType, color: Rgb, rough: f32| {
         ClosureSurfaceParams {
             ty,
@@ -738,17 +887,17 @@ pub fn selftest() -> EeveeMaterialResult<usize> {
     )?;
     expect(
         eval_closure(
-            mk(
-                ClosureType::BsdfMicrofacetGgxRefraction,
-                albedo,
-                0.3,
-            ),
+            mk(ClosureType::BssrdfBurley, albedo, 0.0),
             n,
             n,
         )
         .is_err()
             && eval_closure(
-                mk(ClosureType::BssrdfBurley, albedo, 0.0),
+                mk(
+                    ClosureType::BsdfThinGlassTransmission,
+                    albedo,
+                    0.3,
+                ),
                 n,
                 n,
             )
@@ -759,7 +908,68 @@ pub fn selftest() -> EeveeMaterialResult<usize> {
                 n,
             )
             .is_err(),
-        "closure transmission blocked",
+        "thin glass/BSSRDF/NONE blocked",
+    )?;
+    passed += 1;
+    // GGX refraction BTDF: straight-through peak
+    // (L = -N, V = N) positive and falling with
+    // roughness; wrong-hemisphere directions are
+    // exactly zero; transmitted albedo at IOR 1.5
+    // lands near 1 - F0 = 0.96 and never above 1
+    // (the eta Jacobian factor is pinned by this
+    // integral, not by convention); closure
+    // dispatch evaluates refraction from behind
+    // and refuses it without ior data.
+    let behind = [0.0, 0.0, -1.0];
+    let bt_peak = |r: f32| {
+        ggx_btdf([1.0, 1.0, 1.0], r, 1.5, n, behind, n)[0]
+    };
+    expect(
+        bt_peak(0.2) > bt_peak(0.5)
+            && bt_peak(0.5) > 0.0
+            && ggx_btdf([1.0, 1.0, 1.0], 0.3, 1.5, n, n, n)
+                == [0.0, 0.0, 0.0]
+            && ggx_btdf(
+                [1.0, 1.0, 1.0],
+                0.3,
+                1.5,
+                n,
+                behind,
+                behind,
+            ) == [0.0, 0.0, 0.0],
+        "ggx btdf peak trend + hemisphere gates",
+    )?;
+    let a_trans =
+        transmitted_albedo([1.0, 1.0, 1.0], 0.4, 1.5, n, n, 64, 128);
+    let a_trans_rough =
+        transmitted_albedo([1.0, 1.0, 1.0], 0.9, 1.5, n, n, 64, 128);
+    expect(
+        a_trans[0] > 0.85
+            && a_trans[0] <= 1.0
+            && a_trans_rough[0] <= 1.0
+            && a_trans_rough[0] > 0.5,
+        "transmitted albedo near 1-F, bounded",
+    )?;
+    let refr = eval_closure(
+        mk(
+            ClosureType::BsdfMicrofacetGgxRefraction,
+            [1.0, 1.0, 1.0],
+            0.3,
+        ),
+        behind,
+        n,
+    )?;
+    let mut no_ior = mk(
+        ClosureType::BsdfMicrofacetGgxRefraction,
+        [1.0, 1.0, 1.0],
+        0.3,
+    );
+    no_ior.has_ior = false;
+    no_ior.ior = 0.0;
+    expect(
+        refr[0] > 0.0
+            && eval_closure(no_ior, behind, n).is_err(),
+        "refraction closure evaluates, missing ior refused",
     )?;
     passed += 1;
     Ok(passed)

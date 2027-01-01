@@ -119,8 +119,9 @@ Eevee 为 GPL-2.0-or-later，一行不抄。`bxdf.rt` 全部公式来自公开
 
 ## Blocked（大声拒绝，不假执行）
 
-- GGX refraction / thin glass / BSSRDF Burley 闭包求值：
-  `eval_closure` 返回 blocked 错误（透射/次表面求解未做）。
+- GGX refraction 闭包求值：当轮 blocked，后已真执行
+  （见文末 BTDF 节）；thin glass / BSSRDF Burley 仍
+  `eval_closure` 返回 blocked 错误。
 - 节点图 codegen（GPU_material → shader）、GPU 执行
   Eevee 编译出的 material/world shader（nodetree 产物、
   surf_world、gbuffer bin/灯光剔除/probe 积分管线）：
@@ -430,14 +431,13 @@ vcolor 线性中点，改为真采样渐变纹理。bob traced 仍
 
 ### 残余（loud 登记，不假修）
 
-- **GGX refraction / thin-glass 闭包求值**仍
-  blocked：`eval_closure` 对 transmission 族
-  继续大声拒绝；本节是屏幕空间单层折射采样，
-  不是闭包求解。**体积衰减**
+- **GGX refraction 闭包求值**当轮仍 blocked，
+  后已真执行（文末 BTDF 节）；thin-glass 仍
+  blocked。**体积衰减**
   （KHR_materials_volume attenuation/thickness
-  物理厚度）、多层折射、粗糙透射模糊
-  （roughness 只进 GGX 高光，透射采样未按
-  粗糙度扩散）均未做。
+  物理厚度）、多层折射均未做；粗糙透射扩散
+  当轮未做，后由 BTDF 背光瓣补（backdrop
+  采样本身仍未按粗糙度模糊，见文末残余）。
 - canopy 是合成椭球轮廓而非 car 真几何；
   thickness 0.06 是命名标度校准非物理厚度；
   反射采样以 backdrop 为 env 代理，**envAtlas**
@@ -641,3 +641,75 @@ rough_double/emissive_x07/direct_x07/env_bg，main.rt
   最低（clearcoat 乘积衰减 rim 压暗，如实报）；
   area LTC、envAtlas IBL 仍 blocked；真显卡未验
   （SwiftShader）。
+
+## GGX refraction 闭包真求值（BTDF，854×480 SwiftShader）
+
+攻掉 blocked 一项：GGX refraction 闭包不再大声拒绝，
+Walter et al. 2007 microfacet BTDF 真求值，粗糙透射
+扩散随之落地（此前 roughness 只进正面高光）。bob
+traced 仍唯一验收；帧只进 `build/`，不进
+preview/台账。bloom/reflect 未削（本节未动其面，
+welcome 五比值 gpu_probe 复跑不变）。
+
+- `bxdf.rt`（976 行）`ggx_btdf(tint, roughness, ior,
+  n, l, v)`：L 在界面远侧（NoL<0，介质 IOR）、V 近侧
+  （NoV>0，空气）；eta 加权半向量
+  `h=normalize(-(ior*L+V))`，Jacobian 因子
+  `ior²/(ior(L·h)+(V·h))²`——因子口径由能量积分
+  钉住而非约定：透射方向反照率 `transmitted_albedo`
+  （远半球中点求积）IOR 1.5 白 tint roughness 0.4
+  =0.960≈1−F0、0.7→0.944、1.0→0.887（单次散射
+  损失如实报），全程 ≤1；若用部分文献的 eta_o²
+  标注（对应交换方向约定）积分只有 (1−F)/ior²
+  ≈0.43。Fresnel Schlick 在 |V·h|、G 同高度相关
+  Smith（|NoL|）。错半球（L 在正面/V 在背面）
+  恰为 0。
+- `eval_closure`：refraction 闭包真分发 BTDF
+  （color=透射 tint、ior 取闭包 data）；缺 ior
+  数据大声拒绝不发明；thin glass/BSSRDF/NONE
+  继续 loud blocked（负向探针 selftest 钉住）。
+- transmission 面接通：canopy 背后方向光
+  （命名场景常量 BACK_LIGHT_DIR/COLOR，CPU/GLSL
+  同值）经 BTDF 进 `shade_pixel` 与 GLSL 镜像
+  （`ggx_btdf` GLSL 函数，fragment SPIR-V
+  3099→4116 词）；backdrop 采样是玻璃后环境、
+  与背光是两个源，不双计同一光。新增 rough
+  配置（roughness 0.45，其余 car Glass 真值）。
+
+### 量化（2027-01-01 本机 SwiftShader 软件 Vulkan）
+
+- readback vs CPU 逐像素（409920px/配置，854×480）：
+  car mean 0.3695B、opaque 0.3682B、ior-one
+  0.3686B、**rough 0.3683B**、car 重跑 0.3695B，
+  max 全 1B、bad 0；重跑字节一致；opaque/
+  ior-one/rough 三探针 readback 均与 car 不同；
+  坏 ICD BLOCKED exit 3、无帧。uniform 不变
+  96B/6 member。产物
+  `build/eevee-material-transmission-{car,opaque,ior-one,rough}.ppm`
+  （各 1229775B，不进仓；rough 本地转 PNG 目检：
+  BTDF 软瓣在 canopy 中左可见、暖条弯折保留）。
+- BTDF 瓣扩散（CPU canopy 内）：smooth（0.05）
+  峰 195.13 / 均值 0.002133，rough（0.45）峰
+  **0.1269** / 均值 **0.002192**——峰降三个数量级、
+  均值升，能量摊开而非压没；opaque 峰恰 0。
+  canopy 内均亮 0.1354→0.1370（背光项加入）。
+- crate selftest 86→88（bxdf BTDF +1、transmission
+  瓣扩散 +1）；CPU probe / gpu_probe（welcome
+  body 0.879/floor 1.127/backdrop 1.072/logo
+  0.959/softbox 0.899 不变）/ transmission_probe
+  全绿。
+
+### 残余（loud 登记，不假修）
+
+- thin glass / BSSRDF Burley 闭包仍 blocked；
+  体积衰减（attenuation/物理厚度）、多层折射
+  未做。backdrop 环境采样本身仍未按粗糙度
+  模糊（扩散只在方向背光 BTDF 瓣上，环境
+  透射模糊需 mip/预滤波，属 probe 面）。
+- Fresnel 为 Schlick 近似（非精确 Fresnel，
+  TIR 区以近似计）；近 delta 粗糙度透射反照率
+  固定网格欠读（0.05 积分 0.167 是求积欠采样
+  非能量丢失，门只用 roughness ≥0.2 档）。
+- canopy 合成椭球、thickness 命名标度、
+  envAtlas/area LTC 仍 blocked（probe/light
+  线面）；真显卡未验（SwiftShader 软件 Vulkan）。

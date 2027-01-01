@@ -15,11 +15,16 @@
 // reflected-direction sample of the same backdrop,
 // plus a GGX specular highlight at the material
 // roughness. This is the screen-space transmission
-// shape realtime engines use; it is NOT a GGX
-// refraction closure solve, NOT volumetric
-// attenuation, NOT multi-layer refraction -- those
-// stay loud blocked (bxdf eval_closure still refuses
-// the transmission family, docs register the rest).
+// shape realtime engines use. The directional
+// back light additionally goes through the true
+// GGX refraction BTDF (bxdf::ggx_btdf, Walter
+// 2007; eval_closure dispatches the refraction
+// closure to it), so roughness truly spreads the
+// transmitted lobe instead of only sharpening the
+// front highlight -- the rough-glass config in
+// the probe is that evidence. NOT volumetric
+// attenuation, NOT multi-layer refraction, NOT
+// thin glass/BSSRDF -- those stay loud blocked.
 //
 // Base colour: the Khronos original states no
 // baseColorFactor (white); the dark tint in the repo
@@ -44,7 +49,7 @@
 
 use crate::bxdf::{
     dot, f0_from_ior, fresnel_schlick, ggx_brdf,
-    normalize, saturate, Rgb, Vec3,
+    ggx_btdf, normalize, saturate, Rgb, Vec3,
 };
 use crate::error::{expect, EeveeMaterialResult};
 use crate::gradient::srgb_to_linear;
@@ -60,6 +65,15 @@ pub const BACKDROP_HEIGHT: u32 = 288;
 pub const CANOPY: [f32; 4] = [0.5, 0.47, 0.34, 0.31];
 /// Reflected-sample UV scale (env proxy distance).
 pub const REFLECT_SCALE: f32 = 0.12;
+/// Directional back light behind the canopy (to
+/// the light, far side: z < 0), evaluated through
+/// the GGX refraction BTDF. Named scene constant
+/// (a softbox behind the glass), same value in
+/// the GLSL mirror; intensity is small because
+/// the smooth-glass BTDF peak is needle-like --
+/// the rough config spreads the same energy.
+pub const BACK_LIGHT_DIR: Vec3 = [0.35, 0.30, -0.89];
+pub const BACK_LIGHT_COLOR: Rgb = [0.0064, 0.0060, 0.0056];
 
 #[derive(Clone, Copy, Debug)]
 pub struct GlassParams {
@@ -104,6 +118,41 @@ pub fn car_glass_ior_one() -> GlassParams {
     let mut p = car_glass();
     p.ior = 1.0;
     p
+}
+
+/// Rough-glass variant: same stated transmission/
+/// IOR, roughness 0.45. The BTDF back-light lobe
+/// must spread (peak down, canopy mean up vs the
+/// smooth needle); the screen-space sample alone
+/// could not show this (roughness never touched
+/// the transmitted term before the BTDF landed).
+pub fn car_glass_rough() -> GlassParams {
+    let mut p = car_glass();
+    p.roughness = 0.45;
+    p
+}
+
+/// BTDF back-light term at a canopy normal:
+/// f_t * Li * |NoL| * transmission, tint applied
+/// inside ggx_btdf. Zero when transmission is off
+/// (opaque probe stays opaque).
+pub fn btdf_back_term(params: &GlassParams, n: Vec3) -> Rgb {
+    let l = normalize(BACK_LIGHT_DIR);
+    let view: Vec3 = [0.0, 0.0, 1.0];
+    let f = ggx_btdf(
+        params.tint,
+        params.roughness,
+        params.ior,
+        n,
+        l,
+        view,
+    );
+    let w = (-dot(n, l)).max(0.0) * params.transmission;
+    [
+        f[0] * BACK_LIGHT_COLOR[0] * w,
+        f[1] * BACK_LIGHT_COLOR[1] * w,
+        f[2] * BACK_LIGHT_COLOR[2] * w,
+    ]
 }
 
 // ---- backdrop texels (regenerated, sRGB bytes) ----
@@ -299,6 +348,11 @@ pub fn shade_pixel(params: &GlassParams, u: f32, v: f32) -> Rgb {
     let l = normalize(params.light_dir);
     let no_l = saturate(dot(n, l));
     let spec = ggx_brdf([f0, f0, f0], params.roughness, n, l, view);
+    // Directional back light through the true GGX
+    // refraction BTDF (roughness spreads this lobe;
+    // the backdrop sample above is the environment
+    // behind the glass, a separate source).
+    let back = btdf_back_term(params, n);
     let mut glass = [0.0f32; 3];
     let mut c = 0usize;
     while c < 3 {
@@ -308,7 +362,8 @@ pub fn shade_pixel(params: &GlassParams, u: f32, v: f32) -> Rgb {
             + through * params.transmission;
         glass[c] = body * (1.0 - fres)
             + reflected[c] * fres
-            + spec[c] * params.light_color[c] * no_l;
+            + spec[c] * params.light_color[c] * no_l
+            + back[c];
         c += 1;
     }
     [
@@ -360,6 +415,11 @@ pub struct GlassStats {
     pub fresnel_rim: f32,
     pub inside_mean_lum: f32,
     pub outside_mean_lum: f32,
+    /// BTDF back-light term inside the canopy:
+    /// peak (needle at smooth roughness) and mean
+    /// (spread energy at rough roughness).
+    pub btdf_peak_lum: f32,
+    pub btdf_mean_lum: f32,
 }
 
 fn luminance(c: Rgb) -> f32 {
@@ -372,6 +432,8 @@ pub fn glass_stats(params: &GlassParams) -> GlassStats {
     let mut max_offset = 0.0f32;
     let mut diff_sum = 0.0f32;
     let mut inside_sum = 0.0f32;
+    let mut btdf_sum = 0.0f32;
+    let mut btdf_peak = 0.0f32;
     let mut outside_sum = 0.0f32;
     let mut outside_n = 0usize;
     let mut y = 0u32;
@@ -399,6 +461,11 @@ pub fn glass_stats(params: &GlassParams) -> GlassStats {
                     .abs();
                     inside_sum +=
                         luminance(shade_pixel(params, u, v));
+                    let bt = luminance(btdf_back_term(params, n));
+                    btdf_sum += bt;
+                    if bt > btdf_peak {
+                        btdf_peak = bt;
+                    }
                 }
                 None => {
                     outside_n += 1;
@@ -420,6 +487,8 @@ pub fn glass_stats(params: &GlassParams) -> GlassStats {
         fresnel_rim: fresnel_schlick(0.05, [f0, f0, f0])[0],
         inside_mean_lum: inside_sum / glass_pixels as f32,
         outside_mean_lum: outside_sum / outside_n as f32,
+        btdf_peak_lum: btdf_peak,
+        btdf_mean_lum: btdf_sum / glass_pixels as f32,
     }
 }
 
@@ -506,6 +575,39 @@ vec3 ggx_spec(vec3 f0, float roughness,\n\
     vec3 f = f0 + (vec3(1.0) - f0) * (m2 * m2 * m);\n\
     return f * (d * g / (4.0 * no_l * no_v));\n\
 }\n\
+float fabs1(float x) { return max(x, -x); }\n\
+vec3 ggx_btdf(vec3 tint, float roughness,\n\
+              float ior, vec3 n, vec3 l, vec3 v) {\n\
+    float no_l = dot(n, l);\n\
+    float no_v = dot(n, v);\n\
+    if (no_l >= 0.0 || no_v <= 0.0 || ior <= 0.0) {\n\
+        return vec3(0.0);\n\
+    }\n\
+    vec3 h_raw = -(ior * l + v);\n\
+    if (dot(h_raw, h_raw) <= 0.000000000001) {\n\
+        return vec3(0.0);\n\
+    }\n\
+    vec3 h = safe_normalize(h_raw);\n\
+    float no_h = dot(n, h);\n\
+    if (no_h <= 0.0) { return vec3(0.0); }\n\
+    float lo_h = dot(l, h);\n\
+    float vo_h = dot(v, h);\n\
+    float denom = ior * lo_h + vo_h;\n\
+    if (fabs1(denom) <= 0.00000001) {\n\
+        return vec3(0.0);\n\
+    }\n\
+    float ft = (ior - 1.0) / (ior + 1.0);\n\
+    float f0 = ft * ft;\n\
+    float fm = 1.0 - sat(fabs1(vo_h));\n\
+    float fm2 = fm * fm;\n\
+    float fres = f0 + (1.0 - f0) * (fm2 * fm2 * fm);\n\
+    float d = ggx_d(sat(no_h), roughness);\n\
+    float g = smith_g(-no_l, no_v, roughness);\n\
+    float jac = fabs1(lo_h * vo_h) / (-no_l * no_v)\n\
+        * (ior * ior * (1.0 - fres) * g * d)\n\
+        / (denom * denom);\n\
+    return tint * jac;\n\
+}\n\
 void main() {\n\
     vec2 uv = vec2(gl_FragCoord.x / trans.view_size.x,\n\
                    gl_FragCoord.y / trans.view_size.y);\n\
@@ -544,9 +646,19 @@ void main() {\n\
             * (0.35 + 0.65 * no_l);\n\
         vec3 body = opaque * (1.0 - trans.glass.x)\n\
             + through * trans.glass.x;\n\
+        vec3 back_l = safe_normalize(\n\
+            vec3(0.35, 0.30, -0.89));\n\
+        vec3 back_f = ggx_btdf(trans.tint.rgb,\n\
+            trans.glass.z, trans.glass.y, n, back_l,\n\
+            view);\n\
+        float back_w = max(-dot(n, back_l), 0.0)\n\
+            * trans.glass.x;\n\
+        vec3 back = back_f\n\
+            * vec3(0.0064, 0.0060, 0.0056) * back_w;\n\
         vec3 glass = body * (1.0 - fres)\n\
             + reflected * fres\n\
-            + spec * trans.light_color.rgb * no_l;\n\
+            + spec * trans.light_color.rgb * no_l\n\
+            + back;\n\
         linear = bg * (1.0 - coverage)\n\
             + glass * coverage;\n\
     }\n\
@@ -739,8 +851,24 @@ pub fn selftest() -> EeveeMaterialResult<usize> {
     expect(
         contains(FRAGMENT_GLSL, "backdrop_tex")
             && contains(FRAGMENT_GLSL, "snell_refract")
+            && contains(FRAGMENT_GLSL, "ggx_btdf")
             && contains(FRAGMENT_GLSL, "texture(backdrop_tex"),
-        "transmission glsl sampler + snell present",
+        "transmission glsl sampler + snell + btdf present",
+    )?;
+    passed += 1;
+    // BTDF back-light lobe: rough glass spreads it
+    // (peak down vs smooth needle, canopy mean up),
+    // opaque probe has exactly none, rough frame
+    // differs from smooth on CPU.
+    let rough_stats = glass_stats(&car_glass_rough());
+    expect(
+        stats.btdf_peak_lum > rough_stats.btdf_peak_lum
+            && rough_stats.btdf_mean_lum > stats.btdf_mean_lum
+            && rough_stats.btdf_mean_lum > 0.0
+            && glass_stats(&car_glass_opaque()).btdf_peak_lum
+                == 0.0
+            && render_cpu_rgba(&car_glass_rough()) != frame,
+        "btdf lobe spreads with roughness, opaque none",
     )?;
     passed += 1;
     Ok(passed)
