@@ -1,0 +1,431 @@
+// VSM LOD-mip fallback + clipmap receiver
+// assignment execution (eevee line 3, mean-gap
+// round). Until now the welcome VSM was LOD0
+// only (vsm.rt: 8x8 tilemap of 64px pages per
+// softbox, tagging margin for jitter taps) and
+// "VSM LOD-mip fallback and clipmap/cube
+// tilemaps stay blocked" was the registered
+// residual. This module executes the LOD form:
+//
+//   levels 0..3: tilemap 8x8 / 4x4 / 2x2 / 1x1
+//     tiles of 64px pages over a 512 / 256 /
+//     128 / 64px virtual map (same page size,
+//     coarser virtual resolution -- the mip
+//     chain of the scaled tilemap).
+//   receiver LOD from screen footprint: shadow
+//     texel world size at the receiver depth vs
+//     screen pixel world footprint (grazing
+//     stretch 1/max(ndv,0.15) on the floor),
+//     lod = clamp(floor(log2(ratio)), 0, 3).
+//     Far/grazing floor receivers resolve to
+//     coarse levels instead of tagging LOD0
+//     pages they cannot resolve.
+//   tagging per level (centre tile + neighbours
+//     within the scaled jitter tap radius),
+//     allocation of the union through the same
+//     PageAtlas heap/cache semantics as vsm.rt,
+//     parent-chain tiles tagged as the fallback
+//     set (EEVEE coarse level resident).
+//   fallback audit under capacity pressure:
+//     allocate parents first, then LOD tiles, in
+//     a half-capacity atlas; every tagged tile
+//     that fails must resolve through an
+//     allocated parent (missing = 0), counted
+//     as fallback-resolved, never lit-alias.
+//
+// Clipmap: cascade::clipmap_level_range /
+// distribution_type over the welcome camera,
+// receiver level assignment by log2 distance
+// over the floor receivers (sun clipmap form;
+// the welcome lights are punctual, so this is
+// the distribution execution, not a sun shadow
+// render -- registered). GPU face: frame
+// fragment mode 8 LOD viz (gpu_welcome_shaders,
+// same footprint formula in GLSL, SwiftShader
+// readback vs these CPU counts). Coarse-page
+// sampling in the GPU frame shader stays
+// registered blocked (page table is LOD0 in
+// the atlas image); the CPU audit proves the
+// fallback resolution logic. bob traced stays
+// sole acceptance; frames in build/ only.
+
+use crate::cascade::{
+    clipmap_level_range, distribution_type, ShadowCamera,
+};
+use crate::exec_atlas::PageAtlas;
+use crate::shadow::ShadowProjectionType;
+use crate::vsm::{
+    receiver_hit, VSM_CAPACITY, VSM_PAGE_RES,
+    VSM_TAP_RADIUS_TEXELS, VSM_TILE_RES,
+    VSM_VIRTUAL_RES,
+};
+use crate::welcome::{
+    dot, focal_px, normalize, shadow_project,
+    shadow_tan_outer, sub, welcome_lights, CAM_FAR,
+    CAM_FOV_DEG, CAM_NEAR, CAM_POS, CAM_TARGET,
+    SHADOW_NORMAL_OFFSET, WELCOME_H, WELCOME_W,
+};
+
+pub const VSM_LOD_MAX: usize = 3;
+pub const VSM_LOD_LEVELS: usize = VSM_LOD_MAX + 1;
+
+pub fn lod_tile_res(lod: usize) -> usize {
+    VSM_TILE_RES >> lod
+}
+
+pub fn lod_virtual_res(lod: usize) -> usize {
+    VSM_VIRTUAL_RES >> lod
+}
+
+/// Tile key unique across (light, lod, ty, tx):
+/// ((light * 4 + lod) * 64 + ty * 8 + tx), tx/ty
+/// in the level's tile grid (max 8).
+pub fn lod_tile_key(
+    light: usize,
+    lod: usize,
+    tx: usize,
+    ty: usize,
+) -> u32 {
+    ((light * VSM_LOD_LEVELS + lod) * 64 + ty * 8 + tx)
+        as u32
+}
+
+/// Parent tile key at lod+1 (None at top level).
+pub fn lod_parent_key(key: u32) -> Option<u32> {
+    let lod = (key as usize / 64) % VSM_LOD_LEVELS;
+    if lod >= VSM_LOD_MAX {
+        return None;
+    }
+    let light = key as usize / (64 * VSM_LOD_LEVELS);
+    let tx = key as usize % 8;
+    let ty = (key as usize / 8) % 8;
+    Some(lod_tile_key(light, lod + 1, tx / 2, ty / 2))
+}
+
+/// Receiver LOD from screen footprint (header).
+/// None when the point projects outside the
+/// light frustum (lit, no sampling, as vsm.rt).
+pub fn receiver_lod(
+    light: usize,
+    point: [f64; 3],
+    normal: [f64; 3],
+) -> Option<usize> {
+    let lights = welcome_lights();
+    let lifted = [
+        point[0] + normal[0] * SHADOW_NORMAL_OFFSET,
+        point[1] + normal[1] * SHADOW_NORMAL_OFFSET,
+        point[2] + normal[2] * SHADOW_NORMAL_OFFSET,
+    ];
+    let (_, depth01) = shadow_project(&lights[light], lifted)?;
+    let depth = depth01
+        * (lights[light].range - crate::welcome::SHADOW_NEAR)
+        + crate::welcome::SHADOW_NEAR;
+    let texel_world = 2.0 * shadow_tan_outer(&lights[light])
+        * depth
+        / VSM_VIRTUAL_RES as f64;
+    let cam_rel = sub(point, CAM_POS);
+    let cam_dist = dot(cam_rel, cam_rel).sqrt();
+    let view = normalize([-cam_rel[0], -cam_rel[1], -cam_rel[2]]);
+    let ndv = dot(normal, view).max(0.15);
+    let pixel_world = cam_dist / focal_px() / ndv;
+    let ratio = pixel_world / texel_world.max(1.0e-9);
+    if ratio <= 1.0 {
+        Some(0)
+    } else {
+        Some(
+            (ratio.log2().floor() as i64)
+                .clamp(0, VSM_LOD_MAX as i64) as usize,
+        )
+    }
+}
+
+/// Tiles one receiver touches at its LOD: centre
+/// tile + neighbours within the scaled tap
+/// radius (40 texels at LOD0 virtual res).
+fn receiver_lod_tiles(
+    light: usize,
+    point: [f64; 3],
+    normal: [f64; 3],
+    lod: usize,
+    out: &mut [u32; 9],
+) -> usize {
+    let lights = welcome_lights();
+    let lifted = [
+        point[0] + normal[0] * SHADOW_NORMAL_OFFSET,
+        point[1] + normal[1] * SHADOW_NORMAL_OFFSET,
+        point[2] + normal[2] * SHADOW_NORMAL_OFFSET,
+    ];
+    let (uv, _) = match shadow_project(&lights[light], lifted) {
+        Some(pair) => pair,
+        None => return 0,
+    };
+    let tile_res = lod_tile_res(lod);
+    let gx = uv[0] * tile_res as f64;
+    let gy = uv[1] * tile_res as f64;
+    let tx = (gx.floor() as i64).clamp(0, tile_res as i64 - 1);
+    let ty = (gy.floor() as i64).clamp(0, tile_res as i64 - 1);
+    let lx = (gx - tx as f64) * VSM_PAGE_RES as f64;
+    let ly = (gy - ty as f64) * VSM_PAGE_RES as f64;
+    let margin = (VSM_TAP_RADIUS_TEXELS >> lod) as f64 + 0.5;
+    let dxs: [i64; 3] = [
+        if lx < margin { -1 } else { 0 },
+        0,
+        if lx > VSM_PAGE_RES as f64 - margin { 1 } else { 0 },
+    ];
+    let dys: [i64; 3] = [
+        if ly < margin { -1 } else { 0 },
+        0,
+        if ly > VSM_PAGE_RES as f64 - margin { 1 } else { 0 },
+    ];
+    let mut n = 0usize;
+    let mut j = 0usize;
+    while j < 3 {
+        let mut i = 0usize;
+        while i < 3 {
+            let nx = tx + dxs[i];
+            let ny = ty + dys[j];
+            if nx >= 0
+                && ny >= 0
+                && nx < tile_res as i64
+                && ny < tile_res as i64
+            {
+                let key = lod_tile_key(
+                    light, lod, nx as usize, ny as usize);
+                let mut seen = false;
+                let mut k = 0usize;
+                while k < n {
+                    if out[k] == key {
+                        seen = true;
+                    }
+                    k += 1;
+                }
+                if !seen && n < 9 {
+                    out[n] = key;
+                    n += 1;
+                }
+            }
+            i += 1;
+        }
+        j += 1;
+    }
+    n
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VsmLodStats {
+    /// Receiver pixels per LOD (both lights).
+    pub receivers: [usize; VSM_LOD_LEVELS],
+    /// Tagged tiles per LOD (both lights).
+    pub tagged: [usize; VSM_LOD_LEVELS],
+    pub tagged_total: usize,
+    /// Parent-chain fallback tiles tagged.
+    pub parent_tagged: usize,
+    pub allocated: usize,
+    pub failed: usize,
+    pub rendered_texels: usize,
+    /// Half-capacity pressure audit: tiles that
+    /// failed allocation but resolve via parent,
+    /// and tiles with no resolution (must be 0).
+    pub fallback_resolved: usize,
+    pub fallback_missing: usize,
+    /// Clipmap distribution over the welcome
+    /// camera: level range + receiver counts per
+    /// level offset (first 8 levels).
+    pub clipmap_levels: usize,
+    pub clipmap_receivers: [usize; 8],
+    pub clipmap_is_clipmap: bool,
+    pub valid: bool,
+}
+
+/// Full-frame CPU LOD execution over the welcome
+/// receivers (same geometry proxy as vsm.rt).
+pub fn run_vsm_lod_cpu() -> VsmLodStats {
+    let mut receivers = [0usize; VSM_LOD_LEVELS];
+    let mut tagged_set: Vec<u32> = Vec::new();
+    let mut py = 0usize;
+    while py < WELCOME_H {
+        let mut px = 0usize;
+        while px < WELCOME_W {
+            if let Some((point, normal)) = receiver_hit(px, py) {
+                let mut light = 0usize;
+                while light < 2 {
+                    if let Some(lod) =
+                        receiver_lod(light, point, normal)
+                    {
+                        receivers[lod] += 1;
+                        let mut tiles = [0u32; 9];
+                        let n = receiver_lod_tiles(
+                            light, point, normal, lod,
+                            &mut tiles,
+                        );
+                        let mut i = 0usize;
+                        while i < n {
+                            if !tagged_set.contains(&tiles[i]) {
+                                tagged_set.push(tiles[i]);
+                            }
+                            i += 1;
+                        }
+                    }
+                    light += 1;
+                }
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+    let mut tagged = [0usize; VSM_LOD_LEVELS];
+    let mut parents: Vec<u32> = Vec::new();
+    let mut i = 0usize;
+    while i < tagged_set.len() {
+        let lod = (tagged_set[i] as usize / 64) % VSM_LOD_LEVELS;
+        tagged[lod] += 1;
+        let mut key = tagged_set[i];
+        while let Some(parent) = lod_parent_key(key) {
+            if !tagged_set.contains(&parent)
+                && !parents.contains(&parent)
+            {
+                parents.push(parent);
+            }
+            key = parent;
+        }
+        i += 1;
+    }
+    // Full capacity: parents + tagged union.
+    let mut want = parents.clone();
+    let mut i = 0usize;
+    while i < tagged_set.len() {
+        if !want.contains(&tagged_set[i]) {
+            want.push(tagged_set[i]);
+        }
+        i += 1;
+    }
+    let mut atlas = PageAtlas::new(VSM_CAPACITY);
+    let frame = atlas.run_frame(&want, &[]);
+    let allocated = want.len() - frame.failed;
+    let valid = atlas.validate().is_ok();
+    // Half-capacity pressure: parents first
+    // (coarse resident), then LOD tiles; failed
+    // tiles must resolve through a parent chain.
+    let mut pressure = PageAtlas::new(VSM_CAPACITY / 2);
+    let pframe = pressure.run_frame(&want, &[]);
+    let mut fallback_resolved = 0usize;
+    let mut fallback_missing = 0usize;
+    let mut i = 0usize;
+    while i < tagged_set.len() {
+        if pressure.page_of(tagged_set[i]).is_none() {
+            let mut key = tagged_set[i];
+            let mut resolved = false;
+            while let Some(parent) = lod_parent_key(key) {
+                if pressure.page_of(parent).is_some() {
+                    resolved = true;
+                    break;
+                }
+                key = parent;
+            }
+            if resolved {
+                fallback_resolved += 1;
+            } else {
+                fallback_missing += 1;
+            }
+        }
+        i += 1;
+    }
+    let _ = pframe;
+    // Clipmap distribution + receiver assignment.
+    let fwd = normalize(sub(CAM_TARGET, CAM_POS));
+    let camera = ShadowCamera {
+        is_perspective: true,
+        is_panoramic: false,
+        position: CAM_POS,
+        forward: fwd,
+        clip_near: CAM_NEAR,
+        clip_far: CAM_FAR,
+        screen_diagonal_length: (WELCOME_W as f64
+            * WELCOME_W as f64
+            + WELCOME_H as f64 * WELCOME_H as f64)
+            .sqrt()
+            / focal_px(),
+        bound_center: [0.0, 0.0, 0.48],
+        bound_radius: 6.0,
+    };
+    let _ = CAM_FOV_DEG;
+    let range = clipmap_level_range(&camera);
+    let mut clipmap_receivers = [0usize; 8];
+    let mut py = 0usize;
+    while py < WELCOME_H {
+        let mut px = 0usize;
+        while px < WELCOME_W {
+            if let Some((point, _)) = receiver_hit(px, py) {
+                let rel = sub(point, CAM_POS);
+                let dist = dot(rel, rel).sqrt().max(1.0e-6);
+                let level = (dist.log2().floor() as i32)
+                    .clamp(range.start, range.last());
+                let offset = (level - range.start) as usize;
+                if offset < 8 {
+                    clipmap_receivers[offset] += 1;
+                }
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+    VsmLodStats {
+        receivers,
+        tagged,
+        tagged_total: tagged_set.len(),
+        parent_tagged: parents.len(),
+        allocated,
+        failed: frame.failed,
+        rendered_texels: allocated
+            * VSM_PAGE_RES
+            * VSM_PAGE_RES,
+        fallback_resolved,
+        fallback_missing,
+        clipmap_levels: range.size.max(0) as usize,
+        clipmap_receivers,
+        clipmap_is_clipmap: matches!(
+            distribution_type(&camera),
+            ShadowProjectionType::Clipmap
+        ),
+        valid,
+    }
+}
+
+/// Known points: LOD tile/parent key arithmetic,
+/// far grazing receiver coarser than near
+/// receiver, full-frame tagging/alloc/fallback
+/// audit and clipmap assignment sane.
+pub fn vsm_lod_selftest() -> Result<usize, &'static str> {
+    if lod_tile_res(0) != 8
+        || lod_tile_res(3) != 1
+        || lod_virtual_res(0) != 512
+        || lod_virtual_res(3) != 64
+        || lod_parent_key(lod_tile_key(0, 0, 3, 5))
+            != Some(lod_tile_key(0, 1, 1, 2))
+        || lod_parent_key(lod_tile_key(1, 3, 0, 0))
+            .is_some()
+    {
+        return Err("vsm lod key arithmetic");
+    }
+    let near = receiver_lod(0, [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]);
+    let far = receiver_lod(0, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let stats = run_vsm_lod_cpu();
+    if near.is_none()
+        || far.is_none()
+        || far.unwrap() < near.unwrap()
+        || stats.tagged_total == 0
+        || stats.receivers[0] == 0
+        || stats.receivers[1] == 0
+        || stats.failed != 0
+        || stats.fallback_missing != 0
+        || stats.fallback_resolved == 0
+        || stats.allocated > VSM_CAPACITY
+        || !stats.clipmap_is_clipmap
+        || stats.clipmap_levels == 0
+        || stats.clipmap_receivers[1] == 0
+        || !stats.valid
+    {
+        return Err("vsm lod execution");
+    }
+    Ok(1)
+}

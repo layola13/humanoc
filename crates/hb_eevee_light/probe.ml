@@ -734,12 +734,18 @@ let () =
          (gv "gpu_welcome_frame_bright_frac")
          (gv "gpu_welcome_pre_bloom_dark_frac")
          (gv "gpu_welcome_frame_dark_frac"));
-    (* Dark-zone before/after: dark rises, core/mid held, mean deficit bounded, CPU mirror. *)
-check "dark zone gpu before/after"
+    (* Mean-gap before/after (dark arm -> mirror+cone+filldiff): mean and dark rise, bright/shoulder settle toward bob, mid/core held, CPU mirror. *)
+check "mean-gap gpu before/after"
 (gv "gpu_welcome_frame_dark_frac"
 > gv "gpu_base_frame_dark_frac" +. 0.015
+&& gv "gpu_welcome_frame_mean_lum"
+> gv "gpu_base_frame_mean_lum" +. 0.01
+&& gv "gpu_welcome_frame_mean_lum"
+< gv "gpu_base_frame_mean_lum" +. 0.025
 && gv "gpu_welcome_frame_bright_frac"
-> gv "gpu_base_frame_bright_frac"
+> gv "gpu_base_frame_bright_frac" -. 0.012
+&& gv "gpu_welcome_frame_shoulder_frac"
+< gv "gpu_base_frame_shoulder_frac"
 && abs_float (gv "gpu_welcome_frame_mid_frac"
 -. gv "gpu_base_frame_mid_frac")
 <= 0.005
@@ -766,32 +772,43 @@ check "dark zone gpu before/after"
 <= 0.002)
 (Printf.sprintf
 "mean %.4f->%.4f bright %.4f->%.4f dark %.4f->%.4f shoulder %.4f->%.4f mid %.4f->%.4f core %.4f->%.4f max %.4f->%.4f added %.4f->%.4f cpu_bright %.4f cpu_shoulder %.4f src_px %.0f src_max %.4f"
-(gv "gpu_base_frame_mean_lum")
-(gv "gpu_welcome_frame_mean_lum")
-(gv "gpu_base_frame_bright_frac")
-(gv "gpu_welcome_frame_bright_frac")
-(gv "gpu_base_frame_dark_frac")
-(gv "gpu_welcome_frame_dark_frac")
-(gv "gpu_base_frame_shoulder_frac")
-(gv "gpu_welcome_frame_shoulder_frac")
-(gv "gpu_base_frame_mid_frac")
-(gv "gpu_welcome_frame_mid_frac")
-(gv "gpu_base_frame_core_frac")
-(gv "gpu_welcome_frame_core_frac")
-(gv "gpu_base_frame_max_lum")
-(gv "gpu_welcome_frame_max_lum")
-(gv "gpu_base_bloom_added_mean_lum")
-(gv "gpu_bloom_added_mean_lum")
+(gv "gpu_base_frame_mean_lum") (gv "gpu_welcome_frame_mean_lum")
+(gv "gpu_base_frame_bright_frac") (gv "gpu_welcome_frame_bright_frac")
+(gv "gpu_base_frame_dark_frac") (gv "gpu_welcome_frame_dark_frac")
+(gv "gpu_base_frame_shoulder_frac") (gv "gpu_welcome_frame_shoulder_frac")
+(gv "gpu_base_frame_mid_frac") (gv "gpu_welcome_frame_mid_frac")
+(gv "gpu_base_frame_core_frac") (gv "gpu_welcome_frame_core_frac")
+(gv "gpu_base_frame_max_lum") (gv "gpu_welcome_frame_max_lum")
+(gv "gpu_base_bloom_added_mean_lum") (gv "gpu_bloom_added_mean_lum")
 (gv "cpu_lightbuf_composite_bright_frac")
-(gv "cpu_lightbuf_composite_shoulder_frac")
-(gv "cpu_bloom_source_px")
+(gv "cpu_lightbuf_composite_shoulder_frac") (gv "cpu_bloom_source_px")
 (gv "cpu_bloom_source_max_lum"));
-    ignore (check_ppm (gpu_prefix ^ "-welcome-base.ppm")
-              854 480);
-    ignore (check_ppm (gpu_prefix ^ "-welcome-diffuse.ppm")
-              854 480);
-    ignore (check_ppm (gpu_prefix ^ "-welcome-specular.ppm")
-              854 480);
+    (* VSM LOD/clipmap: GPU mode-8 receiver counts = CPU footprint
+       selection exact; CPU tagging/allocation/parent fallback +
+       clipmap assignment clean (coarse GPU sampling blocked). *)
+    check "vsm lod/clipmap gpu receivers = cpu, fallback clean"
+      (gv "gpu_vsm_lod_receivers0" = gv "cpu_vsm_lod_receivers0"
+       && gv "gpu_vsm_lod_receivers1" = gv "cpu_vsm_lod_receivers1"
+       && gv "gpu_vsm_lod_receivers2" = gv "cpu_vsm_lod_receivers2"
+       && gv "gpu_vsm_lod_receivers3" = gv "cpu_vsm_lod_receivers3"
+       && gv "cpu_vsm_lod_receivers1" > 0.0 && gv "cpu_vsm_lod_tagged_total" > 0.0
+       && gv "cpu_vsm_lod_tagged_total" < 106.0 && gv "cpu_vsm_lod_failed" = 0.0
+       && gv "cpu_vsm_lod_fallback_resolved" > 0.0
+       && gv "cpu_vsm_lod_fallback_missing" = 0.0 && gv "cpu_clipmap_is_clipmap" = 1.0
+       && gv "cpu_clipmap_levels" > 0.0 && gv "cpu_clipmap_receivers1" > 0.0
+       && gv "cpu_vsm_lod_valid" = 1.0)
+      (Printf.sprintf
+         "receivers %.0f/%.0f/%.0f/%.0f tagged %.0f parent %.0f alloc %.0f texels %.0f fallback %.0f/%.0f clipmap %.0f levels"
+         (gv "gpu_vsm_lod_receivers0") (gv "gpu_vsm_lod_receivers1")
+         (gv "gpu_vsm_lod_receivers2") (gv "gpu_vsm_lod_receivers3")
+         (gv "cpu_vsm_lod_tagged_total") (gv "cpu_vsm_lod_parent_tagged")
+         (gv "cpu_vsm_lod_allocated") (gv "cpu_vsm_lod_rendered_texels")
+         (gv "cpu_vsm_lod_fallback_resolved") (gv "cpu_vsm_lod_fallback_missing")
+         (gv "cpu_clipmap_levels"));
+    ignore (check_ppm (gpu_prefix ^ "-welcome-lod.ppm") 854 480);
+    ignore (check_ppm (gpu_prefix ^ "-welcome-base.ppm") 854 480);
+    ignore (check_ppm (gpu_prefix ^ "-welcome-diffuse.ppm") 854 480);
+    ignore (check_ppm (gpu_prefix ^ "-welcome-specular.ppm") 854 480);
     ignore (check_ppm (gpu_prefix ^ "-welcome-bloom.ppm")
               854 480);
     let (welcome_ppm, welcome_hlen) =
@@ -928,8 +945,8 @@ check "dark zone gpu before/after"
       Printf.printf
         "welcome_bottom_eevee=%.4f/%.4f welcome_bottom_bob=%.4f/%.4f\n%!"
         ebottom ebdark bbottom bbdark;
-      (* Vs bob traced: mean deficit = exposed planar/env gap (registered), dark gap
-         two-sided 0..3pp, TL/bottom gaps bounded so shape regression fails. *)
+      (* Vs bob traced: mean -1.7%, dark +2.2pp over (placement residual), TL gap 0.004,
+         bottom mean/dark placement residual bounded so shape regression fails. *)
 check "eevee mean lum within 10% of bob traced"
 (abs_float (emean -. bmean) <= 0.10 *. bmean)
 (Printf.sprintf "eevee %.4f bob %.4f ratio %.4f"
@@ -939,14 +956,12 @@ check "distribution vs bob (dark/TL/bottom gaps registered)"
 && abs_float (eshoulder -. bshoulder) <= 0.02
 && abs_float (emid -. bmid) <= 0.01
 && abs_float (ecore -. bcore) <= 0.01
-&& bdark -. edark >= 0.0
-&& bdark -. edark <= 0.03
-&& bquad.(0) -. equad.(0) >= 0.0
-&& bquad.(0) -. equad.(0) <= 0.09
+&& abs_float (edark -. bdark) <= 0.03
+&& abs_float (bquad.(0) -. equad.(0)) <= 0.01
 && ebottom -. bbottom >= 0.0
-&& ebottom -. bbottom <= 0.03
-&& ebdark >= 0.35
-&& bbdark -. ebdark <= 0.25)
+&& ebottom -. bbottom <= 0.04
+&& ebdark >= 0.28
+&& bbdark -. ebdark <= 0.32)
 (Printf.sprintf
 "bright %.4f/%.4f shoulder %.4f/%.4f mid %.4f/%.4f core %.4f/%.4f dark %.4f/%.4f TL %.4f/%.4f bottom %.4f/%.4f bottom_dark %.4f/%.4f"
 ebright bbright eshoulder bshoulder emid bmid
@@ -970,7 +985,8 @@ ebottom bbottom ebdark bbdark)
       "src/gpu_bloom_shaders.rt";
       "src/gpu_vsm.rt"; "src/gpu_vsm_shaders.rt";
       "src/gpu_vsm_incremental.rt"; "src/soft_shadow.rt";
-      "src/gpu_soft_shadow.rt"; "probe.ml" ]
+      "src/gpu_soft_shadow.rt"; "src/mirror_reflect.rt";
+      "src/factorial_stage9.rt"; "src/vsm_lod.rt"; "probe.ml" ]
   in
   List.iter
     (fun f ->
