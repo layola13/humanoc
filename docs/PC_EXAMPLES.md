@@ -96,8 +96,8 @@ preview/台账/相似度。
 | camera-frame/volumetric-fog-shafts | 4 | 478 | examples/playcanvas_volumetric_fog_shafts | 已建例（下表，91±5） |
 | demos/car-showcase | 6 | 1985 | examples/playcanvas_car | 已建例（下表，91） |
 | demos/catapult | 4 | 2539 | examples/playcanvas_catapult | 已建例（下表，线5第15例，82±5 未达90） |
-| demos/ocean-assault | 6 | 1905 | — | 未映射（音频/游戏逻辑面） |
-| demos/splash-one | 9 | 13258 | — | 未映射（地形/音频/HUD 面） |
+| demos/ocean-assault | 6 | 1905 | examples/playcanvas_ocean_assault | 线5认领第16例（2027-01-01，与线4错开；真 sprite sheet 纹理 quad，音频/游戏逻辑/HUD blocked/排除） |
+| demos/splash-one | 9 | 13258 | examples/playcanvas_splash_one | 线5认领第17例（2027-01-01，与线4错开；真 experimental-fighter GLB + 地形公式，HUD/音频排除/blocked） |
 | demos/villa-sales | 4 | 1561 | — | 未映射 |
 | demos/welcome | 3 | 540 | examples/playcanvas_welcome | 已建例（下表，90 恰线±5） |
 
