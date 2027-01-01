@@ -950,6 +950,87 @@ bounce 一次解析无遮挡、fog glow 高斯落点非逐
 只落 build/，不进 preview/台账，bob traced
 唯一验收。
 
+## rect specular 辐射度界 + 粗糙度门控标定（线1，2027-01-01）
+
+诊断先行（同树基线逐数复现 487732f：welcome mean
+(72.1,68.8,62.6) vs bob traced (70.4,71.4,60.1)、
+bright 11.65/core 5.83/halo 6.13/dark 28.02 vs
+14.95/4.69/6.19/28.29）：core 过冲在左地板条纹
+r2c0/r3c0 core 9.5/8.6% vs bob 0（直接 GGX
+specular，反射归因已证）；bright 缺口主因面板围边
+辉光面积（顶行 bright 宽 eevee ~118px vs bob
+~220px，面板 core 面积已同量级）；G 缺口 -2.7
+在 teal/warm/neutral 全类（-4.1/-5.0/-0.8），B
+全帧过剩。地板 roughness 0.07（alpha 0.0049）
+的 GGX lobe 远窄于 0.5x2 softbox 的 2x8 分层采样
+间距：点采样是 spike 估计器，命中 lobe 的样本
+BRDF 高出 rect 积分几个量级，deferred clamp 16
+把 spike 变成饱和 core 条纹；且 Extract 同一
+softbox 双声明（面板 emissive 3 与 area power
+70），area 隐含帧尺度源辐射度
+pi*power*light_scale/area=28.6 为面板 9.5 倍，
+bob 侧 area 辐射度x曝光 5.6 对面板 0.75 为
+7.4 倍——近镜面 rect 积分量级本身过高。
+
+机制（真分布、非全局曝光，Eevee GPL 一行不抄，
+公开辐射度形式自有语义）：(1) rect specular
+源辐射度界 `area_light::specular_radiance_cap`：
+逐灯 specular 积分上限 pi*E(ndv,roughness)*L*color
+（L=power*light_scale/area，E 取 material 线
+GGX 方向反照率 LUT、F0 缩放、Schlick F 兜底、
+clearcoat 层 E 叠加，cone/shadow 中心因子折入）；
+退化尺寸（点/spot）无界不发明，负/非有限输入
+None 不静默清零。(2) 粗糙度门控辐射度标定
+`rect_specular_scale` welcome 0.40（roughness
+<=0.10 全量、>=0.20 豁免 smoothstep，car 1.0
+仅 cap）：只压近镜面 rect 积分，body 0.25+
+clearcoat 的 bright 面积不动，diffuse/面板/
+logo/env 不动。(3) bloom scale 1.3->1.7（源衰减
+护 core，辉光落 bright 围边）+ fog glow
+0.07->0.078（teal 云 G 最高，买回 specular
+标定的 G 成本）。另落近场 fog glow 分量机制
+（`fog_glow_near_*`，同中心 0.4x 足迹第二高斯，
+strength 0 精确旧形）但定版关（见否决）。
+
+factorial 否决登记（均真跑 welcome 854x480
+8 samples，勿重试）：cap-only（scale 1.0）core
+5.80/bright 11.50/G 缺口 -2.9——积分界本身仍
+core 亮，spike 已被 clamp/bloom firefly cap
+吃掉大半；flat scale 0.55（无门控）core 5.38
+但 bright 10.87/G -4.2（body specular 被误伤）；
+门控 0.30+fog 双分量（wide 0.045+near 0.10）
+bright 10.96/G -5.5/halo 7.23/dark 30.67（远场
+切暗 teal 云、近峰落饱和面板）；门控 0.30+
+bloom 1.7 core 5.47/bright 11.71 但 G -3.5/
+dark 29.36；env 0.60+门控 0.40+bloom 1.5
+G -2.2 但 halo 7.60/R/B 过冲；fog 0.085（+
+门控 0.30+bloom 1.7）bright 11.77/G -2.5 但
+halo 7.01；bloom radius 18+scale 1.9 bright
+10.88/G -5.5/halo 5.00/dark 30.53。
+
+真编译真跑（SwiftShader 软件 Vulkan 非真 GPU，
+854x480，8 samples，selftest core 213->216：
+cap 已知点/面积减半/零功率/退化与负输入负向
+探针；compose 八线 selftest 全绿，GPU/CPU exact
+100% max_byte_diff 1，bloom/reflect 双 present
+未削）：welcome mean (72.1,68.8,62.6)->
+(72.2,68.9,62.7) vs bob (70.4,71.4,60.1)，G
+缺口 -2.7->-2.5、bright 11.65%->11.84%
+（14.95）、core 5.83%->5.66%（4.69）、halo
+6.13%->6.47%（6.19）、dark 28.02%->28.74%
+（28.29），halo/dark 小回退如实登记；左地板
+条纹 r2c0/r3c0 core 9.5/8.6%->6.5/5.2%。car
+（仅 cap）mean (63.3,47.2,38.2)->(62.7,47.0,
+38.1) vs bob (63.6,50.8,40.3)，bright 12.92->
+12.87/core 1.86->1.81/halo 4.88->4.84/dark
+59.10->59.30，R 小回退登记。残余：welcome
+bright 仍 -3.11（面板位置偏移+围边辉光面积，
+LTC/真 GGX/envAtlas blocked）、core 仍 +0.97
+（地板条纹积分量级标定差）、G 缺口 -2.5、
+halo/dark 回退，car 反射 zone/core/halo；
+eevee 帧只落 build/，不进 preview/台账，bob
+traced 唯一验收。
+
 ## blocked 残余（不注水）
 
 - GPU shading/capture/postfx 步执行（deferred/background/volume/
