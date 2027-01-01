@@ -33,9 +33,28 @@
 // its neighbourhood, then 8-frame temporal glow
 // accumulation alternating firefly on/off --
 // swing must shrink, mean glow must survive.
+// Temporal HDR color closure: the chain TAA
+// stage above is single-frame jitter resampling
+// and the welcome temporal chain runs on LDR, so
+// multi-frame history in scene-linear HDR was
+// never executed. A 9-frame static feed (HDR
+// base / lum-64 firefly alternating, zero motion
+// declared, analytic depth) now runs deep TAA
+// (variance rectify + Karis + Catmull-Rom) CPU
+// and GPU ping-pong, then Karis bloom glow +
+// additive composite + AgX on the GPU history
+// output. Karis weighting belongs in this
+// domain: 1/(1+lum) at firefly lum 64 cuts the
+// entry weight ~65x, while on the intensity-
+// scaled glow field (lum << 1) it is near-inert
+// -- which is why the glow arm above stays the
+// plain form and the HDR color arm carries
+// Karis. Karis-off / clamp-off arms are the
+// negative controls (peak / ghost must return).
 // Renderer HDR dump + renderer multi-frame color
 // stay BLOCKED. Own code; GPL not copied.
 
+use crate::exec_taa::{TaaExecParams, TaaHistory};
 use crate::exec_temporal_bloom::{
     TemporalBloomHistory, TemporalBloomParams,
 };
@@ -44,8 +63,14 @@ use crate::gpu_chain::{
     run_post_chain, validate_post_chain,
     PostChainOutput, PostChainParams, PostChainWords,
 };
-use crate::gpu_pass::{GpuOutcome, PostGpu};
-use crate::gpu_scene::Checks;
+use crate::gpu_pass::{
+    rgba16f_bytes, GpuOutcome, PostGpu,
+    FORMAT_RGBA16F,
+};
+use crate::gpu_scene::{
+    image_of_gpu, mae_max_rgb, rgba_of, Checks,
+};
+use crate::gpu_welcome_temporal::taa_uniform;
 use crate::image::{
     image_stats, luminance, mean_abs_error, Image,
 };
@@ -55,7 +80,7 @@ use crate::scene_linear::{
     validate_color_provenance,
     welcome_hdr_reconstruction, ColorProvenance,
 };
-use crate::view_transform::ViewTransform;
+use crate::view_transform::{agx_image, ViewTransform};
 use crate::welcome_scene::WelcomeBuffers;
 
 /// HDR bloom profile: EEVEE-default form
@@ -488,6 +513,221 @@ pub fn run_welcome_hdr(
         "firefly temporal swing cut, mean glow \
          preserved non-zero");
 
+    // ---- Temporal HDR color: deep TAA history
+    // in scene-linear domain (see header). 9f
+    // static feed, even = HDR base, odd = firefly
+    // frame, final frame base; zero motion is the
+    // declared static truth, depth = analytic
+    // buf.depth (metric, tol 0.5 deep default). ----
+    let p_deep = TaaExecParams::deep();
+    let mut p_nokaris = p_deep;
+    p_nokaris.karis_weight = false;
+    let mut p_noclamp = p_deep;
+    p_noclamp.clamp_history = false;
+    // Returns (late centre peak, late centre
+    // swing, final centre, final image,
+    // alpha_eff last, clamped last).
+    let taa_arm = |pp: TaaExecParams|
+     -> Result<
+        (f64, f64, f64, Image, f64, u64),
+        GpuOutcome,
+    > {
+        let mut hist = post(TaaHistory::new(w, h))?;
+        let mut lo = f64::MAX;
+        let mut hi = f64::MIN;
+        let mut aeff = 1.0f64;
+        let mut clamped = 0u64;
+        let mut t = 0u32;
+        while t < 9 {
+            let frame = if t % 2 == 0 {
+                &hdr
+            } else {
+                &firefly
+            };
+            let st = post(hist.accumulate(
+                frame, &zero_velocity, &buf.depth, pp))?;
+            aeff = st.alpha_eff_mean;
+            clamped = st.clamped_pixels;
+            if t >= 5 {
+                let c = luminance(hist.image.pixels[fidx]);
+                if c < lo {
+                    lo = c;
+                }
+                if c > hi {
+                    hi = c;
+                }
+            }
+            t += 1;
+        }
+        let centre =
+            luminance(hist.image.pixels[fidx]);
+        Ok((hi, hi - lo, centre, hist.image.clone(),
+            aeff, clamped))
+    };
+    let (peak_deep, swing_deep, centre_deep,
+        taa_cpu, aeff_deep, clamped_deep) =
+        taa_arm(p_deep)?;
+    let (peak_nokaris, swing_nokaris, _, _, _, _) =
+        taa_arm(p_nokaris)?;
+    let (_, _, centre_noclamp, _, _, _) =
+        taa_arm(p_noclamp)?;
+    // GPU ping-pong, same feed/params: seed =
+    // HDR base + depth in alpha, motion = zero +
+    // depth in z, current rewritten per frame.
+    let seed: Vec<[f64; 4]> = hdr.pixels.iter()
+        .enumerate()
+        .map(|(i, c)| [c[0], c[1], c[2], buf.depth[i]])
+        .collect();
+    let taa_hist_img = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&seed[..])[..],
+        "welcome hdr taa history seed")?;
+    let current_img = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&rgba_of(&hdr, 1.0))[..],
+        "welcome hdr taa current")?;
+    let md: Vec<[f64; 4]> = buf.depth.iter()
+        .map(|d| [0.0, 0.0, *d, 0.0]).collect();
+    let motion_img = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&md[..])[..],
+        "welcome hdr taa motion depth")?;
+    let mut taa_a =
+        gpu.create_output(w, h, "welcome hdr taa a")?;
+    let mut taa_b =
+        gpu.create_output(w, h, "welcome hdr taa b")?;
+    let mut taa_pixels: Vec<[f32; 4]> = Vec::new();
+    let mut t = 1u32;
+    while t < 9 {
+        let frame = if t % 2 == 0 {
+            &hdr
+        } else {
+            &firefly
+        };
+        gpu.rewrite_image(
+            &current_img,
+            &rgba16f_bytes(&rgba_of(frame, 1.0))[..],
+            "welcome hdr taa current rewrite")?;
+        let uniform = taa_uniform(w, h, t, p_deep);
+        let last = t + 1 == 9;
+        let got = if t == 1 {
+            gpu.run_pass(
+                &words.taa[..], uniform,
+                &[&current_img, &taa_hist_img,
+                  &motion_img],
+                &mut taa_a, last,
+                "welcome hdr taa accumulate")?
+        } else if t % 2 == 0 {
+            gpu.run_pass(
+                &words.taa[..], uniform,
+                &[&current_img, &taa_a, &motion_img],
+                &mut taa_b, last,
+                "welcome hdr taa accumulate")?
+        } else {
+            gpu.run_pass(
+                &words.taa[..], uniform,
+                &[&current_img, &taa_b, &motion_img],
+                &mut taa_a, last,
+                "welcome hdr taa accumulate")?
+        };
+        if let Some(px) = got {
+            taa_pixels = px;
+        }
+        t += 1;
+    }
+    if taa_pixels.is_empty() {
+        return Err(GpuOutcome::Err(String::from(
+            "welcome hdr taa readback missing")));
+    }
+    let (mae_taa_gpu, max_taa_gpu) =
+        mae_max_rgb(&taa_pixels, &taa_cpu);
+    let taa_gpu = post(image_of_gpu(&taa_pixels, w, h))?;
+    let centre_gpu = luminance(taa_gpu.pixels[fidx]);
+    gpu.destroy_image(&taa_hist_img);
+    gpu.destroy_image(&current_img);
+    gpu.destroy_image(&motion_img);
+    gpu.destroy_image(&taa_a);
+    gpu.destroy_image(&taa_b);
+    // Bloom + additive composite + AgX on the GPU
+    // temporal output vs single-frame controls:
+    // glow added in scene-linear HDR BEFORE the
+    // view transform (the EEVEE order), never
+    // after it. Bloom-stage composite only (no
+    // AO/DOF/film), named as such.
+    let add_glow = |base: &Image, glow: &Image|
+     -> PostResult<Image> {
+        let mut out = Image::new(w, h)?;
+        let mut i = 0usize;
+        while i < out.pixels.len() {
+            out.pixels[i] = [
+                base.pixels[i][0] + glow.pixels[i][0],
+                base.pixels[i][1] + glow.pixels[i][1],
+                base.pixels[i][2] + glow.pixels[i][2],
+            ];
+            i += 1;
+        }
+        Ok(out)
+    };
+    let glow_taa = post(glow_cpu(&taa_gpu, true))?;
+    let comp_taa = post(agx_image(
+        &post(add_glow(&taa_gpu, &glow_taa))?,
+        agx_ev))?;
+    let comp_base = post(agx_image(
+        &post(add_glow(&hdr, &glow_base))?, agx_ev))?;
+    let comp_fire = post(agx_image(
+        &post(add_glow(&firefly, &glow_karis))?,
+        agx_ev))?;
+    let comp_nobloom =
+        post(agx_image(&taa_gpu, agx_ev))?;
+    let nb_taa = box_mean_lum(&comp_taa, fx, fy, 4);
+    let nb_base = box_mean_lum(&comp_base, fx, fy, 4);
+    let nb_fire = box_mean_lum(&comp_fire, fx, fy, 4);
+    let bloom_agx_delta =
+        mean_lum(&comp_taa) - mean_lum(&comp_nobloom);
+    report.push_str(&format!(
+        "welcome-hdr-temporal: 9f HDR deep TAA \
+         (variance+karis+catmull, static zero \
+         motion) centre peak deep={:.4} \
+         karis-off={:.4} swing deep={:.4} \
+         karis-off={:.4} final centre deep={:.4} \
+         clamp-off={:.4} gpu={:.4} aeff={:.4} \
+         clamped={} gpu-vs-cpu mae={:.6} \
+         max={:.6} | bloom+AgX nb temporal={:.4} \
+         base={:.4} firefly-single={:.4} mean \
+         temporal={:.4} nobloom-delta={:+.6} \
+         mae_vs_traced={:.6}\n",
+        peak_deep, peak_nokaris, swing_deep,
+        swing_nokaris, centre_deep, centre_noclamp,
+        centre_gpu, aeff_deep, clamped_deep,
+        mae_taa_gpu, max_taa_gpu, nb_taa, nb_base,
+        nb_fire, mean_lum(&comp_taa),
+        bloom_agx_delta,
+        mean_abs_error(&comp_taa, traced)
+            .unwrap_or(-1.0)));
+    checks.check(
+        peak_deep < 2.0
+            && peak_nokaris > 5.0
+            && peak_deep < peak_nokaris * 0.25
+            && swing_deep < swing_nokaris * 0.25,
+        "HDR temporal karis peak/swing suppressed, \
+         karis-off control returns");
+    checks.check(
+        centre_noclamp > centre_deep * 3.0
+            && centre_noclamp > 0.1,
+        "HDR temporal clamp-off ghost returns \
+         (rectify negative probe)");
+    checks.check(
+        mae_taa_gpu < 0.005 && max_taa_gpu < 0.05,
+        "HDR temporal TAA gpu-vs-cpu MAE/max");
+    checks.check(
+        nb_fire > nb_base + 0.003
+            && nb_taa < nb_fire
+                - 0.3 * (nb_fire - nb_base)
+            && nb_taa > nb_base * 0.9
+            && bloom_agx_delta > 0.0005,
+        "HDR temporal bloom+AgX neighbourhood \
+         settled, bloom non-zero after view");
+
     // ---- Evidence PPMs (build/ only) ----
     let write = |img: &Image, name: &str|
      -> Result<(), GpuOutcome> {
@@ -501,6 +741,7 @@ pub fn run_welcome_hdr(
     write(
         &nobloom_out.film,
         "welcome-hdr-agx-nobloom-final.ppm")?;
+    write(&comp_taa, "welcome-hdr-temporal-taa-agx.ppm")?;
     let mut diff = post(Image::new(w, h))?;
     let mut d = 0usize;
     while d < diff.pixels.len() {
