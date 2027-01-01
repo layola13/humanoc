@@ -579,3 +579,53 @@ shadow atlas/tilemap/VSM、bloom RGBA8/no-HDR、
 本线 sheen/transmission 直接光项（welcome 无
 对应 closure）；bob traced 唯一验收。pc 青光
 缺失待 eevee 正确后回修，保留登记。
+
+## shadow PCF 圆盘边缘权重真接线（2027-01-01，blocked #12 再出清一项）
+
+语义面（与执行面分开，语义抄入仍 0、未抄 0 ≠
+抄完）：此前 shadow 通道是 3×3 均匀盒 PCF、tap
+间距 2 texel（支撑半径 3 texel）：半平面边缘
+oracle（圆盘光源精确可见度=圆弓形面积）诊断
+mae 0.0627、max 0.2238、最大阶跃 1/3——盒核
+阶跃与方形支撑各向异性是半影锯齿来源，非增益
+问题。本轮换 5×5 可分离圆盘边缘权重
+`sqrt(1-(i/2.5)^2)` 归一化、tap 间距 1 texel、
+支撑半径 2.5 texel（`crate::shadowpcf` 自
+channels 按行数上限语义拆分，公开名 wrapper
+保持；CPU `pcf_cpu` 与 GLSL prelude 同权重单源
+`PCF_WEIGHTS`，归一化 1.000006）。oracle：
+mae 0.0627→0.0308、max 0.2238→0.1240、阶跃
+1/3→0.248；对旧支撑 3 圆盘 mae 仍 0.0390。
+支撑 3→2.5 texel 变窄是登记取舍（半影略窄
+换梯度保真），全影 0 精确、全亮 1（f32 舍入
+1e-6 内）。
+
+执行面（SwiftShader 软件 Vulkan 非真显卡，
+854×480，帧只落 `build/`，同树基线先复现五带
+17.5/26.2/26.7/16.2/28.5、selftest 97）：
+selftest 97→98（权重和 1/对称/比值 0.6 与
+0.9165 圆盘边缘、梯度 partial ≥16 步且阶跃
+≤0.25、GLSL 25 tap + 中心权重 pin + 旧
+`shadowSum / 9.0` 与 2-texel 间距负向断言
+不存在）。strict gate sampler 不变（shadow 1/
+all 5 全 used），shadow words 2988→4652、all
+5473→7141（25 tap 成本如实登记）。probe+
+bloom_probe 双 exit 0（bloom halo_gain 5.08/
+255、core_px 10774、mae 0.002B 不变），五带
+逐数不变 17.5/26.2/26.7/16.2/28.5（半影带
+窄、带均值 0.1 lum 分辨率下量级小，如实登记
+非画面收益；非零证据为 oracle + CPU 梯度
+审计 + gate words）。负向探针：
+`HB_ENV_MAX_LOD=0` env 26.0/delta +8.5 证伪臂
+复现；坏 ICD harness exit 3 BLOCKED
+vkCreateInstance、channel 帧 mtime 不变无假帧。
+残余 blocked #12：生成圆盘深度非 shadow
+atlas/tilemap/VSM、非 Extract 几何 shadow
+pass、nearest 比较采样（无硬件线性 compare
+filtering）、固定半径无 blocker-search/PCSS
+半影缩放、sheen 法线向 lod 辐照度近似、
+transmission eta²/厚度/多散射、split-sum
+V=N、Extract 几何 probe 烘焙、planar pass、
+bloom RGBA8/no-HDR、直接光 sheen/transmission
+项；bob traced 唯一验收。pc 青光缺失待 eevee
+正确后回修，保留登记。

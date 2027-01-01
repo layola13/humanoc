@@ -12,7 +12,7 @@
 //   planar    reflection texture (binding 2),
 //             projective uv, fresnel weighted;
 //   shadow    shadow map (binding 3), projective
-//             coord, 3x3 PCF + bias; scales direct
+//             coord, 5x5 disc-marginal PCF + bias;
 //             light only, never ambient/emission/env.
 // Feature bits really widen the emitted interface
 // (sampler + uniform per channel, key moves);
@@ -20,7 +20,8 @@
 // loud in callers (crate::emit / crate::frame).
 // Overshoot calibration: planar strength = env
 // scale 0.25; env+planar partition the reflection
-// (PLANAR_ENV_SHARE, env residual); PCF radius 2.
+// (PLANAR_ENV_SHARE, env residual); PCF disc
+// support 2.5 texels, taps every texel.
 // CPU mirrors here too (octa, generated planar/
 // shadow textures -- NOT a planar pass / shadow
 // atlas; binding-1 is crate::envbake's bake).
@@ -30,6 +31,7 @@
 // SwiftShader software Vulkan, build/ only, bob
 // traced sole acceptance.
 
+use crate::shadowpcf::{PCF_SUPPORT_TEXELS, PCF_WEIGHTS};
 use crate::variant::{
     FEATURE_ENV_ATLAS, FEATURE_PLANAR, FEATURE_SHADOW_PCF,
 };
@@ -196,8 +198,9 @@ pub fn prelude_glsl(features: u32, albedo: &str) -> String {
         }
     }
     if features & FEATURE_SHADOW_PCF != 0 {
-        // 3x3 PCF: nine compare taps, texel offsets
-        // from shadowParams.x, bias shadowParams.y.
+        // 5x5 disc-marginal PCF: 25 compare taps one
+        // texel apart (shadowParams.x), bias .y,
+        // separable disc-marginal weights (below).
         s.push_str(
             "    vec4 shadowProj = shadowMatrix * \
              vec4(vWorldPos, 1.0);\n\
@@ -207,22 +210,25 @@ pub fn prelude_glsl(features: u32, albedo: &str) -> String {
              shadowParams.y;\n\
              \x20   float shadowSum = 0.0;\n",
         );
-        for dy in -1..=1i32 {
-            for dx in -1..=1i32 {
+        for dy in -2..=2i32 {
+            for dx in -2..=2i32 {
+                let w = PCF_WEIGHTS[(dx + 2) as usize]
+                    * PCF_WEIGHTS[(dy + 2) as usize];
                 s.push_str(
                     format!(
-                        "    shadowSum += texture(shadowMap, \
-                         vec3(shadowCoord.xy + vec2({}.0, \
-                         {}.0) * shadowParams.x * {:.1}, \
-                         shadowDepth));\n",
-                        dx, dy, PCF_RADIUS_TEXELS
+                        "    shadowSum += {:.6} * \
+                         texture(shadowMap, vec3(\
+                         shadowCoord.xy + vec2({}.0, {}.0) \
+                         * shadowParams.x, shadowDepth));\n",
+                        w, dx, dy
                     )
                     .as_str(),
                 );
             }
         }
         s.push_str(
-            "    float shadowFactor = shadowSum / 9.0;\n",
+            "    float shadowFactor = \
+             shadowSum / 1.000006;\n",
         );
     }
     s
@@ -242,10 +248,7 @@ pub const PLANAR_STRENGTH: f32 = 0.25;
 // takes this share and env keeps 1 - share (see
 // prelude_glsl); either alone keeps full strength.
 pub const PLANAR_ENV_SHARE: f32 = 0.65;
-// PCF tap spacing in shadow texels (was 1.0: a
-// 1-texel penumbra step; 2.0 spreads the gradient,
-// centre/corner factors unchanged).
-pub const PCF_RADIUS_TEXELS: f32 = 2.0;
+// PCF kernel/weights: crate::shadowpcf.
 // texel (1/256), bias, strength, unused.
 pub const SHADOW_PARAMS: [f32; 4] =
     [0.00390625, 0.002, 1.0, 0.0];
@@ -345,8 +348,8 @@ fn normalize(d: [f32; 3]) -> [f32; 3] {
 
 pub const ENV_SIZE: usize = 128;
 pub const PLANAR_SIZE: usize = 256;
-pub const SHADOW_SIZE: usize = 256;
-pub const SHADOW_OCCLUDER_DEPTH: f32 = 0.30;
+pub const SHADOW_SIZE: usize =
+    crate::shadowpcf::SHADOW_SIZE;
 
 // Environment colour by direction: bright sky above,
 // dark ground below, warm/cool azimuth split (the
@@ -431,69 +434,17 @@ pub fn planar_rgba() -> Vec<u8> {
     out
 }
 
-// Shadow depth: occluder disc (centre uv 0.5,0.5,
-// radius 0.22) at SHADOW_OCCLUDER_DEPTH, clear 1.0
-// elsewhere. Row-major f32, v = row / size.
-pub fn shadow_depth_at(uv: [f32; 2]) -> f32 {
-    let dx = uv[0] - 0.5;
-    let dy = uv[1] - 0.5;
-    if dx * dx + dy * dy < 0.22 * 0.22 {
-        SHADOW_OCCLUDER_DEPTH
-    } else {
-        1.0
-    }
-}
-
+// Shadow depth + PCF CPU mirror: crate::shadowpcf
+// (split for the line cap); wrappers keep the
+// channels public names and bound params.
 pub fn shadow_depth_bytes() -> Vec<u8> {
-    let mut out = Vec::new();
-    for y in 0..SHADOW_SIZE {
-        for x in 0..SHADOW_SIZE {
-            let uv = [
-                (x as f32 + 0.5) / SHADOW_SIZE as f32,
-                (y as f32 + 0.5) / SHADOW_SIZE as f32,
-            ];
-            let bits = shadow_depth_at(uv).to_bits();
-            out.push((bits & 0xff) as u8);
-            out.push(((bits >> 8) & 0xff) as u8);
-            out.push(((bits >> 16) & 0xff) as u8);
-            out.push(((bits >> 24) & 0xff) as u8);
-        }
-    }
-    out
+    crate::shadowpcf::shadow_depth_bytes()
 }
 
-// CPU PCF mirror of the GLSL taps: nearest texel per
-// tap (the probe binds a nearest comparison sampler),
-// compare receiver depth-bias <= stored depth.
 pub fn pcf_cpu(uv: [f32; 2], depth: f32) -> f32 {
-    let texel = SHADOW_PARAMS[0] * PCF_RADIUS_TEXELS;
-    let biased = depth - SHADOW_PARAMS[1];
-    let mut sum = 0.0f32;
-    for dy in -1..=1i32 {
-        for dx in -1..=1i32 {
-            let tap = [
-                uv[0] + dx as f32 * texel,
-                uv[1] + dy as f32 * texel,
-            ];
-            // Nearest texel centre, clamp to edge.
-            let tx = clamp01(tap[0]);
-            let ty = clamp01(tap[1]);
-            let centre = [
-                ((tx * SHADOW_SIZE as f32) as usize)
-                    .min(SHADOW_SIZE - 1) as f32
-                    / SHADOW_SIZE as f32
-                    + 0.5 / SHADOW_SIZE as f32,
-                ((ty * SHADOW_SIZE as f32) as usize)
-                    .min(SHADOW_SIZE - 1) as f32
-                    / SHADOW_SIZE as f32
-                    + 0.5 / SHADOW_SIZE as f32,
-            ];
-            if biased <= shadow_depth_at(centre) {
-                sum += 1.0;
-            }
-        }
-    }
-    sum / 9.0
+    crate::shadowpcf::pcf_cpu(
+        uv, depth, SHADOW_PARAMS[0], SHADOW_PARAMS[1],
+    )
 }
 
 // CPU nearest sample of a generated RGBA texture.
@@ -786,14 +737,14 @@ pub fn selftest() -> Result<usize, &'static str> {
         return Err("pcf centre shadowed");
     }
     let corner = shadow_coord([-2.0, -1.5, 0.5]);
-    if pcf_cpu([corner[0], corner[1]], corner[2]) != 1.0 {
+    if !near(pcf_cpu([corner[0], corner[1]], corner[2]), 1.0, 0.000001) {
         return Err("pcf corner lit");
     }
     let edge = pcf_cpu([0.5 + 0.22, 0.5], 0.45);
     if !(edge > 0.0 && edge < 1.0) {
         return Err("pcf edge partial");
     }
-    if pcf_cpu([0.5, 0.5], 0.20) != 1.0 {
+    if !near(pcf_cpu([0.5, 0.5], 0.20), 1.0, 0.000001) {
         return Err("pcf front receiver lit");
     }
     if shadow_depth_bytes().len()
@@ -836,17 +787,19 @@ pub fn selftest() -> Result<usize, &'static str> {
         "texture(lobeLut, lobeUvT).a",
         "texture(planarReflection",
         "texture(shadowMap",
-        "shadowSum / 9.0",
+        "shadowSum / 1.000006",
+        "0.061481 * texture(shadowMap",
     ] {
         if !contains(pre.as_str(), needle) {
             return Err("channel prelude terms");
         }
     }
-    // Nine PCF taps exactly.
+    // 25 PCF taps exactly, old box form absent.
     if count_occurrences(pre.as_str(), "texture(shadowMap")
-        != 9
+        != 25
+        || contains(pre.as_str(), "shadowSum / 9.0")
     {
-        return Err("pcf nine taps");
+        return Err("pcf 25 taps");
     }
     n += 1;
 
@@ -913,28 +866,48 @@ pub fn selftest() -> Result<usize, &'static str> {
     }
     n += 1;
 
-    // PCF penumbra convergence: radius 2 texels
-    // spreads partial factors over a wider annulus
-    // than radius 1 (sampled along +x from disc
-    // centre), while centre stays 0 and far field 1.
+    // PCF disc-marginal audit: weights sum to 1,
+    // symmetric, ratios to centre are the disc
+    // marginal sqrt(1-(i/2.5)^2) = 0.6 / 0.9165;
+    // along +x the gradient partials over ~19 of
+    // the 0.001 steps (support 2.5 texels each
+    // side) with no step above the centre column
+    // weight 0.248 (old box: ~16 steps, step 1/3).
+    let w = PCF_WEIGHTS;
+    let wsum = w[0] + w[1] + w[2] + w[3] + w[4];
+    if !near(wsum, 1.0, 0.00001)
+        || w[0] != w[4]
+        || w[1] != w[3]
+        || !near(w[0] / w[2], 0.6, 0.001)
+        || !near(w[1] / w[2], 0.9165, 0.001)
+        || PCF_SUPPORT_TEXELS != 2.5
+    {
+        return Err("pcf disc weights");
+    }
+    n += 1;
     let mut partial = 0usize;
+    let mut jump = 0.0f32;
+    let mut prev = pcf_cpu([0.70, 0.5], 0.45);
     let mut step = 0usize;
     while step <= 40 {
-        let u = 0.5 + 0.20 + step as f32 * 0.001;
-        let f = pcf_cpu([u, 0.5], 0.45);
+        let f = pcf_cpu(
+            [0.70 + step as f32 * 0.001, 0.5],
+            0.45,
+        );
         if f > 0.0 && f < 1.0 {
             partial += 1;
         }
+        if step > 0 && (f - prev).abs() > jump {
+            jump = (f - prev).abs();
+        }
+        prev = f;
         step += 1;
     }
-    // Radius-1 spacing would partial over ~8 of these
-    // 0.001 steps (2 texels = 0.0078 uv); radius 2
-    // over ~16. Pin the wider gradient, not a step.
-    if partial < 12 || PCF_RADIUS_TEXELS != 2.0 {
+    if partial < 16 || jump > 0.25 {
         return Err("pcf penumbra width");
     }
-    if !contains(pre.as_str(), "shadowParams.x * 2.0") {
-        return Err("pcf radius glsl");
+    if contains(pre.as_str(), "shadowParams.x * 2.0") {
+        return Err("pcf old spacing glsl");
     }
     n += 1;
 

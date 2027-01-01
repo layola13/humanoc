@@ -94,6 +94,15 @@
   1.0/trans 0.0 vs 旧共享 0.2、selftest 97、
   env/all words 3274/4753→3998/5473、五带逐数
   不变权重 0，见 EEVEE_SHADER_EXEC 末节）。
+  后续轮：shadow PCF 圆盘边缘权重真接线（3×3
+  均匀盒/2-texel 间距→5×5 可分离圆盘边缘权重
+  `sqrt(1-(i/2.5)^2)`/1-texel 间距，半平面
+  oracle mae 0.0627→0.0308、阶跃 1/3→0.248，
+  支撑 3→2.5 texel 变窄登记取舍；`shadowpcf`
+  自 channels 语义拆分、CPU/GLSL 同权重单源、
+  selftest 98、shadow/all words 2988/5473→
+  4652/7141、五带逐数不变（半影带窄、量级小
+  如实），见 EEVEE_SHADER_EXEC 末节）。
   语义抄入
   仍 0，未抄 0 ≠ 抄完。本线 bloom 已从
   extract 单项扩到自有 GLSL 金字塔真执行
