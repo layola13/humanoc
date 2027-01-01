@@ -1,0 +1,256 @@
+// Planar (reflection plane) probe surface: mirror
+// transform, clip plane, view setup math, resource plan.
+//
+// Upstream: eevee_lightprobe_planar.hh/.cc
+// (PlanarProbe::set_view, PlanarProbeModule::set_view
+// resource allocation), eevee_lightprobe.hh
+// (reflection_clip_plane_get, reflection_matrix_get),
+// eevee_lightprobe.cc sync_planar, shared PlanarProbeData.
+// Rendering the mirrored scene into radiance/depth arrays
+// is GPU execution: loud blocked (types.rt).
+
+use crate::types::{
+    vec3, vec4, Mat3x4, Mat4, ProbeResult, Vec3, Vec4, PLANAR_PROBE_MAX,
+};
+
+/// PlanarProbeData (shared header), CPU form.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlanarProbeData {
+    pub viewmat: Mat4,
+    pub winmat: Mat4,
+    pub wininv: Mat4,
+    /// World to local, influence distance as Z scale.
+    pub world_to_object_transposed: Mat3x4,
+    pub normal: Vec3,
+    pub layer_id: i64,
+    pub parallax_distance: f64,
+}
+
+impl PlanarProbeData {
+    pub fn dummy() -> PlanarProbeData {
+        // Dummy resources tag layer_id -1 (module init).
+        PlanarProbeData {
+            viewmat: Mat4::identity(),
+            winmat: Mat4::identity(),
+            wininv: Mat4::identity(),
+            world_to_object_transposed: Mat3x4::identity(),
+            normal: Vec3::ZERO,
+            layer_id: -1,
+            parallax_distance: 0.0,
+        }
+    }
+}
+
+/// Host-side planar probe (PlanarProbe in eevee_lightprobe.hh
+/// plus sync_planar fields).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlanarProbe {
+    pub data: PlanarProbeData,
+    pub plane_to_world: Mat4,
+    pub world_to_plane: Mat4,
+    pub clipping_offset: f64,
+    pub resource_index: i64,
+    pub viewport_display: bool,
+}
+
+/// sync_planar math: plane_to_world z axis is normalized
+/// then scaled by influence distance (distinf), so local
+/// z = 1 is the influence boundary; clipping_offset is
+/// clipsta; parallax_distance is distpar verbatim.
+/// Loud None when the matrix is singular or z is zero.
+pub fn sync_planar(
+    object_to_world: Mat4,
+    influence_distance: f64,
+    clip_start: f64,
+    parallax_distance: f64,
+    show_data: bool,
+) -> Option<PlanarProbe> {
+    let z = object_to_world.z_axis().try_normalize()?;
+    let mut plane_to_world = object_to_world;
+    let zs = z.mul_scalar(influence_distance);
+    plane_to_world.cols[2] = vec4(zs.x, zs.y, zs.z, 0.0);
+    let world_to_plane = plane_to_world.try_invert()?;
+    Some(PlanarProbe {
+        data: PlanarProbeData {
+            viewmat: Mat4::identity(),
+            winmat: Mat4::identity(),
+            wininv: Mat4::identity(),
+            world_to_object_transposed: Mat3x4::identity(),
+            normal: Vec3::ZERO,
+            layer_id: -1,
+            parallax_distance,
+        },
+        plane_to_world,
+        world_to_plane,
+        clipping_offset: clip_start,
+        resource_index: -1,
+        viewport_display: show_data,
+    })
+}
+
+impl PlanarProbe {
+    /// reflection_matrix_get: plane_to_world * scale(1,1,-1)
+    /// * world_to_plane. Reflects along the XY plane of the
+    /// probe transform; transform need not be normalized
+    /// but is expected orthogonal.
+    pub fn reflection_matrix(&self) -> Mat4 {
+        self.plane_to_world
+            .mul(Mat4::from_scale(vec3(1.0, 1.0, -1.0)))
+            .mul(self.world_to_plane)
+    }
+    /// reflection_clip_plane_get: (-normal,
+    /// dot(normal, location) - clipping_offset). Only valid
+    /// after set_view filled normal (upstream note).
+    pub fn reflection_clip_plane(&self) -> Vec4 {
+        let n = self.data.normal;
+        vec4(
+            -n.x,
+            -n.y,
+            -n.z,
+            n.dot(self.plane_to_world.location())
+                - self.clipping_offset,
+        )
+    }
+    /// PlanarProbe::set_view math:
+    /// viewmat = scale(1,-1,1) * main_viewmat *
+    /// reflection_matrix (up axis inverted to avoid
+    /// changing handedness); winmat copied with element
+    /// [2][1] negated (column 2, row 1) to compensate;
+    /// wininv = invert(winmat); normal = normalized plane
+    /// z axis, flipped when the view is below the plane
+    /// (perspective: view location - plane location;
+    /// orthographic: view forward). Loud None when winmat
+    /// is singular or the plane z axis is zero.
+    pub fn set_view(
+        &mut self,
+        main_viewmat: Mat4,
+        main_winmat: Mat4,
+        view_location: Vec3,
+        view_forward: Vec3,
+        view_is_persp: bool,
+        layer_id: i64,
+    ) -> Option<()> {
+        let reflection = self.reflection_matrix();
+        self.data.viewmat = Mat4::from_scale(vec3(1.0, -1.0, 1.0))
+            .mul(main_viewmat)
+            .mul(reflection);
+        let mut winmat = main_winmat;
+        let e = winmat.get(2, 1);
+        winmat.set(2, 1, -e);
+        self.data.winmat = winmat;
+        self.data.wininv = winmat.try_invert()?;
+        self.data.world_to_object_transposed =
+            Mat3x4::from_transposed(self.world_to_plane.transpose());
+        let mut normal = self.plane_to_world.z_axis().try_normalize()?;
+        let view_vec = if view_is_persp {
+            view_location.sub(self.plane_to_world.location())
+        } else {
+            view_forward
+        };
+        if view_vec.dot(self.plane_to_world.z_axis()) < 0.0 {
+            normal = normal.neg();
+        }
+        self.data.normal = normal;
+        self.data.layer_id = layer_id;
+        Some(())
+    }
+}
+
+/// Reflect a world point across the probe plane (the
+/// mirror the capture view renders from).
+pub fn reflect_point(probe: &PlanarProbe, p: Vec3) -> Vec3 {
+    probe.reflection_matrix().transform_point(p)
+}
+
+/// Reflect a world direction across the probe plane.
+/// Reflection is an isometry for orthogonal probe axes;
+/// the result is re-normalized for safety, loud None on a
+/// zero direction.
+pub fn reflect_direction(
+    probe: &PlanarProbe,
+    d: Vec3,
+) -> Option<Vec3> {
+    probe
+        .reflection_matrix()
+        .transform_direction(d)
+        .try_normalize()
+}
+
+/// Signed distance to the reflection clip plane:
+/// dot(plane.xyz, p) + plane.w. Negative is clipped away
+/// (below the plane, beyond clipping_offset).
+pub fn clip_plane_distance(plane: Vec4, p: Vec3) -> f64 {
+    plane.xyz().dot(p) + plane.w
+}
+
+/// Forward-evaluation parallax for planar probes: the
+/// stored parallax_distance offsets the sample position
+/// along the reflection direction before projecting into
+/// the capture. CPU reference form; the sampling shader
+/// is GPU-blocked (registered in README.md).
+pub fn planar_parallax_sample_pos(
+    data: PlanarProbeData,
+    world_pos: Vec3,
+    reflect_dir: Vec3,
+) -> Option<Vec3> {
+    let d = reflect_dir.try_normalize()?;
+    if !data.parallax_distance.is_finite() {
+        return None;
+    }
+    Some(world_pos.add_scaled(d, data.parallax_distance))
+}
+
+/// PlanarProbeModule::set_view resource plan: extent is
+/// the main view extent, one array layer per probe up to
+/// PLANAR_PROBE_MAX, dummy 1x1x1 when there are no probes,
+/// terminator layer_id -1 after the last used slot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlanarResourcePlan {
+    pub extent_x: i64,
+    pub extent_y: i64,
+    pub layer_count: i64,
+    pub used: usize,
+    pub terminator_index: Option<usize>,
+    pub is_dummy: bool,
+}
+
+pub fn planar_resource_plan(
+    probe_count: usize,
+    main_view_extent_x: i64,
+    main_view_extent_y: i64,
+) -> PlanarResourcePlan {
+    if probe_count == 0 {
+        return PlanarResourcePlan {
+            extent_x: 1,
+            extent_y: 1,
+            layer_count: 1,
+            used: 0,
+            terminator_index: None,
+            is_dummy: true,
+        };
+    }
+    let used = probe_count.min(PLANAR_PROBE_MAX);
+    PlanarResourcePlan {
+        extent_x: main_view_extent_x,
+        extent_y: main_view_extent_y,
+        layer_count: probe_count as i64,
+        used,
+        terminator_index: if used < PLANAR_PROBE_MAX {
+            Some(used)
+        } else {
+            None
+        },
+        is_dummy: false,
+    }
+}
+
+/// Capture texture formats upstream: radiance
+/// UFLOAT_11_11_10, depth SFLOAT_32_DEPTH, both 2D arrays
+/// with attachment+sample usage. Names only; allocation
+/// is GPU-blocked.
+pub const PLANAR_RADIANCE_FORMAT: &'static str = "UFLOAT_11_11_10";
+pub const PLANAR_DEPTH_FORMAT: &'static str = "SFLOAT_32_DEPTH";
+
+pub fn planar_gpu_blocked() -> ProbeResult<()> {
+    Err(crate::types::execution_blocked("planar probe"))
+}

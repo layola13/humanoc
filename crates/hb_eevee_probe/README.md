@@ -1,0 +1,104 @@
+# hb_eevee_probe — EEVEE light-probe surface (eevee line 3/8)
+
+Rattle reimplementation of the Blender EEVEE light-probe
+CPU/decision surface. Upstream reference (read-only):
+`eevee_lightprobe.hh/.cc`, `eevee_lightprobe_sphere.hh/.cc`,
+`eevee_lightprobe_planar.hh/.cc`,
+`eevee_lightprobe_volume.hh/.cc`,
+`eevee_lightprobe_shared.hh`, `eevee_lightcache.hh/.cc`
+(GPL-2.0-or-later, Blender Authors; semantics reimplemented,
+no code copied verbatim). Constants are anchored in
+`eevee_defines.hh`, which the probe headers reference.
+
+Probe: `ocaml -I tools crates/hb_eevee_probe/probe.ml`
+(rattle `--unproved`, precompiled std `.rti` reuse via
+`tools/rattle_std.ml`). Selftest: 45 checks.
+
+## Landed
+
+- `types.rt` — Vec2/3/4, column-major Mat4 (inverse,
+  determinant, transpose, scale/location), Mat3x4
+  transposed-storage form, probe constants (atlas 4096,
+  mip levels 5, sphere max 128, planar max 16, grid max
+  64, brick 4), loud `execution_blocked` door.
+- `sphere.rt` — `LightProbeShape`, resolution enum +
+  subdivision, `SphereProbeAtlasCoord` (extent/location/
+  offset/sampling/write coords, cube target extent),
+  `AtlasLocationFinder` (extra-layer growth, cross-
+  subdivision occupancy marking, first free spot),
+  octahedral encode/decode + atlas sample coord,
+  roughness→lod and roughness mix factor from the shared
+  constants, convolve/remap dispatch plans, SH L0+L1
+  (basis, accumulate, partial sum, irradiance, low-freq
+  light), `SphereProbeData` + world defaults, `sync_sphere`
+  math (custom parallax max, influence scale/bias,
+  normalized parallax, volume, display size), influence
+  factor, parallax correction (ellipsoid/cuboid ray hit,
+  exact affine back-projection), selection order + plan
+  (max−1, world last, terminator, select dispatch).
+- `planar.rt` — `sync_planar` (z axis = normalized ×
+  distinf), reflection matrix `P·scale(1,1,−1)·P⁻¹`,
+  clip plane, `set_view` math (scale(1,−1,1) handedness
+  flip, `winmat[2][1]` negation, wininv, normal flip
+  below plane, layer id), reflect point/direction,
+  resource plan (dummy 1×1, cap 16, terminator), capture
+  format names.
+- `volume.rt` — `VolumeProbeData` (world grid, terminator),
+  `IrradianceBrick` pack/unpack (16-bit halves), atlas
+  sizing search (pool halving to 16 MB, columns doubling
+  16..16384, extent/row math), `BrickPool` (brick 0
+  reserved for world, alloc from back, free appends,
+  loud failure), grid padding/brick counts,
+  `grid_to_world` composition + transposed inverse,
+  `sync_volume` (world_to_object, display size), grid
+  load decisions in upstream order, grid sort comparator,
+  sample biases, grid-local coord, brick index, brick
+  atlas texel + validity slice, trilinear weights,
+  `Surfel`/`SurfelRadiance`/`CaptureInfoData` records,
+  bake pass registry.
+- `lightcache.rt` — grid data source selection (baking
+  wins), visibility modes (present / uniform default /
+  baking shared), staging formats per source, cache frame
+  presence record, `LightBakeJob` state machine (queue,
+  progress `(i+grid_progress)/n`, result replacement
+  counting, main-thread `update()` ownership transfer,
+  stop, 0.4 s job timer, loud negative delay).
+- `registry.rt` — `LightProbeModule` surface: flags,
+  type dispatch, lookup-or-add + used marking, resync
+  decision, `end_sync` pruning + per-map update flags,
+  `sphere_layer_count`, `find_empty_atlas_region`,
+  sphere/world atlas reallocation decisions, rerender
+  tagging, auto-bake gating, resolution init.
+
+## Loud blocked / residuals
+
+- GPU execution, all of it: cubemap capture, octahedral
+  remap shader, convolve shader, SH extraction/sum
+  shaders, sunlight extraction, probe select shader,
+  planar capture passes + framebuffers, irradiance atlas
+  texture creation/upload/composition shaders, surfel
+  bake passes (LightEval/RayBuild/LightPropagate/
+  IrradianceCapture/IrradianceOffset/Bounds), viewport
+  display passes. `*_gpu_blocked()` returns a loud error;
+  nothing here renders. Bob traced remains the acceptance
+  truth; no probe frame enters preview/similarity/verify.
+- Shader-side formulas not in the assigned upstream files
+  are CPU reference forms from the shared constants/layout,
+  registered unverified against the GLSL: roughness→lod
+  mapping, planar forward parallax sample offset, volume
+  sample-bias combination, SH irradiance convolution
+  factors, low-freq light derivation, octahedral fold
+  convention. Exact shader parity needs the shader line.
+- f64 CPU surface vs upstream f32 GPU structs (widening,
+  same formulas).
+- Selection/grid sort final tie-break upstream is pointer
+  address; here equal keys keep input order (stable).
+- `sphere_layer_count` on an empty scene returns 0,
+  verbatim upstream; atlas allocation with 0 layers is
+  part of the blocked GPU face.
+- Not wired into `tools/build.ml` / `hb_cli` selftest
+  (outside this line's path); coordinator to register
+  `hb_eevee_probe` (deps core/std) when merging lines.
+- Depsgraph/DNA object access, depsgraph recalc flags and
+  evaluated-object lookup are host execution; inputs are
+  plain structs keyed by caller-supplied u64.

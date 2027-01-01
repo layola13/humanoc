@@ -1,0 +1,842 @@
+// Selftests + negative probes for hb_eevee_probe.
+// run_all returns checks passed; first failure is its
+// name. Expected values are upstream-semantics anchors
+// (atlas arithmetic, pack/unpack, sync formulas, mirror
+// geometry, SH of a constant environment), not echoes.
+
+use crate::lightcache::{
+    grid_data_source, grid_staging_formats, try_new_bake_job,
+    visibility_mode, GridCacheFrameInfo, GridDataSource,
+    LightBakeJob, VisibilityMode,
+};
+use crate::planar::{
+    clip_plane_distance, planar_resource_plan, reflect_direction,
+    reflect_point, sync_planar,
+};
+use crate::registry::{
+    LightProbeRegistry, LightProbeType,
+};
+use crate::sphere::{
+    atlas_sample_coord, convolve_plan, influence_factor, low_freq_light,
+    octahedral_decode, octahedral_encode, parallax_corrected_direction,
+    probe_render_extent, remap_dispatch, roughness_mix_factor,
+    roughness_to_lod, sh_accumulate, sh_irradiance, sh_sum_partials,
+    sphere_selection_plan, sync_sphere, AtlasLocationFinder,
+    LightProbeShape, ProbeResolution, SphereProbeAtlasCoord,
+    SphereProbeData, SphereProbeHarmonic, SphereSyncInput,
+};
+use crate::types::{
+    vec2, vec3, Mat4, Vec3, IRRADIANCE_GRID_MAX, PLANAR_PROBE_MAX,
+    SPHERE_PROBE_ATLAS_RES, SPHERE_PROBE_MAX, SPHERE_PROBE_MAX_HARMONIC,
+    SPHERE_PROBE_MIPMAP_LEVELS,
+};
+use crate::volume::{
+    biased_sample_pos, brick_atlas_texel, brick_index_for_texel,
+    brick_validity_z, grid_brick_len, grid_load_decision,
+    grid_local_coord, grid_size_in_bricks, grid_size_padded,
+    irradiance_atlas_plan, irradiance_brick_pack,
+    irradiance_brick_unpack, sync_volume, trilinear_weights,
+    world_to_grid_transposed, BrickPool, GridLoadDecision,
+    IrradianceBrick, VolumeProbeData,
+};
+
+fn near(a: f64, b: f64, eps: f64) -> bool {
+    (a - b).abs() <= eps
+}
+
+pub fn run_all() -> Result<usize, &'static str> {
+    let mut n = 0usize;
+    let eps = 1e-9;
+
+    // Constants: atlas 4096, harmonic partials 128^2.
+    if SPHERE_PROBE_ATLAS_RES != 4096
+        || SPHERE_PROBE_MAX_HARMONIC != 16384
+        || SPHERE_PROBE_MIPMAP_LEVELS != 5
+        || SPHERE_PROBE_MAX != 128
+        || PLANAR_PROBE_MAX != 16
+        || IRRADIANCE_GRID_MAX != 64
+    {
+        return Err("constants");
+    }
+    n += 1;
+
+    // Resolution enum: 128->subdiv 5 (extent 128), 4096->0.
+    if ProbeResolution::Res128.subdivision_level() != 5
+        || ProbeResolution::Res4096.subdivision_level() != 0
+        || ProbeResolution::from_pixels(512)
+            != Some(ProbeResolution::Res512)
+        || ProbeResolution::from_pixels(100).is_some()
+        || ProbeResolution::from_pixels_upstream(100)
+            != ProbeResolution::Res2048
+        || probe_render_extent(256) != 128
+    {
+        return Err("resolution enum");
+    }
+    n += 1;
+
+    // Atlas coord arithmetic: subdiv 5, area 7 -> loc
+    // (7%32, 7/32)=(7,0), extent 128, offset (896,0),
+    // sampling scale 128/4096, mip1 extent 64 offset 448.
+    let coord = SphereProbeAtlasCoord {
+        atlas_layer: 2,
+        subdivision_lvl: 5,
+        area_index: 7,
+    };
+    let (lx, ly) = coord.area_location();
+    let (ox, oy) = coord.area_offset(0);
+    let samp = coord.as_sampling_coord();
+    let write1 = coord.as_write_coord(1);
+    if lx != 7
+        || ly != 0
+        || ox != 896
+        || oy != 0
+        || coord.area_extent(0) != 128
+        || coord.cube_target_extent() != 64
+        || !near(samp.scale, 0.03125, eps)
+        || !near(samp.offset.x, 896.0 / 4096.0, eps)
+        || samp.layer != 2.0
+        || write1.extent != 64
+        || write1.offset_x != 448
+        || coord.freed().atlas_layer != -1
+        || coord.freed().subdivision_lvl != 5
+    {
+        return Err("atlas coord");
+    }
+    n += 1;
+
+    // LocationFinder: subdiv 1 (2x2 per layer), world at
+    // subdiv 0 layer 0 blocks the whole layer; first free
+    // is layer 1 area 0. A subdiv-2 probe at area 5
+    // (loc 1,1) blocks subdiv-1 area 0 only.
+    let mut finder = AtlasLocationFinder::new(1, 1);
+    finder.mark_space_used(SphereProbeAtlasCoord {
+        atlas_layer: 0,
+        subdivision_lvl: 0,
+        area_index: 0,
+    });
+    let spot = finder.first_free_spot();
+    if spot.atlas_layer != 1 || spot.area_index != 0 {
+        return Err("finder whole layer");
+    }
+    n += 1;
+    let mut finder2 = AtlasLocationFinder::new(0, 1);
+    finder2.mark_space_used(SphereProbeAtlasCoord {
+        atlas_layer: 0,
+        subdivision_lvl: 2,
+        area_index: 5,
+    });
+    finder2.mark_space_used(SphereProbeAtlasCoord::unallocated());
+    let spot2 = finder2.first_free_spot();
+    if spot2.atlas_layer != 0 || spot2.area_index != 1 {
+        return Err("finder finer probe");
+    }
+    n += 1;
+
+    // Octahedral round-trip on axes and a diagonal,
+    // including the folded lower hemisphere.
+    let dirs = [
+        vec3(1.0, 0.0, 0.0),
+        vec3(0.0, 1.0, 0.0),
+        vec3(0.0, 0.0, 1.0),
+        vec3(0.0, 0.0, -1.0),
+        vec3(1.0, 2.0, -3.0),
+        vec3(-2.0, 0.5, -1.0),
+    ];
+    let mut i = 0usize;
+    while i < dirs.len() {
+        let d = dirs[i].normalize();
+        let uv = match octahedral_encode(d) {
+            Some(v) => v,
+            None => return Err("octa encode none"),
+        };
+        if uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 {
+            return Err("octa uv range");
+        }
+        let back = match octahedral_decode(uv) {
+            Some(v) => v,
+            None => return Err("octa decode none"),
+        };
+        if !back.equals_approx(d, 1e-9) {
+            return Err("octa roundtrip");
+        }
+        i += 1;
+    }
+    if octahedral_encode(Vec3::ZERO).is_some() {
+        return Err("octa zero loud");
+    }
+    n += 1;
+
+    // Atlas sample coord: +Z direction is octahedral
+    // centre, so uv = offset + scale/2.
+    let (uv, layer) = match atlas_sample_coord(samp, vec3(0.0, 0.0, 1.0)) {
+        Some(v) => v,
+        None => return Err("atlas sample none"),
+    };
+    if !near(uv.x, samp.offset.x + samp.scale * 0.5, eps)
+        || !near(uv.y, samp.scale * 0.5, eps)
+        || layer != 2.0
+    {
+        return Err("atlas sample coord");
+    }
+    n += 1;
+
+    // Roughness mip: 0->lod0, 0.35->lod2, 0.7+->lod4;
+    // mix 0.7->0, 0.8->0.5, 0.9->1.
+    if !near(roughness_to_lod(0.0), 0.0, eps)
+        || !near(roughness_to_lod(0.35), 2.0, eps)
+        || !near(roughness_to_lod(1.0), 4.0, eps)
+        || !near(roughness_mix_factor(0.7), 0.0, eps)
+        || !near(roughness_mix_factor(0.8), 0.5, eps)
+        || !near(roughness_mix_factor(0.9), 1.0, eps)
+    {
+        return Err("roughness mip mix");
+    }
+    n += 1;
+
+    // Convolve plan: 4 steps, extents 128->64->32->16->8,
+    // dispatch ceil(extent/16); remap dispatch 128/32=4.
+    let plan = convolve_plan(coord);
+    if plan.len() != 4
+        || plan[0].read_coord.extent != 128
+        || plan[0].write_coord.extent != 64
+        || plan[3].write_coord.extent != 8
+        || plan[0].dispatch_x != 4
+        || plan[3].dispatch_x != 1
+        || remap_dispatch(coord) != (4, 4, 1)
+    {
+        return Err("convolve remap plan");
+    }
+    n += 1;
+
+    // SH of a constant environment L=2 (grey): integrating
+    // over the sphere, c0 = L * sqrt(4pi) / ... anchor:
+    // irradiance must come back pi*L for any normal when
+    // accumulated with exact solid angles. Use 6 axis
+    // samples each weight 4pi/6: L1 cancels by symmetry.
+    let pi = 3.141592653589793;
+    let w = 4.0 * pi / 6.0;
+    let axes = [
+        vec3(1.0, 0.0, 0.0),
+        vec3(-1.0, 0.0, 0.0),
+        vec3(0.0, 1.0, 0.0),
+        vec3(0.0, -1.0, 0.0),
+        vec3(0.0, 0.0, 1.0),
+        vec3(0.0, 0.0, -1.0),
+    ];
+    let mut sh = SphereProbeHarmonic::zero();
+    let mut j = 0usize;
+    while j < axes.len() {
+        sh = match sh_accumulate(sh, vec3(2.0, 2.0, 2.0), axes[j], w) {
+            Some(v) => v,
+            None => return Err("sh accumulate none"),
+        };
+        j += 1;
+    }
+    // c0 = 2 * (1/(2 sqrt pi)) * 4pi = 4 sqrt pi.
+    if !near(sh.l0_m0.x, 4.0 * pi.sqrt(), 1e-9)
+        || sh.l1_mn1.x.abs() > 1e-9
+        || sh.l1_mp1.x.abs() > 1e-9
+    {
+        return Err("sh constant coef");
+    }
+    n += 1;
+    let irr = match sh_irradiance(sh, vec3(0.3, -0.5, 0.8)) {
+        Some(v) => v,
+        None => return Err("sh irradiance none"),
+    };
+    if !near(irr.x, 2.0 * pi, 1e-9) || !near(irr.z, 2.0 * pi, 1e-9) {
+        return Err("sh irradiance pi L");
+    }
+    n += 1;
+    // Directional SH: single +X sample -> low-freq
+    // direction +X, ambient > 0. Partials sum.
+    let one = match sh_accumulate(
+        SphereProbeHarmonic::zero(),
+        vec3(1.0, 1.0, 1.0),
+        vec3(1.0, 0.0, 0.0),
+        1.0,
+    ) {
+        Some(v) => v,
+        None => return Err("sh one none"),
+    };
+    let mut partials: Vec<SphereProbeHarmonic> = Vec::new();
+    partials.push(one);
+    partials.push(one);
+    let summed = sh_sum_partials(&partials);
+    let lf = low_freq_light(summed);
+    if !near(summed.l0_m0.x, 2.0 * one.l0_m0.x, eps)
+        || !lf.direction.equals_approx(vec3(1.0, 0.0, 0.0), eps)
+        || lf.ambient <= 0.0
+    {
+        return Err("sh partials lowfreq");
+    }
+    n += 1;
+
+    // sync_sphere: identity object at (1,2,3), influence
+    // 2, falloff 0.5, custom parallax 5 box/ellipsoid.
+    // volume = (2)^3 = 8, influence scale/bias = 2,
+    // parallax stored 5/2=2.5, location unchanged.
+    let input = SphereSyncInput {
+        object_to_world: Mat4::from_location(vec3(1.0, 2.0, 3.0)),
+        influence_distance: 2.0,
+        influence_falloff: 0.5,
+        parallax_distance: 5.0,
+        use_custom_parallax: true,
+        attenuation_is_box: true,
+        parallax_is_box: false,
+        clip_start: 0.1,
+        clip_end: 100.0,
+        data_display_size: 0.5,
+        show_data: true,
+    };
+    let out = match sync_sphere(input) {
+        Some(v) => v,
+        None => return Err("sync sphere none"),
+    };
+    if !near(out.volume, 8.0, eps)
+        || !near(out.data.influence_scale, 2.0, eps)
+        || !near(out.data.influence_bias, 2.0, eps)
+        || !near(out.data.parallax_distance, 2.5, eps)
+        || out.data.influence_shape != LightProbeShape::Cuboid
+        || out.data.parallax_shape != LightProbeShape::Ellipsoid
+        || !out.data.location.equals_approx(vec3(1.0, 2.0, 3.0), eps)
+        || !near(out.viewport_display_size, 1.0, eps)
+    {
+        return Err("sync sphere math");
+    }
+    n += 1;
+    // No custom parallax: parallax = influence, shape
+    // follows attenuation; zero influence is loud None.
+    let mut input2 = input;
+    input2.use_custom_parallax = false;
+    let out2 = match sync_sphere(input2) {
+        Some(v) => v,
+        None => return Err("sync sphere2 none"),
+    };
+    let mut input3 = input;
+    input3.influence_distance = 0.0;
+    if !near(out2.data.parallax_distance, 1.0, eps)
+        || out2.data.parallax_shape != LightProbeShape::Cuboid
+        || sync_sphere(input3).is_some()
+    {
+        return Err("sync sphere parallax default");
+    }
+    n += 1;
+
+    // Influence: centre 1, at local d=0.75 with falloff
+    // 0.5 -> (1-0.75)/0.5 = 0.5; boundary d=1 -> 0.
+    // World probe constant 1 everywhere.
+    let centre = out.data.location;
+    let edge = centre.add(vec3(2.0, 0.0, 0.0));
+    let mid = centre.add(vec3(1.5, 0.0, 0.0));
+    if !near(influence_factor(out.data, centre), 1.0, eps)
+        || !near(influence_factor(out.data, mid), 0.5, eps)
+        || !near(influence_factor(out.data, edge), 0.0, eps)
+        || !near(
+            influence_factor(
+                SphereProbeData::world_default(),
+                vec3(100.0, 0.0, 0.0),
+            ),
+            1.0,
+            eps,
+        )
+    {
+        return Err("influence factor");
+    }
+    n += 1;
+
+    // Parallax: probe at origin, influence 1 (local =
+    // world), parallax radius 2 ellipsoid. Point (1,0,0),
+    // reflect +Y: hit (1, sqrt(3), 0), corrected dir is
+    // normalize(hit). Cuboid half 2: hit (1,2,0).
+    let mut pdata = SphereProbeData::world_default();
+    pdata.parallax_distance = 2.0;
+    let corrected = match parallax_corrected_direction(
+        pdata,
+        vec3(1.0, 0.0, 0.0),
+        vec3(0.0, 1.0, 0.0),
+    ) {
+        Some(v) => v,
+        None => return Err("parallax none"),
+    };
+    let expect = vec3(1.0, 3.0f64.sqrt(), 0.0).normalize();
+    if !corrected.equals_approx(expect, 1e-9) {
+        return Err("parallax ellipsoid");
+    }
+    n += 1;
+    pdata.parallax_shape = LightProbeShape::Cuboid;
+    let corrected2 = match parallax_corrected_direction(
+        pdata,
+        vec3(1.0, 0.0, 0.0),
+        vec3(0.0, 1.0, 0.0),
+    ) {
+        Some(v) => v,
+        None => return Err("parallax box none"),
+    };
+    if !corrected2
+        .equals_approx(vec3(1.0, 2.0, 0.0).normalize(), 1e-9)
+        || parallax_corrected_direction(
+            pdata,
+            vec3(5.0, 0.0, 0.0),
+            vec3(0.0, 1.0, 0.0),
+        )
+        .is_some()
+    {
+        return Err("parallax cuboid miss");
+    }
+    n += 1;
+
+    // Selection: volumes 8,1,1(unused),1 tie by x; world
+    // last; terminator after; dispatch ceil(4/64)=1.
+    let mut probes: Vec<(f64, Vec3, bool)> = Vec::new();
+    probes.push((8.0, vec3(0.0, 0.0, 0.0), true));
+    probes.push((1.0, vec3(2.0, 0.0, 0.0), true));
+    probes.push((1.0, vec3(-5.0, 0.0, 0.0), false));
+    probes.push((1.0, vec3(1.0, 0.0, 0.0), true));
+    let sel = sphere_selection_plan(&probes);
+    if sel.count != 4
+        || sel.order[0] != 3
+        || sel.order[1] != 1
+        || sel.order[2] != 0
+        || sel.order[3] != usize::MAX
+        || sel.terminator_index != Some(4)
+        || sel.select_dispatch_x != 1
+    {
+        return Err("sphere selection");
+    }
+    n += 1;
+
+    // Planar: plane at z=0 facing +Z, influence 10.
+    // Reflect (1,2,3)->(1,2,-3), dir (0,0,1)->(0,0,-1),
+    // clip plane (-0,-0,-1, -clip) with clip 0.1, point
+    // above plane has negative clip distance... plane
+    // eq: -z - 0.1, at z=3 -> -3.1 (kept side is
+    // negative), at z=-3 -> 2.9 (clipped).
+    let mut plane = match sync_planar(
+        Mat4::identity(),
+        10.0,
+        0.1,
+        5.0,
+        false,
+    ) {
+        Some(v) => v,
+        None => return Err("sync planar none"),
+    };
+    if !near(plane.plane_to_world.z_axis().z, 10.0, eps)
+        || !near(plane.data.parallax_distance, 5.0, eps)
+    {
+        return Err("sync planar math");
+    }
+    n += 1;
+    let view = plane.set_view(
+        Mat4::identity(),
+        Mat4::identity(),
+        vec3(0.0, 0.0, 5.0),
+        vec3(0.0, 0.0, -1.0),
+        true,
+        0,
+    );
+    if view.is_none()
+        || !plane.data.normal.equals_approx(vec3(0.0, 0.0, 1.0), eps)
+        || plane.data.layer_id != 0
+        || !reflect_point(&plane, vec3(1.0, 2.0, 3.0))
+            .equals_approx(vec3(1.0, 2.0, -3.0), eps)
+    {
+        return Err("planar set_view reflect");
+    }
+    n += 1;
+    let rdir = match reflect_direction(&plane, vec3(0.0, 0.0, 1.0)) {
+        Some(v) => v,
+        None => return Err("reflect dir none"),
+    };
+    let clip = plane.reflection_clip_plane();
+    if !rdir.equals_approx(vec3(0.0, 0.0, -1.0), eps)
+        || !near(clip_plane_distance(clip, vec3(0.0, 0.0, 3.0)), -3.1, eps)
+        || !near(clip_plane_distance(clip, vec3(0.0, 0.0, -3.0)), 2.9, eps)
+    {
+        return Err("planar clip plane");
+    }
+    n += 1;
+    // View below plane flips normal; winmat[2][1] negated.
+    let mut win = Mat4::identity();
+    win.set(2, 1, 0.25);
+    let mut plane2 = plane;
+    let view2 = plane2.set_view(
+        Mat4::identity(),
+        win,
+        vec3(0.0, 0.0, -5.0),
+        vec3(0.0, 0.0, 1.0),
+        true,
+        1,
+    );
+    if view2.is_none()
+        || !plane2.data.normal.equals_approx(vec3(0.0, 0.0, -1.0), eps)
+        || !near(plane2.data.winmat.get(2, 1), -0.25, eps)
+    {
+        return Err("planar below flip");
+    }
+    n += 1;
+    // Resource plan: 0 dummy 1x1, 3 used + terminator,
+    // 20 capped at 16 no terminator.
+    let rp0 = planar_resource_plan(0, 800, 600);
+    let rp3 = planar_resource_plan(3, 800, 600);
+    let rp20 = planar_resource_plan(20, 800, 600);
+    if !rp0.is_dummy
+        || rp0.extent_x != 1
+        || rp3.used != 3
+        || rp3.terminator_index != Some(3)
+        || rp3.layer_count != 3
+        || rp20.used != 16
+        || rp20.terminator_index.is_some()
+    {
+        return Err("planar resource plan");
+    }
+    n += 1;
+
+    // Brick pack/unpack round-trip + masking.
+    let brick = IrradianceBrick {
+        atlas_coord_x: 0x1234,
+        atlas_coord_y: 0xabcd,
+    };
+    let packed = irradiance_brick_pack(brick);
+    if packed != 0xabcd1234
+        || irradiance_brick_unpack(packed) != brick
+        || irradiance_brick_pack(IrradianceBrick {
+            atlas_coord_x: 0x1_0001,
+            atlas_coord_y: 0,
+        }) != 1
+    {
+        return Err("brick pack");
+    }
+    n += 1;
+
+    // Brick pool 4x2: 8 bricks, 0 reserved, 7 available;
+    // alloc takes from the back (last brick coord
+    // ((7%4)*4,(7/4)*4)=(12,4)); free appends back;
+    // over-alloc loud None, pool untouched.
+    let mut pool = BrickPool::new(4, 2);
+    if pool.available() != 7 || pool.world_brick_index != 0 {
+        return Err("brick pool init");
+    }
+    let alloc = match pool.bricks_alloc(2) {
+        Some(v) => v,
+        None => return Err("brick alloc none"),
+    };
+    let first = irradiance_brick_unpack(alloc[0]);
+    let second = irradiance_brick_unpack(alloc[1]);
+    if first.atlas_coord_x != 8
+        || first.atlas_coord_y != 4
+        || second.atlas_coord_x != 12
+        || second.atlas_coord_y != 4
+        || pool.available() != 5
+        || pool.bricks_alloc(99).is_some()
+        || pool.available() != 5
+    {
+        return Err("brick alloc back");
+    }
+    n += 1;
+    let mut alloc_mut = alloc;
+    pool.bricks_free(&mut alloc_mut);
+    if pool.available() != 7 || !alloc_mut.is_empty() {
+        return Err("brick free");
+    }
+    n += 1;
+
+    // Atlas plan: pool 16MB, coef 4: extent_z=17, first
+    // col 16: row bytes 64*4*17*8=34816, rows
+    // ceil(16MiB/34816)=482, extent (64,1928,17).
+    let atlas = match irradiance_atlas_plan(16, 4, (16384, 16384, 2048)) {
+        Some(v) => v,
+        None => return Err("atlas plan none"),
+    };
+    if atlas.pool_size_mb != 16
+        || atlas.col_count != 16
+        || atlas.row_count != 482
+        || atlas.extent_x != 64
+        || atlas.extent_y != 1928
+        || atlas.extent_z != 17
+        || atlas.brick_count != 482 * 16
+        || irradiance_atlas_plan(8, 4, (16384, 16384, 2048)).is_some()
+    {
+        return Err("atlas plan math");
+    }
+    n += 1;
+
+    // Grid layout: size (4,4,4) padded (6,6,6), bricks
+    // ceil(6/3)=2 per axis, 8 total.
+    if grid_size_padded((4, 4, 4)) != (6, 6, 6)
+        || grid_size_in_bricks((4, 4, 4)) != (2, 2, 2)
+        || grid_brick_len((4, 4, 4)) != 8
+        || grid_brick_len((1, 1, 1)) != 1
+    {
+        return Err("grid layout");
+    }
+    n += 1;
+
+    // world_to_grid: identity object, size (2,2,2):
+    // grid_to_world maps local (0.5,0.5,0.5)->? and the
+    // inverse maps world origin to padded centre 1.5.
+    // grid_to_world = T(-1)*S(2/3)*T(-0.5): local x ->
+    // -1 + (2/3)(x-0.5); x=1.5 -> -1+2/3 = -1/3... check
+    // via transform: world -1/3 maps back to 1.5.
+    let w2g = match world_to_grid_transposed(Mat4::identity(), (2, 2, 2)) {
+        Some(v) => v,
+        None => return Err("w2g none"),
+    };
+    let local = w2g.transform_point(vec3(-1.0 / 3.0, -1.0 / 3.0, -1.0 / 3.0));
+    if !local.equals_approx(vec3(1.5, 1.5, 1.5), 1e-9) {
+        return Err("world to grid");
+    }
+    n += 1;
+
+    // Volume sync display size: cache (3,3,3), identity,
+    // 1/(3+1)=0.25 min, display 2 -> 0.5; no cache hides.
+    let vsync = sync_volume(
+        Mat4::identity(),
+        1.0, 0.1, 0.2, 0.3, 0.5, 0.6, 0.7, 1.5,
+        true, (3, 3, 3), true, 2.0,
+    );
+    let vsync2 = sync_volume(
+        Mat4::identity(),
+        1.0, 0.1, 0.2, 0.3, 0.5, 0.6, 0.7, 1.5,
+        false, (3, 3, 3), true, 2.0,
+    );
+    if !vsync.viewport_display
+        || !near(vsync.viewport_display_size, 0.5, eps)
+        || vsync2.viewport_display
+        || !vsync
+            .world_to_object
+            .equals_approx(Mat4::identity(), eps)
+    {
+        return Err("sync volume");
+    }
+    n += 1;
+
+    // Grid load decisions in upstream order.
+    if grid_load_decision(false, true, true, (4, 4, 4), 0)
+        != GridLoadDecision::SkipNoCache
+        || grid_load_decision(true, false, false, (4, 4, 4), 0)
+            != GridLoadDecision::SkipNoData
+        || grid_load_decision(true, true, false, (0, 4, 4), 0)
+            != GridLoadDecision::SkipMalformedSize
+        || grid_load_decision(true, true, false, (4, 4, 4), 63)
+            != GridLoadDecision::SkipTooManyGrids
+        || grid_load_decision(true, false, true, (4, 4, 4), 62)
+            != GridLoadDecision::Load
+    {
+        return Err("grid load decision");
+    }
+    n += 1;
+
+    // Biases + local coord + brick index + atlas texel.
+    let mut gdata = VolumeProbeData::world_grid(10);
+    gdata.grid_size_padded = (6, 6, 6);
+    gdata.normal_bias = 0.1;
+    gdata.view_bias = 0.2;
+    gdata.facing_bias = 0.0;
+    let biased = match biased_sample_pos(
+        gdata,
+        Vec3::ZERO,
+        vec3(0.0, 0.0, 1.0),
+        vec3(0.0, 0.0, 1.0),
+    ) {
+        Some(v) => v,
+        None => return Err("biased none"),
+    };
+    let (glocal, inside) = grid_local_coord(gdata, vec3(1.0, 2.0, 3.0));
+    if !biased.equals_approx(vec3(0.0, 0.0, 0.3), eps)
+        || !inside
+        || !glocal.equals_approx(vec3(1.0, 2.0, 3.0), eps)
+        || brick_index_for_texel(gdata, (4, 4, 4), (0, 0, 0))
+            != Some(10)
+        || brick_index_for_texel(gdata, (4, 4, 4), (3, 0, 0))
+            != Some(11)
+        || brick_index_for_texel(gdata, (4, 4, 4), (6, 0, 0))
+            .is_some()
+        || brick_atlas_texel(
+            IrradianceBrick {
+                atlas_coord_x: 8,
+                atlas_coord_y: 4,
+            },
+            (1, 2, 3),
+            2,
+            4,
+        ) != Some((9, 6, 11))
+        || brick_validity_z(4) != 16
+    {
+        return Err("volume sample surface");
+    }
+    n += 1;
+
+    // Trilinear: local (1.25, 0.5, 5.9) in padded 6:
+    // base (1,0,4) frac (0.25,0.5,1.0 clamped).
+    let (base, frac) = trilinear_weights(vec3(1.25, 0.5, 5.9), (6, 6, 6));
+    if base != (1, 0, 4)
+        || !near(frac.x, 0.25, eps)
+        || !near(frac.y, 0.5, eps)
+        || !near(frac.z, 1.0, eps)
+    {
+        return Err("trilinear weights");
+    }
+    n += 1;
+
+    // Lightcache decisions: baking wins, formats, vis.
+    if grid_data_source(true, true) != GridDataSource::Baking
+        || grid_data_source(false, true) != GridDataSource::Irradiance
+        || grid_data_source(false, false) != GridDataSource::None
+        || visibility_mode(true, false) != VisibilityMode::Present
+        || visibility_mode(false, false)
+            != VisibilityMode::UniformDefault
+        || visibility_mode(false, true) != VisibilityMode::BakingShared
+    {
+        return Err("lightcache decisions");
+    }
+    n += 1;
+    let fmt = match grid_staging_formats(GridDataSource::Irradiance) {
+        Some(v) => v,
+        None => return Err("staging fmt none"),
+    };
+    let frame = GridCacheFrameInfo {
+        size: (4, 2, 2),
+        has_baking: false,
+        has_irradiance: true,
+        has_visibility: false,
+        has_validity: true,
+        has_connectivity_validity: true,
+    };
+    if fmt.irradiance_format != "SFLOAT_16_16_16"
+        || fmt.validity_format != "UNORM_8"
+        || grid_staging_formats(GridDataSource::None).is_some()
+        || frame.is_baking()
+        || frame.texel_count() != 16
+    {
+        return Err("lightcache frame");
+    }
+    n += 1;
+
+    // Bake job: progress (i+gp)/n, result replacement
+    // counted, update applies once, stop blocks results.
+    let mut ids: Vec<u64> = Vec::new();
+    ids.push(10);
+    ids.push(20);
+    ids.push(30);
+    ids.push(40);
+    let mut job = LightBakeJob::new(&ids, true, 1, 0);
+    if !job.on_result(0, 0.5)
+        || !near(job.progress(), 0.125, eps)
+        || !job.on_result(0, 1.0)
+        || job.slot(0).map(|s| s.replaced_results) != Some(1)
+        || job.update() != 1
+        || job.update() != 0
+        || !near(job.job_timer_seconds(), 0.4, eps)
+    {
+        return Err("bake job progress update");
+    }
+    n += 1;
+    job.request_stop();
+    if job.on_result(1, 0.5) || !job.should_break() || job.advance() {
+        return Err("bake job stop");
+    }
+    if try_new_bake_job(&ids, false, 1, -1).is_some() {
+        return Err("bake job negative delay loud");
+    }
+    n += 1;
+
+    // Registry lifecycle: touch sphere+volume, end_sync
+    // keeps used, second end_sync prunes both and raises
+    // update flags; auto-bake gating; resolution init.
+    let mut reg = LightProbeRegistry::new();
+    reg.init(256);
+    reg.begin_sync(true, true);
+    if reg.sphere_object_resolution != ProbeResolution::Res256
+        || !reg.auto_bake_enabled
+        || !reg.world.use_for_render
+        || reg.world.clipping_distances != vec2(1.0, 10.0)
+    {
+        return Err("registry init world");
+    }
+    n += 1;
+    let (si, snew) = reg.sync_touch(7, LightProbeType::Sphere);
+    let (vi, _) = reg.sync_touch(8, LightProbeType::Volume);
+    if !snew || !reg.needs_resync(si, 0) {
+        return Err("registry touch");
+    }
+    reg.mark_synced(si);
+    reg.mark_synced(vi);
+    reg.end_sync();
+    if reg.len() != 2 || !reg.sphere_update || !reg.volume_update {
+        return Err("registry end_sync keep");
+    }
+    n += 1;
+    reg.end_sync();
+    if reg.len() != 0 || !reg.sphere_update || !reg.volume_update {
+        return Err("registry end_sync prune");
+    }
+    n += 1;
+
+    // Registry atlas: world sync 128 (subdiv 5) allocates
+    // layer 0 area 0; sphere probe same subdiv gets area
+    // 1; layer count 1; re-sync same subdiv no realloc;
+    // world resize to 256 reallocates and forces update.
+    let mut reg2 = LightProbeRegistry::new();
+    if !reg2.sync_world(ProbeResolution::Res128, false)
+        || reg2.world.atlas_coord.atlas_layer != 0
+        || reg2.world.atlas_coord.area_index != 0
+        || !reg2.world.do_render
+    {
+        return Err("registry world atlas");
+    }
+    n += 1;
+    let (pi, _) = reg2.sync_touch(3, LightProbeType::Sphere);
+    reg2.set_render_flags(pi, true, true);
+    if !reg2.ensure_sphere_atlas(pi, ProbeResolution::Res128) {
+        return Err("registry sphere atlas realloc");
+    }
+    let entry = match reg2.entry(pi) {
+        Some(v) => v,
+        None => return Err("registry entry none"),
+    };
+    if entry.atlas_coord.area_index != 1
+        || entry.use_for_render
+        || reg2.sphere_layer_count() != 1
+        || reg2.ensure_sphere_atlas(pi, ProbeResolution::Res128)
+    {
+        return Err("registry sphere atlas spot");
+    }
+    n += 1;
+    reg2.world.do_render = false;
+    if !reg2.sync_world(ProbeResolution::Res256, false)
+        || reg2.world.atlas_coord.subdivision_lvl != 4
+        || !reg2.world.do_render
+    {
+        return Err("registry world resize");
+    }
+    n += 1;
+
+    // Rerender tagging: world do_render tags sphere
+    // probes; next_sample true.
+    reg2.set_render_flags(pi, false, true);
+    if !reg2.tag_sphere_rerenders(false) {
+        return Err("registry rerender tag");
+    }
+    let entry2 = match reg2.entry(pi) {
+        Some(v) => v,
+        None => return Err("registry entry2 none"),
+    };
+    if !entry2.do_render {
+        return Err("registry rerender flag");
+    }
+    n += 1;
+
+    // GPU faces loud blocked, never silent success.
+    if crate::sphere::sphere_gpu_blocked().is_ok()
+        || crate::planar::planar_gpu_blocked().is_ok()
+        || crate::volume::volume_gpu_blocked().is_ok()
+        || crate::lightcache::lightcache_gpu_blocked().is_ok()
+    {
+        return Err("gpu blocked loud");
+    }
+    n += 1;
+
+    Ok(n)
+}

@@ -1,0 +1,293 @@
+// Light cache / light bake job surface: cache frame
+// record, upload source selection, bake job state machine
+// (queue, progress, result ownership transfer, stop).
+//
+// Upstream: eevee_lightcache.hh/.cc (LightBake job:
+// EEVEE_lightbake_job_create/data_alloc/update/job,
+// progress = (i + grid_progress) / probe_count, results
+// copied to original objects on the main thread, previous
+// cache freed on replace), eevee_lightprobe_volume.cc
+// set_view upload branches (baking vs irradiance data,
+// visibility defaults). The bake itself (depsgraph,
+// GPU context, IrradianceBake passes) is GPU/host
+// execution: loud blocked. This module is the pure state
+// and decision surface around it.
+
+use crate::types::ProbeResult;
+
+/// Which data a grid upload reads, in upstream branch
+/// order: baking L0 present wins, else irradiance L0,
+/// else the grid is skipped.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GridDataSource {
+    Baking,
+    Irradiance,
+    None,
+}
+
+pub fn grid_data_source(
+    has_baking_l0: bool,
+    has_irradiance_l0: bool,
+) -> GridDataSource {
+    if has_baking_l0 {
+        GridDataSource::Baking
+    } else if has_irradiance_l0 {
+        GridDataSource::Irradiance
+    } else {
+        GridDataSource::None
+    }
+}
+
+/// Visibility handling on upload: present visibility is
+/// used as-is; missing visibility while not baking falls
+/// back to uniform visibility via swizzles (irradiance
+/// rgb1/rgb0...), i.e. L0 = 1, L1 = 0; while baking the
+/// irradiance textures double as visibility.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum VisibilityMode {
+    Present,
+    UniformDefault,
+    BakingShared,
+}
+
+pub fn visibility_mode(
+    visibility_available: bool,
+    is_baking: bool,
+) -> VisibilityMode {
+    if visibility_available {
+        VisibilityMode::Present
+    } else if !is_baking {
+        VisibilityMode::UniformDefault
+    } else {
+        VisibilityMode::BakingShared
+    }
+}
+
+/// Staging texture formats per source (set_view upload):
+/// baking data is RGBA16F + SFLOAT_16 validity;
+/// irradiance data is RGB16F + UNORM_8 validity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GridStagingFormats {
+    pub irradiance_format: &'static str,
+    pub validity_format: &'static str,
+    pub validity_cleared_when_missing: bool,
+}
+
+pub fn grid_staging_formats(
+    source: GridDataSource,
+) -> Option<GridStagingFormats> {
+    match source {
+        GridDataSource::Baking => Some(GridStagingFormats {
+            irradiance_format: "SFLOAT_16_16_16_16",
+            validity_format: "SFLOAT_16",
+            validity_cleared_when_missing: true,
+        }),
+        GridDataSource::Irradiance => Some(GridStagingFormats {
+            irradiance_format: "SFLOAT_16_16_16",
+            validity_format: "UNORM_8",
+            validity_cleared_when_missing: true,
+        }),
+        GridDataSource::None => None,
+    }
+}
+
+/// LightProbeGridCacheFrame presence record: sizes and
+/// which channel groups exist. The texel data itself is
+/// owned by the cache; this is the decision surface.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GridCacheFrameInfo {
+    pub size: (i64, i64, i64),
+    pub has_baking: bool,
+    pub has_irradiance: bool,
+    pub has_visibility: bool,
+    pub has_validity: bool,
+    pub has_connectivity_validity: bool,
+}
+
+impl GridCacheFrameInfo {
+    pub fn is_baking(self) -> bool {
+        !self.has_irradiance
+    }
+    pub fn has_any_data(self) -> bool {
+        self.has_baking || self.has_irradiance
+    }
+    pub fn size_valid(self) -> bool {
+        self.size.0 > 0 && self.size.1 > 0 && self.size.2 > 0
+    }
+    /// Texel count of one channel group.
+    pub fn texel_count(self) -> i64 {
+        if self.size_valid() {
+            self.size.0 * self.size.1 * self.size.2
+        } else {
+            0
+        }
+    }
+}
+
+/// One probe's slot in a bake job. Result ownership moves
+/// worker -> job slot -> original object cache; replacing
+/// a pending result frees the old one (counted here so
+/// the transfer is auditable without pointers).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BakeSlot {
+    pub probe_id: u64,
+    pub has_pending_result: bool,
+    pub applied_to_original: bool,
+    pub replaced_results: u32,
+}
+
+/// LightBake job state. run_as_job distinguishes the
+/// wmJob path (EEVEE_lightbake_job_create, timer 0.4s,
+/// customdata free callback) from the direct data_alloc
+/// path. delay_ms / frame are the job parameters.
+#[derive(Drop, Clone, Debug)]
+pub struct LightBakeJob {
+    pub run_as_job: bool,
+    pub frame: i64,
+    pub delay_ms: i64,
+    slots: Vec<BakeSlot>,
+    pub current_index: usize,
+    pub current_grid_progress: f64,
+    pub stopped: bool,
+    pub finished: bool,
+    pub report: &'static str,
+}
+
+impl LightBakeJob {
+    pub fn new(
+        probe_ids: &Vec<u64>,
+        run_as_job: bool,
+        frame: i64,
+        delay_ms: i64,
+    ) -> LightBakeJob {
+        let mut slots: Vec<BakeSlot> = Vec::new();
+        let mut i = 0usize;
+        while i < probe_ids.len() {
+            slots.push(BakeSlot {
+                probe_id: probe_ids[i],
+                has_pending_result: false,
+                applied_to_original: false,
+                replaced_results: 0,
+            });
+            i += 1;
+        }
+        LightBakeJob {
+            run_as_job,
+            frame,
+            delay_ms,
+            slots,
+            current_index: 0,
+            current_grid_progress: 0.0,
+            stopped: false,
+            finished: false,
+            report: "",
+        }
+    }
+    pub fn probe_count(&self) -> usize {
+        self.slots.len()
+    }
+    pub fn slot(&self, index: usize) -> Option<BakeSlot> {
+        if index < self.slots.len() {
+            Some(self.slots[index])
+        } else {
+            None
+        }
+    }
+    /// Overall progress exactly as upstream:
+    /// (i + grid_progress) / probe_count. Empty job: 1
+    /// (upstream would divide by zero; loud-safe here).
+    pub fn progress(&self) -> f64 {
+        if self.slots.is_empty() {
+            return 1.0;
+        }
+        (self.current_index as f64 + self.current_grid_progress)
+            / self.slots.len() as f64
+    }
+    /// Worker callback: a (partial or final) result for
+    /// probe i arrived. A previous pending result is
+    /// freed/replaced, counted in replaced_results.
+    pub fn on_result(&mut self, index: usize, grid_progress: f64) -> bool {
+        if index >= self.slots.len() || self.stopped {
+            return false;
+        }
+        if self.slots[index].has_pending_result {
+            self.slots[index].replaced_results += 1;
+        }
+        self.slots[index].has_pending_result = true;
+        self.current_index = index;
+        self.current_grid_progress =
+            crate::types::clamp01(grid_progress);
+        true
+    }
+    /// Main-thread update(): move every pending result to
+    /// its original object, freeing the previous cache.
+    /// Returns how many were applied. Applied slots clear
+    /// their pending flag (ownership transferred).
+    pub fn update(&mut self) -> usize {
+        let mut applied = 0usize;
+        let mut i = 0usize;
+        while i < self.slots.len() {
+            if self.slots[i].has_pending_result {
+                self.slots[i].has_pending_result = false;
+                self.slots[i].applied_to_original = true;
+                applied += 1;
+            }
+            i += 1;
+        }
+        applied
+    }
+    /// Stop request (worker_status->stop / G.is_break):
+    /// the run loop checks between probes and inside the
+    /// bake callback; already-applied results stay.
+    pub fn request_stop(&mut self) {
+        self.stopped = true;
+    }
+    pub fn should_break(&self) -> bool {
+        self.stopped
+    }
+    /// Advance to the next probe; false when the queue is
+    /// exhausted or stopped (run loop exit).
+    pub fn advance(&mut self) -> bool {
+        if self.stopped {
+            self.finished = true;
+            return false;
+        }
+        if self.current_index + 1 >= self.slots.len() {
+            self.finished = true;
+            self.current_grid_progress = 1.0;
+            return false;
+        }
+        self.current_index += 1;
+        self.current_grid_progress = 0.0;
+        true
+    }
+    /// wmJob timer interval upstream: 0.4 seconds.
+    pub fn job_timer_seconds(&self) -> f64 {
+        0.4
+    }
+}
+
+/// Bake queue validation: baking with no probes is a
+/// no-op upstream (loop over empty list); a negative
+/// delay is clamped by the sleep call site, registered
+/// here as loud None from try_new instead.
+pub fn try_new_bake_job(
+    probe_ids: &Vec<u64>,
+    run_as_job: bool,
+    frame: i64,
+    delay_ms: i64,
+) -> Option<LightBakeJob> {
+    if delay_ms < 0 {
+        return None;
+    }
+    Some(LightBakeJob::new(
+        probe_ids,
+        run_as_job,
+        frame,
+        delay_ms,
+    ))
+}
+
+pub fn lightcache_gpu_blocked() -> ProbeResult<()> {
+    Err(crate::types::execution_blocked("lightcache bake"))
+}

@@ -1,0 +1,345 @@
+// LightProbeModule registry surface: probe maps keyed by
+// object, used/updated lifecycle, end_sync pruning,
+// sphere layer counting, atlas region search, world
+// probe sync decisions, auto-bake gating.
+//
+// Upstream: eevee_lightprobe.hh/.cc (LightProbeModule,
+// LightProbe flags, sync_probe dispatch, end_sync
+// remove_if per map, sphere_layer_count,
+// find_empty_atlas_region, sync_world, begin_sync
+// auto-bake). Object identity is a caller-supplied u64
+// key here (ObjectKey upstream); depsgraph access is
+// host execution, not modelled.
+
+use crate::sphere::{
+    AtlasLocationFinder, ProbeResolution, SphereProbeAtlasCoord,
+};
+use crate::types::Vec2;
+
+/// LightProbe base flags (eevee_lightprobe.hh).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LightProbeFlags {
+    pub used: bool,
+    pub initialized: bool,
+    pub updated: bool,
+    pub viewport_display: bool,
+    pub viewport_display_size: f64,
+}
+
+impl LightProbeFlags {
+    pub fn new() -> LightProbeFlags {
+        LightProbeFlags {
+            used: false,
+            initialized: false,
+            updated: false,
+            viewport_display: false,
+            viewport_display_size: 0.0,
+        }
+    }
+}
+
+/// LIGHTPROBE_TYPE_* dispatch (sync_probe).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LightProbeType {
+    Sphere,
+    Plane,
+    Volume,
+}
+
+/// One registry entry. Sphere entries carry their atlas
+/// coordinate; volume/planar entries leave it
+/// unallocated.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProbeEntry {
+    pub key: u64,
+    pub probe_type: LightProbeType,
+    pub flags: LightProbeFlags,
+    pub atlas_coord: SphereProbeAtlasCoord,
+    pub do_render: bool,
+    pub use_for_render: bool,
+    pub clipping_distances: Vec2,
+}
+
+impl ProbeEntry {
+    pub fn new(key: u64, probe_type: LightProbeType) -> ProbeEntry {
+        ProbeEntry {
+            key,
+            probe_type,
+            flags: LightProbeFlags::new(),
+            atlas_coord: SphereProbeAtlasCoord::unallocated(),
+            do_render: true,
+            use_for_render: false,
+            clipping_distances: Vec2::ZERO,
+        }
+    }
+}
+
+/// The three probe maps + world sphere, as one registry
+/// with type-tagged entries (upstream keeps three maps;
+/// observable behaviour is the same).
+#[derive(Drop, Clone, Debug)]
+pub struct LightProbeRegistry {
+    entries: Vec<ProbeEntry>,
+    pub world: ProbeEntry,
+    pub volume_update: bool,
+    pub sphere_update: bool,
+    pub planar_update: bool,
+    pub auto_bake_enabled: bool,
+    pub sphere_object_resolution: ProbeResolution,
+}
+
+impl LightProbeRegistry {
+    pub fn new() -> LightProbeRegistry {
+        // World sphere ctor state: clipping (1, 10),
+        // use_for_render true (always valid), do_render
+        // default true.
+        let mut world = ProbeEntry::new(0, LightProbeType::Sphere);
+        world.clipping_distances = crate::types::vec2(1.0, 10.0);
+        world.use_for_render = true;
+        world.flags.initialized = true;
+        LightProbeRegistry {
+            entries: Vec::new(),
+            world,
+            volume_update: false,
+            sphere_update: false,
+            planar_update: false,
+            auto_bake_enabled: false,
+            // Header default before init() reads the scene.
+            sphere_object_resolution: ProbeResolution::Res128,
+        }
+    }
+    /// init(): sphere resolution from
+    /// scene.eevee.gi_cubemap_resolution.
+    pub fn init(&mut self, gi_cubemap_resolution: i64) {
+        self.sphere_object_resolution =
+            ProbeResolution::from_pixels_upstream(gi_cubemap_resolution);
+    }
+    /// begin_sync(): auto-bake only in viewport with the
+    /// SCE_EEVEE_GI_AUTOBAKE scene flag.
+    pub fn begin_sync(&mut self, is_viewport: bool, autobake_flag: bool) {
+        self.auto_bake_enabled = is_viewport && autobake_flag;
+    }
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+    pub fn entry(&self, index: usize) -> Option<ProbeEntry> {
+        if index < self.entries.len() {
+            Some(self.entries[index])
+        } else {
+            None
+        }
+    }
+    fn find(&self, key: u64, probe_type: LightProbeType) -> Option<usize> {
+        let mut i = 0usize;
+        while i < self.entries.len() {
+            if self.entries[i].key == key
+                && self.entries[i].probe_type == probe_type
+            {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+    /// lookup_or_add_default + used = true, the first two
+    /// lines of every sync_* function. Returns the entry
+    /// index and whether it was newly created (upstream
+    /// then checks recalc flags || !initialized).
+    pub fn sync_touch(
+        &mut self,
+        key: u64,
+        probe_type: LightProbeType,
+    ) -> (usize, bool) {
+        match self.find(key, probe_type) {
+            Some(i) => {
+                self.entries[i].flags.used = true;
+                (i, false)
+            }
+            None => {
+                let mut e = ProbeEntry::new(key, probe_type);
+                e.flags.used = true;
+                self.entries.push(e);
+                (self.entries.len() - 1, true)
+            }
+        }
+    }
+    /// Whether sync_* should re-read DNA data:
+    /// recalc flags set or not yet initialized.
+    pub fn needs_resync(&self, index: usize, recalc_flags: u32) -> bool {
+        if index >= self.entries.len() {
+            return false;
+        }
+        recalc_flags != 0 || !self.entries[index].flags.initialized
+    }
+    pub fn mark_synced(&mut self, index: usize) {
+        if index < self.entries.len() {
+            self.entries[index].flags.initialized = true;
+            self.entries[index].flags.updated = true;
+        }
+    }
+    pub fn set_atlas_coord(
+        &mut self,
+        index: usize,
+        coord: SphereProbeAtlasCoord,
+    ) {
+        if index < self.entries.len() {
+            self.entries[index].atlas_coord = coord;
+        }
+    }
+    pub fn set_render_flags(
+        &mut self,
+        index: usize,
+        do_render: bool,
+        use_for_render: bool,
+    ) {
+        if index < self.entries.len() {
+            self.entries[index].do_render = do_render;
+            self.entries[index].use_for_render = use_for_render;
+        }
+    }
+    /// end_sync(): per map, entries not used this sync are
+    /// removed; any updated or removed entry raises that
+    /// map's update flag; used/updated reset on survivors.
+    pub fn end_sync(&mut self) {
+        self.volume_update = false;
+        self.sphere_update = false;
+        self.planar_update = false;
+        let mut kept: Vec<ProbeEntry> = Vec::new();
+        let mut i = 0usize;
+        while i < self.entries.len() {
+            let mut e = self.entries[i];
+            let remove = !e.flags.used;
+            if e.flags.updated || remove {
+                match e.probe_type {
+                    LightProbeType::Volume => self.volume_update = true,
+                    LightProbeType::Sphere => self.sphere_update = true,
+                    LightProbeType::Plane => self.planar_update = true,
+                }
+            }
+            e.flags.updated = false;
+            e.flags.used = false;
+            if !remove {
+                kept.push(e);
+            }
+            i += 1;
+        }
+        self.entries = kept;
+    }
+    /// sphere_layer_count: max atlas layer over world +
+    /// sphere probes, + 1. Unallocated (-1) counts as -1,
+    /// so an empty scene still yields 0... upstream
+    /// returns max_layer+1 which is 0 then; atlas ensure
+    /// still allocates with that count. Kept verbatim.
+    pub fn sphere_layer_count(&self) -> i64 {
+        let mut max_layer = self.world.atlas_coord.atlas_layer;
+        let mut i = 0usize;
+        while i < self.entries.len() {
+            if self.entries[i].probe_type == LightProbeType::Sphere {
+                max_layer =
+                    max_layer.max(self.entries[i].atlas_coord.atlas_layer);
+            }
+            i += 1;
+        }
+        max_layer + 1
+    }
+    /// find_empty_atlas_region: mark world + all sphere
+    /// probes, return first free spot.
+    pub fn find_empty_atlas_region(
+        &self,
+        subdivision_level: i64,
+    ) -> SphereProbeAtlasCoord {
+        let mut finder = AtlasLocationFinder::new(
+            self.sphere_layer_count(),
+            subdivision_level,
+        );
+        finder.mark_space_used(self.world.atlas_coord);
+        let mut i = 0usize;
+        while i < self.entries.len() {
+            if self.entries[i].probe_type == LightProbeType::Sphere {
+                finder.mark_space_used(self.entries[i].atlas_coord);
+            }
+            i += 1;
+        }
+        finder.first_free_spot()
+    }
+    /// Sphere atlas (re)allocation decision shared by
+    /// sync_sphere and sync_world: when the subdivision
+    /// level changes, free the old region, allocate a new
+    /// one, and the probe must not render from the stale
+    /// area (use_for_render = false for objects; world
+    /// forces has_update). Returns true when reallocated.
+    pub fn ensure_sphere_atlas(
+        &mut self,
+        index: usize,
+        resolution: ProbeResolution,
+    ) -> bool {
+        if index >= self.entries.len() {
+            return false;
+        }
+        let subdivision = resolution.subdivision_level();
+        if self.entries[index].atlas_coord.subdivision_lvl == subdivision {
+            return false;
+        }
+        self.entries[index].atlas_coord =
+            self.entries[index].atlas_coord.freed();
+        let coord = self.find_empty_atlas_region(subdivision);
+        self.entries[index].atlas_coord = coord;
+        self.entries[index].use_for_render = false;
+        true
+    }
+    /// sync_world: same reallocation for the world probe;
+    /// has_update (or reallocation) sets do_render.
+    pub fn sync_world(
+        &mut self,
+        world_resolution: ProbeResolution,
+        has_update: bool,
+    ) -> bool {
+        let subdivision = world_resolution.subdivision_level();
+        let mut update = has_update;
+        if subdivision != self.world.atlas_coord.subdivision_lvl {
+            self.world.atlas_coord = self.world.atlas_coord.freed();
+            self.world.atlas_coord =
+                self.find_empty_atlas_region(subdivision);
+            update = true;
+        }
+        if update {
+            self.world.do_render = true;
+        }
+        update
+    }
+    /// SphereProbeModule::end_sync tagging: atlas resize
+    /// forces world + all sphere probes to re-render;
+    /// world update alone also tags object probes. Returns
+    /// update_probes_next_sample (any probe do_render).
+    pub fn tag_sphere_rerenders(&mut self, atlas_resized: bool) -> bool {
+        if atlas_resized {
+            self.world.do_render = true;
+        }
+        let world_updated = self.world.do_render;
+        let mut next_sample = false;
+        let mut i = 0usize;
+        while i < self.entries.len() {
+            if self.entries[i].probe_type == LightProbeType::Sphere {
+                if atlas_resized || world_updated {
+                    self.entries[i].do_render = true;
+                }
+                if self.entries[i].do_render {
+                    next_sample = true;
+                }
+            }
+            i += 1;
+        }
+        next_sample
+    }
+    pub fn count_of_type(&self, probe_type: LightProbeType) -> usize {
+        let mut n = 0usize;
+        let mut i = 0usize;
+        while i < self.entries.len() {
+            if self.entries[i].probe_type == probe_type {
+                n += 1;
+            }
+            i += 1;
+        }
+        n
+    }
+}

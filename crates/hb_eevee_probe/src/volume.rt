@@ -1,0 +1,600 @@
+// Volume (irradiance grid) probe surface: brick atlas
+// pool, grid layout/padding, world-grid slot, sorting,
+// sample biases, bake data records.
+//
+// Upstream: eevee_lightprobe_volume.hh/.cc
+// (VolumeProbeModule::init brick pool sizing, bricks_alloc/
+// free, set_view grid loading), eevee_lightprobe.cc
+// sync_volume, eevee_lightprobe_shared.hh (VolumeProbeData,
+// IrradianceBrick pack/unpack, Surfel, CaptureInfoData).
+// Atlas texture upload, grid composition shader and the
+// surfel bake passes are GPU execution: loud blocked.
+
+use crate::types::{
+    divide_ceil, vec3, Mat3x4, Mat4, ProbeResult, Vec3, Vec4,
+    IRRADIANCE_GRID_BRICK_SIZE, IRRADIANCE_GRID_MAX, PROBE_TEXEL_BYTES,
+};
+
+/// VolumeProbeData (shared header), CPU form.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VolumeProbeData {
+    /// World to non-normalized local grid space
+    /// [0..size-1], stored transposed.
+    pub world_to_grid_transposed: Mat3x4,
+    pub grid_size_padded: (i64, i64, i64),
+    pub brick_offset: i64,
+    pub normal_bias: f64,
+    pub view_bias: f64,
+    pub facing_bias: f64,
+}
+
+impl VolumeProbeData {
+    /// World grid slot inserted last in set_view: identity
+    /// transform, size 1, zero biases.
+    pub fn world_grid(brick_offset: i64) -> VolumeProbeData {
+        VolumeProbeData {
+            world_to_grid_transposed: Mat3x4::identity(),
+            grid_size_padded: (1, 1, 1),
+            brick_offset,
+            normal_bias: 0.0,
+            view_bias: 0.0,
+            facing_bias: 0.0,
+        }
+    }
+    /// Terminator tagging the end of the grid array:
+    /// grid_size_padded = (-1,-1,-1).
+    pub fn terminator() -> VolumeProbeData {
+        VolumeProbeData {
+            world_to_grid_transposed: Mat3x4::identity(),
+            grid_size_padded: (-1, -1, -1),
+            brick_offset: 0,
+            normal_bias: 0.0,
+            view_bias: 0.0,
+            facing_bias: 0.0,
+        }
+    }
+    pub fn is_terminator(self) -> bool {
+        self.grid_size_padded.0 < 0
+    }
+}
+
+/// IrradianceBrick: atlas pixel offset of a 4x4x(4*coef+1)
+/// brick. Packed as one u32: x in low 16 bits, y in high.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IrradianceBrick {
+    pub atlas_coord_x: u32,
+    pub atlas_coord_y: u32,
+}
+
+pub fn irradiance_brick_pack(brick: IrradianceBrick) -> u32 {
+    (brick.atlas_coord_x & 0xffff) | ((brick.atlas_coord_y & 0xffff) << 16)
+}
+
+pub fn irradiance_brick_unpack(packed: u32) -> IrradianceBrick {
+    IrradianceBrick {
+        atlas_coord_x: packed & 0xffff,
+        atlas_coord_y: (packed >> 16) & 0xffff,
+    }
+}
+
+/// Atlas sizing from VolumeProbeModule::init, pure form:
+/// try pool sizes halving from the requested MB down to
+/// 16, and column counts doubling 16..16384, first fit
+/// wins. `fits` stands in for device texture creation
+/// (GPU-blocked); the search order and extent math are
+/// upstream. sh_coef_len is 4 (L2 band off upstream:
+/// use_l2_band = false, 9 would be L2).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IrradianceAtlasPlan {
+    pub pool_size_mb: u32,
+    pub col_count: u32,
+    pub row_count: u32,
+    pub extent_x: i64,
+    pub extent_y: i64,
+    pub extent_z: i64,
+    pub brick_count: u32,
+}
+
+pub fn irradiance_atlas_plan(
+    requested_pool_mb: u32,
+    sh_coef_len: i64,
+    max_extent: (i64, i64, i64),
+) -> Option<IrradianceAtlasPlan> {
+    let mut pool = requested_pool_mb;
+    while pool >= 16 {
+        let atlas_byte_size = 1024i64 * 1024 * pool as i64;
+        let mut col_try = 16u32;
+        while col_try <= 16384 {
+            let mut extent_x = IRRADIANCE_GRID_BRICK_SIZE;
+            let mut extent_y = IRRADIANCE_GRID_BRICK_SIZE;
+            let mut extent_z =
+                IRRADIANCE_GRID_BRICK_SIZE * sh_coef_len
+                    + IRRADIANCE_GRID_BRICK_SIZE / 4;
+            extent_x *= col_try as i64;
+            let row_byte_size =
+                extent_x * extent_y * extent_z * PROBE_TEXEL_BYTES;
+            let row_count =
+                divide_ceil(atlas_byte_size, row_byte_size) as u32;
+            extent_y *= row_count as i64;
+            if extent_x <= max_extent.0
+                && extent_y <= max_extent.1
+                && extent_z <= max_extent.2
+            {
+                // extent_z is final; silence reassignment
+                // pattern by reading it once more.
+                extent_z = extent_z;
+                return Some(IrradianceAtlasPlan {
+                    pool_size_mb: pool,
+                    col_count: col_try,
+                    row_count,
+                    extent_x,
+                    extent_y,
+                    extent_z,
+                    brick_count: row_count * col_try,
+                });
+            }
+            col_try <<= 1;
+        }
+        pool >>= 1;
+    }
+    None
+}
+
+/// Brick pool: brick 0 reserved for world irradiance, the
+/// rest handed out from the back (bricks_alloc copies
+/// take_back and truncates), freed bricks appended back.
+/// Allocation failure is an empty result upstream; here
+/// loud None, pool untouched.
+#[derive(Drop, Clone, Debug)]
+pub struct BrickPool {
+    pool: Vec<u32>,
+    pub world_brick_index: u32,
+}
+
+impl BrickPool {
+    pub fn new(col_count: u32, row_count: u32) -> BrickPool {
+        let mut pool: Vec<u32> = Vec::new();
+        let total = row_count * col_count;
+        let mut i = 0u32;
+        while i < total {
+            if i != 0 {
+                let brick = IrradianceBrick {
+                    atlas_coord_x: (i % col_count)
+                        * IRRADIANCE_GRID_BRICK_SIZE as u32,
+                    atlas_coord_y: (i / col_count)
+                        * IRRADIANCE_GRID_BRICK_SIZE as u32,
+                };
+                pool.push(irradiance_brick_pack(brick));
+            }
+            i += 1;
+        }
+        BrickPool {
+            pool,
+            world_brick_index: 0,
+        }
+    }
+    pub fn available(&self) -> usize {
+        self.pool.len()
+    }
+    pub fn bricks_alloc(&mut self, brick_len: usize) -> Option<Vec<u32>> {
+        if self.pool.len() < brick_len {
+            return None;
+        }
+        let start = self.pool.len() - brick_len;
+        let mut out: Vec<u32> = Vec::new();
+        let mut i = start;
+        while i < self.pool.len() {
+            out.push(self.pool[i]);
+            i += 1;
+        }
+        self.pool.truncate(start);
+        Some(out)
+    }
+    pub fn bricks_free(&mut self, bricks: &mut Vec<u32>) {
+        let mut i = 0usize;
+        while i < bricks.len() {
+            self.pool.push(bricks[i]);
+            i += 1;
+        }
+        bricks.clear();
+    }
+    /// Full-update reset: all grid bricks invalidated, pool
+    /// refilled (init do_full_update path).
+    pub fn reset(&mut self, col_count: u32, row_count: u32) {
+        *self = BrickPool::new(col_count, row_count);
+    }
+}
+
+/// Grid size with the +2 padding border used for blending
+/// with surrounding probes.
+pub fn grid_size_padded(size: (i64, i64, i64)) -> (i64, i64, i64) {
+    (size.0 + 2, size.1 + 2, size.2 + 2)
+}
+
+/// Bricks needed: divide_ceil(padded, BRICK_SIZE-1) per
+/// axis (bricks overlap by the padding border texel).
+pub fn grid_size_in_bricks(size: (i64, i64, i64)) -> (i64, i64, i64) {
+    let p = grid_size_padded(size);
+    let d = IRRADIANCE_GRID_BRICK_SIZE - 1;
+    (
+        divide_ceil(p.0, d),
+        divide_ceil(p.1, d),
+        divide_ceil(p.2, d),
+    )
+}
+
+pub fn grid_brick_len(size: (i64, i64, i64)) -> i64 {
+    let b = grid_size_in_bricks(size);
+    b.0 * b.1 * b.2
+}
+
+/// grid_to_world composition from set_view:
+/// object_to_world * location(-1) *
+/// scale(2/(padded-1)) * location(-0.5).
+/// Stored form is float3x4(transpose(invert(grid_to_world))).
+pub fn grid_to_world(
+    object_to_world: Mat4,
+    size: (i64, i64, i64),
+) -> Mat4 {
+    let p = grid_size_padded(size);
+    object_to_world
+        .mul(Mat4::from_location(vec3(-1.0, -1.0, -1.0)))
+        .mul(Mat4::from_scale(vec3(
+            2.0 / (p.0 - 1) as f64,
+            2.0 / (p.1 - 1) as f64,
+            2.0 / (p.2 - 1) as f64,
+        )))
+        .mul(Mat4::from_location(vec3(-0.5, -0.5, -0.5)))
+}
+
+pub fn world_to_grid_transposed(
+    object_to_world: Mat4,
+    size: (i64, i64, i64),
+) -> Option<Mat3x4> {
+    let inv = grid_to_world(object_to_world, size).try_invert()?;
+    Some(Mat3x4::from_transposed(inv.transpose()))
+}
+
+/// Host-side volume probe fields from sync_volume.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VolumeProbeSync {
+    pub object_to_world: Mat4,
+    /// normalize(transpose(3x3(object_to_world))): inverse
+    /// rotation for rotating SH, no position. Stored here
+    /// as the full 4x4 with zero location.
+    pub world_to_object: Mat4,
+    pub surfel_density: f64,
+    pub normal_bias: f64,
+    pub view_bias: f64,
+    pub facing_bias: f64,
+    pub validity_threshold: f64,
+    pub dilation_threshold: f64,
+    pub dilation_radius: f64,
+    pub intensity: f64,
+    pub viewport_display: bool,
+    pub viewport_display_size: f64,
+}
+
+pub fn sync_volume(
+    object_to_world: Mat4,
+    surfel_density: f64,
+    normal_bias: f64,
+    view_bias: f64,
+    facing_bias: f64,
+    validity_threshold: f64,
+    dilation_threshold: f64,
+    dilation_radius: f64,
+    intensity: f64,
+    has_valid_cache: bool,
+    cache_size: (i64, i64, i64),
+    show_data: bool,
+    data_display_size: f64,
+) -> VolumeProbeSync {
+    // world_to_object = normalize(transpose(3x3(m))):
+    // rows of m normalized, as basis columns.
+    let r0 = vec3(
+        object_to_world.get(0, 0),
+        object_to_world.get(1, 0),
+        object_to_world.get(2, 0),
+    )
+    .normalize();
+    let r1 = vec3(
+        object_to_world.get(0, 1),
+        object_to_world.get(1, 1),
+        object_to_world.get(2, 1),
+    )
+    .normalize();
+    let r2 = vec3(
+        object_to_world.get(0, 2),
+        object_to_world.get(1, 2),
+        object_to_world.get(2, 2),
+    )
+    .normalize();
+    let world_to_object =
+        Mat4::from_axes_location(r0, r1, r2, Vec3::ZERO);
+    let viewport_display = has_valid_cache && show_data;
+    let mut display_size = 0.0;
+    if viewport_display {
+        // transform_direction(m, 1/(cache_size+1)), min
+        // component, times data_display_size.
+        let inv = vec3(
+            1.0 / (cache_size.0 + 1) as f64,
+            1.0 / (cache_size.1 + 1) as f64,
+            1.0 / (cache_size.2 + 1) as f64,
+        );
+        let scale = object_to_world.transform_direction(inv);
+        display_size = scale.reduce_min() * data_display_size;
+    }
+    VolumeProbeSync {
+        object_to_world,
+        world_to_object,
+        surfel_density,
+        normal_bias,
+        view_bias,
+        facing_bias,
+        validity_threshold,
+        dilation_threshold,
+        dilation_radius,
+        intensity,
+        viewport_display,
+        viewport_display_size: display_size,
+    }
+}
+
+/// Grid loading gate from set_view, in upstream order:
+/// no cache / no data skipped, malformed size is an error
+/// skip, capacity is IRRADIANCE_GRID_MAX-1 (world slot
+/// reserved). Returns the decision, not a silent bool.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GridLoadDecision {
+    Load,
+    SkipNoCache,
+    SkipNoData,
+    SkipMalformedSize,
+    SkipTooManyGrids,
+}
+
+pub fn grid_load_decision(
+    has_cache: bool,
+    has_baking_data: bool,
+    has_irradiance_data: bool,
+    size: (i64, i64, i64),
+    already_loaded: usize,
+) -> GridLoadDecision {
+    if !has_cache {
+        return GridLoadDecision::SkipNoCache;
+    }
+    if !has_baking_data && !has_irradiance_data {
+        return GridLoadDecision::SkipNoData;
+    }
+    if size.0 <= 0 || size.1 <= 0 || size.2 <= 0 {
+        return GridLoadDecision::SkipMalformedSize;
+    }
+    if already_loaded >= IRRADIANCE_GRID_MAX - 1 {
+        return GridLoadDecision::SkipTooManyGrids;
+    }
+    GridLoadDecision::Load
+}
+
+/// Grid sort comparator: smallest determinant volume
+/// first, ties by location (same shape as sphere probes).
+pub fn grid_order(
+    a_object_to_world: Mat4,
+    b_object_to_world: Mat4,
+) -> i64 {
+    let va = a_object_to_world.determinant();
+    let vb = b_object_to_world.determinant();
+    if va != vb {
+        return if va < vb { -1 } else { 1 };
+    }
+    let la = a_object_to_world.location();
+    let lb = b_object_to_world.location();
+    if la.x != lb.x {
+        return if la.x < lb.x { -1 } else { 1 };
+    }
+    if la.y != lb.y {
+        return if la.y < lb.y { -1 } else { 1 };
+    }
+    if la.z != lb.z {
+        return if la.z < lb.z { -1 } else { 1 };
+    }
+    0
+}
+
+/// Sample position bias: offset along normal by
+/// normal_bias, along view by view_bias, and the facing
+/// term scales the normal offset by (1 - |dot(n, v)|)
+/// style facing weight. CPU reference form of the three
+/// stored biases; exact shader combination is GPU-blocked
+/// and registered in README.md.
+pub fn biased_sample_pos(
+    data: VolumeProbeData,
+    world_pos: Vec3,
+    normal: Vec3,
+    view_dir: Vec3,
+) -> Option<Vec3> {
+    let n = normal.try_normalize()?;
+    let v = view_dir.try_normalize()?;
+    let facing = 1.0 - n.dot(v).abs();
+    let offset = n
+        .mul_scalar(data.normal_bias + data.facing_bias * facing)
+        .add(v.mul_scalar(data.view_bias));
+    Some(world_pos.add(offset))
+}
+
+/// Grid-local coordinate of a world point and whether it
+/// lies inside the padded grid [0, padded-1] per axis.
+pub fn grid_local_coord(
+    data: VolumeProbeData,
+    world_pos: Vec3,
+) -> (Vec3, bool) {
+    let local = data
+        .world_to_grid_transposed
+        .transform_point(world_pos);
+    let p = data.grid_size_padded;
+    let inside = local.x >= 0.0
+        && local.y >= 0.0
+        && local.z >= 0.0
+        && local.x <= (p.0 - 1) as f64
+        && local.y <= (p.1 - 1) as f64
+        && local.z <= (p.2 - 1) as f64;
+    (local, inside)
+}
+
+/// Brick index for a padded-grid texel coordinate:
+/// brick = coord / (BRICK_SIZE-1), flattened x + y*bx +
+/// z*bx*by, plus the grid's brick_offset in the brick
+/// descriptor list. None outside the padded grid.
+pub fn brick_index_for_texel(
+    data: VolumeProbeData,
+    size: (i64, i64, i64),
+    texel: (i64, i64, i64),
+) -> Option<i64> {
+    let p = grid_size_padded(size);
+    if texel.0 < 0
+        || texel.1 < 0
+        || texel.2 < 0
+        || texel.0 >= p.0
+        || texel.1 >= p.1
+        || texel.2 >= p.2
+    {
+        return None;
+    }
+    let d = IRRADIANCE_GRID_BRICK_SIZE - 1;
+    let b = grid_size_in_bricks(size);
+    let bx = texel.0 / d;
+    let by = texel.1 / d;
+    let bz = texel.2 / d;
+    Some(data.brick_offset + bx + by * b.0 + bz * b.0 * b.1)
+}
+
+/// Atlas texel coordinate inside a brick for SH
+/// coefficient `coef` (0=L0,1=L1_a,2=L1_b,3=L1_c) and
+/// validity slice after the coefficients: brick z extent
+/// is BRICK_SIZE*coef_len + BRICK_SIZE/4, validity lives
+/// in the last slice. Local texel coords are 0..3.
+pub fn brick_atlas_texel(
+    brick: IrradianceBrick,
+    local: (i64, i64, i64),
+    coef: i64,
+    sh_coef_len: i64,
+) -> Option<(i64, i64, i64)> {
+    if coef < 0 || coef >= sh_coef_len {
+        return None;
+    }
+    let b = IRRADIANCE_GRID_BRICK_SIZE;
+    if local.0 < 0
+        || local.1 < 0
+        || local.2 < 0
+        || local.0 >= b
+        || local.1 >= b
+        || local.2 >= b
+    {
+        return None;
+    }
+    Some((
+        brick.atlas_coord_x as i64 + local.0,
+        brick.atlas_coord_y as i64 + local.1,
+        coef * b + local.2,
+    ))
+}
+
+pub fn brick_validity_z(sh_coef_len: i64) -> i64 {
+    IRRADIANCE_GRID_BRICK_SIZE * sh_coef_len
+}
+
+/// Trilinear weights for a grid-local coordinate: base
+/// texel and fractional part per axis, clamped to the
+/// padded grid so border texels blend outward.
+pub fn trilinear_weights(
+    local: Vec3,
+    padded: (i64, i64, i64),
+) -> ((i64, i64, i64), Vec3) {
+    let clamp_axis = |v: f64, size: i64| -> (i64, f64) {
+        let max_base = (size - 2).max(0);
+        let base = (v.floor() as i64).max(0).min(max_base);
+        let frac = crate::types::clamp01(v - base as f64);
+        (base, frac)
+    };
+    let (bx, fx) = clamp_axis(local.x, padded.0);
+    let (by, fy) = clamp_axis(local.y, padded.1);
+    let (bz, fz) = clamp_axis(local.z, padded.2);
+    ((bx, by, bz), vec3(fx, fy, fz))
+}
+
+/// SurfelRadiance / Surfel records (shared header), CPU
+/// form. Bake passes that fill them are GPU-blocked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SurfelRadiance {
+    pub front: Vec4,
+    pub back: Vec4,
+    pub front_weight: f64,
+    pub back_weight: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Surfel {
+    pub position: Vec3,
+    pub prev: i64,
+    pub normal: Vec3,
+    pub next: i64,
+    pub albedo_front: Vec3,
+    pub ray_distance: f64,
+    pub albedo_back: Vec3,
+    pub cluster_id: i64,
+    pub double_sided: bool,
+    pub receiver_light_set: u32,
+    pub list_id: i64,
+    pub index_in_sorted_list: i64,
+    pub radiance_direct: SurfelRadiance,
+    pub radiance_indirect: [SurfelRadiance; 2],
+}
+
+/// CaptureInfoData fields that are plain data (shared
+/// header); scene bounds are stored as ints upstream for
+/// atomic ops.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CaptureInfoData {
+    pub irradiance_grid_size: (i64, i64, i64),
+    pub do_surfel_output: bool,
+    pub do_surfel_count: bool,
+    pub surfel_len: u32,
+    pub sample_count: f64,
+    pub sample_index: f64,
+    pub clamp_direct: f64,
+    pub clamp_indirect: f64,
+    pub min_distance_to_surface: f64,
+    pub max_virtual_offset: f64,
+    pub surfel_radius: f64,
+    pub capture_world_direct: bool,
+    pub capture_world_indirect: bool,
+    pub capture_visibility_direct: bool,
+    pub capture_visibility_indirect: bool,
+    pub capture_indirect: bool,
+    pub capture_emission: bool,
+}
+
+/// IrradianceBake defaults from the header: surfel density
+/// 1, min distance 0.05, max virtual offset 0.1 (both in
+/// minimum grid sample spacing).
+pub const BAKE_DEFAULT_SURFEL_DENSITY: f64 = 1.0;
+pub const BAKE_DEFAULT_MIN_DISTANCE: f64 = 0.05;
+pub const BAKE_DEFAULT_MAX_VIRTUAL_OFFSET: f64 = 0.1;
+
+/// Bake pass names in IrradianceBake order. Execution of
+/// every one is GPU-blocked; the list is the registry.
+pub fn bake_pass_names() -> Vec<&'static str> {
+    let mut v: Vec<&'static str> = Vec::new();
+    v.push("LightEval");
+    v.push("RayBuild(cluster)");
+    v.push("RayBuild(raylist)");
+    v.push("LightPropagate");
+    v.push("IrradianceCapture");
+    v.push("IrradianceOffset");
+    v.push("Bounds");
+    v
+}
+
+pub fn volume_gpu_blocked() -> ProbeResult<()> {
+    Err(crate::types::execution_blocked("volume probe"))
+}

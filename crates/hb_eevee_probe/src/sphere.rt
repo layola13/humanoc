@@ -1,0 +1,902 @@
+// Sphere (reflection) probe surface: octahedral atlas
+// allocation, roughness mip chain, spherical harmonics,
+// parallax correction, influence falloff, selection order.
+//
+// Upstream: eevee_lightprobe.hh/.cc (SphereProbeAtlasCoord,
+// LocationFinder, sync_sphere, world probe defaults),
+// eevee_lightprobe_sphere.hh/.cc (remap/convolve/select
+// dispatch planning, sorting), eevee_lightprobe_shared.hh
+// (SphereProbeData, SphereProbeHarmonic, low-freq light).
+// The capture/remap/convolve/SH-sum/select shaders
+// themselves are GPU execution: loud blocked (types.rt).
+// Octahedral encode/decode and the SH basis below are the
+// standard CPU reference formulas those shaders implement;
+// they are labelled reference, not a claim of shader parity
+// beyond the shared constants and layout.
+
+use crate::types::{
+    clamp, clamp01, divide_ceil, smoothstep, to_scale, vec2, vec3, vec4,
+    Mat3x4, Mat4, ProbeResult, Vec2, Vec3, Vec4,
+    SPHERE_PROBE_ATLAS_MAX_SUBDIV, SPHERE_PROBE_ATLAS_RES,
+    SPHERE_PROBE_GROUP_SIZE, SPHERE_PROBE_MAX, SPHERE_PROBE_MIPMAP_LEVELS,
+    SPHERE_PROBE_MIP_MAX_ROUGHNESS, SPHERE_PROBE_MIX_END_ROUGHNESS,
+    SPHERE_PROBE_MIX_START_ROUGHNESS, SPHERE_PROBE_REMAP_GROUP_SIZE,
+    SPHERE_PROBE_SELECT_GROUP_SIZE,
+};
+
+/// LightProbeShape (shared header): ellipsoid = 0,
+/// cuboid = 1. DNA LIGHTPROBE_SHAPE_BOX maps to cuboid,
+/// everything else to ellipsoid (sync_sphere lambda).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LightProbeShape {
+    Ellipsoid,
+    Cuboid,
+}
+
+impl LightProbeShape {
+    pub fn code(self) -> u32 {
+        match self {
+            LightProbeShape::Ellipsoid => 0,
+            LightProbeShape::Cuboid => 1,
+        }
+    }
+    pub fn from_dna_is_box(is_box: bool) -> LightProbeShape {
+        if is_box {
+            LightProbeShape::Cuboid
+        } else {
+            LightProbeShape::Ellipsoid
+        }
+    }
+}
+
+/// eLightProbeResolution: the enum value is log2(resolution)
+/// offset such that subdivision = 12 - value (sphere header
+/// subdivision_level_get). 128 -> 7 ... 4096 -> 12.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ProbeResolution {
+    Res128,
+    Res256,
+    Res512,
+    Res1024,
+    Res2048,
+    Res4096,
+}
+
+impl ProbeResolution {
+    pub fn pixels(self) -> i64 {
+        match self {
+            ProbeResolution::Res128 => 128,
+            ProbeResolution::Res256 => 256,
+            ProbeResolution::Res512 => 512,
+            ProbeResolution::Res1024 => 1024,
+            ProbeResolution::Res2048 => 2048,
+            ProbeResolution::Res4096 => 4096,
+        }
+    }
+    pub fn enum_value(self) -> i64 {
+        match self {
+            ProbeResolution::Res128 => 7,
+            ProbeResolution::Res256 => 8,
+            ProbeResolution::Res512 => 9,
+            ProbeResolution::Res1024 => 10,
+            ProbeResolution::Res2048 => 11,
+            ProbeResolution::Res4096 => 12,
+        }
+    }
+    /// resolution_to_probe_resolution_enum: loud None for a
+    /// resolution upstream asserts unreachable on.
+    pub fn from_pixels(resolution: i64) -> Option<ProbeResolution> {
+        match resolution {
+            128 => Some(ProbeResolution::Res128),
+            256 => Some(ProbeResolution::Res256),
+            512 => Some(ProbeResolution::Res512),
+            1024 => Some(ProbeResolution::Res1024),
+            2048 => Some(ProbeResolution::Res2048),
+            4096 => Some(ProbeResolution::Res4096),
+            _ => None,
+        }
+    }
+    /// Upstream fallback after the assert: 2048.
+    pub fn from_pixels_upstream(resolution: i64) -> ProbeResolution {
+        match ProbeResolution::from_pixels(resolution) {
+            Some(r) => r,
+            None => ProbeResolution::Res2048,
+        }
+    }
+    pub fn subdivision_level(self) -> i64 {
+        let lvl = SPHERE_PROBE_ATLAS_MAX_SUBDIV - self.enum_value();
+        if lvl < 0 {
+            0
+        } else {
+            lvl
+        }
+    }
+}
+
+/// SphereProbeUvArea: sampling coordinates in UV space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SphereProbeUvArea {
+    pub offset: Vec2,
+    pub scale: f64,
+    pub layer: f64,
+}
+
+/// SphereProbePixelArea: write coordinates in pixel space.
+/// Writing space differs from sampling space (borders).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SphereProbePixelArea {
+    pub offset_x: i64,
+    pub offset_y: i64,
+    pub extent: i64,
+    pub layer: i64,
+}
+
+/// SphereProbeAtlasCoord. atlas_layer -1 = unallocated.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SphereProbeAtlasCoord {
+    pub atlas_layer: i64,
+    pub subdivision_lvl: i64,
+    pub area_index: i64,
+}
+
+impl SphereProbeAtlasCoord {
+    pub fn unallocated() -> SphereProbeAtlasCoord {
+        SphereProbeAtlasCoord {
+            atlas_layer: -1,
+            subdivision_lvl: -1,
+            area_index: -1,
+        }
+    }
+    pub fn is_allocated(self) -> bool {
+        self.atlas_layer != -1
+    }
+    /// free(): only the layer is released upstream.
+    pub fn freed(self) -> SphereProbeAtlasCoord {
+        SphereProbeAtlasCoord {
+            atlas_layer: -1,
+            subdivision_lvl: self.subdivision_lvl,
+            area_index: self.area_index,
+        }
+    }
+    pub fn area_extent(self, mip_lvl: i64) -> i64 {
+        SPHERE_PROBE_ATLAS_RES >> (self.subdivision_lvl + mip_lvl)
+    }
+    pub fn area_location(self) -> (i64, i64) {
+        let per_dim = 1i64 << self.subdivision_lvl;
+        (
+            self.area_index % per_dim,
+            self.area_index / per_dim,
+        )
+    }
+    pub fn area_offset(self, mip_lvl: i64) -> (i64, i64) {
+        let (x, y) = self.area_location();
+        let e = self.area_extent(mip_lvl);
+        (x * e, y * e)
+    }
+    pub fn as_sampling_coord(self) -> SphereProbeUvArea {
+        let (ox, oy) = self.area_offset(0);
+        SphereProbeUvArea {
+            offset: vec2(
+                ox as f64 / SPHERE_PROBE_ATLAS_RES as f64,
+                oy as f64 / SPHERE_PROBE_ATLAS_RES as f64,
+            ),
+            scale: self.area_extent(0) as f64
+                / SPHERE_PROBE_ATLAS_RES as f64,
+            layer: self.atlas_layer as f64,
+        }
+    }
+    pub fn as_write_coord(self, mip_lvl: i64) -> SphereProbePixelArea {
+        let (ox, oy) = self.area_offset(mip_lvl);
+        SphereProbePixelArea {
+            offset_x: ox,
+            offset_y: oy,
+            extent: self.area_extent(mip_lvl),
+            layer: self.atlas_layer,
+        }
+    }
+    /// Cubemap face extent when rendering this probe:
+    /// half the octahedral extent (update_info_from_probe).
+    pub fn cube_target_extent(self) -> i64 {
+        self.area_extent(0) / 2
+    }
+}
+
+/// LocationFinder: occupancy at a target subdivision level
+/// over allocated layers plus one extra layer, so a free
+/// spot always exists (choosing it grows the atlas).
+#[derive(Drop, Clone, Debug)]
+pub struct AtlasLocationFinder {
+    occupancy: Vec<bool>,
+    subdivision_level: i64,
+    areas_per_dimension: i64,
+    areas_per_layer: i64,
+}
+
+impl AtlasLocationFinder {
+    pub fn new(
+        allocated_layer_count: i64,
+        subdivision_level: i64,
+    ) -> AtlasLocationFinder {
+        let per_dim = 1i64 << subdivision_level;
+        let per_layer = per_dim * per_dim;
+        let area_len = (allocated_layer_count + 1) * per_layer;
+        let mut occupancy: Vec<bool> = Vec::new();
+        let mut i = 0i64;
+        while i < area_len {
+            occupancy.push(false);
+            i += 1;
+        }
+        AtlasLocationFinder {
+            occupancy,
+            subdivision_level,
+            areas_per_dimension: per_dim,
+            areas_per_layer: per_layer,
+        }
+    }
+    pub fn mark_space_used(&mut self, coord: SphereProbeAtlasCoord) {
+        if coord.atlas_layer == -1 {
+            return;
+        }
+        let shift_right =
+            (coord.subdivision_lvl - self.subdivision_level).max(0);
+        let shift_left =
+            (self.subdivision_level - coord.subdivision_lvl).max(0);
+        let (lx, ly) = coord.area_location();
+        let pos_x = (lx >> shift_right) << shift_left;
+        let pos_y = (ly >> shift_right) << shift_left;
+        let layer_offset = coord.atlas_layer * self.areas_per_layer;
+        let overlapped = 1i64 << shift_left;
+        let mut y = 0i64;
+        while y < overlapped {
+            let mut x = 0i64;
+            while x < overlapped {
+                let area_index =
+                    (pos_x + x) + (pos_y + y) * self.areas_per_dimension;
+                let idx = (area_index + layer_offset) as usize;
+                if idx < self.occupancy.len() {
+                    self.occupancy[idx] = true;
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+    }
+    pub fn first_free_spot(&self) -> SphereProbeAtlasCoord {
+        let mut index = 0usize;
+        while index < self.occupancy.len() {
+            if !self.occupancy[index] {
+                return SphereProbeAtlasCoord {
+                    atlas_layer: index as i64 / self.areas_per_layer,
+                    subdivision_lvl: self.subdivision_level,
+                    area_index: index as i64 % self.areas_per_layer,
+                };
+            }
+            index += 1;
+        }
+        // Unreachable by construction (extra layer); loud
+        // unallocated instead of upstream assert.
+        SphereProbeAtlasCoord::unallocated()
+    }
+    pub fn occupancy_len(&self) -> usize {
+        self.occupancy.len()
+    }
+}
+
+/// Octahedral encode: unit direction -> uv in [0,1]^2.
+/// Standard fold (lower hemisphere mirrored), the mapping
+/// the remap shader writes and sampling reads.
+pub fn octahedral_encode(dir: Vec3) -> Option<Vec2> {
+    let d = dir.try_normalize()?;
+    let denom = d.x.abs() + d.y.abs() + d.z.abs();
+    let mut p = vec2(d.x / denom, d.y / denom);
+    if d.z < 0.0 {
+        let ox = p.x;
+        let oy = p.y;
+        p.x = (1.0 - oy.abs()) * sign_not_zero(ox);
+        p.y = (1.0 - ox.abs()) * sign_not_zero(oy);
+    }
+    Some(vec2(p.x * 0.5 + 0.5, p.y * 0.5 + 0.5))
+}
+
+fn sign_not_zero(v: f64) -> f64 {
+    if v >= 0.0 {
+        1.0
+    } else {
+        -1.0
+    }
+}
+
+/// Octahedral decode: uv in [0,1]^2 -> unit direction.
+pub fn octahedral_decode(uv: Vec2) -> Option<Vec3> {
+    if !uv.is_finite() {
+        return None;
+    }
+    let p = vec2(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0);
+    let z = 1.0 - p.x.abs() - p.y.abs();
+    let mut d = vec3(p.x, p.y, z);
+    if z < 0.0 {
+        let ox = d.x;
+        let oy = d.y;
+        d.x = (1.0 - oy.abs()) * sign_not_zero(ox);
+        d.y = (1.0 - ox.abs()) * sign_not_zero(oy);
+    }
+    d.try_normalize()
+}
+
+/// Atlas UV for a direction inside a probe area:
+/// offset + octahedral_uv * scale, plus the layer.
+pub fn atlas_sample_coord(
+    area: SphereProbeUvArea,
+    dir: Vec3,
+) -> Option<(Vec2, f64)> {
+    let uv = octahedral_encode(dir)?;
+    Some((
+        vec2(
+            area.offset.x + uv.x * area.scale,
+            area.offset.y + uv.y * area.scale,
+        ),
+        area.layer,
+    ))
+}
+
+/// Roughness -> mip lod over the convolved chain. The chain
+/// has SPHERE_PROBE_MIPMAP_LEVELS levels and is built up to
+/// SPHERE_PROBE_MIP_MAX_ROUGHNESS; rougher than that blends
+/// toward irradiance (mix factor below). CPU reference
+/// mapping from the shared constants; the sampling shader
+/// is GPU-blocked, so exact shader lod bias is registered
+/// unverified in README.md.
+pub fn roughness_to_lod(roughness: f64) -> f64 {
+    let r = clamp01(roughness);
+    let t = clamp01(r / SPHERE_PROBE_MIP_MAX_ROUGHNESS);
+    t * (SPHERE_PROBE_MIPMAP_LEVELS - 1) as f64
+}
+
+/// Blend factor toward the diffuse/irradiance term between
+/// SPHERE_PROBE_MIX_START_ROUGHNESS and _END_ROUGHNESS.
+pub fn roughness_mix_factor(roughness: f64) -> f64 {
+    smoothstep(
+        SPHERE_PROBE_MIX_START_ROUGHNESS,
+        SPHERE_PROBE_MIX_END_ROUGHNESS,
+        clamp01(roughness),
+    )
+}
+
+/// One convolve step of remap_to_octahedral_projection:
+/// read mip i, write mip i+1, dispatch over the output
+/// extent in SPHERE_PROBE_GROUP_SIZE groups.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ConvolveStep {
+    pub read_lod: i64,
+    pub read_coord: SphereProbePixelArea,
+    pub write_coord: SphereProbePixelArea,
+    pub dispatch_x: i64,
+    pub dispatch_y: i64,
+}
+
+pub fn convolve_plan(
+    coord: SphereProbeAtlasCoord,
+) -> Vec<ConvolveStep> {
+    let mut out: Vec<ConvolveStep> = Vec::new();
+    let mut i = 0i64;
+    while i < SPHERE_PROBE_MIPMAP_LEVELS - 1 {
+        let write = coord.as_write_coord(i + 1);
+        out.push(ConvolveStep {
+            read_lod: i,
+            read_coord: coord.as_write_coord(i),
+            write_coord: write,
+            dispatch_x: divide_ceil(write.extent, SPHERE_PROBE_GROUP_SIZE),
+            dispatch_y: divide_ceil(write.extent, SPHERE_PROBE_GROUP_SIZE),
+        });
+        i += 1;
+    }
+    out
+}
+
+/// Remap dispatch: extent in SPHERE_PROBE_REMAP_GROUP_SIZE
+/// groups, one layer.
+pub fn remap_dispatch(coord: SphereProbeAtlasCoord) -> (i64, i64, i64) {
+    let res = coord.as_write_coord(0).extent;
+    (
+        divide_ceil(res, SPHERE_PROBE_REMAP_GROUP_SIZE),
+        divide_ceil(res, SPHERE_PROBE_REMAP_GROUP_SIZE),
+        1,
+    )
+}
+
+/// probe_render_extent: gi_cubemap_resolution / 2.
+pub fn probe_render_extent(gi_cubemap_resolution: i64) -> i64 {
+    gi_cubemap_resolution / 2
+}
+
+/// SphereProbeHarmonic: L0 + L1 band, rgb in xyz, w unused
+/// padding upstream (kept, summed like the shader buffer).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SphereProbeHarmonic {
+    pub l0_m0: Vec4,
+    pub l1_mn1: Vec4,
+    pub l1_m0: Vec4,
+    pub l1_mp1: Vec4,
+}
+
+impl SphereProbeHarmonic {
+    pub fn zero() -> SphereProbeHarmonic {
+        SphereProbeHarmonic {
+            l0_m0: Vec4::ZERO,
+            l1_mn1: Vec4::ZERO,
+            l1_m0: Vec4::ZERO,
+            l1_mp1: Vec4::ZERO,
+        }
+    }
+    pub fn add(self, o: SphereProbeHarmonic) -> SphereProbeHarmonic {
+        SphereProbeHarmonic {
+            l0_m0: self.l0_m0.add(o.l0_m0),
+            l1_mn1: self.l1_mn1.add(o.l1_mn1),
+            l1_m0: self.l1_m0.add(o.l1_m0),
+            l1_mp1: self.l1_mp1.add(o.l1_mp1),
+        }
+    }
+    pub fn mul_scalar(self, s: f64) -> SphereProbeHarmonic {
+        SphereProbeHarmonic {
+            l0_m0: self.l0_m0.mul_scalar(s),
+            l1_mn1: self.l1_mn1.mul_scalar(s),
+            l1_m0: self.l1_m0.mul_scalar(s),
+            l1_mp1: self.l1_mp1.mul_scalar(s),
+        }
+    }
+}
+
+/// Real SH basis, band 0+1, order (L0, L1_m-1 ~ y,
+/// L1_m0 ~ z, L1_m+1 ~ x) matching the struct field order.
+/// Constants: 1/(2 sqrt(pi)), sqrt(3/(4 pi)).
+pub const SH_L0: f64 = 0.28209479177387814;
+pub const SH_L1: f64 = 0.4886025119029199;
+
+pub fn sh_basis(dir: Vec3) -> Option<[f64; 4]> {
+    let d = dir.try_normalize()?;
+    Some([SH_L0, SH_L1 * d.y, SH_L1 * d.z, SH_L1 * d.x])
+}
+
+/// Accumulate one radiance sample: coef += L * basis *
+/// solid_angle. Extraction shader does this per texel with
+/// per-group partials (SphereProbeHarmonic per thread
+/// group, summed afterwards); sum_partials is that sum.
+pub fn sh_accumulate(
+    acc: SphereProbeHarmonic,
+    radiance: Vec3,
+    dir: Vec3,
+    solid_angle: f64,
+) -> Option<SphereProbeHarmonic> {
+    let b = sh_basis(dir)?;
+    let w = solid_angle;
+    Some(SphereProbeHarmonic {
+        l0_m0: acc.l0_m0.add(vec4(
+            radiance.x * b[0] * w,
+            radiance.y * b[0] * w,
+            radiance.z * b[0] * w,
+            0.0,
+        )),
+        l1_mn1: acc.l1_mn1.add(vec4(
+            radiance.x * b[1] * w,
+            radiance.y * b[1] * w,
+            radiance.z * b[1] * w,
+            0.0,
+        )),
+        l1_m0: acc.l1_m0.add(vec4(
+            radiance.x * b[2] * w,
+            radiance.y * b[2] * w,
+            radiance.z * b[2] * w,
+            0.0,
+        )),
+        l1_mp1: acc.l1_mp1.add(vec4(
+            radiance.x * b[3] * w,
+            radiance.y * b[3] * w,
+            radiance.z * b[3] * w,
+            0.0,
+        )),
+    })
+}
+
+pub fn sh_sum_partials(
+    partials: &Vec<SphereProbeHarmonic>,
+) -> SphereProbeHarmonic {
+    let mut acc = SphereProbeHarmonic::zero();
+    let mut i = 0usize;
+    while i < partials.len() {
+        acc = acc.add(partials[i]);
+        i += 1;
+    }
+    acc
+}
+
+/// Irradiance from L0+L1 SH with the cosine-lobe
+/// convolution factors (pi for L0 band term as stored,
+/// 2pi/3 for L1): E(n) = pi*c0*Y0 + (2pi/3)*sum c1*Y1,
+/// clamped at zero per channel like a shading term.
+pub fn sh_irradiance(sh: SphereProbeHarmonic, normal: Vec3) -> Option<Vec3> {
+    let b = sh_basis(normal)?;
+    let pi = 3.141592653589793;
+    let a0 = pi;
+    let a1 = 2.0 * pi / 3.0;
+    let e = vec3(
+        a0 * sh.l0_m0.x * b[0]
+            + a1
+                * (sh.l1_mn1.x * b[1] + sh.l1_m0.x * b[2]
+                    + sh.l1_mp1.x * b[3]),
+        a0 * sh.l0_m0.y * b[0]
+            + a1
+                * (sh.l1_mn1.y * b[1] + sh.l1_m0.y * b[2]
+                    + sh.l1_mp1.y * b[3]),
+        a0 * sh.l0_m0.z * b[0]
+            + a1
+                * (sh.l1_mn1.z * b[1] + sh.l1_m0.z * b[2]
+                    + sh.l1_mp1.z * b[3]),
+    );
+    Some(vec3(e.x.max(0.0), e.y.max(0.0), e.z.max(0.0)))
+}
+
+/// ReflectionProbeLowFreqLight: dominant direction +
+/// ambient, derived from the L1 vector / L0 average
+/// luminance (used for cubemap normalization upstream).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReflectionProbeLowFreqLight {
+    pub direction: Vec3,
+    pub ambient: f64,
+}
+
+pub fn low_freq_light(sh: SphereProbeHarmonic) -> ReflectionProbeLowFreqLight {
+    // Luminance-weighted L1 direction (x from m+1, y from
+    // m-1, z from m0, matching sh_basis order).
+    let lum = |v: Vec4| 0.2126 * v.x + 0.7152 * v.y + 0.0722 * v.z;
+    let dir = vec3(lum(sh.l1_mp1), lum(sh.l1_mn1), lum(sh.l1_m0));
+    let ambient = lum(sh.l0_m0) * SH_L0;
+    ReflectionProbeLowFreqLight {
+        direction: dir.normalize(),
+        ambient,
+    }
+}
+
+/// SphereProbeSunLight extraction record.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SphereProbeSunLight {
+    pub direction: Vec4,
+    pub radiance: Vec3,
+}
+
+/// SphereProbeData (shared header), CPU form.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SphereProbeData {
+    pub world_to_probe_transposed: Mat3x4,
+    pub location: Vec3,
+    pub parallax_distance: f64,
+    pub parallax_shape: LightProbeShape,
+    pub influence_shape: LightProbeShape,
+    pub influence_scale: f64,
+    pub influence_bias: f64,
+    pub atlas_coord: SphereProbeUvArea,
+    pub low_freq_light: ReflectionProbeLowFreqLight,
+}
+
+impl SphereProbeData {
+    /// World probe defaults from LightProbeModule ctor:
+    /// identity transform, ellipsoid/ellipsoid, full
+    /// influence (scale 0, bias 1), parallax 1e10.
+    pub fn world_default() -> SphereProbeData {
+        SphereProbeData {
+            world_to_probe_transposed: Mat3x4::identity(),
+            location: Vec3::ZERO,
+            parallax_distance: 1e10,
+            parallax_shape: LightProbeShape::Ellipsoid,
+            influence_shape: LightProbeShape::Ellipsoid,
+            influence_scale: 0.0,
+            influence_bias: 1.0,
+            atlas_coord: SphereProbeUvArea {
+                offset: Vec2::ZERO,
+                scale: 0.0,
+                layer: -1.0,
+            },
+            low_freq_light: ReflectionProbeLowFreqLight {
+                direction: Vec3::ZERO,
+                ambient: 0.0,
+            },
+        }
+    }
+}
+
+/// Inputs of sync_sphere (DNA LightProbe fields + object
+/// matrix), so the math is testable without a depsgraph.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SphereSyncInput {
+    pub object_to_world: Mat4,
+    pub influence_distance: f64,
+    pub influence_falloff: f64,
+    pub parallax_distance: f64,
+    pub use_custom_parallax: bool,
+    pub attenuation_is_box: bool,
+    pub parallax_is_box: bool,
+    pub clip_start: f64,
+    pub clip_end: f64,
+    pub data_display_size: f64,
+    pub show_data: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SphereSyncOutput {
+    pub data: SphereProbeData,
+    pub volume: f64,
+    pub clipping_distances: Vec2,
+    pub viewport_display: bool,
+    pub viewport_display_size: f64,
+}
+
+/// sync_sphere math, line for line: parallax distance is
+/// max(custom, influence) or influence; the object matrix
+/// is scaled by influence_distance; influence scale/bias
+/// are 1/max(1e-8, falloff); stored parallax_distance is
+/// normalized by influence_distance. Loud None when the
+/// scaled matrix is singular or influence is not positive
+/// (upstream would store inf/nan).
+pub fn sync_sphere(input: SphereSyncInput) -> Option<SphereSyncOutput> {
+    if !input.influence_distance.is_finite()
+        || input.influence_distance <= 0.0
+    {
+        return None;
+    }
+    let parallax = if input.use_custom_parallax {
+        input.parallax_distance.max(input.influence_distance)
+    } else {
+        input.influence_distance
+    };
+    let influence_shape =
+        LightProbeShape::from_dna_is_box(input.attenuation_is_box);
+    let parallax_shape = LightProbeShape::from_dna_is_box(
+        if input.use_custom_parallax {
+            input.parallax_is_box
+        } else {
+            input.attenuation_is_box
+        },
+    );
+    let scaled = input
+        .object_to_world
+        .scaled(vec3(
+            input.influence_distance,
+            input.influence_distance,
+            input.influence_distance,
+        ));
+    let inv = scaled.try_invert()?;
+    let influence_scale = 1.0 / input.influence_falloff.max(1e-8);
+    let scale = to_scale(input.object_to_world)
+        .mul_scalar(input.influence_distance);
+    Some(SphereSyncOutput {
+        data: SphereProbeData {
+            world_to_probe_transposed: Mat3x4::from_transposed(
+                inv.transpose(),
+            ),
+            location: scaled.location(),
+            parallax_distance: parallax / input.influence_distance,
+            parallax_shape,
+            influence_shape,
+            influence_scale,
+            influence_bias: influence_scale,
+            atlas_coord: SphereProbeUvArea {
+                offset: Vec2::ZERO,
+                scale: 0.0,
+                layer: -1.0,
+            },
+            low_freq_light: ReflectionProbeLowFreqLight {
+                direction: Vec3::ZERO,
+                ambient: 0.0,
+            },
+        },
+        volume: scaled.determinant().abs(),
+        clipping_distances: vec2(input.clip_start, input.clip_end),
+        viewport_display: input.show_data,
+        viewport_display_size: input.data_display_size
+            * scale.mul_scalar(1.0 / 3.0).reduce_add(),
+    })
+}
+
+/// Influence factor at a shading point: probe-local
+/// distance d (ellipsoid: length, cuboid: max component),
+/// factor = clamp01(bias - d * scale). With the stored
+/// scale = bias = 1/falloff this is clamp01((1-d)/falloff):
+/// 1 inside (1-falloff), 0 at the influence boundary.
+/// World probe scale 0 / bias 1 gives a constant 1.
+pub fn influence_factor(data: SphereProbeData, world_pos: Vec3) -> f64 {
+    let local = data
+        .world_to_probe_transposed
+        .transform_point(world_pos);
+    let d = shape_distance(local, data.influence_shape);
+    clamp01(data.influence_bias - d * data.influence_scale)
+}
+
+pub fn shape_distance(local: Vec3, shape: LightProbeShape) -> f64 {
+    match shape {
+        LightProbeShape::Ellipsoid => local.length(),
+        LightProbeShape::Cuboid => local.abs().reduce_max(),
+    }
+}
+
+/// Parallax correction: intersect the reflection ray with
+/// the probe's parallax shape (unit ellipsoid / unit cuboid
+/// scaled by parallax_distance in probe-local space) and
+/// return the corrected direction from the probe location
+/// to the hit point. None when the ray misses or inputs
+/// are degenerate (caller keeps the uncorrected direction,
+/// which is also what a 1e10 world parallax converges to).
+pub fn parallax_corrected_direction(
+    data: SphereProbeData,
+    world_pos: Vec3,
+    reflect_dir: Vec3,
+) -> Option<Vec3> {
+    let dir = reflect_dir.try_normalize()?;
+    if !data.parallax_distance.is_finite()
+        || data.parallax_distance <= 0.0
+    {
+        return None;
+    }
+    let local_pos = data
+        .world_to_probe_transposed
+        .transform_point(world_pos);
+    let local_dir = data
+        .world_to_probe_transposed
+        .transform_direction(dir);
+    if local_dir.length_sq() == 0.0 {
+        return None;
+    }
+    let radius = data.parallax_distance;
+    let t = match data.parallax_shape {
+        LightProbeShape::Ellipsoid => {
+            ray_sphere_far(local_pos, local_dir, radius)?
+        }
+        LightProbeShape::Cuboid => {
+            ray_box_far(local_pos, local_dir, radius)?
+        }
+    };
+    // The local transform is affine (A^-1), so the local
+    // hit A^-1*p + t*A^-1*dir maps back to exactly
+    // p + t*dir in world space, non-uniform scale included.
+    let hit_world = world_pos.add_scaled(dir, t);
+    hit_world.sub(data.location).try_normalize()
+}
+
+fn ray_sphere_far(origin: Vec3, dir: Vec3, radius: f64) -> Option<f64> {
+    let a = dir.dot(dir);
+    let b = 2.0 * origin.dot(dir);
+    let c = origin.dot(origin) - radius * radius;
+    let disc = b * b - 4.0 * a * c;
+    if disc < 0.0 || a == 0.0 {
+        return None;
+    }
+    let t = (-b + disc.sqrt()) / (2.0 * a);
+    if t > 0.0 {
+        Some(t)
+    } else {
+        None
+    }
+}
+
+fn ray_box_far(origin: Vec3, dir: Vec3, half: f64) -> Option<f64> {
+    let mut t_far = f64::INFINITY;
+    let o = [origin.x, origin.y, origin.z];
+    let d = [dir.x, dir.y, dir.z];
+    let mut i = 0usize;
+    while i < 3 {
+        if d[i].abs() < 1e-12 {
+            if o[i].abs() > half {
+                return None;
+            }
+        } else {
+            let t1 = (-half - o[i]) / d[i];
+            let t2 = (half - o[i]) / d[i];
+            let far = t1.max(t2);
+            if far < t_far {
+                t_far = far;
+            }
+        }
+        i += 1;
+    }
+    if t_far > 0.0 && t_far.is_finite() {
+        Some(t_far)
+    } else {
+        None
+    }
+}
+
+/// Selection order comparator (set_view): smallest volume
+/// first, ties by location xyz. Returns -1/0/1. Upstream
+/// final tie-break is pointer address; here equal keys are
+/// equal (stable sort keeps input order, registered).
+pub fn sphere_probe_order(
+    a_volume: f64,
+    a_location: Vec3,
+    b_volume: f64,
+    b_location: Vec3,
+) -> i64 {
+    if a_volume != b_volume {
+        return if a_volume < b_volume { -1 } else { 1 };
+    }
+    if a_location.x != b_location.x {
+        return if a_location.x < b_location.x { -1 } else { 1 };
+    }
+    if a_location.y != b_location.y {
+        return if a_location.y < b_location.y { -1 } else { 1 };
+    }
+    if a_location.z != b_location.z {
+        return if a_location.z < b_location.z { -1 } else { 1 };
+    }
+    0
+}
+
+/// set_view selection plan: at most SPHERE_PROBE_MAX-1
+/// object probes (last slot reserved for world), world
+/// appended, terminator layer -1 after it when room, and
+/// the select dispatch width. Input is (volume, location,
+/// use_for_render) per probe in map order.
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct SphereSelectionPlan {
+    /// Indices into the input, in UBO order, world last
+    /// represented by usize::MAX.
+    pub order: Vec<usize>,
+    pub count: usize,
+    pub terminator_index: Option<usize>,
+    pub select_dispatch_x: i64,
+}
+
+pub fn sphere_selection_plan(
+    probes: &Vec<(f64, Vec3, bool)>,
+) -> SphereSelectionPlan {
+    let mut active: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < probes.len() {
+        if active.len() >= SPHERE_PROBE_MAX - 1 {
+            break;
+        }
+        if probes[i].2 {
+            active.push(i);
+        }
+        i += 1;
+    }
+    // Stable insertion sort by sphere_probe_order.
+    let mut a = 1usize;
+    while a < active.len() {
+        let mut b = a;
+        while b > 0 {
+            let prev = probes[active[b - 1]];
+            let cur = probes[active[b]];
+            if sphere_probe_order(prev.0, prev.1, cur.0, cur.1) > 0 {
+                let tmp = active[b - 1];
+                active[b - 1] = active[b];
+                active[b] = tmp;
+                b -= 1;
+            } else {
+                break;
+            }
+        }
+        a += 1;
+    }
+    active.push(usize::MAX);
+    let count = active.len();
+    SphereSelectionPlan {
+        order: active,
+        count,
+        terminator_index: if count < SPHERE_PROBE_MAX {
+            Some(count)
+        } else {
+            None
+        },
+        select_dispatch_x: divide_ceil(
+            count as i64,
+            SPHERE_PROBE_SELECT_GROUP_SIZE,
+        ),
+    }
+}
+
+/// Clamp helper re-exported for callers building lod bias.
+pub fn lod_clamp(lod: f64) -> f64 {
+    clamp(lod, 0.0, (SPHERE_PROBE_MIPMAP_LEVELS - 1) as f64)
+}
+
+pub fn sphere_gpu_blocked() -> ProbeResult<()> {
+    Err(crate::types::execution_blocked("sphere probe"))
+}
