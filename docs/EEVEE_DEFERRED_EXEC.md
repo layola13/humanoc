@@ -399,3 +399,44 @@ box 平均跨缝（近似登记）；irradiance LOD6 为模糊
 平均近似、非真余弦卷积积分；planar roughness blur、
 bloom mip 金字塔、vignette/exposure 同前登记。
 SwiftShader 是 CPU Vulkan，真 GPU 帧率未验。
+
+## Composite 过冲收敛 + compose 复测（线 7，2027-01-01 实测）
+
+上节之后两轮（此前只登记在 crate README，本节补齐）：
+net-delta 形态仍测得 all byte 87.34 vs bob traced
+76.58（+14.0%，none 单独 78.90，槽 byte planar
++6.20/env +1.82/bloom +1.43，env 线性 -0.0006）→
+三单源归一常数（`composite.rt`）：PLANAR_GAIN 0.45
+（物理 w=1.0 之上，粗糙度模糊 planar+GGX 能量衰减
+登记为原理替代）、ENV_HEMI_REPLACE 0.80（保留 20%
+ambient fill，atlas 无 scene bounce）、
+COMPOSITE_GAIN 0.82（none 格本身过冲）；bloom gain
+1.0 保亮核。60 格 CPU gain sweep（GPU layer readback，
+shipped 格 79.35 vs GPU all 79.39）选值，bloom 0.80
+格仅省 0.20 byte 拒、深砍 pg0.25/cg0.78=76.80 拒
+（planar 贡献与 none 塌陷）。
+
+Compose 复测轮（其他线过冲收敛后，头 72dcda9）：
+本 crate 自收敛轮后零改动、且不消费其他 eevee 线
+的常数（自带 welcome 场景/灯光/显示映射），故
+factorial 与上轮逐项一致、无回归：SwiftShader
+软件 Vulkan 854×480，coverage header 0.8063
+（330521/409920）、bad_header 0、emissive_px
+15737、combine 线性 0.2440、dominance
+[0.331,0.397,0.272]；factorial byte none 73.41 /
+planar 76.62（+3.21）/ env 75.44（+2.03）/ bloom
+74.80（+1.38）/ all 79.39，线性 planar +0.0075 /
+env +0.0009 / bloom +0.0235——三槽贡献全 >0
+（byte 与线性双口径），interaction -0.000135，
+重构 max_diff ≤0.007565；all vs bob traced 76.58
+过冲 +2.81（+3.7%），corner [59,68,72] vs bob
+[46,65,60]、nonbg12 0.5846 vs 0.9171 残余不变。
+小回归修复：`composite.rt` 头公式漏 COMPOSITE_GAIN
+与 PLANAR_GAIN、env net-delta 漏 ENV_HEMI_REPLACE，
+已与 `composite_pixel`/GLSL 对齐；bob 带门限由
+±8% 收紧到 ±5% 作回归锁（实测 +3.7% 两轮一致）。
+selftest 53、320×180 CPU exec coverage 0.897
+dominance [0.372,0.190,0.438]、坏 ICD exit 3
+BLOCKED 无假帧，同轮复跑绿。帧只进 build/，不进
+preview/台账，bob traced 唯一验收；temporal/
+firefly-Karis/anamorphic bloom loud blocked。
