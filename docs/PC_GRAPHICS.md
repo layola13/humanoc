@@ -25,8 +25,8 @@
   唯一 `LoweredFromAssembly` 构造点）真 lowering +
   结构校验，编译单元存回 Shader 本体。
   `Shader.ready=true` **仅**表示「这份确切源码经 GLSL
-  子集前端编译成 SPIR-V」，不表示 GPU 执行、pipeline
-  link 或标准材质前端（未建）；子集外构造 loud blocked
+  子集前端编译成 SPIR-V」，不表示 GPU 执行或 pipeline
+  link；子集外构造 loud blocked
   点名（`ready=false, compile_blocked=true, failed=false`，
   已降的 stage 存着但程序不 ready）、无效源码
   `failed=true`、WGSL/transform-feedback loud blocked。
@@ -34,8 +34,28 @@
   重算，伪造 ready loud。`device.compile_shader(id)` 同门；
   注册本身不 ready。`compile_lit_program` 同步真接返回
   编译好的 Shader（lit default 变体 + caller frontend 整降，
-  VS 580 / FS 3031 words 钉住）；rich/clustered/shadow/
-  refraction 变体仍在点名缺口 loud blocked。
+  VS 580 / FS 3031 words 钉住）。**standard frontend 已接
+  lit assembly（2027-01-01 线1）**：`standard_frontend.rt`
+  按 standard.js（prepareFragmentDefines + _addMapDefines +
+  createShaderDefinition map 门控）算 STD_* fragment defines
+  进 `LitAssemblyOptions.frontend_defines`，并把真
+  stdDeclarationPS/stdFrontEndPS body 以 #include 接进
+  frontend_decl/frontend_code（上游直传 body，include 展开
+  同 body 且进 plan 闭包清单）；rich 变体（clearcoat/sheen/
+  iridescence/metalness/anisotropy/normals/heights/ao/ssao/
+  skin + spot shadow cookie + omni）原卡 frontend 声明的
+  `dAnisotropy` 已闭合、整程序真装配，下一个具名卡点是
+  device header 宏 `SHADOWMAP_ACCEPT`（PCF shadow sampling
+  chunk，device header 不在 lit include 闭包，见残余）；
+  同 rich 形去掉两个 device-header 宏消费方（shadow cookie
+  灯 + ssao 的 texture2DLod）后整降 ready，VS 2525 /
+  FS 13235 words 钉住。clustered/refraction 变体仍在点名
+  缺口 loud blocked（TEXTURE_ACCEPT / getGrabScreenPos，
+  同 device header 族）。hb_gpu lit gate 的 rich 变体仍是
+  caller frontend 形，切 standard frontend + 登记
+  SHADOWMAP_ACCEPT verdict 属 hb_gpu 线文件、本线未动，
+  rich words 的 SwiftShader vkCreateShaderModule 真加载
+  待该 gate 注册后做。
 - buffer `unlock()` 校验 PlayCanvas range 规则并记录
   `UploadRecord { executed: false }`，字节只在 CPU storage。
 - RenderTarget `initialized` 只表示描述符校验通过，不是
@@ -97,6 +117,7 @@ shader 项改为「子集外完整 GLSL / WGSL」继续在册。
 | `preprocessor.rt` / `preprocessor_eval.rt` | core/preprocessor.js + shader-definition-utils.js getDefinesCode | Preprocessor.run 语义转写：#define/#undef/#ifdef/#ifndef/#if/#elif/#else/#endif/#extension 条件求值、count include（`{i}` 索引替换）、{NAME} 注入 define、整数 define 数组尺寸替换、注释剥离（`://` 保留）、空行折叠、stripDefines/stripUnusedColorAttachments；表达式求值含上游怪癖（define 值字符串比较 `"10" < "2"`、defined()/!defined()、&&/||/括号、数值/布尔字面量、+/- loud）；defines_code（caps + defines 两段） |
 | `runtime_chunks.rt` | scene/shader-lib/programs/lit-shader.js + constants.js primitiveGlslToWgslTypeMap | 运行时生成 chunk：varyings_code（GLSL `varying type name;` / WGSL `varying name: type;` + VARYING_ define，重复/非法名/WGSL 无映射类型 loud）、install_lit_runtime_chunks 把 varyingsVS/varyingsPS/frontendDeclPS/frontendCodePS/lightBufferDefinesPS 以覆盖语义装入 collection（frontend 缺省空串是真 chunk；lightBufferDefinesPS 按 scene/lighting/lights-buffer.js 的 TextureIndexFloat+enums 逐字生成、双语同 body）；litShadowMainPS 非运行时 chunk（shadow feature collection 静态 body，lit 组装已 merge 五套 lit feature collection，shadow pass 真装配） |
 | `lit_options.rt` / `lit_assembly.rt` | scene/shader-lib/programs/lit-shader.js + scene/constants.js 名表 | lit 程序组装计划面：LitAssemblyOptions（pass/灯/clustered/env/specular/refraction/clearcoat/uv/skin/morph/frontend/用户 chunk override，枚举名 X-macro 表校验 loud）→ plan_lit_program（lighting/reflections/needsNormal 推导、v/f defines、varyings、attributes、litMainVS/PS 静态 #include 闭包有序 chunk 清单 + missing_chunks 点名）→ assemble_lit_program（scene collection + 五套 lit feature collection（shadow/directional/local/directional-pcss/area-light，app-base 默认 installFeatures 集 post-order merge_under，plan.feature_collections 登记）+ runtime chunk + preprocessor 真装配完整 VS/PS 文本，executed=false/validated=false/compile_blocked=true 为装配时标志；clustered cookies/shadows/area/shapes/dynamic、AREA_LIGHTS、PCSS directional/local define 补齐，shadow type/kind 名表校验、默认 PCF3_32F/PCF3；particle/gsplat chunk 不进 lit merge、include 仍 loud 点名，WGSL 静态闭包 missing cookiePS 如实登记）；compile_lit_program 真接 Shader.compile 返回编译好的 Shader（default 变体整降 ready、WGSL/子集外 loud blocked）；validate_shader_text 外部校验仍 loud blocked（naga/tint/wgpu/glslangValidator/spirv-val/cargo/rustc 2026-12-31 `command -v` 实测全缺失，VALIDATOR_CANDIDATES 登记；仓内结构校验在 lowering 内做，不冒充 spirv-val） |
+| `standard_frontend.rt` | scene/shader-lib/programs/standard.js | standard material frontend 装配面（线1）：StandardFrontendOptions/StandardMapOptions（27 map 属性 X-macro 表 prop/caps/chunk）→ standard_frontend_defines（prepareFragmentDefines：STD_LIGHTMAP/HEIGHT_MAP/PARALLAX/SPECULAR_COLOR+CONSTANT/AO/OPACITY_DITHER（forward 用 opacityDither、非 forward 用 opacityShadowDither）；_addMapDefines：STD_*_TEXTURE/UV/CHANNEL/NAME/ALLOCATE/DECODE（aaa 通道 passThrough）/VERTEX/DETAILMODE/CONSTANT/INVERT，sampler identifier 别名共享首个 sampler 不重复 ALLOCATE、caller sampler_name 恒 ALLOCATE，uv 表达式 nine-sliced/vUv/vUV_id + 非 height map 的 dUvOffset）→ apply_standard_frontend（frontend_decl/code 接 stdDeclarationPS/stdFrontEndPS 真 body、frontend_defines 进 plan f_defines（scene 后 program 前、program 胜）、lightingUv 按 normal/clearCoatNormal/height 优先无 parallax offset 推导）；map 门控逐条对 createShaderDefinition（forward 全表、非 forward 只 opacity）；builder tint 默认 gloss/ior/refraction/thickness/iridescence 开、metalness/specularityFactor 关；material 侧选项推导（options-builder）不在本模块、caller 供 map 存在/channel/uv/identifier；未知 prop/重复/坏 channel/parallax 名 loud。lit_options 同步补 opacity_shadow_dither（上游 lit options 字段）与 frontend_defines 面，prepass STD_OPACITY_DITHER 改 shadow 模式、LIT_DITHER_ID varying 非 forward 亦 gate |
 | `chunk_bodies_wgsl_common_frag.rt` / `chunk_bodies_wgsl_common_vert.rt` / `chunk_bodies_wgsl_post.rt` | scene/shader-lib/wgsl/chunks/{common,skybox} + render-pass compose + extras bloom wgsl | WGSL 真 body 53 条（common frag 18 + common vert/compute/skybox 15 + tonemapping/compose/bloom 20，含 compose 空钩子 4） |
 | `chunk_bodies_wgsl_lit_*.rt`（lighting_terms/reflection/clustered/lighting/pass） | scene/shader-lib/wgsl/chunks/lit | WGSL lit 真 body 78 条（lighting terms 27 + reflection 20 + clustered 3 与 litUser 空钩子 8 + lighting 5 + pass/vert/uv 15） |
 | `chunk_bodies_wgsl_standard_surface.rt` / `chunk_bodies_wgsl_standard_frontend.rt` / `chunk_bodies_wgsl_internal.rt` | scene/shader-lib/wgsl/chunks/{standard,internal,lightmapper} | WGSL 真 body 42 条（standard surface 26 + standard frontend 5 + internal/lightmapper 11），scene WGSL 台账清零 |
@@ -351,8 +372,17 @@ merge、include 仍 loud。feature particle/gsplat
   lightBufferDefinesPS，GLSL 静态闭包 missing 0，
   WGSL missing cookiePS（上游注释掉）plan 登记；
   device header/grab 宏（TEXTURE_ACCEPT /
-  SHADOWMAP_ACCEPT / getGrabScreenPos）不在 lit
-  include 闭包，lowering 在此 loud 点名。
+  SHADOWMAP_ACCEPT / getGrabScreenPos / texture2DLod
+  等 texture* 宏）不在 lit include 闭包，lowering 在此
+  loud 点名（rich 真 standard frontend 后卡
+  SHADOWMAP_ACCEPT、ssao 卡 texture2DLod、clustered 卡
+  TEXTURE_ACCEPT、refraction 卡 getGrabScreenPos，同族；
+  接 device header 须定 webgl/webgpu header 形且会动
+  全部已钉 words/gate verdict，属协调者/hb_gpu 线决定，
+  本线未擅自接）。standard frontend 的 material 侧
+  选项推导（options-builder：map 存在/tint/encoding
+  由材质属性算）未在本 crate，caller 供
+  StandardFrontendOptions。
 - 未转写文件面：storage-buffer（对象本体）、dynamic-
   buffer(s)、draw-commands、frame-pass/render-pass、
   compute(-pass)、transform-feedback、shader-processor
@@ -378,7 +408,7 @@ rattle build --crate-name hb_pc_graphics --unproved \
   <std .rti specs> \
   hb_pc_spirv=crates/hb_pc_spirv/src/lib.rt,core,std \
   hb_pc_graphics=crates/hb_pc_graphics/src/main.rt,core,std,hb_pc_spirv
-# => selftest hb_pc_graphics: 391
+# => selftest hb_pc_graphics: 403
 ```
 
 lib 根另以外部 probe crate 引用验证公开面可链接
@@ -427,4 +457,13 @@ cascades/PCSS directional+local/clustered 全开/area
 真装配、particle chunk loud 点名、prepass defines、
 非法枚举名/灯型/UV>8/decode/shadow 名/area shape
 bits loud、validator loud blocked、compile 整降
-ready 与 WGSL blocked。
+ready 与 WGSL blocked；standard frontend 段（12 项）：
+map 表、常量 frontend defines、textured map
+ALLOCATE/别名/uv/channel/decode 注入 + lightingUv 推导
++ 真装配、parallax/prop/重复 loud、shadow pass
+frontend（STD_OPACITY_DITHER=shadow 模式、getOpacity+
+alphaTest 真装配）、rich 真 standard frontend 装配
+（missing 0、dAnisotropy 声明+getAnisotropy 在文本）
+且 compile 下一卡点点名 SHADOWMAP_ACCEPT 非
+dAnisotropy、同 rich 去 shadow-cookie+ssao 整降 ready
+VS 2525/FS 13235 words 钉住。
