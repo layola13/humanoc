@@ -187,6 +187,139 @@ pub fn cone_visibility(
     Ok(sum / (grid * grid) as f64)
 }
 
+/// Cone-subdivided LTC terms (s35, bright_core
+/// ltc_cone_subdiv): emitter split 2 (u) x 8 (v)
+/// cells -- the softbox is 0.5 x 2.0 m, so the
+/// cone varies mostly along v -- each cell's
+/// LTC diffuse/specular (ltc.rt, knobs =
+/// [tail, amp_corr, shape_ext, horizon_clip,
+/// shear_soft, c_narrow, dual_f0]) gated by
+/// that cell's own cone, averaged over a 2x2
+/// sub-grid inside the cell. Visibility is NOT
+/// in the cell gate: attribution against
+/// occluded+cone rect quadrature (floor grid +
+/// body points, both softboxes) shows
+/// vis-subdivision alone is identical to the
+/// uniform gate (body shadow rarely covers the
+/// panel from floor receivers; the band is the
+/// cone edge), while cone subdivision alone
+/// matches the joint form (diffuse log-RMS
+/// 1.467 -> 0.036, specular weighted MAE
+/// 0.056 -> 0.013). The caller multiplies the
+/// uniform soft visibility outside, same
+/// composition as the GPU mirror (per-cell
+/// cone in ltcRect, shadowFactor outside).
+/// Cone = 1 everywhere recovers the whole-rect
+/// LTC terms (edge integral additive over the
+/// cell partition, selftest-pinned). Loud Err
+/// on a degenerate cone, never a silent
+/// whole-rect fallback.
+pub const LTC_CONE_SUBDIV_U: usize = 2;
+pub const LTC_CONE_SUBDIV_V: usize = 8;
+pub const LTC_CONE_GATE_SUB: usize = 2;
+pub fn cone_subdiv_terms(
+    point: [f64; 3],
+    normal: [f64; 3],
+    view: [f64; 3],
+    roughness: f64,
+    rect: &RectLight,
+    axis: [f64; 3],
+    cos_inner: f64,
+    cos_outer: f64,
+    knobs: [f64; 7],
+) -> Result<(f64, f64), &'static str> {
+    if !(cos_inner > cos_outer) {
+        return Err("cone subdiv cone degenerate");
+    }
+    let gu = LTC_CONE_SUBDIV_U;
+    let gv = LTC_CONE_SUBDIV_V;
+    let gs = LTC_CONE_GATE_SUB;
+    let mut gates = [0.0f64; 16];
+    let mut cells = [*rect; 16];
+    let mut all_one = true;
+    let mut all_zero = true;
+    let mut i = 0usize;
+    while i < gu {
+        let mut j = 0usize;
+        while j < gv {
+            let fu = (2.0 * i as f64 + 1.0) / gu as f64 - 1.0;
+            let fv = (2.0 * j as f64 + 1.0) / gv as f64 - 1.0;
+            let mut center = rect.center;
+            let mut a = 0usize;
+            while a < 3 {
+                center[a] += fu * rect.half[0] * rect.axis_u[a]
+                    + fv * rect.half[1] * rect.axis_v[a];
+                a += 1;
+            }
+            let cell = RectLight {
+                center,
+                axis_u: rect.axis_u,
+                axis_v: rect.axis_v,
+                half: [
+                    rect.half[0] / gu as f64,
+                    rect.half[1] / gv as f64,
+                ],
+                power: rect.power / (gu * gv) as f64,
+            };
+            let mut gate = 0.0f64;
+            let mut si = 0usize;
+            while si < gs {
+                let mut sj = 0usize;
+                while sj < gs {
+                    let sample =
+                        emitter_sample(&cell, gs, si, sj, 1.0);
+                    let rel = sub(point, sample);
+                    let dist =
+                        dot(rel, rel).sqrt().max(1.0e-9);
+                    let cos_ang = dot(rel, axis) / dist;
+                    let t = ((cos_ang - cos_outer)
+                        / (cos_inner - cos_outer))
+                        .max(0.0)
+                        .min(1.0);
+                    gate += t * t * (3.0 - 2.0 * t);
+                    sj += 1;
+                }
+                si += 1;
+            }
+            gate /= (gs * gs) as f64;
+            gates[i * gv + j] = gate;
+            cells[i * gv + j] = cell;
+            if gate != 1.0 { all_one = false; }
+            if gate != 0.0 { all_zero = false; }
+            j += 1;
+        }
+        i += 1;
+    }
+    // Cone full / empty over every cell: exact
+    // whole-rect / zero twin, no cell integrals.
+    if all_zero {
+        return Ok((0.0, 0.0));
+    }
+    if all_one {
+        return Ok(crate::ltc::ltc_terms(
+            point, normal, view, roughness, rect,
+            knobs[0], knobs[1], knobs[2], knobs[3],
+            knobs[4], knobs[5], knobs[6],
+        ));
+    }
+    let mut diffuse = 0.0f64;
+    let mut specular = 0.0f64;
+    let mut k = 0usize;
+    while k < gu * gv {
+        if gates[k] > 0.0 {
+            let (d, s) = crate::ltc::ltc_terms(
+                point, normal, view, roughness, &cells[k],
+                knobs[0], knobs[1], knobs[2], knobs[3],
+                knobs[4], knobs[5], knobs[6],
+            );
+            diffuse += d * gates[k];
+            specular += s * gates[k];
+        }
+        k += 1;
+    }
+    Ok((diffuse, specular))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SoftShadowStats {
     pub samples_per_light: usize,
@@ -466,6 +599,58 @@ pub fn soft_shadow_selftest() -> Result<usize, &'static str> {
         .is_ok()
     {
         return Err("cone visibility gate points");
+    }
+    n += 1;
+    // Cone-subdivided LTC (s35): cone = 1
+    // everywhere recovers whole-rect LTC terms
+    // (edge integral additive over cells);
+    // degenerate cone loud; at a cone-edge
+    // receiver the subdivided terms differ
+    // materially from the uniform mean gate
+    // (the defect being fixed), never equal.
+    let knobs = [crate::ltc::LTC_TAIL_AMP, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+    let recv = [-1.0, -0.5, 0.0];
+    let view = {
+        let rel = sub(crate::welcome::CAM_POS, recv);
+        let d = dot(rel, rel).sqrt();
+        [rel[0] / d, rel[1] / d, rel[2] / d]
+    };
+    let (whole_d, whole_s) = crate::ltc::ltc_terms(
+        recv, [0.0, 0.0, 1.0], view, 0.07, &rect_l,
+        knobs[0], knobs[1], knobs[2], knobs[3],
+        knobs[4], knobs[5], knobs[6]);
+    let (sub_d, sub_s) = cone_subdiv_terms(
+        recv, [0.0, 0.0, 1.0], view, 0.07, &rect_l,
+        axis_l, -0.9, -1.0, knobs)?;
+    let edge_recv = [2.5, -2.5, 0.0];
+    let edge_view = {
+        let rel = sub(crate::welcome::CAM_POS, edge_recv);
+        let d = dot(rel, rel).sqrt();
+        [rel[0] / d, rel[1] / d, rel[2] / d]
+    };
+    let (edge_d, edge_s) = cone_subdiv_terms(
+        edge_recv, [0.0, 0.0, 1.0], edge_view, 0.07,
+        &rect_l, axis_l, cos_i, cos_o, knobs)?;
+    let (ew_d, ew_s) = crate::ltc::ltc_terms(
+        edge_recv, [0.0, 0.0, 1.0], edge_view, 0.07,
+        &rect_l, knobs[0], knobs[1], knobs[2], knobs[3],
+        knobs[4], knobs[5], knobs[6]);
+    let mean_gate = cone_visibility(
+        edge_recv, &rect_l, SOFT_GRID, 1.0, axis_l,
+        cos_i, cos_o)?;
+    if (sub_d - whole_d).abs() > 1.0e-9 * whole_d.abs().max(1.0)
+        || (sub_s - whole_s).abs() > 1.0e-9 * whole_s.abs().max(1.0)
+        || cone_subdiv_terms(
+            recv, [0.0, 0.0, 1.0], view, 0.07, &rect_l,
+            axis_l, cos_o, cos_i, knobs,
+        )
+        .is_ok()
+        || (edge_d - ew_d * mean_gate).abs()
+            <= 0.02 * (ew_d * mean_gate).abs().max(1.0e-9)
+            && (edge_s - ew_s * mean_gate).abs()
+                <= 0.02 * (ew_s * mean_gate).abs().max(1.0e-9)
+    {
+        return Err("cone subdiv ltc points");
     }
     n += 1;
     Ok(n)

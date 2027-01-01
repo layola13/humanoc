@@ -2,8 +2,8 @@
    precompiled std .rti (tools/rattle_std.ml), runs selftest + stats, asserts numbers, verifies
    build/ PPMs byte by byte; builds gpu_main via foreign-code chain and runs it on SwiftShader
    (VK_ICD_FILENAMES swiftshader icd when present), GPU readback vs CPU in stated bands.
-   Usage: ocaml -I tools crates/hb_eevee_light/probe.ml (repo root). No ICD = loud failure,
-   never fake pass. bob traced sole acceptance; PPMs are artifacts, never preview/ledger. *)
+   Usage: ocaml -I tools crates/hb_eevee_light/probe.ml (repo root). No ICD = loud failure, never
+   fake pass. bob traced sole acceptance; PPMs are artifacts, never preview/ledger. *)
 #load "unix.cma";;
 #use "rattle_std.ml";;
 
@@ -260,9 +260,7 @@ let () =
      && value "atlas_last_cached" = 0.
      && value "atlas_last_free" = 0.
      && value "atlas_valid" = 1.) "";
-  (* VSM CPU: tagging fits capacity, no failures,
-     frame 2 all cache-served, PCF taps all covered,
-     physical atlas smaller than the fixed double map. *)
+  (* VSM CPU: tagging fits capacity, no failures, frame 2 cache-served, PCF taps covered. *)
   check "vsm cpu tagging/allocation/coverage"
     (value "vsm_tagged_l" > 0. && value "vsm_tagged_r" > 0.
      && value "vsm_tagged"
@@ -309,8 +307,7 @@ let () =
        (value "soft_mean_vis_l") (value "soft_mean_vis_r") (value "soft_sub_mean_abs_16_64")
        (value "soft_sub_penumbra_half_px") (value "soft_sub_penumbra_true_px")
        (value "soft_sub_penumbra_double_px"));
-  (* Soft visibility consumed by CPU deferred buffer (docs s13): penumbra/umbra exact vs analytic
-     soft run, mean vis in band (floor denominator differs), vis<0.5 class inside hard shadow. *)
+  (* Soft visibility consumed by CPU deferred buffer (docs s13): penumbra/umbra exact vs analytic soft run, mean vis in band, vis<0.5 class inside hard shadow. *)
   check "soft shadow consumed cpu deferred"
     (value "lightbuf_floor_penumbra_l_px" = value "soft_penumbra_l_px"
      && value "lightbuf_floor_penumbra_r_px" = value "soft_penumbra_r_px"
@@ -362,8 +359,7 @@ let () =
     (value "shadow_depth_filled" > 0.
      && value "shadow_depth_filled" < 256. *. 256.)
     (Printf.sprintf "%.0f/65536 texels" (value "shadow_depth_filled"));
-  (* GPU execution: build gpu_main, run on SwiftShader,
-     assert readback vs CPU reference. *)
+  (* GPU execution: build gpu_main, run on SwiftShader, assert readback vs CPU. *)
   build_gpu_probe rattle lib;
   let gpu_txt = Filename.temp_file "hb_eevee_light_gpu" ".txt" in
   let icd = "/opt/meta-chromium/vk_swiftshader_icd.json" in
@@ -673,7 +669,10 @@ let () =
          (gv "gpu_welcome_soft_umbra_l_px") (gv "gpu_welcome_soft_umbra_r_px")
          (gv "gpu_welcome_soft_mean_vis_l") (gv "gpu_welcome_soft_mean_vis_r")
          (gv "cpu_lightbuf_floor_mean_vis_l") (gv "cpu_lightbuf_floor_mean_vis_r"));
-    (* Compose retest bands: diffuse 2%, specular 10%
+    (* Compose retest bands: diffuse 2% (s35 cone
+       subdiv grid divergence CPU 2x8 / GPU 1x2 cells
+       -- >=4 cells segfault SwiftShader compiler --
+       measured diffuse gap 1.36%), specular 10%
        (RGBA8 viz scale-16 truncation, measured 7.1%). *)
     check "lightbuf gpu diffuse/specular ~ cpu analytic"
       (abs_float (gv "gpu_lightbuf_diffuse_mean_lum"
