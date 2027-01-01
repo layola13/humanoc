@@ -33,7 +33,8 @@
         PlayCanvas demos playcanvas_welcome / playcanvas_car /
         playcanvas_volumetric_fog_shafts /
         playcanvas_anti_aliasing / playcanvas_taa /
-        playcanvas_volumetric_fog additionally link the
+        playcanvas_volumetric_fog /
+        playcanvas_volumetric_fog_local_lights additionally link the
         seven hb_pc_* crates, same specs
         as tools/build.ml, so their main.rt can truly call the
         PlayCanvas framework/material/asset/post/renderer
@@ -388,6 +389,7 @@ let () =
     || name = "playcanvas_anti_aliasing"
     || name = "playcanvas_taa"
     || name = "playcanvas_volumetric_fog"
+    || name = "playcanvas_volumetric_fog_local_lights"
   in
   let pc_specs =
     if pc_example then
