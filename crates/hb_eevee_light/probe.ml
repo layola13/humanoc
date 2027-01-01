@@ -442,7 +442,182 @@ let () =
     check "shadow ppm filled matches gpu stats"
       (float_of_int !filled = gv "gpu_shadow_depth_filled")
       (Printf.sprintf "filled %d" !filled);
-    ignore (check_ppm (gpu_prefix ^ "-culling.ppm") 1272 30)
+    ignore (check_ppm (gpu_prefix ^ "-culling.ppm") 1272 30);
+    (* Welcome scene wiring: GPU culling exact vs CPU,
+       shadow classes in band vs analytic truth. *)
+    check "welcome gpu culling = cpu (exact)"
+      (gv "gpu_welcome_visible" = gv "cpu_welcome_visible"
+       && gv "gpu_welcome_avg_tile_list"
+          = gv "cpu_welcome_avg_tile_list"
+       && gv "gpu_welcome_max_tile_list"
+          = gv "cpu_welcome_max_tile_list"
+       && gv "gpu_welcome_empty_tiles"
+          = gv "cpu_welcome_empty_tiles"
+       && gv "gpu_welcome_zbin_nonempty"
+          = gv "cpu_welcome_zbin_nonempty"
+       && gv "gpu_welcome_zbin_width_sum"
+          = gv "cpu_welcome_zbin_width_sum"
+       && gv "gpu_welcome_zbin_width_max"
+          = gv "cpu_welcome_zbin_width_max"
+       && gv "cpu_welcome_leaks" = 0.)
+      (Printf.sprintf
+         "visible %.0f avg_tile %.4f zbin %.0f/%.0f cand %.4f"
+         (gv "gpu_welcome_visible")
+         (gv "gpu_welcome_avg_tile_list")
+         (gv "gpu_welcome_zbin_nonempty")
+         (gv "gpu_welcome_zbin_width_sum")
+         (gv "cpu_welcome_avg_candidates"));
+    check "welcome shadow atlas filled both halves"
+      (gv "gpu_welcome_shadow_filled_l" > 26214.
+       && gv "gpu_welcome_shadow_filled_r" > 26214.
+       && abs_float (gv "gpu_welcome_shadow_filled_l"
+                     -. gv "gpu_welcome_shadow_filled_r")
+          <= 0.2 *. gv "gpu_welcome_shadow_filled_l")
+      (Printf.sprintf "filled L %.0f R %.0f of 262144 each"
+         (gv "gpu_welcome_shadow_filled_l")
+         (gv "gpu_welcome_shadow_filled_r"));
+    let within key cpu frac =
+      abs_float (gv key -. gv cpu) <= frac *. gv cpu
+    in
+    check "welcome floor shadow gpu ~ cpu analytic"
+      (within "gpu_welcome_floor_px" "cpu_welcome_floor_px" 0.05
+       && within "gpu_welcome_floor_shadow_l_px"
+            "cpu_welcome_floor_shadow_l_px" 0.05
+       && within "gpu_welcome_floor_shadow_r_px"
+            "cpu_welcome_floor_shadow_r_px" 0.05
+       && within "gpu_welcome_floor_shadow_any_px"
+            "cpu_welcome_floor_shadow_any_px" 0.05
+       && within "gpu_welcome_floor_shadow_both_px"
+            "cpu_welcome_floor_shadow_both_px" 0.30)
+      (Printf.sprintf
+         "floor %.0f/%.0f shadow_any %.0f/%.0f L %.0f/%.0f R %.0f/%.0f both %.0f/%.0f"
+         (gv "gpu_welcome_floor_px") (gv "cpu_welcome_floor_px")
+         (gv "gpu_welcome_floor_shadow_any_px")
+         (gv "cpu_welcome_floor_shadow_any_px")
+         (gv "gpu_welcome_floor_shadow_l_px")
+         (gv "cpu_welcome_floor_shadow_l_px")
+         (gv "gpu_welcome_floor_shadow_r_px")
+         (gv "cpu_welcome_floor_shadow_r_px")
+         (gv "gpu_welcome_floor_shadow_both_px")
+         (gv "cpu_welcome_floor_shadow_both_px"));
+    check "welcome frame stats sane + gated candidates"
+      (gv "gpu_welcome_frame_mean_lum" > 0.15
+       && gv "gpu_welcome_frame_mean_lum" < 0.40
+       && gv "gpu_welcome_frame_bright_frac" > 0.01
+       && gv "gpu_welcome_frame_dark_frac" > 0.01
+       && gv "gpu_welcome_frame_avg_candidates" > 2.0
+       && gv "gpu_welcome_frame_avg_candidates" <= 3.0)
+      (Printf.sprintf "mean %.4f bright %.4f dark %.4f cand %.4f"
+         (gv "gpu_welcome_frame_mean_lum")
+         (gv "gpu_welcome_frame_bright_frac")
+         (gv "gpu_welcome_frame_dark_frac")
+         (gv "gpu_welcome_frame_avg_candidates"));
+    let (welcome_ppm, welcome_hlen) =
+      check_ppm (gpu_prefix ^ "-welcome.ppm") 854 480 in
+    let (class_ppm, class_hlen) =
+      check_ppm (gpu_prefix ^ "-welcome-class.ppm") 854 480 in
+    ignore (check_ppm (gpu_prefix ^ "-welcome-shadow.ppm")
+              1024 512);
+    (* Class PPM recount vs reported GPU stats. *)
+    let cfloor = ref 0 and cshadow = ref 0 in
+    for i = 0 to 854 * 480 - 1 do
+      if Char.code class_ppm.[class_hlen + i * 3 + 2] > 127
+      then begin
+        incr cfloor;
+        if Char.code class_ppm.[class_hlen + i * 3] > 100
+        then incr cshadow
+      end
+    done;
+    check "welcome class ppm matches gpu stats"
+      (float_of_int !cfloor = gv "gpu_welcome_floor_px"
+       && float_of_int !cshadow
+          = gv "gpu_welcome_floor_shadow_any_px")
+      (Printf.sprintf "floor %d shadow_any %d" !cfloor !cshadow);
+    (* Bright/dark zone quantification, eevee frame vs
+       bob traced welcome preview (traced spp4, the
+       acceptance reference; eevee is not acceptance).
+       ffmpeg is only the PNG decode step. *)
+    let zone_stats ppm hlen =
+      let n = 854 * 480 in
+      let sum = ref 0. and bright = ref 0 and dark = ref 0 in
+      let quad = Array.make 4 0. in
+      let bottom = ref 0. and bottom_dark = ref 0 in
+      for i = 0 to n - 1 do
+        let r = float_of_int (Char.code ppm.[hlen + i * 3])
+                /. 255. in
+        let g = float_of_int (Char.code ppm.[hlen + i * 3 + 1])
+                /. 255. in
+        let b = float_of_int (Char.code ppm.[hlen + i * 3 + 2])
+                /. 255. in
+        let y = 0.2126 *. r +. 0.7152 *. g +. 0.0722 *. b in
+        sum := !sum +. y;
+        if y > 0.5 then incr bright;
+        if y < 0.08 then incr dark;
+        let x = i mod 854 and yy = i / 854 in
+        let q = (if yy >= 240 then 2 else 0)
+                + (if x >= 427 then 1 else 0) in
+        quad.(q) <- quad.(q) +. y;
+        if yy >= 360 then begin
+          bottom := !bottom +. y;
+          if y < 0.08 then incr bottom_dark
+        end
+      done;
+      let nf = float_of_int n in
+      (!sum /. nf, float_of_int !bright /. nf,
+       float_of_int !dark /. nf,
+       Array.map (fun v -> v /. (nf /. 4.)) quad,
+       !bottom /. (nf /. 4.),
+       float_of_int !bottom_dark /. (nf /. 4.))
+    in
+    let (emean, ebright, edark, equad, ebottom, ebdark) =
+      zone_stats welcome_ppm welcome_hlen in
+    check "welcome ppm lum matches gpu stats"
+      (abs_float (emean -. gv "gpu_welcome_frame_mean_lum")
+       <= 0.01
+       && abs_float (ebright
+                     -. gv "gpu_welcome_frame_bright_frac")
+          <= 0.01
+       && abs_float (edark -. gv "gpu_welcome_frame_dark_frac")
+          <= 0.01)
+      (Printf.sprintf "mean %.4f bright %.4f dark %.4f"
+         emean ebright edark);
+    let bob_ppm_path = "build/eevee-light-bob-welcome.ppm" in
+    let decode_code =
+      Sys.command
+        (Printf.sprintf
+           "ffmpeg -v error -y -i %s %s"
+           (Filename.quote "preview/png/playcanvas_welcome.png")
+           (Filename.quote bob_ppm_path))
+    in
+    check "bob traced welcome decode (ffmpeg)" (decode_code = 0)
+      (Printf.sprintf "exit %d" decode_code);
+    if decode_code = 0 then begin
+      let (bob_ppm, bob_hlen) = check_ppm bob_ppm_path 854 480 in
+      let (bmean, bbright, bdark, bquad, bbottom, bbdark) =
+        zone_stats bob_ppm bob_hlen in
+      Printf.printf
+        "bob_welcome_mean=%.4f bob_welcome_bright=%.4f bob_welcome_dark=%.4f\n%!"
+        bmean bbright bdark;
+      Printf.printf
+        "eevee_welcome_mean=%.4f eevee_welcome_bright=%.4f eevee_welcome_dark=%.4f\n%!"
+        emean ebright edark;
+      Printf.printf
+        "welcome_quad_eevee=%.4f,%.4f,%.4f,%.4f welcome_quad_bob=%.4f,%.4f,%.4f,%.4f\n%!"
+        equad.(0) equad.(1) equad.(2) equad.(3)
+        bquad.(0) bquad.(1) bquad.(2) bquad.(3);
+      Printf.printf
+        "welcome_bottom_eevee=%.4f/%.4f welcome_bottom_bob=%.4f/%.4f\n%!"
+        ebottom ebdark bbottom bbdark;
+      check "eevee mean lum within 30% of bob traced"
+        (abs_float (emean -. bmean) <= 0.30 *. bmean)
+        (Printf.sprintf "eevee %.4f bob %.4f ratio %.4f"
+           emean bmean (emean /. bmean));
+      check "bright/dark gap registered (eevee darker zones)"
+        (ebright < bbright && edark > 0.01 && edark < bdark)
+        (Printf.sprintf
+           "bright eevee %.4f bob %.4f dark eevee %.4f bob %.4f"
+           ebright bbright edark bdark)
+    end
   end;
   (* House rules inside the crate *)
   let files =
@@ -451,6 +626,9 @@ let () =
       "src/exec_atlas.rt"; "src/exec_shadowmap.rt"; "src/selftest.rt";
       "src/gpu_shaders.rt"; "src/gpu_pass.rt"; "src/gpu_shadow.rt";
       "src/gpu_culling.rt"; "src/gpu_main.rt";
+      "src/welcome.rt"; "src/gpu_welcome.rt";
+      "src/gpu_welcome_shaders.rt";
+      "src/gpu_welcome_atlas.rt";
       "probe.ml" ]
   in
   List.iter

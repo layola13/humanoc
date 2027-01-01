@@ -1,0 +1,679 @@
+// Welcome scene wiring (eevee line 3, scene round):
+// the PlayCanvas welcome demo's real lights, as declared
+// in examples/playcanvas_welcome/main.rt + gen.ml +
+// playcanvas_welcome.humanoc (read-only sources for this
+// line; values transcribed once here, provenance named
+// per constant), driven through this crate's EEVEE
+// light/culling data plane on CPU. gpu_welcome.rt runs
+// the same scene on GPU (tile/Z-bin gating + shadow
+// atlas + lit frame); bob traced welcome
+// (preview/png/playcanvas_welcome.png, traced spp4) is
+// the comparison reference, never an acceptance claim
+// for this frame: eevee output stays out of preview/
+// and the similarity ledger.
+//
+// Scene truth (bob z-up, host Extract spelling):
+//   camera (0.85,-3.6,1.25) -> (-0.12,0,0.48), fov 34
+//     (upstream fov 34, near 0.1 far 100 typed rows;
+//     host calibrated pose in .humanoc camera= line)
+//   softbox L/R: upstream rect spot, intensity 6,
+//     range 10, inner 40 outer 60, castShadows,
+//     shadowBias 0.2, normalOffsetBias 0.05, colours
+//     (0.75,1,0.95)/(1,0.86,0.72); host area lights at
+//     (-2.7,2,1.3)/(2.8,1.7,1.3) -> (0,0,0.5), size
+//     0.5x2, power 70 (HOST_AREA_POWER calibration)
+//   env fill: host-only env-atlas compensation area
+//     (0,-4,2.5) -> (0,0,0.5), colour (1,0.97,0.94),
+//     power 42, size 3x2; NO upstream light row exists
+//     for it (main.rt says so explicitly), cast=false
+//   body: rounded cube centre (0,0,0.48) half 0.5
+//     (gen.ml superellipsoid; box proxy here, rounded
+//     corners + logo/eye/cheek casters registered
+//     residual in docs/EEVEE_LIGHT_EXEC.md)
+//   floor z=0 (gen.ml 80x80 slab, top at 0), panels
+//     gen.ml obox softbox_l/r (centres/axes/half extents)
+//
+// EEVEE mapping: rect spot -> LightType::Rect area
+// (size 0.5x2); the PC spot cone (40/60) has no EEVEE
+// rect arm, so cone falloff is applied in the shading
+// pass from the PC numbers and registered, not hidden
+// inside the EEVEE shape. Influence radius = PC range
+// 10 for the spots; the fill has no upstream range, its
+// culling bound is a named scene-covering constant.
+
+use crate::culling::{
+    build_tile_bitmap, build_zbins, iterator_range,
+    plan_tiles, select_visible, set_view, sort_visible,
+    zbin_max, zbin_min, zbin_mask, CullItem,
+    LightCullingData,
+};
+use crate::light::{
+    area_shape, ordered_float_bits, LightData,
+    LightLocalCommon, LightShape, LightType,
+    LIGHT_NO_SHADOW,
+};
+
+pub const WELCOME_W: usize = 854;
+pub const WELCOME_H: usize = 480;
+pub const CAM_POS: [f64; 3] = [0.85, -3.6, 1.25];
+pub const CAM_TARGET: [f64; 3] = [-0.12, 0.0, 0.48];
+pub const CAM_FOV_DEG: f64 = 34.0;
+pub const CAM_NEAR: f64 = 0.1;
+pub const CAM_FAR: f64 = 100.0;
+/// Body box proxy (gen.ml superellipsoid centre/half).
+pub const BODY_CENTER: [f64; 3] = [0.0, 0.0, 0.48];
+pub const BODY_HALF: [f64; 3] = [0.5, 0.5, 0.5];
+/// Shadow atlas: two 512x512 perspective maps side by
+/// side (one sampled texture for the 4-binding pass).
+pub const SHADOW_RES: usize = 512;
+pub const SHADOW_NEAR: f64 = 0.1;
+/// PC shadowBias 0.2 / normalOffsetBias 0.05: the
+/// normal offset carries over in world units; the
+/// depth bias is re-expressed in linear-depth units
+/// over range 10 (0.002 = 2cm), a named calibration,
+/// PC's bias units are not EEVEE's.
+pub const SHADOW_NORMAL_OFFSET: f64 = 0.05;
+pub const SHADOW_DEPTH_BIAS: f64 = 0.002;
+/// Fill culling bound (no upstream range; covers the
+/// whole welcome set from (0,-4,2.5)).
+pub const FILL_INFLUENCE: f64 = 12.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WelcomeLight {
+    pub name: &'static str,
+    pub pos: [f64; 3],
+    pub target: [f64; 3],
+    pub color: [f64; 3],
+    /// Rect size (host area size; upstream light scale).
+    pub size: [f64; 2],
+    /// Upstream PC intensity (0 = host-only fill).
+    pub pc_intensity: f64,
+    /// Host bob area power (calibrated compensation).
+    pub host_power: f64,
+    /// Influence / culling radius (PC range for spots).
+    pub range: f64,
+    pub inner_cone_deg: f64,
+    pub outer_cone_deg: f64,
+    pub cast_shadow: bool,
+}
+
+pub fn welcome_lights() -> [WelcomeLight; 3] {
+    [
+        WelcomeLight {
+            name: "softbox_light_l",
+            pos: [-2.7, 2.0, 1.3],
+            target: [0.0, 0.0, 0.5],
+            color: [0.75, 1.0, 0.95],
+            size: [0.5, 2.0],
+            pc_intensity: 6.0,
+            host_power: 70.0,
+            range: 10.0,
+            inner_cone_deg: 40.0,
+            outer_cone_deg: 60.0,
+            cast_shadow: true,
+        },
+        WelcomeLight {
+            name: "softbox_light_r",
+            pos: [2.8, 1.7, 1.3],
+            target: [0.0, 0.0, 0.5],
+            color: [1.0, 0.86, 0.72],
+            size: [0.5, 2.0],
+            pc_intensity: 6.0,
+            host_power: 70.0,
+            range: 10.0,
+            inner_cone_deg: 40.0,
+            outer_cone_deg: 60.0,
+            cast_shadow: true,
+        },
+        WelcomeLight {
+            name: "env_fill",
+            pos: [0.0, -4.0, 2.5],
+            target: [0.0, 0.0, 0.5],
+            color: [1.0, 0.97, 0.94],
+            size: [3.0, 2.0],
+            pc_intensity: 0.0,
+            host_power: 42.0,
+            range: FILL_INFLUENCE,
+            inner_cone_deg: 0.0,
+            outer_cone_deg: 0.0,
+            cast_shadow: false,
+        },
+    ]
+}
+
+/// Glow panels (gen.ml obox): centre, axes u/v/w
+/// (w = panel normal), half extents, emissive colour
+/// (= its light's colour, emission 3 upstream/host).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WelcomePanel {
+    pub center: [f64; 3],
+    pub u: [f64; 3],
+    pub v: [f64; 3],
+    pub w: [f64; 3],
+    pub half: [f64; 3],
+    pub color: [f64; 3],
+}
+
+pub fn welcome_panels() -> [WelcomePanel; 2] {
+    [
+        WelcomePanel {
+            center: [-2.7, 2.0, 1.3],
+            u: [0.59524, 0.80357, 0.0],
+            v: [0.0, 0.0, 1.0],
+            w: [0.80357, -0.59524, 0.0],
+            half: [0.25, 1.0, 0.02],
+            color: [0.75, 1.0, 0.95],
+        },
+        WelcomePanel {
+            center: [2.8, 1.7, 1.3],
+            u: [0.51899, -0.85479, 0.0],
+            v: [0.0, 0.0, 1.0],
+            w: [-0.85479, -0.51899, 0.0],
+            half: [0.25, 1.0, 0.02],
+            color: [1.0, 0.86, 0.72],
+        },
+    ]
+}
+
+fn popcount(mut word: u32) -> usize {
+    let mut n = 0usize;
+    while word != 0 {
+        n += (word & 1) as usize;
+        word >>= 1;
+    }
+    n
+}
+
+pub fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+pub fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+pub fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+pub fn normalize(a: [f64; 3]) -> [f64; 3] {
+    let l = dot(a, a).sqrt();
+    if l <= 0.0 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [a[0] / l, a[1] / l, a[2] / l]
+    }
+}
+
+/// Camera basis (right, up, forward), z-up world.
+pub fn camera_basis() -> ([f64; 3], [f64; 3], [f64; 3]) {
+    let fwd = normalize(sub(CAM_TARGET, CAM_POS));
+    let right = normalize(cross(fwd, [0.0, 0.0, 1.0]));
+    let up = cross(right, fwd);
+    (right, up, fwd)
+}
+
+/// Vertical focal in pixels from the upstream fov.
+pub fn focal_px() -> f64 {
+    (WELCOME_H as f64 / 2.0)
+        / (CAM_FOV_DEG * 0.5 * std::f64::consts::PI / 180.0).tan()
+}
+
+/// Light basis (right, up, forward toward target) for
+/// the shadow perspective map; world z as up hint
+/// (welcome lights aim near-horizontally, no gimbal).
+pub fn light_basis(light: &WelcomeLight) -> ([f64; 3], [f64; 3], [f64; 3]) {
+    let fwd = normalize(sub(light.target, light.pos));
+    let right = normalize(cross(fwd, [0.0, 0.0, 1.0]));
+    let up = cross(right, fwd);
+    (right, up, fwd)
+}
+
+/// EEVEE LightData for one welcome light: Rect area
+/// arm via area_shape, influence = range, tilemap
+/// index = cast order (0/1) or LIGHT_NO_SHADOW.
+pub fn eevee_light_data(index: usize) -> LightData {
+    let light = welcome_lights()[index];
+    let (right, up, fwd) = light_basis(&light);
+    // Blender light -Z is the emission direction, so
+    // the object z axis points away from the target.
+    let z_axis = [-fwd[0], -fwd[1], -fwd[2]];
+    let mut common = LightLocalCommon::zero();
+    common.influence_radius_max = light.range;
+    common.influence_radius_invsqr_surface =
+        1.0 / (light.range * light.range);
+    common.influence_radius_invsqr_volume =
+        common.influence_radius_invsqr_surface;
+    let shape = area_shape(common, light.size, [1.0, 1.0], 1.0);
+    LightData {
+        object_to_world: [
+            [right[0], up[0], z_axis[0], light.pos[0]],
+            [right[1], up[1], z_axis[1], light.pos[1]],
+            [right[2], up[2], z_axis[2], light.pos[2]],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        power_factor: [1.0, 1.0, 1.0, 1.0],
+        shape_power: light.host_power,
+        point_power: light.host_power,
+        resource_id: index as u32,
+        flags: 0,
+        color: light.color,
+        light_type: LightType::Rect,
+        clip_near_bits: ordered_float_bits(SHADOW_NEAR),
+        clip_far_bits: ordered_float_bits(light.range),
+        tilemap_index: if light.cast_shadow {
+            index as i32
+        } else {
+            LIGHT_NO_SHADOW
+        },
+        filter_radius: 0.0,
+        lod_bias: 0.0,
+        lod_min: 0.0,
+        light_set_membership: [0, 0],
+        shape: LightShape::Area(shape),
+    }
+}
+
+/// Conservative screen disc of the influence sphere
+/// under the welcome camera (same construction as
+/// exec_culling::screen_disc, real camera/focal here).
+fn screen_disc(pos: [f64; 3], radius: f64) -> ([f64; 2], f64, f64) {
+    let (right, up, fwd) = camera_basis();
+    let rel = sub(pos, CAM_POS);
+    let depth = dot(rel, fwd).max(0.1);
+    let focal = focal_px();
+    let center = [
+        WELCOME_W as f64 / 2.0 + dot(rel, right) / depth * focal,
+        WELCOME_H as f64 / 2.0 - dot(rel, up) / depth * focal,
+    ];
+    let d = dot(rel, rel).sqrt();
+    if d <= radius {
+        // Influence sphere contains the camera (the env
+        // fill sits behind it): every tile is hit. The
+        // projected centre is meaningless here (depth
+        // clamped, centre off-screen), so centre the
+        // conservative disc on the view instead.
+        return (
+            [WELCOME_W as f64 / 2.0, WELCOME_H as f64 / 2.0],
+            4096.0,
+            -depth,
+        );
+    }
+    let tan_ang = radius / (d * d - radius * radius).sqrt();
+    let ox = (center[0] - WELCOME_W as f64 / 2.0) / focal;
+    let oy = (center[1] - WELCOME_H as f64 / 2.0) / focal;
+    let screen_radius =
+        focal * tan_ang * (1.0 + ox * ox + oy * oy) * 1.1 + 2.0;
+    (center, screen_radius, -depth)
+}
+
+pub fn cull_items() -> Vec<CullItem> {
+    let lights = welcome_lights();
+    let mut out: Vec<CullItem> = Vec::new();
+    let mut i = 0usize;
+    while i < lights.len() {
+        let (center, radius, z_dist) =
+            screen_disc(lights[i].pos, lights[i].range);
+        out.push(CullItem {
+            source_index: i as u32,
+            light_type: LightType::Rect,
+            z_dist,
+            influence_radius: lights[i].range,
+            screen_center: center,
+            screen_radius: radius,
+            // Rect area arm: no spot-pyramid gate in
+            // EEVEE; the PC cone is shading-side.
+            pyramid_visible: true,
+        });
+        i += 1;
+    }
+    out
+}
+
+/// Sorted visible items + planning shared by the CPU
+/// stats and the GPU upload (one source, no drift).
+#[derive(Drop)]
+pub struct WelcomeCullPlan {
+    pub sorted_items: Vec<CullItem>,
+    pub sorted_source: Vec<u32>,
+    pub tile_size: usize,
+    pub tile_x_len: usize,
+    pub tile_y_len: usize,
+    pub tile_word_len: usize,
+    pub zbin_scale: f64,
+    pub zbin_bias: f64,
+}
+
+pub fn cull_plan() -> WelcomeCullPlan {
+    let items = cull_items();
+    let mut visible: Vec<CullItem> = Vec::new();
+    let mut i = 0usize;
+    while i < items.len() {
+        if select_visible(&items[i], -CAM_NEAR, -CAM_FAR) {
+            visible.push(items[i]);
+        }
+        i += 1;
+    }
+    let sorted_source = sort_visible(&visible);
+    let mut sorted_items: Vec<CullItem> = Vec::new();
+    let mut s = 0usize;
+    while s < sorted_source.len() {
+        sorted_items.push(items[sorted_source[s] as usize]);
+        s += 1;
+    }
+    let (tile_size, tile_x_len, tile_y_len, tile_word_len, _) =
+        plan_tiles(3, [WELCOME_W, WELCOME_H]);
+    let mut data = LightCullingData::zero();
+    data.tile_size = tile_size as f64;
+    data.tile_x_len = tile_x_len as u32;
+    data.tile_y_len = tile_y_len as u32;
+    data.tile_word_len = tile_word_len as u32;
+    data.local_lights_len = 3;
+    data.sun_lights_len = 0;
+    data.visible_count = sorted_items.len() as u32;
+    set_view(
+        &mut data,
+        -CAM_NEAR,
+        -CAM_FAR,
+        [WELCOME_W as f64, WELCOME_H as f64],
+        false,
+    );
+    WelcomeCullPlan {
+        sorted_items,
+        sorted_source,
+        tile_size,
+        tile_x_len,
+        tile_y_len,
+        tile_word_len,
+        zbin_scale: data.zbin_scale,
+        zbin_bias: data.zbin_bias,
+    }
+}
+
+/// Ray vs body box: (t_enter, t_exit), slab method.
+pub fn ray_body(origin: [f64; 3], dir: [f64; 3]) -> Option<(f64, f64)> {
+    let mut t0 = 0.0f64;
+    let mut t1 = 1.0e30f64;
+    let mut a = 0usize;
+    while a < 3 {
+        let lo = BODY_CENTER[a] - BODY_HALF[a];
+        let hi = BODY_CENTER[a] + BODY_HALF[a];
+        if dir[a].abs() < 1.0e-12 {
+            if origin[a] < lo || origin[a] > hi {
+                return None;
+            }
+        } else {
+            let mut ta = (lo - origin[a]) / dir[a];
+            let mut tb = (hi - origin[a]) / dir[a];
+            if ta > tb {
+                let tmp = ta;
+                ta = tb;
+                tb = tmp;
+            }
+            if ta > t0 {
+                t0 = ta;
+            }
+            if tb < t1 {
+                t1 = tb;
+            }
+            if t0 > t1 {
+                return None;
+            }
+        }
+        a += 1;
+    }
+    Some((t0, t1))
+}
+
+/// Analytic shadow truth for a receiver point: segment
+/// to the light blocked by the body box (normal offset
+/// applied by caller). This is the CPU reference the
+/// GPU shadow-map class pass is compared against.
+pub fn point_shadowed(point: [f64; 3], light: &WelcomeLight) -> bool {
+    let to_light = sub(light.pos, point);
+    let dist = dot(to_light, to_light).sqrt();
+    if dist <= 0.0 {
+        return false;
+    }
+    let dir = [to_light[0] / dist, to_light[1] / dist, to_light[2] / dist];
+    match ray_body(point, dir) {
+        Some((t_enter, _)) => t_enter > 1.0e-4 && t_enter < dist - 1.0e-4,
+        None => false,
+    }
+}
+
+/// Camera ray for a pixel (pixel centres).
+pub fn camera_ray(px: usize, py: usize) -> [f64; 3] {
+    let (right, up, fwd) = camera_basis();
+    let focal = focal_px();
+    let nx = (px as f64 + 0.5 - WELCOME_W as f64 / 2.0) / focal;
+    let ny = (WELCOME_H as f64 / 2.0 - py as f64 - 0.5) / focal;
+    normalize([
+        fwd[0] + right[0] * nx + up[0] * ny,
+        fwd[1] + right[1] * nx + up[1] * ny,
+        fwd[2] + right[2] * nx + up[2] * ny,
+    ])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WelcomeCpuStats {
+    pub visible: usize,
+    pub tiles: usize,
+    pub tile_size: usize,
+    pub avg_tile_list: f64,
+    pub max_tile_list: usize,
+    pub empty_tiles: usize,
+    pub zbin_nonempty: usize,
+    pub zbin_width_sum: usize,
+    pub zbin_width_max: usize,
+    pub samples: usize,
+    pub leaks: usize,
+    pub avg_candidates: f64,
+    pub floor_px: usize,
+    pub floor_shadow_l_px: usize,
+    pub floor_shadow_r_px: usize,
+    pub floor_shadow_both_px: usize,
+    pub floor_shadow_any_px: usize,
+    pub body_px: usize,
+}
+
+/// CPU welcome execution: select/sort/zbin/tile over
+/// the 3 real lights, iterator candidate/leak check on
+/// analytic scene samples (floor/body hits), and the
+/// analytic floor-shadow class counts over the full
+/// 854x480 frame (GPU class-pass reference).
+pub fn run_welcome_cpu() -> WelcomeCpuStats {
+    let plan = cull_plan();
+    let zbins = build_zbins(&plan.sorted_items, plan.zbin_scale, plan.zbin_bias);
+    let bitmap = build_tile_bitmap(
+        &plan.sorted_items,
+        plan.tile_size as f64,
+        plan.tile_x_len,
+        plan.tile_y_len,
+        plan.tile_word_len,
+    );
+    let tiles = plan.tile_x_len * plan.tile_y_len;
+    let mut tile_total = 0usize;
+    let mut max_tile_list = 0usize;
+    let mut empty_tiles = 0usize;
+    let mut t = 0usize;
+    while t < tiles {
+        let mut count = 0usize;
+        let mut w = 0usize;
+        while w < plan.tile_word_len {
+            count += popcount(bitmap[t * plan.tile_word_len + w]);
+            w += 1;
+        }
+        tile_total += count;
+        if count > max_tile_list {
+            max_tile_list = count;
+        }
+        if count == 0 {
+            empty_tiles += 1;
+        }
+        t += 1;
+    }
+    let mut zbin_nonempty = 0usize;
+    let mut zbin_width_sum = 0usize;
+    let mut zbin_width_max = 0usize;
+    let mut b = 0usize;
+    while b < zbins.len() {
+        let mn = zbin_min(zbins[b]);
+        let mx = zbin_max(zbins[b]);
+        if mn <= mx {
+            zbin_nonempty += 1;
+            let width = (mx - mn + 1) as usize;
+            zbin_width_sum += width;
+            if width > zbin_width_max {
+                zbin_width_max = width;
+            }
+        }
+        b += 1;
+    }
+    // Full-frame analytic classes + iterator samples.
+    let lights = welcome_lights();
+    let mut data = LightCullingData::zero();
+    data.tile_size = plan.tile_size as f64;
+    data.tile_x_len = plan.tile_x_len as u32;
+    data.tile_y_len = plan.tile_y_len as u32;
+    data.tile_word_len = plan.tile_word_len as u32;
+    data.zbin_scale = plan.zbin_scale;
+    data.zbin_bias = plan.zbin_bias;
+    let (_, _, fwd) = camera_basis();
+    let mut floor_px = 0usize;
+    let mut shadow_l = 0usize;
+    let mut shadow_r = 0usize;
+    let mut shadow_both = 0usize;
+    let mut body_px = 0usize;
+    let mut samples = 0usize;
+    let mut leaks = 0usize;
+    let mut cand_total = 0usize;
+    let mut py = 0usize;
+    while py < WELCOME_H {
+        let mut px = 0usize;
+        while px < WELCOME_W {
+            let dir = camera_ray(px, py);
+            let body_t = match ray_body(CAM_POS, dir) {
+                Some((t_enter, _)) if t_enter > 0.0 => Some(t_enter),
+                _ => None,
+            };
+            let floor_t = if dir[2] < -1.0e-9 {
+                let t = -CAM_POS[2] / dir[2];
+                if t > 0.0 {
+                    Some(t)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let hit_body = match (body_t, floor_t) {
+                (Some(bt), Some(ft)) => bt < ft,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            let hit_t = if hit_body { body_t } else { floor_t };
+            if hit_body {
+                body_px += 1;
+            } else if floor_t.is_some() {
+                floor_px += 1;
+                let t = floor_t.unwrap();
+                let point = [
+                    CAM_POS[0] + dir[0] * t,
+                    CAM_POS[1] + dir[1] * t,
+                    0.0,
+                ];
+                let lifted = [point[0], point[1], SHADOW_NORMAL_OFFSET];
+                let sl = point_shadowed(lifted, &lights[0]);
+                let sr = point_shadowed(lifted, &lights[1]);
+                if sl {
+                    shadow_l += 1;
+                }
+                if sr {
+                    shadow_r += 1;
+                }
+                if sl && sr {
+                    shadow_both += 1;
+                }
+            }
+            // Iterator sample every 8 px on a real hit.
+            if px % 8 == 0 && py % 8 == 0 {
+                if let Some(t) = hit_t {
+                    let point = [
+                        CAM_POS[0] + dir[0] * t,
+                        CAM_POS[1] + dir[1] * t,
+                        CAM_POS[2] + dir[2] * t,
+                    ];
+                    let view_z = -dot(sub(point, CAM_POS), fwd);
+                    let (word_offset, mn, mx) = iterator_range(
+                        &data,
+                        &zbins,
+                        [px as f64, py as f64],
+                        view_z,
+                    );
+                    let mut cand = 0usize;
+                    if mn <= mx {
+                        let mut w = 0usize;
+                        while w < plan.tile_word_len {
+                            let word = bitmap[word_offset + w]
+                                & zbin_mask(w as u32, mn, mx);
+                            cand += popcount(word);
+                            w += 1;
+                        }
+                    }
+                    cand_total += cand;
+                    samples += 1;
+                    // Leak: a light whose influence
+                    // sphere contains the point must be
+                    // in the candidate set.
+                    let mut l = 0usize;
+                    while l < plan.sorted_items.len() {
+                        let src = plan.sorted_source[l] as usize;
+                        let rel = sub(point, lights[src].pos);
+                        if dot(rel, rel)
+                            <= lights[src].range * lights[src].range
+                        {
+                            let in_range =
+                                (l as u32) >= mn && (l as u32) <= mx;
+                            let in_tile = bitmap
+                                [word_offset + l / 32]
+                                & (1u32 << ((l % 32) as u32))
+                                != 0;
+                            if !in_range || !in_tile {
+                                leaks += 1;
+                            }
+                        }
+                        l += 1;
+                    }
+                }
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+    WelcomeCpuStats {
+        visible: plan.sorted_items.len(),
+        tiles,
+        tile_size: plan.tile_size,
+        avg_tile_list: tile_total as f64 / tiles as f64,
+        max_tile_list,
+        empty_tiles,
+        zbin_nonempty,
+        zbin_width_sum,
+        zbin_width_max,
+        samples,
+        leaks,
+        avg_candidates: if samples > 0 {
+            cand_total as f64 / samples as f64
+        } else {
+            0.0
+        },
+        floor_px,
+        floor_shadow_l_px: shadow_l,
+        floor_shadow_r_px: shadow_r,
+        floor_shadow_both_px: shadow_both,
+        floor_shadow_any_px: shadow_l + shadow_r - shadow_both,
+        body_px,
+    }
+}

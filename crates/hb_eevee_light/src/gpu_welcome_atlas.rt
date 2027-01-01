@@ -1,0 +1,355 @@
+// Welcome shadow-atlas raster (eevee line 3, scene
+// round): both softbox perspective shadow maps in
+// one 1024x512 atlas (512x512 halves), body-box
+// casters, hardware D32 depth test + MRT linear
+// depth value, caster-fit frustum from
+// gpu_welcome::shadow_uniform_values. Split from
+// gpu_welcome.rt for the 1000-line rule; semantics
+// and residuals in docs/EEVEE_LIGHT_EXEC.md.
+
+use hb_gpu::fog_depth::{
+    buffer_write, create_fog_image, create_framebuffer,
+    create_geometry_render_pass, create_pass_descriptor,
+    create_pass_pipeline, create_pipeline_layout,
+    submit_pass, FogImage, PassSubmit,
+};
+use hb_gpu::fog_device::FogDevice;
+use hb_gpu::geometry::{upload_host_buffer, HostBuffer};
+use hb_gpu::resources::create_shader_module;
+use hb_gpu::sys::*;
+
+use crate::gpu_pass::{
+    buffer_info, f32_bytes, from_geometry, from_probe,
+    uniform_buffer, GpuError,
+};
+use crate::gpu_welcome::shadow_uniform_values;
+use crate::welcome::{BODY_CENTER, BODY_HALF, SHADOW_RES};
+
+/// Body-box caster vertices for both lights
+/// (pos + aCol.x = light index), 12 tris x 2.
+fn caster_vertex_bytes() -> (Vec<u8>, u32) {
+    let lo = [
+        BODY_CENTER[0] - BODY_HALF[0],
+        BODY_CENTER[1] - BODY_HALF[1],
+        BODY_CENTER[2] - BODY_HALF[2],
+    ];
+    let hi = [
+        BODY_CENTER[0] + BODY_HALF[0],
+        BODY_CENTER[1] + BODY_HALF[1],
+        BODY_CENTER[2] + BODY_HALF[2],
+    ];
+    // 8 corners, index bits = (x hi, y hi, z hi).
+    let mut corner = [[0.0f64; 3]; 8];
+    let mut i = 0usize;
+    while i < 8 {
+        corner[i] = [
+            if i & 1 != 0 { hi[0] } else { lo[0] },
+            if i & 2 != 0 { hi[1] } else { lo[1] },
+            if i & 4 != 0 { hi[2] } else { lo[2] },
+        ];
+        i += 1;
+    }
+    let faces: [[usize; 4]; 6] = [
+        [0, 1, 3, 2],
+        [4, 6, 7, 5],
+        [0, 4, 5, 1],
+        [2, 3, 7, 6],
+        [0, 2, 6, 4],
+        [1, 5, 7, 3],
+    ];
+    let mut values: Vec<f32> = Vec::new();
+    let mut light = 0usize;
+    while light < 2 {
+        let mut f = 0usize;
+        while f < 6 {
+            let quad = faces[f];
+            let tris = [
+                [quad[0], quad[1], quad[2]],
+                [quad[0], quad[2], quad[3]],
+            ];
+            let mut t = 0usize;
+            while t < 2 {
+                let mut k = 0usize;
+                while k < 3 {
+                    let c = corner[tris[t][k]];
+                    values.push(c[0] as f32);
+                    values.push(c[1] as f32);
+                    values.push(c[2] as f32);
+                    values.push(light as f32);
+                    values.push(0.0);
+                    values.push(0.0);
+                    k += 1;
+                }
+                t += 1;
+            }
+            f += 1;
+        }
+        light += 1;
+    }
+    (f32_bytes(&values), 72)
+}
+
+#[derive(Drop)]
+pub struct AtlasImages {
+    pub dummy: FogImage,
+    pub depth_value: FogImage,
+    pub depth_test: FogImage,
+}
+
+impl AtlasImages {
+    pub unsafe fn destroy(&self, device: VkHandle) {
+        self.depth_test.destroy(device);
+        self.depth_value.destroy(device);
+        self.dummy.destroy(device);
+    }
+}
+
+pub unsafe fn create_atlas_images(
+    dev: &FogDevice,
+) -> Result<AtlasImages, GpuError> {
+    let w = (SHADOW_RES * 2) as u32;
+    let h = SHADOW_RES as u32;
+    let dummy = match create_fog_image(
+        dev.device, &dev.type_flags, VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT, VK_IMAGE_ASPECT_COLOR,
+        w, h, "welcome shadow dummy",
+    ) {
+        Ok(i) => i,
+        Err(e) => return Err(from_probe(e)),
+    };
+    let depth_value = match create_fog_image(
+        dev.device, &dev.type_flags, VK_FORMAT_R32_SFLOAT,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT | VK_IMAGE_USAGE_SAMPLED,
+        VK_IMAGE_ASPECT_COLOR, w, h, "welcome shadow atlas",
+    ) {
+        Ok(i) => i,
+        Err(e) => {
+            dummy.destroy(dev.device);
+            return Err(from_probe(e));
+        }
+    };
+    let depth_test = match create_fog_image(
+        dev.device, &dev.type_flags, VK_FORMAT_D32_SFLOAT,
+        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT,
+        VK_IMAGE_ASPECT_DEPTH, w, h, "welcome shadow depth",
+    ) {
+        Ok(i) => i,
+        Err(e) => {
+            depth_value.destroy(dev.device);
+            dummy.destroy(dev.device);
+            return Err(from_probe(e));
+        }
+    };
+    Ok(AtlasImages { dummy, depth_value, depth_test })
+}
+
+/// Rasterize both lights' casters into the atlas in
+/// one draw (geometry render pass, MRT depth value).
+pub unsafe fn rasterize_atlas(
+    dev: &FogDevice,
+    images: &AtlasImages,
+    vertex_words: &[u32],
+    fragment_words: &[u32],
+) -> Result<(), GpuError> {
+    let uniform = uniform_buffer(
+        dev, &shadow_uniform_values(), "welcome shadow uniform",
+    )?;
+    let outcome = rasterize_atlas_inner(dev, images, vertex_words, fragment_words, &uniform);
+    uniform.destroy(dev.device);
+    outcome
+}
+
+unsafe fn rasterize_atlas_inner(
+    dev: &FogDevice,
+    images: &AtlasImages,
+    vertex_words: &[u32],
+    fragment_words: &[u32],
+    uniform: &HostBuffer,
+) -> Result<(), GpuError> {
+    let info = buffer_info(uniform);
+    let bindings = [(0u32, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                     VK_SHADER_STAGE_VERTEX)];
+    let writes = [buffer_write(0, &info)];
+    let desc = match create_pass_descriptor(
+        dev.device, &bindings, &writes, 0,
+    ) {
+        Ok(d) => d,
+        Err(e) => return Err(from_probe(e)),
+    };
+    let outcome = rasterize_with_desc(dev, images, vertex_words, fragment_words, &desc);
+    desc.destroy(dev.device);
+    outcome
+}
+
+unsafe fn rasterize_with_desc(
+    dev: &FogDevice,
+    images: &AtlasImages,
+    vertex_words: &[u32],
+    fragment_words: &[u32],
+    desc: &hb_gpu::fog_depth::PassDescriptor,
+) -> Result<(), GpuError> {
+    let layout = match create_pipeline_layout(dev.device, desc.layout) {
+        Ok(l) => l,
+        Err(e) => return Err(from_probe(e)),
+    };
+    let outcome = rasterize_with_layout(
+        dev, images, vertex_words, fragment_words, desc, layout,
+    );
+    vkDestroyPipelineLayout(dev.device, layout, std::ptr::null());
+    outcome
+}
+
+unsafe fn rasterize_with_layout(
+    dev: &FogDevice,
+    images: &AtlasImages,
+    vertex_words: &[u32],
+    fragment_words: &[u32],
+    desc: &hb_gpu::fog_depth::PassDescriptor,
+    layout: VkHandle,
+) -> Result<(), GpuError> {
+    let vertex_module = match create_shader_module(
+        dev.device, vertex_words,
+        "vkCreateShaderModule(welcome shadow vs)",
+    ) {
+        Ok(m) => m,
+        Err(e) => return Err(from_probe(e)),
+    };
+    let fragment_module = match create_shader_module(
+        dev.device, fragment_words,
+        "vkCreateShaderModule(welcome shadow fs)",
+    ) {
+        Ok(m) => m,
+        Err(e) => {
+            vkDestroyShaderModule(
+                dev.device, vertex_module, std::ptr::null());
+            return Err(from_probe(e));
+        }
+    };
+    let outcome = rasterize_with_modules(
+        dev, images, desc, layout, vertex_module, fragment_module,
+    );
+    vkDestroyShaderModule(dev.device, fragment_module, std::ptr::null());
+    vkDestroyShaderModule(dev.device, vertex_module, std::ptr::null());
+    outcome
+}
+
+unsafe fn rasterize_with_modules(
+    dev: &FogDevice,
+    images: &AtlasImages,
+    desc: &hb_gpu::fog_depth::PassDescriptor,
+    layout: VkHandle,
+    vertex_module: VkHandle,
+    fragment_module: VkHandle,
+) -> Result<(), GpuError> {
+    let render_pass = match create_geometry_render_pass(dev.device) {
+        Ok(r) => r,
+        Err(e) => return Err(from_probe(e)),
+    };
+    let outcome = rasterize_with_pass(
+        dev, images, desc, layout, vertex_module,
+        fragment_module, render_pass,
+    );
+    vkDestroyRenderPass(dev.device, render_pass, std::ptr::null());
+    outcome
+}
+
+unsafe fn rasterize_with_pass(
+    dev: &FogDevice,
+    images: &AtlasImages,
+    desc: &hb_gpu::fog_depth::PassDescriptor,
+    layout: VkHandle,
+    vertex_module: VkHandle,
+    fragment_module: VkHandle,
+    render_pass: VkHandle,
+) -> Result<(), GpuError> {
+    let w = (SHADOW_RES * 2) as u32;
+    let h = SHADOW_RES as u32;
+    let views = [
+        images.dummy.view,
+        images.depth_value.view,
+        images.depth_test.view,
+    ];
+    let framebuffer = match create_framebuffer(
+        dev.device, render_pass, &views, w, h,
+    ) {
+        Ok(f) => f,
+        Err(e) => return Err(from_probe(e)),
+    };
+    let outcome = rasterize_with_fb(
+        dev, desc, layout, vertex_module, fragment_module,
+        render_pass, framebuffer, w, h,
+    );
+    vkDestroyFramebuffer(dev.device, framebuffer, std::ptr::null());
+    outcome
+}
+
+unsafe fn rasterize_with_fb(
+    dev: &FogDevice,
+    desc: &hb_gpu::fog_depth::PassDescriptor,
+    layout: VkHandle,
+    vertex_module: VkHandle,
+    fragment_module: VkHandle,
+    render_pass: VkHandle,
+    framebuffer: VkHandle,
+    w: u32,
+    h: u32,
+) -> Result<(), GpuError> {
+    let pipeline = match create_pass_pipeline(
+        dev.device, vertex_module, fragment_module, layout,
+        render_pass, w, h, 2, true, true,
+    ) {
+        Ok(p) => p,
+        Err(e) => return Err(from_probe(e)),
+    };
+    let outcome = submit_casters(
+        dev, desc, layout, render_pass, framebuffer, pipeline, w, h,
+    );
+    vkDestroyPipeline(dev.device, pipeline, std::ptr::null());
+    outcome
+}
+
+unsafe fn submit_casters(
+    dev: &FogDevice,
+    desc: &hb_gpu::fog_depth::PassDescriptor,
+    layout: VkHandle,
+    render_pass: VkHandle,
+    framebuffer: VkHandle,
+    pipeline: VkHandle,
+    w: u32,
+    h: u32,
+) -> Result<(), GpuError> {
+    let (bytes, vertex_count) = caster_vertex_bytes();
+    let vertices = match upload_host_buffer(
+        dev.device, &dev.type_flags, VK_BUFFER_USAGE_VERTEX_BUFFER,
+        &bytes, "welcome shadow casters",
+    ) {
+        Ok(b) => b,
+        Err(e) => return Err(from_geometry(e)),
+    };
+    let clear = [
+        1.0f32, 0.0, 1.0, 1.0,
+        1.0, 0.0, 0.0, 0.0,
+        1.0, 0.0, 0.0, 0.0,
+    ];
+    let submit = PassSubmit {
+        render_pass,
+        framebuffer,
+        pipeline,
+        layout,
+        set: desc.set,
+        vertex_buffer: vertices.buffer,
+        vertex_count,
+        clear,
+        clear_count: 3,
+        copy_image: 0,
+    };
+    let outcome = submit_pass(
+        dev.device, dev.queue, dev.family, &submit, w, h, 0, 0,
+    );
+    vertices.destroy(dev.device);
+    match outcome {
+        Ok(_) => Ok(()),
+        Err(e) => Err(from_probe(e)),
+    }
+}
+

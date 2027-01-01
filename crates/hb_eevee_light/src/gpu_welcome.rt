@@ -1,0 +1,718 @@
+// GPU welcome scene execution (eevee line 3, scene
+// round): the welcome lights from welcome.rt run the
+// full light/shadow chain on SwiftShader --
+//   1. tiled + Z-bin culling construction (tile
+//      bitmap / zbin / tile counts / zbin widths, the
+//      gpu_culling shaders over the 3 real lights),
+//   2. shadow atlas raster (both softbox perspective
+//      maps, PC outer cone, body-box casters, hardware
+//      depth test, MRT linear-depth value),
+//   3. welcome lit frame 854x480 (analytic geometry,
+//      per-fragment tile-bitmap ∩ zbin iterator gating
+//      of the 3 lights, PC cone + inverse-square,
+//      3x3 PCF atlas sampling) + shadow-class pass.
+// Readback stats compare against the CPU reference in
+// welcome.rt (culling exact, floor shadow classes in
+// a stated band: shadow-map resolution/bias/PCF vs
+// analytic segment truth). bob traced welcome is the
+// bright/dark-zone comparison in probe.ml; this frame
+// is not acceptance and never enters preview/.
+// Compute dispatch stays loud blocked (gpu_shaders.rt
+// header): culling phases are fragment work items.
+
+use hb_gpu::fog_depth::{
+    buffer_write, create_nearest_sampler, image_write,
+    DescriptorImageInfo, FogImage,
+};
+use hb_gpu::fog_device::FogDevice;
+use hb_gpu::geometry::HostBuffer;
+use hb_gpu::sys::*;
+
+use crate::culling::TILE_MARGIN;
+use crate::gpu_pass::{
+    barrier_to_sampled, buffer_info, bytes_f32, from_probe,
+    run_fullscreen_pass, uniform_buffer,
+    upload_data_texture, GpuError,
+};
+use crate::gpu_welcome_atlas::{
+    create_atlas_images, rasterize_atlas, AtlasImages,
+};
+use crate::gpu_shaders::{
+    lower_fragment, lower_vertex, FULLSCREEN_VERTEX_GLSL,
+    SHADOW_FRAGMENT_GLSL, SHADOW_VIZ_FRAGMENT_GLSL,
+    TILE_BITMAP_FRAGMENT_GLSL, TILE_COUNT_FRAGMENT_GLSL,
+    ZBIN_FRAGMENT_GLSL, ZBIN_WIDTH_FRAGMENT_GLSL,
+};
+use crate::gpu_welcome_shaders::{
+    WELCOME_FRAME_FRAGMENT_GLSL, WELCOME_SHADOW_VERTEX_GLSL,
+};
+use crate::welcome::{
+    camera_basis, cull_plan, focal_px, light_basis,
+    normalize, sub, welcome_lights, welcome_panels,
+    WelcomeCullPlan, BODY_CENTER, CAM_POS,
+    SHADOW_DEPTH_BIAS, SHADOW_NEAR, SHADOW_NORMAL_OFFSET,
+    SHADOW_RES, WELCOME_H, WELCOME_W,
+};
+
+/// Named calibration: host area power -> frame
+/// exposure (1-exp(-c*k) tonemap) and env ambient.
+/// Chosen so the eevee frame's mean luminance sits in
+/// the bob traced welcome neighbourhood for zone
+/// comparison; NOT a similarity/acceptance tuning,
+/// bob traced remains sole acceptance.
+pub const WELCOME_EXPOSURE: f64 = 0.85;
+pub const WELCOME_AMBIENT: f64 = 0.03;
+
+#[derive(Drop)]
+pub struct GpuWelcomeResult {
+    pub visible: usize,
+    pub tiles: usize,
+    pub avg_tile_list: f64,
+    pub max_tile_list: usize,
+    pub empty_tiles: usize,
+    pub zbin_nonempty: usize,
+    pub zbin_width_sum: usize,
+    pub zbin_width_max: usize,
+    pub shadow_filled_l: usize,
+    pub shadow_filled_r: usize,
+    pub frame_mean_lum: f64,
+    pub frame_bright_frac: f64,
+    pub frame_dark_frac: f64,
+    pub frame_avg_candidates: f64,
+    pub floor_px: usize,
+    pub floor_shadow_l_px: usize,
+    pub floor_shadow_r_px: usize,
+    pub floor_shadow_both_px: usize,
+    pub floor_shadow_any_px: usize,
+    pub frame_rgba: Vec<u8>,
+    pub class_rgba: Vec<u8>,
+    pub atlas_viz_rgba: Vec<u8>,
+}
+
+#[derive(Drop)]
+struct Words {
+    fullscreen: Vec<u32>,
+    tile_bitmap: Vec<u32>,
+    zbin: Vec<u32>,
+    tile_count: Vec<u32>,
+    zbin_width: Vec<u32>,
+    shadow_vertex: Vec<u32>,
+    shadow_fragment: Vec<u32>,
+    shadow_viz: Vec<u32>,
+    frame: Vec<u32>,
+}
+
+fn lower_all() -> Result<Words, GpuError> {
+    let map = |r: Result<Vec<u32>, String>| match r {
+        Ok(w) => Ok(w),
+        Err(m) => Err(GpuError::Err(m)),
+    };
+    Ok(Words {
+        fullscreen: map(lower_vertex(
+            FULLSCREEN_VERTEX_GLSL, "fullscreen vertex"))?,
+        tile_bitmap: map(lower_fragment(
+            TILE_BITMAP_FRAGMENT_GLSL, "tile bitmap"))?,
+        zbin: map(lower_fragment(
+            ZBIN_FRAGMENT_GLSL, "zbin build"))?,
+        tile_count: map(lower_fragment(
+            TILE_COUNT_FRAGMENT_GLSL, "tile count"))?,
+        zbin_width: map(lower_fragment(
+            ZBIN_WIDTH_FRAGMENT_GLSL, "zbin width"))?,
+        shadow_vertex: map(lower_vertex(
+            WELCOME_SHADOW_VERTEX_GLSL, "welcome shadow vertex"))?,
+        shadow_fragment: map(lower_fragment(
+            SHADOW_FRAGMENT_GLSL, "shadow fragment"))?,
+        shadow_viz: map(lower_fragment(
+            SHADOW_VIZ_FRAGMENT_GLSL, "shadow viz"))?,
+        frame: map(lower_fragment(
+            WELCOME_FRAME_FRAGMENT_GLSL, "welcome frame"))?,
+    })
+}
+
+fn expect_bytes(
+    bytes: Option<Vec<u8>>,
+    what: &str,
+) -> Result<Vec<u8>, GpuError> {
+    match bytes {
+        Some(b) => Ok(b),
+        None => Err(GpuError::Err(format!(
+            "{} readback missing", what
+        ))),
+    }
+}
+
+fn stats_of(values: &[f32]) -> (usize, usize, usize) {
+    let mut total = 0usize;
+    let mut max = 0usize;
+    let mut nonzero = 0usize;
+    let mut i = 0usize;
+    while i < values.len() {
+        let v = values[i].round() as usize;
+        total += v;
+        if v > max {
+            max = v;
+        }
+        if v > 0 {
+            nonzero += 1;
+        }
+        i += 1;
+    }
+    (total, max, nonzero)
+}
+
+/// Shadow uniform vec4s for both lights (shared by
+/// the caster vertex shader and the frame fragment;
+/// declaration order in both shaders matches).
+pub fn shadow_uniform_values() -> Vec<f32> {
+    let lights = welcome_lights();
+    let mut out: Vec<f32> = Vec::new();
+    let mut i = 0usize;
+    while i < 2 {
+        let light = lights[i];
+        let (right, up, fwd) = light_basis(&light);
+        // EEVEE tilemap-style fit: the shadow frustum
+        // fits the caster bounding sphere (+15% margin)
+        // instead of the full PC 60deg outer cone
+        // (cone falloff stays shading-side); the body
+        // shadow lies inside this frustum by
+        // construction, outside samples return lit.
+        let to_body = sub(BODY_CENTER, light.pos);
+        let dist = (to_body[0] * to_body[0]
+            + to_body[1] * to_body[1]
+            + to_body[2] * to_body[2])
+            .sqrt();
+        let sin_fit = (0.8660254 / dist).min(0.99);
+        let tan_outer = sin_fit / (1.0 - sin_fit * sin_fit).sqrt()
+            * 1.15;
+        let offset = if i == 0 { 0.0 } else { 0.5 };
+        let rows: [[f64; 4]; 4] = [
+            [light.pos[0], light.pos[1], light.pos[2], offset],
+            [right[0], right[1], right[2], tan_outer],
+            [up[0], up[1], up[2], SHADOW_NEAR],
+            [fwd[0], fwd[1], fwd[2], light.range],
+        ];
+        let mut r = 0usize;
+        while r < 4 {
+            let mut c = 0usize;
+            while c < 4 {
+                out.push(rows[r][c] as f32);
+                c += 1;
+            }
+            r += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Frame uniform packing, declaration order of
+/// WELCOME_FRAME_FRAGMENT_GLSL (37 vec4).
+fn frame_uniform_values(
+    plan: &WelcomeCullPlan,
+    mode: f64,
+) -> Vec<f32> {
+    let (right, up, fwd) = camera_basis();
+    let lights = welcome_lights();
+    let panels = welcome_panels();
+    let mut v: Vec<f32> = Vec::new();
+    let mut push4 = |v: &mut Vec<f32>, a: [f64; 4]| {
+        v.push(a[0] as f32);
+        v.push(a[1] as f32);
+        v.push(a[2] as f32);
+        v.push(a[3] as f32);
+    };
+    push4(&mut v, [CAM_POS[0], CAM_POS[1], CAM_POS[2], focal_px()]);
+    push4(&mut v, [right[0], right[1], right[2], 0.0]);
+    push4(&mut v, [up[0], up[1], up[2], 0.0]);
+    push4(&mut v, [fwd[0], fwd[1], fwd[2], 0.0]);
+    let mut i = 0usize;
+    while i < 3 {
+        let light = lights[i];
+        let dir = normalize(sub(light.target, light.pos));
+        let cos_inner = if light.inner_cone_deg > 0.0 {
+            (light.inner_cone_deg * std::f64::consts::PI / 180.0).cos()
+        } else {
+            -2.0
+        };
+        let cos_outer = if light.outer_cone_deg > 0.0 {
+            (light.outer_cone_deg * std::f64::consts::PI / 180.0).cos()
+        } else {
+            -2.0
+        };
+        push4(&mut v, [
+            light.pos[0], light.pos[1], light.pos[2],
+            light.host_power,
+        ]);
+        push4(&mut v, [
+            light.color[0], light.color[1], light.color[2],
+            light.range,
+        ]);
+        push4(&mut v, [dir[0], dir[1], dir[2], cos_inner]);
+        push4(&mut v, [
+            cos_outer,
+            if light.cast_shadow { 1.0 } else { 0.0 },
+            light.pc_intensity,
+            light.size[0] * light.size[1],
+        ]);
+        i += 1;
+    }
+    let shadow = shadow_uniform_values();
+    let mut s = 0usize;
+    while s < shadow.len() {
+        v.push(shadow[s]);
+        s += 1;
+    }
+    push4(&mut v, [
+        plan.tile_size as f64,
+        plan.tile_x_len as f64,
+        plan.zbin_scale,
+        plan.zbin_bias,
+    ]);
+    push4(&mut v, [
+        plan.sorted_source[0] as f64,
+        plan.sorted_source[1] as f64,
+        plan.sorted_source[2] as f64,
+        mode,
+    ]);
+    push4(&mut v, [
+        WELCOME_EXPOSURE,
+        SHADOW_DEPTH_BIAS,
+        SHADOW_NORMAL_OFFSET,
+        WELCOME_AMBIENT,
+    ]);
+    let mut p = 0usize;
+    while p < 2 {
+        let panel = panels[p];
+        push4(&mut v, [
+            panel.center[0], panel.center[1], panel.center[2],
+            3.0,
+        ]);
+        push4(&mut v, [panel.u[0], panel.u[1], panel.u[2], 0.0]);
+        push4(&mut v, [panel.v[0], panel.v[1], panel.v[2], 0.0]);
+        push4(&mut v, [panel.w[0], panel.w[1], panel.w[2], 0.0]);
+        push4(&mut v, [
+            panel.half[0], panel.half[1], panel.half[2], 0.0,
+        ]);
+        p += 1;
+    }
+    v
+}
+
+/// One fullscreen pass helper with the common
+/// uniform+sampler binding shape used below.
+unsafe fn run_pass(
+    dev: &FogDevice,
+    sampler: VkHandle,
+    words: &Words,
+    fragment: &[u32],
+    uniform: &HostBuffer,
+    sampled: &[&FogImage],
+    width: u32,
+    height: u32,
+    format: u32,
+    readback: bool,
+    what: &str,
+) -> Result<(FogImage, Option<Vec<u8>>), GpuError> {
+    let info = buffer_info(uniform);
+    let mut bindings: Vec<(u32, u32, u32)> = Vec::new();
+    bindings.push((
+        0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        VK_SHADER_STAGE_FRAGMENT,
+    ));
+    let mut infos: Vec<DescriptorImageInfo> = Vec::new();
+    let mut i = 0usize;
+    while i < sampled.len() {
+        bindings.push((
+            (i + 1) as u32,
+            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            VK_SHADER_STAGE_FRAGMENT,
+        ));
+        infos.push(DescriptorImageInfo {
+            sampler,
+            image_view: sampled[i].view,
+            image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        });
+        i += 1;
+    }
+    let mut writes: Vec<hb_gpu::geometry::WriteDescriptorSet> =
+        Vec::new();
+    writes.push(buffer_write(0, &info));
+    let mut j = 0usize;
+    while j < infos.len() {
+        writes.push(image_write((j + 1) as u32, &infos[j]));
+        j += 1;
+    }
+    run_fullscreen_pass(
+        dev, sampler, &words.fullscreen, fragment,
+        &bindings, &writes, width, height, format,
+        [0.0, 0.0, 0.0, 1.0], readback, what,
+    )
+}
+
+pub unsafe fn run_gpu_welcome(
+    dev: &FogDevice,
+) -> Result<GpuWelcomeResult, GpuError> {
+    let words = lower_all()?;
+    let plan = cull_plan();
+    let sampler = match create_nearest_sampler(dev.device) {
+        Ok(s) => s,
+        Err(e) => return Err(from_probe(e)),
+    };
+    let outcome = run_inner(dev, sampler, &words, &plan);
+    vkDestroySampler(dev.device, sampler, std::ptr::null());
+    outcome
+}
+
+unsafe fn run_inner(
+    dev: &FogDevice,
+    sampler: VkHandle,
+    words: &Words,
+    plan: &WelcomeCullPlan,
+) -> Result<GpuWelcomeResult, GpuError> {
+    // Light data texture [3 x 5 rows] for culling.
+    let visible = plan.sorted_items.len();
+    let mut values: Vec<f32> = Vec::new();
+    let mut row = 0usize;
+    while row < 5 {
+        let mut i = 0usize;
+        while i < visible {
+            let item = plan.sorted_items[i];
+            let value = if row == 0 {
+                item.screen_center[0]
+            } else if row == 1 {
+                item.screen_center[1]
+            } else if row == 2 {
+                item.screen_radius
+            } else if row == 3 {
+                item.z_dist
+            } else {
+                item.influence_radius
+            };
+            values.push(value as f32);
+            i += 1;
+        }
+        row += 1;
+    }
+    let lights = upload_data_texture(
+        dev, &values, visible as u32, 5, "welcome culling lights",
+    )?;
+    let outcome = run_with_lights(dev, sampler, words, plan, &lights);
+    lights.destroy(dev.device);
+    outcome
+}
+
+unsafe fn run_with_lights(
+    dev: &FogDevice,
+    sampler: VkHandle,
+    words: &Words,
+    plan: &WelcomeCullPlan,
+    lights: &FogImage,
+) -> Result<GpuWelcomeResult, GpuError> {
+    let visible = plan.sorted_items.len();
+    let tiles = plan.tile_x_len * plan.tile_y_len;
+    let tile_uniform = uniform_buffer(
+        dev,
+        &[
+            plan.tile_size as f32,
+            plan.tile_x_len as f32,
+            (TILE_MARGIN * plan.tile_size as f64) as f32,
+            visible as f32,
+        ],
+        "welcome tile uniform",
+    )?;
+    let bitmap_outcome = run_pass(
+        dev, sampler, words, &words.tile_bitmap, &tile_uniform,
+        &[lights], visible as u32, tiles as u32,
+        VK_FORMAT_R32_SFLOAT, false, "welcome tile bitmap",
+    );
+    let (bitmap, _) = match bitmap_outcome {
+        Ok(pair) => pair,
+        Err(e) => {
+            tile_uniform.destroy(dev.device);
+            return Err(e);
+        }
+    };
+    let zbin_uniform = match uniform_buffer(
+        dev,
+        &[
+            plan.zbin_scale as f32,
+            plan.zbin_bias as f32,
+            4096.0,
+            visible as f32,
+        ],
+        "welcome zbin uniform",
+    ) {
+        Ok(u) => u,
+        Err(e) => {
+            bitmap.destroy(dev.device);
+            tile_uniform.destroy(dev.device);
+            return Err(e);
+        }
+    };
+    let zbins_outcome = run_pass(
+        dev, sampler, words, &words.zbin, &zbin_uniform,
+        &[lights], 4096, 1, VK_FORMAT_R32_SFLOAT, false,
+        "welcome zbin build",
+    );
+    zbin_uniform.destroy(dev.device);
+    let (zbins, _) = match zbins_outcome {
+        Ok(pair) => pair,
+        Err(e) => {
+            bitmap.destroy(dev.device);
+            tile_uniform.destroy(dev.device);
+            return Err(e);
+        }
+    };
+    let barrier = barrier_to_sampled(dev, &[bitmap.image, zbins.image]);
+    if let Err(e) = barrier {
+        zbins.destroy(dev.device);
+        bitmap.destroy(dev.device);
+        tile_uniform.destroy(dev.device);
+        return Err(e);
+    }
+    let outcome = run_after_culling(
+        dev, sampler, words, plan, &bitmap, &zbins, &tile_uniform,
+    );
+    zbins.destroy(dev.device);
+    bitmap.destroy(dev.device);
+    tile_uniform.destroy(dev.device);
+    outcome
+}
+
+unsafe fn run_after_culling(
+    dev: &FogDevice,
+    sampler: VkHandle,
+    words: &Words,
+    plan: &WelcomeCullPlan,
+    bitmap: &FogImage,
+    zbins: &FogImage,
+    tile_uniform: &HostBuffer,
+) -> Result<GpuWelcomeResult, GpuError> {
+    let tiles = plan.tile_x_len * plan.tile_y_len;
+    // Per-tile list lengths + zbin widths readback.
+    let (tile_image, tile_bytes) = run_pass(
+        dev, sampler, words, &words.tile_count, tile_uniform,
+        &[bitmap], plan.tile_x_len as u32, plan.tile_y_len as u32,
+        VK_FORMAT_R32_SFLOAT, true, "welcome tile counts",
+    )?;
+    tile_image.destroy(dev.device);
+    let tile_values = bytes_f32(&expect_bytes(tile_bytes, "tile counts")?);
+    let (tile_total, tile_max, tile_nonzero) = stats_of(&tile_values);
+    let (width_image, width_bytes) = run_pass(
+        dev, sampler, words, &words.zbin_width, tile_uniform,
+        &[zbins], 4096, 1, VK_FORMAT_R32_SFLOAT, true,
+        "welcome zbin widths",
+    )?;
+    width_image.destroy(dev.device);
+    let width_values =
+        bytes_f32(&expect_bytes(width_bytes, "zbin widths")?);
+    let (width_sum, width_max, zbin_nonempty) = stats_of(&width_values);
+    // Shadow atlas.
+    let atlas = create_atlas_images(dev)?;
+    let outcome = run_with_atlas(
+        dev, sampler, words, plan, bitmap, zbins, &atlas,
+        tiles, tile_total, tile_max, tile_nonzero,
+        width_sum, width_max, zbin_nonempty,
+    );
+    atlas.destroy(dev.device);
+    outcome
+}
+
+unsafe fn run_with_atlas(
+    dev: &FogDevice,
+    sampler: VkHandle,
+    words: &Words,
+    plan: &WelcomeCullPlan,
+    bitmap: &FogImage,
+    zbins: &FogImage,
+    atlas: &AtlasImages,
+    tiles: usize,
+    tile_total: usize,
+    tile_max: usize,
+    tile_nonzero: usize,
+    width_sum: usize,
+    width_max: usize,
+    zbin_nonempty: usize,
+) -> Result<GpuWelcomeResult, GpuError> {
+    rasterize_atlas(dev, atlas, &words.shadow_vertex, &words.shadow_fragment)?;
+    barrier_to_sampled(dev, &[atlas.depth_value.image])?;
+    // Atlas viz readback (filled texels per half).
+    let viz_uniform = uniform_buffer(
+        dev, &[0.0f32, 0.0, 0.0, 0.0], "welcome viz uniform",
+    )?;
+    // Viz shader declares sampler at binding 0; the
+    // common pass shape puts uniform at 0 + sampler
+    // at 1, so run it through a dedicated binding set.
+    let viz_outcome = run_viz(dev, sampler, words, atlas);
+    viz_uniform.destroy(dev.device);
+    let viz_rgba = viz_outcome?;
+    let mut filled_l = 0usize;
+    let mut filled_r = 0usize;
+    let atlas_w = SHADOW_RES * 2;
+    let mut i = 0usize;
+    while i < atlas_w * SHADOW_RES {
+        if viz_rgba[i * 4] > 100 {
+            if i % atlas_w < SHADOW_RES {
+                filled_l += 1;
+            } else {
+                filled_r += 1;
+            }
+        }
+        i += 1;
+    }
+    // Lit frame + class pass.
+    let frame_rgba = run_frame_pass(
+        dev, sampler, words, plan, bitmap, zbins, atlas, 0.0,
+    )?;
+    let class_rgba = run_frame_pass(
+        dev, sampler, words, plan, bitmap, zbins, atlas, 1.0,
+    )?;
+    Ok(summarize(
+        plan, tiles, tile_total, tile_max, tile_nonzero,
+        width_sum, width_max, zbin_nonempty,
+        filled_l, filled_r, frame_rgba, class_rgba, viz_rgba,
+    ))
+}
+
+unsafe fn run_viz(
+    dev: &FogDevice,
+    sampler: VkHandle,
+    words: &Words,
+    atlas: &AtlasImages,
+) -> Result<Vec<u8>, GpuError> {
+    let info = DescriptorImageInfo {
+        sampler,
+        image_view: atlas.depth_value.view,
+        image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
+    let bindings = [(0u32, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                     VK_SHADER_STAGE_FRAGMENT)];
+    let writes = [image_write(0, &info)];
+    let (image, bytes) = run_fullscreen_pass(
+        dev, sampler, &words.fullscreen, &words.shadow_viz,
+        &bindings, &writes, (SHADOW_RES * 2) as u32,
+        SHADOW_RES as u32, VK_FORMAT_R8G8B8A8_UNORM,
+        [0.0, 0.0, 0.0, 1.0], true, "welcome shadow viz",
+    )?;
+    image.destroy(dev.device);
+    expect_bytes(bytes, "welcome shadow viz")
+}
+
+unsafe fn run_frame_pass(
+    dev: &FogDevice,
+    sampler: VkHandle,
+    words: &Words,
+    plan: &WelcomeCullPlan,
+    bitmap: &FogImage,
+    zbins: &FogImage,
+    atlas: &AtlasImages,
+    mode: f64,
+) -> Result<Vec<u8>, GpuError> {
+    let uniform = uniform_buffer(
+        dev, &frame_uniform_values(plan, mode),
+        "welcome frame uniform",
+    )?;
+    let outcome = run_pass(
+        dev, sampler, words, &words.frame, &uniform,
+        &[bitmap, zbins, &atlas.depth_value],
+        WELCOME_W as u32, WELCOME_H as u32,
+        VK_FORMAT_R8G8B8A8_UNORM, true, "welcome frame",
+    );
+    uniform.destroy(dev.device);
+    let (image, bytes) = outcome?;
+    image.destroy(dev.device);
+    expect_bytes(bytes, "welcome frame")
+}
+
+fn summarize(
+    plan: &WelcomeCullPlan,
+    tiles: usize,
+    tile_total: usize,
+    tile_max: usize,
+    tile_nonzero: usize,
+    width_sum: usize,
+    width_max: usize,
+    zbin_nonempty: usize,
+    filled_l: usize,
+    filled_r: usize,
+    frame_rgba: Vec<u8>,
+    class_rgba: Vec<u8>,
+    viz_rgba: Vec<u8>,
+) -> GpuWelcomeResult {
+    let pixels = WELCOME_W * WELCOME_H;
+    let mut lum_sum = 0.0f64;
+    let mut bright = 0usize;
+    let mut dark = 0usize;
+    let mut i = 0usize;
+    while i < pixels {
+        let r = frame_rgba[i * 4] as f64 / 255.0;
+        let g = frame_rgba[i * 4 + 1] as f64 / 255.0;
+        let b = frame_rgba[i * 4 + 2] as f64 / 255.0;
+        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        lum_sum += lum;
+        if lum > 0.5 {
+            bright += 1;
+        }
+        if lum < 0.08 {
+            dark += 1;
+        }
+        i += 1;
+    }
+    let mut floor_px = 0usize;
+    let mut shadow_l = 0usize;
+    let mut shadow_r = 0usize;
+    let mut shadow_both = 0usize;
+    let mut cand_sum = 0.0f64;
+    let mut hit_px = 0usize;
+    let mut j = 0usize;
+    while j < pixels {
+        let code = class_rgba[j * 4];
+        let cand = class_rgba[j * 4 + 1] as f64 / 85.0;
+        let is_floor = class_rgba[j * 4 + 2] > 127;
+        if is_floor {
+            floor_px += 1;
+            if code > 100 && code < 160 {
+                shadow_l += 1;
+            } else if code >= 160 && code < 220 {
+                shadow_r += 1;
+            } else if code >= 220 {
+                shadow_both += 1;
+            }
+        }
+        if cand > 0.01 {
+            hit_px += 1;
+            cand_sum += cand;
+        }
+        j += 1;
+    }
+    GpuWelcomeResult {
+        visible: plan.sorted_items.len(),
+        tiles,
+        avg_tile_list: tile_total as f64 / tiles as f64,
+        max_tile_list: tile_max,
+        empty_tiles: tiles - tile_nonzero,
+        zbin_nonempty,
+        zbin_width_sum: width_sum,
+        zbin_width_max: width_max,
+        shadow_filled_l: filled_l,
+        shadow_filled_r: filled_r,
+        frame_mean_lum: lum_sum / pixels as f64,
+        frame_bright_frac: bright as f64 / pixels as f64,
+        frame_dark_frac: dark as f64 / pixels as f64,
+        frame_avg_candidates: if hit_px > 0 {
+            cand_sum / hit_px as f64
+        } else {
+            0.0
+        },
+        floor_px,
+        // Totals per light (both included), matching
+        // the CPU analytic counting in welcome.rt.
+        floor_shadow_l_px: shadow_l + shadow_both,
+        floor_shadow_r_px: shadow_r + shadow_both,
+        floor_shadow_both_px: shadow_both,
+        floor_shadow_any_px: shadow_l + shadow_r + shadow_both,
+        frame_rgba,
+        class_rgba,
+        atlas_viz_rgba: viz_rgba,
+    }
+}

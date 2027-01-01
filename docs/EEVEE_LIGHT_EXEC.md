@@ -3,7 +3,8 @@
 语义面见 `crates/hb_eevee_light/src/{light,culling,shadow,cascade}.rt`；
 执行链先在 CPU 上真跑（下 §1–3），GPU 轮再把 shadow raster 与
 tiled+Z-bin culling 接真 GPU（§4，SwiftShader readback 与 CPU
-reference 对拍）。GPL 参考只读（`~/workspace/refs/blender`），
+reference 对拍），场景轮把 welcome 真灯光接同一链出光影帧
+并与 bob traced welcome 量化对照（§5）。GPL 参考只读（`~/workspace/refs/blender`），
 语义重实现、一行未抄，自有 GLSL 同样一行未抄。bob traced
 仍是唯一验收真相：本轮产物不进 `preview/`、不进相似度台账。
 
@@ -14,7 +15,7 @@ ocaml -I tools crates/hb_eevee_light/probe.ml   # 仓根执行
 ```
 
 probe.ml 用 `--unproved` + 预编译 std `.rti`（`tools/rattle_std.ml`）
-独立编译 `src/main.rt`，跑 selftest（35 项，语义 31 + 执行 4）、
+独立编译 `src/main.rt`，跑 selftest（37 项，语义 31 + 执行 6）、
 打印 key=value 执行统计、写 `build/eevee_light_shadow.ppm`，并在
 OCaml 侧独立断言数字与 PPM 字节（头/尺寸/三色像素计数）。
 随后以 foreign-code 链（rattle imports/image/link，中间物
@@ -22,7 +23,8 @@ OCaml 侧独立断言数字与 PPM 字节（头/尺寸/三色像素计数）。
 （依赖 hb_gpu/hb_pc_spirv/hb_pc_graphics，不链 hb_cli），在
 SwiftShader（`VK_ICD_FILENAMES=/opt/meta-chromium/vk_swiftshader_icd.json`）
 上运行并断言 GPU readback 与 CPU reference 对拍、证据 PPM
-`build/eevee-light-gpu-{shadow,receiver,culling}.ppm` 逐字节复核。
+`build/eevee-light-gpu-{shadow,receiver,culling,welcome,welcome-class,welcome-shadow}.ppm` 逐字节复核，并以 ffmpeg 解码
+bob traced welcome preview 做亮/暗区量化对照（§5）。
 
 ## 1. Tiled + Z-bin 光源剔除真执行（`src/exec_culling.rt`）
 
@@ -128,17 +130,97 @@ invocation 一 work item 一片段执行同一算术，是真 GPU 执行、
 **不是 compute dispatch**，不冒充。坏 ICD 负向探针：
 `VK_ICD_FILENAMES=/nonexistent.json` → BLOCKED exit 3。
 
+## 5. Welcome 场景接线（`src/welcome.rt` + `gpu_welcome{,_atlas,_shaders}.rt`）
+
+真灯光数据查自 `examples/playcanvas_welcome/{main.rt,gen.ml,
+playcanvas_welcome.humanoc}`（只读转写、逐项标注出处）：
+相机 (0.85,-3.6,1.25)→(-0.12,0,0.48) fov 34（near 0.1/far 100）；
+双 softbox 上游 rect spot（intensity 6、range 10、inner 40°/
+outer 60°、castShadows、shadowBias 0.2、normalOffsetBias 0.05、
+色 (0.75,1,0.95)/(1,0.86,0.72)），host area 位
+(-2.7,2,1.3)/(2.8,1.7,1.3)→(0,0,0.5)、size 0.5×2、power 70；
+env fill 为 host-only env-atlas 代偿（上游无 light row，
+main.rt 明说），(0,-4,2.5) power 42 size 3×2 不 cast。
+EEVEE 映射：rect spot → `LightType::Rect`（tilemap 0/1），
+fill → Rect + `LIGHT_NO_SHADOW`；PC 锥形 falloff 在着色侧
+按 40°/60° 执行（EEVEE rect 无锥形臂，登记不藏）；影响半径
+= PC range 10，fill 无上游 range、用命名场景覆盖界 12。
+几何为解析代理：地板平面、body 盒（gen.ml 超椭球圆角盒的
+中心/半 extents）、双 glow panel obox（gen.ml 轴/半 extents）；
+圆角、logo/eye/cheek 真几何与 casters 未接（见 Blocked）。
+
+**Culling 真执行**（CPU `run_welcome_cpu` + GPU 同三相，
+SwiftShader readback 与 CPU **精确一致**）：visible 3/3、
+tiles 405（32px）、tile list avg/max/空 = 3.0/3/0——range 10
+影响球覆盖全画面，tile 剔除在本场景无收益，如实报不造数；
+zbin nonempty 660、width_sum 1744、width_max 3；CPU iterator
+样本 5350（解析命中点）候选 avg 2.4807、leaks 0；GPU 帧内
+逐片段 tile bitmap ∩ zbin 门控候选 avg 2.9504（命中像素
+口径，与 CPU 样本口径不同、分开报）。env fill 在相机后方且
+影响球含相机：屏幕圆盘保守居中全 tile（首版圆盘中心飞出
+画面致 leaks 4249，实测抓出并修）。
+
+**Shadow atlas 真执行**：双灯透视 shadow map 一次 draw 进
+1024×512 atlas（512×512×2，硬件 D32 + MRT 线性深度），
+视锥按 EEVEE tilemap 式 caster 包围球 fit（+15% margin；
+全 60° 锥时占用仅 1.1%，fit 后 filled L 100363/R 99034，
+各 38.3%/37.8%）；3×3 PCF + PC normal offset 0.05，深度
+bias 0.002 线性单位为命名校准（PC bias 单位非 EEVEE）。
+地板影区 class pass vs CPU 解析线段-盒真值：
+
+| 项 | GPU | CPU | 差 |
+|---|---|---|---|
+| floor px | 275548 | 283056 | −2.7%（GPU panel 遮挡地板，CPU 类计数未含 panel） |
+| shadow L px | 60132 | 58600 | +2.6% |
+| shadow R px | 59633 | 58063 | +2.7% |
+| shadow both px | 7323 | 5939 | +23%（小基数） |
+| shadow any px | 112442 | 110724 | +1.6% |
+
+影区占地板 GPU 40.8% / CPU 39.1%。probe 断言带 any/L/R
+≤5%、both ≤30%、floor ≤5%；class PPM 逐字节复核一致。
+证据（生成物不进仓）：`build/eevee-light-gpu-welcome.ppm`
+（854×480 光影帧）、`-welcome-shadow.ppm`（atlas viz）、
+`-welcome-class.ppm`（影区类图）。
+
+**与 bob traced welcome 对照**（`preview/png/
+playcanvas_welcome.png`，bob traced spp4 854×480，probe 内
+ffmpeg 仅作 PNG 解码后同口径量化；eevee 帧非验收、不进
+preview/台账）：
+
+| 量（亮度 Y） | eevee GPU | bob traced |
+|---|---|---|
+| mean | 0.2133 | 0.2761（eevee −23%） |
+| bright Y>0.5 | 3.9% | 15.1% |
+| dark Y<0.08 | 1.3% | 17.0% |
+| 象限 TL/TR/BL/BR | .259/.149/.219/.226 | .476/.258/.202/.169 |
+| 底部 1/4 mean / dark | .176 / 0% | .127 / 60.6% |
+
+差距根因如实登记：bob 的 planar 地板反射（body/panel 倒影）
+与 env-atlas IBL 本线未接（probe/core 线面），eevee 地板为
+漫射锥光池 + 弱高光，故底部偏亮、bright 区缺倒影高光；
+左上 teal env glow 亦弱于 bob。曝光 0.85/ambient 0.03 为
+命名校准（`WELCOME_EXPOSURE/AMBIENT`），只为亮区量级可比，
+非相似度调参。构图同相机：左 panel 入画、右 panel 出画，
+与 bob 一致。
+
 ## Blocked（如实登记，不假修）
 
 - GPU compute 四相 dispatch：见 §4（lowering + sys extern
   两处范围外缺口）；fragment work-item 形态已真跑。
-- GPU tile tagging / 虚拟阴影 page 渲染、PCF/jitter/ray
-  采样：无执行器（atlas 仍 CPU §2，shadow 单 tap §4）。
+- GPU tile tagging / 虚拟阴影 page 渲染、jitter/ray
+  采样：无执行器（atlas 仍 CPU §2，shadow 单 tap §4；
+  welcome §5 为固定 atlas + 3×3 PCF，非虚拟页/tagging）。
 - tile 测试为保守屏幕圆盘，非上游逐 tile frustum/cone 精确
   测试（候选余量 2.39× 已登记）；GPU 版同公式同余量。
 - atlas 淘汰为 FIFO 最旧优先，非 GPU heap/cache ring 精确
   顺序；超订时上游的粗 LOD tile 回退未执行（只大声计数）。
-- shadow map 为单页正交 + 单 tap；clipmap/cascade 多级、
-  cube face 六面、LOD mip 页采样未执行（语义面已落）。
-- DNA/BKE 输入（功率/颜色/可见性）仍为普通参数，未接场景。
+- shadow map 为单页正交 + 单 tap（§4）/ welcome 双页透视
+  atlas + PCF（§5）；clipmap/cascade 多级、cube face 六面、
+  LOD mip 页采样未执行（语义面已落）。
+- welcome 几何为解析代理（body 盒非圆角超椭球、eye/cheek/
+  logo 为面贴花、casters 仅 body 盒）；真 GLB 网格光栅、
+  planar 反射、env-atlas IBL 未接本线（probe/core 面），
+  bright/dark 差距见 §5 量化表，不冒充等价。
+- DNA/BKE 输入（功率/颜色/可见性）仍为普通参数；welcome
+  场景已接（§5），Blender DNA 场景同步仍未接。
 - 真 GPU（非 SwiftShader 软件 Vulkan）帧率/驱动差异未验。
