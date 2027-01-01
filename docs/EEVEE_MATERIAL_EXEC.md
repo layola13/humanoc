@@ -1135,3 +1135,70 @@ bob traced 仍唯一验收；帧只进 `build/`。
   不外推。
 - 方向性 envAtlas/LTC/G-buffer SSS 仍 blocked
   （他线面）；真显卡未验（SwiftShader 软件 Vulkan）。
+
+## base diffuse 界面衰减 E 形（point-F → E(mu)，SwiftShader）
+
+上一 material 节（18f5b15 clearcoat E 衰减）残余
+「base diffuse/specular interface still point-F
+product」本节攻掉。诊断：diffuse 坐在 base specular
+界面之下，进出透射份额应是界面方向反照率
+E(mu)=F0*A+ceiling*B（env.rt split-sum 已执行），
+不是光滑点 Fresnel F(mu)——masking 摊开粗糙瓣，
+roughness 1 / mu 0.05 界面只回 E=0.0650 而
+F=0.7828，旧 F 乘积每侧衰减 0.217，粗糙白
+diffuse 掠射方向反照率被饿到 ~0.26（能量沉洞，
+specular 瓣从未返还；clearcoat 缺陷的 base 层
+孪生）。bob traced 仍唯一验收；帧只进 `build/`，
+不进 preview/台账。GPL 一行不抄。
+
+- 形态（`env.rt` 单一数据源，CPU/GLSL 同式）：
+  `specular_albedo` / `specular_albedo_avg`
+  （半球平均 2∫E·mu dmu，32 strata 中点求积，
+  光滑极限 F0+(ceiling-F0)/21）/
+  `base_diffuse_attenuation` =
+  (1-E(NoL))(1-E(NoV)) 逐通道（对称保互易，
+  specular=0 恰 1，光滑跟踪旧 F 乘积）。
+  四面接通：bxdf eval、mirror ON 路径、glsl +
+  frame eval_surface；env diffuse 因子同步
+  D=(1-E(NoV))(1-E_avg)（Lambert）与 ON 求积
+  (1-E(NoL)) 形，`diffuse_env_factor` 新增
+  specular roughness 参数。sheen/coat 嵌套不变。
+- 量化（2027-01-01 本机 SwiftShader 软件 Vulkan，
+  非真 GPU；基线先复现 probe 全绿、white
+  diffuse 能量 0.9166）：rough1 白电介质方向
+  反照率 rim **0.9821** / head **0.9813**
+  （旧 rim ~0.26 估计），att(0.05,0.05,rough1)
+  **0.8743** vs F 乘积 0.0472；base rough0.6
+  rim 0.3416→**0.9580**，rough coat over white
+  rim 0.3769→**0.9422**（coat 现略低于 base，
+  物理界，lut/probe 门改被动+近 base）；white
+  diffuse head 能量 0.9166→0.9394，env 白
+  head 0.9177→0.9251 / graze（rough0.25）
+  0.6603→**0.9580**，black graze 0.4617 不变；
+  ball centre 0.3362→0.3374、edge
+  0.2460→0.2523、峰 22.87 不变。welcome 五比值
+  body 0.879→**0.890**、floor 1.127→**1.128**、
+  backdrop 1.072 / logo 0.959 / softbox 0.899
+  不变（未靠 gain 追，pin 全过）；overshoot
+  before 口径随 baseline env 臂变亮 body
+  1.347 / floor 2.287，after 同上。bloom 门
+  不变（HDR glow bright 68064，raw_peak 869.3）。
+- 验证：selftest main 125→**126**（env +1：
+  E 衰减 rim/smooth/zero/互易/光滑闭式极限；
+  diffuse 因子对独立 400-strata 求积、GLSL
+  base_diffuse_attenuation 在场 + env_schlick
+  不回潮负向探针）；CPU probe / gpu_probe 全绿
+  （frame vs contact 最大差 0B、HDR mirror mean
+  0.000044、highlight 峰保留）；坏 ICD BLOCKED
+  exit 3、帧 mtime 不变。
+
+### 残余（loud 登记，不假修）
+
+- masked 份额 D=1-A-B 计作透射：真反射份额
+  E+D*sr，过透射 ≤D*sr（同 clearcoat 残余界），
+  待 frame LUT 带 transmission T 行才分流；
+  直接 GGX 瓣仍单散射（multiscatter 回收只在
+  transmission env 权重）。
+- 方向性 envAtlas/LTC/G-buffer SSS 仍 blocked
+  （他线面）；sheen/coat env 耦合仍嵌套近似；
+  真显卡未验（SwiftShader 软件 Vulkan）。

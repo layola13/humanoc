@@ -212,10 +212,10 @@ let () =
   (* Clearcoat E attenuation (lut.rt): rough coat
      over white rim albedo above uncoated base and
      passive, E << point Fresnel at rim *)
-  check "clearcoat E attenuation rough rim > base, passive"
+  check "clearcoat E attenuation rough rim passive, near base"
     (value "coat_rough_albedo_rim"
-     > value "coat_base_albedo_rim"
-     && value "coat_rough_albedo_rim" > 0.35
+     <= value "coat_base_albedo_rim" +. 0.02
+     && value "coat_rough_albedo_rim" > 0.8
      && value "coat_rough_albedo_rim" <= 1.02
      && value "coat_rough_albedo_head" > 0.85
      && value "coat_rough_albedo_head" <= 1.02
@@ -226,6 +226,20 @@ let () =
        (value "coat_base_albedo_rim")
        (value "coat_rough_albedo_head")
        (value "coat_e_rim_r1") (value "coat_f_rim"));
+  (* Base diffuse E attenuation (env.rt): rough
+     white rim albedo recovered from the point-F
+     sink (~0.26), passive head/rim, E << F *)
+  check "base diffuse E attenuation rough rim recovered"
+    (value "base_rough_albedo_rim" > 0.8
+     && value "base_rough_albedo_rim" <= 1.02
+     && value "base_rough_albedo_head" > 0.85
+     && value "base_rough_albedo_head" <= 1.02
+     && value "base_e_rim_r1" < 0.1
+     && value "base_att_rim_r1" > 0.8)
+    (Printf.sprintf "rim %.4f head %.4f E %.4f att %.4f"
+       (value "base_rough_albedo_rim")
+       (value "base_rough_albedo_head")
+       (value "base_e_rim_r1") (value "base_att_rim_r1"));
   check "energy cloth grazing in (0.5, 1.02]"
     (value "albedo_cloth_graze" > 0.5
      && value "albedo_cloth_graze" <= 1.02)
