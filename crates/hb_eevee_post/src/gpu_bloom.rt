@@ -498,6 +498,206 @@ pub fn run_bloom(
         levels_used: used,
     })
 }
+/// Delta decomposition at a FIXED core boundary
+/// (lum 0.70 = previous profile thr+knee) so profile
+/// variants compare on one denominator: core_mean is
+/// the bright-core glow, noncore_mean is the halo
+/// wash contribution to the frame mean (the film
+/// ratio overshoot driver, since the traced input
+/// already carries bob's glow), weak_px is the
+/// 0.02<delta<=0.05 halo band footprint.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BloomDeltaStats {
+    pub mean_delta: f64,
+    pub max_delta: f64,
+    pub halo_px: u64,
+    pub strong_px: u64,
+    pub weak_px: u64,
+    pub core_px: u64,
+    pub core_mean_delta: f64,
+    pub noncore_mean_delta: f64,
+}
+
+pub fn bloom_delta_stats(
+    base: &Image,
+    out: &Image,
+    fixed_core_lum: f64,
+) -> BloomDeltaStats {
+    let mut sum = 0.0;
+    let mut noncore_sum = 0.0;
+    let mut core_sum = 0.0;
+    let mut max_delta = 0.0f64;
+    let mut halo_px = 0u64;
+    let mut strong_px = 0u64;
+    let mut core_px = 0u64;
+    let mut i = 0usize;
+    while i < base.pixels.len() {
+        let base_lum = luminance(base.pixels[i]);
+        let d = luminance(out.pixels[i]) - base_lum;
+        sum += d;
+        if d > max_delta {
+            max_delta = d;
+        }
+        if d > 0.02 {
+            halo_px += 1;
+        }
+        if d > 0.05 {
+            strong_px += 1;
+        }
+        if base_lum >= fixed_core_lum {
+            core_px += 1;
+            core_sum += d;
+        } else {
+            noncore_sum += d;
+        }
+        i += 1;
+    }
+    let n = base.pixels.len() as f64;
+    BloomDeltaStats {
+        mean_delta: sum / n,
+        max_delta,
+        halo_px,
+        strong_px,
+        weak_px: halo_px - strong_px,
+        core_px,
+        core_mean_delta: if core_px > 0 {
+            core_sum / core_px as f64
+        } else {
+            0.0
+        },
+        noncore_mean_delta: noncore_sum / n,
+    }
+}
+
+/// Halo-overshoot factorial (CPU mirror of the GPU
+/// pyramid, same bloom_cpu the synth check asserts
+/// against) on the welcome bloom base. Previous
+/// profile (thr .55/knee .15/int .17/scat .65)
+/// measured film ratio 1.139 vs bob traced (bound
+/// 1.20) with the weak halo band overshooting:
+/// turning intensity down (control cell) cuts core
+/// and halo together and re-approaches the judged
+/// bloom=0 form, so the levers under test reshape
+/// instead: rim-cut raises thr/narrows knee at the
+/// SAME core boundary 0.70 (full admission kept,
+/// mid-rim admission cut), concentrate lowers
+/// scatter/raises intensity at ~same DC gain (fine
+/// mips carry the core, coarse wash shrinks).
+pub fn run_bloom_factorial(
+    base: &Image,
+    traced_mean_lum: f64,
+    gpu_mean_delta: f64,
+    shipped: (f64, f64, f64, f64),
+    checks: &mut Checks,
+    report: &mut String,
+) -> Result<(), GpuOutcome> {
+    let variants: [(&str, f64, f64, f64, f64); 8] = [
+        ("prev", 0.55, 0.15, 0.17, 0.65),
+        ("rim", 0.60, 0.10, 0.17, 0.65),
+        ("conc", 0.55, 0.15, 0.21, 0.55),
+        ("rim+conc", 0.60, 0.10, 0.21, 0.55),
+        ("int-down", 0.55, 0.15, 0.14, 0.65),
+        ("rim2", 0.62, 0.08, 0.17, 0.65),
+        ("rim2+conc", 0.62, 0.08, 0.21, 0.55),
+        ("rim+conc2", 0.60, 0.10, 0.24, 0.48),
+    ];
+    let mut stats: Vec<BloomDeltaStats> = Vec::new();
+    let mut vi = 0usize;
+    while vi < variants.len() {
+        let (name, thr, knee, inten, scat) = variants[vi];
+        let img = post(bloom_cpu(
+            base, thr, knee, inten, scat, 6))?;
+        let s = bloom_delta_stats(base, &img, 0.70);
+        report.push_str(&format!(
+            "bloom-factorial {} thr={:.2} knee={:.2} \
+             int={:.2} scat={:.2} dc={:.4} \
+             mean_delta={:.6} mean/traced={:.4} \
+             max={:.4} halo={} strong={} weak={} \
+             core_mean={:.4} noncore_mean={:.6}\n",
+            name, thr, knee, inten, scat,
+            bloom_dc_gain(inten, scat, 6),
+            s.mean_delta,
+            s.mean_delta / traced_mean_lum,
+            s.max_delta, s.halo_px, s.strong_px,
+            s.weak_px, s.core_mean_delta,
+            s.noncore_mean_delta));
+        stats.push(s);
+        vi += 1;
+    }
+    let prev = stats[0];
+    // The shipped welcome profile must be one of
+    // the factorial cells (drift = loud failure)
+    // and its CPU cell must mirror the GPU chain.
+    let mut shipped_idx: Option<usize> = None;
+    let mut si = 0usize;
+    while si < variants.len() {
+        let (_, thr, knee, inten, scat) = variants[si];
+        if thr == shipped.0 && knee == shipped.1
+            && inten == shipped.2 && scat == shipped.3
+        {
+            shipped_idx = Some(si);
+        }
+        si += 1;
+    }
+    checks.check(
+        shipped_idx.is_some(),
+        "bloom shipped profile is a factorial cell");
+    if let Some(idx) = shipped_idx {
+        let s = stats[idx];
+        checks.check(
+            (s.mean_delta - gpu_mean_delta).abs()
+                < 0.002,
+            "bloom factorial shipped cell CPU-mirrors \
+             GPU chain mean delta");
+        // Convergence lock: halo wash cut hard,
+        // core and footprint kept (not bloom=0).
+        checks.check(
+            s.noncore_mean_delta
+                < prev.noncore_mean_delta * 0.65
+                && s.weak_px * 100 < prev.weak_px * 55
+                && s.mean_delta < prev.mean_delta * 0.94
+                && s.core_mean_delta
+                    > prev.core_mean_delta
+                && s.max_delta > prev.max_delta
+                && s.halo_px > 25000
+                && s.strong_px > 20000
+                && s.mean_delta > 0.012,
+            "bloom shipped cell converges halo, keeps \
+             core+footprint vs prev");
+    }
+    checks.check(
+        stats[4].core_mean_delta
+            < prev.core_mean_delta * 0.92
+            && stats[4].max_delta < prev.max_delta,
+        "bloom int-down control cuts core with halo \
+         (rejected lever, measured)");
+    // A reshape cell must cut the halo wash while
+    // keeping the core: noncore mean and weak band
+    // down, core mean within 5% of prev, halo
+    // footprint still five figures (not bloom=0).
+    let mut reshape_ok = false;
+    let mut ri = 1usize;
+    while ri < stats.len() {
+        if ri != 4
+            && stats[ri].noncore_mean_delta
+                < prev.noncore_mean_delta * 0.92
+            && stats[ri].weak_px < prev.weak_px
+            && stats[ri].core_mean_delta
+                > prev.core_mean_delta * 0.95
+            && stats[ri].halo_px > 25000
+            && stats[ri].strong_px > 18000
+        {
+            reshape_ok = true;
+        }
+        ri += 1;
+    }
+    checks.check(
+        reshape_ok,
+        "bloom reshape cell cuts halo wash, keeps \
+         core+halo footprint (factorial)");
+    Ok(())
+}
+
 /// Synthetic bloom check: white disc + orange block
 /// + one HDR firefly texel (lum 8) on dark ground,
 /// GPU mip pyramid vs bloom_cpu reference on
