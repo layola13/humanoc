@@ -219,12 +219,30 @@ let () =
        (value "cpu_sss_reject_bleed")
        (value "cpu_sss_plain_centre")
        (value "cpu_sss_reject_accepted_centre"));
+  (* G-buffer probe gather over the materialised scene
+     id/depth field: GPU field + constant outputs match
+     the CPU gather_at twin, constant conserved on the
+     real field, plain bleed at silhouette probes real,
+     whole-field bound violations zero. *)
+  check "gpu gbuffer rejection field+const vs cpu"
+    (value "gpu_gbuffer_field_max_diff" <= 1e-4
+     && value "gpu_gbuffer_const_max_diff" <= 1e-5
+     && value "gpu_gbuffer_const_err_max" <= 1e-5
+     && value "cpu_gbuffer_bound_violations" = 0.
+     && value "cpu_gbuffer_const_max_err" <= 1e-5
+     && value "cpu_gbuffer_probe_plain_bleed_max" > 0.)
+    (Printf.sprintf
+       "field diff %.8f const diff %.8f const err %.8f bleed %.6f"
+       (value "gpu_gbuffer_field_max_diff")
+       (value "gpu_gbuffer_const_max_diff")
+       (value "gpu_gbuffer_const_err_max")
+       (value "cpu_gbuffer_probe_plain_bleed_max"));
   check "gpu dispatch groups cover stages"
     (value "gpu_stage_occupancy_groups" = 3600.
      && value "gpu_stage_scatter_groups" = 3600.
      && value "gpu_stage_integrate_groups" = 57.
      && value "gpu_stage_resolve_groups" = 900.
-     && value "gpu_stage_sss_gather_groups" = 2.
+     && value "gpu_stage_sss_gather_groups" = 10.
      && value "gpu_stage_bloom_groups" = 900.)
     "";
   (* PPM evidence audit: header/size + mean bytes vs the
@@ -353,7 +371,7 @@ let () =
      && fv "gpu_stage_scatter_groups" = 25680.
      && fv "gpu_stage_integrate_groups" = 402.
      && fv "gpu_stage_resolve_groups" = 6405.
-     && fv "gpu_stage_sss_gather_groups" = 2.
+     && fv "gpu_stage_sss_gather_groups" = 10.
      && fv "gpu_stage_bloom_groups" = 6405.)
     "";
   check "welcome full sentinel + occupancy vs CPU"
@@ -511,6 +529,43 @@ let () =
        (cv "shadow_atlas_min_depth_l0")
        (cv "shadow_atlas_min_depth_l1") (cv "cpu_shadow_delta_r")
        (cv "cpu_shadow_delta_g") (cv "cpu_shadow_delta_b"));
+  (* G-buffer rejection at full frame, welcome + car:
+     census real, plain bleed across true silhouettes,
+     bound violations zero, constant conserved, GPU
+     probe gather matches CPU. *)
+  check "welcome full gbuffer rejection no bleed + gpu twin"
+    (fv "gbuffer_body_px" > 0. && fv "gbuffer_panel_px" > 0.
+     && fv "gbuffer_silhouette_px" > 0.
+     && fv "cpu_gbuffer_plain_bleed_max" > 0.05
+     && fv "cpu_gbuffer_bound_violations" = 0.
+     && fv "cpu_gbuffer_const_max_err" <= 1e-5
+     && fv "cpu_gbuffer_id_rejected_taps" > 0.
+     && fv "cpu_gbuffer_depth_rejected_taps" > 0.
+     && fv "gpu_gbuffer_field_max_diff" <= 1e-4
+     && fv "gpu_gbuffer_const_err_max" <= 1e-5)
+    (Printf.sprintf
+       "body %.0f panel %.0f bleed %.6f/%.6f const %.2e gpu diff %.8f"
+       (fv "gbuffer_body_px") (fv "gbuffer_panel_px")
+       (fv "cpu_gbuffer_plain_bleed_max")
+       (fv "cpu_gbuffer_plain_bleed_mean")
+       (fv "cpu_gbuffer_const_max_err")
+       (fv "gpu_gbuffer_field_max_diff"));
+  check "car full gbuffer rejection no bleed + gpu twin"
+    (cv "gbuffer_body_px" > 0. && cv "gbuffer_panel_px" > 0.
+     && cv "gbuffer_silhouette_px" > 0.
+     && cv "cpu_gbuffer_plain_bleed_max" > 0.01
+     && cv "cpu_gbuffer_bound_violations" = 0.
+     && cv "cpu_gbuffer_const_max_err" <= 1e-5
+     && cv "cpu_gbuffer_id_rejected_taps" > 0.
+     && cv "gpu_gbuffer_field_max_diff" <= 1e-4
+     && cv "gpu_gbuffer_const_err_max" <= 1e-5)
+    (Printf.sprintf
+       "body %.0f panel %.0f bleed %.6f/%.6f const %.2e gpu diff %.8f"
+       (cv "gbuffer_body_px") (cv "gbuffer_panel_px")
+       (cv "cpu_gbuffer_plain_bleed_max")
+       (cv "cpu_gbuffer_plain_bleed_mean")
+       (cv "cpu_gbuffer_const_max_err")
+       (cv "gpu_gbuffer_field_max_diff"));
   (* Light-probe SH chain: welcome mode 3 with nonzero
      L1+L2 payload in the 2152-float params; car mode 0
      with exactly-zero L1+L2 (ambient 0 upstream). *)

@@ -19,6 +19,9 @@
 //           into centre/far objects: half the disk is
 //           rejected, renormalisation must still return
 //           the constant exactly
+// Outputs 128..384 / 384..640 are the G-buffer probe
+// gathers (field / constant twin) over the materialised
+// scene id/depth field (gbuffer.rt, bindings 3/4).
 // Plain modes accumulate eff_w = w in the original
 // order, so taps 0..64 are bitwise the previous kernel.
 // All-rejected fallback is the centre radiance (never
@@ -26,14 +29,58 @@
 // traced remains sole acceptance; taps are audit
 // values, never preview/ledger material.
 
-use crate::gpu_plan::GPU_SSS_TAPS;
+use crate::gbuffer::{self, GBuffer};
+use crate::gpu_plan::{
+    GPU_SSS_GBUFFER_PROBES, GPU_SSS_OUT, GPU_SSS_TAPS,
+};
 use crate::gpu_spirv::{ComputeModule, Id};
 use crate::sss_kernel::{self, DiskSample};
 
 pub fn kernel_sss_gather() -> Vec<u32> {
-    let mut m = ComputeModule::new(3);
+    let mut m = ComputeModule::new(5);
     let gid = m.gid_x();
-    m.guard_lt(gid, GPU_SSS_TAPS);
+    m.guard_lt(gid, GPU_SSS_OUT);
+    // G-buffer probe arm (gid >= 128): centre from the
+    // probe-index buffer (binding 4) into the materialised
+    // lum/id/depth field (binding 3); gid >= 384 is the
+    // constant-radiance conservation twin on the same
+    // field. Computed alongside the synthetic taps in the
+    // same sample loop, selected at the end, so taps
+    // 0..128 keep their exact arithmetic order.
+    let gid_f = m.u_to_f(gid);
+    let taps_u = m.uconst(GPU_SSS_TAPS);
+    let gid_lt_taps = m.ult(gid, taps_u);
+    let is_gbuffer = m.lnot(gid_lt_taps);
+    let const_base_u =
+        m.uconst(GPU_SSS_TAPS + GPU_SSS_GBUFFER_PROBES);
+    let gid_lt_const = m.ult(gid, const_base_u);
+    let const_field = m.lnot(gid_lt_const);
+    let const_base_f =
+        m.fconst((GPU_SSS_TAPS + GPU_SSS_GBUFFER_PROBES) as f32);
+    let taps_f = m.fconst(GPU_SSS_TAPS as f32);
+    let base_f = m.select_f(const_field, const_base_f, taps_f);
+    let probe_f = m.fsub(gid_f, base_f);
+    let zero_c = m.fconst(0.0);
+    let probe_clamped = m.fmax(probe_f, zero_c);
+    let probe_u = m.f_to_u(probe_clamped);
+    let centre_f = m.buf_load(4, probe_u);
+    let centre_u = m.f_to_u(centre_f);
+    let width_f = m.param(81);
+    let height_f = m.param(82);
+    let width_u = m.f_to_u(width_f);
+    let cx_u = m.umod(centre_u, width_u);
+    let cx_f = m.u_to_f(cx_u);
+    let cy_u = m.udiv(centre_u, width_u);
+    let cy_f = m.u_to_f(cy_u);
+    let three_u = m.uconst(3);
+    let centre_base = m.imul(centre_u, three_u);
+    let one_u0 = m.uconst(1);
+    let two_u0 = m.uconst(2);
+    let centre_lum_g = m.buf_load(3, centre_base);
+    let centre_id_idx = m.iadd(centre_base, one_u0);
+    let centre_id_g = m.buf_load(3, centre_id_idx);
+    let centre_depth_idx = m.iadd(centre_base, two_u0);
+    let centre_depth_g = m.buf_load(3, centre_depth_idx);
     let d = m.param(5);
     let constant = m.param(6);
     let tap32 = m.uconst(32);
@@ -74,6 +121,8 @@ pub fn kernel_sss_gather() -> Vec<u32> {
     let threshold = m.fconst(sss_kernel::SSS_REJECT_DEPTH_THRESHOLD);
     let acc_var = m.local_float(zero_f);
     let wsum_var = m.local_float(zero_f);
+    let acc_g_var = m.local_float(zero_f);
+    let wsum_g_var = m.local_float(zero_f);
     let zero_u = m.uconst(0);
     let counter = m.local_uint(zero_u);
     let labels = m.loop_begin(counter, 128);
@@ -115,12 +164,71 @@ pub fn kernel_sss_gather() -> Vec<u32> {
     let wsum = m.load_f(wsum_var);
     let wsum_new = m.fadd(wsum, eff_w);
     m.store(wsum_var, wsum_new);
+    // G-buffer tap: nearest neighbour at disk scale
+    // SSS_GBUFFER_PX_PER_D, out-of-frame rejected (index
+    // clamped to centre for the load, weight zeroed),
+    // same-id + depth-threshold acceptance -- the exact
+    // gbuffer::gather_at classification.
+    let dy_idx = m.iadd(sbase, one_u0);
+    let dy = m.buf_load(1, dy_idx);
+    let scale = m.fconst(gbuffer::SSS_GBUFFER_PX_PER_D);
+    let half = m.fconst(0.5);
+    let dx_scaled = m.fmul(dx, scale);
+    let nx_raw = m.fadd(cx_f, dx_scaled);
+    let nx_half = m.fadd(nx_raw, half);
+    let nx = m.ffloor(nx_half);
+    let dy_scaled = m.fmul(dy, scale);
+    let ny_raw = m.fadd(cy_f, dy_scaled);
+    let ny_half = m.fadd(ny_raw, half);
+    let ny = m.ffloor(ny_half);
+    let nx_ge = m.fge(nx, zero_f);
+    let ny_ge = m.fge(ny, zero_f);
+    let nx_lt = m.flt(nx, width_f);
+    let ny_lt = m.flt(ny, height_f);
+    let inside_a = m.land(nx_ge, ny_ge);
+    let inside_b = m.land(nx_lt, ny_lt);
+    let inside = m.land(inside_a, inside_b);
+    let at_row = m.fmul(ny, width_f);
+    let at_f_raw = m.fadd(at_row, nx);
+    let at_f = m.select_f(inside, at_f_raw, centre_f);
+    let at_u = m.f_to_u(at_f);
+    let gbase = m.imul(at_u, three_u);
+    let tap_lum = m.buf_load(3, gbase);
+    let tap_id_idx = m.iadd(gbase, one_u0);
+    let tap_id = m.buf_load(3, tap_id_idx);
+    let tap_depth_idx = m.iadd(gbase, two_u0);
+    let tap_depth = m.buf_load(3, tap_depth_idx);
+    let lum_g = m.select_f(const_field, constant, tap_lum);
+    let same_g = m.feq(tap_id, centre_id_g);
+    let depth_diff_g = m.fsub(tap_depth, centre_depth_g);
+    let depth_abs_g = m.fabs(depth_diff_g);
+    let depth_over_g = m.flt(threshold, depth_abs_g);
+    let depth_ok_g = m.lnot(depth_over_g);
+    let keep_a = m.land(inside, same_g);
+    let keep_g = m.land(keep_a, depth_ok_g);
+    let eff_w_g = m.select_f(keep_g, w, zero_f);
+    let acc_g = m.load_f(acc_g_var);
+    let w_lum_g = m.fmul(eff_w_g, lum_g);
+    let acc_g_new = m.fadd(acc_g, w_lum_g);
+    m.store(acc_g_var, acc_g_new);
+    let wsum_g = m.load_f(wsum_g_var);
+    let wsum_g_new = m.fadd(wsum_g, eff_w_g);
+    m.store(wsum_g_var, wsum_g_new);
     m.loop_end(counter, labels);
     let acc = m.load_f(acc_var);
     let wsum = m.load_f(wsum_var);
     let gathered = m.fdiv(acc, wsum);
     let has_weight = m.flt(zero_f, wsum);
-    let out = m.select_f(has_weight, gathered, centre_rad);
+    let synth_out = m.select_f(has_weight, gathered, centre_rad);
+    let acc_g = m.load_f(acc_g_var);
+    let wsum_g = m.load_f(wsum_g_var);
+    let gathered_g = m.fdiv(acc_g, wsum_g);
+    let has_weight_g = m.flt(zero_f, wsum_g);
+    let centre_rad_g =
+        m.select_f(const_field, constant, centre_lum_g);
+    let g_out =
+        m.select_f(has_weight_g, gathered_g, centre_rad_g);
+    let out = m.select_f(is_gbuffer, g_out, synth_out);
     m.buf_store(2, gid, out);
     m.finish()
 }
@@ -150,7 +258,7 @@ pub fn sss_tap_audit(
     constant: f32,
     samples: &Vec<DiskSample>,
 ) -> Result<SssTapAudit, &'static str> {
-    if sss_out.len() != GPU_SSS_TAPS as usize {
+    if sss_out.len() < GPU_SSS_TAPS as usize {
         return Err("sss tap audit length mismatch");
     }
     let thr = sss_kernel::SSS_REJECT_DEPTH_THRESHOLD;
@@ -201,6 +309,71 @@ pub fn sss_tap_audit(
             && const_rej.accepted_fraction < 1.0)
     {
         return Err("sss constant rejection not energy preserving");
+    }
+    Ok(audit)
+}
+
+/// CPU-vs-GPU audit of the G-buffer probe outputs
+/// (sss_out[128..384] field, [384..640] constant twin)
+/// against gbuffer::gather_at at the identical probe
+/// centres/samples. plain_bleed_max is the CPU plain-vs-
+/// rejected deviation over the silhouette half of the
+/// probes: the cross-contour leak present in the plain
+/// gather at exactly the centres the GPU rejected.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GBufferProbeAudit {
+    pub field_max_diff: f32,
+    pub const_max_diff: f32,
+    pub const_err_max: f32,
+    pub plain_bleed_max: f32,
+    pub accepted_fraction_min: f32,
+}
+
+pub fn gbuffer_probe_audit(
+    sss_out: &Vec<f32>,
+    gb: &GBuffer,
+    probes: &Vec<u32>,
+    samples: &Vec<DiskSample>,
+) -> Result<GBufferProbeAudit, &'static str> {
+    if sss_out.len() != GPU_SSS_OUT as usize
+        || probes.len() != GPU_SSS_GBUFFER_PROBES as usize
+    {
+        return Err("gbuffer probe audit length mismatch");
+    }
+    let thr = sss_kernel::SSS_REJECT_DEPTH_THRESHOLD;
+    let mut audit = GBufferProbeAudit {
+        field_max_diff: 0.0,
+        const_max_diff: 0.0,
+        const_err_max: 0.0,
+        plain_bleed_max: 0.0,
+        accepted_fraction_min: 1.0,
+    };
+    let mut i = 0usize;
+    while i < probes.len() {
+        let at = probes[i];
+        let px = at % gb.width;
+        let py = at / gb.width;
+        let field = gbuffer::gather_at(gb, px, py, samples, thr, false)?;
+        let konst = gbuffer::gather_at(gb, px, py, samples, thr, true)?;
+        let gpu_field = sss_out[GPU_SSS_TAPS as usize + i];
+        let gpu_const = sss_out
+            [(GPU_SSS_TAPS + GPU_SSS_GBUFFER_PROBES) as usize + i];
+        audit.field_max_diff =
+            audit.field_max_diff.max((gpu_field - field.value).abs());
+        audit.const_max_diff =
+            audit.const_max_diff.max((gpu_const - konst.value).abs());
+        audit.const_err_max = audit.const_err_max.max(
+            (gpu_const - gbuffer::SSS_GBUFFER_CONSTANT).abs(),
+        );
+        audit.accepted_fraction_min = audit
+            .accepted_fraction_min
+            .min(field.accepted_fraction);
+        if i < probes.len() / 2 {
+            audit.plain_bleed_max = audit.plain_bleed_max.max(
+                (field.plain_value - field.value).abs(),
+            );
+        }
+        i += 1;
     }
     Ok(audit)
 }

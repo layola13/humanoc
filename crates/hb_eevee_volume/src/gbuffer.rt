@@ -1,0 +1,589 @@
+// Scene G-buffer materialisation + SSS rejection gather
+// over the real scene geometry (eevee line 5, G-buffer
+// round). Until now the rejection gather ran only on the
+// synthetic step/constant surface fields in sss_kernel;
+// here the per-pixel object-id / view-depth / radiance
+// field is materialised from the same SceneDesc geometry
+// the composite resolve shades (floor plane, backdrop,
+// body cube, twin emissive panels -- nearest hit wins,
+// identical hit order and flat radiance as scene resolve,
+// including the analytic SSS channel on body hits), so
+// the gather rejects across the actual welcome/car
+// silhouettes, not a synthetic edge. This is the volume
+// line's own geometry truth: the body is still the
+// analytic cube proxy (not the GLB / deferred frame of
+// the other lines -- cross-line G-buffer merge stays a
+// registered residual), and bob traced remains the sole
+// acceptance truth; fields/gathers never enter preview/
+// or the similarity ledger. GPL: semantics only, no code
+// or table copied.
+//
+// Gather form: Burley disk samples (sss_kernel) scaled
+// SSS_GBUFFER_PX_PER_D pixels per diffusion length,
+// nearest-pixel taps, out-of-frame taps rejected (never
+// clamped -- clamping would invent same-object radiance
+// at the frame border). A tap is accepted only when its
+// object id equals the centre id AND |depth difference|
+// <= SSS_REJECT_DEPTH_THRESHOLD; rejected radiance and
+// weight drop together and accepted weights renormalise,
+// so a constant radiance field over this id/depth field
+// is preserved exactly and no accepted tap ever crosses
+// a silhouette. The plain (unrejected) gather over the
+// identical taps is audited alongside: its deviation
+// from the rejected gather on silhouette pixels is the
+// cross-contour bleed the rejection removes.
+
+use crate::composite::FrameDesc;
+use crate::scene::{sss_incident_at, validate_sss, SceneDesc};
+use crate::sss_kernel::{self, DiskSample};
+
+pub const GB_BACKDROP: u32 = 0;
+pub const GB_FLOOR: u32 = 1;
+pub const GB_BODY: u32 = 2;
+pub const GB_PANEL0: u32 = 3;
+pub const GB_PANEL1: u32 = 4;
+pub const GB_OBJECT_COUNT: usize = 5;
+/// Disk scale: pixels per Burley diffusion length d.
+/// Sample radii reach ~12.6d at the outer stratum, so
+/// the gather footprint reaches ~25 px -- wide enough to
+/// cross the body/panel silhouettes it must not bleed
+/// over (registered own value, CPU/GLSL/SPIR-V shared).
+pub const SSS_GBUFFER_PX_PER_D: f32 = 2.0;
+/// Constant radiance of the conservation audit field
+/// (same value as the synthetic constant taps, p[6]).
+pub const SSS_GBUFFER_CONSTANT: f32 = 0.7;
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct GBuffer {
+    pub width: u32,
+    pub height: u32,
+    /// Per-pixel object id (GB_*), row-major, y down.
+    pub id: Vec<u32>,
+    /// Per-pixel view depth (-z of the hit, > 0).
+    pub depth: Vec<f32>,
+    /// Per-pixel linear radiance RGB (resolve scene
+    /// colour before volume blend), 3 floats per pixel.
+    pub rgb: Vec<f32>,
+}
+
+impl GBuffer {
+    pub fn pixels(&self) -> usize {
+        (self.width * self.height) as usize
+    }
+    pub fn lum_at(&self, at: usize) -> f32 {
+        0.2126 * self.rgb[at * 3]
+            + 0.7152 * self.rgb[at * 3 + 1]
+            + 0.0722 * self.rgb[at * 3 + 2]
+    }
+    pub fn count_of(&self, object: u32) -> usize {
+        let mut n = 0usize;
+        let mut i = 0usize;
+        while i < self.id.len() {
+            if self.id[i] == object {
+                n += 1;
+            }
+            i += 1;
+        }
+        n
+    }
+    /// GPU upload form: lum, id, depth per pixel.
+    pub fn upload_data(&self) -> Vec<f32> {
+        let mut out: Vec<f32> = Vec::new();
+        let mut i = 0usize;
+        while i < self.pixels() {
+            out.push(self.lum_at(i));
+            out.push(self.id[i] as f32);
+            out.push(self.depth[i]);
+            i += 1;
+        }
+        out
+    }
+}
+
+fn ray_box(d: [f32; 3], lo: [f32; 3], hi: [f32; 3]) -> Option<f32> {
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0e30f32;
+    let mut i = 0usize;
+    while i < 3 {
+        if d[i].abs() < 1.0e-9 {
+            if 0.0 < lo[i] || 0.0 > hi[i] {
+                return None;
+            }
+        } else {
+            let mut a = lo[i] / d[i];
+            let mut b = hi[i] / d[i];
+            if a > b {
+                let tmp = a;
+                a = b;
+                b = tmp;
+            }
+            if a > t0 {
+                t0 = a;
+            }
+            if b < t1 {
+                t1 = b;
+            }
+            if t0 > t1 {
+                return None;
+            }
+        }
+        i += 1;
+    }
+    if t1 <= 0.0 {
+        None
+    } else {
+        Some(t0.max(0.0))
+    }
+}
+
+fn ray_sphere(d: [f32; 3], center: [f32; 3], radius: f32) -> Option<f32> {
+    let a = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+    let b = -2.0 * (d[0] * center[0] + d[1] * center[1] + d[2] * center[2]);
+    let c = center[0] * center[0] + center[1] * center[1]
+        + center[2] * center[2]
+        - radius * radius;
+    let disc = b * b - 4.0 * a * c;
+    if disc < 0.0 {
+        return None;
+    }
+    let t1 = (-b + disc.sqrt()) / (2.0 * a);
+    if t1 <= 0.0 {
+        None
+    } else {
+        Some(((-b - disc.sqrt()) / (2.0 * a)).max(0.0))
+    }
+}
+
+fn cube_normal(s: &SceneDesc, point: [f32; 3]) -> [f32; 3] {
+    let rel = [
+        point[0] - s.cube_center[0],
+        point[1] - s.cube_center[1],
+        point[2] - s.cube_center[2],
+    ];
+    let mut axis = 0usize;
+    if rel[1].abs() > rel[axis].abs() {
+        axis = 1;
+    }
+    if rel[2].abs() > rel[axis].abs() {
+        axis = 2;
+    }
+    let mut n = [0.0f32; 3];
+    n[axis] = if rel[axis] >= 0.0 { 1.0 } else { -1.0 };
+    n
+}
+
+/// One pixel's surface: (object id, view depth, radiance
+/// RGB). Hit order and radiance mirror scene resolve
+/// exactly (floor/backdrop, then body, then panels;
+/// nearest hit wins), so the field is the resolve's own
+/// geometry, not a parallel approximation of it.
+fn surface_at(
+    s: &SceneDesc,
+    d: [f32; 3],
+    sss_lut: &Vec<f32>,
+) -> (u32, f32, [f32; 3]) {
+    let mut t_hit = s.range_end;
+    let mut object = GB_BACKDROP;
+    let mut on_floor = false;
+    if d[1] < -1.0e-6 {
+        let t_floor = s.floor_y / d[1];
+        if t_floor > 0.0 && t_floor < t_hit {
+            t_hit = t_floor;
+            on_floor = true;
+            object = GB_FLOOR;
+        }
+    }
+    let p = [d[0] * t_hit, d[1] * t_hit, d[2] * t_hit];
+    let cell = if on_floor {
+        (p[0] * 0.5).floor() + (p[2] * 0.5).floor()
+    } else {
+        (p[0] * 0.5).floor() + (p[1] * 0.5).floor()
+    };
+    let checker = if (cell as i32) % 2 == 0 { 1.0 } else { s.checker_dim };
+    let grad = ((d[1] / s.tan_half_y) * 0.5 + 0.5).max(0.0).min(1.0);
+    let dim = checker * if on_floor { s.floor_dim } else { 1.0 };
+    let mut scene = [
+        (s.scene_base[0] + s.scene_slope[0] * grad) * dim,
+        (s.scene_base[1] + s.scene_slope[1] * grad) * dim,
+        (s.scene_base[2] + s.scene_slope[2] * grad) * dim,
+    ];
+    if s.cube_half > 0.0 {
+        let lo = [
+            s.cube_center[0] - s.cube_half,
+            s.cube_center[1] - s.cube_half,
+            s.cube_center[2] - s.cube_half,
+        ];
+        let hi = [
+            s.cube_center[0] + s.cube_half,
+            s.cube_center[1] + s.cube_half,
+            s.cube_center[2] + s.cube_half,
+        ];
+        if let Some(t0) = ray_box(d, lo, hi) {
+            if t0 > 0.0 && t0 < t_hit {
+                t_hit = t0;
+                object = GB_BODY;
+                scene = s.cube_color;
+                if s.sss_channel > 0.0 {
+                    let hit = [d[0] * t0, d[1] * t0, d[2] * t0];
+                    let normal = cube_normal(s, hit);
+                    let thick = sss_kernel::sss_effective_thickness(
+                        s.sss_thickness,
+                        normal,
+                        d,
+                    )
+                    .unwrap_or(s.sss_thickness);
+                    let incident = sss_incident_at(s, hit, normal)
+                        .unwrap_or([0.0, 0.0, 0.0]);
+                    if let Ok(sss) = sss_kernel::sss_scatter_rgb(
+                        sss_lut,
+                        s.sss_channel,
+                        s.sss_radius,
+                        s.sss_albedo,
+                        thick,
+                        incident,
+                    ) {
+                        scene = [
+                            scene[0] + sss[0],
+                            scene[1] + sss[1],
+                            scene[2] + sss[2],
+                        ];
+                    }
+                }
+            }
+        }
+    }
+    let mut li = 0usize;
+    while li < 2 {
+        let light = s.lights[li];
+        if light.panel_radius > 0.0 {
+            let ds = [d[0], d[1] / 2.2, d[2]];
+            let cs = [light.pos[0], light.pos[1] / 2.2, light.pos[2]];
+            if let Some(t0) = ray_sphere(ds, cs, light.panel_radius) {
+                if t0 > 0.0 && t0 < t_hit {
+                    t_hit = t0;
+                    object = if li == 0 { GB_PANEL0 } else { GB_PANEL1 };
+                    scene = [
+                        light.color[0] * light.panel_gain,
+                        light.color[1] * light.panel_gain,
+                        light.color[2] * light.panel_gain,
+                    ];
+                }
+            }
+        }
+        li += 1;
+    }
+    (object, t_hit, scene)
+}
+
+/// Materialise the id/depth/radiance field of one scene
+/// descriptor at one composite frame. Loud on a bad frame
+/// or SSS descriptor (validate_sss gate, same as render).
+pub fn materialize(
+    s: &SceneDesc,
+    frame: FrameDesc,
+) -> Result<GBuffer, &'static str> {
+    frame.validate()?;
+    validate_sss(s)?;
+    if !(s.tan_half_y > 0.0) || !(s.range_end > 0.0) {
+        return Err("gbuffer scene camera/range invalid");
+    }
+    let sss_lut = sss_kernel::generate_transmit_lut();
+    let tan_x = s.tan_half_y * frame.aspect();
+    let mut gb = GBuffer {
+        width: frame.width,
+        height: frame.height,
+        id: Vec::new(),
+        depth: Vec::new(),
+        rgb: Vec::new(),
+    };
+    let mut py = 0u32;
+    while py < frame.height {
+        let ndc_y = 1.0 - ((py as f32 + 0.5) / frame.height as f32) * 2.0;
+        let mut px = 0u32;
+        while px < frame.width {
+            let ndc_x =
+                ((px as f32 + 0.5) / frame.width as f32) * 2.0 - 1.0;
+            let d = [ndc_x * tan_x, ndc_y * s.tan_half_y, -1.0];
+            let (object, depth, rgb) = surface_at(s, d, &sss_lut);
+            gb.id.push(object);
+            gb.depth.push(depth);
+            gb.rgb.extend_from_slice(&rgb[..]);
+            px += 1;
+        }
+        py += 1;
+    }
+    Ok(gb)
+}
+
+/// One centre pixel's gather over the field: rejected
+/// value, plain value, accepted weight fraction, and the
+/// tap classification counts. With `constant` the tap
+/// radiance is SSS_GBUFFER_CONSTANT everywhere (id/depth
+/// still the real field): the conservation audit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GatherAt {
+    pub value: f32,
+    pub plain_value: f32,
+    pub accepted_fraction: f32,
+    pub id_rejected: usize,
+    pub depth_rejected: usize,
+    pub out_of_frame: usize,
+    pub cross_id_weight: f32,
+    /// Radiance range of the accepted same-object taps
+    /// (centre included): the rejected value is a convex
+    /// combination of exactly these, so it must lie in
+    /// [same_min, same_max] -- the auditable no-bleed
+    /// bound (a cross-silhouette leak would break it
+    /// wherever the neighbour object is brighter/darker
+    /// than every same-object tap).
+    pub same_min: f32,
+    pub same_max: f32,
+}
+
+pub fn gather_at(
+    gb: &GBuffer,
+    px: u32,
+    py: u32,
+    samples: &Vec<DiskSample>,
+    depth_threshold: f32,
+    constant: bool,
+) -> Result<GatherAt, &'static str> {
+    if px >= gb.width || py >= gb.height {
+        return Err("gbuffer gather centre outside frame");
+    }
+    if samples.len() == 0 {
+        return Err("gbuffer gather needs samples");
+    }
+    if !(depth_threshold >= 0.0) || !depth_threshold.is_finite() {
+        return Err("gbuffer gather depth threshold bad");
+    }
+    let centre = (py * gb.width + px) as usize;
+    let centre_id = gb.id[centre];
+    let centre_depth = gb.depth[centre];
+    let centre_lum = if constant {
+        SSS_GBUFFER_CONSTANT
+    } else {
+        gb.lum_at(centre)
+    };
+    let mut acc = 0.0f32;
+    let mut w_acc = 0.0f32;
+    let mut plain_acc = 0.0f32;
+    let mut plain_w = 0.0f32;
+    let mut w_total = 0.0f32;
+    let mut out = GatherAt {
+        value: centre_lum,
+        plain_value: centre_lum,
+        accepted_fraction: 0.0,
+        id_rejected: 0,
+        depth_rejected: 0,
+        out_of_frame: 0,
+        cross_id_weight: 0.0,
+        same_min: centre_lum,
+        same_max: centre_lum,
+    };
+    let mut i = 0usize;
+    while i < samples.len() {
+        let s = samples[i];
+        if !(s.weight >= 0.0) || !s.weight.is_finite() {
+            return Err("gbuffer gather sample weight bad");
+        }
+        w_total += s.weight;
+        let nx = (px as f32 + s.dx * SSS_GBUFFER_PX_PER_D + 0.5).floor();
+        let ny = (py as f32 + s.dy * SSS_GBUFFER_PX_PER_D + 0.5).floor();
+        if nx < 0.0 || ny < 0.0
+            || nx >= gb.width as f32
+            || ny >= gb.height as f32
+        {
+            out.out_of_frame += 1;
+            i += 1;
+            continue;
+        }
+        let at = (ny as u32 * gb.width + nx as u32) as usize;
+        let lum = if constant {
+            SSS_GBUFFER_CONSTANT
+        } else {
+            gb.lum_at(at)
+        };
+        if !lum.is_finite() || !gb.depth[at].is_finite() {
+            return Err("gbuffer gather tap not finite");
+        }
+        plain_acc += s.weight * lum;
+        plain_w += s.weight;
+        if gb.id[at] != centre_id {
+            out.id_rejected += 1;
+            out.cross_id_weight += s.weight;
+        } else if (gb.depth[at] - centre_depth).abs() > depth_threshold {
+            out.depth_rejected += 1;
+        } else {
+            acc += s.weight * lum;
+            w_acc += s.weight;
+            out.same_min = out.same_min.min(lum);
+            out.same_max = out.same_max.max(lum);
+        }
+        i += 1;
+    }
+    if !(w_total > 0.0) {
+        return Err("gbuffer gather total weight not positive");
+    }
+    if w_acc > 0.0 {
+        out.value = acc / w_acc;
+    }
+    if plain_w > 0.0 {
+        out.plain_value = plain_acc / plain_w;
+    }
+    out.accepted_fraction = w_acc / w_total;
+    Ok(out)
+}
+
+/// Whole-field audit: every pixel gathered rejected,
+/// plain and constant. `bound_violations` counts pixels
+/// whose rejected value escapes the accepted same-object
+/// radiance range [same_min, same_max] -- the convex-
+/// combination bound a cross-silhouette leak would break.
+/// `plain_bleed_*` is |plain - rejected| over silhouette
+/// pixels (centre disk reaches another object): the
+/// cross-contour leak the plain gather commits and the
+/// rejection removes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GBufferAudit {
+    pub counts: [usize; GB_OBJECT_COUNT],
+    pub depth_min: f32,
+    pub depth_max: f32,
+    pub silhouette_pixels: usize,
+    pub plain_bleed_max: f32,
+    pub plain_bleed_mean: f32,
+    pub const_max_err: f32,
+    pub accepted_fraction_min: f32,
+    pub accepted_fraction_mean: f32,
+    pub id_rejected_taps: u64,
+    pub depth_rejected_taps: u64,
+    pub bound_violations: u64,
+    pub bound_overshoot_max: f32,
+}
+
+pub fn gather_audit(
+    gb: &GBuffer,
+    samples: &Vec<DiskSample>,
+    depth_threshold: f32,
+) -> Result<GBufferAudit, &'static str> {
+    if gb.pixels() == 0 || gb.id.len() != gb.pixels()
+        || gb.depth.len() != gb.pixels()
+        || gb.rgb.len() != gb.pixels() * 3
+    {
+        return Err("gbuffer audit field shape mismatch");
+    }
+    let mut audit = GBufferAudit {
+        counts: [0; GB_OBJECT_COUNT],
+        depth_min: f32::MAX,
+        depth_max: 0.0,
+        silhouette_pixels: 0,
+        plain_bleed_max: 0.0,
+        plain_bleed_mean: 0.0,
+        const_max_err: 0.0,
+        accepted_fraction_min: 1.0,
+        accepted_fraction_mean: 0.0,
+        id_rejected_taps: 0,
+        depth_rejected_taps: 0,
+        bound_violations: 0,
+        bound_overshoot_max: 0.0,
+    };
+    let mut bleed_sum = 0.0f32;
+    let mut py = 0u32;
+    while py < gb.height {
+        let mut px = 0u32;
+        while px < gb.width {
+            let at = (py * gb.width + px) as usize;
+            if (gb.id[at] as usize) < GB_OBJECT_COUNT {
+                audit.counts[gb.id[at] as usize] += 1;
+            }
+            audit.depth_min = audit.depth_min.min(gb.depth[at]);
+            audit.depth_max = audit.depth_max.max(gb.depth[at]);
+            let g = gather_at(gb, px, py, samples, depth_threshold, false)?;
+            let c = gather_at(gb, px, py, samples, depth_threshold, true)?;
+            audit.const_max_err = audit
+                .const_max_err
+                .max((c.value - SSS_GBUFFER_CONSTANT).abs());
+            audit.accepted_fraction_min =
+                audit.accepted_fraction_min.min(g.accepted_fraction);
+            audit.accepted_fraction_mean += g.accepted_fraction;
+            audit.id_rejected_taps += g.id_rejected as u64;
+            audit.depth_rejected_taps += g.depth_rejected as u64;
+            let over = (g.same_min - g.value)
+                .max(g.value - g.same_max)
+                .max(0.0);
+            // f32 rounding at panel radiance ~2.8 gives
+            // overshoot ~2.4e-6; 1e-5 is the honest bound.
+            if over > 1.0e-5 {
+                audit.bound_violations += 1;
+            }
+            audit.bound_overshoot_max =
+                audit.bound_overshoot_max.max(over);
+            if g.cross_id_weight > 0.0 {
+                audit.silhouette_pixels += 1;
+                let bleed = (g.plain_value - g.value).abs();
+                audit.plain_bleed_max = audit.plain_bleed_max.max(bleed);
+                bleed_sum += bleed;
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+    if audit.silhouette_pixels > 0 {
+        audit.plain_bleed_mean =
+            bleed_sum / audit.silhouette_pixels as f32;
+    }
+    audit.accepted_fraction_mean /= gb.pixels() as f32;
+    Ok(audit)
+}
+
+/// Deterministic GPU probe centres: half silhouette
+/// pixels (id differs from the right or down neighbour,
+/// evenly strided over the scan) and half interior grid
+/// pixels, so the GPU gather is audited exactly where
+/// rejection bites and where it must not. Loud when the
+/// field cannot supply the probes.
+pub fn select_probes(
+    gb: &GBuffer,
+    count: usize,
+) -> Result<Vec<u32>, &'static str> {
+    if count == 0 || count % 2 != 0 || count > gb.pixels() {
+        return Err("gbuffer probe count invalid");
+    }
+    let mut silhouette: Vec<u32> = Vec::new();
+    let mut py = 0u32;
+    while py < gb.height {
+        let mut px = 0u32;
+        while px < gb.width {
+            let at = (py * gb.width + px) as usize;
+            let right_diff = px + 1 < gb.width
+                && gb.id[at + 1] != gb.id[at];
+            let down_diff = py + 1 < gb.height
+                && gb.id[at + gb.width as usize] != gb.id[at];
+            if right_diff || down_diff {
+                silhouette.push(at as u32);
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+    if silhouette.len() < count / 2 {
+        return Err("gbuffer field lacks silhouette probes");
+    }
+    let mut probes: Vec<u32> = Vec::new();
+    let half = count / 2;
+    let mut i = 0usize;
+    while i < half {
+        probes.push(silhouette[i * silhouette.len() / half]);
+        i += 1;
+    }
+    let total = gb.pixels();
+    let mut j = 0usize;
+    while j < half {
+        // Interior grid: offset by half a stride so grid
+        // probes do not duplicate the silhouette scan.
+        let at = ((2 * j + 1) * total / (2 * half)) as u32;
+        probes.push(at);
+        j += 1;
+    }
+    Ok(probes)
+}

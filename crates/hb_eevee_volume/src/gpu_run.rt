@@ -11,7 +11,8 @@ use crate::exec;
 use crate::gpu_kernels::gpu_modules;
 use crate::gpu_plan::{
     gpu_params_frame, gpu_stages_frame, GPU_INTEGRATED_STRIDE,
-    GPU_PARAM_FLOATS, GPU_SCATTER_STRIDE, GPU_SSS_PAIRS, GPU_SSS_TAPS,
+    GPU_PARAM_FLOATS, GPU_SCATTER_STRIDE, GPU_SSS_GBUFFER_PROBES,
+    GPU_SSS_OUT, GPU_SSS_PAIRS,
 };
 use crate::scene::{
     bake_scene_shadow, car_scene, render_scene_frame,
@@ -236,19 +237,28 @@ unsafe fn run_on_device(
     };
     // Buffers: 0 params, 1 occ, 2 scatter, 3 integrated,
     // 4 pixels, 5 sss samples, 6 sss out, 7 shadow atlas,
-    // 8 scatter image (bloom feed), 9 bloom halo;
-    // sizes from the composite frame descriptor.
-    let sizes: [usize; 10] = [
-        GPU_PARAM_FLOATS,
-        frame.froxels() as usize,
+    // 8 scatter image (bloom feed), 9 bloom halo,
+    // 10 gbuffer lum/id/depth, 11 gbuffer probe indices.
+    // Materialise the scene id/depth field (gbuffer.rt)
+    // the SSS probe gather rejects over.
+    let gb = match crate::gbuffer::materialize(desc, frame) {
+        Ok(v) => v,
+        Err(e) => return GpuOutcome::Failed(format!("gbuffer: {}", e)),
+    };
+    let gb_probes = match crate::gbuffer::select_probes(
+        &gb, GPU_SSS_GBUFFER_PROBES as usize,
+    ) {
+        Ok(v) => v,
+        Err(e) => return GpuOutcome::Failed(format!("gb probes: {}", e)),
+    };
+    let sizes: [usize; 12] = [
+        GPU_PARAM_FLOATS, frame.froxels() as usize,
         frame.froxels() as usize * GPU_SCATTER_STRIDE as usize,
         frame.froxels() as usize * GPU_INTEGRATED_STRIDE as usize,
-        frame.pixels() as usize * 3,
-        samples.len() * 3,
-        GPU_SSS_TAPS as usize,
-        SHADOW_ATLAS_FLOATS,
-        frame.pixels() as usize * 3,
-        frame.pixels() as usize * 3,
+        frame.pixels() as usize * 3, samples.len() * 3,
+        GPU_SSS_OUT as usize, SHADOW_ATLAS_FLOATS,
+        frame.pixels() as usize * 3, frame.pixels() as usize * 3,
+        frame.pixels() as usize * 3, GPU_SSS_GBUFFER_PROBES as usize,
     ];
     let mut buffers: Vec<GpuBuffer> = Vec::new();
     let mut i = 0usize;
@@ -270,6 +280,11 @@ unsafe fn run_on_device(
         j += 1;
     }
     upload(&buffers[5], &sample_data[..]);
+    upload(&buffers[10], &gb.upload_data()[..]);
+    let mut probe_data: Vec<f32> = Vec::new();
+    let mut pj = 0usize;
+    while pj < gb_probes.len() { probe_data.push(gb_probes[pj] as f32); pj += 1; }
+    upload(&buffers[11], &probe_data[..]);
     // Sentinel-fill outputs so a dead dispatch cannot
     // pass as zeros matching nothing: occ/pixels/sss get
     // -777, integrated transmittance would stay -777.
@@ -304,13 +319,9 @@ unsafe fn run_on_device(
     if r != VK_SUCCESS {
         return err_at("vkCreateDescriptorPool", r);
     }
-    let binding_map: [[usize; 4]; 6] = [
-        [0, 1, 0, 0],
-        [0, 1, 2, 7],
-        [0, 2, 3, 0],
-        [0, 3, 4, 8],
-        [0, 5, 6, 0],
-        [0, 8, 9, 0],
+    let binding_map: [[usize; 5]; 6] = [
+        [0, 1, 0, 0, 0], [0, 1, 2, 7, 0], [0, 2, 3, 0, 0],
+        [0, 3, 4, 8, 0], [0, 5, 6, 10, 11], [0, 8, 9, 0, 0],
     ];
     let mut pipelines: Vec<StagePipeline> = Vec::new();
     let mut s = 0usize;
@@ -570,6 +581,14 @@ unsafe fn run_on_device(
     };
     let sss_max_diff = sss_audit.step_max_diff;
     let sss_const_max_diff = sss_audit.const_max_diff;
+    // G-buffer rejection audit: whole-field CPU gather
+    // (bound/constant/plain-bleed) + GPU probe twin.
+    let gb_audit = match crate::gbuffer::gather_audit(
+        &gb, samples, sss_kernel::SSS_REJECT_DEPTH_THRESHOLD,
+    ) { Ok(a) => a, Err(e) => return GpuOutcome::Failed(format!("gb audit: {}", e)) };
+    let gb_probe = match crate::gpu_sss::gbuffer_probe_audit(
+        &sss_out, &gb, &gb_probes, samples,
+    ) { Ok(a) => a, Err(e) => return GpuOutcome::Failed(format!("gb probe audit: {}", e)) };
 
     let cpu_stats = cpu.stats;
     let occ_diff = (occupied as f32 - cpu_stats.occupied as f32).abs()
@@ -589,36 +608,15 @@ unsafe fn run_on_device(
     lines.push(format!("frame_froxels={}", frame.froxels()));
     lines.push(format!("frame_columns={}", frame.columns()));
     lines.push(format!("frame_pixels={}", frame.pixels()));
-    lines.push(format!(
-        "sss_channel={:.6}",
-        params[crate::gpu_plan::PARAM_SSS_CHANNEL]
-    ));
+    lines.push(format!("sss_channel={:.6}", params[crate::gpu_plan::PARAM_SSS_CHANNEL]));
     lines.push(format!("scene_density_base={:.6}", desc.density_base));
-    lines.push(format!(
-        "cpu_clear_mean_transmittance={:.6}",
-        clear.stats.mean_transmittance
-    ));
-    lines.push(format!(
-        "cpu_volume_delta_r={:.6}",
-        cpu_stats.mean_rgb[0] - clear.stats.mean_rgb[0]
-    ));
-    lines.push(format!(
-        "cpu_volume_delta_g={:.6}",
-        cpu_stats.mean_rgb[1] - clear.stats.mean_rgb[1]
-    ));
-    lines.push(format!(
-        "cpu_volume_delta_b={:.6}",
-        cpu_stats.mean_rgb[2] - clear.stats.mean_rgb[2]
-    ));
+    lines.push(format!("cpu_clear_mean_transmittance={:.6}", clear.stats.mean_transmittance));
+    lines.push(format!("cpu_volume_delta_r={:.6}", cpu_stats.mean_rgb[0] - clear.stats.mean_rgb[0]));
+    lines.push(format!("cpu_volume_delta_g={:.6}", cpu_stats.mean_rgb[1] - clear.stats.mean_rgb[1]));
+    lines.push(format!("cpu_volume_delta_b={:.6}", cpu_stats.mean_rgb[2] - clear.stats.mean_rgb[2]));
     if desc.name == "welcome" {
-        lines.push(format!(
-            "welcome_fog_sigma={:.6}",
-            WELCOME_FOG_SIGMA
-        ));
-        lines.push(format!(
-            "welcome_sss_channel={:.6}",
-            WELCOME_SSS_CHANNEL
-        ));
+    lines.push(format!("welcome_fog_sigma={:.6}", WELCOME_FOG_SIGMA));
+    lines.push(format!("welcome_sss_channel={:.6}", WELCOME_SSS_CHANNEL));
     }
     // SSS analytic channel + formula-generated LUT audit
     // (every scene; delta exactly 0 when channel is 0).
@@ -630,37 +628,16 @@ unsafe fn run_on_device(
             return GpuOutcome::Failed(format!("sss lut sweep: {}", e));
         }
     };
-    lines.push(format!(
-        "sss_lut_size={}",
-        sss_kernel::SSS_LUT_SIZE
-    ));
+    lines.push(format!("sss_lut_size={}", sss_kernel::SSS_LUT_SIZE));
     lines.push(format!("sss_lut_max_error={:.8}", lut_err));
-    lines.push(format!(
-        "sss_thickness={:.6}",
-        params[crate::gpu_plan::PARAM_SSS_THICKNESS]
-    ));
-    lines.push(format!(
-        "sss_radius_r={:.6}",
-        params[crate::gpu_plan::PARAM_SSS_RADIUS]
-    ));
-    lines.push(format!(
-        "cpu_sss_delta_r={:.6}",
-        cpu_stats.mean_rgb[0] - sss_off.stats.mean_rgb[0]
-    ));
-    lines.push(format!(
-        "cpu_sss_delta_g={:.6}",
-        cpu_stats.mean_rgb[1] - sss_off.stats.mean_rgb[1]
-    ));
-    lines.push(format!(
-        "cpu_sss_delta_b={:.6}",
-        cpu_stats.mean_rgb[2] - sss_off.stats.mean_rgb[2]
-    ));
+    lines.push(format!("sss_thickness={:.6}", params[crate::gpu_plan::PARAM_SSS_THICKNESS]));
+    lines.push(format!("sss_radius_r={:.6}", params[crate::gpu_plan::PARAM_SSS_RADIUS]));
+    lines.push(format!("cpu_sss_delta_r={:.6}", cpu_stats.mean_rgb[0] - sss_off.stats.mean_rgb[0]));
+    lines.push(format!("cpu_sss_delta_g={:.6}", cpu_stats.mean_rgb[1] - sss_off.stats.mean_rgb[1]));
+    lines.push(format!("cpu_sss_delta_b={:.6}", cpu_stats.mean_rgb[2] - sss_off.stats.mean_rgb[2]));
     // Froxel x shadow audit: params mode/res, atlas
     // occupancy, shadow twin delta, meanT identity.
-    lines.push(format!(
-        "shadow_mode={:.6}",
-        params[crate::gpu_plan::PARAM_SHADOW_MODE]
-    ));
+    lines.push(format!("shadow_mode={:.6}", params[crate::gpu_plan::PARAM_SHADOW_MODE]));
     lines.push(format!("shadow_res={}", SHADOW_RES));
     // Light-probe SH audit: params mode + L1/L2 magnitudes.
     let mut sh_max_abs = 0.0f32; let mut shi = crate::gpu_plan::PARAM_PROBE_SH; while shi < crate::gpu_plan::PARAM_PROBE_SH2 { sh_max_abs = sh_max_abs.max(params[shi].abs()); shi += 1; } let mut sh2_max_abs = 0.0f32; while shi < GPU_PARAM_FLOATS { sh2_max_abs = sh2_max_abs.max(params[shi].abs()); shi += 1; }
@@ -758,6 +735,14 @@ unsafe fn run_on_device(
     lines.push(format!("cpu_sss_reject_centre={:.6}", sss_audit.reject_centre));
     lines.push(format!("cpu_sss_reject_accepted_centre={:.6}", sss_audit.accepted_centre));
     lines.push(format!("gpu_sss_reject_tap80={:.6}", sss_out[80]));
+    lines.push(format!("gbuffer_body_px={}", gb_audit.counts[2])); lines.push(format!("gbuffer_panel_px={}", gb_audit.counts[3] + gb_audit.counts[4])); lines.push(format!("gbuffer_floor_px={}", gb_audit.counts[1])); lines.push(format!("gbuffer_backdrop_px={}", gb_audit.counts[0]));
+    lines.push(format!("gbuffer_depth_min={:.6}", gb_audit.depth_min)); lines.push(format!("gbuffer_depth_max={:.6}", gb_audit.depth_max)); lines.push(format!("gbuffer_silhouette_px={}", gb_audit.silhouette_pixels));
+    lines.push(format!("cpu_gbuffer_plain_bleed_max={:.8}", gb_audit.plain_bleed_max)); lines.push(format!("cpu_gbuffer_plain_bleed_mean={:.8}", gb_audit.plain_bleed_mean));
+    lines.push(format!("cpu_gbuffer_bound_violations={}", gb_audit.bound_violations)); lines.push(format!("cpu_gbuffer_bound_overshoot_max={:.8}", gb_audit.bound_overshoot_max));
+    lines.push(format!("cpu_gbuffer_const_max_err={:.8}", gb_audit.const_max_err)); lines.push(format!("cpu_gbuffer_accepted_min={:.6}", gb_audit.accepted_fraction_min)); lines.push(format!("cpu_gbuffer_accepted_mean={:.6}", gb_audit.accepted_fraction_mean));
+    lines.push(format!("cpu_gbuffer_id_rejected_taps={}", gb_audit.id_rejected_taps)); lines.push(format!("cpu_gbuffer_depth_rejected_taps={}", gb_audit.depth_rejected_taps));
+    lines.push(format!("gpu_gbuffer_field_max_diff={:.8}", gb_probe.field_max_diff)); lines.push(format!("gpu_gbuffer_const_max_diff={:.8}", gb_probe.const_max_diff)); lines.push(format!("gpu_gbuffer_const_err_max={:.8}", gb_probe.const_err_max));
+    lines.push(format!("cpu_gbuffer_probe_plain_bleed_max={:.8}", gb_probe.plain_bleed_max)); lines.push(format!("cpu_gbuffer_probe_accepted_min={:.6}", gb_probe.accepted_fraction_min));
     // Froxel-glow bloom audit: params chain, scatter
     // feed, halo strength/coverage GPU vs CPU, and
     // composite visibility (byte delta vs pre-bloom).
@@ -858,6 +843,11 @@ unsafe fn run_on_device(
         || sss_audit.reject_bleed > 1.0e-6 || !(sss_audit.plain_centre > 0.2)
         || sss_audit.reject_centre != 0.0 {
         fail.push_str("sss rejection gather off CPU/not sharp; ");
+    }
+    if gb_audit.bound_violations != 0 || gb_audit.const_max_err > 1.0e-5
+        || gb_probe.field_max_diff > 1.0e-4 || gb_probe.const_max_diff > 1.0e-5
+        || gb_probe.const_err_max > 1.0e-5 || !(gb_probe.plain_bleed_max > 0.0) {
+        fail.push_str("gbuffer rejection bleed/const/GPU drift; ");
     }
     if desc.name == "welcome" {
         // Fog channel must be present but thin (exp2

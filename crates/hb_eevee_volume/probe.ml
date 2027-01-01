@@ -183,6 +183,32 @@ let () =
        (value "sss_reject_edge") (value "sss_plain_edge")
        (value "sss_reject_accepted") (value "sss_reject_const")
        (value "sss_reject_const_accepted"));
+  (* G-buffer rejection on the materialised welcome/car
+     id/depth field: body/panel census real, plain gather
+     bleeds across silhouettes, rejected value never
+     escapes the same-object range, constant conserved. *)
+  check "gbuffer welcome/car rejection no bleed + const"
+    (value "welcome_gbuffer_body_px" > 0.
+     && value "welcome_gbuffer_panel_px" > 0.
+     && value "welcome_gbuffer_silhouette_px" > 0.
+     && value "welcome_gbuffer_plain_bleed_max" > 0.05
+     && value "welcome_gbuffer_bound_violations" = 0.
+     && value "welcome_gbuffer_const_max_err" <= 1e-5
+     && value "welcome_gbuffer_id_rejected_taps" > 0.
+     && value "welcome_gbuffer_depth_rejected_taps" > 0.
+     && value "car_gbuffer_body_px" > 0.
+     && value "car_gbuffer_panel_px" > 0.
+     && value "car_gbuffer_plain_bleed_max" > 0.01
+     && value "car_gbuffer_bound_violations" = 0.
+     && value "car_gbuffer_const_max_err" <= 1e-5
+     && value "car_gbuffer_id_rejected_taps" > 0.)
+    (Printf.sprintf
+       "welcome bleed %.6f/%.6f const %.2e car bleed %.6f const %.2e"
+       (value "welcome_gbuffer_plain_bleed_max")
+       (value "welcome_gbuffer_plain_bleed_mean")
+       (value "welcome_gbuffer_const_max_err")
+       (value "car_gbuffer_plain_bleed_max")
+       (value "car_gbuffer_const_max_err"));
   (* Exec frame: stat lines + independent PPM byte audit *)
   check "exec grid 80x45x64"
     (value "exec_tex_x" = 80. && value "exec_tex_y" = 45.
@@ -520,6 +546,7 @@ let () =
       "src/gpu_light_probe.rt"; "src/gpu_shadow.rt";
       "src/selftest_light_probe.rt";
       "src/gpu_sss.rt"; "src/selftest_sss_reject.rt";
+      "src/gbuffer.rt"; "src/selftest_gbuffer.rt";
       "src/gpu_main.rt"; "probe.ml"; "gpu_probe.ml" ]
   in
   List.iter

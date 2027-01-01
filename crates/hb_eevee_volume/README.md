@@ -75,7 +75,12 @@ exactly 0) + grazing slab thickness/cos_view capped
 3x, replacing the flat body-centre incident; cone/
 shadow exclusion registered, test channel only;
 object-id/depth rejection gather with renormalisation,
-CPU + GPU taps 64..128 sharp-edge/constant-preserved),
+CPU + GPU taps 64..128 sharp-edge/constant-preserved;
+rejection now also runs over the materialised scene
+G-buffer -- `gbuffer` id/depth/radiance field from the
+same SceneDesc geometry resolve shades, whole-field
+no-bleed bound + constant conservation audit, GPU probe
+gather outputs 128..640 field/constant twin),
 and the GPU
 compute face: `gpu_plan` (own GLSL for occupancy /
 scatter / integrate / resolve / sss_gather / bloom +
@@ -122,9 +127,10 @@ GI bake; shadow
 atlas likewise analytic occluder proxies, not true
 GLB depth; PCSS blocker search window 3x3 + penumbra
 cap 4 texels truncate wider penumbrae), SSS cone/
-shadow-coupled entry and rejection against a real scene
-G-buffer (synthetic surface fields execute; per-pixel
-id/depth feed not wired), history reprojection
+shadow-coupled entry (rejection executes over the
+materialised analytic-geometry G-buffer; cross-line
+deferred/GLB G-buffer merge not wired -- body is still
+the analytic cube proxy), history reprojection
 execution, 3D-texture froxel
 layout and real-GPU frame rate are not wired/verified
 (analytic spot/occluder shadow, SSBO form, SwiftShader

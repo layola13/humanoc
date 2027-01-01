@@ -1,0 +1,227 @@
+// SSS rejection over the materialised scene G-buffer
+// selftests (eevee line 5, G-buffer round): welcome/car
+// id/depth field shape + object census, radiance equals
+// the resolve scene colour (clear-air twin hdr), whole-
+// field gather audit (no cross-silhouette bleed bound,
+// plain bleed real, constant conservation, depth arm
+// exercised), probe selection, loud negatives, GPU chain
+// (stage bindings/invocations, GLSL gbuffer text, SPIR-V
+// sane/deterministic). Split from selftest.rt (1000-line
+// cap); counts add into the same total. bob traced sole
+// acceptance; fields are audit values, never preview.
+
+use crate::composite::preview_frame;
+use crate::gbuffer::{
+    gather_at, gather_audit, materialize, select_probes, GB_BACKDROP,
+    GB_BODY, GB_FLOOR, GB_PANEL0, GB_PANEL1,
+};
+use crate::gpu_kernels::gpu_modules;
+use crate::gpu_plan::{
+    gpu_glsl, gpu_stages, GPU_SSS_GBUFFER_PROBES, GPU_SSS_OUT,
+    GPU_SSS_TAPS,
+};
+use crate::gpu_spirv::spirv_sane;
+use crate::scene::{car_scene, render_scene_scaled, welcome_scene};
+use crate::sss_kernel::{self, SSS_REJECT_DEPTH_THRESHOLD};
+
+fn near(a: f32, b: f32, eps: f32) -> bool {
+    (a - b).abs() <= eps
+}
+
+pub fn run() -> Result<usize, &'static str> {
+    let mut n = 0usize;
+    let frame = preview_frame();
+    let samples = sss_kernel::disk_samples(64)?;
+    let thr = SSS_REJECT_DEPTH_THRESHOLD;
+    // Welcome field: every object class present (body
+    // cube, twin softbox panels, floor, backdrop), depth
+    // finite positive, body nearer than backdrop, panels
+    // brighter than body (the bleed source rejection
+    // must keep off the body/floor).
+    let welcome = welcome_scene();
+    let wgb = materialize(&welcome, frame)?;
+    let mut census = 0usize;
+    let mut i = 0usize;
+    while i < 5 {
+        census += wgb.count_of(i as u32);
+        i += 1;
+    }
+    let mut body_depth_max = 0.0f32;
+    let mut panel_lum_min = f32::MAX;
+    let mut body_lum_max = 0.0f32;
+    let mut at = 0usize;
+    let mut depth_ok = true;
+    while at < wgb.pixels() {
+        if !(wgb.depth[at] > 0.0) || !wgb.depth[at].is_finite() {
+            depth_ok = false;
+        }
+        if wgb.id[at] == GB_BODY {
+            body_depth_max = body_depth_max.max(wgb.depth[at]);
+            body_lum_max = body_lum_max.max(wgb.lum_at(at));
+        }
+        if wgb.id[at] == GB_PANEL0 || wgb.id[at] == GB_PANEL1 {
+            panel_lum_min = panel_lum_min.min(wgb.lum_at(at));
+        }
+        at += 1;
+    }
+    if census != wgb.pixels()
+        || wgb.count_of(GB_BODY) == 0
+        || wgb.count_of(GB_PANEL0) == 0
+        || wgb.count_of(GB_PANEL1) == 0
+        || wgb.count_of(GB_FLOOR) == 0
+        || wgb.count_of(GB_BACKDROP) == 0
+        || !depth_ok
+        || !(body_depth_max < welcome.range_end)
+        || !(panel_lum_min > body_lum_max)
+    {
+        return Err("gbuffer welcome field census/depth");
+    }
+    n += 1;
+    // Radiance truth: materialised rgb equals the resolve
+    // scene colour, read back through the clear-air twin
+    // (density 0 => scatter 0, transmittance 1, hdr is
+    // exactly the scene colour resolve shaded).
+    let clear = render_scene_scaled(&welcome, 0.0, 1.0)?;
+    let mut rgb_diff = 0.0f32;
+    let mut k = 0usize;
+    while k < wgb.rgb.len() {
+        rgb_diff = rgb_diff.max((wgb.rgb[k] - clear.hdr[k]).abs());
+        k += 1;
+    }
+    if rgb_diff > 1.0e-6 {
+        return Err("gbuffer welcome radiance vs resolve scene");
+    }
+    n += 1;
+    // Whole-field welcome audit: silhouette pixels exist,
+    // plain gather bleeds across them measurably, the
+    // rejected value never escapes the same-object range,
+    // constant field conserved, both rejection arms fire.
+    let wa = gather_audit(&wgb, &samples, thr)?;
+    if wa.silhouette_pixels == 0
+        || !(wa.plain_bleed_max > 0.05)
+        || !(wa.plain_bleed_mean > 0.0)
+        || wa.bound_violations != 0
+        || wa.bound_overshoot_max > 1.0e-5
+        || wa.const_max_err > 1.0e-5
+        || wa.id_rejected_taps == 0
+        || wa.depth_rejected_taps == 0
+        || !(wa.accepted_fraction_min > 0.0)
+        || !(wa.accepted_fraction_mean < 1.0)
+        || !(wa.depth_min > 0.0)
+        || !(wa.depth_max <= welcome.range_end)
+    {
+        return Err("gbuffer welcome gather audit");
+    }
+    n += 1;
+    // Car field + audit: body/headlight panels present,
+    // SSS channel radiance on body hits (channel > 0
+    // raises body rgb above the flat cube colour), same
+    // no-bleed bound + constant conservation.
+    let car = car_scene();
+    let cgb = materialize(&car, frame)?;
+    let mut car_body_lum_max = 0.0f32;
+    let mut at2 = 0usize;
+    while at2 < cgb.pixels() {
+        if cgb.id[at2] == GB_BODY {
+            car_body_lum_max = car_body_lum_max.max(cgb.lum_at(at2));
+        }
+        at2 += 1;
+    }
+    let flat_lum = 0.2126 * car.cube_color[0]
+        + 0.7152 * car.cube_color[1]
+        + 0.0722 * car.cube_color[2];
+    let ca = gather_audit(&cgb, &samples, thr)?;
+    if cgb.count_of(GB_BODY) == 0
+        || cgb.count_of(GB_PANEL0) + cgb.count_of(GB_PANEL1) == 0
+        || !(car_body_lum_max > flat_lum)
+        || ca.silhouette_pixels == 0
+        || !(ca.plain_bleed_max > 0.01)
+        || ca.bound_violations != 0
+        || ca.const_max_err > 1.0e-5
+        || ca.id_rejected_taps == 0
+    {
+        return Err("gbuffer car field/gather audit");
+    }
+    n += 1;
+    // Threshold arms on the real field: a huge threshold
+    // disables only the depth arm (id rejection still
+    // holds the bound, depth-rejected count drops to 0);
+    // threshold 0 keeps same-depth taps only and the
+    // constant field still conserves.
+    let wide = gather_audit(&wgb, &samples, 1.0e6)?;
+    let zero = gather_audit(&wgb, &samples, 0.0)?;
+    if wide.depth_rejected_taps != 0
+        || wide.id_rejected_taps != wa.id_rejected_taps
+        || wide.bound_violations != 0
+        || zero.depth_rejected_taps <= wa.depth_rejected_taps
+        || zero.const_max_err > 1.0e-5
+        || zero.bound_violations != 0
+    {
+        return Err("gbuffer threshold arms on real field");
+    }
+    n += 1;
+    // Probe selection: exact count, in range, first half
+    // on silhouettes (id differs from a neighbour),
+    // deterministic.
+    let probes = select_probes(&wgb, GPU_SSS_GBUFFER_PROBES as usize)?;
+    let mut probes_ok = probes.len() == GPU_SSS_GBUFFER_PROBES as usize
+        && probes == select_probes(&wgb, GPU_SSS_GBUFFER_PROBES as usize)?;
+    let mut p = 0usize;
+    while p < probes.len() / 2 {
+        let at = probes[p] as usize;
+        let px = (at as u32) % wgb.width;
+        let py = (at as u32) / wgb.width;
+        let right = px + 1 < wgb.width && wgb.id[at + 1] != wgb.id[at];
+        let down = py + 1 < wgb.height
+            && wgb.id[at + wgb.width as usize] != wgb.id[at];
+        if !right && !down {
+            probes_ok = false;
+        }
+        p += 1;
+    }
+    if !probes_ok {
+        return Err("gbuffer probe selection");
+    }
+    n += 1;
+    // Loud negatives: bad threshold (negative / NaN),
+    // centre outside frame, odd/zero probe count, bad
+    // SSS descriptor materialise.
+    let nan = 0.0f32 / 0.0f32;
+    let mut bad = welcome;
+    bad.sss_channel = -1.0;
+    if gather_at(&wgb, 0, 0, &samples, -1.0, false).is_ok()
+        || gather_at(&wgb, 0, 0, &samples, nan, false).is_ok()
+        || gather_at(&wgb, wgb.width, 0, &samples, thr, false).is_ok()
+        || gather_audit(&wgb, &samples, nan).is_ok()
+        || select_probes(&wgb, 0).is_ok()
+        || select_probes(&wgb, 255).is_ok()
+        || materialize(&bad, frame).is_ok()
+    {
+        return Err("gbuffer negative probes not loud");
+    }
+    n += 1;
+    // GPU chain: synthetic taps pinned, gbuffer probe
+    // outputs appended, stage bindings/invocations/groups,
+    // GLSL gbuffer text, SPIR-V sane + deterministic.
+    let stages = gpu_stages();
+    let glsl = match gpu_glsl(4) {
+        Some(s) => s,
+        None => return Err("gbuffer glsl stage missing"),
+    };
+    let modules = gpu_modules();
+    if GPU_SSS_TAPS != 128
+        || GPU_SSS_OUT != GPU_SSS_TAPS + 2 * GPU_SSS_GBUFFER_PROBES
+        || stages[4].bindings != 5
+        || stages[4].invocations != GPU_SSS_OUT
+        || stages[4].groups != (GPU_SSS_OUT + 63) / 64
+        || !glsl.contains("gbuf")
+        || !glsl.contains("probe_idx")
+        || !spirv_sane(&modules[4])
+        || modules[4] != gpu_modules()[4]
+        || !near(crate::gbuffer::SSS_GBUFFER_PX_PER_D, 2.0, 0.0)
+    {
+        return Err("gbuffer gpu chain");
+    }
+    n += 1;
+    Ok(n)
+}

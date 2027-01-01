@@ -793,3 +793,87 @@ plain 阶跃、32..64 plain 常量（算术序不变、逐位孪生）、
 GPU_BLOCKED、temporal reprojection、bloom ring 非 mip
 pyramid、froxel 3D 纹理形态、真 GPU 帧率未验）。
 SSS rejection 执行一项残余本轮解除。
+
+## SSS rejection 接真场景 G-buffer id/depth（线5，本轮）
+
+攻残余「拒绝 gather 的 surface 面是合成 G-buffer 替身，
+真场景 per-pixel object-id/depth 喂入未接」：新模块
+`src/gbuffer.rt`（589 行）从同一 SceneDesc 几何物化
+per-pixel id/depth/radiance 场——floor/backdrop/body
+cube/双 emissive panel 最近命中、命中序与 flat radiance
+与 composite resolve 逐式一致（含 car body 上 SSS
+surface channel），id 分 backdrop0/floor1/body2/
+panel3,4，depth=view depth。radiance 真值自证：
+materialised rgb 与 density=0 清空孪生 hdr（scatter 0、
+T 1，hdr 即 resolve scene colour）逐像素差 ≤1e-6
+（selftest 钉住）。**口径大声登记**：这是本线 analytic
+几何的真场（welcome cube/softbox、car 车身 cube 代理），
+不是 GLB/deferred 跨线帧——跨线 G-buffer 合并仍残余，
+body 仍 analytic 代理不冒充真车模。
+
+**gather**：Burley 盘采样 scale 2px/d（外层半径 ~25px，
+足以跨轮廓）、最近像素 tap、帧外 tap 拒绝不 clamp
+（clamp 会在帧边发明同物体辐射）；接受 = 同 id 且
+|depth 差| ≤ 0.5（既有单源阈值），拒绝辐射+权重同剔、
+接受权重重归一，全拒绝回退中心。全场审计
+`gather_audit`：每像素 rejected/plain/constant 三跑；
+no-bleed 界 = rejected 值必须落在接受的同物体 tap
+辐射区间 [same_min, same_max] 内（凸组合界，跨轮廓
+漏光必破界），f32 舍入 overshoot 实测 ≤2.62e-6、
+界门 1e-5。plain−rejected 于轮廓像素 = plain 跨轮廓
+漏光量。GPU：SSS stage bindings 3→5（binding3 场
+lum/id/depth、binding4 探针中心索引），输出
+128 合成 tap（算术序不变）+ 256 场探针 + 256 常量孪生
+= 640，探针半数轮廓像素半数内点网格（确定性选择）；
+GLSL 镜像 + 手发 SPIR-V 1104w，groups 2→10。
+
+验证（SwiftShader 软件 Vulkan，非真 GPU、不报帧率，
+854×480 全帧 welcome/car）：
+
+    ocaml -I tools crates/hb_eevee_volume/probe.ml
+    ocaml -I tools crates/hb_eevee_volume/gpu_probe.ml
+
+- selftest 194→**202**（+8 selftest_gbuffer：welcome
+  census/depth/panel>body 亮度、radiance=resolve 真值、
+  welcome/car 全场审计、阈值双臂（宽阈值 depth 臂关
+  id 臂仍守界、零阈值常量仍守恒）、探针选择、负探针
+  阈值负/NaN/中心越界/探针数坏/坏 SSS 描述符大声、
+  GPU chain）；probe 77 ok、gpu_probe 64 ok。
+- welcome full 场：body 18906 / panel 30075 / floor
+  164616 / backdrop 196323 px，depth 1.802723..11，
+  轮廓像素（盘达异物体）85326；plain 漏光 max
+  **1.351558** / mean **0.100829**，rejected 界违规
+  **0**（overshoot max 2.62e-6），constant 场 max err
+  **8.3e-7**，id 拒绝 tap 869290、depth 拒绝
+  1106282，accepted mean 0.952947/min 0.257812。
+- car full 场：body 31350 / panel 1347 / floor 168851 /
+  backdrop 208372，depth 2.631718..30，轮廓 54650；
+  plain 漏光 max **1.238574** / mean **0.028917**，
+  界违规 **0**（overshoot 1.19e-6），constant err
+  8.3e-7，id 拒绝 603430、depth 拒绝 2579304，
+  accepted mean 0.929867。
+- GPU=CPU：场探针 max diff **0.00000000**、常量探针
+  diff 0、常量 err 8.3e-7（welcome/car 双场同）；
+  探针 plain 漏光 max welcome 1.288191 / car 1.202513
+  （GPU 拒绝的正是这些中心）。
+- 不回退：welcome occupied GPU=CPU=1,240,344、meanT
+  0.924560/0.924561、glow 32.7559/32.7560、bloom
+  bright 45694/cover 40290；car occupied 975,346、
+  meanT 0.547655/0.547654、beam 6.9341 双侧、bloom
+  bright 1232/cover 1371——与上一轮逐位一致（gather
+  不进 scatter/bloom 喂入，无双计）；sentinel 0。
+- 证据 build/eevee-volume-{welcome,car}-full-gpu.ppm
+  + .txt（含 gbuffer_* 全统计），只在 build/，不进
+  preview/台账；bob traced 唯一验收。负探针：bad ICD
+  → BLOCKED exit 3 无帧不回退 CPU；阈值负/NaN 大声。
+  hb_cli 构建核查 ok（gbuffer 纯模块不链 libvulkan）。
+
+残余（大声登记，不假修）：场是 analytic 几何真场，
+跨线 deferred/GLB G-buffer 合并未接（body cube 代理）；
+GPU 只跑 256 探针中心（全场审计在 CPU，GPU 全场
+gather 未做）；gather 只 lum 通道（RGB 三通道 convolve
+未接 resolve 合成，SSS 通道仍 analytic transmit 项，
+不双计）；SH 只到 L2、探针烘焙自解析代理非 cubemap
+GI；其余同上（module execute GPU_BLOCKED、temporal
+reprojection、froxel 3D 纹理形态、真 GPU 帧率未验）。
+SSS rejection 真场景 G-buffer 一项残余本轮解除。
