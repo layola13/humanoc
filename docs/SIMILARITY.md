@@ -1143,3 +1143,4 @@ lut-blue.png 5399/ee9b1271），无程序化代理冒充
 | 例 | 构 | 光 | 色 | 总 | 形态/残差 |
 |---|---|---|---|---|---|
 | playcanvas_hdr | 34 | 25 | 25 | **84 ±5 未达90** | apartment+love 真资产矩阵链烘焙（spec-gloss→PBR、烘焙 emissiveTexture 原样、love 粉 FF00BB emissive）51 part，Cube.007_3 壳+7 玻璃面不载；PcApp 七系统真接 hb_pc_*、matched=53、probes=17、Extract 等价 ok 64 行、bob traced spp8 854x480 verify ok 51 parts/1 lights；残差 HDR present/colorLUT/vignette 执行、2D colors checker 排除、env IBL/CameraControls blocked，love 偏大偏高、天花可见、偏亮无蓝 LUT；150 帧交 Action |
+| playcanvas_depth_of_field | 34 | 22 | 24 | **80 ±5 未达90** | apartment+love+cat 真资产矩阵/TRS 链烘焙（spec-gloss→PBR、烘焙 emissiveTexture 原样、love 粉 emissive、cat webp→PNG 真像素+metallic 校准）51 part，Cube.007_3 壳+挑台板 Plane.016_0（切猫头）+7 玻璃面不载；PcApp 四系统真接 hb_pc_*、matched=53、probes=16、Extract 等价 ok 66 行、bob traced spp8 854x480 verify ok 51 parts/1 lights；残差 DOF kernel/vignette/env IBL/CameraControls blocked、aperture 上限下无可见景深模糊、粉 love 光晕出画、左黑面板+天花管线突出；150 帧交 Action |

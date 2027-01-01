@@ -59,7 +59,7 @@ Action，bob traced 唯一验收，fast/fastpl/GPU
 | camera-frame/anti-aliasing | 4 | 365 | examples/playcanvas_anti_aliasing | 已建例（下表，线6第4例，2027-01-01 整合入本树攻90，线5 攻90轮 90 恰线±5 不硬报） |
 | camera-frame/auto-exposure | 4 | 464 | examples/playcanvas_auto_exposure | 已建例（下表，线4第9例，80±5） |
 | camera-frame/custom-compose-shader | 4 | 341 | examples/playcanvas_custom_compose_shader | 已建例（下表，线3第11例，85±5） |
-| camera-frame/depth-of-field | 4 | 399 | — | 未映射 |
+| camera-frame/depth-of-field | 4 | 399 | examples/playcanvas_depth_of_field | 已建例（下表，线4第13例，80±5） |
 | camera-frame/dynamic-sky | 4 | 433 | — | 未映射 |
 | camera-frame/hdr | 4 | 412 | examples/playcanvas_hdr | 已建例（下表，线3第12例，84±5） |
 | camera-frame/ink-outline | 4 | 671 | examples/playcanvas_ink_outline | 已建例（下表，线4第8例，线5攻90轮 90 恰线±5） |
@@ -76,16 +76,17 @@ Action，bob traced 唯一验收，fast/fastpl/GPU
 | demos/villa-sales | 4 | 1561 | — | 未映射 |
 | demos/welcome | 3 | 540 | examples/playcanvas_welcome | 已建例（下表，90 恰线±5） |
 
-已建例 12/20（welcome/car/shafts/anti-aliasing/taa/
+已建例 13/20（welcome/car/shafts/anti-aliasing/taa/
 volumetric-fog/volumetric-fog-local-lights/ink-outline/
-auto-exposure/lens-flare/custom-compose-shader/hdr），
-未建 8/20。
+auto-exposure/lens-flare/custom-compose-shader/hdr/
+depth-of-field），未建 7/20。
 已建例是形态重建（main.rt + gen.ml + .humanoc），不是
 上游 example.mjs 抄码；其中各例均已真接 hb_pc_* 校验/
 声明面（Extract 等价 welcome 56/car 246/shafts 20/
 anti-aliasing 764/taa 20/volumetric-fog 24/local-lights
 109/ink-outline 23/auto-exposure 25/lens-flare 61/
-custom-compose-shader 64/hdr 64 语义行）；相似度/
+custom-compose-shader 64/hdr 64/depth-of-field 66
+语义行）；相似度/
 verify 口径见 SIMILARITY/BEVY_EXAMPLES 与 PLAYCANVAS_EVAL，
 fast 帧永不进验收。
 
@@ -435,7 +436,7 @@ vignette 参数、CameraControls 输入、env IBL 真
 
 上游：example.mjs+controls.jsx 412 行。humanoc：main.rt
 683 + gen.ml 483 + .humanoc 108 行（线3 第12例，
-2027-01-01；depth-of-field 为线4 第13例在建，不同例）。
+2027-01-01）。
 资产真载：apartment.glb（10961112B md5 1340e2e2…，
 CC BY-NC 4.0）+ love.glb（1606996B md5 e34ef9d4…，
 CC BY 4.0）+ helipad-env-atlas.png（225024B md5
@@ -465,6 +466,41 @@ verify ok 51 parts/1 lights，相似度 84±5 估
 colorLUT（lut-blue intensity1.0）/vignette 执行、
 2D checker、PerspectiveCorrection/CameraControls
 输入、env IBL、love transmission blocked。
+150 帧交 Action。
+
+## depth-of-field（camera-frame/depth-of-field → examples/playcanvas_depth_of_field）
+
+上游：example.mjs+controls.jsx 399 行。humanoc：main.rt
+656 + gen.ml 595 + .humanoc 112 行（线4 第13例，
+2027-01-01）。资产真载：apartment.glb（10961112B md5
+1340e2e2…，CC BY-NC 4.0）+ love.glb（1606996B md5
+e34ef9d4…，CC BY 4.0）+ cat.glb（3618192B md5
+d8002cf3…，Egyptian Cat Statue CC BY 4.0，EXT_texture_webp
+required、交错 stride-48 属性）+ helipad-env-atlas.png
+（225024B md5 55f5ce77…），pinned fetch 不进仓。
+
+映射/残余：apartment scale30 + love pos(-335,180,0)
+scale130 emissiveIntensity 200 粉 FF00BB + cat
+pos(-80,80,-20) scale80，矩阵/TRS 链烘焙、spec-gloss→PBR、
+烘焙 emissiveTexture 原样、cat webp 经 ffmpeg 转 PNG
+真像素（bob 无 webp 轴，缺 ffmpeg 大声失败）、cat
+metallic 1→0.2/roughness 0.55 校准（无 env 反射会黑金属）；
+51 part 真载（Cube.007_3 壳 + 挑台板 Plane.016_0 切猫头
++ 7 玻璃面不载）；host 机位校准贴 thumbnail（上游原机位
+bob 换算实测立柱挡猫）。线4 真接 hb_pc_*：PcApp 四系统
++ typed camera/render/script 行（fov80 far1500、
+CameraControls focus 猫）+ 四资产登记/ListLoader 停
+Loading + spec-gloss/transmission Supported、webp
+BobBlocked classify + LightingParams atlas 2048 +
+CameraFrame ACES/samples4（TAA 关）/bloom0.03 blurLevel7/
+vignette+DOF aux 声明+链序探针，DOF 由 bob thin-lens
+aperture 1（上限）/focus 200 执行，共享 World
+matched=53、probes=16、Extract 等价 66 行，bob traced
+spp8 preview 入 preview/png/ verify ok 51 parts/1
+lights，相似度 80±5 估（34/22/24，低于 90 如实）。
+残余：DOF kernel 参数（aux flag only、aperture 上限下
+场景尺度模糊不可见）/vignette 执行、粉 love 光晕出画、
+CameraControls 输入、env IBL、love transmission blocked。
 150 帧交 Action。
 
 ## 残余
