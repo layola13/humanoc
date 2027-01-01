@@ -17,7 +17,11 @@ soft-shadow 轮把双 softbox 的中心 shadow factor 换成
 rect emitter 逐样本可见性真执行（§12），消费轮把该
 可见性真消费进 CPU deferred 光照缓冲、GPU welcome
 帧以同一分层样本做 VSM jitter tap + blocker search
-（§13，§8/§11/§12 的 tagging/影区数已被 §13 取代）。
+（§13，§8/§11/§12 的 tagging/影区数已被 §13 取代），
+mean-gap 轮接 mirror-ray 反射 + cone 积分 + VSM
+LOD/clipmap（§14），bottom 轮修 bottom placement 并
+真执行 mirror roughness blur（§15，§14 亮度表已被
+§15 取代）。
 GPL 参考只读（`~/workspace/refs/blender`），
 LTC 表不搬、参数解析/重拟合生成（§7）。
 语义重实现、一行未抄，自有 GLSL 同样一行未抄。bob traced
@@ -30,7 +34,7 @@ ocaml -I tools crates/hb_eevee_light/probe.ml   # 仓根执行
 ```
 
 probe.ml 用 `--unproved` + 预编译 std `.rti`（`tools/rattle_std.ml`）
-独立编译 `src/main.rt`，跑 selftest（49 项）、
+独立编译 `src/main.rt`，跑 selftest（51 项）、
 打印 key=value 执行统计、写 `build/eevee_light_shadow.ppm`，并在
 OCaml 侧独立断言数字与 PPM 字节（头/尺寸/三色像素计数）。
 随后以 foreign-code 链（rattle imports/image/link，中间物
@@ -756,6 +760,115 @@ mean 0.2540/0.2761、dark 差 1.30pp、TL
 body 盒代理；样本分层确定性、非时域累积；
 VSM LOD 粗回退未执行（见 Blocked）。
 
+## 14. Mirror-ray 反射 + cone 积分 + VSM LOD/clipmap（mean-gap 轮）
+
+（补记：本节数字为该轮提交 24dba07 实测，亮度表已被 §15
+取代。）4×4 cell 诊断：顶部 backdrop 过 bob +0.07..+0.20、
+中心/中右远地板欠 −0.12..−0.28，mean 缺口是空间再分配
+不是曝光（tonemap 1.3/0.67 未动）。落地：analytic
+mirror-ray 地板反射进 specular buffer（`mirror_reflect.rt`：
+body 盒命中渐变/eye/cheek/logo albedo + backdrop glow，
+Fresnel × GGX directional albedo，elevation falloff
+(1−refl_z)²，panel 排除防 LTC 双计、roughness blur 当时
+未执行登记）；per-sample cone × visibility gate（16 分层
+emitter 样本，grid1/scale0 中心 twin 精确）；fill
+diffuse-only pool 砍 1.0→0.07；左 glow pow 5.5→8.0；
+diffuse 0.92→0.78；bloom 0.4→0.35。VSM LOD 0..3
+footprint 选择 + tagging/分配/parent-fallback 审计 +
+clipmap receiver 分配 CPU 与 GPU mode-8 viz 真执行
+（`vsm_lod.rt`），coarse-page GPU sampling + cube
+tilemap 仍 blocked。
+
+实测（SwiftShader 软件 Vulkan 非真 GPU，854×480）：
+GPU mean 0.2540→0.2715 vs bob traced 0.2761（−1.7%），
+bright 15.20 vs 15.05，dark 19.21 vs 16.98（+2.23pp
+过，placement 残余），TL 0.4715 vs 0.4759，底部
+0.1591/31.2% dark vs 0.1272/60.6%（主残余，§15 修）。
+CPU mean 0.2715 bright 15.18 dark 18.54 bottom
+0.1591/29.8%。selftest 51 项、probe 96 项全绿，负向探针
+cone 退化大声 + mirror scale0 精确零 + 坏 ICD BLOCKED
+exit 3 无帧。帧 build/ only，bob traced 唯一验收。
+
+## 15. Bottom placement + mirror roughness blur（本轮）
+
+**空间诊断先行**（4×4 cell，GPU 帧 vs bob traced，同
+probe run）：bottom 过亮全在左列（r3c0 ee 0.2758 vs bob
+0.1063、dark 13.5% vs 74.1%；bottom 中/右已在 bob 均值
+或以下），dark 过量在中心 cell r1c1/c2、r2c1/c2（ee 欠
+bob 0.17..0.24、dark 37..53% vs bob 0..9%：body 正面/
+远地板饥饿）。TL 对齐只是左过与中心欠相消。非全局曝光：
+tonemap 1.3/0.67 未动。
+
+**归因 factorial s10**（`factorial_bottom.rt`，CPU 全帧
+逐臂）：mirror 关 bottom 0.1591→0.1255、bottom_dark
+29.8%→79.0%（mirror 是 bottom pool 主项，但 TL/mean
+靠它）；env-spec 关 bottom_dark →42.4%、mean −0.014；
+glowL 关 bottom_dark →56.9% 但 bright/TL 崩；fill-diffuse
+恢复 1.0 dark 崩到 5.2%（中心饥饿确是 fill diffuse，
+但整额恢复池化 bottom）。
+
+**机制**（CPU `mirror_reflect.rt`/`lighting_buffer.rt` +
+GLSL 同公式同 strata，uniform uCore4.w=blur、
+uSoft.z=elev_pow、uCore5=body/glow/env-elev）：
+(1) **roughness blur 真执行**：8 个分层 GGX half-vector
+cone 样本（alpha=roughness²、xi=(i+0.5)/8、黄金角方位）
+平均反射 radiance，Fresnel×GGX-albedo 权重只乘一次；
+blur 关 / roughness 0 = 精确 sharp twin，mirror_scale 0
+= 精确零。地板 roughness 0.07 lobe 窄，帧效应实测小
+（s11 cal blur vs sharp：mean 0.2715 不变、bottom
+0.1591→0.1599、bright +0.02pp，如实登记不夸大）；
+机制在高 roughness 由 selftest 证明（cone spread 随
+roughness 增、roughness 0 塌缩、body 边缘 hit/miss
+混合 red 严格低于 sharp hit）。panel 仍排除（LTC 拥有
+panel specular，命中即双计，登记）。
+(2) **body/glow radiance 拆分**：mirror_scale 2.0 是对
+backdrop fraction 0.35 校准的（有效 0.7），body 命中
+全额 radiance 跑 2× 物理 Fresnel 权重 = bottom 中心
+pool；`mirror_body_scale` 0.35、`mirror_glow_fraction`
+0.5 分开。
+(3) **elevation pow 2→4** + env-specular 关（其 glow
+pool 与 mirror backdrop 双计；env elevation falloff
+`env_elev_pow` 已真执行并实测 s12：cal+env_elev3
+bottom_dark 29.8%→39.5% 但 mean −0.006，定版选择关
+env 由 mirror 独占 backdrop 反射）。
+(4) **中心回补**：fill-diffuse 0.07→0.10 + 距离归一化
+pow 2（body 在 d_ref 不动、近地板压、远地板抬）、
+diffuse 0.78→0.9、bloom 0.35→0.5、fill 0.38→0.5、
+mirror 2.0→2.6、glowL 8.7→8.2（factorial s11–s17
+逐臂，定版 s17_i7）。
+
+**实测（SwiftShader 软件 Vulkan 非真 GPU，854×480，
+selftest 51 项 + probe 全绿，帧 build/ only，bob traced
+唯一验收）**：
+
+| 量 | 上轮 GPU | 本轮 GPU | 本轮 CPU | bob traced |
+|---|---|---|---|---|
+| mean | 0.2715 | **0.2657** | 0.2658 | 0.2761 |
+| bright | 15.20% | 15.32% | 15.29% | 15.05% |
+| dark | 19.21% | **17.96%** | 17.87% | 16.98% |
+| shoulder/mid/core | 8.67/3.28/3.26 | 8.84/3.08/3.40 | 8.81/2.96/3.52 | 8.42/3.08/3.54 |
+| TL | 0.4715 | 0.4730 | 0.4729 | 0.4759 |
+| bottom mean/dark | 0.1591/31.2% | **0.1400/56.1%** | 0.1400/55.3% | 0.1272/60.6% |
+
+bottom mean 差 +0.032→+0.013、bottom dark 差
+−29.4pp→−4.5pp、dark 差 +2.23pp→+0.98pp、TL 差
+−0.0044→−0.0029；mean 差 −1.7%→−3.8% 如实登记为
+残余（s12–s16 实测：每条 mean 回补都把
+bright/shoulder/dark/bottom 换回去，frontier 已测）。
+CPU/GPU 对照：mean 差 0.0001、bright 差 0.03pp、dark
+差 0.09pp、bottom mean 精确同、bottom_dark 差 0.8pp
+（probe 带内断言）。负向探针：mirror scale0 精确零、
+blur 关/roughness 0 sharp twin 精确（selftest）、坏
+ICD BLOCKED exit 3 无帧。
+
+残余：mean −3.8%（frontier 登记）；bottom 仍
++0.013/−4.5pp；panel mirror 排除（LTC streak 承担，
+其形与 bob 窄反射仍有差）；blur 样本 8 分层确定性、
+below-horizon 样本 masking 零（与 ggx_albedo 部分
+双计，地板 roughness 下可忽略、登记）；body
+irradiance/mirror fractions 为命名校准；planar/
+envAtlas 真采样属其他线 loud blocked。
+
 ## Blocked（如实登记，不假修）
 
 - GPU compute 四相 dispatch：见 §4（lowering + sys extern
@@ -781,7 +894,7 @@ VSM LOD 粗回退未执行（见 Blocked）。
   blocked；亮源 bloom feed 已接 §9），TL/底部/dark
   差距见 §9 量化表，不冒充等价。rect 已 LTC 解析积分（§7）、
   shadow 已逐样本可见性并真消费（§12/§13）；
-  残余为 cone 中心值、解析参数域外钳制、
+  残余为解析参数域外钳制、
   specular 尾部相对误差（绝对小）；tonemap 曲线为
   命名校准，非 PC neutral / EEVEE filmic。
 - DNA/BKE 输入（功率/颜色/可见性）仍为普通参数；welcome
