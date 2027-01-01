@@ -1,0 +1,519 @@
+// Welcome scene-linear HDR chain (line6): the
+// analytic HDR reconstruction (scene_linear) of
+// the bob-traced welcome frame through the full
+// post chain in the Blender/EEVEE order --
+// GTAO -> composite -> DOF -> motion (static) ->
+// additive Karis bloom -> TAA -> film -> AgX or
+// Filmic view transform -- at 854x480 on
+// SwiftShader (software Vulkan, not real GPU).
+// This is the chain the display-referred welcome
+// run must NOT use (additive/AgX there double-
+// count/double-tonemap, BLOCKED in validate);
+// here the input is scene-linear, so additive +
+// view transform is correct and the guards pass
+// on HDR evidence in the pixels, not on a flag.
+//
+// Exposure per transform is solved (declared
+// auto-exposure, scene_linear) to the bob-traced
+// mean luminance before the chain, so the film-
+// final mean ratio vs bob isolates bloom/AO/DOF/
+// TAA deltas and the MAE is the honest curve-shape
+// + reconstruction mismatch. Nothing here claims
+// to beat bob traced; bob is sole acceptance and
+// these frames are build/ evidence only.
+//
+// Bloom non-zero is gated three ways so temporal/
+// view smoothing cannot修没 it: glow-field stats
+// on the HDR chain, display mean delta vs an
+// intensity-0 control chain (the bloom=0 form,
+// which must measure ~0 and would fail the
+// non-zero gate), and halo footprint. Firefly:
+// a single lum-64 texel injected into the HDR
+// frame, Karis vs no-Karis CPU pyramid glow in
+// its neighbourhood, then 8-frame temporal glow
+// accumulation alternating firefly on/off --
+// swing must shrink, mean glow must survive.
+// Renderer HDR dump + renderer multi-frame color
+// stay BLOCKED. Own code; GPL not copied.
+
+use crate::exec_temporal_bloom::{
+    TemporalBloomHistory, TemporalBloomParams,
+};
+use crate::gpu_bloom::bloom_cpu_variant;
+use crate::gpu_chain::{
+    run_post_chain, validate_post_chain,
+    PostChainOutput, PostChainParams, PostChainWords,
+};
+use crate::gpu_pass::{GpuOutcome, PostGpu};
+use crate::gpu_scene::Checks;
+use crate::image::{
+    image_stats, luminance, mean_abs_error, Image,
+};
+use crate::params::{BloomComposite, PostResult};
+use crate::scene_linear::{
+    hdr_stats, solve_view_exposure_ev,
+    validate_color_provenance,
+    welcome_hdr_reconstruction, ColorProvenance,
+};
+use crate::view_transform::ViewTransform;
+use crate::welcome_scene::WelcomeBuffers;
+
+/// HDR bloom profile: EEVEE-default form
+/// (params::BloomParams::defaults: threshold 0.8,
+/// knee 0.5, intensity 0.05, scatter 0.7), which
+/// assumes HDR radiance >> 1 -- true here
+/// (softbox ~6, logo ~2.55), unlike the LDR
+/// welcome profile. Declared, not rescaled.
+pub const HDR_BLOOM_THRESHOLD: f64 = 0.8;
+pub const HDR_BLOOM_KNEE: f64 = 0.5;
+pub const HDR_BLOOM_INTENSITY: f64 = 0.05;
+pub const HDR_BLOOM_SCATTER: f64 = 0.7;
+
+fn post<T>(r: PostResult<T>) -> Result<T, GpuOutcome> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(e) => Err(GpuOutcome::Err(String::from(e.msg))),
+    }
+}
+
+fn hdr_params(
+    vt: ViewTransform,
+    exposure_ev: f64,
+    bloom_intensity: f64,
+) -> PostChainParams {
+    let mut p = PostChainParams::welcome();
+    p.color_provenance =
+        ColorProvenance::AnalyticHdrReconstruction;
+    p.color_display_referred = false;
+    p.bloom_composite = BloomComposite::Additive;
+    p.bloom_threshold = HDR_BLOOM_THRESHOLD;
+    p.bloom_knee = HDR_BLOOM_KNEE;
+    p.bloom_intensity = bloom_intensity;
+    p.bloom_scatter = HDR_BLOOM_SCATTER;
+    p.bloom_levels = 6;
+    p.view_transform = vt;
+    p.view_exposure_ev = exposure_ev;
+    // Static scene/camera on this chain: true
+    // velocity exactly zero (welcome() default
+    // StaticZero), motion stage exact identity.
+    p
+}
+
+fn psnr_lum(a: &Image, b: &Image) -> f64 {
+    let mut mse = 0.0;
+    let mut i = 0usize;
+    while i < a.pixels.len() {
+        let d = luminance(a.pixels[i])
+            - luminance(b.pixels[i]);
+        mse += d * d;
+        i += 1;
+    }
+    mse /= a.pixels.len() as f64;
+    if mse > 0.0 {
+        -10.0 * mse.log10()
+    } else {
+        99.0
+    }
+}
+
+/// Glow field (pre-composite) of a CPU pyramid
+/// run: additive composite minus base.
+fn glow_cpu(
+    base: &Image,
+    karis: bool,
+) -> PostResult<Image> {
+    let comp = bloom_cpu_variant(
+        base, HDR_BLOOM_THRESHOLD, HDR_BLOOM_KNEE,
+        HDR_BLOOM_INTENSITY, HDR_BLOOM_SCATTER, 6,
+        karis, BloomComposite::Additive)?;
+    let mut glow = Image::new(base.width, base.height)?;
+    let mut i = 0usize;
+    while i < glow.pixels.len() {
+        glow.pixels[i] = [
+            comp.pixels[i][0] - base.pixels[i][0],
+            comp.pixels[i][1] - base.pixels[i][1],
+            comp.pixels[i][2] - base.pixels[i][2],
+        ];
+        i += 1;
+    }
+    Ok(glow)
+}
+
+fn mean_lum(img: &Image) -> f64 {
+    image_stats(img).mean_luminance
+}
+
+/// Mean glow luminance in the (2r+1)^2 box around
+/// (cx, cy), edge-clamped.
+fn box_mean_lum(
+    img: &Image,
+    cx: i32,
+    cy: i32,
+    r: i32,
+) -> f64 {
+    let mut sum = 0.0;
+    let mut n = 0u64;
+    let mut dy = -r;
+    while dy <= r {
+        let mut dx = -r;
+        while dx <= r {
+            sum += luminance(
+                img.get_clamped(cx + dx, cy + dy));
+            n += 1;
+            dx += 1;
+        }
+        dy += 1;
+    }
+    sum / n as f64
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_welcome_hdr(
+    gpu: &mut PostGpu,
+    words: &PostChainWords,
+    traced: &Image,
+    buf: &WelcomeBuffers,
+    out_dir: &str,
+    checks: &mut Checks,
+    report: &mut String,
+) -> Result<(), GpuOutcome> {
+    let (w, h) = (traced.width, traced.height);
+    let hdr = post(welcome_hdr_reconstruction(
+        traced, &buf.class[..]))?;
+    let stats = hdr_stats(&hdr);
+    let traced_stats = image_stats(traced);
+    // Per-class HDR mean luminance (softbox must
+    // be the HDR emitter, cube above floor/bg).
+    let mut class_sum = [0.0f64; 4];
+    let mut class_n = [0u64; 4];
+    let mut i = 0usize;
+    while i < hdr.pixels.len() {
+        let c = buf.class[i] as usize;
+        class_sum[c] += luminance(hdr.pixels[i]);
+        class_n[c] += 1;
+        i += 1;
+    }
+    let class_mean = |c: usize| -> f64 {
+        if class_n[c] > 0 {
+            class_sum[c] / class_n[c] as f64
+        } else {
+            0.0
+        }
+    };
+    report.push_str(&format!(
+        "welcome-hdr: analytic reconstruction \
+         (not renderer HDR; dump BLOCKED) mean_lum={:.4} \
+         max_lum={:.3} px>1={} ({:.4}) px>4={} \
+         class_mean bg={:.4} cube={:.4} floor={:.4} \
+         softbox={:.4} traced mean_lum={:.4} \
+         max_lum={:.4}\n",
+        stats.mean_lum, stats.max_lum, stats.px_above_1,
+        stats.frac_above_1(), stats.px_above_4,
+        class_mean(0), class_mean(1), class_mean(2),
+        class_mean(3), traced_stats.mean_luminance,
+        traced_stats.max_luminance));
+    // Measured first run: mean 0.1017 max 2.546
+    // (logo peak; traced softbox panel mean lum is
+    // only ~0.42 after bob tonemap/fog, so the
+    // declared upstream rect intensity 6 is NOT
+    // bob-scene panel radiance and the softbox
+    // class mean lands 0.6316, not ~6 -- modest
+    // HDR, registered, not inflated to the gate).
+    // px>1 = 7751 (1.89%), 19x the validate floor.
+    checks.check(
+        stats.max_lum > 2.0
+            && stats.frac_above_1() > 0.01
+            && class_mean(3) > 0.5
+            && class_mean(3) > class_mean(1) * 2.5
+            && class_mean(1) > class_mean(2),
+        "welcome HDR reconstruction evidence \
+         (softbox emitter, px>1 population)");
+
+    // ---- Provenance negative probes ----
+    // Relabel attacks must BLOCK in validate:
+    // LDR traced claimed analytic-HDR, HDR claimed
+    // display-referred, renderer-HDR claim, and
+    // bool/provenance mismatch.
+    let zero_velocity =
+        vec![[0.0f64, 0.0]; hdr.pixels.len()];
+    let agx_params = hdr_params(
+        ViewTransform::AgX, 0.0, HDR_BLOOM_INTENSITY);
+    checks.check(
+        validate_post_chain(
+            traced, &buf.depth[..], &buf.pos_view[..],
+            &buf.normal_view[..], &zero_velocity[..],
+            agx_params).is_err(),
+        "LDR traced relabeled analytic-HDR loud \
+         BLOCKED (no HDR evidence)");
+    let mut fake_display = PostChainParams::welcome();
+    fake_display.view_transform = ViewTransform::None;
+    checks.check(
+        validate_post_chain(
+            &hdr, &buf.depth[..], &buf.pos_view[..],
+            &buf.normal_view[..], &zero_velocity[..],
+            fake_display).is_err(),
+        "HDR frame claimed display-referred loud \
+         BLOCKED");
+    let mut fake_renderer = agx_params;
+    fake_renderer.color_provenance =
+        ColorProvenance::RendererHdr;
+    checks.check(
+        validate_post_chain(
+            &hdr, &buf.depth[..], &buf.pos_view[..],
+            &buf.normal_view[..], &zero_velocity[..],
+            fake_renderer).is_err(),
+        "renderer HDR claim loud BLOCKED");
+    let mut fake_bool = agx_params;
+    fake_bool.color_display_referred = true;
+    checks.check(
+        validate_post_chain(
+            &hdr, &buf.depth[..], &buf.pos_view[..],
+            &buf.normal_view[..], &zero_velocity[..],
+            fake_bool).is_err(),
+        "provenance/bool mismatch loud BLOCKED");
+    checks.check(
+        validate_color_provenance(
+            &hdr,
+            ColorProvenance::AnalyticHdrReconstruction)
+            .is_ok(),
+        "analytic HDR provenance validates on evidence");
+
+    // ---- Exposure solve + AgX/Filmic chains ----
+    let target = traced_stats.mean_luminance;
+    let agx_ev = post(solve_view_exposure_ev(
+        &hdr, ViewTransform::AgX, target))?;
+    let filmic_ev = post(solve_view_exposure_ev(
+        &hdr, ViewTransform::Filmic, target))?;
+    report.push_str(&format!(
+        "welcome-hdr: exposure solve target_mean={:.4} \
+         agx_ev={:+.3} filmic_ev={:+.3} (declared \
+         auto-exposure, stride-16 bisection)\n",
+        target, agx_ev, filmic_ev));
+
+    let run_chain = |gpu: &mut PostGpu,
+                     params: PostChainParams,
+                     checks: &mut Checks,
+                     report: &mut String|
+     -> Result<PostChainOutput, GpuOutcome> {
+        run_post_chain(
+            gpu, words, &hdr, &buf.depth[..],
+            &buf.pos_view[..], &buf.normal_view[..],
+            &zero_velocity[..], params, checks, report)
+    };
+    let agx_out = run_chain(
+        gpu,
+        hdr_params(
+            ViewTransform::AgX, agx_ev,
+            HDR_BLOOM_INTENSITY),
+        checks, report)?;
+    let filmic_out = run_chain(
+        gpu,
+        hdr_params(
+            ViewTransform::Filmic, filmic_ev,
+            HDR_BLOOM_INTENSITY),
+        checks, report)?;
+    // Bloom=0 control: same AgX chain, intensity 0.
+    // Its glow must measure ~0 (proving the gate
+    // discriminates) and the real chain's display
+    // delta against it is the visible bloom.
+    let nobloom_out = run_chain(
+        gpu,
+        hdr_params(ViewTransform::AgX, agx_ev, 0.0),
+        checks, report)?;
+
+    let describe = |name: &str,
+                    out: &PostChainOutput|
+     -> (f64, f64, f64) {
+        let mae = mean_abs_error(&out.film, traced)
+            .unwrap_or(-1.0);
+        let ratio = mean_lum(&out.film) / target;
+        (mae, psnr_lum(&out.film, traced), ratio)
+    };
+    let (agx_mae, agx_psnr, agx_ratio) =
+        describe("agx", &agx_out);
+    let (filmic_mae, filmic_psnr, filmic_ratio) =
+        describe("filmic", &filmic_out);
+    let (nobloom_mae, _, nobloom_ratio) =
+        describe("nobloom", &nobloom_out);
+    let bloom_display_delta =
+        mean_lum(&agx_out.film) - mean_lum(&nobloom_out.film);
+    report.push_str(&format!(
+        "welcome-hdr: agx film-final vs bob-traced \
+         mae={:.6} psnr_lum={:.2}dB mean_ratio={:.4} \
+         bloom glow_mean={:.6} glow_max={:.4} \
+         glow_core={:.4} halo_px={} strong_px={} \
+         bright_px={} scatter_sources={} draws={}\n",
+        agx_mae, agx_psnr, agx_ratio,
+        agx_out.bloom_glow_mean_lum,
+        agx_out.bloom_glow_max_lum,
+        agx_out.bloom_glow_core_mean_lum,
+        agx_out.bloom_halo_px, agx_out.bloom_strong_px,
+        agx_out.bloom_bright_px,
+        agx_out.scatter_sources, agx_out.draws));
+    report.push_str(&format!(
+        "welcome-hdr: filmic film-final vs bob-traced \
+         mae={:.6} psnr_lum={:.2}dB mean_ratio={:.4} \
+         (Hable form, not OCIO Filmic) | agx \
+         bloom=0 control mae={:.6} mean_ratio={:.4} \
+         glow_mean={:.6} glow_max={:.6} halo_px={} | \
+         bloom display mean_delta={:+.6}\n",
+        filmic_mae, filmic_psnr, filmic_ratio,
+        nobloom_mae, nobloom_ratio,
+        nobloom_out.bloom_glow_mean_lum,
+        nobloom_out.bloom_glow_max_lum,
+        nobloom_out.bloom_halo_px, bloom_display_delta));
+    // Gates calibrated on first measured run:
+    // AgX mae 0.029894 ratio 1.0283, Filmic mae
+    // 0.024409 ratio 1.0347, bloom=0 control mae
+    // 0.029136 ratio 1.0084 glow exactly 0, bloom
+    // glow_mean 0.006747 glow_max 0.2736 halo
+    // 28613 display delta +0.002313, scatter
+    // sources 4225. Bounds keep bloom clearly
+    // non-zero and the mean honest without
+    // claiming bob equivalence.
+    checks.check(
+        agx_ratio > 0.85 && agx_ratio < 1.20
+            && filmic_ratio > 0.85
+            && filmic_ratio < 1.20,
+        "welcome HDR AgX/Filmic mean ratio vs bob \
+         in [0.85,1.20] (exposure-solved)");
+    checks.check(
+        agx_mae < 0.05 && filmic_mae < 0.05,
+        "welcome HDR AgX/Filmic MAE vs bob < 0.05 \
+         (reconstruction+curve mismatch, reported)");
+    checks.check(
+        agx_out.bloom_glow_mean_lum > 0.005
+            && agx_out.bloom_glow_max_lum > 0.2
+            && agx_out.bloom_halo_px > 5000
+            && bloom_display_delta > 0.001,
+        "welcome HDR bloom non-zero (glow/halo/\
+         display delta vs bloom=0 control)");
+    checks.check(
+        nobloom_out.bloom_glow_mean_lum < 1.0e-6
+            && nobloom_out.bloom_halo_px == 0,
+        "bloom=0 control glow exactly zero \
+         (non-zero gate discriminates)");
+    checks.check(
+        agx_out.motion_stats.mae_vs_base == 0.0
+            && agx_out.scatter_sources > 0,
+        "welcome HDR motion static identity, DOF \
+         scatter sources present in HDR");
+
+    // ---- Firefly: Karis + temporal ----
+    // Inject one lum-64 texel at a dark background
+    // site (top-left region, class bg by mask).
+    let mut firefly = hdr.clone();
+    let (fx, fy) = (60i32, 40i32);
+    let fidx = firefly.index(fx as u32, fy as u32);
+    firefly.pixels[fidx] = [64.0, 64.0, 64.0];
+    let glow_karis = post(glow_cpu(&firefly, true))?;
+    let glow_plain = post(glow_cpu(&firefly, false))?;
+    let glow_base = post(glow_cpu(&hdr, true))?;
+    let nb_karis = box_mean_lum(&glow_karis, fx, fy, 4)
+        - box_mean_lum(&glow_base, fx, fy, 4);
+    let nb_plain = box_mean_lum(&glow_plain, fx, fy, 4)
+        - box_mean_lum(&glow_base, fx, fy, 4);
+    // Temporal: 8 frames alternating firefly
+    // glow / base glow, zero motion (static scene;
+    // the flicker is the firefly itself). Swing is
+    // measured in the firefly neighbourhood box,
+    // not the frame mean (one texel in 409920
+    // moves the global mean by ~2e-6, a meaningless
+    // witness); mean preservation stays global.
+    let mut hist = post(TemporalBloomHistory::new(w, h))?;
+    let tp = TemporalBloomParams::defaults();
+    let mut swing_in_lo = f64::MAX;
+    let mut swing_in_hi = f64::MIN;
+    let mut swing_out_lo = f64::MAX;
+    let mut swing_out_hi = f64::MIN;
+    let mut out_sum = 0.0;
+    let mut t = 0u32;
+    while t < 8 {
+        let frame = if t % 2 == 0 {
+            &glow_karis
+        } else {
+            &glow_base
+        };
+        let st = post(hist.accumulate(
+            frame, &zero_velocity, tp))?;
+        if t >= 4 {
+            let nb_in = box_mean_lum(frame, fx, fy, 4);
+            let nb_out =
+                box_mean_lum(&hist.glow, fx, fy, 4);
+            if nb_in < swing_in_lo {
+                swing_in_lo = nb_in;
+            }
+            if nb_in > swing_in_hi {
+                swing_in_hi = nb_in;
+            }
+            if nb_out < swing_out_lo {
+                swing_out_lo = nb_out;
+            }
+            if nb_out > swing_out_hi {
+                swing_out_hi = nb_out;
+            }
+            out_sum += st.glow_mean_out;
+        }
+        t += 1;
+    }
+    let in_swing = swing_in_hi - swing_in_lo;
+    let out_swing = swing_out_hi - swing_out_lo;
+    let temporal_mean = out_sum / 4.0;
+    let base_glow_mean = mean_lum(&glow_base);
+    report.push_str(&format!(
+        "welcome-hdr: firefly lum64 at ({},{}) \
+         neighbourhood glow delta karis={:.6} \
+         no-karis={:.6} suppression={:.3} | temporal \
+         8f neighbourhood glow swing in={:.6} \
+         out={:.6} \
+         temporal_mean={:.6} base_glow_mean={:.6}\n",
+        fx, fy, nb_karis, nb_plain,
+        if nb_plain > 0.0 {
+            nb_karis / nb_plain
+        } else {
+            -1.0
+        },
+        in_swing, out_swing, temporal_mean,
+        base_glow_mean));
+    checks.check(
+        nb_plain > 0.01
+            && nb_karis < nb_plain * 0.7
+            && nb_karis > 0.0,
+        "firefly Karis neighbourhood suppression, \
+         glow not zeroed");
+    checks.check(
+        in_swing > 0.001
+            && out_swing < in_swing * 0.6
+            && temporal_mean > base_glow_mean * 0.9,
+        "firefly temporal swing cut, mean glow \
+         preserved non-zero");
+
+    // ---- Evidence PPMs (build/ only) ----
+    let write = |img: &Image, name: &str|
+     -> Result<(), GpuOutcome> {
+        post(img.write_ppm(
+            format!("{}/{}", out_dir, name).as_str()))
+    };
+    write(&agx_out.bloom, "welcome-hdr-agx-bloom.ppm")?;
+    write(&agx_out.film, "welcome-hdr-agx-final.ppm")?;
+    write(
+        &filmic_out.film, "welcome-hdr-filmic-final.ppm")?;
+    write(
+        &nobloom_out.film,
+        "welcome-hdr-agx-nobloom-final.ppm")?;
+    let mut diff = post(Image::new(w, h))?;
+    let mut d = 0usize;
+    while d < diff.pixels.len() {
+        let e = (luminance(agx_out.film.pixels[d])
+            - luminance(traced.pixels[d]))
+            .abs() * 4.0;
+        diff.pixels[d] = [e, e, e];
+        d += 1;
+    }
+    write(&diff, "welcome-hdr-agx-diff-x4.ppm")?;
+    report.push_str(
+        "welcome-hdr: BLOCKED renderer HDR dump + \
+         renderer multi-frame color + OCIO Filmic \
+         LUT; analytic reconstruction only\n");
+    Ok(())
+}

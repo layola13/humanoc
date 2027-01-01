@@ -1,0 +1,481 @@
+// Scene-linear HDR input face (line6): typed color
+// provenance + analytic HDR reconstruction of the
+// welcome frame, so the AgX/Filmic + additive-bloom
+// chain order (the Blender/EEVEE order) can run on
+// the welcome scene at full frame instead of only
+// on the synthetic ramp (gpu_view).
+//
+// Provenance is the point. Until now the chain took
+// a bare `color_display_referred` bool: a caller
+// could flip it to false on the bob-traced LDR PNG
+// and AgX/additive would silently double-tonemap /
+// double-count -- the exact failure the guards exist
+// to BLOCK, defeated by relabeling. ColorProvenance
+// + validate_color_provenance close that: an HDR
+// claim must carry HDR evidence in the pixels
+// themselves (max lum and the fraction above 1.0),
+// a display-referred claim over HDR-looking pixels
+// is a loud mismatch, and a renderer-HDR claim is
+// BLOCKED outright (no renderer HDR dump exists;
+// bob/eevee export no scene-linear frame yet).
+//
+// The reconstruction is analytic, named as such,
+// never renderer output: the traced frame carries
+// albedo/detail, the analytic class mask
+// (welcome_scene: 0 bg / 1 cube / 2 floor /
+// 3 softbox) carries the dynamic-range expansion,
+// with per-class gains grounded in the example's
+// declared values (examples/playcanvas_welcome:
+// softbox rect intensity 6 + emissive panel, logo
+// emissiveIntensity 8 upstream / emission 2.5 in
+// the .humanoc, bloom 0.03, neutral tonemap):
+//
+//   scene = traced * (base[class]
+//                     + expand[class] * lum^2)
+//
+// so a white softbox texel (lum ~1) would land at
+// scene lum ~6.0 (the declared rect intensity;
+// measured traced panel mean lum is ~0.42 after
+// bob tonemap/fog, so the softbox class mean
+// lands ~0.63 and the frame peak is the logo),
+// a white logo texel on the cube at ~2.55 (the
+// .humanoc declared emission 2.5), diffuse orange
+// (lum ~0.45) at ~0.79x, dark floor/bg compressed
+// toward scene-linear shadow values. The lum^2
+// term is what makes this HDR rather than a global
+// rescale: highlights expand, shadows do not.
+// Residual, loud: this inverts neither bob's
+// tonemap nor its glow; per-texel radiance is a
+// declared reconstruction, and MAE vs bob traced
+// after AgX/Filmic is reported, not hidden.
+// Renderer scene-linear HDR dump stays BLOCKED.
+// Own code; upstream GPL not copied. Frames build/
+// only; bob traced sole acceptance.
+
+use crate::image::{luminance, Image};
+use crate::params::{post_err, PostResult};
+use crate::view_transform::{
+    agx_rgb, filmic_rgb, ViewTransform,
+};
+
+/// Where the chain's color buffer came from.
+/// DisplayReferred = already tonemapped LDR
+/// (bob-traced PNG): bloom must ScreenDisplay,
+/// view transform must be None.
+/// AnalyticHdrReconstruction = scene-linear HDR
+/// built by welcome_hdr_reconstruction below:
+/// additive bloom + AgX/Filmic is the correct
+/// order, gated on HDR evidence in the pixels.
+/// RendererHdr = true renderer scene-linear dump:
+/// BLOCKED, no such export exists yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorProvenance {
+    DisplayReferred,
+    AnalyticHdrReconstruction,
+    RendererHdr,
+}
+
+impl ColorProvenance {
+    pub fn is_display_referred(self) -> bool {
+        self == ColorProvenance::DisplayReferred
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            ColorProvenance::DisplayReferred => {
+                "display-referred"
+            }
+            ColorProvenance::AnalyticHdrReconstruction => {
+                "analytic-hdr-reconstruction"
+            }
+            ColorProvenance::RendererHdr => {
+                "renderer-hdr"
+            }
+        }
+    }
+}
+
+/// HDR evidence in the pixels themselves: the
+/// anti-relabel witness. mean/max luminance and
+/// the pixel counts above lum 1 / 4.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HdrStats {
+    pub mean_lum: f64,
+    pub max_lum: f64,
+    pub px_above_1: u64,
+    pub px_above_4: u64,
+    pub pixels: u64,
+}
+
+impl HdrStats {
+    pub fn frac_above_1(self) -> f64 {
+        if self.pixels > 0 {
+            self.px_above_1 as f64 / self.pixels as f64
+        } else {
+            0.0
+        }
+    }
+}
+
+pub fn hdr_stats(img: &Image) -> HdrStats {
+    let mut sum = 0.0;
+    let mut max_l = 0.0;
+    let mut above1 = 0u64;
+    let mut above4 = 0u64;
+    let mut i = 0usize;
+    while i < img.pixels.len() {
+        let l = luminance(img.pixels[i]);
+        sum += l;
+        if l > max_l {
+            max_l = l;
+        }
+        if l > 1.0 {
+            above1 += 1;
+        }
+        if l > 4.0 {
+            above4 += 1;
+        }
+        i += 1;
+    }
+    let n = img.pixels.len() as u64;
+    HdrStats {
+        mean_lum: if n > 0 {
+            sum / n as f64
+        } else {
+            0.0
+        },
+        max_lum: max_l,
+        px_above_1: above1,
+        px_above_4: above4,
+        pixels: n,
+    }
+}
+
+/// Minimum HDR evidence for an HDR claim: peak
+/// lum above 2 (a lone clipped LDR texel at 1.0
+/// cannot pass) and at least 0.1% of pixels above
+/// lum 1 (a single firefly texel cannot carry an
+/// HDR claim for a whole frame either).
+pub const HDR_MIN_MAX_LUM: f64 = 2.0;
+pub const HDR_MIN_FRAC_ABOVE_1: f64 = 0.001;
+
+/// Validate a provenance claim against the pixels.
+/// RendererHdr always BLOCKED (no dump exists);
+/// AnalyticHdr needs the evidence above;
+/// DisplayReferred over pixels with max lum > 1.5
+/// is a loud mismatch (HDR frame relabeled LDR
+/// would screen-composite away real radiance).
+pub fn validate_color_provenance(
+    img: &Image,
+    provenance: ColorProvenance,
+) -> PostResult<HdrStats> {
+    img.validate_finite()?;
+    let stats = hdr_stats(img);
+    match provenance {
+        ColorProvenance::RendererHdr => Err(post_err(
+            "hb_eevee_post: BLOCKED renderer \
+             scene-linear HDR claim (no renderer HDR \
+             dump exists; analytic reconstruction or \
+             display-referred only)")),
+        ColorProvenance::AnalyticHdrReconstruction => {
+            if stats.max_lum > HDR_MIN_MAX_LUM
+                && stats.frac_above_1()
+                    >= HDR_MIN_FRAC_ABOVE_1
+            {
+                Ok(stats)
+            } else {
+                Err(post_err(
+                    "hb_eevee_post: BLOCKED analytic \
+                     HDR claim without HDR evidence \
+                     (need max lum > 2 and >= 0.1% px \
+                     above lum 1; relabeled LDR?)"))
+            }
+        }
+        ColorProvenance::DisplayReferred => {
+            if stats.max_lum > 1.5 {
+                Err(post_err(
+                    "hb_eevee_post: BLOCKED \
+                     display-referred claim over HDR \
+                     pixels (max lum > 1.5)"))
+            } else {
+                Ok(stats)
+            }
+        }
+    }
+}
+
+/// Per-class reconstruction gains (base, expand),
+/// class ids as welcome_scene: 0 bg, 1 cube,
+/// 2 floor, 3 softbox. Declared constants, see
+/// header for grounding; unknown class ids are
+/// loud, never silently treated as background.
+pub fn class_gain(class: u8) -> PostResult<(f64, f64)> {
+    match class {
+        0 => Ok((0.35, 0.5)),
+        1 => Ok((0.35, 2.2)),
+        2 => Ok((0.40, 1.5)),
+        3 => Ok((0.50, 5.5)),
+        _ => Err(post_err(
+            "hb_eevee_post: hdr reconstruction \
+             unknown surface class")),
+    }
+}
+
+/// Analytic scene-linear HDR reconstruction of a
+/// display-referred frame + per-pixel class mask.
+/// Negative traced values clamp to black before
+/// expansion; non-finite input is loud.
+pub fn welcome_hdr_reconstruction(
+    traced: &Image,
+    class: &[u8],
+) -> PostResult<Image> {
+    traced.validate_finite()?;
+    if class.len() != traced.pixels.len() {
+        return Err(post_err(
+            "hb_eevee_post: hdr reconstruction class \
+             mask size mismatch"));
+    }
+    let mut out = Image::new(traced.width, traced.height)?;
+    let mut i = 0usize;
+    while i < traced.pixels.len() {
+        let c = traced.pixels[i];
+        let lum = luminance(c).max(0.0);
+        let (base, expand) = class_gain(class[i])?;
+        let gain = base + expand * lum * lum;
+        out.pixels[i] = [
+            c[0].max(0.0) * gain,
+            c[1].max(0.0) * gain,
+            c[2].max(0.0) * gain,
+        ];
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// Mean luminance after a view transform at an
+/// exposure, on a stride-16 subsample (declared;
+/// exposure solving does not need every texel and
+/// 40 bisection steps over the full frame would
+/// dominate the run). Stride is coprime-ish with
+/// the 854 width so rows rotate through samples.
+fn view_mean_lum_sampled(
+    hdr: &Image,
+    vt: ViewTransform,
+    exposure_ev: f64,
+) -> PostResult<f64> {
+    let mut sum = 0.0;
+    let mut n = 0u64;
+    let mut i = 0usize;
+    while i < hdr.pixels.len() {
+        let c = match vt {
+            ViewTransform::AgX => {
+                agx_rgb(hdr.pixels[i], exposure_ev)?
+            }
+            ViewTransform::Filmic => {
+                filmic_rgb(hdr.pixels[i], exposure_ev)?
+            }
+            ViewTransform::None => {
+                return Err(post_err(
+                    "hb_eevee_post: exposure solve \
+                     needs AgX or Filmic"))
+            }
+        };
+        sum += luminance(c);
+        n += 1;
+        i += 16;
+    }
+    if n == 0 {
+        return Err(post_err(
+            "hb_eevee_post: exposure solve empty frame"));
+    }
+    Ok(sum / n as f64)
+}
+
+/// Solve the view exposure (EV) whose transformed
+/// mean luminance matches `target_mean_lum` (the
+/// bob-traced mean), by bisection on [-8, +4] EV.
+/// Both transforms are monotone in exposure, so
+/// this is exact to bisection tolerance; it is a
+/// declared auto-exposure, not a hand-tuned
+/// constant, and the residual MAE after solving is
+/// the honest curve-shape mismatch vs bob.
+pub fn solve_view_exposure_ev(
+    hdr: &Image,
+    vt: ViewTransform,
+    target_mean_lum: f64,
+) -> PostResult<f64> {
+    if !target_mean_lum.is_finite()
+        || target_mean_lum <= 0.0
+        || target_mean_lum >= 1.0
+    {
+        return Err(post_err(
+            "hb_eevee_post: exposure target mean \
+             out of (0,1)"));
+    }
+    let mut lo = -8.0f64;
+    let mut hi = 4.0f64;
+    if view_mean_lum_sampled(hdr, vt, lo)?
+        > target_mean_lum
+        || view_mean_lum_sampled(hdr, vt, hi)?
+            < target_mean_lum
+    {
+        return Err(post_err(
+            "hb_eevee_post: exposure target not \
+             bracketed in [-8,+4] EV"));
+    }
+    let mut iter = 0u32;
+    while iter < 40 {
+        let mid = 0.5 * (lo + hi);
+        if view_mean_lum_sampled(hdr, vt, mid)?
+            < target_mean_lum
+        {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+        iter += 1;
+    }
+    Ok(0.5 * (lo + hi))
+}
+
+/// Analytic checks (into selftest): reconstruction
+/// expands highlights per class (softbox white ->
+/// ~6, logo white -> ~2.55, diffuse compressed),
+/// provenance guards loud in both relabel
+/// directions + renderer claim, exposure solve
+/// lands the target mean for AgX and Filmic.
+pub fn run_scene_linear_checks() -> PostResult<usize> {
+    let check = |cond: bool, msg: &'static str|
+        -> PostResult<usize> {
+        if cond {
+            Ok(1)
+        } else {
+            Err(post_err(msg))
+        }
+    };
+    let mut n = 0usize;
+    // 4x2 frame: softbox white, cube white (logo),
+    // cube orange, floor dark, bg dark, softbox
+    // mid, cube black, floor white (reflection).
+    let mut traced = Image::new(4, 2)?;
+    traced.pixels[0] = [1.0, 1.0, 1.0];
+    traced.pixels[1] = [1.0, 1.0, 1.0];
+    traced.pixels[2] = [0.9, 0.35, 0.05];
+    traced.pixels[3] = [0.05, 0.06, 0.07];
+    traced.pixels[4] = [0.02, 0.03, 0.04];
+    traced.pixels[5] = [0.5, 0.5, 0.5];
+    traced.pixels[6] = [0.0, 0.0, 0.0];
+    traced.pixels[7] = [1.0, 1.0, 1.0];
+    let class: Vec<u8> = vec![3, 1, 1, 2, 0, 3, 1, 2];
+    let hdr = welcome_hdr_reconstruction(
+        &traced, &class[..])?;
+    let soft_lum = luminance(hdr.pixels[0]);
+    let logo_lum = luminance(hdr.pixels[1]);
+    let orange_lum = luminance(hdr.pixels[2]);
+    let traced_orange = luminance(traced.pixels[2]);
+    n += check(
+        (soft_lum - 6.0).abs() < 0.01
+            && (logo_lum - 2.55).abs() < 0.01
+            && orange_lum < traced_orange
+            && orange_lum > traced_orange * 0.5
+            && luminance(hdr.pixels[6]) == 0.0,
+        "hdr reconstruction class gains")?;
+    // Highlight expansion is superlinear: softbox
+    // mid (lum 0.5) gains far less than white.
+    n += check(
+        luminance(hdr.pixels[5]) < 0.5 * 2.0
+            && soft_lum > luminance(hdr.pixels[5]) * 6.0,
+        "hdr reconstruction highlight expansion")?;
+    let stats = hdr_stats(&hdr);
+    n += check(
+        stats.max_lum > 5.9
+            && stats.px_above_1 == 3
+            && stats.px_above_4 == 1,
+        "hdr stats evidence counts")?;
+    // Provenance: true claims pass, both relabel
+    // directions and the renderer claim BLOCK.
+    n += check(
+        validate_color_provenance(
+            &hdr,
+            ColorProvenance::AnalyticHdrReconstruction)
+            .is_ok()
+            && validate_color_provenance(
+                &traced,
+                ColorProvenance::DisplayReferred)
+                .is_ok()
+            && validate_color_provenance(
+                &traced,
+                ColorProvenance::AnalyticHdrReconstruction)
+                .is_err()
+            && validate_color_provenance(
+                &hdr, ColorProvenance::DisplayReferred)
+                .is_err()
+            && validate_color_provenance(
+                &hdr, ColorProvenance::RendererHdr)
+                .is_err(),
+        "color provenance relabel guards")?;
+    // A lone firefly cannot carry an HDR claim.
+    let mut lone = Image::filled(64, 64, [0.1, 0.1, 0.1])?;
+    lone.pixels[0] = [64.0, 64.0, 64.0];
+    n += check(
+        validate_color_provenance(
+            &lone,
+            ColorProvenance::AnalyticHdrReconstruction)
+            .is_err(),
+        "hdr claim lone firefly insufficient")?;
+    // Loud inputs: class mismatch / unknown class /
+    // non-finite traced.
+    let short_class: Vec<u8> = vec![0, 1];
+    let bad_class: Vec<u8> =
+        vec![9, 1, 1, 2, 0, 3, 1, 2];
+    let mut nan_traced = traced.clone();
+    nan_traced.pixels[0] = [f64::NAN, 0.0, 0.0];
+    n += check(
+        welcome_hdr_reconstruction(
+            &traced, &short_class[..]).is_err()
+            && welcome_hdr_reconstruction(
+                &traced, &bad_class[..]).is_err()
+            && welcome_hdr_reconstruction(
+                &nan_traced, &class[..]).is_err(),
+        "hdr reconstruction loud inputs")?;
+    // Exposure solve: larger HDR frame (softbox
+    // strip + diffuse field), target mean 0.12.
+    let mut big = Image::filled(64, 36, [0.08, 0.05, 0.03])?;
+    let mut big_class: Vec<u8> =
+        vec![2; (64 * 36) as usize];
+    let mut i = 0usize;
+    while i < big.pixels.len() {
+        if i % 64 >= 56 {
+            big.pixels[i] = [0.95, 0.95, 0.9];
+            big_class[i] = 3;
+        } else if i % 64 >= 24 && i % 64 < 40 {
+            big.pixels[i] = [0.85, 0.35, 0.08];
+            big_class[i] = 1;
+        }
+        i += 1;
+    }
+    let big_hdr =
+        welcome_hdr_reconstruction(&big, &big_class[..])?;
+    let agx_ev = solve_view_exposure_ev(
+        &big_hdr, ViewTransform::AgX, 0.12)?;
+    let filmic_ev = solve_view_exposure_ev(
+        &big_hdr, ViewTransform::Filmic, 0.12)?;
+    let agx_mean = view_mean_lum_sampled(
+        &big_hdr, ViewTransform::AgX, agx_ev)?;
+    let filmic_mean = view_mean_lum_sampled(
+        &big_hdr, ViewTransform::Filmic, filmic_ev)?;
+    n += check(
+        (agx_mean - 0.12).abs() < 0.002
+            && (filmic_mean - 0.12).abs() < 0.002
+            && agx_ev > -8.0 && agx_ev < 4.0
+            && filmic_ev > -8.0 && filmic_ev < 4.0,
+        "view exposure solve hits target mean")?;
+    n += check(
+        solve_view_exposure_ev(
+            &big_hdr, ViewTransform::None, 0.12)
+            .is_err()
+            && solve_view_exposure_ev(
+                &big_hdr, ViewTransform::AgX, 1.5)
+                .is_err(),
+        "view exposure solve loud args")?;
+    Ok(n)
+}
