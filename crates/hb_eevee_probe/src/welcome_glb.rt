@@ -1,0 +1,705 @@
+// Welcome GLB geometry + clip face (eevee line 4, GLB
+// raster round): parse the real playcanvas_welcome
+// parts from the committed .humanoc (single source,
+// loud on any missing field), load each part's GLB
+// (tools/glb.ml layout contract: glTF y-up
+// POSITION/NORMAL f32 VEC3 + SCALAR u32 indices, one
+// primitive; anything outside is loud BLOCKED, never a
+// partial mesh), sample the declared turn clip, and
+// expand the parts into a non-indexed vertex soup the
+// mirrored-camera planar capture and the main frame
+// rasterise on Vulkan (welcome_raster.rt). This
+// replaces the analytic gen.ml shape proxy the welcome
+// probe used before: reflection now samples true GLB
+// geometry rendered into the capture RT.
+//
+// Clip scope, honestly: the .humanoc declares one clip
+// (turn: bone cube yaw -18 -> +18 deg over 5 s). Yaw
+// about the bone +z axis through the origin is wired
+// and sampled here. Euler x/y channels, a non-origin
+// bone pivot, or a non-+z bone axis are loud BLOCKED,
+// and the upstream hop/squash/blink program animation
+// is not present in the clip data at all (registered
+// blocked in docs/EEVEE_PROBE_EXEC.md), never faked.
+// Pure CPU, no IO: caller supplies .humanoc text and
+// GLB bytes. Bob traced welcome stays sole acceptance.
+
+/// One .humanoc part with its material scalars.
+#[derive(Drop, Clone, Debug)]
+pub struct WelcomePart {
+    pub name: String,
+    pub file: String,
+    pub kind: String,
+    pub color: [f64; 3],
+    pub bone: Option<String>,
+    pub roughness: f64,
+    pub emissive: [f64; 3],
+    pub emission: f64,
+    pub clearcoat: f64,
+}
+
+/// The declared clip (turn) + its bone.
+#[derive(Drop, Clone, Debug)]
+pub struct WelcomeClip {
+    pub name: String,
+    pub duration: f64,
+    pub bone: String,
+    pub from_deg: [f64; 3],
+    pub to_deg: [f64; 3],
+}
+
+/// One parsed GLB primitive, bob z-up frame.
+#[derive(Drop, Clone, Debug)]
+pub struct GlbMesh {
+    pub positions: Vec<[f64; 3]>,
+    pub normals: Vec<[f64; 3]>,
+    pub indices: Vec<u32>,
+}
+
+/// Non-indexed vertex soup for the raster passes.
+/// Interleaved 15 f32 per vertex: pos, normal, albedo,
+/// emissive, misc(roughness, kind, part index).
+/// kind: 1 body (gradient albedo in shader), 2 plain,
+/// 3 emissive panel (softbox), 4 floor reflector.
+#[derive(Drop, Clone, Debug)]
+pub struct Soup {
+    pub data: Vec<f32>,
+    pub vertex_count: usize,
+    pub tri_count: usize,
+    pub parts_drawn: usize,
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+}
+
+pub const SOUP_STRIDE_FLOATS: usize = 15;
+
+fn parse_f64(s: &str, what: &str) -> Result<f64, String> {
+    match s.trim().parse::<f64>() {
+        Ok(v) => Ok(v),
+        Err(_) => Err(format!(
+            "welcome glb {}: bad number {:?}",
+            what, s
+        )),
+    }
+}
+
+fn parse_triple(s: &str, what: &str) -> Result<[f64; 3], String> {
+    let parts: Vec<&str> = s.split(',').collect();
+    if parts.len() != 3 {
+        return Err(format!(
+            "welcome glb {}: want x,y,z got {:?}",
+            what, s
+        ));
+    }
+    Ok([
+        parse_f64(parts[0], what)?,
+        parse_f64(parts[1], what)?,
+        parse_f64(parts[2], what)?,
+    ])
+}
+
+/// Value after `key=` up to ';' or end of line, if any.
+fn key_value_opt<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let pat = format!("{}=", key);
+    match line.find(pat.as_str()) {
+        Some(i) => {
+            let rest = &line[i + pat.len()..];
+            match rest.find(';') {
+                Some(j) => Some(&rest[..j]),
+                None => Some(rest),
+            }
+        }
+        None => None,
+    }
+}
+
+/// All part=/mat= lines of the .humanoc, in file order.
+/// Missing mat line or malformed part line is loud;
+/// absent optional mat scalars default (roughness 0.5,
+/// emissive 0, emission 0, clearcoat 0) and are named
+/// in docs/EEVEE_PROBE_EXEC.md, not hidden.
+pub fn parse_parts(text: &str) -> Result<Vec<WelcomePart>, String> {
+    let mut parts: Vec<WelcomePart> = Vec::new();
+    for line in text.lines() {
+        if !line.starts_with("part=") {
+            continue;
+        }
+        let fields: Vec<&str> =
+            line["part=".len()..].split(':').collect();
+        if fields.len() < 4 || fields.len() > 5 {
+            return Err(format!(
+                "welcome glb part line malformed: {:?}",
+                line
+            ));
+        }
+        let name = String::from(fields[0]);
+        let mat_prefix = format!("mat={};", name);
+        let mut mat_line: Option<&str> = None;
+        for cand in text.lines() {
+            if cand.starts_with(mat_prefix.as_str()) {
+                mat_line = Some(cand);
+            }
+        }
+        let mat_line = match mat_line {
+            Some(l) => l,
+            None => {
+                return Err(format!(
+                    "welcome glb part {}: missing mat= line",
+                    name
+                ));
+            }
+        };
+        let roughness = match key_value_opt(mat_line, "roughness") {
+            Some(v) => parse_f64(v, "roughness")?,
+            None => 0.5,
+        };
+        let emissive = match key_value_opt(mat_line, "emissive") {
+            Some(v) => parse_triple(v, "emissive")?,
+            None => [0.0, 0.0, 0.0],
+        };
+        let emission = match key_value_opt(mat_line, "emission") {
+            Some(v) => parse_f64(v, "emission")?,
+            None => 0.0,
+        };
+        let clearcoat = match key_value_opt(mat_line, "clearcoat") {
+            Some(v) => parse_f64(v, "clearcoat")?,
+            None => 0.0,
+        };
+        parts.push(WelcomePart {
+            name,
+            file: String::from(fields[1]),
+            kind: String::from(fields[2]),
+            color: parse_triple(fields[3], "part color")?,
+            bone: if fields.len() == 5 {
+                Some(String::from(fields[4]))
+            } else {
+                None
+            },
+            roughness,
+            emissive,
+            emission,
+            clearcoat,
+        });
+    }
+    if parts.is_empty() {
+        return Err(String::from(
+            "welcome glb: no part= lines in .humanoc",
+        ));
+    }
+    Ok(parts)
+}
+
+/// clip=/clipdecl=/clippose=/bone= lines. Only the yaw
+/// (euler z) channel about a +z bone axis through the
+/// origin is wired; anything else is loud BLOCKED so a
+/// richer clip can never silently degrade to yaw-only.
+pub fn parse_clip(text: &str) -> Result<WelcomeClip, String> {
+    let mut clip_name: Option<String> = None;
+    let mut duration: Option<f64> = None;
+    let mut pose: Option<(String, String, [f64; 3], [f64; 3])> =
+        None;
+    let mut bones: Vec<(String, [f64; 3], [f64; 3])> = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("clip=") {
+            clip_name = Some(String::from(rest.trim()));
+        } else if let Some(rest) = line.strip_prefix("clipdecl=") {
+            let f: Vec<&str> = rest.split(':').collect();
+            if f.len() != 2 {
+                return Err(format!(
+                    "welcome glb clipdecl malformed: {:?}",
+                    line
+                ));
+            }
+            duration = Some(parse_f64(f[1], "clip duration")?);
+            if let Some(n) = &clip_name {
+                if n.as_str() != f[0] {
+                    return Err(format!(
+                        "welcome glb clipdecl {} != clip {}",
+                        f[0], n
+                    ));
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("clippose=") {
+            let f: Vec<&str> = rest.split(':').collect();
+            if f.len() != 4 {
+                return Err(format!(
+                    "welcome glb clippose malformed: {:?}",
+                    line
+                ));
+            }
+            pose = Some((
+                String::from(f[0]),
+                String::from(f[1]),
+                parse_triple(f[2], "clippose from")?,
+                parse_triple(f[3], "clippose to")?,
+            ));
+        } else if let Some(rest) = line.strip_prefix("bone=") {
+            let f: Vec<&str> = rest.split(':').collect();
+            if f.len() != 4 {
+                return Err(format!(
+                    "welcome glb bone malformed: {:?}",
+                    line
+                ));
+            }
+            bones.push((
+                String::from(f[0]),
+                parse_triple(f[2], "bone origin")?,
+                parse_triple(f[3], "bone axis")?,
+            ));
+        }
+    }
+    let name = match clip_name {
+        Some(n) => n,
+        None => {
+            return Err(String::from(
+                "BLOCKED: welcome glb no clip= declared; \
+                 clip animation not wired without clip data",
+            ));
+        }
+    };
+    let duration = match duration {
+        Some(d) if d > 0.0 => d,
+        _ => {
+            return Err(format!(
+                "welcome glb clip {}: missing/bad clipdecl",
+                name
+            ));
+        }
+    };
+    let (pose_clip, bone, from_deg, to_deg) = match pose {
+        Some(p) => p,
+        None => {
+            return Err(format!(
+                "welcome glb clip {}: missing clippose",
+                name
+            ));
+        }
+    };
+    if pose_clip != name {
+        return Err(format!(
+            "welcome glb clippose {} != clip {}",
+            pose_clip, name
+        ));
+    }
+    if from_deg[0] != 0.0
+        || from_deg[1] != 0.0
+        || to_deg[0] != 0.0
+        || to_deg[1] != 0.0
+    {
+        return Err(String::from(
+            "BLOCKED: welcome glb clip euler x/y channel \
+             not wired (yaw z only)",
+        ));
+    }
+    let mut bone_ok = false;
+    let mut i = 0usize;
+    while i < bones.len() {
+        if bones[i].0 == bone {
+            let origin = bones[i].1;
+            let axis = bones[i].2;
+            if origin != [0.0, 0.0, 0.0] {
+                return Err(String::from(
+                    "BLOCKED: welcome glb clip bone pivot \
+                     off origin not wired",
+                ));
+            }
+            if axis != [0.0, 0.0, 1.0] {
+                return Err(String::from(
+                    "BLOCKED: welcome glb clip bone axis \
+                     not +z; yaw channel not wired",
+                ));
+            }
+            bone_ok = true;
+        }
+        i += 1;
+    }
+    if !bone_ok {
+        return Err(format!(
+            "welcome glb clip bone {} not declared",
+            bone
+        ));
+    }
+    Ok(WelcomeClip {
+        name,
+        duration,
+        bone,
+        from_deg,
+        to_deg,
+    })
+}
+
+/// Yaw (deg) at clip time t, linear between the pose
+/// endpoints. Out-of-range t is loud, never clamped
+/// silently (a clamped frame would fake the pose).
+pub fn sample_yaw_deg(
+    clip: &WelcomeClip,
+    t: f64,
+) -> Result<f64, String> {
+    if t < 0.0 || t > clip.duration {
+        return Err(format!(
+            "welcome glb clip {} t={} outside [0, {}]",
+            clip.name, t, clip.duration
+        ));
+    }
+    let f = t / clip.duration;
+    Ok(clip.from_deg[2] + (clip.to_deg[2] - clip.from_deg[2]) * f)
+}
+
+// ---- GLB parse (tools/glb.ml layout contract) ----
+
+fn read_u32(bytes: &[u8], at: usize) -> Result<u32, String> {
+    if at + 4 > bytes.len() {
+        return Err(String::from("welcome glb: GLB truncated"));
+    }
+    Ok(u32::from_le_bytes([
+        bytes[at],
+        bytes[at + 1],
+        bytes[at + 2],
+        bytes[at + 3],
+    ]))
+}
+
+fn read_f32(bytes: &[u8], at: usize) -> Result<f64, String> {
+    Ok(f32::from_bits(read_u32(bytes, at)?) as f64)
+}
+
+/// All numbers following `key` in the GLB JSON, in order.
+fn json_numbers(json: &str, key: &str) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    let mut rest = json;
+    while let Some(at) = rest.find(key) {
+        let tail = &rest[at + key.len()..];
+        let mut n: usize = 0;
+        let mut any = false;
+        for c in tail.chars() {
+            if c.is_ascii_digit() {
+                n = n * 10 + (c as usize - '0' as usize);
+                any = true;
+            } else {
+                break;
+            }
+        }
+        if any {
+            out.push(n);
+        }
+        rest = tail;
+    }
+    out
+}
+
+/// Parse one part GLB into the bob z-up frame. Layout
+/// outside the tools/glb.ml contract (one primitive,
+/// POSITION/NORMAL f32 VEC3, u32 indices, accessors
+/// resolved by name so an extra TEXCOORD_0 accessor is
+/// tolerated) is loud BLOCKED, never a partial mesh.
+pub fn parse_glb(bytes: &[u8], what: &str) -> Result<GlbMesh, String> {
+    if bytes.len() < 20 || &bytes[0..4] != b"glTF" {
+        return Err(format!("welcome glb {}: bad GLB magic", what));
+    }
+    if read_u32(bytes, 4)? != 2 {
+        return Err(format!(
+            "BLOCKED: welcome glb {} GLB version != 2",
+            what
+        ));
+    }
+    let json_len = read_u32(bytes, 12)? as usize;
+    if &bytes[16..20] != b"JSON" || 20 + json_len + 8 > bytes.len() {
+        return Err(format!("welcome glb {}: bad JSON chunk", what));
+    }
+    let json =
+        String::from_utf8_lossy(&bytes[20..20 + json_len]).into_owned();
+    let bin_at = 20 + json_len + 8;
+    if &bytes[20 + json_len + 4..bin_at] != b"BIN\0" {
+        return Err(format!("welcome glb {}: bad BIN chunk", what));
+    }
+    let pos_acc = json_numbers(&json, "\"POSITION\":");
+    let norm_acc = json_numbers(&json, "\"NORMAL\":");
+    let idx_acc = json_numbers(&json, "\"indices\":");
+    let counts = json_numbers(&json, "\"count\":");
+    let views = json_numbers(&json, "\"bufferView\":");
+    let offsets = json_numbers(&json, "\"byteOffset\":");
+    let types = json_numbers(&json, "\"componentType\":");
+    if pos_acc.len() != 1
+        || norm_acc.len() != 1
+        || idx_acc.len() != 1
+        || counts.len() != views.len()
+        || counts.len() != types.len()
+    {
+        return Err(format!(
+            "BLOCKED: welcome glb {} layout is one \
+             POSITION/NORMAL/indices primitive only",
+            what
+        ));
+    }
+    let (pa_i, na_i, ia_i) = (pos_acc[0], norm_acc[0], idx_acc[0]);
+    if pa_i >= counts.len()
+        || na_i >= counts.len()
+        || ia_i >= counts.len()
+        || views[pa_i] >= offsets.len()
+        || views[na_i] >= offsets.len()
+        || views[ia_i] >= offsets.len()
+    {
+        return Err(format!(
+            "welcome glb {}: accessor range",
+            what
+        ));
+    }
+    if types[pa_i] != 5126 || types[na_i] != 5126 || types[ia_i] != 5125
+    {
+        return Err(format!(
+            "BLOCKED: welcome glb {} component types \
+             f32/f32/u32 only",
+            what
+        ));
+    }
+    let nv = counts[pa_i];
+    if counts[na_i] != nv || counts[ia_i] % 3 != 0 || nv == 0 {
+        return Err(format!(
+            "welcome glb {}: accessor counts",
+            what
+        ));
+    }
+    let pos_off = offsets[views[pa_i]];
+    let norm_off = offsets[views[na_i]];
+    let idx_off = offsets[views[ia_i]];
+    let idx_count = counts[ia_i];
+    let mut positions: Vec<[f64; 3]> = Vec::new();
+    let mut normals: Vec<[f64; 3]> = Vec::new();
+    let mut v = 0usize;
+    while v < nv {
+        let pa = bin_at + pos_off + v * 12;
+        let na = bin_at + norm_off + v * 12;
+        // glTF y-up (x,y,z) -> bob z-up (x,-z,y).
+        let p = [
+            read_f32(bytes, pa)?,
+            -read_f32(bytes, pa + 8)?,
+            read_f32(bytes, pa + 4)?,
+        ];
+        let n = [
+            read_f32(bytes, na)?,
+            -read_f32(bytes, na + 8)?,
+            read_f32(bytes, na + 4)?,
+        ];
+        if !p[0].is_finite()
+            || !p[1].is_finite()
+            || !p[2].is_finite()
+            || !n[0].is_finite()
+            || !n[1].is_finite()
+            || !n[2].is_finite()
+        {
+            return Err(format!(
+                "welcome glb {}: non-finite vertex {}",
+                what, v
+            ));
+        }
+        positions.push(p);
+        normals.push(n);
+        v += 1;
+    }
+    let mut indices: Vec<u32> = Vec::new();
+    let mut k = 0usize;
+    while k < idx_count {
+        let ix = read_u32(bytes, bin_at + idx_off + k * 4)?;
+        if ix as usize >= nv {
+            return Err(format!(
+                "welcome glb {}: index range",
+                what
+            ));
+        }
+        indices.push(ix);
+        k += 1;
+    }
+    Ok(GlbMesh {
+        positions,
+        normals,
+        indices,
+    })
+}
+
+/// Encode a tools/glb.ml-layout GLB from bob z-up data
+/// (inverse of parse_glb; selftest round-trip).
+pub fn encode_glb(
+    positions: &[[f64; 3]],
+    normals: &[[f64; 3]],
+    indices: &[u32],
+) -> Vec<u8> {
+    let mut bin: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < positions.len() {
+        // bob z-up -> glTF y-up (x,z,-y).
+        let p = positions[i];
+        for v in [p[0], p[2], -p[1]] {
+            bin.extend_from_slice(&(v as f32).to_le_bytes());
+        }
+        i += 1;
+    }
+    let pos_len = bin.len();
+    i = 0;
+    while i < normals.len() {
+        let n = normals[i];
+        for v in [n[0], n[2], -n[1]] {
+            bin.extend_from_slice(&(v as f32).to_le_bytes());
+        }
+        i += 1;
+    }
+    let norm_len = bin.len() - pos_len;
+    i = 0;
+    while i < indices.len() {
+        bin.extend_from_slice(&indices[i].to_le_bytes());
+        i += 1;
+    }
+    let idx_len = bin.len() - pos_len - norm_len;
+    while bin.len() % 4 != 0 {
+        bin.push(0);
+    }
+    let json = format!(
+        "{{\"asset\":{{\"version\":\"2.0\"}},\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":0,\"NORMAL\":1}},\"indices\":2}}]}}],\"accessors\":[{{\"bufferView\":0,\"componentType\":5126,\"count\":{},\"type\":\"VEC3\"}},{{\"bufferView\":1,\"componentType\":5126,\"count\":{},\"type\":\"VEC3\"}},{{\"bufferView\":2,\"componentType\":5125,\"count\":{},\"type\":\"SCALAR\"}}],\"bufferViews\":[{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":{}}},{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{}}},{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{}}}],\"buffers\":[{{\"byteLength\":{}}}]}}",
+        positions.len(),
+        normals.len(),
+        indices.len(),
+        pos_len,
+        pos_len,
+        norm_len,
+        pos_len + norm_len,
+        idx_len,
+        bin.len()
+    );
+    let mut json_bytes = json.into_bytes();
+    while json_bytes.len() % 4 != 0 {
+        json_bytes.push(b' ');
+    }
+    let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(b"glTF");
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&(total as u32).to_le_bytes());
+    out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"JSON");
+    out.extend_from_slice(&json_bytes);
+    out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"BIN\0");
+    out.extend_from_slice(&bin);
+    out
+}
+
+fn part_kind_code(name: &str) -> f32 {
+    if name == "body" {
+        1.0
+    } else if name == "floor" {
+        4.0
+    } else if name.starts_with("softbox") {
+        3.0
+    } else {
+        2.0
+    }
+}
+
+/// Expand parts+meshes (parallel vectors) into the
+/// raster soup at clip yaw `yaw_deg` applied to parts
+/// bound to `bone`. `include_floor=false` is the planar
+/// capture form: the reflector itself is excluded (the
+/// mirrored camera sits below it; EEVEE planar capture
+/// likewise renders the scene without the reflector,
+/// plus a z>=0 clip plane in the fragment shader).
+pub fn build_soup(
+    parts: &[WelcomePart],
+    meshes: &[GlbMesh],
+    yaw_deg: f64,
+    bone: &str,
+    include_floor: bool,
+) -> Result<Soup, String> {
+    if parts.len() != meshes.len() {
+        return Err(format!(
+            "welcome glb soup: {} parts vs {} meshes",
+            parts.len(),
+            meshes.len()
+        ));
+    }
+    let yaw = yaw_deg * std::f64::consts::PI / 180.0;
+    let (cy, sy) = (yaw.cos(), yaw.sin());
+    let mut data: Vec<f32> = Vec::new();
+    let mut tri_count = 0usize;
+    let mut parts_drawn = 0usize;
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    let mut pi = 0usize;
+    while pi < parts.len() {
+        let part = &parts[pi];
+        let mesh = &meshes[pi];
+        if part.name == "floor" && !include_floor {
+            pi += 1;
+            continue;
+        }
+        parts_drawn += 1;
+        tri_count += mesh.indices.len() / 3;
+        let bound = match &part.bone {
+            Some(b) => b.as_str() == bone,
+            None => false,
+        };
+        let emissive = [
+            part.emissive[0] * part.emission,
+            part.emissive[1] * part.emission,
+            part.emissive[2] * part.emission,
+        ];
+        let mut k = 0usize;
+        while k < mesh.indices.len() {
+            let vi = mesh.indices[k] as usize;
+            let mut p = mesh.positions[vi];
+            let mut n = mesh.normals[vi];
+            if bound {
+                p = [
+                    cy * p[0] - sy * p[1],
+                    sy * p[0] + cy * p[1],
+                    p[2],
+                ];
+                n = [
+                    cy * n[0] - sy * n[1],
+                    sy * n[0] + cy * n[1],
+                    n[2],
+                ];
+            }
+            let mut a = 0usize;
+            while a < 3 {
+                if p[a] < min[a] {
+                    min[a] = p[a];
+                }
+                if p[a] > max[a] {
+                    max[a] = p[a];
+                }
+                a += 1;
+            }
+            for v in [
+                p[0], p[1], p[2], n[0], n[1], n[2], part.color[0],
+                part.color[1], part.color[2], emissive[0], emissive[1],
+                emissive[2], part.roughness,
+                part_kind_code(part.name.as_str()) as f64, pi as f64,
+            ] {
+                data.push(v as f32);
+            }
+            k += 1;
+        }
+        pi += 1;
+    }
+    if parts_drawn == 0 {
+        return Err(String::from("welcome glb soup: no parts drawn"));
+    }
+    Ok(Soup {
+        vertex_count: data.len() / SOUP_STRIDE_FLOATS,
+        data,
+        tri_count,
+        parts_drawn,
+        min,
+        max,
+    })
+}
+
+/// Soup f32 data as little-endian bytes for upload.
+pub fn soup_bytes(soup: &Soup) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < soup.data.len() {
+        out.extend_from_slice(&soup.data[i].to_le_bytes());
+        i += 1;
+    }
+    out
+}

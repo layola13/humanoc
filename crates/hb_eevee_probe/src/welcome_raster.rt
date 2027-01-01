@@ -1,0 +1,758 @@
+// Vulkan raster machinery for the welcome GLB face
+// (eevee line 4, GLB raster round): colour+depth
+// render pass over the HDR capture/main images, a
+// 5-attribute vertex pipeline for the welcome_glb
+// soup (pos/normal/albedo/emissive/misc, stride 60),
+// and a draw submission with optional HDR readback.
+// The colour attachment loads (the background pass
+// already painted it) and ends shader-read-only so
+// the planar capture RT is sampled by the main frame
+// exactly as EEVEE samples its planar probe target;
+// depth is a fresh D32 clear per pass. Extern
+// declarations stay in hb_gpu::sys (AGENTS.md
+// isolation); this module only calls hb_gpu's public
+// surface. SwiftShader is software Vulkan, not a real
+// GPU; bob traced welcome remains sole acceptance.
+
+use hb_gpu::fog_depth::create_framebuffer;
+use hb_gpu::geometry::DEPTH_COMPARE_OP;
+use hb_gpu::pipeline::err_at;
+use hb_gpu::probe::ProbeOutcome;
+use hb_gpu::resources::allocate;
+use hb_gpu::scene_setup::{
+    VertexInputAttributeDescription,
+    VertexInputBindingDescription,
+};
+use hb_gpu::sys::*;
+
+use crate::gpu_pass::{Readback, BYTES_PER_PIXEL, FORMAT_RGBA16F};
+
+// sys carries CLEAR/DONT_CARE load ops; LOAD is the
+// remaining VkAttachmentLoadOp value.
+const LOAD_OP_LOAD: u32 = 0;
+const SOUP_STRIDE: u32 = 60;
+
+/// One raster pass: render pass + framebuffer +
+/// pipeline + its D32 depth image.
+#[derive(Drop)]
+pub struct RasterPass {
+    pub render_pass: VkHandle,
+    pub framebuffer: VkHandle,
+    pub pipeline: VkHandle,
+    pub depth_image: VkHandle,
+    pub depth_memory: VkHandle,
+    pub depth_view: VkHandle,
+}
+
+impl RasterPass {
+    pub unsafe fn destroy(&self, device: VkHandle) {
+        if self.pipeline != 0 {
+            vkDestroyPipeline(
+                device, self.pipeline, std::ptr::null(),
+            );
+        }
+        if self.framebuffer != 0 {
+            vkDestroyFramebuffer(
+                device, self.framebuffer, std::ptr::null(),
+            );
+        }
+        if self.render_pass != 0 {
+            vkDestroyRenderPass(
+                device, self.render_pass, std::ptr::null(),
+            );
+        }
+        if self.depth_view != 0 {
+            vkDestroyImageView(
+                device, self.depth_view, std::ptr::null(),
+            );
+        }
+        if self.depth_image != 0 {
+            vkDestroyImage(
+                device, self.depth_image, std::ptr::null(),
+            );
+        }
+        if self.depth_memory != 0 {
+            vkFreeMemory(
+                device, self.depth_memory, std::ptr::null(),
+            );
+        }
+    }
+}
+
+unsafe fn create_depth_image(
+    device: VkHandle,
+    type_flags: &[u32],
+    width: u32,
+    height: u32,
+) -> Result<(VkHandle, VkHandle, VkHandle), ProbeOutcome> {
+    let info = ImageCreateInfo {
+        s_type: ST_IMAGE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        image_type: VK_IMAGE_TYPE_2D,
+        format: VK_FORMAT_D32_SFLOAT,
+        extent: Extent3D { width, height, depth: 1 },
+        mip_levels: 1,
+        array_layers: 1,
+        samples: VK_SAMPLE_COUNT_1,
+        tiling: VK_IMAGE_TILING_OPTIMAL,
+        usage: VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT,
+        sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+        queue_family_index_count: 0,
+        p_queue_family_indices: std::ptr::null(),
+        initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    let mut image: VkHandle = 0;
+    let r = vkCreateImage(device, &info, std::ptr::null(), &mut image);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateImage(welcome raster depth)", r));
+    }
+    let mut req = MemoryRequirements {
+        size: 0,
+        alignment: 0,
+        memory_type_bits: 0,
+    };
+    vkGetImageMemoryRequirements(device, image, &mut req);
+    let memory = match allocate(
+        device, type_flags, &req,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL, 0,
+        "welcome raster depth",
+    ) {
+        Ok(m) => m,
+        Err(e) => {
+            vkDestroyImage(device, image, std::ptr::null());
+            return Err(e);
+        }
+    };
+    let r = vkBindImageMemory(device, image, memory, 0);
+    if r != VK_SUCCESS {
+        vkFreeMemory(device, memory, std::ptr::null());
+        vkDestroyImage(device, image, std::ptr::null());
+        return Err(err_at("vkBindImageMemory(welcome raster)", r));
+    }
+    let view_info = ImageViewCreateInfo {
+        s_type: ST_IMAGE_VIEW_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        image,
+        view_type: VK_IMAGE_VIEW_TYPE_2D,
+        format: VK_FORMAT_D32_SFLOAT,
+        components: ComponentMapping {
+            r: VK_COMPONENT_SWIZZLE_IDENTITY,
+            g: VK_COMPONENT_SWIZZLE_IDENTITY,
+            b: VK_COMPONENT_SWIZZLE_IDENTITY,
+            a: VK_COMPONENT_SWIZZLE_IDENTITY,
+        },
+        subresource_range: ImageSubresourceRange {
+            aspect_mask: VK_IMAGE_ASPECT_DEPTH,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+    };
+    let mut view: VkHandle = 0;
+    let r = vkCreateImageView(
+        device, &view_info, std::ptr::null(), &mut view,
+    );
+    if r != VK_SUCCESS {
+        vkDestroyImage(device, image, std::ptr::null());
+        vkFreeMemory(device, memory, std::ptr::null());
+        return Err(err_at("vkCreateImageView(welcome raster)", r));
+    }
+    Ok((image, memory, view))
+}
+
+/// Colour (RGBA16F, load, ends shader-read-only) +
+/// depth (D32, clear 1.0) render pass. The load form
+/// is what lets the background fullscreen pass paint
+/// first and the GLB soup rasterise over it.
+unsafe fn create_raster_render_pass(
+    device: VkHandle,
+) -> Result<VkHandle, ProbeOutcome> {
+    let attachments = [
+        AttachmentDescription {
+            flags: 0,
+            format: FORMAT_RGBA16F,
+            samples: VK_SAMPLE_COUNT_1,
+            load_op: LOAD_OP_LOAD,
+            store_op: VK_ATTACHMENT_STORE_OP_STORE,
+            stencil_load_op: VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            stencil_store_op: VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            initial_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            final_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        },
+        AttachmentDescription {
+            flags: 0,
+            format: VK_FORMAT_D32_SFLOAT,
+            samples: VK_SAMPLE_COUNT_1,
+            load_op: VK_ATTACHMENT_LOAD_OP_CLEAR,
+            store_op: VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            stencil_load_op: VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            stencil_store_op: VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+            final_layout:
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+        },
+    ];
+    let color_ref = AttachmentReference {
+        attachment: 0,
+        layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    };
+    let depth_ref = AttachmentReference {
+        attachment: 1,
+        layout: VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+    };
+    let subpass = SubpassDescription {
+        flags: 0,
+        pipeline_bind_point: VK_PIPELINE_BIND_POINT_GRAPHICS,
+        input_attachment_count: 0,
+        p_input_attachments: std::ptr::null(),
+        color_attachment_count: 1,
+        p_color_attachments: &color_ref,
+        p_resolve_attachments: std::ptr::null(),
+        p_depth_stencil_attachment: &depth_ref,
+        preserve_attachment_count: 0,
+        p_preserve_attachments: std::ptr::null(),
+    };
+    let dependencies = [
+        SubpassDependency {
+            src_subpass: VK_SUBPASS_EXTERNAL,
+            dst_subpass: 0,
+            src_stage_mask: VK_PIPELINE_STAGE_FRAGMENT_SHADER
+                | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT
+                | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS,
+            dst_stage_mask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT
+                | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS,
+            src_access_mask: VK_ACCESS_SHADER_READ
+                | VK_ACCESS_COLOR_ATTACHMENT_WRITE
+                | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE,
+            dst_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE
+                | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE,
+            dependency_flags: 0,
+        },
+        SubpassDependency {
+            src_subpass: 0,
+            dst_subpass: VK_SUBPASS_EXTERNAL,
+            src_stage_mask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT
+                | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS,
+            dst_stage_mask: VK_PIPELINE_STAGE_FRAGMENT_SHADER
+                | VK_PIPELINE_STAGE_TRANSFER,
+            src_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE
+                | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE,
+            dst_access_mask: VK_ACCESS_SHADER_READ
+                | VK_ACCESS_TRANSFER_READ,
+            dependency_flags: 0,
+        },
+    ];
+    let info = RenderPassCreateInfo {
+        s_type: ST_RENDER_PASS_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        attachment_count: 2,
+        p_attachments: attachments.as_ptr(),
+        subpass_count: 1,
+        p_subpasses: &subpass,
+        dependency_count: dependencies.len() as u32,
+        p_dependencies: dependencies.as_ptr(),
+    };
+    let mut rp: VkHandle = 0;
+    let r = vkCreateRenderPass(device, &info, std::ptr::null(), &mut rp);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateRenderPass(welcome raster)", r));
+    }
+    Ok(rp)
+}
+
+unsafe fn create_raster_pipeline(
+    device: VkHandle,
+    vertex_module: VkHandle,
+    fragment_module: VkHandle,
+    layout: VkHandle,
+    render_pass: VkHandle,
+    width: u32,
+    height: u32,
+) -> Result<VkHandle, ProbeOutcome> {
+    let entry_name = b"main\0";
+    let stages = [
+        PipelineShaderStageCreateInfo {
+            s_type: ST_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            stage: VK_SHADER_STAGE_VERTEX,
+            module: vertex_module,
+            p_name: entry_name.as_ptr(),
+            p_specialization_info: std::ptr::null(),
+        },
+        PipelineShaderStageCreateInfo {
+            s_type: ST_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            stage: VK_SHADER_STAGE_FRAGMENT,
+            module: fragment_module,
+            p_name: entry_name.as_ptr(),
+            p_specialization_info: std::ptr::null(),
+        },
+    ];
+    let binding = VertexInputBindingDescription {
+        binding: 0,
+        stride: SOUP_STRIDE,
+        input_rate: 0,
+    };
+    let mut attributes: Vec<VertexInputAttributeDescription> =
+        Vec::new();
+    let mut loc = 0u32;
+    while loc < 5 {
+        attributes.push(VertexInputAttributeDescription {
+            location: loc,
+            binding: 0,
+            format: VK_FORMAT_R32G32B32_SFLOAT,
+            offset: loc * 12,
+        });
+        loc += 1;
+    }
+    let vertex_input_state = PipelineVertexInputStateCreateInfo {
+        s_type: ST_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        vertex_binding_description_count: 1,
+        p_vertex_binding_descriptions:
+            &binding as *const VertexInputBindingDescription
+                as *const u8,
+        vertex_attribute_description_count: attributes.len() as u32,
+        p_vertex_attribute_descriptions: attributes.as_ptr() as *const u8,
+    };
+    let input_assembly = PipelineInputAssemblyStateCreateInfo {
+        s_type: ST_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        topology: VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+        primitive_restart_enable: 0,
+    };
+    let viewport = Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: width as f32,
+        height: height as f32,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    };
+    let scissor = Rect2D {
+        offset: Offset2D { x: 0, y: 0 },
+        extent: Extent2D { width, height },
+    };
+    let viewport_state = PipelineViewportStateCreateInfo {
+        s_type: ST_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        viewport_count: 1,
+        p_viewports: &viewport,
+        scissor_count: 1,
+        p_scissors: &scissor,
+    };
+    let rasterization = PipelineRasterizationStateCreateInfo {
+        s_type: ST_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        depth_clamp_enable: 0,
+        rasterizer_discard_enable: 0,
+        polygon_mode: VK_POLYGON_MODE_FILL,
+        // No culling: mirrored capture flips winding,
+        // and GLB parts are closed solids whose far
+        // side the depth test rejects anyway.
+        cull_mode: VK_CULL_MODE_NONE,
+        front_face: VK_FRONT_FACE_COUNTER_CLOCKWISE,
+        depth_bias_enable: 0,
+        depth_bias_constant_factor: 0.0,
+        depth_bias_clamp: 0.0,
+        depth_bias_slope_factor: 0.0,
+        line_width: 1.0,
+    };
+    let multisample = PipelineMultisampleStateCreateInfo {
+        s_type: ST_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        rasterization_samples: VK_SAMPLE_COUNT_1,
+        sample_shading_enable: 0,
+        min_sample_shading: 0.0,
+        p_sample_mask: std::ptr::null(),
+        alpha_to_coverage_enable: 0,
+        alpha_to_one_enable: 0,
+    };
+    let stencil_off = StencilOpState {
+        fail_op: 0,
+        pass_op: 0,
+        depth_fail_op: 0,
+        compare_op: 0,
+        compare_mask: 0,
+        write_mask: 0,
+        reference: 0,
+    };
+    let depth_stencil = PipelineDepthStencilStateCreateInfo {
+        s_type: ST_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        depth_test_enable: 1,
+        depth_write_enable: 1,
+        depth_compare_op: DEPTH_COMPARE_OP,
+        depth_bounds_test_enable: 0,
+        stencil_test_enable: 0,
+        front: stencil_off,
+        back: stencil_off,
+        min_depth_bounds: 0.0,
+        max_depth_bounds: 1.0,
+    };
+    let blend = PipelineColorBlendAttachmentState {
+        blend_enable: 0,
+        src_color_blend_factor: 0,
+        dst_color_blend_factor: 0,
+        color_blend_op: 0,
+        src_alpha_blend_factor: 0,
+        dst_alpha_blend_factor: 0,
+        alpha_blend_op: 0,
+        color_write_mask: VK_COLOR_COMPONENT_ALL,
+    };
+    let blends = [blend];
+    let color_blend = PipelineColorBlendStateCreateInfo {
+        s_type: ST_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        logic_op_enable: 0,
+        logic_op: 0,
+        attachment_count: 1,
+        p_attachments: blends.as_ptr(),
+        blend_constants: [0.0; 4],
+    };
+    let info = GraphicsPipelineCreateInfo {
+        s_type: ST_GRAPHICS_PIPELINE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        stage_count: 2,
+        p_stages: stages.as_ptr(),
+        p_vertex_input_state: &vertex_input_state,
+        p_input_assembly_state: &input_assembly,
+        p_tessellation_state: std::ptr::null(),
+        p_viewport_state: &viewport_state,
+        p_rasterization_state: &rasterization,
+        p_multisample_state: &multisample,
+        p_depth_stencil_state: &depth_stencil,
+        p_color_blend_state: &color_blend,
+        p_dynamic_state: std::ptr::null(),
+        layout,
+        render_pass,
+        subpass: 0,
+        base_pipeline_handle: 0,
+        base_pipeline_index: -1,
+    };
+    let mut pipeline: VkHandle = 0;
+    let r = vkCreateGraphicsPipelines(
+        device, 0, 1, &info, std::ptr::null(), &mut pipeline,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at(
+            "vkCreateGraphicsPipelines(welcome raster)",
+            r,
+        ));
+    }
+    Ok(pipeline)
+}
+
+/// Build one raster pass over `color_view` (the HDR
+/// image the background pass already painted).
+pub unsafe fn create_raster_pass(
+    device: VkHandle,
+    type_flags: &[u32],
+    vertex_module: VkHandle,
+    fragment_module: VkHandle,
+    layout: VkHandle,
+    color_view: VkHandle,
+    width: u32,
+    height: u32,
+) -> Result<RasterPass, ProbeOutcome> {
+    let (depth_image, depth_memory, depth_view) =
+        create_depth_image(device, type_flags, width, height)?;
+    let mut pass = RasterPass {
+        render_pass: 0,
+        framebuffer: 0,
+        pipeline: 0,
+        depth_image,
+        depth_memory,
+        depth_view,
+    };
+    match create_raster_render_pass(device) {
+        Ok(rp) => pass.render_pass = rp,
+        Err(e) => {
+            pass.destroy(device);
+            return Err(e);
+        }
+    }
+    match create_framebuffer(
+        device, pass.render_pass, &[color_view, depth_view],
+        width, height,
+    ) {
+        Ok(fb) => pass.framebuffer = fb,
+        Err(e) => {
+            pass.destroy(device);
+            return Err(e);
+        }
+    }
+    match create_raster_pipeline(
+        device, vertex_module, fragment_module, layout,
+        pass.render_pass, width, height,
+    ) {
+        Ok(p) => pass.pipeline = p,
+        Err(e) => {
+            pass.destroy(device);
+            return Err(e);
+        }
+    }
+    Ok(pass)
+}
+
+unsafe fn barrier(
+    cmd: VkHandle,
+    image: VkHandle,
+    old_layout: u32,
+    new_layout: u32,
+    src_stage: u32,
+    dst_stage: u32,
+    src_access: u32,
+    dst_access: u32,
+) {
+    let b = ImageMemoryBarrier {
+        s_type: ST_IMAGE_MEMORY_BARRIER,
+        p_next: std::ptr::null(),
+        src_access_mask: src_access,
+        dst_access_mask: dst_access,
+        old_layout,
+        new_layout,
+        src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        image,
+        subresource_range: ImageSubresourceRange {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+    };
+    vkCmdPipelineBarrier(
+        cmd, src_stage, dst_stage, 0, 0, std::ptr::null(), 0,
+        std::ptr::null(), 1, &b,
+    );
+}
+
+/// Submit one soup draw, fence-wait, optionally read
+/// back RGBA16F texels (image ends shader-read-only;
+/// readback barriers there and back).
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn submit_raster(
+    device: VkHandle,
+    queue: VkHandle,
+    family: u32,
+    pass: &RasterPass,
+    layout: VkHandle,
+    set: VkHandle,
+    vertex_buffer: VkHandle,
+    vertex_count: u32,
+    width: u32,
+    height: u32,
+    readback: Option<Readback>,
+) -> Result<Option<Vec<u8>>, ProbeOutcome> {
+    let pool_info = CommandPoolCreateInfo {
+        s_type: ST_COMMAND_POOL_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        queue_family_index: family,
+    };
+    let mut pool: VkHandle = 0;
+    let r = vkCreateCommandPool(
+        device, &pool_info, std::ptr::null(), &mut pool,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateCommandPool(welcome raster)", r));
+    }
+    let result = submit_inner(
+        device, queue, pool, pass, layout, set, vertex_buffer,
+        vertex_count, width, height, readback,
+    );
+    vkDestroyCommandPool(device, pool, std::ptr::null());
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn submit_inner(
+    device: VkHandle,
+    queue: VkHandle,
+    pool: VkHandle,
+    pass: &RasterPass,
+    layout: VkHandle,
+    set: VkHandle,
+    vertex_buffer: VkHandle,
+    vertex_count: u32,
+    width: u32,
+    height: u32,
+    readback: Option<Readback>,
+) -> Result<Option<Vec<u8>>, ProbeOutcome> {
+    let alloc_info = CommandBufferAllocateInfo {
+        s_type: ST_COMMAND_BUFFER_ALLOCATE_INFO,
+        p_next: std::ptr::null(),
+        command_pool: pool,
+        level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        command_buffer_count: 1,
+    };
+    let mut cmd: VkHandle = 0;
+    let r = vkAllocateCommandBuffers(
+        device, &alloc_info, &mut cmd,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at(
+            "vkAllocateCommandBuffers(welcome raster)",
+            r,
+        ));
+    }
+    let begin_info = CommandBufferBeginInfo {
+        s_type: ST_COMMAND_BUFFER_BEGIN_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        p_inheritance_info: std::ptr::null(),
+    };
+    let r = vkBeginCommandBuffer(cmd, &begin_info);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkBeginCommandBuffer(welcome raster)", r));
+    }
+    // Colour loads (clear value unused); depth clears 1.
+    let clear = [0.0f32, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0];
+    let rp_begin = RenderPassBeginInfo {
+        s_type: ST_RENDER_PASS_BEGIN_INFO,
+        p_next: std::ptr::null(),
+        render_pass: pass.render_pass,
+        framebuffer: pass.framebuffer,
+        render_area: Rect2D {
+            offset: Offset2D { x: 0, y: 0 },
+            extent: Extent2D { width, height },
+        },
+        clear_value_count: 2,
+        p_clear_values: clear.as_ptr(),
+    };
+    vkCmdBeginRenderPass(cmd, &rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(
+        cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pass.pipeline,
+    );
+    if set != 0 {
+        vkCmdBindDescriptorSets(
+            cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1,
+            &set, 0, std::ptr::null(),
+        );
+    }
+    let offset: u64 = 0;
+    vkCmdBindVertexBuffers(cmd, 0, 1, &vertex_buffer, &offset);
+    vkCmdDraw(cmd, vertex_count, 1, 0, 0);
+    vkCmdEndRenderPass(cmd);
+    if let Some(rb) = readback {
+        barrier(
+            cmd, rb.image,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT
+                | VK_PIPELINE_STAGE_FRAGMENT_SHADER,
+            VK_PIPELINE_STAGE_TRANSFER,
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE
+                | VK_ACCESS_SHADER_READ,
+            VK_ACCESS_TRANSFER_READ,
+        );
+        let region = BufferImageCopy {
+            buffer_offset: 0,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+            image_subresource: ImageSubresourceLayers {
+                aspect_mask: VK_IMAGE_ASPECT_COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            image_offset: Offset3D { x: 0, y: 0, z: 0 },
+            image_extent: Extent3D {
+                width: rb.width,
+                height: rb.height,
+                depth: 1,
+            },
+        };
+        vkCmdCopyImageToBuffer(
+            cmd, rb.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            rb.buffer, 1, &region,
+        );
+        barrier(
+            cmd, rb.image,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_PIPELINE_STAGE_TRANSFER,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER
+                | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
+            VK_ACCESS_TRANSFER_READ,
+            VK_ACCESS_SHADER_READ
+                | VK_ACCESS_COLOR_ATTACHMENT_WRITE,
+        );
+    }
+    let r = vkEndCommandBuffer(cmd);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkEndCommandBuffer(welcome raster)", r));
+    }
+    let fence_info = FenceCreateInfo {
+        s_type: ST_FENCE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+    };
+    let mut fence: VkHandle = 0;
+    let r = vkCreateFence(
+        device, &fence_info, std::ptr::null(), &mut fence,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateFence(welcome raster)", r));
+    }
+    let submit_info = SubmitInfo {
+        s_type: ST_SUBMIT_INFO,
+        p_next: std::ptr::null(),
+        wait_semaphore_count: 0,
+        p_wait_semaphores: std::ptr::null(),
+        p_wait_dst_stage_mask: std::ptr::null(),
+        command_buffer_count: 1,
+        p_command_buffers: &cmd,
+        signal_semaphore_count: 0,
+        p_signal_semaphores: std::ptr::null(),
+    };
+    let r = vkQueueSubmit(queue, 1, &submit_info, fence);
+    if r != VK_SUCCESS {
+        vkDestroyFence(device, fence, std::ptr::null());
+        return Err(err_at("vkQueueSubmit(welcome raster)", r));
+    }
+    // 30 s fence timeout, same discipline as gpu_pass:
+    // SwiftShader runs on CPU, a hang fails loudly.
+    let r = vkWaitForFences(device, 1, &fence, 1, 30_000_000_000);
+    vkDestroyFence(device, fence, std::ptr::null());
+    if r != VK_SUCCESS {
+        return Err(err_at("vkWaitForFences(welcome raster)", r));
+    }
+    let rb = match readback {
+        Some(rb) => rb,
+        None => return Ok(None),
+    };
+    let byte_len =
+        rb.width as usize * rb.height as usize * BYTES_PER_PIXEL;
+    let mut mapped: *mut u8 = std::ptr::null_mut();
+    let r = vkMapMemory(
+        device, rb.memory, 0, VK_WHOLE_SIZE, 0, &mut mapped,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkMapMemory(welcome raster)", r));
+    }
+    let mut pixels: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < byte_len {
+        pixels.push(*mapped.add(i));
+        i += 1;
+    }
+    vkUnmapMemory(device, rb.memory);
+    Ok(Some(pixels))
+}

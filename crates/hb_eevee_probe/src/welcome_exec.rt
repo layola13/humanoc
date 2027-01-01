@@ -1,51 +1,53 @@
-// Welcome scene wiring execution (eevee line 4, scene
-// round): hb_eevee_probe octahedral env probe + planar
-// floor reflection on the real playcanvas_welcome
-// scene. Scene parameters are parsed from the committed
+// Welcome scene wiring execution (eevee line 4, GLB
+// raster round): hb_eevee_probe octahedral env probe +
+// planar floor reflection on the real
+// playcanvas_welcome scene, now over true GLB
+// geometry. Scene parameters, parts and the turn clip
+// are parsed from the committed
 // examples/playcanvas_welcome/playcanvas_welcome.humanoc
 // (single source; missing field = loud failure, no
-// hardcoded fallback) and injected into own GLSL
-// (welcome_shaders.rt), lowered through hb_pc_spirv and
-// really drawn on Vulkan (SwiftShader ICD): welcome env
-// atlas capture + mip convolve, planar mirrored-camera
-// capture (+ env-off twin), composite main frame in a
-// full planar x env 2x2 factorial so each contribution
-// and their coupling are isolated by pixel difference.
-// Geometry is the
-// analytic form of gen.ml shapes; GLB mesh
-// rasterisation stays loud blocked (registered in
-// docs/EEVEE_PROBE_EXEC.md). Bob traced welcome is the
-// sole acceptance truth; evidence lands in
-// build/eevee-probe-welcome*, never preview/ledger.
+// hardcoded fallback), each part's GLB is loaded
+// (welcome_glb.rt), and own GLSL (welcome_shaders.rt)
+// lowered through hb_pc_spirv is really drawn on
+// Vulkan (SwiftShader ICD): welcome env atlas capture
+// + mip convolve, planar capture = 17 non-reflector
+// parts rasterised through the mirrored camera into
+// the capture RT with a z>=0 clip plane (+ env-off
+// twin, + clip-end yaw twin), main frame = all 18
+// parts rasterised, floor fragment sampling the
+// capture RT, in a full planar x env 2x2 factorial so
+// each contribution and their coupling are isolated
+// by pixel difference. Frames are at clip t=0
+// (yaw -18 deg); hop/squash/blink are not in the clip
+// data and stay loud blocked (docs/EEVEE_PROBE_EXEC.md).
+// Bob traced welcome is the sole acceptance truth;
+// evidence lands in build/eevee-probe-welcome*, never
+// preview/ledger.
 
 use hb_eevee_probe::mirror::ppm_bytes;
 use hb_eevee_probe::types::{vec3, Vec3};
-use hb_gpu::fog_depth::{
-    create_color_render_pass, create_framebuffer,
-    create_pass_descriptor, create_pass_pipeline,
-    create_pipeline_layout, image_write, DescriptorImageInfo,
-    PassDescriptor,
-};
+use hb_eevee_probe::welcome_glb::soup_bytes;
+use hb_gpu::fog_depth::create_color_render_pass;
 use hb_gpu::fog_device::{bring_up_fog_device, teardown_fog_device};
-use hb_gpu::geometry::{upload_host_buffer, GeometryOutcome, HostBuffer};
+use hb_gpu::geometry::{upload_host_buffer, GeometryOutcome};
 use hb_gpu::probe::ProbeOutcome;
-use hb_gpu::resources::create_shader_module;
 use hb_gpu::sys::*;
-use hb_pc_spirv::{lower_glsl_subset, validate_module, ShaderStage};
+use hb_pc_spirv::ShaderStage;
 
 use crate::gpu_pass::{
-    create_empty_layout, create_hdr_image, create_linear_sampler,
-    half_to_f64, submit_draw, GpuImage, PassDraw, Readback,
-    FORMAT_RGBA16F,
+    create_hdr_image, create_linear_sampler, FORMAT_RGBA16F,
 };
 use crate::gpu_shaders;
-use crate::welcome_shaders::{self, WelcomeParams};
+use crate::welcome_chain::{
+    lower_module, run_pass, run_raster_frame, Chain,
+    ATLAS_EXTENT, WELCOME_H, WELCOME_W,
+};
+use crate::welcome_scene::{
+    fail, load_welcome_scene, WelcomeFail, WelcomeScene,
+    SCENE_PATH,
+};
+use crate::welcome_shaders;
 
-pub const WELCOME_W: usize = 854;
-pub const WELCOME_H: usize = 480;
-pub const ATLAS_EXTENT: usize = 128;
-pub const SCENE_PATH: &str =
-    "examples/playcanvas_welcome/playcanvas_welcome.humanoc";
 
 #[derive(Drop, Clone, Debug, Default)]
 pub struct WelcomeStats {
@@ -79,17 +81,14 @@ pub struct WelcomeStats {
     pub interaction_abs_mean: f64,
     pub interaction_px: usize,
     pub overlap_px: usize,
+    pub parts_loaded: usize,
+    pub capture_parts: usize,
+    pub capture_tris: usize,
+    pub main_tris: usize,
+    pub clip_yaw_deg: f64,
+    pub clip_end_yaw_deg: f64,
+    pub clip_capture_diff_px: usize,
     pub checks: usize,
-}
-
-#[derive(Drop)]
-pub struct WelcomeFail {
-    pub blocked: bool,
-    pub msg: String,
-}
-
-fn fail(msg: String) -> WelcomeFail {
-    WelcomeFail { blocked: false, msg }
 }
 
 fn fail_of(outcome: ProbeOutcome) -> WelcomeFail {
@@ -108,440 +107,10 @@ fn lum(c: Vec3) -> f64 {
     0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z
 }
 
-// ---- .humanoc parsing (single source, loud) ----
-
-fn find_line<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
-    for line in text.lines() {
-        if line.starts_with(prefix) {
-            return Some(line);
-        }
-    }
-    None
-}
-
-fn parse_f64(s: &str, what: &str) -> Result<f64, WelcomeFail> {
-    match s.trim().parse::<f64>() {
-        Ok(v) => Ok(v),
-        Err(_) => Err(fail(format!(
-            "welcome scene {}: bad number {:?}",
-            what, s
-        ))),
-    }
-}
-
-fn parse_triple(s: &str, what: &str) -> Result<[f64; 3], WelcomeFail> {
-    let parts: Vec<&str> = s.split(',').collect();
-    if parts.len() != 3 {
-        return Err(fail(format!(
-            "welcome scene {}: want x,y,z got {:?}",
-            what, s
-        )));
-    }
-    Ok([
-        parse_f64(parts[0], what)?,
-        parse_f64(parts[1], what)?,
-        parse_f64(parts[2], what)?,
-    ])
-}
-
-/// Value after `key=` up to ';' or end of line.
-fn key_value<'a>(
-    line: &'a str,
-    key: &str,
-    what: &str,
-) -> Result<&'a str, WelcomeFail> {
-    let pat = format!("{}=", key);
-    match line.find(pat.as_str()) {
-        Some(i) => {
-            let rest = &line[i + pat.len()..];
-            match rest.find(';') {
-                Some(j) => Ok(&rest[..j]),
-                None => Ok(rest),
-            }
-        }
-        None => Err(fail(format!(
-            "welcome scene {}: missing {}= in {:?}",
-            what, key, line
-        ))),
-    }
-}
-
-fn line_or<'a>(
-    text: &'a str,
-    prefix: &str,
-) -> Result<&'a str, WelcomeFail> {
-    match find_line(text, prefix) {
-        Some(l) => Ok(l),
-        None => Err(fail(format!(
-            "welcome scene: missing line {}* in {}",
-            prefix, SCENE_PATH
-        ))),
-    }
-}
-
-/// part=<name>:<glb>:<kind>:<r,g,b>[:<bone>] colour.
-fn part_color(
-    text: &str,
-    name: &str,
-) -> Result<[f64; 3], WelcomeFail> {
-    let prefix = format!("part={}:", name);
-    let line = line_or(text, prefix.as_str())?;
-    let fields: Vec<&str> = line.split(':').collect();
-    if fields.len() < 4 {
-        return Err(fail(format!(
-            "welcome scene part {}: short line {:?}",
-            name, line
-        )));
-    }
-    parse_triple(fields[3], name)
-}
-
-fn mat_number(
-    text: &str,
-    name: &str,
-    key: &str,
-) -> Result<f64, WelcomeFail> {
-    let prefix = format!("mat={};", name);
-    let line = line_or(text, prefix.as_str())?;
-    parse_f64(key_value(line, key, name)?, name)
-}
-
-pub fn parse_welcome_scene() -> Result<WelcomeParams, WelcomeFail> {
-    let text = match std::fs::read_to_string(SCENE_PATH) {
-        Ok(t) => t,
-        Err(e) => {
-            return Err(fail(format!(
-                "welcome scene: read {}: {} (run from repo root)",
-                SCENE_PATH, e
-            )));
-        }
-    };
-    let cam_line = line_or(&text, "camera=")?;
-    let cam_fields: Vec<&str> =
-        cam_line["camera=".len()..].split(':').collect();
-    if cam_fields.len() != 3 {
-        return Err(fail(format!(
-            "welcome scene camera: want pos:target:fov got {:?}",
-            cam_line
-        )));
-    }
-    let bg_line = line_or(&text, "background=")?;
-    let bg_fields: Vec<&str> =
-        bg_line["background=".len()..].split(':').collect();
-    let env_line = line_or(&text, "environment=")?;
-    let env_fields: Vec<&str> =
-        env_line["environment=".len()..].split(':').collect();
-    if env_fields.len() != 2 {
-        return Err(fail(format!(
-            "welcome scene environment: want name:intensity \
-             got {:?}",
-            env_line
-        )));
-    }
-    let logo_line = line_or(&text, "mat=logo_ra;")?;
-    Ok(WelcomeParams {
-        cam: parse_triple(cam_fields[0], "camera pos")?,
-        target: parse_triple(cam_fields[1], "camera target")?,
-        fov_deg: parse_f64(cam_fields[2], "camera fov")?,
-        bg: parse_triple(bg_fields[0], "background")?,
-        fog: parse_f64(
-            &line_or(&text, "fog=")?["fog=".len()..],
-            "fog",
-        )?,
-        exposure: parse_f64(
-            &line_or(&text, "exposure=")?["exposure=".len()..],
-            "exposure",
-        )?,
-        env_intensity: parse_f64(env_fields[1], "environment")?,
-        floor_color: part_color(&text, "floor")?,
-        floor_rough: mat_number(&text, "floor", "roughness")?,
-        body_clearcoat: mat_number(&text, "body", "clearcoat")?,
-        body_rough: mat_number(&text, "body", "roughness")?,
-        logo_emissive: parse_triple(
-            key_value(logo_line, "emissive", "logo")?,
-            "logo emissive",
-        )?,
-        logo_emission: parse_f64(
-            key_value(logo_line, "emission", "logo")?,
-            "logo emission",
-        )?,
-        soft_l_color: part_color(&text, "softbox_l")?,
-        soft_l_emission: mat_number(
-            &text, "softbox_l", "emission",
-        )?,
-        soft_r_color: part_color(&text, "softbox_r")?,
-        soft_r_emission: mat_number(
-            &text, "softbox_r", "emission",
-        )?,
-        eye_color: part_color(&text, "eye_l")?,
-        cheek_color: part_color(&text, "cheek_l")?,
-    })
-}
-
-// ---- Vulkan chain (same shape as gpu_exec) ----
-
-#[derive(Drop)]
-struct Chain {
-    pipelines: Vec<VkHandle>,
-    framebuffers: Vec<VkHandle>,
-    modules: Vec<VkHandle>,
-    layouts: Vec<VkHandle>,
-    descriptors: Vec<PassDescriptor>,
-    render_passes: Vec<VkHandle>,
-    images: Vec<GpuImage>,
-    sampler: VkHandle,
-    readback: Option<HostBuffer>,
-}
-
-impl Chain {
-    fn new() -> Chain {
-        Chain {
-            pipelines: Vec::new(),
-            framebuffers: Vec::new(),
-            modules: Vec::new(),
-            layouts: Vec::new(),
-            descriptors: Vec::new(),
-            render_passes: Vec::new(),
-            images: Vec::new(),
-            sampler: 0,
-            readback: None,
-        }
-    }
-
-    unsafe fn destroy(&mut self, device: VkHandle) {
-        let _ = vkDeviceWaitIdle(device);
-        let mut i = 0usize;
-        while i < self.pipelines.len() {
-            vkDestroyPipeline(
-                device, self.pipelines[i], std::ptr::null(),
-            );
-            i += 1;
-        }
-        i = 0;
-        while i < self.framebuffers.len() {
-            vkDestroyFramebuffer(
-                device, self.framebuffers[i], std::ptr::null(),
-            );
-            i += 1;
-        }
-        i = 0;
-        while i < self.render_passes.len() {
-            vkDestroyRenderPass(
-                device, self.render_passes[i], std::ptr::null(),
-            );
-            i += 1;
-        }
-        i = 0;
-        while i < self.layouts.len() {
-            vkDestroyPipelineLayout(
-                device, self.layouts[i], std::ptr::null(),
-            );
-            i += 1;
-        }
-        i = 0;
-        while i < self.modules.len() {
-            vkDestroyShaderModule(
-                device, self.modules[i], std::ptr::null(),
-            );
-            i += 1;
-        }
-        i = 0;
-        while i < self.descriptors.len() {
-            self.descriptors[i].destroy(device);
-            i += 1;
-        }
-        if self.sampler != 0 {
-            vkDestroySampler(device, self.sampler, std::ptr::null());
-        }
-        if let Some(rb) = &self.readback {
-            rb.destroy(device);
-        }
-        i = 0;
-        while i < self.images.len() {
-            self.images[i].destroy(device);
-            i += 1;
-        }
-    }
-}
-
-unsafe fn lower_module(
-    chain: &mut Chain,
-    device: VkHandle,
-    name: &str,
-    stage: ShaderStage,
-    source: &str,
-    stats: &mut WelcomeStats,
-) -> Result<VkHandle, ProbeOutcome> {
-    let lowered = match lower_glsl_subset(source, stage) {
-        Ok(l) => l,
-        Err(e) => {
-            return Err(ProbeOutcome::Err(format!(
-                "welcome probe GLSL {} lowering {}: {}",
-                name,
-                if e.blocked { "BLOCKED" } else { "failed" },
-                e.message
-            )));
-        }
-    };
-    if let Err(e) = validate_module(&lowered.words[..]) {
-        return Err(ProbeOutcome::Err(format!(
-            "welcome probe SPIR-V {} invalid: {}",
-            name, e.message
-        )));
-    }
-    stats.shader_words += lowered.words.len();
-    println!(
-        "gpu: welcome {} lowered {} words ({} statements, \
-         {} samplers)",
-        name,
-        lowered.words.len(),
-        lowered.statements,
-        lowered.samplers.len()
-    );
-    let module = create_shader_module(device, &lowered.words[..], name)?;
-    chain.modules.push(module);
-    Ok(module)
-}
-
-unsafe fn sampler_layout(
-    chain: &mut Chain,
-    device: VkHandle,
-    views: &[VkHandle],
-) -> Result<(VkHandle, VkHandle), ProbeOutcome> {
-    let mut infos: Vec<DescriptorImageInfo> = Vec::new();
-    let mut i = 0usize;
-    while i < views.len() {
-        infos.push(DescriptorImageInfo {
-            sampler: chain.sampler,
-            image_view: views[i],
-            image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-        });
-        i += 1;
-    }
-    let mut bindings: Vec<(u32, u32, u32)> = Vec::new();
-    let mut writes = Vec::new();
-    i = 0;
-    while i < views.len() {
-        bindings.push((
-            i as u32,
-            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            VK_SHADER_STAGE_FRAGMENT,
-        ));
-        writes.push(image_write(i as u32, &infos[i]));
-        i += 1;
-    }
-    let desc = create_pass_descriptor(
-        device, &bindings[..], &writes[..], chain.sampler,
-    )?;
-    chain.descriptors.push(desc);
-    let layout = create_pipeline_layout(device, desc.layout)?;
-    chain.layouts.push(layout);
-    Ok((layout, desc.set))
-}
-
-fn decode_hdr(bytes: &[u8], count: usize) -> Result<Vec<Vec3>, WelcomeFail> {
-    if bytes.len() < count * 8 {
-        return Err(fail(format!(
-            "welcome probe readback short: {} bytes for {} texels",
-            bytes.len(), count
-        )));
-    }
-    let mut out: Vec<Vec3> = Vec::new();
-    let mut i = 0usize;
-    while i < count {
-        let ch = |k: usize| {
-            let lo = bytes[i * 8 + k * 2] as u16;
-            let hi = bytes[i * 8 + k * 2 + 1] as u16;
-            half_to_f64(lo | (hi << 8))
-        };
-        out.push(vec3(ch(0), ch(1), ch(2)));
-        i += 1;
-    }
-    Ok(out)
-}
-
-/// One fullscreen pass: lower frag, pipeline, draw into
-/// target mip view, read back HDR texels. sampled_after
-/// picks the render-pass final layout (atlas/capture are
-/// sampled by later passes; main frames are read back
-/// from colour-attachment layout).
-#[allow(clippy::too_many_arguments)]
-unsafe fn run_pass(
-    chain: &mut Chain,
-    dev: &hb_gpu::fog_device::FogDevice,
-    vertex: VkHandle,
-    rp_sampled: VkHandle,
-    rp_color: VkHandle,
-    rb_buffer: VkHandle,
-    rb_memory: VkHandle,
-    name: &str,
-    frag_glsl: &str,
-    sample_views: &[VkHandle],
-    target_image: VkHandle,
-    target_view: VkHandle,
-    target_mip: u32,
-    width: u32,
-    height: u32,
-    sampled_after: bool,
-    stats: &mut WelcomeStats,
-) -> Result<Vec<Vec3>, ProbeOutcome> {
-    let device = dev.device;
-    let frag = lower_module(
-        chain, device, name, ShaderStage::Fragment,
-        frag_glsl, stats,
-    )?;
-    let (layout, set) = if sample_views.is_empty() {
-        let layout = create_empty_layout(device)?;
-        chain.layouts.push(layout);
-        (layout, 0)
-    } else {
-        sampler_layout(chain, device, sample_views)?
-    };
-    let rp = if sampled_after { rp_sampled } else { rp_color };
-    let pipe = create_pass_pipeline(
-        device, vertex, frag, layout, rp, width, height, 1,
-        false, false,
-    )?;
-    chain.pipelines.push(pipe);
-    let fb = create_framebuffer(
-        device, rp, &[target_view], width, height,
-    )?;
-    chain.framebuffers.push(fb);
-    let bytes = submit_draw(
-        device, dev.queue, dev.family,
-        &PassDraw {
-            render_pass: rp,
-            framebuffer: fb,
-            pipeline: pipe,
-            layout,
-            set,
-            width,
-            height,
-        },
-        Some(Readback {
-            image: target_image,
-            mip: target_mip,
-            width,
-            height,
-            old_layout: if sampled_after {
-                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-            } else {
-                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
-            },
-            buffer: rb_buffer,
-            memory: rb_memory,
-        }),
-    )?
-    .ok_or_else(|| ProbeOutcome::Err(format!(
-        "welcome probe {}: no readback", name
-    )))?;
-    decode_hdr(&bytes, (width * height) as usize)
-        .map_err(|f| ProbeOutcome::Err(f.msg))
-}
-
 pub fn run_welcome(
 ) -> Result<(WelcomeStats, Vec<(String, Vec<u8>)>), WelcomeFail> {
-    let params = parse_welcome_scene()?;
+    let scene = load_welcome_scene()?;
+    let params = &scene.params;
     println!(
         "welcome scene parsed from {}: cam {:?} -> {:?} fov {} \
          floor {:?} rough {} env {} fog {} exposure {}",
@@ -550,6 +119,12 @@ pub fn run_welcome(
         params.env_intensity, params.fog, params.exposure
     );
     let mut stats = WelcomeStats::default();
+    stats.parts_loaded = scene.parts.len();
+    stats.capture_parts = scene.capture_soup.parts_drawn;
+    stats.capture_tris = scene.capture_soup.tri_count;
+    stats.main_tris = scene.main_soup.tri_count;
+    stats.clip_yaw_deg = scene.yaw_deg;
+    stats.clip_end_yaw_deg = scene.yaw_end_deg;
     let dev = unsafe {
         match bring_up_fog_device(b"humanoc-eevee-probe-welcome\0") {
             Ok(d) => d,
@@ -561,7 +136,7 @@ pub fn run_welcome(
     stats.api_version = dev.api_version;
     let mut chain = Chain::new();
     let result =
-        unsafe { run_chain(&dev, &mut chain, &params, &mut stats) };
+        unsafe { run_chain(&dev, &mut chain, &scene, &mut stats) };
     unsafe {
         chain.destroy(dev.device);
         teardown_fog_device(&dev);
@@ -575,12 +150,20 @@ pub fn run_welcome(
 unsafe fn run_chain(
     dev: &hb_gpu::fog_device::FogDevice,
     chain: &mut Chain,
-    params: &WelcomeParams,
+    scene: &WelcomeScene,
     stats: &mut WelcomeStats,
 ) -> Result<Vec<(String, Vec<u8>)>, ProbeOutcome> {
+    let params = &scene.params;
     let device = dev.device;
     let type_flags = &dev.type_flags[..];
     let aspect = WELCOME_W as f64 / WELCOME_H as f64;
+    let mirror_cam = [params.cam[0], params.cam[1], -params.cam[2]];
+    let mirror_tgt = [
+        params.target[0],
+        params.target[1],
+        -params.target[2],
+    ];
+    let main_scale = params.exposure * 3.0;
 
     let readback = match upload_host_buffer(
         device, type_flags, VK_BUFFER_USAGE_TRANSFER_DST,
@@ -672,7 +255,70 @@ unsafe fn run_chain(
     }
     stats.checks += 1;
 
-    // ---- planar capture (mirrored camera -> RT) ----
+    // ---- GLB soup vertex buffers + raster vertices ----
+    let mut soup_buffers: Vec<(VkHandle, u32)> = Vec::new();
+    for soup in [
+        &scene.capture_soup,
+        &scene.main_soup,
+        &scene.clip_end_soup,
+    ] {
+        let buf = match upload_host_buffer(
+            device, type_flags, VK_BUFFER_USAGE_VERTEX_BUFFER,
+            &soup_bytes(soup), "welcome probe soup",
+        ) {
+            Ok(b) => b,
+            Err(GeometryOutcome::Blocked(m)) => {
+                return Err(ProbeOutcome::Blocked(m));
+            }
+            Err(GeometryOutcome::Err(m)) => {
+                return Err(ProbeOutcome::Err(m));
+            }
+            Err(GeometryOutcome::Ok(_)) => {
+                return Err(ProbeOutcome::Err(String::from(
+                    "welcome probe soup outcome misuse",
+                )));
+            }
+        };
+        soup_buffers.push((buf.buffer, soup.vertex_count as u32));
+        chain.buffers.push(buf);
+    }
+    let (capture_vb, capture_vc) = soup_buffers[0];
+    let (main_vb, main_vc) = soup_buffers[1];
+    let (clip_end_vb, clip_end_vc) = soup_buffers[2];
+    let capture_vs = lower_module(
+        chain, device, "welcome-capture-vs", ShaderStage::Vertex,
+        welcome_shaders::raster_vertex_glsl(
+            params, mirror_cam, mirror_tgt, aspect,
+        )
+        .as_str(),
+        stats,
+    )?;
+    let main_vs = lower_module(
+        chain, device, "welcome-main-vs", ShaderStage::Vertex,
+        welcome_shaders::raster_vertex_glsl(
+            params, params.cam, params.target, aspect,
+        )
+        .as_str(),
+        stats,
+    )?;
+    if stats.parts_loaded != 18
+        || stats.capture_parts != 17
+        || stats.capture_tris == 0
+        || stats.main_tris <= stats.capture_tris
+    {
+        return Err(ProbeOutcome::Err(format!(
+            "welcome probe GLB parts/tris bad: loaded {} \
+             capture {} parts/{} tris main {} tris",
+            stats.parts_loaded, stats.capture_parts,
+            stats.capture_tris, stats.main_tris
+        )));
+    }
+    stats.checks += 1;
+
+    // ---- planar capture: true GLB geometry through the
+    // mirrored camera into the capture RT (reflector
+    // excluded from the soup, z>=0 clip plane in the
+    // fragment shader), env on/off twins + clip-end twin.
     let capture_img = create_hdr_image(
         device, type_flags, WELCOME_W as u32, WELCOME_H as u32,
         1, "welcome probe planar capture",
@@ -681,13 +327,23 @@ unsafe fn run_chain(
     let capture_view = capture_img.view;
     let capture_mip0 = capture_img.mip_views[0];
     chain.images.push(capture_img);
-    let gpu_capture = run_pass(
-        chain, dev, vertex, rp_sampled, rp_color,
+    let capture_bg = |env_on: bool| {
+        welcome_shaders::background_glsl(
+            params, mirror_cam, mirror_tgt, aspect, env_on, 1.0,
+        )
+    };
+    let capture_frag = |env_on: bool| {
+        welcome_shaders::raster_fragment_glsl(
+            params, mirror_cam, aspect, env_on, false, false,
+            true, 1.0,
+        )
+    };
+    let gpu_capture = run_raster_frame(
+        chain, dev, vertex, capture_vs, rp_sampled, rp_color,
         rb_buffer, rb_memory, "welcome-planar-capture",
-        welcome_shaders::planar_capture_glsl(params, aspect, true)
-            .as_str(),
-        &[atlas_view], capture_image, capture_mip0, 0,
-        WELCOME_W as u32, WELCOME_H as u32, true, stats,
+        capture_bg(true).as_str(), capture_frag(true).as_str(),
+        &[atlas_view], capture_image, capture_mip0,
+        capture_vb, capture_vc, stats,
     )?;
     // Env-off twin capture: composite factorial needs the
     // planar mirror rendered without atlas sampling, or
@@ -700,13 +356,30 @@ unsafe fn run_chain(
     let capture_noenv_view = capture_noenv_img.view;
     let capture_noenv_mip0 = capture_noenv_img.mip_views[0];
     chain.images.push(capture_noenv_img);
-    let gpu_capture_noenv = run_pass(
-        chain, dev, vertex, rp_sampled, rp_color,
+    let gpu_capture_noenv = run_raster_frame(
+        chain, dev, vertex, capture_vs, rp_sampled, rp_color,
         rb_buffer, rb_memory, "welcome-planar-capture-env-off",
-        welcome_shaders::planar_capture_glsl(params, aspect, false)
-            .as_str(),
+        capture_bg(false).as_str(), capture_frag(false).as_str(),
         &[atlas_view], capture_noenv_image, capture_noenv_mip0,
-        0, WELCOME_W as u32, WELCOME_H as u32, true, stats,
+        capture_vb, capture_vc, stats,
+    )?;
+    // Clip-end twin: same mirrored capture at clip
+    // t=duration (yaw +18). The pixel diff against the
+    // t=0 capture is the clip-animation true-run proof:
+    // bone-bound GLB parts really moved in the mirror.
+    let clip_end_img = create_hdr_image(
+        device, type_flags, WELCOME_W as u32, WELCOME_H as u32,
+        1, "welcome probe planar capture clip end",
+    )?;
+    let clip_end_image = clip_end_img.image;
+    let clip_end_mip0 = clip_end_img.mip_views[0];
+    chain.images.push(clip_end_img);
+    let gpu_capture_clip_end = run_raster_frame(
+        chain, dev, vertex, capture_vs, rp_sampled, rp_color,
+        rb_buffer, rb_memory, "welcome-planar-capture-clip-end",
+        capture_bg(true).as_str(), capture_frag(true).as_str(),
+        &[atlas_view], clip_end_image, clip_end_mip0,
+        clip_end_vb, clip_end_vc, stats,
     )?;
     let mut i = 0usize;
     while i < gpu_capture.len() {
@@ -720,13 +393,19 @@ unsafe fn run_chain(
         {
             stats.capture_warm_px += 1;
         }
+        if lum(gpu_capture[i].sub(gpu_capture_clip_end[i])).abs()
+            > 0.01
+        {
+            stats.clip_capture_diff_px += 1;
+        }
         i += 1;
     }
     println!(
-        "gpu: welcome planar capture {}x{} mirrored px orange {} \
-         teal {} warm {}",
+        "gpu: welcome planar capture {}x{} GLB mirrored px \
+         orange {} teal {} warm {}; clip-end capture diff px {}",
         WELCOME_W, WELCOME_H, stats.capture_orange_px,
-        stats.capture_teal_px, stats.capture_warm_px
+        stats.capture_teal_px, stats.capture_warm_px,
+        stats.clip_capture_diff_px
     );
     if stats.capture_orange_px < 1000 {
         return Err(ProbeOutcome::Err(String::from(
@@ -734,12 +413,22 @@ unsafe fn run_chain(
         )));
     }
     stats.checks += 1;
+    if stats.clip_capture_diff_px < 1000 {
+        return Err(ProbeOutcome::Err(format!(
+            "welcome probe clip animation did not move the \
+             mirrored GLB geometry: diff px {}",
+            stats.clip_capture_diff_px
+        )));
+    }
+    stats.checks += 1;
 
     // ---- composite main frames: full 2x2 factorial ----
-    // composite (planar+env) / planar off / env off /
-    // both off baseline. Env-off variants sample the
-    // env-off capture twin, so no env light leaks through
-    // the mirror into a control frame.
+    // All 18 GLB parts rasterised; floor fragment
+    // samples the planar capture RT. composite
+    // (planar+env) / planar off / env off / both off
+    // baseline. Env-off variants sample the env-off
+    // capture twin, so no env light leaks through the
+    // mirror into a control frame.
     let main_img = create_hdr_image(
         device, type_flags, WELCOME_W as u32, WELCOME_H as u32,
         1, "welcome probe main",
@@ -759,15 +448,21 @@ unsafe fn run_chain(
         let (name, reflect_on, env_on) = variants[vi];
         let cap_view =
             if env_on { capture_view } else { capture_noenv_view };
-        frames.push(run_pass(
-            chain, dev, vertex, rp_sampled, rp_color,
+        frames.push(run_raster_frame(
+            chain, dev, vertex, main_vs, rp_sampled, rp_color,
             rb_buffer, rb_memory, name,
-            welcome_shaders::main_glsl(
-                params, aspect, reflect_on, env_on,
+            welcome_shaders::background_glsl(
+                params, params.cam, params.target, aspect,
+                env_on, main_scale,
+            )
+            .as_str(),
+            welcome_shaders::raster_fragment_glsl(
+                params, params.cam, aspect, env_on, reflect_on,
+                true, false, main_scale,
             )
             .as_str(),
             &[atlas_view, cap_view], main_image, main_view,
-            0, WELCOME_W as u32, WELCOME_H as u32, false, stats,
+            main_vb, main_vc, stats,
         )?);
         vi += 1;
     }
@@ -973,7 +668,7 @@ unsafe fn run_chain(
         x_off += extent + 2;
         mip += 1;
     }
-    let frames_out: [(&str, &Vec<Vec3>); 8] = [
+    let frames_out: [(&str, &Vec<Vec3>); 9] = [
         ("eevee-probe-welcome.ppm", on),
         ("eevee-probe-welcome-off.ppm", planar_off),
         ("eevee-probe-welcome-diff.ppm", &diff),
@@ -982,6 +677,10 @@ unsafe fn run_chain(
         ("eevee-probe-welcome-both-off.ppm", both_off),
         ("eevee-probe-welcome-composite-diff.ppm", &composite_diff),
         ("eevee-probe-welcome-interaction-diff.ppm", &interaction_diff),
+        (
+            "eevee-probe-welcome-capture-clip-end.ppm",
+            &gpu_capture_clip_end,
+        ),
     ];
     let mut evidence: Vec<(String, Vec<u8>)> = Vec::new();
     i = 0;

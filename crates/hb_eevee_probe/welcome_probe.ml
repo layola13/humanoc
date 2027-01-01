@@ -206,7 +206,7 @@ let () =
       "[0]scale=854:480[a];[1]scale=854:480[b];\
        [a][b]hstack[c]"
       ^ (if labeled then
-           ";[c]" ^ label "eevee composite planar+env (non-acc.)" 12
+           ";[c]" ^ label "eevee GLB planar+env reflect (non-acc.)" 12
            ^ "," ^ label "bob traced (acceptance)" 878
            ^ "[out]"
          else "")

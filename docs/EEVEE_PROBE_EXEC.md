@@ -248,3 +248,72 @@ draw+readback，入口同 welcome_probe.ml，5 项断言）。
   环境求值）、GGX convolve、roughness 模糊 planar、
   clip plane、parallax/influence、probe select、
   SH shader、volume bake 同前登记未变。
+
+## Welcome GLB raster + clip（线4 GLB 轮，2027-01-01 本地实测）
+
+用户最新「bloom reflect 没有，优先修」——本线
+reflect 优先：planar/env 反射真出图且肉眼可见
+（factorial 数字 + 与 bob traced 并排图），同时攻
+掉上节登记的 GLB raster / clip anim blocked。
+入口同 `welcome_probe.ml`（SwiftShader 软件
+Vulkan，非真显卡；无 ICD loud BLOCKED exit 3）。
+证据 `build/eevee-probe-welcome*` 新增
+`-capture-clip-end.ppm`，sidecar 增 parts/tris/clip
+字段；不进 preview/台账，bob traced 唯一验收。
+
+- 落地：`src/welcome_glb.rt`（705 行，进 lib：
+  .humanoc part/mat/clip/bone 解析、GLB 解析
+  （tools/glb.ml 布局契约，accessor 按名解析、
+  布局外 loud BLOCKED 不出半成品网格）、clip yaw
+  采样（越界 loud 不静默 clamp、euler x/y/非 +z
+  轴/非原点 pivot loud BLOCKED）、vertex soup
+  展开（pos/normal/albedo/emissive/misc 15 f32））；
+  `src/welcome_raster.rt`（758 行：RGBA16F load +
+  D32 depth render pass、5 属性顶点管线、soup
+  draw + readback）；`welcome_shaders.rt` 解析
+  trace 全删，改 raster VS/FS + 背景 pass；
+  `welcome_scene.rt`/`welcome_chain.rt` 拆分守
+  1000 行。selftest 62→67（GLB round-trip/负向、
+  parts/clip 解析、yaw 采样、soup 地板排除+骨骼
+  旋转）；welcome 真跑 checks 5→7（18/17 parts
+  与 tris、clip-end capture diff）。
+- 执行链：18 parts 真 GLB 加载（main 12836 tris；
+  planar capture 17 parts/12824 tris，反射体 floor
+  排除 + fragment z>=0 clip plane，镜像相机真
+  光栅进 capture RT），主帧 18 parts 真光栅、地板
+  fragment 投影采样 capture RT。帧在 clip t=0
+  （turn yaw -18°，骨骼 cube 绑定件真旋转）；
+  clip-end（t=5，yaw +18°）capture 对照 diff
+  30274 px，clip 动画真跑证明。背景 pass 先画、
+  raster load 叠加；深度用标准透视式（clamp 线性
+  深度曾破坏 80×80 地板大三角裁剪插值、反射消失，
+  已根因修复）。
+- 反射校准（具名常量，用户 reflect 优先）：
+  planar 强度 1.7→2.4、地板 diffuse 0.28→0.14、
+  envSpec 0.35→0.18，对 bob 暗地板强镜像。
+  量化（854×480）：capture 镜像橙 34542 / teal
+  12502 / warm 0（如实）；地板 262251 px，反射
+  贡献均值 +0.0883（全帧 +0.0565，主帧亮度开
+  0.2401 / planar 关 0.1836）；反射像素橙 27524、
+  teal 12512、logo 1531、warm 0；env 贡献均值
+  +0.0385。factorial：combined +0.0877 = planar
+  alone +0.0493 + env alone +0.0312 + interaction
+  +0.0072（abs 均值 0.0072，overlap 262251 =
+  全部地板像素，capture env 差 +0.0246）。
+  目检并排（左 eevee 非验收 / 右 bob traced）：
+  真 GLB body/chevron/眼/腮红、yaw -18 姿态与
+  bob 预览接近，body+chevron+softbox 地板镜像
+  清晰可见；差异如实——地平线地板带仍偏灰
+  （掠射反射背景/env）、无 bloom/vignette/softbox
+  光晕（bloom 非本线面）、地板反射无 roughness
+  模糊、body 饱和/曝光校准近似、右 softbox 在
+  此机位镜像色相未单独分类（warm 0）。
+- Blocked/残余（如实登记）：hop/squash/blink 不在
+  clip 数据内（.humanoc 仅 turn yaw），接不通 loud
+  登记不假造；gradient.png 纹理采样未接（body
+  渐变仍 z 近似）；真场景 cubemap capture（atlas
+  仍解析环境）、GGX convolve、roughness 模糊
+  planar、parallax/influence、probe select、SH
+  shader、volume bake 同前。上节「GLB 网格光栅
+  blocked / clip 未接」已被本节 supersede，不再
+  引用旧口径。

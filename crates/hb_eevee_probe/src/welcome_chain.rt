@@ -1,0 +1,373 @@
+// Welcome Vulkan chain machinery (eevee line 4, GLB
+// raster round): resource registry with ordered
+// teardown, GLSL lowering, descriptor layouts, the
+// fullscreen pass runner and the GLB raster frame
+// runner (background pass + soup draw + readback).
+// Split from welcome_exec.rt for the 1000-line rule.
+// SwiftShader is software Vulkan; bob traced welcome
+// remains sole acceptance.
+
+use hb_eevee_probe::types::{vec3, Vec3};
+use hb_gpu::fog_depth::{
+    create_framebuffer, create_pass_descriptor,
+    create_pass_pipeline, create_pipeline_layout, image_write,
+    DescriptorImageInfo, PassDescriptor,
+};
+use hb_gpu::geometry::HostBuffer;
+use hb_gpu::probe::ProbeOutcome;
+use hb_gpu::resources::create_shader_module;
+use hb_gpu::sys::*;
+use hb_pc_spirv::{lower_glsl_subset, validate_module, ShaderStage};
+
+use crate::gpu_pass::{
+    create_empty_layout, half_to_f64, submit_draw, GpuImage,
+    PassDraw, Readback,
+};
+use crate::welcome_exec::WelcomeStats;
+use crate::welcome_raster::{
+    create_raster_pass, submit_raster, RasterPass,
+};
+use crate::welcome_scene::{fail, WelcomeFail};
+
+pub const WELCOME_W: usize = 854;
+pub const WELCOME_H: usize = 480;
+pub const ATLAS_EXTENT: usize = 128;
+
+#[derive(Drop)]
+pub struct Chain {
+    pub pipelines: Vec<VkHandle>,
+    pub framebuffers: Vec<VkHandle>,
+    pub modules: Vec<VkHandle>,
+    pub layouts: Vec<VkHandle>,
+    pub descriptors: Vec<PassDescriptor>,
+    pub render_passes: Vec<VkHandle>,
+    pub images: Vec<GpuImage>,
+    pub raster_passes: Vec<RasterPass>,
+    pub buffers: Vec<HostBuffer>,
+    pub sampler: VkHandle,
+    pub readback: Option<HostBuffer>,
+}
+
+impl Chain {
+    pub fn new() -> Chain {
+        Chain {
+            pipelines: Vec::new(),
+            framebuffers: Vec::new(),
+            modules: Vec::new(),
+            layouts: Vec::new(),
+            descriptors: Vec::new(),
+            render_passes: Vec::new(),
+            images: Vec::new(),
+            raster_passes: Vec::new(),
+            buffers: Vec::new(),
+            sampler: 0,
+            readback: None,
+        }
+    }
+
+    pub unsafe fn destroy(&mut self, device: VkHandle) {
+        let _ = vkDeviceWaitIdle(device);
+        let mut i = 0usize;
+        while i < self.pipelines.len() {
+            vkDestroyPipeline(
+                device, self.pipelines[i], std::ptr::null(),
+            );
+            i += 1;
+        }
+        i = 0;
+        while i < self.framebuffers.len() {
+            vkDestroyFramebuffer(
+                device, self.framebuffers[i], std::ptr::null(),
+            );
+            i += 1;
+        }
+        i = 0;
+        while i < self.render_passes.len() {
+            vkDestroyRenderPass(
+                device, self.render_passes[i], std::ptr::null(),
+            );
+            i += 1;
+        }
+        i = 0;
+        while i < self.layouts.len() {
+            vkDestroyPipelineLayout(
+                device, self.layouts[i], std::ptr::null(),
+            );
+            i += 1;
+        }
+        i = 0;
+        while i < self.modules.len() {
+            vkDestroyShaderModule(
+                device, self.modules[i], std::ptr::null(),
+            );
+            i += 1;
+        }
+        i = 0;
+        while i < self.descriptors.len() {
+            self.descriptors[i].destroy(device);
+            i += 1;
+        }
+        i = 0;
+        while i < self.raster_passes.len() {
+            self.raster_passes[i].destroy(device);
+            i += 1;
+        }
+        i = 0;
+        while i < self.buffers.len() {
+            self.buffers[i].destroy(device);
+            i += 1;
+        }
+        if self.sampler != 0 {
+            vkDestroySampler(device, self.sampler, std::ptr::null());
+        }
+        if let Some(rb) = &self.readback {
+            rb.destroy(device);
+        }
+        i = 0;
+        while i < self.images.len() {
+            self.images[i].destroy(device);
+            i += 1;
+        }
+    }
+}
+
+pub unsafe fn lower_module(
+    chain: &mut Chain,
+    device: VkHandle,
+    name: &str,
+    stage: ShaderStage,
+    source: &str,
+    stats: &mut WelcomeStats,
+) -> Result<VkHandle, ProbeOutcome> {
+    let lowered = match lower_glsl_subset(source, stage) {
+        Ok(l) => l,
+        Err(e) => {
+            return Err(ProbeOutcome::Err(format!(
+                "welcome probe GLSL {} lowering {}: {}",
+                name,
+                if e.blocked { "BLOCKED" } else { "failed" },
+                e.message
+            )));
+        }
+    };
+    if let Err(e) = validate_module(&lowered.words[..]) {
+        return Err(ProbeOutcome::Err(format!(
+            "welcome probe SPIR-V {} invalid: {}",
+            name, e.message
+        )));
+    }
+    stats.shader_words += lowered.words.len();
+    println!(
+        "gpu: welcome {} lowered {} words ({} statements, \
+         {} samplers)",
+        name,
+        lowered.words.len(),
+        lowered.statements,
+        lowered.samplers.len()
+    );
+    let module = create_shader_module(device, &lowered.words[..], name)?;
+    chain.modules.push(module);
+    Ok(module)
+}
+
+unsafe fn sampler_layout(
+    chain: &mut Chain,
+    device: VkHandle,
+    views: &[VkHandle],
+) -> Result<(VkHandle, VkHandle), ProbeOutcome> {
+    let mut infos: Vec<DescriptorImageInfo> = Vec::new();
+    let mut i = 0usize;
+    while i < views.len() {
+        infos.push(DescriptorImageInfo {
+            sampler: chain.sampler,
+            image_view: views[i],
+            image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        });
+        i += 1;
+    }
+    let mut bindings: Vec<(u32, u32, u32)> = Vec::new();
+    let mut writes = Vec::new();
+    i = 0;
+    while i < views.len() {
+        bindings.push((
+            i as u32,
+            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            VK_SHADER_STAGE_FRAGMENT,
+        ));
+        writes.push(image_write(i as u32, &infos[i]));
+        i += 1;
+    }
+    let desc = create_pass_descriptor(
+        device, &bindings[..], &writes[..], chain.sampler,
+    )?;
+    chain.descriptors.push(desc);
+    let layout = create_pipeline_layout(device, desc.layout)?;
+    chain.layouts.push(layout);
+    Ok((layout, desc.set))
+}
+
+fn decode_hdr(bytes: &[u8], count: usize) -> Result<Vec<Vec3>, WelcomeFail> {
+    if bytes.len() < count * 8 {
+        return Err(fail(format!(
+            "welcome probe readback short: {} bytes for {} texels",
+            bytes.len(), count
+        )));
+    }
+    let mut out: Vec<Vec3> = Vec::new();
+    let mut i = 0usize;
+    while i < count {
+        let ch = |k: usize| {
+            let lo = bytes[i * 8 + k * 2] as u16;
+            let hi = bytes[i * 8 + k * 2 + 1] as u16;
+            half_to_f64(lo | (hi << 8))
+        };
+        out.push(vec3(ch(0), ch(1), ch(2)));
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// One fullscreen pass: lower frag, pipeline, draw into
+/// target mip view, read back HDR texels. sampled_after
+/// picks the render-pass final layout (atlas/capture are
+/// sampled by later passes; main frames are read back
+/// from colour-attachment layout).
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn run_pass(
+    chain: &mut Chain,
+    dev: &hb_gpu::fog_device::FogDevice,
+    vertex: VkHandle,
+    rp_sampled: VkHandle,
+    rp_color: VkHandle,
+    rb_buffer: VkHandle,
+    rb_memory: VkHandle,
+    name: &str,
+    frag_glsl: &str,
+    sample_views: &[VkHandle],
+    target_image: VkHandle,
+    target_view: VkHandle,
+    target_mip: u32,
+    width: u32,
+    height: u32,
+    sampled_after: bool,
+    stats: &mut WelcomeStats,
+) -> Result<Vec<Vec3>, ProbeOutcome> {
+    let device = dev.device;
+    let frag = lower_module(
+        chain, device, name, ShaderStage::Fragment,
+        frag_glsl, stats,
+    )?;
+    let (layout, set) = if sample_views.is_empty() {
+        let layout = create_empty_layout(device)?;
+        chain.layouts.push(layout);
+        (layout, 0)
+    } else {
+        sampler_layout(chain, device, sample_views)?
+    };
+    let rp = if sampled_after { rp_sampled } else { rp_color };
+    let pipe = create_pass_pipeline(
+        device, vertex, frag, layout, rp, width, height, 1,
+        false, false,
+    )?;
+    chain.pipelines.push(pipe);
+    let fb = create_framebuffer(
+        device, rp, &[target_view], width, height,
+    )?;
+    chain.framebuffers.push(fb);
+    let bytes = submit_draw(
+        device, dev.queue, dev.family,
+        &PassDraw {
+            render_pass: rp,
+            framebuffer: fb,
+            pipeline: pipe,
+            layout,
+            set,
+            width,
+            height,
+        },
+        Some(Readback {
+            image: target_image,
+            mip: target_mip,
+            width,
+            height,
+            old_layout: if sampled_after {
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+            } else {
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+            },
+            buffer: rb_buffer,
+            memory: rb_memory,
+        }),
+    )?
+    .ok_or_else(|| ProbeOutcome::Err(format!(
+        "welcome probe {}: no readback", name
+    )))?;
+    decode_hdr(&bytes, (width * height) as usize)
+        .map_err(|f| ProbeOutcome::Err(f.msg))
+}
+
+/// One GLB raster frame: background fullscreen pass
+/// into the target image (colour-attachment layout),
+/// then the soup draw over it (raster pass loads the
+/// background, ends shader-read-only), HDR readback.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn run_raster_frame(
+    chain: &mut Chain,
+    dev: &hb_gpu::fog_device::FogDevice,
+    vertex: VkHandle,
+    raster_vertex: VkHandle,
+    rp_sampled: VkHandle,
+    rp_color: VkHandle,
+    rb_buffer: VkHandle,
+    rb_memory: VkHandle,
+    name: &str,
+    bg_glsl: &str,
+    frag_glsl: &str,
+    sample_views: &[VkHandle],
+    target_image: VkHandle,
+    target_view: VkHandle,
+    vertex_buffer: VkHandle,
+    vertex_count: u32,
+    stats: &mut WelcomeStats,
+) -> Result<Vec<Vec3>, ProbeOutcome> {
+    let device = dev.device;
+    run_pass(
+        chain, dev, vertex, rp_sampled, rp_color,
+        rb_buffer, rb_memory, name, bg_glsl, &[],
+        target_image, target_view, 0,
+        WELCOME_W as u32, WELCOME_H as u32, false, stats,
+    )?;
+    let frag = lower_module(
+        chain, device, name, ShaderStage::Fragment,
+        frag_glsl, stats,
+    )?;
+    let (layout, set) =
+        sampler_layout(chain, device, sample_views)?;
+    let pass = create_raster_pass(
+        device, &dev.type_flags, raster_vertex, frag,
+        layout, target_view,
+        WELCOME_W as u32, WELCOME_H as u32,
+    )?;
+    chain.raster_passes.push(pass);
+    let pass = &chain.raster_passes[chain.raster_passes.len() - 1];
+    let bytes = submit_raster(
+        device, dev.queue, dev.family, pass, layout, set,
+        vertex_buffer, vertex_count,
+        WELCOME_W as u32, WELCOME_H as u32,
+        Some(Readback {
+            image: target_image,
+            mip: 0,
+            width: WELCOME_W as u32,
+            height: WELCOME_H as u32,
+            old_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            buffer: rb_buffer,
+            memory: rb_memory,
+        }),
+    )?
+    .ok_or_else(|| ProbeOutcome::Err(format!(
+        "welcome probe {}: no raster readback", name
+    )))?;
+    decode_hdr(&bytes, WELCOME_W * WELCOME_H)
+        .map_err(|f| ProbeOutcome::Err(f.msg))
+}
+
