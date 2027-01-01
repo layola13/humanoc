@@ -32,7 +32,8 @@ GPU shading 仍大声 BLOCKED（`GpuStrict` 在第一个 backend 步失败，
 | `src/gpu_device_pipeline.rt` | 177 | graphics pipeline 创建 |
 | `src/gpu_device_submit.rt` | 282 | 上传 barrier/copy + draw + readback 提交 |
 | `probe.ml` | 898 | CPU probe + GPU 构建链/运行/PPM 校验 + welcome/compose/car 对照含 bands 与 bloom/reflect present 门（OCaml） |
-| `src/compose.rt` | 870 | 合成编排契约：阶段表/blocked 登记（含 car 表）/trace 状态机/delta 与帧量化/bloom glare 纯面（lib 内） |
+| `src/compose.rt` | 797 | 合成编排契约：阶段表/blocked 登记（含 car 表）/trace 状态机/delta 与帧量化（lib 内） |
+| `src/compose_bloom.rt` | 352 | bloom glare 纯面：soft-knee bright-pass + 六级金字塔 + 源衰减重分配（自 compose 拆分，lib 内） |
 | `src/compose_stages.rt` | 917 | 各阶段 apply 面 + ComposeConfig 场景标定（只读复用 sibling 公开面；不进 lib） |
 | `src/compose_volume_post.rt` | 486 | volume froxel + post GTAO/背景辉光/bloom/vignette 阶段（自 compose_stages 拆出） |
 | `src/compose_background.rt` | 368 | 背景辉光梯度（miss 像素）+ 全帧 vignette 纯面（lib 内） |
@@ -603,6 +604,59 @@ core 仍高（面板直射核心面积 + bloom 叠加，面板位置/
 软阴影、真 GGX lobe 反射、planar GPU capture、
 envAtlas 仍 loud blocked；eevee 帧只落 build/，不进
 preview/台账，bob traced 唯一验收。
+
+## bloom 源衰减重分配（线1，2027-01-01）
+
+welcome 残余 core>200 6.63% vs bob traced 4.69%、
+bright>128 11.07% vs 14.95%、halo 4.63% vs 6.19%、
+mean G 66.3 vs 71.4 的空间分解：左面板/地板反射
+core 过宽、body G 低、围边中间调缺。bloom 金字塔
+辉光场把大份额能量还回已饱和源 texel 本身（细层
++ 双线性中心权重），加宽饱和 core，围边反而抬不
+到 bright/halo 带。真修（bloom/reflect 不削没）：
+`compose_bloom.rt`（自 compose 语义拆分守 1000 行，
+API re-export 不变）辉光合成加源衰减
+`1/(1+(lum/0.35)^2)`（绝对饱和亮度尺度：welcome
+面板 lum~2.9 衰减到 ~0.014、car 面板 lum~0.2 保留
+~0.75）+ 亮度能量比重归一、围边抬升上限 1.35。
+factorial 如实登记：无上限线性守恒 scale 3.19 使
+welcome mean/bright/core 全过冲（core 8.38%）——
+能量从显示饱和区移到中间调会在显示变换中扩张，
+守恒须按显示域；上限 1.8 时 core 环带
+（lum~0.25，衰减~0.66）factor>1 仍扩 core 到
+7.03%；上限 1.35 使环带 factor<1、halo/暗围边
+factor>1，car scale 1.325 在上限下不变。
+
+真编译真跑全 probe（SwiftShader 软件 Vulkan 非真
+GPU，854x480，8 samples，selftest core 184->185：
+衰减精确值/car-welcome 面板保留率/impulse 能量有界/
+常数场精确/黑场 scale=1 负向探针；坏 ICD exit 3
+loud BLOCKED 不产帧）：welcome mean (71.0,66.3,60.8)
+-> (72.0,67.5,62.0) vs bob (70.4,71.4,60.1)、
+bright 11.07% -> 11.86%（bob 14.95）、core 6.63%
+-> 6.41%（4.69）、halo 4.63% -> 5.11%（6.19）、
+dark 30.31% -> 29.63%（28.29）、max 248.4；
+bloom bright_px 28077 halo_px 66627 -> 74330
+mean_added (0.05408,0.07064,0.06627) ->
+(0.02236,0.02784,0.02612) redistribute_scale 1.350
+present，reflect reflected_px 39379 gain 0.75
+present。car mean (66.7,49.4,41.2) -> (69.3,50.8,
+42.2) vs bob (63.6,50.8,40.3)、bright 12.07% ->
+12.61%（15.81）、halo 5.44% -> 5.95%（7.91）、
+mean G 到 bob 值；但 core 2.45% -> 1.06%（2.63）、
+dark 53.27% -> 50.78%（62.21）回退如实登记——
+car core 原靠 bloom 尖峰补偿地板反射条纹缺失
+（反射区 zone_lum -13.0），源衰减暴露真缺口，
+不拿 bloom 尖峰冒充反射 core。compose selftests
+core185 light48 deferred56 material88 probe95
+volume179 post178 shader78 全绿（兄弟线计数随其
+提交浮动），GPU/CPU film exact 100%、max_byte_diff
+1。残余：welcome core/bright/halo/G 缺口未闭
+（面板位置与 bob 预览差、env 常数灰无方向 IBL、
+body 间接 bounce 缺），car 反射 core/dark 缺口，
+LTC/逐样本软阴影/真 GGX lobe/envAtlas/GPU
+compositor glare 仍 loud blocked；eevee 帧只落
+build/，不进 preview/台账，bob traced 唯一验收。
 
 ## blocked 残余（不注水）
 

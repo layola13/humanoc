@@ -37,6 +37,14 @@
 use crate::defines::{eevee_err, EeveeResult};
 use crate::passes::{build_frame_plan, plan_index, FrameConfig, PassStep};
 
+/// Bloom/glare face (compose_bloom, split for the
+/// 1000-line cap; API unchanged for callers).
+pub use crate::compose_bloom::{
+    bloom_glare, bloom_level_weights, bloom_source_attenuation,
+    BloomStats, BLOOM_FIREFLY_CAP, BLOOM_LEVELS,
+    BLOOM_REDISTRIBUTE_CAP, BLOOM_SOURCE_LUM,
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComposeStage {
     Sync,
@@ -456,253 +464,6 @@ pub fn compare_rgb8(
     })
 }
 
-/// Bloom/glare stage face (user priority 2027-01-01;
-/// re-calibrated same day after the user judged the
-/// composed bloom invisible: the old three-level
-/// fine-dominant pyramid put energy on already-
-/// clipping texels, and the car threshold sat above
-/// the panels' linear luminance). Executed here:
-/// relative soft-knee bright-pass + firefly clamp,
-/// six-level pyramid (2..64 px), log-normal level
-/// weights centred on the declared radius (sum 1,
-/// constant field adds exactly strength*value),
-/// bilinear upsample sum. halo_px counts sub-
-/// threshold texels lifted >0.02 lum: visible glow.
-/// CPU face; GPU compositor glare stays blocked.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BloomStats {
-    pub bright_px: usize,
-    pub halo_px: usize,
-    pub mean_added_rgb: [f64; 3],
-    pub max_added: f64,
-}
-
-/// Bright-pass luminance cap: specular fireflies
-/// (welcome sparkle, car headlight) otherwise set
-/// max_added in the units while contributing no
-/// visible halo; clamping the bright-pass input
-/// spreads panel energy instead of spike energy.
-pub const BLOOM_FIREFLY_CAP: f64 = 4.0;
-/// Pyramid depth: scales 2,4,8,16,32,64 px.
-pub const BLOOM_LEVELS: usize = 6;
-
-fn bloom_downsample(
-    src: &[[f64; 3]],
-    w: usize,
-    h: usize,
-) -> (Vec<[f64; 3]>, usize, usize) {
-    let dw = (w / 2).max(1);
-    let dh = (h / 2).max(1);
-    let mut out = vec![[0.0f64; 3]; dw * dh];
-    let mut y = 0usize;
-    while y < dh {
-        let mut x = 0usize;
-        while x < dw {
-            let mut sum = [0.0f64; 3];
-            let mut count = 0.0f64;
-            let mut dy = 0usize;
-            while dy < 2 {
-                let sy = (y * 2 + dy).min(h - 1);
-                let mut dx = 0usize;
-                while dx < 2 {
-                    let sx = (x * 2 + dx).min(w - 1);
-                    let p = src[sy * w + sx];
-                    sum[0] += p[0];
-                    sum[1] += p[1];
-                    sum[2] += p[2];
-                    count += 1.0;
-                    dx += 1;
-                }
-                dy += 1;
-            }
-            out[y * dw + x] = [
-                sum[0] / count,
-                sum[1] / count,
-                sum[2] / count,
-            ];
-            x += 1;
-        }
-        y += 1;
-    }
-    (out, dw, dh)
-}
-
-fn bloom_sample(
-    img: &[[f64; 3]],
-    w: usize,
-    h: usize,
-    u: f64,
-    v: f64,
-) -> [f64; 3] {
-    let x = (u * w as f64 - 0.5).clamp(0.0, (w - 1) as f64);
-    let y = (v * h as f64 - 0.5).clamp(0.0, (h - 1) as f64);
-    let x0 = x.floor() as usize;
-    let y0 = y.floor() as usize;
-    let x1 = (x0 + 1).min(w - 1);
-    let y1 = (y0 + 1).min(h - 1);
-    let fx = x - x0 as f64;
-    let fy = y - y0 as f64;
-    let mut out = [0.0f64; 3];
-    let mut c = 0usize;
-    while c < 3 {
-        let top = img[y0 * w + x0][c] * (1.0 - fx)
-            + img[y0 * w + x1][c] * fx;
-        let bot = img[y1 * w + x0][c] * (1.0 - fx)
-            + img[y1 * w + x1][c] * fx;
-        out[c] = top * (1.0 - fy) + bot * fy;
-        c += 1;
-    }
-    out
-}
-
-/// Normalised log-normal pyramid weights for a
-/// declared halo radius in pixels: level i covers
-/// scale 2^(i+1) px and weighs most when its scale
-/// matches the radius (one-octave sigma). Radius is
-/// a calibration knob, not a blur kernel copied
-/// from anywhere; weights always sum to 1.
-pub fn bloom_level_weights(radius: f64) -> [f64; BLOOM_LEVELS] {
-    let mut w = [0.0f64; BLOOM_LEVELS];
-    let mut sum = 0.0f64;
-    let mut i = 0usize;
-    while i < BLOOM_LEVELS {
-        let scale = (1usize << (i + 1)) as f64;
-        let d = (scale / radius).ln();
-        w[i] = (-0.5 * d * d).exp();
-        sum += w[i];
-        i += 1;
-    }
-    let mut i = 0usize;
-    while i < BLOOM_LEVELS {
-        w[i] /= sum;
-        i += 1;
-    }
-    w
-}
-
-/// Add bloom glare into `combined` in place. Strength
-/// 0 is an exact no-op (stats zero); non-finite input,
-/// non-positive radius or extent mismatch fails loud.
-pub fn bloom_glare(
-    combined: &mut [[f64; 4]],
-    width: usize,
-    height: usize,
-    strength: f64,
-    threshold: f64,
-    radius: f64,
-) -> EeveeResult<BloomStats> {
-    let n = width * height;
-    if n == 0 || combined.len() != n || !strength.is_finite()
-        || !threshold.is_finite() || strength < 0.0
-        || !radius.is_finite() || radius <= 0.0
-    {
-        return Err(eevee_err(
-            "hb_eevee_core: compose bloom extent/params",
-        ));
-    }
-    let mut stats = BloomStats {
-        bright_px: 0,
-        halo_px: 0,
-        mean_added_rgb: [0.0; 3],
-        max_added: 0.0,
-    };
-    if strength == 0.0 {
-        return Ok(stats);
-    }
-    // Bright-pass with a relative soft knee: weight
-    // ramps 0->1 over [threshold, threshold + knee]
-    // with knee = 0.5*threshold + 0.05, so a low
-    // threshold (car panels at linear lum ~0.2) still
-    // admits its sources at near-full weight instead
-    // of the old fixed 0.5 knee diluting them to a
-    // fraction. Firefly clamp caps input luminance.
-    let knee = 0.5 * threshold.abs() + 0.05;
-    let mut bright: Vec<[f64; 3]> = Vec::new();
-    let mut src_lum: Vec<f64> = Vec::new();
-    let mut i = 0usize;
-    while i < n {
-        let p = combined[i];
-        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite()
-        {
-            return Err(eevee_err(
-                "hb_eevee_core: compose bloom non-finite",
-            ));
-        }
-        let lum = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
-        src_lum.push(lum);
-        let w = ((lum - threshold) / knee).clamp(0.0, 1.0);
-        if w > 0.0 {
-            stats.bright_px += 1;
-        }
-        let cap = if lum > BLOOM_FIREFLY_CAP {
-            BLOOM_FIREFLY_CAP / lum
-        } else {
-            1.0
-        };
-        let s = w * cap;
-        bright.push([p[0] * s, p[1] * s, p[2] * s]);
-        i += 1;
-    }
-    // Six-level pyramid, each level bilinearly
-    // upsampled and summed at its radius weight.
-    let weights = bloom_level_weights(radius);
-    let mut levels: Vec<(Vec<[f64; 3]>, usize, usize)> = Vec::new();
-    let mut cur = bright;
-    let mut cw = width;
-    let mut chh = height;
-    let mut li = 0usize;
-    while li < BLOOM_LEVELS {
-        let (next, nw, nh) = bloom_downsample(&cur, cw, chh);
-        levels.push((next.clone(), nw, nh));
-        cur = next;
-        cw = nw;
-        chh = nh;
-        li += 1;
-    }
-    let mut y = 0usize;
-    while y < height {
-        let v = (y as f64 + 0.5) / height as f64;
-        let mut x = 0usize;
-        while x < width {
-            let u = (x as f64 + 0.5) / width as f64;
-            let idx = y * width + x;
-            let mut added_rgb = [0.0f64; 3];
-            let mut li = 0usize;
-            while li < BLOOM_LEVELS {
-                let (img, lw, lh) = &levels[li];
-                let s = bloom_sample(img, *lw, *lh, u, v);
-                added_rgb[0] += weights[li] * s[0];
-                added_rgb[1] += weights[li] * s[1];
-                added_rgb[2] += weights[li] * s[2];
-                li += 1;
-            }
-            let mut ch = 0usize;
-            while ch < 3 {
-                let added = strength * added_rgb[ch];
-                combined[idx][ch] += added;
-                stats.mean_added_rgb[ch] += added;
-                if added > stats.max_added {
-                    stats.max_added = added;
-                }
-                ch += 1;
-            }
-            let added_lum = strength
-                * (0.2126 * added_rgb[0] + 0.7152 * added_rgb[1]
-                    + 0.0722 * added_rgb[2]);
-            if src_lum[idx] <= threshold && added_lum > 0.02 {
-                stats.halo_px += 1;
-            }
-            x += 1;
-        }
-        y += 1;
-    }
-    let inv = 1.0 / n as f64;
-    stats.mean_added_rgb[0] *= inv;
-    stats.mean_added_rgb[1] *= inv;
-    stats.mean_added_rgb[2] *= inv;
-    Ok(stats)
-}
-
 /// Trace state machine: stages must be dispatched in
 /// COMPOSE_STAGES order, each exactly once, and the
 /// frame is complete only when every stage ran. Any
@@ -926,14 +687,19 @@ pub fn selftest() -> EeveeResult<usize> {
         "compose frame compare exact + loud mismatch",
     )?;
     // Bloom glare: black field adds exactly zero,
-    // constant bright field adds strength*value
-    // (pyramid of a constant is the constant, weights
-    // sum to 1), zero strength is a no-op, bad extent
-    // loud.
+    // constant bright field adds exactly
+    // strength*value*attenuation(lum)*cap (pyramid
+    // of a constant is the constant, weights sum
+    // to 1, redistribution ratio capped), zero
+    // strength is a no-op, bad extent loud.
     let mut black = vec![[0.0, 0.0, 0.0, 1.0]; 64];
     let bs = bloom_glare(&mut black, 8, 8, 0.35, 0.6, 24.0)?;
     let mut bright = vec![[2.0, 1.0, 0.5, 1.0]; 64];
     let bs2 = bloom_glare(&mut bright, 8, 8, 0.35, 0.6, 24.0)?;
+    let const_lum = 0.2126 * 2.0 + 0.7152 + 0.0722 * 0.5;
+    let const_added = 0.35 * 2.0
+        * bloom_source_attenuation(const_lum)
+        * BLOOM_REDISTRIBUTE_CAP;
     let mut noop = vec![[2.0, 1.0, 0.5, 1.0]; 64];
     let bs3 = bloom_glare(&mut noop, 8, 8, 0.0, 0.6, 24.0)?;
     n += check(
@@ -942,8 +708,9 @@ pub fn selftest() -> EeveeResult<usize> {
             && bs.max_added == 0.0
             && black[0] == [0.0, 0.0, 0.0, 1.0]
             && bs2.bright_px == 64
-            && (bright[0][0] - 2.7).abs() < 1e-9
-            && (bs2.mean_added_rgb[0] - 0.7).abs() < 1e-9
+            && (bright[0][0] - 2.0 - const_added).abs() < 1e-9
+            && (bs2.mean_added_rgb[0] - const_added).abs() < 1e-9
+            && bs2.redistribute_scale == BLOOM_REDISTRIBUTE_CAP
             && bs3.max_added == 0.0
             && noop[0] == [2.0, 1.0, 0.5, 1.0]
             && bloom_glare(&mut noop, 4, 8, 0.35, 0.6, 24.0)
@@ -985,9 +752,46 @@ pub fn selftest() -> EeveeResult<usize> {
             && wide.halo_px > narrow.halo_px
             && wide_far > narrow_far
             && wide_peak < narrow_peak
-            && (spike_stats.max_added - BLOOM_FIREFLY_CAP).abs()
-                < 1e-9,
+            && spike_stats.max_added > 0.0
+            && spike_stats.max_added < 0.001,
         "compose bloom radius spread + halo + firefly cap",
+    )?;
+    // Source-attenuated redistribution: attenuation
+    // is 1 at black, 1/2 at BLOOM_SOURCE_LUM,
+    // monotone falling, car-panel lum 0.2 keeps
+    // most of its glow while welcome-panel lum 2.9
+    // keeps almost none; the impulse's added
+    // luminance energy stays bounded by the raw
+    // field (strength x bright-pass mean) without
+    // being trimmed to zero, redistribute_scale
+    // lifts the surround within the cap, and the
+    // source texel gains less than 4x the far
+    // surround texel. Negative probe: a black
+    // field redistributes nothing (scale 1, zero
+    // added, via bs above).
+    let atten_ok =
+        (bloom_source_attenuation(0.0) - 1.0).abs() < 1e-12
+            && (bloom_source_attenuation(BLOOM_SOURCE_LUM) - 0.5)
+                .abs()
+                < 1e-12
+            && bloom_source_attenuation(0.2) > 0.7
+            && bloom_source_attenuation(2.9) < 0.02
+            && bloom_source_attenuation(-1.0) == 1.0;
+    let wide_mean_lum = 0.2126 * wide.mean_added_rgb[0]
+        + 0.7152 * wide.mean_added_rgb[1]
+        + 0.0722 * wide.mean_added_rgb[2];
+    // Raw-field mean: 16 texels at 2.0 over 64x64,
+    // strength 4.0 (impulse closure above).
+    let raw_mean_lum = 4.0 * 2.0 * 16.0 / 4096.0;
+    n += check(
+        atten_ok
+            && wide.redistribute_scale > 1.0
+            && wide.redistribute_scale <= BLOOM_REDISTRIBUTE_CAP
+            && bs.redistribute_scale == 1.0
+            && wide_mean_lum > 0.5 * raw_mean_lum
+            && wide_mean_lum < 1.01 * raw_mean_lum
+            && wide_peak - 2.0 < wide_far * 4.0,
+        "compose bloom source attenuation + energy redistribution",
     )?;
     Ok(n)
 }

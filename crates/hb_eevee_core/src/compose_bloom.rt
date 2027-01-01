@@ -1,0 +1,352 @@
+// hb_eevee_core compose_bloom: bloom/glare pure face
+// for the full-frame composition (eevee branch,
+// line 1/8), split from compose.rt for the
+// 1000-line cap (semantic split, API re-exported
+// from compose unchanged). Eevee GPL; own glare
+// form, nothing copied. bob traced sole acceptance.
+
+use crate::defines::{eevee_err, EeveeResult};
+
+/// Bloom/glare stage face (user priority 2027-01-01;
+/// re-calibrated same day after the user judged the
+/// composed bloom invisible: the old three-level
+/// fine-dominant pyramid put energy on already-
+/// clipping texels, and the car threshold sat above
+/// the panels' linear luminance). Executed here:
+/// relative soft-knee bright-pass + firefly clamp,
+/// six-level pyramid (2..64 px), log-normal level
+/// weights centred on the declared radius (sum 1,
+/// constant field adds exactly strength*value),
+/// bilinear upsample sum, then source-attenuated
+/// energy-conserving redistribution (below).
+/// halo_px counts sub-threshold texels lifted
+/// >0.02 lum: visible glow.
+/// CPU face; GPU compositor glare stays blocked.
+///
+/// Redistribution diagnosis (2027-01-01, welcome
+/// vs bob traced core>200 6.63% vs 4.69% while
+/// bright>128 11.07% vs 14.95%, halo 4.63% vs
+/// 6.19%, mean G 66.3 vs 71.4): the pyramid glow
+/// field returns a large share of its energy onto
+/// the already-saturated source texels themselves
+/// (fine levels + bilinear centre weight), widening
+/// the saturated core, while the surround the
+/// glare PSF should lift stays under the bright/
+/// halo bands. A glare kernel's centre weight is
+/// near zero -- the source radiance is already in
+/// the base image -- so the composite attenuates
+/// the glow by source luminance
+/// (bloom_source_attenuation) and renormalises by
+/// the luminance-energy ratio, moving added energy
+/// from source texels to the surround. The ratio
+/// is capped (BLOOM_REDISTRIBUTE_CAP): uncapped
+/// linear-energy conservation measured scale 3.19
+/// on welcome and overshot display mean/bright/
+/// core, because energy moved out of display-
+/// saturated texels expands in the display
+/// transform -- conservation has to hold in
+/// display-referred terms, not raw linear terms.
+/// Bloom is not trimmed to zero: surround glow is
+/// lifted by redistribute_scale, halo footprint
+/// grows, and the scale is reported.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BloomStats {
+    pub bright_px: usize,
+    pub halo_px: usize,
+    pub mean_added_rgb: [f64; 3],
+    pub max_added: f64,
+    /// Surround lift from redistribution: raw glow
+    /// luminance energy / attenuated energy (>= 1;
+    /// 1 = no-op / constant field).
+    pub redistribute_scale: f64,
+}
+
+/// Source-luminance scale for glare attenuation:
+/// linear luminance where the display transform
+/// enters its shoulder (byte ~150 under the
+/// welcome ACES calibration). Absolute, not the
+/// bright-pass threshold: car panels sit at linear
+/// lum ~0.2 under a 0.10 threshold and still need
+/// their glow to reach bob's panel cores, while
+/// welcome panels at lum ~2.9 are display-
+/// saturated and must not receive their own glow.
+pub const BLOOM_SOURCE_LUM: f64 = 0.35;
+/// Cap on the redistribution surround lift (see
+/// the stage-face note: uncapped linear-energy
+/// conservation overshoots in display terms;
+/// cap 1.8 still widened welcome core 6.63% ->
+/// 7.03% because the ring just under the core
+/// (lum ~0.25, attenuation ~0.66) received
+/// 0.66 x 1.8 > 1 times its raw glow -- the cap
+/// must keep attenuation x cap < 1 at ring
+/// luminance while > 1 in the halo/dark surround;
+/// car scale 1.325 sits under the cap unchanged).
+pub const BLOOM_REDISTRIBUTE_CAP: f64 = 1.35;
+
+/// Source attenuation for the glare composite:
+/// 1 at black, 1/2 at BLOOM_SOURCE_LUM, -> 0
+/// quadratically far above it, so the ring just
+/// under the saturated core is attenuated too
+/// (a linear form measured core widening: the
+/// ring's attenuation x surround lift exceeded 1).
+pub fn bloom_source_attenuation(src_lum: f64) -> f64 {
+    let r = src_lum.max(0.0) / BLOOM_SOURCE_LUM;
+    1.0 / (1.0 + r * r)
+}
+
+/// Bright-pass luminance cap: specular fireflies
+/// (welcome sparkle, car headlight) otherwise set
+/// max_added in the units while contributing no
+/// visible halo; clamping the bright-pass input
+/// spreads panel energy instead of spike energy.
+pub const BLOOM_FIREFLY_CAP: f64 = 4.0;
+/// Pyramid depth: scales 2,4,8,16,32,64 px.
+pub const BLOOM_LEVELS: usize = 6;
+
+fn bloom_downsample(
+    src: &[[f64; 3]],
+    w: usize,
+    h: usize,
+) -> (Vec<[f64; 3]>, usize, usize) {
+    let dw = (w / 2).max(1);
+    let dh = (h / 2).max(1);
+    let mut out = vec![[0.0f64; 3]; dw * dh];
+    let mut y = 0usize;
+    while y < dh {
+        let mut x = 0usize;
+        while x < dw {
+            let mut sum = [0.0f64; 3];
+            let mut count = 0.0f64;
+            let mut dy = 0usize;
+            while dy < 2 {
+                let sy = (y * 2 + dy).min(h - 1);
+                let mut dx = 0usize;
+                while dx < 2 {
+                    let sx = (x * 2 + dx).min(w - 1);
+                    let p = src[sy * w + sx];
+                    sum[0] += p[0];
+                    sum[1] += p[1];
+                    sum[2] += p[2];
+                    count += 1.0;
+                    dx += 1;
+                }
+                dy += 1;
+            }
+            out[y * dw + x] = [
+                sum[0] / count,
+                sum[1] / count,
+                sum[2] / count,
+            ];
+            x += 1;
+        }
+        y += 1;
+    }
+    (out, dw, dh)
+}
+
+fn bloom_sample(
+    img: &[[f64; 3]],
+    w: usize,
+    h: usize,
+    u: f64,
+    v: f64,
+) -> [f64; 3] {
+    let x = (u * w as f64 - 0.5).clamp(0.0, (w - 1) as f64);
+    let y = (v * h as f64 - 0.5).clamp(0.0, (h - 1) as f64);
+    let x0 = x.floor() as usize;
+    let y0 = y.floor() as usize;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let fx = x - x0 as f64;
+    let fy = y - y0 as f64;
+    let mut out = [0.0f64; 3];
+    let mut c = 0usize;
+    while c < 3 {
+        let top = img[y0 * w + x0][c] * (1.0 - fx)
+            + img[y0 * w + x1][c] * fx;
+        let bot = img[y1 * w + x0][c] * (1.0 - fx)
+            + img[y1 * w + x1][c] * fx;
+        out[c] = top * (1.0 - fy) + bot * fy;
+        c += 1;
+    }
+    out
+}
+
+/// Normalised log-normal pyramid weights for a
+/// declared halo radius in pixels: level i covers
+/// scale 2^(i+1) px and weighs most when its scale
+/// matches the radius (one-octave sigma). Radius is
+/// a calibration knob, not a blur kernel copied
+/// from anywhere; weights always sum to 1.
+pub fn bloom_level_weights(radius: f64) -> [f64; BLOOM_LEVELS] {
+    let mut w = [0.0f64; BLOOM_LEVELS];
+    let mut sum = 0.0f64;
+    let mut i = 0usize;
+    while i < BLOOM_LEVELS {
+        let scale = (1usize << (i + 1)) as f64;
+        let d = (scale / radius).ln();
+        w[i] = (-0.5 * d * d).exp();
+        sum += w[i];
+        i += 1;
+    }
+    let mut i = 0usize;
+    while i < BLOOM_LEVELS {
+        w[i] /= sum;
+        i += 1;
+    }
+    w
+}
+
+/// Add bloom glare into `combined` in place. Strength
+/// 0 is an exact no-op (stats zero); non-finite input,
+/// non-positive radius or extent mismatch fails loud.
+pub fn bloom_glare(
+    combined: &mut [[f64; 4]],
+    width: usize,
+    height: usize,
+    strength: f64,
+    threshold: f64,
+    radius: f64,
+) -> EeveeResult<BloomStats> {
+    let n = width * height;
+    if n == 0 || combined.len() != n || !strength.is_finite()
+        || !threshold.is_finite() || strength < 0.0
+        || !radius.is_finite() || radius <= 0.0
+    {
+        return Err(eevee_err(
+            "hb_eevee_core: compose bloom extent/params",
+        ));
+    }
+    let mut stats = BloomStats {
+        bright_px: 0,
+        halo_px: 0,
+        mean_added_rgb: [0.0; 3],
+        max_added: 0.0,
+        redistribute_scale: 1.0,
+    };
+    if strength == 0.0 {
+        return Ok(stats);
+    }
+    // Bright-pass with a relative soft knee: weight
+    // ramps 0->1 over [threshold, threshold + knee]
+    // with knee = 0.5*threshold + 0.05, so a low
+    // threshold (car panels at linear lum ~0.2) still
+    // admits its sources at near-full weight instead
+    // of the old fixed 0.5 knee diluting them to a
+    // fraction. Firefly clamp caps input luminance.
+    let knee = 0.5 * threshold.abs() + 0.05;
+    let mut bright: Vec<[f64; 3]> = Vec::new();
+    let mut src_lum: Vec<f64> = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        let p = combined[i];
+        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite()
+        {
+            return Err(eevee_err(
+                "hb_eevee_core: compose bloom non-finite",
+            ));
+        }
+        let lum = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
+        src_lum.push(lum);
+        let w = ((lum - threshold) / knee).clamp(0.0, 1.0);
+        if w > 0.0 {
+            stats.bright_px += 1;
+        }
+        let cap = if lum > BLOOM_FIREFLY_CAP {
+            BLOOM_FIREFLY_CAP / lum
+        } else {
+            1.0
+        };
+        let s = w * cap;
+        bright.push([p[0] * s, p[1] * s, p[2] * s]);
+        i += 1;
+    }
+    // Six-level pyramid, each level bilinearly
+    // upsampled and summed at its radius weight.
+    let weights = bloom_level_weights(radius);
+    let mut levels: Vec<(Vec<[f64; 3]>, usize, usize)> = Vec::new();
+    let mut cur = bright;
+    let mut cw = width;
+    let mut chh = height;
+    let mut li = 0usize;
+    while li < BLOOM_LEVELS {
+        let (next, nw, nh) = bloom_downsample(&cur, cw, chh);
+        levels.push((next.clone(), nw, nh));
+        cur = next;
+        cw = nw;
+        chh = nh;
+        li += 1;
+    }
+    // Glow field first (no composite yet): the
+    // redistribution renormalisation needs the raw
+    // vs source-attenuated luminance-energy totals.
+    let mut glow: Vec<[f64; 3]> = Vec::new();
+    let mut raw_energy = 0.0f64;
+    let mut attenuated_energy = 0.0f64;
+    let mut y = 0usize;
+    while y < height {
+        let v = (y as f64 + 0.5) / height as f64;
+        let mut x = 0usize;
+        while x < width {
+            let u = (x as f64 + 0.5) / width as f64;
+            let idx = y * width + x;
+            let mut added_rgb = [0.0f64; 3];
+            let mut li = 0usize;
+            while li < BLOOM_LEVELS {
+                let (img, lw, lh) = &levels[li];
+                let s = bloom_sample(img, *lw, *lh, u, v);
+                added_rgb[0] += weights[li] * s[0];
+                added_rgb[1] += weights[li] * s[1];
+                added_rgb[2] += weights[li] * s[2];
+                li += 1;
+            }
+            let glow_lum = 0.2126 * added_rgb[0]
+                + 0.7152 * added_rgb[1]
+                + 0.0722 * added_rgb[2];
+            raw_energy += glow_lum;
+            attenuated_energy += glow_lum
+                * bloom_source_attenuation(src_lum[idx]);
+            glow.push(added_rgb);
+            x += 1;
+        }
+        y += 1;
+    }
+    // Renormalisation: luminance-energy ratio,
+    // capped for display-referred conservation
+    // (stage-face note). Zero glow (black field)
+    // keeps scale 1 and adds exactly zero.
+    let scale = if attenuated_energy > 0.0 {
+        (raw_energy / attenuated_energy)
+            .min(BLOOM_REDISTRIBUTE_CAP)
+    } else {
+        1.0
+    };
+    stats.redistribute_scale = scale;
+    let mut idx = 0usize;
+    while idx < n {
+        let factor = strength * scale
+            * bloom_source_attenuation(src_lum[idx]);
+        let mut ch = 0usize;
+        while ch < 3 {
+            let added = factor * glow[idx][ch];
+            combined[idx][ch] += added;
+            stats.mean_added_rgb[ch] += added;
+            if added > stats.max_added {
+                stats.max_added = added;
+            }
+            ch += 1;
+        }
+        let added_lum = factor
+            * (0.2126 * glow[idx][0] + 0.7152 * glow[idx][1]
+                + 0.0722 * glow[idx][2]);
+        if src_lum[idx] <= threshold && added_lum > 0.02 {
+            stats.halo_px += 1;
+        }
+        idx += 1;
+    }
+    let inv = 1.0 / n as f64;
+    stats.mean_added_rgb[0] *= inv;
+    stats.mean_added_rgb[1] *= inv;
+    stats.mean_added_rgb[2] *= inv;
+    Ok(stats)
+}
