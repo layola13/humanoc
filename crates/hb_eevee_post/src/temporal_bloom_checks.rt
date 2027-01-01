@@ -1,0 +1,619 @@
+// Temporal bloom analytic checks (line6): split
+// from exec_temporal_bloom for the 1000-line cap;
+// same oracles, selftest counts unchanged by the
+// split itself. Glow-only history: constant
+// invariance, flicker swing/mean, cut rectification,
+// reprojection, subpixel peak, Karis, depth
+// disocclusion, alpha-ramp seed weight.
+
+use crate::exec_taa::HistoryFilter;
+use crate::exec_temporal_bloom::{
+    temporal_alpha, TemporalBloomHistory,
+    TemporalBloomParams, TemporalBloomStats,
+};
+use crate::image::{
+    luminance, mean_abs_error, Image,
+};
+use crate::params::{post_err, PostResult};
+
+fn mean_lum(img: &Image) -> f64 {
+    let mut s = 0.0f64;
+    let mut i = 0usize;
+    while i < img.pixels.len() {
+        s += luminance(img.pixels[i]);
+        i += 1;
+    }
+    s / img.pixels.len() as f64
+}
+
+/// Analytic checks (into selftest): constant-glow
+/// invariance, flicker swing reduction with mean
+/// (energy) preservation, scene-cut rectification
+/// vs clamp-off ghost, moving-glow reprojection
+/// vs zero motion, alpha=1 identity, loud params.
+pub fn run_temporal_bloom_checks() -> PostResult<usize> {
+    let check = |cond: bool, msg: &'static str|
+        -> PostResult<usize> {
+        if cond {
+            Ok(1)
+        } else {
+            Err(post_err(msg))
+        }
+    };
+    let mut n = 0usize;
+    let (w, h) = (64u32, 36u32);
+    let motion0: Vec<[f64; 2]> =
+        vec![[0.0, 0.0]; (w * h) as usize];
+    let p = TemporalBloomParams::defaults();
+
+    // Constant glow: exact invariance, energy kept.
+    let mut hist = TemporalBloomHistory::new(w, h)?;
+    let const_glow =
+        Image::filled(w, h, [0.30, 0.20, 0.10])?;
+    let mut t = 0u32;
+    while t < 8 {
+        hist.accumulate(&const_glow, &motion0, p)?;
+        t += 1;
+    }
+    n += check(
+        mean_abs_error(&hist.glow, &const_glow)? < 1e-12,
+        "temporal bloom constant glow invariant")?;
+
+    // Uniform flicker 0.2/0.6 (mean 0.4): output
+    // swing must shrink, mean must stay ~0.4
+    // (bloom not smoothed away).
+    let mut hist = TemporalBloomHistory::new(w, h)?;
+    let mut in_lo = f64::MAX;
+    let mut in_hi = f64::MIN;
+    let mut out_lo = f64::MAX;
+    let mut out_hi = f64::MIN;
+    let mut out_sum = 0.0f64;
+    let mut out_n = 0u32;
+    let mut t = 0u32;
+    while t < 24 {
+        let v = if t % 2 == 0 { 0.2 } else { 0.6 };
+        let frame = Image::filled(w, h, [v, v, v])?;
+        let st = hist.accumulate(&frame, &motion0, p)?;
+        if t >= 16 {
+            if st.glow_mean_in < in_lo {
+                in_lo = st.glow_mean_in;
+            }
+            if st.glow_mean_in > in_hi {
+                in_hi = st.glow_mean_in;
+            }
+            if st.glow_mean_out < out_lo {
+                out_lo = st.glow_mean_out;
+            }
+            if st.glow_mean_out > out_hi {
+                out_hi = st.glow_mean_out;
+            }
+            out_sum += st.glow_mean_out;
+            out_n += 1;
+        }
+        t += 1;
+    }
+    let in_swing = in_hi - in_lo;
+    let out_swing = out_hi - out_lo;
+    let out_mean = out_sum / out_n as f64;
+    n += check(
+        out_swing < in_swing * 0.45 && out_swing > 0.0,
+        "temporal bloom flicker swing reduced")?;
+    n += check(
+        (out_mean - 0.4).abs() < 0.025 && out_mean > 0.35,
+        "temporal bloom flicker mean preserved")?;
+
+    // Scene cut: bright glow then black. Clamp on
+    // rectifies in one frame; clamp off ghosts.
+    let bright = Image::filled(w, h, [0.8, 0.8, 0.8])?;
+    let black = Image::filled(w, h, [0.0, 0.0, 0.0])?;
+    let mut hist = TemporalBloomHistory::new(w, h)?;
+    let mut t = 0u32;
+    while t < 4 {
+        hist.accumulate(&bright, &motion0, p)?;
+        t += 1;
+    }
+    let cut = hist.accumulate(&black, &motion0, p)?;
+    n += check(
+        cut.glow_mean_out < 0.01
+            && cut.clamped_pixels
+                == (w * h) as u64,
+        "temporal bloom cut rectified by clamp")?;
+    let mut p_off = p;
+    p_off.clamp_history = false;
+    let mut hist = TemporalBloomHistory::new(w, h)?;
+    let mut t = 0u32;
+    while t < 4 {
+        hist.accumulate(&bright, &motion0, p_off)?;
+        t += 1;
+    }
+    let ghost_st =
+        hist.accumulate(&black, &motion0, p_off)?;
+    n += check(
+        ghost_st.glow_mean_out > 0.4,
+        "temporal bloom clamp-off ghost returns")?;
+
+    // Moving glow disc +3px/frame: reprojected
+    // history tracks current glow far better than
+    // zero-motion history (trailing halo).
+    let disc = |cx: f64| -> PostResult<Image> {
+        let mut img =
+            Image::filled(w, h, [0.0, 0.0, 0.0])?;
+        let mut y = 0u32;
+        while y < h {
+            let mut x = 0u32;
+            while x < w {
+                let dx = x as f64 - cx;
+                let dy = y as f64 - 18.0;
+                let d2 = dx * dx + dy * dy;
+                if d2 < 100.0 {
+                    let v = 0.6 * (1.0 - d2 / 100.0);
+                    img.set(x, y, [v, v * 0.8, v * 0.5]);
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+        Ok(img)
+    };
+    let motion_mv: Vec<[f64; 2]> =
+        vec![[-3.0, 0.0]; (w * h) as usize];
+    let mut hist_r = TemporalBloomHistory::new(w, h)?;
+    let mut hist_z = TemporalBloomHistory::new(w, h)?;
+    let mut last = disc(20.0)?;
+    let mut t = 0u32;
+    while t < 8 {
+        last = disc(20.0 + 3.0 * t as f64)?;
+        hist_r.accumulate(&last, &motion_mv, p)?;
+        hist_z.accumulate(&last, &motion0, p)?;
+        t += 1;
+    }
+    let mae_r = mean_abs_error(&hist_r.glow, &last)?;
+    let mae_z = mean_abs_error(&hist_z.glow, &last)?;
+    n += check(
+        mae_r < mae_z * 0.5 && mae_z > 0.001,
+        "temporal bloom reprojection tracks motion")?;
+
+    // Subpixel-drift diffusion oracle: sigma-3
+    // Gaussian glow drifting +0.5px/frame, 16
+    // frames, alpha 0.25 (defaults). History is
+    // resampled every frame, so the fetch filter
+    // decides whether the bloom peak survives
+    // motion: bilinear iterated low-pass shaves
+    // the peak (control arm must show it), the
+    // Catmull-Rom default keeps peak + MAE vs the
+    // true final glow, both arms preserve mean
+    // energy (the mean gate alone cannot see
+    // peak diffusion), and CR undershoot stays
+    // bounded by rectification (no negative glow
+    // ring). Integer-motion exactness is covered
+    // by the disc check above (weights [0,1,0,0]).
+    {
+        let gauss = |cx: f64| -> PostResult<Image> {
+            let mut img =
+                Image::filled(w, h, [0.0, 0.0, 0.0])?;
+            let mut y = 0u32;
+            while y < h {
+                let mut x = 0u32;
+                while x < w {
+                    let dx = x as f64 - cx;
+                    let dy = y as f64 - 18.0;
+                    let v = (-(dx * dx + dy * dy)
+                        / 18.0)
+                        .exp();
+                    img.set(x, y, [v, v, v]);
+                    x += 1;
+                }
+                y += 1;
+            }
+            Ok(img)
+        };
+        let motion_half: Vec<[f64; 2]> =
+            vec![[-0.5, 0.0]; (w * h) as usize];
+        let run_arm = |filter: HistoryFilter|
+            -> PostResult<(f64, f64, f64, f64)> {
+            let mut pp = p;
+            pp.history_filter = filter;
+            let mut hist =
+                TemporalBloomHistory::new(w, h)?;
+            let mut last = gauss(20.0)?;
+            let mut t = 0u32;
+            while t < 16 {
+                last = gauss(20.0 + 0.5 * t as f64)?;
+                hist.accumulate(
+                    &last, &motion_half, pp)?;
+                t += 1;
+            }
+            let mut peak = 0.0f64;
+            let mut min_v = 0.0f64;
+            let mut i = 0usize;
+            while i < hist.glow.pixels.len() {
+                let v = hist.glow.pixels[i][0];
+                if v > peak {
+                    peak = v;
+                }
+                if v < min_v {
+                    min_v = v;
+                }
+                i += 1;
+            }
+            Ok((
+                peak,
+                mean_abs_error(&hist.glow, &last)?,
+                mean_lum(&hist.glow)
+                    / mean_lum(&last),
+                min_v,
+            ))
+        };
+        let (peak_cr, mae_cr, ratio_cr, min_cr) =
+            run_arm(HistoryFilter::CatmullRom)?;
+        let (peak_bi, mae_bi, ratio_bi, _min_bi) =
+            run_arm(HistoryFilter::Bilinear)?;
+        n += check(
+            peak_cr > 0.97
+                && mae_cr < mae_bi * 0.25
+                && (ratio_cr - 1.0).abs() < 0.01
+                && min_cr > -0.001,
+            "temporal bloom catmull history keeps \
+             subpixel glow peak")?;
+        n += check(
+            peak_bi < 0.97
+                && peak_bi < peak_cr - 0.02
+                && mae_bi > 0.0005
+                && (ratio_bi - 1.0).abs() < 0.01,
+            "temporal bloom bilinear control diffuses \
+             peak, mean kept")?;
+    }
+
+    // alpha=1 exact identity; loud params/extent.
+    let mut p_id = p;
+    p_id.alpha = 1.0;
+    let mut hist = TemporalBloomHistory::new(w, h)?;
+    hist.accumulate(&bright, &motion0, p_id)?;
+    hist.accumulate(&const_glow, &motion0, p_id)?;
+    n += check(
+        mean_abs_error(&hist.glow, &const_glow)? == 0.0,
+        "temporal bloom alpha=1 identity")?;
+    let mut p_bad = p;
+    p_bad.alpha = 0.0;
+    let mut p_bad2 = p;
+    p_bad2.clamp_expand_rel = -0.1;
+    let mut nan_glow = const_glow.clone();
+    nan_glow.pixels[0] = [f64::NAN, 0.0, 0.0];
+    n += check(
+        hist.accumulate(&bright, &motion0, p_bad)
+            .is_err()
+            && hist
+                .accumulate(&bright, &motion0, p_bad2)
+                .is_err()
+            && hist
+                .accumulate(&nan_glow, &motion0, p)
+                .is_err(),
+        "temporal bloom invalid params loud")?;
+
+    // Karis firefly group average: one lum-64 texel
+    // in a 2x2 group of lum-0.1 neighbours. Plain
+    // average (64+0.3)/4 = 16.075 lets the firefly
+    // own the mip texel; Karis weights 1/(1+lum)
+    // pull it to ~0.46, a >30x suppression, while a
+    // uniform group is unchanged (weights cancel).
+    {
+        use crate::params::bloom_karis_weight;
+        let group = [64.0, 0.1, 0.1, 0.1];
+        let mut plain = 0.0;
+        let mut karis_num = 0.0;
+        let mut karis_den = 0.0;
+        let mut gi = 0usize;
+        while gi < 4 {
+            plain += group[gi] * 0.25;
+            let kw = bloom_karis_weight(group[gi]);
+            karis_num += group[gi] * kw;
+            karis_den += kw;
+            gi += 1;
+        }
+        let karis = karis_num / karis_den;
+        let uniform_karis =
+            (0.5 * bloom_karis_weight(0.5) * 4.0)
+                / (bloom_karis_weight(0.5) * 4.0);
+        n += check(
+            plain > 16.0
+                && karis < plain * 0.1
+                && karis > 0.3
+                && (uniform_karis - 0.5).abs() < 1e-12,
+            "karis firefly group suppression")?;
+    }
+
+    // Temporal firefly: glow field alternating a
+    // firefly halo (mean 0.05) with dim glow
+    // (mean 0.01) every frame -- the mip-aliasing
+    // flicker form. Temporal accumulation must cut
+    // the output swing hard while preserving the
+    // mean glow (non-zero: smoothing must not
+    //修没 the halo energy). (A full-black alternate
+    // frame is a scene cut, rectified by design in
+    // the check above, not flicker.)
+    {
+        let halo = Image::filled(w, h, [0.05, 0.05, 0.05])?;
+        let dark =
+            Image::filled(w, h, [0.01, 0.01, 0.01])?;
+        let mut hist = TemporalBloomHistory::new(w, h)?;
+        let mut out_lo = f64::MAX;
+        let mut out_hi = f64::MIN;
+        let mut out_sum = 0.0f64;
+        let mut out_n = 0u32;
+        let mut t = 0u32;
+        while t < 24 {
+            let frame = if t % 2 == 0 { &halo } else { &dark };
+            let st = hist.accumulate(frame, &motion0, p)?;
+            if t >= 16 {
+                if st.glow_mean_out < out_lo {
+                    out_lo = st.glow_mean_out;
+                }
+                if st.glow_mean_out > out_hi {
+                    out_hi = st.glow_mean_out;
+                }
+                out_sum += st.glow_mean_out;
+                out_n += 1;
+            }
+            t += 1;
+        }
+        let in_swing = 0.05 - 0.01;
+        let out_swing = out_hi - out_lo;
+        let out_mean = out_sum / out_n as f64;
+        n += check(
+            out_swing < in_swing * 0.45
+                && (out_mean - 0.03).abs() < 0.008
+                && out_mean > 0.02,
+            "temporal firefly swing cut, glow kept")?;
+    }
+
+    // Karis temporal weighting: settled dim glow
+    // 0.05, one lum-8 glow frame (clamp off so the
+    // weighting alone is measured, rectification
+    // would mask it). Plain EMA peak =
+    // 0.75*0.05+0.25*8 = 2.04; Karis a_eff ~
+    // 0.25/9/(0.25/9+0.75/1.05) ~ 0.037, peak
+    // ~0.35. Constant glow stays exact identity
+    // with Karis on (weights cancel), sustained
+    // bright glow still converges (slow, named).
+    {
+        let dim = Image::filled(w, h, [0.05, 0.05, 0.05])?;
+        let fire = Image::filled(w, h, [8.0, 8.0, 8.0])?;
+        let mut p_plain = p;
+        p_plain.clamp_history = false;
+        let mut p_karis = p_plain;
+        p_karis.karis_weight = true;
+        let peak = |pp: TemporalBloomParams|
+            -> PostResult<(f64, f64)> {
+            let mut hist =
+                TemporalBloomHistory::new(w, h)?;
+            let mut t = 0u32;
+            while t < 8 {
+                hist.accumulate(&dim, &motion0, pp)?;
+                t += 1;
+            }
+            let st =
+                hist.accumulate(&fire, &motion0, pp)?;
+            Ok((hist.glow.get(0, 0)[0],
+                st.alpha_eff_mean))
+        };
+        let (peak_plain, aeff_plain) = peak(p_plain)?;
+        let (peak_karis, aeff_karis) = peak(p_karis)?;
+        n += check(
+            peak_plain > 1.9
+                && peak_karis < 0.6
+                && peak_karis < peak_plain * 0.3
+                && (aeff_plain - p.alpha).abs() < 1e-12
+                && aeff_karis < p.alpha * 0.25,
+            "temporal bloom karis firefly suppressed")?;
+        let mut hist = TemporalBloomHistory::new(w, h)?;
+        let mut t = 0u32;
+        while t < 8 {
+            hist.accumulate(&const_glow, &motion0, p_karis)?;
+            t += 1;
+        }
+        n += check(
+            mean_abs_error(&hist.glow, &const_glow)?
+                < 1e-12,
+            "temporal bloom karis constant invariant")?;
+        // Sustained bright: monotone approach, no
+        // stall at the dim level (Karis slows entry,
+        // never blocks it).
+        let mut hist = TemporalBloomHistory::new(w, h)?;
+        hist.accumulate(&dim, &motion0, p_karis)?;
+        let mut prev = 0.05f64;
+        let mut monotone = true;
+        let mut t = 0u32;
+        while t < 60 {
+            hist.accumulate(&fire, &motion0, p_karis)?;
+            let v = hist.glow.get(0, 0)[0];
+            if v < prev {
+                monotone = false;
+            }
+            prev = v;
+            t += 1;
+        }
+        n += check(
+            monotone && prev > 4.0,
+            "temporal bloom karis sustained converges")?;
+    }
+
+    // Depth disocclusion oracle: settled bright
+    // glow 0.8 on a near surface (depth 0.2), then
+    // current glow drops to a moderate halo 0.1;
+    // left half stays depth 0.2 (same-surface
+    // flicker), right half is disoccluded
+    // background (depth 0.9). Rectification alone
+    // leaves 0.75*0.201+0.25*0.1 = 0.17575 ghost
+    // everywhere (legacy arm must show it); depth
+    // reset makes the right half exact current
+    // while the left half stays bit-exact legacy.
+    {
+        let halo = Image::filled(w, h, [0.1, 0.1, 0.1])?;
+        let depth_near: Vec<f64> =
+            vec![0.2; (w * h) as usize];
+        let mut depth_split = depth_near.clone();
+        let mut y = 0u32;
+        while y < h {
+            let mut x = w / 2;
+            while x < w {
+                depth_split[(y * w + x) as usize] = 0.9;
+                x += 1;
+            }
+            y += 1;
+        }
+        let mut hist_d =
+            TemporalBloomHistory::new(w, h)?;
+        let mut hist_l =
+            TemporalBloomHistory::new(w, h)?;
+        let mut t = 0u32;
+        while t < 4 {
+            hist_d.accumulate_depth(
+                &bright, &motion0, &depth_near, p)?;
+            hist_l.accumulate(&bright, &motion0, p)?;
+            t += 1;
+        }
+        let st_d = hist_d.accumulate_depth(
+            &halo, &motion0, &depth_split, p)?;
+        hist_l.accumulate(&halo, &motion0, p)?;
+        n += check(
+            (hist_l.glow.get(w - 1, 0)[0] - 0.17575)
+                    .abs()
+                < 1e-9
+                && hist_d.glow.get(w - 1, 0)[0] == 0.1
+                && hist_d.glow.get(0, 0)[0]
+                    == hist_l.glow.get(0, 0)[0]
+                && st_d.depth_reset_pixels
+                    == (w * h / 2) as u64
+                && st_d.reset_pixels
+                    == st_d.depth_reset_pixels,
+            "temporal bloom depth reset kills \
+             disoccluded ghost, same surface exact")?;
+        // Within tolerance (0.24 vs 0.2, tol 0.05)
+        // no reset and bit-exact legacy; a no-depth
+        // frame invalidates stored depth so the
+        // next depth frame re-seeds instead of
+        // comparing stale (split depth, no reset).
+        let depth_within: Vec<f64> =
+            vec![0.24; (w * h) as usize];
+        let mut hist_w =
+            TemporalBloomHistory::new(w, h)?;
+        hist_w.accumulate_depth(
+            &bright, &motion0, &depth_near, p)?;
+        let st_w = hist_w.accumulate_depth(
+            &halo, &motion0, &depth_within, p)?;
+        hist_w.accumulate(&halo, &motion0, p)?;
+        let st_re = hist_w.accumulate_depth(
+            &halo, &motion0, &depth_split, p)?;
+        n += check(
+            st_w.depth_reset_pixels == 0
+                && (hist_w.glow.get(0, 0)[0] - 0.1).abs()
+                    < 0.08
+                && st_re.depth_reset_pixels == 0,
+            "temporal bloom depth within tol / \
+             stale depth re-seed, no reset")?;
+        // Loud: negative tolerance, short depth,
+        // NaN depth.
+        let mut p_bad_tol = p;
+        p_bad_tol.depth_tolerance = -0.01;
+        let short_depth: Vec<f64> = vec![0.2; 3];
+        let mut nan_depth = depth_near.clone();
+        nan_depth[0] = f64::NAN;
+        n += check(
+            hist_d
+                .accumulate_depth(
+                    &halo, &motion0, &depth_near,
+                    p_bad_tol)
+                .is_err()
+                && hist_d
+                    .accumulate_depth(
+                        &halo, &motion0, &short_depth, p)
+                    .is_err()
+                && hist_d
+                    .accumulate_depth(
+                        &halo, &motion0, &nan_depth, p)
+                    .is_err(),
+            "temporal bloom depth params loud")?;
+    }
+
+    // History-age alpha ramp oracle (clamp off so
+    // the alpha form alone is measured, as in the
+    // Karis check): seed black, then 7 frames of
+    // constant glow 0.4. Fixed-alpha EMA lags at
+    // 0.4*(1-0.75^7) = 0.346606 (seed weight
+    // 0.133484); the ramp (alpha 1/2, 1/3, then
+    // floor 0.25) reaches 0.368359 (seed weight
+    // 0.079102, -41% stale-seed weight) without
+    // overshooting the constant. Impulse form:
+    // seed 1.0 then 7 black frames leaves exactly
+    // the seed weight, ramp < legacy * 0.65.
+    // Settled alpha is the declared floor exactly
+    // (stats.alpha / alpha_eff_mean, karis off),
+    // and ramp-off reproduces the legacy step.
+    {
+        let black0 =
+            Image::filled(w, h, [0.0, 0.0, 0.0])?;
+        let step =
+            Image::filled(w, h, [0.4, 0.4, 0.4])?;
+        let one =
+            Image::filled(w, h, [1.0, 1.0, 1.0])?;
+        let mut p_ramp = p;
+        p_ramp.clamp_history = false;
+        let mut p_legacy = p_ramp;
+        p_legacy.alpha_ramp = false;
+        let run_seq = |seed: &Image,
+                       frame: &Image,
+                       pp: TemporalBloomParams|
+            -> PostResult<(f64, TemporalBloomStats)> {
+            let mut hist =
+                TemporalBloomHistory::new(w, h)?;
+            hist.accumulate(seed, &motion0, pp)?;
+            let mut st = hist.accumulate(
+                frame, &motion0, pp)?;
+            let mut t = 0u32;
+            while t < 6 {
+                st = hist.accumulate(
+                    frame, &motion0, pp)?;
+                t += 1;
+            }
+            Ok((hist.glow.get(0, 0)[0], st))
+        };
+        let (step_ramp, st_ramp) =
+            run_seq(&black0, &step, p_ramp)?;
+        let (step_legacy, _st_legacy) =
+            run_seq(&black0, &step, p_legacy)?;
+        n += check(
+            (step_legacy - 0.346606).abs() < 1e-6
+                && (step_ramp - 0.368359).abs() < 1e-6
+                && step_ramp > step_legacy + 0.015
+                && step_ramp < 0.4,
+            "temporal bloom alpha ramp step lag cut, \
+             legacy exact")?;
+        let (imp_ramp, _) =
+            run_seq(&one, &black0, p_ramp)?;
+        let (imp_legacy, _) =
+            run_seq(&one, &black0, p_legacy)?;
+        n += check(
+            (imp_legacy - 0.133484).abs() < 1e-6
+                && (imp_ramp - 0.079102).abs() < 1e-6
+                && imp_ramp < imp_legacy * 0.65
+                && imp_ramp > 0.0,
+            "temporal bloom alpha ramp seed weight \
+             cut")?;
+        n += check(
+            st_ramp.alpha == p.alpha
+                && (st_ramp.alpha_eff_mean - p.alpha)
+                    .abs()
+                    < 1e-12
+                && temporal_alpha(p, 1) == 0.5
+                && (temporal_alpha(p, 2) - 1.0 / 3.0)
+                    .abs()
+                    < 1e-12
+                && temporal_alpha(p, 3) == p.alpha
+                && temporal_alpha(p, 100) == p.alpha
+                && temporal_alpha(p_legacy, 1)
+                    == p.alpha,
+            "temporal bloom alpha ramp settles to \
+             floor")?;
+    }
+    Ok(n)
+}
