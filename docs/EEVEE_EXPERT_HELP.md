@@ -1,13 +1,18 @@
 # Eevee 语义重实现：专家求助需求说明（线8 shader/台账）
 
 > 用途：把当前真实状态、实测数字、已试方法与负结果、具体卡点
-> 一次说清，请渲染专家逐条回答第 5 节的问题清单（Q1–Q18）。
+> 一次说清，请渲染专家逐条回答第 5 节的问题清单（Q1–Q22）。
 > 数据口径：全部取自本仓 `docs/EEVEE_*_EXEC.md`、
 > `docs/EEVEE_LEDGER.md`、`docs/PC_LEDGER.md` 与 git log 实测，
 > 不编数；不同线的数字口径（HDR/LDR、场景、阈值标度）互不相同，
 > 不跨线求和、不互比冒充同一进度。快照基线：eevee 分支
-> `d1b4986`（线1方向性 IBL 轮）+ 本轮线8 multi-scatter
-> compensation（见 §2.4）。日期 2027-01-01。
+> `ce5d8a2`（线1 bloom glare-PSF 轮）及同日各线最新轮
+> （线2 volume attenuation、线3 逐样本软阴影消费、
+> 线4 capture 归一、线5 SSS 拒绝 gather、线6 temporal
+> bloom 真 velocity、线7 motion-blur 消费、线8 本轮
+> envAtlas GGX convolve 双线性源采样，见 §2.4）；
+> §2.1 另列调度快照数（与仓内轮次口径不同处已标注，
+> 不混算）。日期 2027-01-01。
 
 ---
 
@@ -114,7 +119,28 @@ alpha 玻璃、MSAA。也就是说：PlayCanvas 的 shader 语义
 
 ## 2. 当前实测数（vs bob traced）
 
-### 2.1 welcome（最新：线1方向性 IBL 轮 `d1b4986`）
+### 2.1 welcome（仓内最新轮 `ce5d8a2` + 调度快照）
+
+调度快照（线8任务面数字，口径与下表仓内轮次不完全
+同源、并列登记不混算）：**core 6.41 vs bob 4.69、
+bright 11.86 vs 14.95、地板 zone 52.19 vs 39.59**，
+mean G 仍缺、car 反射 core/dark 仍缺（§2.2）。
+仓内 `ce5d8a2`（bloom PSF 八度权重改 CIE 形
+1/(r²+core²) 尾 + 线性守恒 cap 2.0，SwiftShader
+854×480 同树基线逐数复现 `d1b4986` 后对照）：
+mean (73.0,69.0,62.4)→**(71.6,67.1,60.6)** vs bob
+(70.4,71.4,60.1)，R/B 向 bob、**G 缺口 −2.4→−4.3
+回退登记**；halo 7.26→**6.15 vs 6.19**（过冲闭合）、
+dark 27.07→28.72 vs 28.29；bright 12.02→**11.41 vs
+14.95**、core 6.43→**6.77 vs 4.69**（回退登记）；
+bloom bright_px 28537、halo_px 74352→54730、
+mean_added (0.02220,0.02716,0.02534)、scale 2.000，
+reflect 39379/gain 0.75 present 未削。car 同轮：
+mean (69.7,50.6,41.1)→(65.1,48.3,39.6) vs
+(63.6,50.8,40.3) R 回退闭合，core 1.06→2.01 vs 2.63、
+dark 51.03→57.45 vs 62.21、bright 12.60→12.88 vs
+15.81 向 bob，G/halo 回退登记。形态不变：**bright
+缺、core 过、G 缺**——分布形状问题非曝光问题。
 
 | 量 | Eevee | bob traced | 差 |
 |---|---|---|---|
@@ -150,18 +176,27 @@ gain 0.35，复测轮）。反射区 zone_lum 差 −13.0（源衰减轮
 登记）：地板反射条纹能量缺，core 此前靠 bloom 尖峰补偿、
 源衰减后暴露真缺口（§3.6）。
 
-### 2.3 地板区专项（线4 probe，GGX convolve 轮 `3110e81`）
+### 2.3 地板区专项（线4 probe，capture 归一轮 `df72c01`）
 
-byte 地板区 reflect+bloom 均值 **49.57 vs bob 39.59，
-超额 +9.98**（此前 +12.60，GGX 预滤波 + env 双计修正
-收敛 −21%）。分解：on 48.48、planar-off 33.32、
-env-off 45.56、both-off 32.11；贡献 planar +15.15、
-env +2.91、interaction +1.70、bloom_planar +16.23；
-p999 gap +61.9（反射峰更可见、未修没）。线性地板
-mean 0.0495、refl-only mean 0.0370、peak 0.872；
-bloom 反射地板辉光 +0.00910。残余归因登记：capture
-body/background 亮度（light×1.15 未归一、无阴影、
-env diffuse 系数 0.35 校准）+ 证据 tonemap 分布。
+byte 地板区 reflect+bloom 均值 49.57→**43.88 vs bob
+39.59，超额 +9.98→+4.29（−57%）**。根因分解定位：
+emissive 面板被远光以 direction-only lambert×1.15
+全强 diffuse 照亮（约占 capture 面板辐射三分之一，
+左 softbox 镜像带 x0-200 为 55.0 vs bob 27.5 而 body
+镜像带已低于 bob）+ 地板 diffuse 无衰减无阴影。
+真修：解析三条 area 灯声明、form factor
+（weight×ndl×emitter-cosine×立体角衰减，aim 处归一
+为 1、近场 clamp 2）、DIRECT_WEIGHTS 0.85/0.85/0.75
+单源、删 ×1.15、body-box 遮挡可见性（登记为近似
+非 shadow map）。分解：on 48.48→43.03、planar-off
+33.32→27.83、env-off 45.56→39.71、both-off
+32.11→26.61；贡献 planar +15.20、env +3.32、
+interaction +2.09、bloom_planar +16.03；p999 gap
++49.5 反射仍 plainly visible 未削。残余 +4.29 =
+面板镜像条纹宽于 bob GGX lobe 覆盖 + 证据 tonemap。
+注：调度快照地板 zone 52.19 vs 39.59（§2.1）与本节
+probe 口径 43.88 不同源（疑 compose 全帧 zone vs
+probe 区），两数并列、待统一口径复测，不混算。
 
 ### 2.4 shader 线（线8）通道面与本轮 multi-scatter
 
@@ -191,11 +226,39 @@ env 26.0/delta +8.5 复现 mip 证伪臂；bloom_probe
 全绿数字不变（halo_gain 5.08/255、core_px 10774、
 GPU-vs-CPU mae 0.002B/max 1B）。
 
-### 2.5 各线 selftest（`d1b4986` compose 口径，线8 本轮更新）
+本轮（线8）推进 **envAtlas GGX convolve 真采样**：
+convolve 源由最近 texel 改**双线性八面体采样**
+（新 `envsample.rt`，边 tap 镜像折叠+翻轴即八面体缝
+等同，不 clamp 不 plain wrap；权重和 1、texel 中心
+精确）。此前 GGX 重要性样本吸附 texel 中心，低粗糙
+mip 级继承锐 glow 盘的 texel 台阶/firefly 而非 lobe
+积分的连续辐射。实测（SwiftShader 软件 Vulkan
+854×480，同树基线先逐数复现）：envmip peak
+2.961/**2.490→2.491**/0.923/0.470→**0.467**/
+0.389→**0.395**，mean_linear 各级变化 ≤0.0002，
+五带 lum 17.5/26.2/26.7/16.2/28.5 逐数不变——
+如实登记：本场景 convolve 源台阶误差量级小，收益
+是采样正确性（常数场全级精确保持、texel 界连续）
+非画面数字；selftest 86→87（常数 bake 全级均值
+0.7±0.002 f32 累积容差 + 连续性臂），probe+
+bloom_probe 双 exit 0，`HB_ENV_MAX_LOD=0` env
+26.0/delta +8.5 证伪臂复现。残余：256 样本/texel
+固定、源仍单级 level0（无 pdf 选源 mip）、
+Extract 几何 probe 烘焙未接（§3.7）。
 
-core 205 / light 49 / deferred 57 / material 89 /
-probe 103 / volume 183 / post 186 / shader 86（本轮），
-全绿。各线独立计数，不求和。
+### 2.5 各线 selftest（`ce5d8a2` compose 口径，线8 本轮更新）
+
+core 206 / light 49 / deferred 58 / material 94 /
+probe 105 / volume 189 / post 190 / shader 87（本轮），
+全绿，GPU/CPU exact 100%、max_byte_diff 1（线1轮）。
+各线独立计数，不求和。已真执行清单（各线最新轮）：
+方向性 IBL + bloom PSF（线1）、KHR volume attenuation
+Beer-Lambert（线2）、逐样本软阴影 deferred+welcome
+消费（线3）、capture 归一 + body shadow（线4）、SSS
+object-id/depth 拒绝 gather（线5）、temporal bloom
+真 velocity 接线（线6）、motion-blur 消费（线7）、
+envAtlas 烘焙/GGX convolve/RGBA16F/BRDF LUT/
+multi-scatter/双线性源采样（线8）。
 
 ---
 
@@ -342,6 +405,11 @@ shadow atlas/tilemap/VSM 为缩放形态（8×8 tile/64px 页，
 | 距离派生 motion objFlag | cov_bad=118（转轴附近 prevPos≈pos） | 已换显式 per-part 属性 |
 | 证据 tonemap 换 ACES+sRGB 离线重算 | 地板区均值 71.0→83.4 | tonemap 在压不在抬，超额不在显示层 |
 | ad-hoc env 因子 Schlick×(1−0.5r) | 粗糙能量形状错（r=1 给 0.5，积分真值 A+B=0.3164） | 已换 split-sum LUT + multi-scatter |
+| bloom log-normal 八度权重（半径居中） | 53% 辉光能量落 32/64px 级、2px 仅 1%，PSF 呈 ~28px 环峰；halo 过冲 + bright 饿死 | 已换 CIE 形 1/(r²+core²) 尾 PSF 八度环带能量（`ce5d8a2`） |
+| bloom 旧 cap 1.35 / 显示加权守恒 scale 1.272 | 前者丢三分之一 added 能量（bright 10.31、G 缺口 −6.6）；后者丢更多（glare 守恒辐射能量，显示扩张是真的） | 定版线性守恒 cap 2.0；extent 3×radius 亦试，halo/MAE 更差拒绝 |
+| capture 面板 direction-only lambert×1.15 | 面板被远光全强照亮、地板镜像带 55.0 vs bob 27.5 | 已换 area form factor + 单源权重（`df72c01`，§2.3） |
+| SSS plain disk gather | 跨轮廓渗色（暗侧中心 tap 0.4375） | 已换 object-id/depth 拒绝 gather + 权重重归一（`9419dca`） |
+| GGX convolve 最近 texel 源采样 | 重要性样本吸附 texel 中心、低粗糙级台阶/firefly | 已换双线性八面体采样（本轮，§2.4；数字量级小如实登记） |
 
 ---
 
@@ -476,6 +544,40 @@ shadow atlas 真生成、GPU compositor glare。）
 里看出的根因或风险，请直接指出，并注明需要我们
 补测什么数据你才能判断。
 
+### 追加（2027-01-01 快照后）
+
+**Q19（ACES/AgX/Filmic 选择）**：bob 侧声明
+neutral/ACES、Eevee 侧 Reinhard 参考、线6 AgX/Filmic
+已真执行但无 scene-linear HDR 输入（§3.3）。在
+bright 缺 −3、core 过 +2、G 缺 −4.3 的分布下，
+哪种显示变换的肩部形状最可能同时解释 bright 肩部
+缺与 core 过？给同线性帧三变换对照的预期五数方向，
+以及无 HDR 出口时用 LDR 反演做选择的误差边界。
+
+**Q20（VSM vs 逐样本软阴影）**：逐样本软阴影已消费
+（线3 `83e70dc`：16 分层 rect tap、penumbra
+5212/7883 vs 解析 4422/8227、tagging margin 扩至
+40.5、atlas 14 列），VSM/LOD 仍 loud blocked。
+继续逐样本路线还是补 VSM（方差/漏光/light-bleeding
+抑制）在 SwiftShader + 确定性下更划算？tap cap 截断
+最宽远地板 penumbra 的修法？
+
+**Q21（temporal / Karis）**：temporal bloom 已真
+velocity 接线（线6 `bba9ed1`：真 velocity MAE 为
+零运动 32%、错号 26%），motion blur 已消费（线7），
+TAA/jitter、firefly-Karis、anamorphic 仍 blocked。
+Karis 平均应放在 bloom extract、temporal 累积还是
+两者？与 §4 源衰减标定的关系（替代还是叠加）？
+temporal 历史拒绝（disocclusion/depth）在无 float
+velocity 出口时做到什么程度够？
+
+**Q22（GGX convolve 采样预算）**：本轮双线性源采样
+数字量级小（§2.4）。256 Hammersley/texel 固定、
+源单级 level0——pdf 选源 mip（solid-angle 选级）、
+逐级样本数缩放、128² atlas 分辨率三者哪个是
+envAtlas 精度瓶颈？给可测的误差探针设计（与
+4096 样本参考 convolve 对拍的预期量级）。
+
 ---
 
 ## 6. 约束（专家方案必须满足，否则无法落地）
@@ -500,6 +602,11 @@ shadow atlas 真生成、GPU compositor glare。）
    场景声明值（Extract）可用，画面结果不可反推硬编码。
 7. **blocked 大声**：做不到的面 loud BLOCKED 登记，
    不静默降级、不代理冒充真资产/真 pass。
+8. **独立不依赖**：方案不得依赖 Blender/PlayCanvas
+   运行时或其资产管线（语义借鉴只走公开公式自有
+   重实现）；PlayCanvas 侧已知 **pc 青光（cyan）缺失**
+   待后修，专家方案不要把 pc 帧当对照真相——对照
+   恒为 bob traced。
 
 ## 7. 验收判据（我们如何判断建议有效）
 

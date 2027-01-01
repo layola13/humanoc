@@ -215,3 +215,42 @@ reflect、floor zone、五带与本轮 ms）、难点
 G 缺口/car 反射 core 等）、已试方法与负结果表、
 Q1–Q18 逐条求助问题、约束与验收判据；数据
 以仓内 docs 与 git log 实测为准不编数。
+
+## envAtlas GGX convolve 双线性源采样 + 专家文档更新（2027-01-01）
+
+语义面（与执行面分开，语义抄入仍 0、未抄 0 ≠
+抄完）：convolve 源采样最近 texel → 双线性八面体
+采样，新 `envsample.rt`（70 行，自 envbake 拆分守
+1000 行，envbake 987 行）——边 tap 镜像折叠+翻轴
+（八面体缝等同）、权重和 1、texel 中心精确；
+`sample_linear` 公开形态不变。最近采样使 GGX
+重要性样本吸附 texel 中心，低粗糙 mip 级继承锐
+glow 盘 texel 台阶/firefly。
+
+执行面（SwiftShader 软件 Vulkan 非真显卡，
+854×480，帧只落 `build/`，同树基线先逐数复现
+selftest 86/五带/envmip 后对照）：envmip peak
+2.961/2.490→2.491/0.923/0.470→0.467/0.389→0.395，
+mean_linear 各级变化 ≤0.0002，五带 lum
+17.5/26.2/26.7/16.2/28.5 逐数不变——量级小如实
+登记，收益为采样正确性非画面数字。selftest
+86→87（常数 bake 全级均值 0.7±0.002 + texel 界
+连续性臂；注 Rattle `.all`/iter_mut 语义与预期
+不符，改显式循环/索引赋值），probe+bloom_probe
+双 exit 0，负向臂 `HB_ENV_MAX_LOD=0` env
+26.0/delta +8.5 复现。残余 blocked #12：256
+样本/texel 固定、源单级 level0 无 pdf 选源 mip、
+Extract 几何 probe 烘焙、sheen/clearcoat/
+transmission LUT、planar pass、shadow
+atlas/tilemap/VSM、bloom RGBA8/no-HDR；bob
+traced 唯一验收。
+
+同轮更新 `docs/EEVEE_EXPERT_HELP.md` 至
+`ce5d8a2` 快照：调度快照数（welcome core 6.41 vs
+4.69、bright 11.86 vs 14.95、地板 zone 52.19 vs
+39.59，与仓内轮次口径不同处并列标注不混算）、
+各线最新真执行清单、地板区 capture 归一
+43.88 vs 39.59、负结果表追加五项、Q19–Q22
+（ACES/AgX/Filmic、VSM、temporal/Karis、GGX
+convolve 采样预算）、约束追加独立不依赖
+Blender/PlayCanvas 与 pc 青光缺失待后修。
