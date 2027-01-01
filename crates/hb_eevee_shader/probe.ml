@@ -30,10 +30,22 @@
       it, and SwiftShader may crash on invalid SPIR-V
       instead of returning an error). This proves
       the own lit fragment's words load in a real SPIR-V
-      executor (software Vulkan, not a real GPU); it is
-      not an Eevee pass running and not acceptance
-      evidence (bob traced remains sole truth, GPU frames
-      never enter preview/ledger/verify).
+      executor (software Vulkan, not a real GPU).
+   4. Welcome frame draw (crate::frame): the 5 distinct
+      variants with light/material/world uniforms bound
+      (packed std140 .uniform.bin at the lowered member
+      offsets, set 0 binding 0) draw one 854x480 frame
+      as 5 horizontal bands (representative rows
+      floor/glow_l/body/logo/world), readback to
+      build/eevee-shader-gpu/eevee-shader-gpu-frame.ppm
+      with per-band pixel verdicts (world band =
+      background, emission saturates, body brighter
+      than floor). Shadow/envAtlas/planar are loud
+      macro gaps in crate::frame, not drawn terms.
+      Neither step is an Eevee pass running or
+      acceptance evidence (bob traced remains sole
+      truth, GPU frames never enter preview/ledger/
+      verify; the frame PPM stays in build/).
 
    Usage from repo root:
      ocaml -I tools crates/hb_eevee_shader/probe.ml
@@ -87,6 +99,120 @@ extern void vkDestroyDescriptorSetLayout(Handle, Handle, const void*);
 extern void vkDestroyShaderModule(Handle, Handle, const void*);
 extern void vkDestroyDevice(Handle, const void*);
 extern void vkDestroyInstance(Handle, const void*);
+/* Frame draw (welcome 5-variant bands, build/ only). */
+extern void vkGetDeviceQueue(Handle, uint32_t, uint32_t, Handle*);
+extern void vkGetPhysicalDeviceMemoryProperties(Handle, void*);
+extern VkResult vkCreateImage(Handle, const void*, const void*, Handle*);
+extern void vkGetImageMemoryRequirements(Handle, Handle, void*);
+extern VkResult vkAllocateMemory(Handle, const void*, const void*, Handle*);
+extern VkResult vkBindImageMemory(Handle, Handle, Handle, uint64_t);
+extern VkResult vkCreateImageView(Handle, const void*, const void*, Handle*);
+extern VkResult vkCreateFramebuffer(Handle, const void*, const void*, Handle*);
+extern VkResult vkCreateBuffer(Handle, const void*, const void*, Handle*);
+extern void vkGetBufferMemoryRequirements(Handle, Handle, void*);
+extern VkResult vkBindBufferMemory(Handle, Handle, Handle, uint64_t);
+extern VkResult vkMapMemory(Handle, Handle, uint64_t, uint64_t, uint32_t, void**);
+extern void vkUnmapMemory(Handle, Handle);
+extern VkResult vkCreateDescriptorPool(Handle, const void*, const void*, Handle*);
+extern VkResult vkAllocateDescriptorSets(Handle, const void*, Handle*);
+extern void vkUpdateDescriptorSets(Handle, uint32_t, const void*, uint32_t, const void*);
+extern VkResult vkCreateCommandPool(Handle, const void*, const void*, Handle*);
+extern VkResult vkAllocateCommandBuffers(Handle, const void*, Handle*);
+extern VkResult vkBeginCommandBuffer(Handle, const void*);
+extern void vkCmdBeginRenderPass(Handle, const void*, uint32_t);
+extern void vkCmdBindPipeline(Handle, uint32_t, Handle);
+extern void vkCmdBindDescriptorSets(Handle, uint32_t, Handle, uint32_t, uint32_t, const Handle*, uint32_t, const uint32_t*);
+extern void vkCmdBindVertexBuffers(Handle, uint32_t, uint32_t, const Handle*, const uint64_t*);
+extern void vkCmdDraw(Handle, uint32_t, uint32_t, uint32_t, uint32_t);
+extern void vkCmdEndRenderPass(Handle);
+extern void vkCmdCopyImageToBuffer(Handle, Handle, uint32_t, Handle, uint32_t, const void*);
+extern VkResult vkEndCommandBuffer(Handle);
+extern VkResult vkCreateFence(Handle, const void*, const void*, Handle*);
+extern VkResult vkQueueSubmit(Handle, uint32_t, const void*, Handle);
+extern VkResult vkWaitForFences(Handle, uint32_t, const Handle*, uint32_t, uint64_t);
+struct MemReq { uint64_t size; uint64_t align; uint32_t typeBits; uint32_t pad; };
+struct MemAlloc { uint32_t sType; const void* pNext; uint64_t size; uint32_t typeIndex; uint32_t pad; };
+struct ImageCI { uint32_t sType; const void* pNext; uint32_t flags; uint32_t imageType;
+    uint32_t format; uint32_t ew, eh, ed; uint32_t mipLevels; uint32_t arrayLayers;
+    uint32_t samples; uint32_t tiling; uint32_t usage; uint32_t sharing;
+    uint32_t qfCount; const uint32_t* pQf; uint32_t initialLayout; };
+struct ImageViewCI { uint32_t sType; const void* pNext; uint32_t flags; Handle image;
+    uint32_t viewType; uint32_t format; uint32_t comp[4];
+    uint32_t aspect; uint32_t baseMip; uint32_t levelCount;
+    uint32_t baseLayer; uint32_t layerCount; };
+struct FramebufferCI { uint32_t sType; const void* pNext; uint32_t flags;
+    Handle renderPass; uint32_t attachCount; const Handle* pAttach;
+    uint32_t w, h, layers; };
+struct BufferCI { uint32_t sType; const void* pNext; uint32_t flags; uint64_t size;
+    uint32_t usage; uint32_t sharing; uint32_t qfCount; const uint32_t* pQf; };
+struct DescPoolSize { uint32_t type; uint32_t count; };
+struct DescPoolCI { uint32_t sType; const void* pNext; uint32_t flags;
+    uint32_t maxSets; uint32_t poolSizeCount; const void* pPoolSizes; };
+struct DescSetAllocCI { uint32_t sType; const void* pNext; Handle pool;
+    uint32_t setCount; const Handle* pSetLayouts; };
+struct DescBufferInfo { Handle buffer; uint64_t offset; uint64_t range; };
+struct WriteDesc { uint32_t sType; const void* pNext; Handle dstSet;
+    uint32_t dstBinding; uint32_t dstArray; uint32_t count; uint32_t type;
+    const void* pImageInfo; const void* pBufferInfo; const void* pTexel; };
+struct CmdPoolCI { uint32_t sType; const void* pNext; uint32_t flags; uint32_t family; };
+struct CmdBufAllocCI { uint32_t sType; const void* pNext; Handle pool;
+    uint32_t level; uint32_t count; };
+struct CmdBufBeginCI { uint32_t sType; const void* pNext; uint32_t flags;
+    const void* pInheritance; };
+struct ClearColor { float r, g, b, a; uint32_t pad[12]; };
+struct RenderPassBeginCI { uint32_t sType; const void* pNext; Handle renderPass;
+    Handle framebuffer; int32_t rx, ry; uint32_t rw, rh;
+    uint32_t clearCount; const void* pClear; };
+struct BufferImageCopy { uint64_t bufferOffset; uint32_t rowLength; uint32_t imageHeight;
+    uint32_t aspect; uint32_t mip; uint32_t baseLayer; uint32_t layerCount;
+    int32_t ox, oy, oz; uint32_t ew, eh, ed; };
+struct FenceCI { uint32_t sType; const void* pNext; uint32_t flags; };
+struct SubmitCI { uint32_t sType; const void* pNext; uint32_t waitCount;
+    const Handle* pWait; const uint32_t* pStages; uint32_t cmdCount;
+    const Handle* pCmds; uint32_t signalCount; const Handle* pSignal; };
+static Handle phys_g; static Handle dev_g;
+static uint32_t find_mem(uint32_t typeBits, uint32_t want) {
+    unsigned char props[1024]; memset(props, 0, sizeof(props));
+    vkGetPhysicalDeviceMemoryProperties(phys_g, props);
+    uint32_t count; memcpy(&count, props, 4);
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t flags; memcpy(&flags, props + 4 + i * 8, 4);
+        if ((typeBits & (1u << i)) && (flags & want) == want) return i;
+    }
+    fprintf(stderr, "no memory type bits=%u want=%u\n", typeBits, want); exit(1);
+}
+static Handle alloc_mem(struct MemReq* req, uint32_t want) {
+    struct MemAlloc ai = {5, NULL, req->size, find_mem(req->typeBits, want), 0};
+    Handle mem = NULL;
+    VkResult r = vkAllocateMemory(dev_g, &ai, NULL, &mem);
+    if (r != 0) { fprintf(stderr, "vkAllocateMemory -> %d\n", r); exit(1); }
+    return mem;
+}
+static Handle make_buffer(uint64_t size, uint32_t usage, Handle* out_mem) {
+    struct BufferCI ci = {12, NULL, 0, size, usage, 0, 0, NULL};
+    Handle buf = NULL;
+    VkResult r = vkCreateBuffer(dev_g, &ci, NULL, &buf);
+    if (r != 0) { fprintf(stderr, "vkCreateBuffer -> %d\n", r); exit(1); }
+    struct MemReq req; vkGetBufferMemoryRequirements(dev_g, buf, &req);
+    *out_mem = alloc_mem(&req, 2 | 4); /* HOST_VISIBLE|HOST_COHERENT */
+    r = vkBindBufferMemory(dev_g, buf, *out_mem, 0);
+    if (r != 0) { fprintf(stderr, "vkBindBufferMemory -> %d\n", r); exit(1); }
+    return buf;
+}
+static void fill_buffer(Handle mem, const void* data, size_t n) {
+    void* p = NULL;
+    VkResult r = vkMapMemory(dev_g, mem, 0, n, 0, &p);
+    if (r != 0) { fprintf(stderr, "vkMapMemory -> %d\n", r); exit(1); }
+    memcpy(p, data, n); vkUnmapMemory(dev_g, mem);
+}
+static unsigned char* read_file(const char* path, long* out_n) {
+    FILE* f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "cannot open %s\n", path); exit(2); }
+    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    unsigned char* buf = malloc(n > 0 ? n : 1);
+    if (n > 0 && fread(buf, 1, n, f) != (size_t)n) exit(2);
+    fclose(f); *out_n = n; return buf;
+}
 
 static uint32_t* read_spv(const char* path, size_t* out_words) {
     FILE* f = fopen(path, "rb");
@@ -180,7 +306,9 @@ static Handle make_module(Handle dev, const uint32_t* words, size_t nwords,
 
 int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
-    if (argc < 3) { fprintf(stderr, "usage: harness vert.spv frag.spv...\n"); return 2; }
+    /* argv: vert, 7 frag, frame vert, 5 frame frag,
+       5 uniform bin, out ppm (21 total). */
+    if (argc != 21) { fprintf(stderr, "usage: harness vert 7frag framevert 5framefrag 5bin ppm\n"); return 2; }
     struct AppInfo app = {0, NULL, "eevee-shader-gpu", 1,
                           "hb_eevee_shader", 1, (1u << 22)};
     struct InstanceCI ici = {1, NULL, 0, &app, 0, NULL, 0, NULL};
@@ -208,11 +336,12 @@ int main(int argc, char** argv) {
     Handle dev = NULL;
     r = vkCreateDevice(phys, &dci, NULL, &dev);
     if (r != 0) { printf("BLOCKED vkCreateDevice -> %d\n", r); return 3; }
+    phys_g = phys; dev_g = dev;
 
-    Handle* mods = malloc((argc - 1) * sizeof(Handle));
+    Handle* mods = malloc(14 * sizeof(Handle));
     uint32_t* first_frag = NULL;
     size_t first_frag_words = 0;
-    for (int i = 1; i < argc; i++) {
+    for (int i = 1; i <= 14; i++) {
         size_t nwords;
         uint32_t* words = read_spv(argv[i], &nwords);
         if (i == 2) { first_frag = words; first_frag_words = nwords; }
@@ -266,7 +395,7 @@ int main(int argc, char** argv) {
     };
     struct GraphicsPipelineCI pci = {28, NULL, 0, 2, stages, &vi, &ia, NULL,
         &vpc, &raster, &ms, NULL, &blend, NULL, layout, rp, 0, NULL, -1};
-    for (int i = 2; i < argc; i++) {
+    for (int i = 2; i <= 8; i++) {
         stages[1].module = mods[i - 1];
         Handle pipeline = NULL;
         r = vkCreateGraphicsPipelines(dev, NULL, 1, &pci, NULL, &pipeline);
@@ -317,15 +446,190 @@ int main(int argc, char** argv) {
     if (!rejected) { printf("FAIL corrupted module accepted\n"); return 1; }
     printf("corrupted module rejected\n");
 
+    /* ---- Welcome frame draw: 854x480, 5 bands (one per
+       distinct variant, representative row each:
+       lit/floor, unlit/glow_l, body-coat-vcolor/body,
+       logo-emission/logo, world-background/world), each
+       band a fullscreen triangle through its frame
+       pipeline with its packed std140 uniform buffer
+       bound at set 0 binding 0. Readback -> PPM in
+       build/ only + per-band pixel statistics. This is
+       a shader-segment draw, not an Eevee pass and not
+       acceptance evidence (bob traced sole truth). */
+    {
+        const uint32_t W = 854, H = 480, BAND = 96;
+        Handle queue = NULL;
+        vkGetDeviceQueue(dev, family, 0, &queue);
+        struct ImageCI ici2 = {14, NULL, 0, 1, 37, W, H, 1, 1, 1, 1, 0,
+            1 | 16, 0, 0, NULL, 0}; /* R8G8B8A8, TRANSFER_SRC|COLOR */
+        Handle image = NULL;
+        r = vkCreateImage(dev, &ici2, NULL, &image);
+        if (r != 0) { printf("FAIL vkCreateImage -> %d\n", r); return 1; }
+        struct MemReq ireq; vkGetImageMemoryRequirements(dev, image, &ireq);
+        Handle imem = alloc_mem(&ireq, 1); /* DEVICE_LOCAL */
+        r = vkBindImageMemory(dev, image, imem, 0);
+        if (r != 0) { printf("FAIL vkBindImageMemory -> %d\n", r); return 1; }
+        struct ImageViewCI ivci = {15, NULL, 0, image, 1, 37,
+            {0, 0, 0, 0}, 1, 0, 1, 0, 1};
+        Handle view = NULL;
+        r = vkCreateImageView(dev, &ivci, NULL, &view);
+        if (r != 0) { printf("FAIL vkCreateImageView -> %d\n", r); return 1; }
+        struct AttachDesc attach2 = {0, 37, 1, 1, 0, 2, 1, 0, 6};
+        struct RenderPassCI rpci2 = {38, NULL, 0, 1, &attach2, 1, &sub, 0, NULL};
+        Handle rp2 = NULL;
+        r = vkCreateRenderPass(dev, &rpci2, NULL, &rp2);
+        if (r != 0) { printf("FAIL frame render pass -> %d\n", r); return 1; }
+        struct FramebufferCI fbci = {37, NULL, 0, rp2, 1, &view, W, H, 1};
+        Handle fb = NULL;
+        r = vkCreateFramebuffer(dev, &fbci, NULL, &fb);
+        if (r != 0) { printf("FAIL vkCreateFramebuffer -> %d\n", r); return 1; }
+        /* Vertex buffer: fullscreen triangle, varying
+           normal/colour so lit bands shade across. */
+        float verts[27] = {
+            -1, -1, 0,  -0.5f, -0.3f, 1,  0.6f, 0.8f, 1,
+             3, -1, 0,   0.6f, -0.2f, 1,  1, 0.85f, 0.7f,
+            -1,  3, 0,  -0.2f,  0.7f, 1,  0.9f, 0.9f, 0.9f };
+        Handle vmem = NULL;
+        Handle vbuf = make_buffer(sizeof(verts), 128, &vmem);
+        fill_buffer(vmem, verts, sizeof(verts));
+        /* Descriptor pool/sets + uniform buffers from the
+           packed .uniform.bin payloads (argv 15..19). */
+        struct DescPoolSize psize = {6, 5};
+        struct DescPoolCI dpci = {33, NULL, 0, 5, 1, &psize};
+        Handle pool = NULL;
+        r = vkCreateDescriptorPool(dev, &dpci, NULL, &pool);
+        if (r != 0) { printf("FAIL descriptor pool -> %d\n", r); return 1; }
+        Handle set_layouts[5] = {dsl, dsl, dsl, dsl, dsl};
+        struct DescSetAllocCI dsaci = {34, NULL, pool, 5, set_layouts};
+        Handle sets[5] = {NULL, NULL, NULL, NULL, NULL};
+        r = vkAllocateDescriptorSets(dev, &dsaci, sets);
+        if (r != 0) { printf("FAIL descriptor sets -> %d\n", r); return 1; }
+        for (int i = 0; i < 5; i++) {
+            long n; unsigned char* data = read_file(argv[15 + i], &n);
+            Handle umem = NULL;
+            Handle ubuf = make_buffer((uint64_t)n, 16, &umem);
+            fill_buffer(umem, data, (size_t)n);
+            struct DescBufferInfo dbi = {ubuf, 0, (uint64_t)n};
+            struct WriteDesc wd = {35, NULL, sets[i], 0, 0, 1, 6,
+                NULL, &dbi, NULL};
+            vkUpdateDescriptorSets(dev, 1, &wd, 0, NULL);
+            printf("frame band %d uniform %s %ldB bound set0/binding0\n",
+                   i, argv[15 + i], n);
+        }
+        /* One pipeline per band (static viewport/scissor
+           = band), frame vertex mods[8], frag mods[9..13]. */
+        Handle pipes[5];
+        stages[0].module = mods[8];
+        pci.renderPass = rp2;
+        for (int i = 0; i < 5; i++) {
+            vp.x = 0; vp.y = (float)(i * BAND); vp.w = W; vp.h = BAND;
+            sc.x = 0; sc.y = (int32_t)(i * BAND); sc.w = W; sc.h = BAND;
+            stages[1].module = mods[9 + i];
+            pipes[i] = NULL;
+            r = vkCreateGraphicsPipelines(dev, NULL, 1, &pci, NULL, &pipes[i]);
+            printf("vkCreateGraphicsPipelines frame band %d %s -> %d\n",
+                   i, argv[10 + i], r);
+            if (r != 0) { printf("FAIL frame pipeline\n"); return 1; }
+        }
+        Handle rmem = NULL;
+        Handle rbuf = make_buffer((uint64_t)W * H * 4, 2, &rmem);
+        struct CmdPoolCI cpci = {39, NULL, 0, family};
+        Handle cpool = NULL;
+        r = vkCreateCommandPool(dev, &cpci, NULL, &cpool);
+        if (r != 0) { printf("FAIL command pool -> %d\n", r); return 1; }
+        struct CmdBufAllocCI cbaci = {40, NULL, cpool, 0, 1};
+        Handle cmd = NULL;
+        r = vkAllocateCommandBuffers(dev, &cbaci, &cmd);
+        if (r != 0) { printf("FAIL command buffer -> %d\n", r); return 1; }
+        struct CmdBufBeginCI cbbci = {42, NULL, 0, NULL};
+        r = vkBeginCommandBuffer(cmd, &cbbci);
+        if (r != 0) { printf("FAIL begin cmd -> %d\n", r); return 1; }
+        struct ClearColor clear = {0, 0, 0, 1, {0}};
+        struct RenderPassBeginCI rpbi = {43, NULL, rp2, fb,
+            0, 0, W, H, 1, &clear};
+        vkCmdBeginRenderPass(cmd, &rpbi, 0);
+        uint64_t voff = 0;
+        for (int i = 0; i < 5; i++) {
+            vkCmdBindPipeline(cmd, 0, pipes[i]);
+            vkCmdBindDescriptorSets(cmd, 0, layout, 0, 1, &sets[i], 0, NULL);
+            vkCmdBindVertexBuffers(cmd, 0, 1, &vbuf, &voff);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+        }
+        vkCmdEndRenderPass(cmd);
+        struct BufferImageCopy copy = {0, 0, 0, 1, 0, 0, 1,
+            0, 0, 0, W, H, 1};
+        vkCmdCopyImageToBuffer(cmd, image, 6, rbuf, 1, &copy);
+        r = vkEndCommandBuffer(cmd);
+        if (r != 0) { printf("FAIL end cmd -> %d\n", r); return 1; }
+        struct FenceCI fci = {8, NULL, 0};
+        Handle fence = NULL;
+        r = vkCreateFence(dev, &fci, NULL, &fence);
+        if (r != 0) { printf("FAIL fence -> %d\n", r); return 1; }
+        struct SubmitCI submit = {4, NULL, 0, NULL, NULL, 1, &cmd, 0, NULL};
+        r = vkQueueSubmit(queue, 1, &submit, fence);
+        if (r != 0) { printf("FAIL vkQueueSubmit -> %d\n", r); return 1; }
+        r = vkWaitForFences(dev, 1, &fence, 1, 10000000000ull);
+        if (r != 0) { printf("FAIL vkWaitForFences -> %d\n", r); return 1; }
+        printf("frame draw submitted+waited ok (5 draws, %ux%u)\n", W, H);
+        unsigned char* px = NULL;
+        r = vkMapMemory(dev, rmem, 0, (uint64_t)W * H * 4, 0, (void**)&px);
+        if (r != 0) { printf("FAIL map readback -> %d\n", r); return 1; }
+        const char* names[5] = {"lit/floor", "unlit/glow_l",
+            "body-coat-vcolor/body", "logo-emission/logo",
+            "world-background/world"};
+        double mean[5][3];
+        for (int i = 0; i < 5; i++) {
+            double sum[3] = {0, 0, 0}; int lo = 255, hi = 0;
+            for (uint32_t y = i * BAND; y < (i + 1) * BAND; y++)
+                for (uint32_t x = 0; x < W; x++) {
+                    unsigned char* p = px + ((size_t)y * W + x) * 4;
+                    sum[0] += p[0]; sum[1] += p[1]; sum[2] += p[2];
+                    int lum = (p[0] + p[1] + p[2]) / 3;
+                    if (lum < lo) lo = lum;
+                    if (lum > hi) hi = lum;
+                }
+            double npix = (double)W * BAND;
+            mean[i][0] = sum[0] / npix; mean[i][1] = sum[1] / npix;
+            mean[i][2] = sum[2] / npix;
+            printf("frame band %d %s mean rgb %.1f %.1f %.1f lum %d..%d\n",
+                   i, names[i], mean[i][0], mean[i][1], mean[i][2], lo, hi);
+            if (hi == 0) { printf("FAIL frame band %d black\n", i); return 1; }
+        }
+        /* Pixel verdicts: world band = background #263034
+           (38,48,52); unlit/logo emission saturates; body
+           (white+coat) brighter than floor (dark diffuse);
+           lit bands shade (not flat clear). */
+        if (mean[4][0] < 35 || mean[4][0] > 41 || mean[4][1] < 45 ||
+            mean[4][1] > 51 || mean[4][2] < 49 || mean[4][2] > 55) {
+            printf("FAIL world band != background\n"); return 1;
+        }
+        if (mean[1][0] < 200 || mean[3][0] < 200) {
+            printf("FAIL emission band not saturated\n"); return 1;
+        }
+        if (mean[2][0] <= mean[0][0] + 20) {
+            printf("FAIL body band not brighter than floor band\n");
+            return 1;
+        }
+        FILE* out = fopen(argv[20], "wb");
+        if (!out) { printf("FAIL open %s\n", argv[20]); return 1; }
+        fprintf(out, "P6\n%u %u\n255\n", W, H);
+        for (uint32_t i = 0; i < W * H; i++)
+            fwrite(px + (size_t)i * 4, 1, 3, out);
+        fclose(out);
+        vkUnmapMemory(dev, rmem);
+        printf("frame ppm -> %s (build/ only, not preview/ledger)\n",
+               argv[20]);
+    }
+
     vkDestroyRenderPass(dev, rp, NULL);
     vkDestroyPipelineLayout(dev, layout, NULL);
     vkDestroyDescriptorSetLayout(dev, dsl, NULL);
-    for (int i = 0; i < argc - 1; i++)
+    for (int i = 0; i < 14; i++)
         vkDestroyShaderModule(dev, mods[i], NULL);
     vkDestroyDevice(dev, NULL);
     vkDestroyInstance(instance, NULL);
-    printf("swiftshader module load + pipeline link ok (%d fragments)\n",
-           argc - 2);
+    printf("swiftshader module load + pipeline link ok (7 fragments) "
+           "+ welcome frame draw 5 bands ok\n");
     return 0;
 }
 |}
@@ -339,6 +643,21 @@ let variants = [
   "eevee-shader-gpu-welcome-body-coat-vcolor.frag.spv";
   "eevee-shader-gpu-welcome-logo-emission.frag.spv";
   "eevee-shader-gpu-welcome-world-background.frag.spv";
+  (* Welcome frame segment: frame vertex + 5 variant
+     fragments (representative rows), then their packed
+     uniform payloads, then the frame PPM (build/ only). *)
+  "eevee-shader-gpu-frame.vert.spv";
+  "eevee-shader-gpu-frame-lit.frag.spv";
+  "eevee-shader-gpu-frame-unlit.frag.spv";
+  "eevee-shader-gpu-frame-body-coat-vcolor.frag.spv";
+  "eevee-shader-gpu-frame-logo-emission.frag.spv";
+  "eevee-shader-gpu-frame-world-background.frag.spv";
+  "eevee-shader-gpu-frame-lit.uniform.bin";
+  "eevee-shader-gpu-frame-unlit.uniform.bin";
+  "eevee-shader-gpu-frame-body-coat-vcolor.uniform.bin";
+  "eevee-shader-gpu-frame-logo-emission.uniform.bin";
+  "eevee-shader-gpu-frame-world-background.uniform.bin";
+  "eevee-shader-gpu-frame.ppm";
 ]
 
 let () =
@@ -396,4 +715,6 @@ let () =
     "probe ok: hb_eevee_shader selftest (in-crate lowering strict \
      gate) + SwiftShader vkCreateShaderModule 7/7 fragments \
      (+vertex) + vkCreateGraphicsPipelines link 7/7 + \
-     corrupted-module pipeline rejection"
+     corrupted-module pipeline rejection + welcome frame \
+     draw 854x480 5 variant bands with bound uniforms \
+     (build/eevee-shader-gpu/eevee-shader-gpu-frame.ppm)"

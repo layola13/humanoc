@@ -1,0 +1,908 @@
+// Welcome full-frame shader segment (eevee branch,
+// line 8/8, scene wiring round 2).
+//
+// Round 1 (crate::welcome) proved the 5 distinct
+// variant shapes lower and link, with material values
+// explicitly unbound. This module binds them: every
+// welcome row carries its real material values, the
+// scene carries its two rect-spot lights and world
+// parameters, and the emitted fragment consumes all
+// of them through one std140 uniform block whose
+// member offsets come from the hb_pc_spirv lowering
+// itself (pack_frame_uniforms writes at the lowered
+// offsets; an unknown member is loud, never skipped).
+// probe.ml then draws one 854x480 frame on
+// SwiftShader: 5 horizontal bands, one per distinct
+// variant, each with its representative row's packed
+// uniform buffer bound at set 0 binding 0. The frame
+// lands in build/ only -- never preview/, never the
+// similarity/verify ledger; bob traced remains the
+// sole acceptance truth for welcome.
+//
+// Values are read off examples/playcanvas_welcome/
+// main.rt (the materialized StandardMaterials, the
+// typed PcLightData rows, the camera/world rows):
+//   floor    diffuse #263034 gloss 0.93 metalness 0
+//   body     diffuse white gloss 0.75 clearCoat 0.6
+//            clearCoatGloss 0.9 + vertex colour
+//   logo     diffuse #fffaf5 gloss 0.7 emissive
+//            #fff2e6 x emissiveIntensity 8
+//   pupil    diffuse #2b2233 gloss 0.5
+//   cheek    diffuse #ff6f7d gloss 0.4
+//   sparkle  unlit emissive white (fragment
+//            emission 2.0 in the host lowering)
+//   glow_l/r unlit emissive = softbox light colour
+//            x emissiveIntensity 3
+//   backdrop unlit, cull FRONT, no emissive: the
+//            host replaces it with background+fog, so
+//            the bound value is the background colour
+//            (value source differs from upstream flat
+//            diffuse; cull FRONT stays unrepresented)
+//   world    background #263034, skyboxIntensity
+//            0.25, exp2 fog density 0.035 fog colour
+//            = background
+//   lights   two rect spots, intensity 6, range 10,
+//            inner cone 40deg outer 60deg, colours
+//            [0.75,1,0.95] / [1,0.86,0.72], host
+//            positions (-2.7,2,1.3) / (2.8,1.7,1.3)
+//            aimed at (0,0,0.5); camera (0.85,-3.6,1.25)
+// roughness = 1 - gloss, coatRoughness =
+// 1 - clearCoatGloss (the host fragment derivation).
+// Emission intensity is premultiplied into
+// emissionColor (value, not variant), as round 1.
+//
+// Emitted terms (own semantic rewrite, no upstream
+// body): dual spot Blinn-Phong with inverse-square
+// attenuation, range falloff and cone factor; world
+// ambient = background x skyboxIntensity; exp2 fog
+// mix toward fogColor by view distance. Unlit rows
+// get emission + fog; world-background is flat.
+//
+// Macro gaps, loud by name (validate_frame_features):
+// shadow (PCF shadow atlas sampling), envAtlas (IBL
+// sampling; ambient above is the flat world term,
+// NOT envAtlas), planar (floor planar reflection).
+// Requesting any of them is an error, never a silent
+// term drop. vertexColorGamma and backdrop cull
+// FRONT remain unrepresented (ledger).
+
+use crate::emit::UniformMember;
+use crate::variant::{
+    select_variant, CLOSURE_COAT, CLOSURE_DIFFUSE,
+    CLOSURE_EMISSION, CLOSURE_GLOSSY, GEOM_WORLD,
+};
+use crate::welcome::{WelcomeMaterial, WELCOME_MATERIALS};
+
+// ---- scene parameters (welcome main.rt rows) ----
+
+pub const BACKGROUND: [f32; 3] =
+    [0.1490196, 0.1882353, 0.2039216]; // #263034
+pub const SKYBOX_INTENSITY: f32 = 0.25;
+pub const FOG_DENSITY: f32 = 0.035; // exp2
+pub const VIEW_POS: [f32; 3] = [0.85, -3.6, 1.25];
+pub const LIGHT_POS: [[f32; 3]; 2] =
+    [[-2.7, 2.0, 1.3], [2.8, 1.7, 1.3]];
+pub const LIGHT_COLOR: [[f32; 3]; 2] =
+    [[0.75, 1.0, 0.95], [1.0, 0.86, 0.72]];
+pub const LIGHT_TARGET: [f32; 3] = [0.0, 0.0, 0.5];
+// intensity, range, cos(inner 40deg), cos(outer 60deg)
+pub const LIGHT_PARAMS: [f32; 4] =
+    [6.0, 10.0, 0.7660444, 0.5];
+
+pub fn light_dir(i: usize) -> [f32; 3] {
+    let p = LIGHT_POS[i];
+    let d = [
+        LIGHT_TARGET[0] - p[0],
+        LIGHT_TARGET[1] - p[1],
+        LIGHT_TARGET[2] - p[2],
+    ];
+    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
+        .sqrt();
+    [d[0] / len, d[1] / len, d[2] / len]
+}
+
+pub fn ambient_color() -> [f32; 3] {
+    [
+        BACKGROUND[0] * SKYBOX_INTENSITY,
+        BACKGROUND[1] * SKYBOX_INTENSITY,
+        BACKGROUND[2] * SKYBOX_INTENSITY,
+    ]
+}
+
+// ---- macro gaps: loud, never silently dropped ----
+
+#[derive(Drop, Clone, Copy, Debug, PartialEq)]
+pub struct FrameFeatures {
+    pub shadow: bool,
+    pub env_atlas: bool,
+    pub planar: bool,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub enum FrameError {
+    // A requested frame feature has no emitted term in
+    // this subset (shadow/envAtlas/planar macro gap).
+    MacroGap(&'static str),
+    // Lowering produced a uniform member with no bound
+    // value, or a value that does not fit its slot.
+    UnknownUniform(String),
+    // Options failed variant selection.
+    Variant(&'static str),
+    // hb_pc_spirv lowering/validation/interface drift.
+    LoweringFailed(String),
+}
+
+impl FrameError {
+    pub fn reason(&self) -> &'static str {
+        match self {
+            FrameError::MacroGap(_) => {
+                "frame feature has no emitted term \
+                 (macro gap, loud not dropped)"
+            }
+            FrameError::UnknownUniform(_) => {
+                "lowered uniform member has no bound \
+                 welcome value"
+            }
+            FrameError::Variant(r) => r,
+            FrameError::LoweringFailed(_) => {
+                "hb_pc_spirv lowering/validation failed \
+                 on emitted frame fragment"
+            }
+        }
+    }
+    pub fn detail(&self) -> Option<&str> {
+        match self {
+            FrameError::MacroGap(n) => Some(n),
+            FrameError::UnknownUniform(n) => {
+                Some(n.as_str())
+            }
+            FrameError::LoweringFailed(m) => {
+                Some(m.as_str())
+            }
+            FrameError::Variant(_) => None,
+        }
+    }
+}
+
+pub fn validate_frame_features(
+    f: FrameFeatures,
+) -> Result<(), FrameError> {
+    if f.shadow {
+        return Err(FrameError::MacroGap("shadow"));
+    }
+    if f.env_atlas {
+        return Err(FrameError::MacroGap("envAtlas"));
+    }
+    if f.planar {
+        return Err(FrameError::MacroGap("planar"));
+    }
+    Ok(())
+}
+
+// ---- bound material values, WELCOME_MATERIALS order ----
+
+#[derive(Drop, Clone, Copy, Debug, PartialEq)]
+pub struct FrameRow {
+    pub material: WelcomeMaterial,
+    pub base_color: [f32; 3],
+    pub roughness: f32,
+    pub metallic: f32,
+    // Emissive colour x emissiveIntensity, premultiplied.
+    pub emission_color: [f32; 3],
+    pub coat_weight: f32,
+    pub coat_roughness: f32,
+}
+
+const fn row(
+    i: usize,
+    base_color: [f32; 3],
+    roughness: f32,
+    emission_color: [f32; 3],
+    coat_weight: f32,
+    coat_roughness: f32,
+) -> FrameRow {
+    FrameRow {
+        material: WELCOME_MATERIALS[i],
+        base_color,
+        roughness,
+        metallic: 0.0,
+        emission_color,
+        coat_weight,
+        coat_roughness,
+    }
+}
+
+pub const FRAME_ROWS: &[FrameRow] = &[
+    // floor: #263034, gloss 0.93
+    row(0, BACKGROUND, 0.07, [0.0, 0.0, 0.0], 0.0, 0.0),
+    // backdrop: host background compensation value
+    row(1, BACKGROUND, 1.0, BACKGROUND, 0.0, 0.0),
+    // body: white, gloss 0.75, coat 0.6 / gloss 0.9
+    row(
+        2,
+        [1.0, 1.0, 1.0],
+        0.25,
+        [0.0, 0.0, 0.0],
+        0.6,
+        0.1,
+    ),
+    // logo: #fffaf5 gloss 0.7, #fff2e6 x8
+    row(
+        3,
+        [1.0, 0.9803922, 0.9607843],
+        0.3,
+        [8.0, 7.592157, 7.215686],
+        0.0,
+        0.0,
+    ),
+    // pupil: #2b2233 gloss 0.5
+    row(
+        4,
+        [0.1686275, 0.1333333, 0.2],
+        0.5,
+        [0.0, 0.0, 0.0],
+        0.0,
+        0.0,
+    ),
+    // cheek: #ff6f7d gloss 0.4
+    row(
+        5,
+        [1.0, 0.4352941, 0.4901961],
+        0.6,
+        [0.0, 0.0, 0.0],
+        0.0,
+        0.0,
+    ),
+    // sparkle: unlit white x2
+    row(6, [1.0, 1.0, 1.0], 1.0, [2.0, 2.0, 2.0], 0.0, 0.0),
+    // glow_l: light colour x3
+    row(
+        7,
+        LIGHT_COLOR[0],
+        1.0,
+        [2.25, 3.0, 2.85],
+        0.0,
+        0.0,
+    ),
+    // glow_r: light colour x3
+    row(
+        8,
+        LIGHT_COLOR[1],
+        1.0,
+        [3.0, 2.58, 2.16],
+        0.0,
+        0.0,
+    ),
+    // world: background
+    row(9, BACKGROUND, 1.0, BACKGROUND, 0.0, 0.0),
+];
+
+// Representative row per distinct variant, in
+// distinct_variants() order (lit=floor, unlit=
+// backdrop... no: glow_l carries a real emissive
+// value, backdrop's is the host compensation; the
+// frame band uses glow_l and the ledger says so).
+pub fn representative_rows() -> Vec<FrameRow> {
+    let mut out: Vec<FrameRow> = Vec::new();
+    for name in
+        ["floor", "glow_l", "body", "logo", "world"]
+    {
+        for r in FRAME_ROWS {
+            if r.material.name == name {
+                out.push(*r);
+            }
+        }
+    }
+    out
+}
+
+fn is_lit(r: &FrameRow) -> bool {
+    r.material.options.closure_mask
+        & (CLOSURE_DIFFUSE | CLOSURE_GLOSSY)
+        != 0
+}
+fn is_world(r: &FrameRow) -> bool {
+    r.material.options.geometry == GEOM_WORLD
+}
+
+// ---- emission: light/material/world params in ----
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct EmittedFrame {
+    pub key: u64,
+    pub source: String,
+    pub uniforms: usize,
+    pub inputs: usize,
+    pub outputs: usize,
+}
+
+pub fn emit_frame_fragment(
+    r: &FrameRow,
+    features: FrameFeatures,
+) -> Result<EmittedFrame, FrameError> {
+    validate_frame_features(features)?;
+    let selected = select_variant(r.material.options)
+        .map_err(|e| FrameError::Variant(e.reason()))?;
+    let mask = r.material.options.closure_mask;
+    let emission = mask & CLOSURE_EMISSION != 0;
+    let coat = mask & CLOSURE_COAT != 0;
+    let vcolor = r.material.options.features != 0;
+    let mut s = String::new();
+    s.push_str(
+        "// hb_eevee_shader welcome frame fragment\n\
+         // (semantic rewrite, not an upstream body)\n",
+    );
+    s.push_str(
+        format!(
+            "// variant key {:#x} row {}\n",
+            selected.key, r.material.name
+        )
+        .as_str(),
+    );
+    s.push_str("#version 450\n");
+    if is_world(r) {
+        // World background: flat background colour; fog
+        // colour equals it, envAtlas sampling is a loud
+        // macro gap, not this term.
+        s.push_str(
+            "layout(location = 0) out vec4 fragColor;\n\
+             uniform vec3 emissionColor;\n\
+             void main() {\n\
+             \x20   fragColor = vec4(emissionColor, 1.0);\n\
+             }\n",
+        );
+        return Ok(EmittedFrame {
+            key: selected.key,
+            source: s,
+            uniforms: 1,
+            inputs: 0,
+            outputs: 1,
+        });
+    }
+    if !is_lit(r) {
+        // Unlit emission + exp2 fog by view distance.
+        s.push_str(
+            "layout(location = 1) in vec3 vWorldPos;\n\
+             layout(location = 0) out vec4 fragColor;\n\
+             uniform vec3 emissionColor;\n\
+             uniform vec3 viewPos;\n\
+             uniform vec3 fogColor;\n\
+             uniform float fogDensity;\n\
+             void main() {\n\
+             \x20   float fogDist = length(viewPos - vWorldPos);\n\
+             \x20   float fogF = 1.0 - exp(-fogDensity * fogDensity * fogDist * fogDist);\n\
+             \x20   vec3 color = mix(emissionColor, fogColor, clamp(fogF, 0.0, 1.0));\n\
+             \x20   fragColor = vec4(color, 1.0);\n\
+             }\n",
+        );
+        return Ok(EmittedFrame {
+            key: selected.key,
+            source: s,
+            uniforms: 4,
+            inputs: 1,
+            outputs: 1,
+        });
+    }
+    // Lit: dual rect-spot (position/direction/colour/
+    // params), material, world ambient + exp2 fog.
+    s.push_str("layout(location = 0) in vec3 vNormal;\n");
+    s.push_str("layout(location = 1) in vec3 vWorldPos;\n");
+    let mut inputs = 2usize;
+    if vcolor {
+        s.push_str("layout(location = 2) in vec3 vColor;\n");
+        inputs += 1;
+    }
+    s.push_str("layout(location = 0) out vec4 fragColor;\n");
+    s.push_str("uniform vec3 baseColor;\n");
+    s.push_str("uniform float roughness;\n");
+    s.push_str("uniform float metallic;\n");
+    let mut uniforms = 3usize;
+    if emission {
+        s.push_str("uniform vec3 emissionColor;\n");
+        uniforms += 1;
+    }
+    if coat {
+        s.push_str("uniform float coatWeight;\n");
+        s.push_str("uniform float coatRoughness;\n");
+        uniforms += 2;
+    }
+    s.push_str("uniform vec3 lightPos0;\n");
+    s.push_str("uniform vec3 lightDir0;\n");
+    s.push_str("uniform vec3 lightColor0;\n");
+    s.push_str("uniform vec3 lightPos1;\n");
+    s.push_str("uniform vec3 lightDir1;\n");
+    s.push_str("uniform vec3 lightColor1;\n");
+    s.push_str("uniform vec4 lightParams;\n");
+    s.push_str("uniform vec3 viewPos;\n");
+    s.push_str("uniform vec3 ambientColor;\n");
+    s.push_str("uniform vec3 fogColor;\n");
+    s.push_str("uniform float fogDensity;\n");
+    uniforms += 11;
+    s.push_str("void main() {\n");
+    let albedo = if vcolor {
+        s.push_str(
+            "    vec3 albedo = baseColor * vColor;\n",
+        );
+        "albedo"
+    } else {
+        "baseColor"
+    };
+    s.push_str("    vec3 n = normalize(vNormal);\n");
+    s.push_str(
+        "    vec3 v = normalize(viewPos - vWorldPos);\n",
+    );
+    s.push_str(
+        "    float shininess = mix(256.0, 4.0, \
+         clamp(roughness, 0.0, 1.0));\n",
+    );
+    if coat {
+        s.push_str(
+            "    float coatShininess = mix(256.0, 16.0, \
+             clamp(coatRoughness, 0.0, 1.0));\n",
+        );
+    }
+    s.push_str(
+        format!(
+            "    vec3 color = ambientColor * {};\n",
+            albedo
+        )
+        .as_str(),
+    );
+    for i in 0..2usize {
+        // One spot: inverse-square attenuation, range
+        // falloff, cone factor between cos(outer) and
+        // cos(inner); diffuse + Blinn specular (+coat).
+        s.push_str(
+            format!(
+                "    vec3 toLight{} = lightPos{} - vWorldPos;\n\
+                 \x20   float dist{} = length(toLight{});\n\
+                 \x20   vec3 l{} = toLight{} / max(dist{}, 0.001);\n\
+                 \x20   float cone{} = clamp((dot(-l{}, lightDir{}) - lightParams.w) / max(lightParams.z - lightParams.w, 0.001), 0.0, 1.0);\n\
+                 \x20   float atten{} = lightParams.x * cone{} * clamp(1.0 - dist{} / lightParams.y, 0.0, 1.0) / max(dist{} * dist{}, 0.01);\n\
+                 \x20   float ndl{} = max(dot(n, l{}), 0.0);\n\
+                 \x20   vec3 h{} = normalize(l{} + v);\n\
+                 \x20   float spec{} = pow(max(dot(n, h{}), 0.0), shininess);\n",
+                i, i, i, i, i, i, i, i, i, i, i, i, i, i, i,
+                i, i, i, i, i, i
+            )
+            .as_str(),
+        );
+        if coat {
+            s.push_str(
+                format!(
+                    "    float coatSpec{} = pow(max(dot(n, h{}), 0.0), coatShininess) * clamp(coatWeight, 0.0, 1.0);\n",
+                    i, i
+                )
+                .as_str(),
+            );
+        }
+        s.push_str(
+            format!(
+                "    color += ({} * (1.0 - metallic) + mix(vec3(0.04), {}, metallic) * spec{}{}) * lightColor{} * atten{} * ndl{};\n",
+                albedo,
+                albedo,
+                i,
+                if coat {
+                    format!(" + coatSpec{}", i)
+                } else {
+                    String::new()
+                },
+                i, i, i
+            )
+            .as_str(),
+        );
+    }
+    if emission {
+        s.push_str("    color += emissionColor;\n");
+    }
+    s.push_str(
+        "    float fogDist = length(viewPos - vWorldPos);\n\
+         \x20   float fogF = 1.0 - exp(-fogDensity * fogDensity * fogDist * fogDist);\n\
+         \x20   color = mix(color, fogColor, clamp(fogF, 0.0, 1.0));\n\
+         \x20   fragColor = vec4(color, 1.0);\n\
+         }\n",
+    );
+    Ok(EmittedFrame {
+        key: selected.key,
+        source: s,
+        uniforms,
+        inputs,
+        outputs: 1,
+    })
+}
+
+// ---- lowering strict gate + uniform binding ----
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct LoweredFrame {
+    pub key: u64,
+    pub words: Vec<u32>,
+    pub instructions: usize,
+    pub inputs: usize,
+    pub outputs: usize,
+    pub uniforms: usize,
+    pub uniform_set: u32,
+    pub uniform_binding: u32,
+    pub uniform_block_size: u32,
+    pub uniform_members: Vec<UniformMember>,
+    // Packed std140 bytes for this row's values at the
+    // lowered member offsets (the descriptor payload).
+    pub uniform_bytes: Vec<u8>,
+}
+
+fn value_for(
+    r: &FrameRow,
+    name: &str,
+) -> Option<([f32; 4], usize)> {
+    let v3 = |c: [f32; 3]| ([c[0], c[1], c[2], 0.0], 3);
+    let v1 = |x: f32| ([x, 0.0, 0.0, 0.0], 1);
+    match name {
+        "baseColor" => Some(v3(r.base_color)),
+        "roughness" => Some(v1(r.roughness)),
+        "metallic" => Some(v1(r.metallic)),
+        "emissionColor" => Some(v3(r.emission_color)),
+        "coatWeight" => Some(v1(r.coat_weight)),
+        "coatRoughness" => Some(v1(r.coat_roughness)),
+        "lightPos0" => Some(v3(LIGHT_POS[0])),
+        "lightDir0" => Some(v3(light_dir(0))),
+        "lightColor0" => Some(v3(LIGHT_COLOR[0])),
+        "lightPos1" => Some(v3(LIGHT_POS[1])),
+        "lightDir1" => Some(v3(light_dir(1))),
+        "lightColor1" => Some(v3(LIGHT_COLOR[1])),
+        "lightParams" => Some((LIGHT_PARAMS, 4)),
+        "viewPos" => Some(v3(VIEW_POS)),
+        "ambientColor" => Some(v3(ambient_color())),
+        "fogColor" => Some(v3(BACKGROUND)),
+        "fogDensity" => Some(v1(FOG_DENSITY)),
+        _ => None,
+    }
+}
+
+// Pack this row's values into the std140 block the
+// lowering synthesized: offsets/sizes are the lowered
+// layout, not a re-derived guess. Unknown member or
+// a value wider than its slot is loud.
+pub fn pack_frame_uniforms(
+    r: &FrameRow,
+    members: &[UniformMember],
+    block_size: u32,
+) -> Result<Vec<u8>, FrameError> {
+    let mut bytes = vec![0u8; block_size as usize];
+    for m in members {
+        let (vals, comps) = match value_for(r, m.name.as_str())
+        {
+            Some(x) => x,
+            None => {
+                return Err(FrameError::UnknownUniform(
+                    m.name.clone(),
+                ))
+            }
+        };
+        if (comps as u32) * 4 > m.size
+            || m.offset + (comps as u32) * 4 > block_size
+        {
+            return Err(FrameError::UnknownUniform(
+                m.name.clone(),
+            ));
+        }
+        for c in 0..comps {
+            let bits = vals[c].to_bits();
+            let at = m.offset as usize + c * 4;
+            bytes[at] = (bits & 0xff) as u8;
+            bytes[at + 1] = ((bits >> 8) & 0xff) as u8;
+            bytes[at + 2] = ((bits >> 16) & 0xff) as u8;
+            bytes[at + 3] = ((bits >> 24) & 0xff) as u8;
+        }
+    }
+    Ok(bytes)
+}
+
+pub fn lower_frame_fragment(
+    r: &FrameRow,
+    features: FrameFeatures,
+) -> Result<LoweredFrame, FrameError> {
+    let emitted = emit_frame_fragment(r, features)?;
+    let lowered = hb_pc_spirv::lower_glsl_subset(
+        emitted.source.as_str(),
+        hb_pc_spirv::ShaderStage::Fragment,
+    )
+    .map_err(|e| FrameError::LoweringFailed(e.message))?;
+    let info = hb_pc_spirv::validate_module(&lowered.words[..])
+        .map_err(|e| FrameError::LoweringFailed(e.message))?;
+    if info.word_count != lowered.words.len()
+        || lowered.inputs != emitted.inputs
+        || lowered.outputs != emitted.outputs
+        || lowered.auto_locations != 0
+        || lowered.uniform_blocks.len() != 1
+        || !lowered.samplers.is_empty()
+        || info.entry_points.len() != 1
+        || info.entry_points[0].1 != "main"
+    {
+        return Err(FrameError::LoweringFailed(format!(
+            "frame interface drift: in {}/{}, out {}/{}, \
+             auto {}, uniform_blocks {}, samplers {}",
+            lowered.inputs,
+            emitted.inputs,
+            lowered.outputs,
+            emitted.outputs,
+            lowered.auto_locations,
+            lowered.uniform_blocks.len(),
+            lowered.samplers.len(),
+        )));
+    }
+    let block = &lowered.uniform_blocks[0];
+    if block.members.len() != emitted.uniforms {
+        return Err(FrameError::LoweringFailed(format!(
+            "frame uniform count drift: lowered {} vs \
+             emitted {}",
+            block.members.len(),
+            emitted.uniforms
+        )));
+    }
+    let members: Vec<UniformMember> = block
+        .members
+        .iter()
+        .map(|m| UniformMember {
+            name: m.name.clone(),
+            offset: m.offset,
+            size: m.size,
+        })
+        .collect();
+    let uniform_bytes =
+        pack_frame_uniforms(r, &members[..], block.size)?;
+    Ok(LoweredFrame {
+        key: emitted.key,
+        words: lowered.words,
+        instructions: info.instruction_count,
+        inputs: lowered.inputs,
+        outputs: lowered.outputs,
+        uniforms: emitted.uniforms,
+        uniform_set: block.set,
+        uniform_binding: block.binding,
+        uniform_block_size: block.size,
+        uniform_members: members,
+        uniform_bytes,
+    })
+}
+
+// ---- selftest ----
+
+fn read_f32(bytes: &[u8], at: usize) -> f32 {
+    let bits = (bytes[at] as u32)
+        | ((bytes[at + 1] as u32) << 8)
+        | ((bytes[at + 2] as u32) << 16)
+        | ((bytes[at + 3] as u32) << 24);
+    f32::from_bits(bits)
+}
+
+fn member<'a>(
+    members: &'a [UniformMember],
+    name: &str,
+) -> Option<&'a UniformMember> {
+    for m in members {
+        if m.name == name {
+            return Some(m);
+        }
+    }
+    None
+}
+
+pub fn selftest() -> Result<usize, &'static str> {
+    let mut n = 0usize;
+    let none = FrameFeatures {
+        shadow: false,
+        env_atlas: false,
+        planar: false,
+    };
+
+    // Row census agrees with the demand table, and the
+    // representative set is the 5 distinct variants.
+    if FRAME_ROWS.len() != WELCOME_MATERIALS.len() {
+        return Err("frame row census");
+    }
+    for i in 0..FRAME_ROWS.len() {
+        if FRAME_ROWS[i].material.name
+            != WELCOME_MATERIALS[i].name
+            || FRAME_ROWS[i].material.slug
+                != WELCOME_MATERIALS[i].slug
+        {
+            return Err("frame row order");
+        }
+    }
+    let reps = representative_rows();
+    if reps.len() != 5 {
+        return Err("frame representatives 5");
+    }
+    n += 1;
+
+    // Macro gaps loud by name, each singly and through
+    // the emission door; no silent term drop.
+    for (f, name) in [
+        (
+            FrameFeatures {
+                shadow: true,
+                env_atlas: false,
+                planar: false,
+            },
+            "shadow",
+        ),
+        (
+            FrameFeatures {
+                shadow: false,
+                env_atlas: true,
+                planar: false,
+            },
+            "envAtlas",
+        ),
+        (
+            FrameFeatures {
+                shadow: false,
+                env_atlas: false,
+                planar: true,
+            },
+            "planar",
+        ),
+    ] {
+        if validate_frame_features(f)
+            != Err(FrameError::MacroGap(name))
+            || emit_frame_fragment(&FRAME_ROWS[0], f)
+                != Err(FrameError::MacroGap(name))
+            || lower_frame_fragment(&FRAME_ROWS[0], f)
+                != Err(FrameError::MacroGap(name))
+        {
+            return Err("frame macro gap loud");
+        }
+    }
+    n += 1;
+
+    // Every row emits, lowers through the strict gate,
+    // and packs its values at the lowered offsets.
+    // (inputs, uniforms, block bytes) per slug pinned;
+    // words/instructions pinned per representative
+    // below once measured (drift fails loud).
+    for r in FRAME_ROWS {
+        let lowered = lower_frame_fragment(r, none)
+            .map_err(|_| "frame lower")?;
+        let (inputs, uniforms, block) =
+            match r.material.slug {
+                "lit" => (2, 14, 192),
+                "unlit" => (1, 4, 48),
+                "body-coat-vcolor" => (3, 16, 192),
+                "logo-emission" => (2, 15, 208),
+                "world-background" => (0, 1, 16),
+                _ => return Err("frame slug known"),
+            };
+        if lowered.inputs != inputs
+            || lowered.outputs != 1
+            || lowered.uniforms != uniforms
+            || lowered.uniform_block_size != block
+            || lowered.uniform_bytes.len() != block as usize
+            || lowered.uniform_set != 0
+            || lowered.uniform_binding != 0
+            || lowered.uniform_members.len() != uniforms
+        {
+            return Err("frame lowered shape");
+        }
+        // Packed bytes really carry this row's values at
+        // the lowered offsets (not zeros, not a guess).
+        if is_lit(r) {
+            let m = member(&lowered.uniform_members, "baseColor")
+                .ok_or("frame baseColor member")?;
+            if read_f32(&lowered.uniform_bytes, m.offset as usize)
+                != r.base_color[0]
+            {
+                return Err("frame baseColor packed");
+            }
+            let m = member(&lowered.uniform_members, "fogDensity")
+                .ok_or("frame fogDensity member")?;
+            if read_f32(&lowered.uniform_bytes, m.offset as usize)
+                != FOG_DENSITY
+            {
+                return Err("frame fogDensity packed");
+            }
+            let m = member(&lowered.uniform_members, "lightParams")
+                .ok_or("frame lightParams member")?;
+            if read_f32(&lowered.uniform_bytes, m.offset as usize)
+                != 6.0
+                || read_f32(
+                    &lowered.uniform_bytes,
+                    m.offset as usize + 12,
+                ) != 0.5
+            {
+                return Err("frame lightParams packed");
+            }
+        }
+    }
+    n += 1;
+
+    // Same variant, different rows: identical words,
+    // different bound bytes (floor vs pupil share lit;
+    // glow_l vs glow_r share unlit). Binding is data,
+    // not a new variant.
+    let floor = lower_frame_fragment(&FRAME_ROWS[0], none)
+        .map_err(|_| "frame floor")?;
+    let pupil = lower_frame_fragment(&FRAME_ROWS[4], none)
+        .map_err(|_| "frame pupil")?;
+    if floor.words != pupil.words
+        || floor.uniform_bytes == pupil.uniform_bytes
+        || floor.key != pupil.key
+    {
+        return Err("frame binding is data");
+    }
+    let glow_l = lower_frame_fragment(&FRAME_ROWS[7], none)
+        .map_err(|_| "frame glow_l")?;
+    let glow_r = lower_frame_fragment(&FRAME_ROWS[8], none)
+        .map_err(|_| "frame glow_r")?;
+    if glow_l.words != glow_r.words
+        || glow_l.uniform_bytes == glow_r.uniform_bytes
+    {
+        return Err("frame unlit binding is data");
+    }
+    n += 1;
+
+    // Representative word/instruction pins (measured
+    // 2027-01-01 probe run; drift = recount ledger).
+    for r in &reps {
+        let lowered = lower_frame_fragment(r, none)
+            .map_err(|_| "frame rep lower")?;
+        let (words, instr) = match r.material.slug {
+            "lit" => (FRAME_WORDS_LIT, FRAME_INSTR_LIT),
+            "unlit" => (FRAME_WORDS_UNLIT, FRAME_INSTR_UNLIT),
+            "body-coat-vcolor" => {
+                (FRAME_WORDS_BODY, FRAME_INSTR_BODY)
+            }
+            "logo-emission" => {
+                (FRAME_WORDS_LOGO, FRAME_INSTR_LOGO)
+            }
+            "world-background" => {
+                (FRAME_WORDS_WORLD, FRAME_INSTR_WORLD)
+            }
+            _ => return Err("frame rep slug"),
+        };
+        if lowered.words.len() != words
+            || lowered.instructions != instr
+        {
+            return Err("frame rep word pin");
+        }
+    }
+    n += 1;
+
+    // Negative probe: an unknown lowered member cannot
+    // be packed (loud), and emission premultiplication
+    // is the bound value (logo 8x, glow 3x).
+    let bogus = [UniformMember {
+        name: String::from("shadowMap"),
+        offset: 0,
+        size: 16,
+    }];
+    if pack_frame_uniforms(&FRAME_ROWS[0], &bogus, 16)
+        != Err(FrameError::UnknownUniform(String::from(
+            "shadowMap",
+        )))
+    {
+        return Err("frame unknown uniform loud");
+    }
+    if FRAME_ROWS[3].emission_color[0] != 8.0
+        || FRAME_ROWS[7].emission_color[1] != 3.0
+        || FRAME_ROWS[2].coat_weight != 0.6
+        || FRAME_ROWS[2].coat_roughness != 0.1
+    {
+        return Err("frame premultiplied values");
+    }
+    n += 1;
+
+    Ok(n)
+}
+
+// Measured pins, filled from the first probe run and
+// then held (see selftest above).
+const FRAME_WORDS_LIT: usize = 1663;
+const FRAME_INSTR_LIT: usize = 357;
+const FRAME_WORDS_UNLIT: usize = 391;
+const FRAME_INSTR_UNLIT: usize = 88;
+const FRAME_WORDS_BODY: usize = 1895;
+const FRAME_INSTR_BODY: usize = 404;
+const FRAME_WORDS_LOGO: usize = 1701;
+const FRAME_INSTR_LOGO: usize = 365;
+const FRAME_WORDS_WORLD: usize = 164;
+const FRAME_INSTR_WORLD: usize = 40;
