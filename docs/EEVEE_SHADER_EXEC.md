@@ -312,3 +312,45 @@ SH/SSS entry、线6 scene-linear HDR AgX/Filmic+
 Karis、线7 HiZ raymarch、线8 本轮 pdf
 source-mip），口径分开不混算，pc 青光缺失待修
 保留登记。
+
+## envAtlas convolve 逐级采样预算真执行（2027-01-01，blocked #12 再出清一项）
+
+语义面（与执行面分开，语义抄入仍 0、未抄 0 ≠
+抄完）：此前 convolve 每级固定 256 样本/texel，
+粗糙级 lobe 立体角大却与锐级同预算。现
+`envbake::prefilter_samples(level)` 逐级缩放：
+level0 锐拷贝 0、level1..4 为 256/512/1024/2048
+（粗糙度每升一级样本翻倍）；texel 数逐级 1/4，
+总工作量 1,966,080 样本 vs 固定 256 的
+1,392,640（+41%，有界）。预算真进 Hammersley
+序列与 pdf source-lod 公式（N 越大每样本立体角
+越小、读源越锐），`EnvMipChain.samples` 记录
+实际花费，main.rt envmip 行打印。
+
+执行面（SwiftShader 软件 Vulkan 非真显卡，
+854×480，帧只落 `build/`，基线为上一节
+`da0208e` 逐数）：level1 预算不变逐数复现
+（peak 2.496、src_lod_mean/max 0.678/6.003）；
+level2 peak 0.931→0.920、src_lod_mean
+2.025→1.528（降 0.497≈0.5·log2(2) 理论值）、
+max 4.046→3.568；level3 peak 0.466→0.465、
+src_lod_mean 2.633→1.634（降 0.999≈1.0 理论
+值）；level4 peak 0.383 不变（3 位小数）、
+mean_linear 0.2002/0.2375/0.2403→
+0.1999/0.2370/0.2399（源更锐、glow 向暗 texel
+摊布略减）、src_lod_mean/max 3.000→1.500 精确
+（rough1 时 alpha=1、D 为常数，全样本同 lod，
+2048 样本恰降 0.5·log2(8)=1.5）。五带 lum
+17.5/26.2/26.7/16.2/28.5 不变，量级小如实
+登记（收益为粗糙级积分预算与 lod 自洽，非画面
+数字）。selftest 88→89（调度精确
+0/256/512/1024/2048、总工作量 1,966,080、
+level4 lod 均值/最大值 ≈1.5——只贴调度标签
+不接线时 lod 均值停在 3.0 会被抓住），
+probe+bloom_probe 双 exit 0（bloom halo_gain
+0.0199、core_px 10776、GPU-vs-CPU mae
+0.002B/max 1B 不变）。残余 blocked #12：八面体
+texel 等面积近似、Extract 几何 probe 烘焙、
+sheen/clearcoat/transmission LUT、planar pass、
+shadow atlas/tilemap/VSM、bloom RGBA8/no-HDR；
+bob traced 唯一验收。

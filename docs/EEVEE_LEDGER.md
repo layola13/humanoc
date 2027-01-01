@@ -285,8 +285,11 @@ crate 名为 2027-01-01 工作树实测的各线 crate（他线未提交文件
     积分表、RGBA16F 绑定 4、env 项 F0*A+B，
     见「BRDF LUT」节）；再出清一项：convolve
     pdf source-mip（solid-angle 选源 lod +
-    源金字塔三线性，256 样本/texel 固定与
-    八面体等面积近似登记残余）。
+    源金字塔三线性，八面体等面积近似登记
+    残余）；再出清一项：convolve 逐级采样
+    预算（level1..4 为 256/512/1024/2048，
+    总工作量 +41% 有界，pdf lod 随 N 自洽
+    下降，见 EEVEE_SHADER_EXEC 末节）。
     仍 blocked：
     Extract 几何 sphere-probe 烘焙（body/logo 网格
     不在烘焙场景、无 Eevee probe pass）、
