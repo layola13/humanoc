@@ -250,9 +250,9 @@ let () =
     (Printf.sprintf "vert %.0f frag %.0f"
        (value "spirv_vertex_words")
        (value "spirv_transmission_fragment_words"));
-  check "transmission uniform block 128B / 8 members"
-    (value "transmission_uniform_block_bytes" = 128.
-     && value "transmission_uniform_members" = 8.) "";
+  check "transmission uniform block 192B / 12 members"
+    (value "transmission_uniform_block_bytes" = 192.
+     && value "transmission_uniform_members" = 12.) "";
   check "backdrop texture uploaded 512x288 RGBA"
     (value "gpu_backdrop_texture_uploaded" = 1.
      && value "gpu_backdrop_texel_bytes" = 589824.) "";
@@ -271,6 +271,10 @@ let () =
       "transmission_ior_one"; "transmission_rough";
       "transmission_volume"; "transmission_volume_off";
       "transmission_thin"; "transmission_thin_off";
+      "transmission_multilayer";
+      "transmission_multilayer_off";
+      "transmission_multilayer_rough";
+      "transmission_multilayer_tir";
       "transmission_car_rerun" ];
   check "negative probes differ + rerun identical"
     (value "gpu_transmission_opaque_differs" = 1.
@@ -280,6 +284,10 @@ let () =
      && value "gpu_transmission_volume_off_identical" = 1.
      && value "gpu_transmission_thin_differs" = 1.
      && value "gpu_transmission_thin_off_identical" = 1.
+     && value "gpu_transmission_multilayer_differs" = 1.
+     && value "gpu_transmission_multilayer_off_identical" = 1.
+     && value "gpu_transmission_multilayer_rough_differs" = 1.
+     && value "gpu_transmission_multilayer_tir_differs" = 1.
      && value "gpu_transmission_rerun_identical" = 1.) "";
   check "volume attenuation: centre<rim, red most, car=1"
     (value "transmission_car_attenuation_mean_lum" = 1.
@@ -311,6 +319,70 @@ let () =
        (value "transmission_thin_mean_offset_px")
        (value "transmission_thin_inside_mean_lum")
        (value "transmission_inside_mean_lum"));
+  (* Multi-layer audit: R+T+absorbed+trapped = 1
+     for the smooth, rough and hollow-core TIR
+     stacks; absorbed > 0 only with the teal core;
+     TIR fraction strictly inside (0,1) for the
+     hollow core and 0 for the flint core; rough
+     stack sigma up and transmitted std down. *)
+  let audit prefix =
+    value (prefix ^ "_stack_r_mean")
+    +. value (prefix ^ "_stack_t_mean")
+    +. value (prefix ^ "_stack_absorbed_mean")
+    +. value (prefix ^ "_stack_trapped_mean")
+  in
+  check "multilayer audit R+T+absorbed+trapped=1"
+    (abs_float (audit "transmission_multilayer" -. 1.) < 0.001
+     && abs_float (audit "transmission_multilayer_rough" -. 1.)
+        < 0.001
+     && abs_float (audit "transmission_multilayer_tir" -. 1.)
+        < 0.001
+     && value "transmission_multilayer_stack_absorbed_mean" > 0.
+     && value "transmission_multilayer_stack_r_mean" > 0.04
+     && value "transmission_multilayer_stack_t_mean" > 0.5
+     && value "transmission_multilayer_stack_t_mean" < 0.95
+     && value "transmission_multilayer_stack_interfaces_mean"
+        > 3.
+     && value "transmission_multilayer_stack_interfaces_mean"
+        < 4.
+     && value "transmission_multilayer_stack_tir_fraction" = 0.)
+    (Printf.sprintf
+       "R %.4f T %.4f abs %.4f trapped %.6f iface %.3f         sigma %.4f offset %.2fpx inside lum %.4f"
+       (value "transmission_multilayer_stack_r_mean")
+       (value "transmission_multilayer_stack_t_mean")
+       (value "transmission_multilayer_stack_absorbed_mean")
+       (value "transmission_multilayer_stack_trapped_mean")
+       (value "transmission_multilayer_stack_interfaces_mean")
+       (value "transmission_multilayer_stack_sigma_t_mean")
+       (value "transmission_multilayer_mean_offset_px")
+       (value "transmission_multilayer_inside_mean_lum"));
+  check "multilayer rough frosts + hollow-core TIR band"
+    (value "transmission_multilayer_rough_stack_sigma_t_mean"
+     > value "transmission_multilayer_stack_sigma_t_mean"
+     && value "transmission_multilayer_rough_transmitted_lum_std"
+        < value "transmission_multilayer_transmitted_lum_std"
+     && value
+          "transmission_multilayer_rough_transmitted_mean_lum"
+        > 0.7
+          *. value "transmission_multilayer_transmitted_mean_lum"
+     && value "transmission_multilayer_tir_stack_tir_fraction"
+        > 0.01
+     && value "transmission_multilayer_tir_stack_tir_fraction"
+        < 0.9
+     && value "transmission_multilayer_tir_stack_absorbed_mean"
+        = 0.)
+    (Printf.sprintf
+       "sigma %.4f->%.4f trans std %.4f->%.4f mean %.4f->%.4f         tir frac %.4f tir R %.4f T %.4f"
+       (value "transmission_multilayer_stack_sigma_t_mean")
+       (value "transmission_multilayer_rough_stack_sigma_t_mean")
+       (value "transmission_multilayer_transmitted_lum_std")
+       (value "transmission_multilayer_rough_transmitted_lum_std")
+       (value "transmission_multilayer_transmitted_mean_lum")
+       (value
+          "transmission_multilayer_rough_transmitted_mean_lum")
+       (value "transmission_multilayer_tir_stack_tir_fraction")
+       (value "transmission_multilayer_tir_stack_r_mean")
+       (value "transmission_multilayer_tir_stack_t_mean"));
   check "BTDF lobe spreads: rough peak down, mean up"
     (value "transmission_btdf_peak_lum"
      > value "transmission_rough_btdf_peak_lum"
@@ -405,13 +477,30 @@ let () =
     parse "build/eevee-material-transmission-thin.ppm" in
   let thin_off_ppm =
     parse "build/eevee-material-transmission-thin-off.ppm" in
+  let multi_ppm =
+    parse "build/eevee-material-transmission-multilayer.ppm" in
+  let multi_off_ppm =
+    parse
+      "build/eevee-material-transmission-multilayer-off.ppm" in
+  let multi_rough_ppm =
+    parse
+      "build/eevee-material-transmission-multilayer-rough.ppm"
+  in
+  let multi_tir_ppm =
+    parse
+      "build/eevee-material-transmission-multilayer-tir.ppm" in
   check "evidence PPMs pairwise differ"
     (car_ppm <> opaque_ppm && car_ppm <> ior_ppm
      && opaque_ppm <> ior_ppm && rough_ppm <> car_ppm
      && volume_ppm <> car_ppm
      && volume_off_ppm = car_ppm
      && thin_ppm <> car_ppm
-     && thin_off_ppm = car_ppm) "";
+     && thin_off_ppm = car_ppm
+     && multi_ppm <> car_ppm
+     && multi_off_ppm = car_ppm
+     && multi_rough_ppm <> multi_ppm
+     && multi_tir_ppm <> car_ppm
+     && multi_tir_ppm <> multi_ppm) "";
   let pixel ppm x y =
     let o = hlen + (y * 854 + x) * 3 in
     (float_of_int (Char.code ppm.[o])
@@ -447,7 +536,8 @@ let () =
       "src/thin_sss.rt"; "src/albedo.rt";
       "src/glass_configs.rt"; "src/bxdf.rt";
       "src/attenuation.rt"; "src/transmission_stats.rt";
-      "src/transmission_main.rt";
+      "src/transmission_main.rt"; "src/multilayer.rt";
+      "src/transmission_glsl.rt"; "src/main.rt";
       "src/gradient_gpu.rt"; "src/lib.rt";
       "transmission_probe.ml" ];
   if !failures > 0 then begin

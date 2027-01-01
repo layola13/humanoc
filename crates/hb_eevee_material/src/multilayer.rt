@@ -1,0 +1,756 @@
+// Multi-layer refraction true execution (eevee
+// branch, material line): nested double-shell
+// transmission -- an outer ellipsoid shell (layer
+// 1) around a scaled inner ellipsoid core (layer
+// 2), chief ray refracted by Snell's law at every
+// interface it truly meets (air->L1 front, L1->L2
+// inner front at the displaced ray position,
+// L2->L1 core back, L1->air shell back; rim rays
+// that miss the inner shell meet only the two
+// outer interfaces). Back surfaces are locally
+// parallel to their front surface (thin-shell
+// canopy, not a solid ball: exit direction stays
+// near the incident direction and the lateral
+// displacement accumulates, as in a double
+// glazing unit); the inner front normal is
+// evaluated at the displaced position, so the
+// stack is not a single parallel slab and a
+// low-IOR core truly total-internal-reflects in
+// a rim band (hollow-core evidence config). Interface
+// weights are the exact unpolarised Fresnel
+// (thin_sss::fresnel_exact), so total internal
+// reflection is F = 1 with zero transmitted
+// branch, never a Schlick leak. Energy is the
+// incoherent multiple-reflection series over the
+// interface chain (own form of the standard
+// adding-formula physics, Walter 2007 / Burley
+// literature family): packets bounce between
+// interfaces, each traversal multiplies the
+// region's Beer-Lambert attenuation
+// (attenuation.rt), exits accumulate front
+// reflectance R and back transmittance T, and
+// R + T + absorbed + trapped = 1 per channel by
+// construction (selftest audits it on a sweep;
+// trapped is the residual packet weight after
+// the bounce cap, loud in stats, never dropped
+// silently). The reverse-direction Fresnel at an
+// interface reuses the chief-ray F (exact for
+// parallel interfaces by reciprocity; for the
+// curved nested shells it is the labelled
+// incoherent-chain approximation). Roughness
+// spreads at every interface: transmitted blur
+// sigma is the quadrature sum of
+// roughness_k * remaining-path_k over interfaces
+// (independent cone spreads add in variance),
+// reflected sigma mixes the outer interface cone
+// with the inner-reflection share. GPL red line:
+// no Eevee code copied; Snell / exact Fresnel /
+// Beer-Lambert are published formulas. bob traced
+// remains sole acceptance; frames build/ only.
+
+use crate::attenuation::{
+    no_attenuation, transmittance, VolumeAttenuation,
+};
+use crate::bxdf::{dot, normalize, saturate, Rgb, Vec3};
+use crate::error::{expect, EeveeMaterialResult};
+use crate::thin_sss::fresnel_exact;
+
+/// Inner shell scale relative to the outer canopy
+/// ellipse (named geometry: core radii are 0.72x
+/// the shell radii, so rim rays miss the core).
+pub const INNER_SHELL_SCALE: f32 = 0.72;
+/// Bounce cap for the incoherent series. Packet
+/// weight left after the cap is reported as
+/// trapped, never silently discarded.
+pub const STACK_BOUNCE_CAP: usize = 48;
+/// Backdrop sample-plane distance scale for the
+/// exit-interface roughness spread (same named
+/// scale as the single-layer thickness).
+pub const STACK_PLANE_SCALE: f32 = 0.06;
+
+#[derive(Clone, Copy, Debug)]
+pub struct StackLayer {
+    pub ior: f32,
+    /// Screen-space thickness scale: UV offset per
+    /// unit in-layer direction xy (named, as the
+    /// single-layer thickness).
+    pub thickness: f32,
+    pub roughness: f32,
+    /// Beer-Lambert volume of this layer; absent
+    /// is the exact identity.
+    pub attenuation: VolumeAttenuation,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct LayerStack {
+    pub layers: [StackLayer; 2],
+    /// 0 = no stack (mechanism off, frame must be
+    /// bit-identical to single-layer car), 1 =
+    /// single nested shell, 2 = shell + core.
+    pub count: usize,
+}
+
+pub fn no_stack() -> LayerStack {
+    let absent = StackLayer {
+        ior: 1.0,
+        thickness: 0.0,
+        roughness: 0.0,
+        attenuation: no_attenuation(),
+    };
+    LayerStack {
+        layers: [absent, absent],
+        count: 0,
+    }
+}
+
+/// One chief-ray trace through the stack.
+#[derive(Clone, Copy, Debug)]
+pub struct StackRay {
+    /// Transmitted sample UV offset (exit point
+    /// minus entry pixel).
+    pub offset: [f32; 2],
+    pub exit_dir: Vec3,
+    /// Incoherent-series energy audit, per
+    /// channel: reflectance + transmittance +
+    /// absorbed + trapped = 1.
+    pub reflectance: Rgb,
+    pub transmittance: Rgb,
+    pub absorbed: Rgb,
+    pub trapped: Rgb,
+    /// Interfaces the chief ray truly met (2 when
+    /// it misses the core, 4 through the core).
+    pub interfaces: usize,
+    /// Chief ray hit total internal reflection at
+    /// some interface (that interface F = 1).
+    pub tir: bool,
+    pub sigma_transmitted: f32,
+    pub sigma_reflected: f32,
+}
+
+/// Ellipsoid shell front normal at UV for an
+/// ellipse of centre/radii `canopy` scaled by
+/// `scale`, or None outside that shell. Same
+/// ellipsoid form as the canopy normal.
+pub fn shell_normal(
+    u: f32,
+    v: f32,
+    canopy: [f32; 4],
+    scale: f32,
+) -> Option<Vec3> {
+    let p = [
+        (u - canopy[0]) / (canopy[2] * scale),
+        (v - canopy[1]) / (canopy[3] * scale),
+    ];
+    let d2 = p[0] * p[0] + p[1] * p[1];
+    if d2 >= 1.0 {
+        return None;
+    }
+    Some(normalize([p[0], p[1], (1.0 - d2).sqrt()]))
+}
+
+/// Snell refraction (published form, mirror of
+/// transmission::refract_dir kept local so this
+/// module does not cycle with transmission).
+/// None on total internal reflection.
+fn refract(i: Vec3, n: Vec3, eta: f32) -> Option<Vec3> {
+    let cos_i = -dot(n, i);
+    let k = 1.0 - eta * eta * (1.0 - cos_i * cos_i);
+    if k < 0.0 {
+        return None;
+    }
+    let coeff = eta * cos_i - k.sqrt();
+    Some([
+        eta * i[0] + coeff * n[0],
+        eta * i[1] + coeff * n[1],
+        eta * i[2] + coeff * n[2],
+    ])
+}
+
+fn reflect(i: Vec3, n: Vec3) -> Vec3 {
+    let d = 2.0 * dot(i, n);
+    [i[0] - d * n[0], i[1] - d * n[1], i[2] - d * n[2]]
+}
+
+/// Per-traversal attenuation of one region:
+/// Beer-Lambert over the named chord
+/// thickness * shell_nz / cos_in_layer (centre
+/// path = stated thickness exactly, rim tends to
+/// identity, same convention as attenuation.rt).
+fn region_attenuation(
+    layer: &StackLayer,
+    shell_nz: f32,
+    cos_in_layer: f32,
+) -> Rgb {
+    let path = layer.attenuation.thickness
+        * saturate(shell_nz)
+        / cos_in_layer.max(0.05);
+    transmittance(&layer.attenuation, path)
+}
+
+/// Incoherent bounce series over an interface
+/// chain: `fresnel[k]` at interface k,
+/// `region_att[r]` per traversal of the region
+/// between interfaces r and r+1. Returns
+/// (R, T, absorbed, trapped) per channel with
+/// R + T + absorbed + trapped = 1. Synchronous
+/// packet update, mirrored operation for
+/// operation in the GLSL face.
+pub fn stack_energy(
+    fresnel: &[f32],
+    region_att: &[Rgb],
+) -> (Rgb, Rgb, Rgb, Rgb) {
+    let m = fresnel.len();
+    let mut refl = [0.0f32; 3];
+    let mut trans = [0.0f32; 3];
+    let mut absorbed = [0.0f32; 3];
+    if m == 0 {
+        return (refl, [1.0, 1.0, 1.0], absorbed, [0.0; 3]);
+    }
+    // Packets per region (max 3 regions for the
+    // nested shell+core chain), fwd = heading to
+    // the back, bwd = heading to the front.
+    let regions = m - 1;
+    let mut fwd = [[0.0f32; 3]; 3];
+    let mut bwd = [[0.0f32; 3]; 3];
+    // Incident unit weight at interface 0.
+    let mut c = 0usize;
+    while c < 3 {
+        refl[c] += fresnel[0];
+        let entered = 1.0 - fresnel[0];
+        if regions > 0 {
+            let a = region_att[0][c];
+            absorbed[c] += entered * (1.0 - a);
+            fwd[0][c] += entered * a;
+        } else {
+            trans[c] += entered;
+        }
+        c += 1;
+    }
+    let mut step = 0usize;
+    while step < STACK_BOUNCE_CAP {
+        // Stop when the live packet weight is
+        // negligible; what remains is trapped.
+        let mut live = 0.0f32;
+        let mut r = 0usize;
+        while r < regions {
+            live += fwd[r][0] + bwd[r][0];
+            r += 1;
+        }
+        if live < 1e-9 {
+            break;
+        }
+        let mut next_fwd = [[0.0f32; 3]; 3];
+        let mut next_bwd = [[0.0f32; 3]; 3];
+        let mut r = 0usize;
+        while r < regions {
+            let mut c = 0usize;
+            while c < 3 {
+                // Fwd packet meets interface r+1:
+                // reflect back into region r
+                // (re-traversal attenuation) or
+                // transmit onward / out the back.
+                let w = fwd[r][c];
+                if w > 0.0 {
+                    let f = fresnel[r + 1];
+                    let back_w = w * f;
+                    let a_r = region_att[r][c];
+                    absorbed[c] += back_w * (1.0 - a_r);
+                    next_bwd[r][c] += back_w * a_r;
+                    let on_w = w * (1.0 - f);
+                    if r + 1 == regions {
+                        trans[c] += on_w;
+                    } else {
+                        let a_n = region_att[r + 1][c];
+                        absorbed[c] += on_w * (1.0 - a_n);
+                        next_fwd[r + 1][c] += on_w * a_n;
+                    }
+                }
+                // Bwd packet meets interface r:
+                // reflect into region r again or
+                // transmit toward the front / out.
+                let w = bwd[r][c];
+                if w > 0.0 {
+                    let f = fresnel[r];
+                    let back_w = w * f;
+                    let a_r = region_att[r][c];
+                    absorbed[c] += back_w * (1.0 - a_r);
+                    next_fwd[r][c] += back_w * a_r;
+                    let on_w = w * (1.0 - f);
+                    if r == 0 {
+                        refl[c] += on_w;
+                    } else {
+                        let a_p = region_att[r - 1][c];
+                        absorbed[c] += on_w * (1.0 - a_p);
+                        next_bwd[r - 1][c] += on_w * a_p;
+                    }
+                }
+                c += 1;
+            }
+            r += 1;
+        }
+        fwd = next_fwd;
+        bwd = next_bwd;
+        step += 1;
+    }
+    let mut trapped = [0.0f32; 3];
+    let mut r = 0usize;
+    while r < regions {
+        let mut c = 0usize;
+        while c < 3 {
+            trapped[c] += fwd[r][c] + bwd[r][c];
+            c += 1;
+        }
+        r += 1;
+    }
+    (refl, trans, absorbed, trapped)
+}
+
+/// Trace the view chief ray (0,0,-1) at pixel UV
+/// with outer normal `n_outer` through the stack.
+/// Count 0 returns the identity ray (offset 0,
+/// T = 1); callers gate shading on count > 0 so
+/// the off frame stays bit-identical.
+pub fn trace_stack(
+    stack: &LayerStack,
+    u: f32,
+    v: f32,
+    canopy: [f32; 4],
+    n_outer: Vec3,
+    reflect_scale: f32,
+) -> StackRay {
+    let identity = StackRay {
+        offset: [0.0, 0.0],
+        exit_dir: [0.0, 0.0, -1.0],
+        reflectance: [0.0; 3],
+        transmittance: [1.0; 3],
+        absorbed: [0.0; 3],
+        trapped: [0.0; 3],
+        interfaces: 0,
+        tir: false,
+        sigma_transmitted: 0.0,
+        sigma_reflected: 0.0,
+    };
+    if stack.count == 0 {
+        return identity;
+    }
+    let l1 = stack.layers[0];
+    let l2 = stack.layers[1];
+    let mut fresnel = [0.0f32; 4];
+    let mut region_att = [[1.0f32; 3]; 3];
+    let mut tir = false;
+    // Interface 0: air -> layer 1 at the outer
+    // front. Entering the denser medium cannot
+    // TIR for ior >= 1; the fallback keeps the
+    // incident direction and flags it.
+    fresnel[0] = fresnel_exact(saturate(n_outer[2]), 1.0, l1.ior);
+    let dir0 = match refract([0.0, 0.0, -1.0], n_outer, 1.0 / l1.ior)
+    {
+        Some(t) => t,
+        None => {
+            tir = true;
+            [0.0, 0.0, -1.0]
+        }
+    };
+    let uv1 = [u + dir0[0] * l1.thickness, v + dir0[1] * l1.thickness];
+    region_att[0] =
+        region_attenuation(&l1, n_outer[2], -dir0[2]);
+    // Inner front hit? Only a 2-layer stack whose
+    // displaced ray lands inside the core ellipse
+    // meets the core; otherwise the ray exits the
+    // shell back directly (2 interfaces).
+    let inner = if stack.count >= 2 {
+        shell_normal(uv1[0], uv1[1], canopy, INNER_SHELL_SCALE)
+    } else {
+        None
+    };
+    let (interfaces, exit_uv, exit_dir, sigma_t, sigma_r) =
+        match inner {
+            None => {
+                // Interface 1: layer 1 -> air at the
+                // shell back, locally parallel to
+                // the front (facing normal n_outer).
+                let nf = n_outer;
+                let cos_i = saturate(-dot(dir0, nf));
+                fresnel[1] = fresnel_exact(cos_i, l1.ior, 1.0);
+                let exit_dir = match refract(dir0, nf, l1.ior) {
+                    Some(t) => t,
+                    None => {
+                        tir = true;
+                        reflect(dir0, nf)
+                    }
+                };
+                let r1 = saturate(l1.roughness);
+                let sigma_t = ((r1 * (l1.thickness + STACK_PLANE_SCALE))
+                    .powi(2)
+                    + (r1 * STACK_PLANE_SCALE).powi(2))
+                .sqrt();
+                let sigma_r = r1 * reflect_scale;
+                (2usize, uv1, exit_dir, sigma_t, sigma_r)
+            }
+            Some(n_inner) => {
+                // Interface 1: layer 1 -> layer 2 at
+                // the core front.
+                let cos1 = saturate(-dot(dir0, n_inner));
+                fresnel[1] =
+                    fresnel_exact(cos1, l1.ior, l2.ior);
+                let dir1 =
+                    match refract(dir0, n_inner, l1.ior / l2.ior) {
+                        Some(t) => t,
+                        None => {
+                            tir = true;
+                            reflect(dir0, n_inner)
+                        }
+                    };
+                let uv2 = [
+                    uv1[0] + dir1[0] * l2.thickness,
+                    uv1[1] + dir1[1] * l2.thickness,
+                ];
+                region_att[1] = region_attenuation(
+                    &l2,
+                    n_inner[2],
+                    -dir1[2],
+                );
+                // Interface 2: layer 2 -> layer 1 at
+                // the core back. This is where a
+                // high-IOR core truly TIRs at steep
+                // rim angles.
+                let front2 = shell_normal(
+                    uv2[0],
+                    uv2[1],
+                    canopy,
+                    INNER_SHELL_SCALE,
+                )
+                .unwrap_or(n_inner);
+                // Core back locally parallel to the
+                // core front.
+                let nf2 = n_inner;
+                let cos2 = saturate(-dot(dir1, nf2));
+                fresnel[2] =
+                    fresnel_exact(cos2, l2.ior, l1.ior);
+                let dir2 =
+                    match refract(dir1, nf2, l2.ior / l1.ior) {
+                        Some(t) => t,
+                        None => {
+                            tir = true;
+                            reflect(dir1, nf2)
+                        }
+                    };
+                let uv3 = [
+                    uv2[0] + dir2[0] * l1.thickness,
+                    uv2[1] + dir2[1] * l1.thickness,
+                ];
+                region_att[2] = region_attenuation(
+                    &l1,
+                    front2[2],
+                    -dir2[2],
+                );
+                // Interface 3: layer 1 -> air at the
+                // shell back.
+                // Shell back locally parallel to
+                // the shell front.
+                let nf3 = n_outer;
+                let cos3 = saturate(-dot(dir2, nf3));
+                fresnel[3] = fresnel_exact(cos3, l1.ior, 1.0);
+                let exit_dir = match refract(dir2, nf3, l1.ior) {
+                    Some(t) => t,
+                    None => {
+                        tir = true;
+                        reflect(dir2, nf3)
+                    }
+                };
+                // Roughness quadrature: each
+                // interface cone spreads over the
+                // path remaining to the sample
+                // plane.
+                let r1 = saturate(l1.roughness);
+                let r2 = saturate(l2.roughness);
+                let d1 = l1.thickness;
+                let d2 = l2.thickness;
+                let sigma_t = ((r1 * (d1 + d2 + d1 + STACK_PLANE_SCALE))
+                    .powi(2)
+                    + (r2 * (d2 + d1 + STACK_PLANE_SCALE)).powi(2)
+                    + (r2 * (d1 + STACK_PLANE_SCALE)).powi(2)
+                    + (r1 * STACK_PLANE_SCALE).powi(2))
+                .sqrt();
+                // Reflected: outer cone over the env
+                // distance plus the inner-reflection
+                // share (entered, reflected at the
+                // core front, exited) spreading over
+                // shell + env distance.
+                let inner_share =
+                    (1.0 - fresnel[0]).powi(2) * fresnel[1];
+                let sigma_r = ((r1 * reflect_scale).powi(2)
+                    + inner_share
+                        * (r2 * (d1 + reflect_scale)).powi(2))
+                .sqrt();
+                (4usize, uv3, exit_dir, sigma_t, sigma_r)
+            }
+        };
+    let (refl, trans, absorbed, trapped) = stack_energy(
+        &fresnel[..interfaces],
+        &region_att[..interfaces - 1],
+    );
+    StackRay {
+        offset: [exit_uv[0] - u, exit_uv[1] - v],
+        exit_dir,
+        reflectance: refl,
+        transmittance: trans,
+        absorbed,
+        trapped,
+        interfaces,
+        tir,
+        sigma_transmitted: sigma_t,
+        sigma_reflected: sigma_r,
+    }
+}
+
+fn close(a: f32, b: f32, tol: f32) -> bool {
+    (a - b).abs() <= tol
+}
+
+fn audit_sum(ray: &StackRay, c: usize) -> f32 {
+    ray.reflectance[c]
+        + ray.transmittance[c]
+        + ray.absorbed[c]
+        + ray.trapped[c]
+}
+
+pub fn selftest() -> EeveeMaterialResult<usize> {
+    let mut passed = 0usize;
+    let canopy = [0.5, 0.47, 0.34, 0.31];
+    let centre_n = [0.0, 0.0, 1.0];
+    let layer = |ior: f32, rough: f32| StackLayer {
+        ior,
+        thickness: 0.03,
+        roughness: rough,
+        attenuation: no_attenuation(),
+    };
+    // Off / IOR-1 identity: count 0 is the exact
+    // identity ray; an all-IOR-1 stack has no
+    // interfaces optically (R = 0, T = 1, no bend).
+    let off = trace_stack(
+        &no_stack(),
+        0.5,
+        0.47,
+        canopy,
+        centre_n,
+        0.12,
+    );
+    let ior_one = LayerStack {
+        layers: [layer(1.0, 0.05), layer(1.0, 0.05)],
+        count: 2,
+    };
+    let one = trace_stack(&ior_one, 0.5, 0.47, canopy, centre_n, 0.12);
+    expect(
+        off.transmittance == [1.0; 3]
+            && off.offset == [0.0, 0.0]
+            && off.interfaces == 0
+            && one.reflectance[0] == 0.0
+            && close(one.transmittance[0], 1.0, 1e-6)
+            && one.offset == [0.0, 0.0]
+            && one.exit_dir == [0.0, 0.0, -1.0]
+            && close(audit_sum(&one, 0), 1.0, 1e-6),
+        "stack off + ior1 identity",
+    )?;
+    passed += 1;
+    // Centre two-layer analytic: interfaces
+    // F = 0.04, ((1.5-1.9)/3.4)^2, same, 0.04, no
+    // absorption. R + T = 1, R above the single
+    // interface 0.04 (four interfaces reflect
+    // more), T below the thin-slab 0.9231, and the
+    // bounce series matches the independent
+    // adding-formula recursion computed here.
+    let stack = LayerStack {
+        layers: [layer(1.5, 0.05), layer(1.9, 0.25)],
+        count: 2,
+    };
+    let ray = trace_stack(&stack, 0.5, 0.47, canopy, centre_n, 0.12);
+    let f_inner = (0.4f32 / 3.4).powi(2);
+    // Adding recursion from the back interface:
+    // element (R, T) with R' = R, T' = T.
+    let mut add_r = 0.04f32;
+    let mut add_t = 0.96f32;
+    let mut k = 0usize;
+    while k < 3 {
+        let f = if k < 2 { f_inner } else { 0.04 };
+        let denom = 1.0 - f * add_r;
+        let new_r = f + (1.0 - f) * (1.0 - f) * add_r / denom;
+        let new_t = (1.0 - f) * add_t / denom;
+        add_r = new_r;
+        add_t = new_t;
+        k += 1;
+    }
+    expect(
+        ray.interfaces == 4
+            && !ray.tir
+            && ray.offset == [0.0, 0.0]
+            && ray.exit_dir == [0.0, 0.0, -1.0]
+            && close(audit_sum(&ray, 0), 1.0, 1e-6)
+            && ray.reflectance[0] > 0.04
+            && ray.transmittance[0] < 0.96 / 1.04
+            && ray.transmittance[0] > 0.80
+            && close(ray.reflectance[0], add_r, 1e-4)
+            && close(ray.transmittance[0], add_t, 1e-4)
+            && ray.absorbed == [0.0; 3]
+            && ray.trapped[0] < 1e-6,
+        "centre stack R/T vs adding formula",
+    )?;
+    passed += 1;
+    // Single-layer stack at centre equals the thin
+    // slab sums (two interfaces, same F): the
+    // bounce series is the slab series.
+    let single = LayerStack {
+        layers: [layer(1.5, 0.05), layer(1.0, 0.0)],
+        count: 1,
+    };
+    let sray =
+        trace_stack(&single, 0.5, 0.47, canopy, centre_n, 0.12);
+    expect(
+        sray.interfaces == 2
+            && close(
+                sray.transmittance[0],
+                crate::thin_sss::thin_slab_transmittance(1.0, 1.5),
+                1e-5,
+            )
+            && close(
+                sray.reflectance[0],
+                crate::thin_sss::thin_slab_reflectance(1.0, 1.5),
+                1e-5,
+            ),
+        "single stack = thin slab sums",
+    )?;
+    passed += 1;
+    // Rim geometry: a ray near the rim misses the
+    // core (2 interfaces), a mid ray meets it (4)
+    // and bends inward with a unit exit direction
+    // different from the single-layer bend.
+    let rim_n = shell_normal(0.80, 0.47, canopy, 1.0)
+        .unwrap_or(centre_n);
+    let rim = trace_stack(&stack, 0.80, 0.47, canopy, rim_n, 0.12);
+    let mid_n = shell_normal(0.65, 0.47, canopy, 1.0)
+        .unwrap_or(centre_n);
+    let mid = trace_stack(&stack, 0.65, 0.47, canopy, mid_n, 0.12);
+    expect(
+        rim.interfaces == 2
+            && mid.interfaces == 4
+            && mid.offset[0] < -0.005
+            && close(dot(mid.exit_dir, mid.exit_dir), 1.0, 1e-5)
+            && mid.exit_dir[2] < -0.98
+            && close(audit_sum(&mid, 0), 1.0, 1e-6)
+            && close(audit_sum(&rim, 0), 1.0, 1e-6),
+        "rim misses core, mid bends through core",
+    )?;
+    passed += 1;
+    // TIR: a hollow core (layer 2 = air, IOR 1)
+    // total-internal-reflects in a rim band: at
+    // u = 0.72 the displaced ray meets the core
+    // front past the 1.5 -> 1 critical angle
+    // (41.81deg), so that interface F = 1, T is
+    // exactly 0, tir is flagged, and the audit
+    // still sums to 1 with the energy returned
+    // out the front. The centre ray of the same
+    // stack transmits (no TIR). The chain unit
+    // F = [0.04, 1] likewise gives T = 0 exactly.
+    let hollow = LayerStack {
+        layers: [layer(1.5, 0.05), layer(1.0, 0.12)],
+        count: 2,
+    };
+    let band_n = shell_normal(0.72, 0.47, canopy, 1.0)
+        .unwrap_or(centre_n);
+    let band = trace_stack(&hollow, 0.72, 0.47, canopy, band_n, 0.12);
+    let hollow_centre =
+        trace_stack(&hollow, 0.5, 0.47, canopy, centre_n, 0.12);
+    let (cr, ct, ca, ctrapped) =
+        stack_energy(&[0.04, 1.0], &[[1.0, 1.0, 1.0]]);
+    expect(
+        band.interfaces == 4
+            && band.tir
+            && band.transmittance[0] == 0.0
+            && band.reflectance[0] > 0.9
+            && close(audit_sum(&band, 0), 1.0, 1e-6)
+            && !hollow_centre.tir
+            && hollow_centre.transmittance[0] > 0.8
+            && ct[0] == 0.0
+            && close(cr[0] + ca[0] + ctrapped[0], 1.0, 1e-6),
+        "hollow-core TIR band: T=0, audit conserved",
+    )?;
+    passed += 1;
+    // Absorption: a teal core absorbs (absorbed
+    // > 0, red most, T below the clear twin) and
+    // the audit still sums to 1 per channel.
+    let mut teal = stack;
+    teal.layers[1].attenuation = VolumeAttenuation {
+        color: [0.30, 0.80, 0.70],
+        distance: 0.6,
+        thickness: 0.5,
+    };
+    let tray = trace_stack(&teal, 0.5, 0.47, canopy, centre_n, 0.12);
+    expect(
+        tray.absorbed[0] > tray.absorbed[1]
+            && tray.absorbed[1] > 0.0
+            && tray.transmittance[0] < ray.transmittance[0]
+            && close(audit_sum(&tray, 0), 1.0, 1e-6)
+            && close(audit_sum(&tray, 1), 1.0, 1e-6)
+            && close(audit_sum(&tray, 2), 1.0, 1e-6),
+        "core absorption audited per channel",
+    )?;
+    passed += 1;
+    // Roughness quadrature: zero roughness spreads
+    // nothing; rougher layers widen both sigmas;
+    // inner roughness alone widens transmitted
+    // sigma past the outer-only value.
+    let smooth = LayerStack {
+        layers: [layer(1.5, 0.0), layer(1.9, 0.0)],
+        count: 2,
+    };
+    let rough = LayerStack {
+        layers: [layer(1.5, 0.45), layer(1.9, 0.45)],
+        count: 2,
+    };
+    let s0 = trace_stack(&smooth, 0.5, 0.47, canopy, centre_n, 0.12);
+    let s1 = trace_stack(&stack, 0.5, 0.47, canopy, centre_n, 0.12);
+    let s2 = trace_stack(&rough, 0.5, 0.47, canopy, centre_n, 0.12);
+    expect(
+        s0.sigma_transmitted == 0.0
+            && s0.sigma_reflected == 0.0
+            && s1.sigma_transmitted > 0.005
+            && s2.sigma_transmitted > s1.sigma_transmitted
+            && s2.sigma_reflected > s1.sigma_reflected
+            && s1.sigma_reflected > 0.0,
+        "roughness quadrature spreads both sigmas",
+    )?;
+    passed += 1;
+    // Audit sweep: every canopy ray of the teal
+    // stack conserves energy per channel and
+    // keeps R/T inside [0, 1] (no gain anywhere,
+    // including TIR rim rays).
+    let mut sweep_ok = true;
+    let mut ix = 0usize;
+    while ix <= 20 {
+        let u = 0.17 + ix as f32 * 0.033;
+        let mut iy = 0usize;
+        while iy <= 20 {
+            let v = 0.17 + iy as f32 * 0.03;
+            if let Some(n) = shell_normal(u, v, canopy, 1.0) {
+                let r = trace_stack(&teal, u, v, canopy, n, 0.12);
+                let mut c = 0usize;
+                while c < 3 {
+                    if !close(audit_sum(&r, c), 1.0, 1e-5)
+                        || r.reflectance[c] < 0.0
+                        || r.reflectance[c] > 1.0
+                        || r.transmittance[c] < 0.0
+                        || r.transmittance[c] > 1.0
+                    {
+                        sweep_ok = false;
+                    }
+                    c += 1;
+                }
+            }
+            iy += 1;
+        }
+        ix += 1;
+    }
+    expect(sweep_ok, "audit sweep R+T+A+trapped=1")?;
+    passed += 1;
+    Ok(passed)
+}

@@ -742,7 +742,8 @@ let () =
       "src/frame.rt"; "src/gradient.rt";
       "src/gradient_gpu.rt"; "src/bloom_feed.rt";
       "src/bright_core.rt";
-      "src/hdr_gpu.rt";
+      "src/hdr_gpu.rt"; "src/multilayer.rt";
+      "src/transmission_glsl.rt";
       "src/lib.rt"; "gpu_probe.ml" ];
   if !failures > 0 then begin
     Printf.printf "gpu_probe FAILED: %d failures\n" !failures;

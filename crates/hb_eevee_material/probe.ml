@@ -335,7 +335,9 @@ let () =
       "src/gradient.rt"; "src/transmission.rt";
       "src/backdrop.rt"; "src/thin_sss.rt";
       "src/albedo.rt"; "src/glass_configs.rt";
-      "src/gpu_main.rt"; "probe.ml"; "gpu_probe.ml" ]
+      "src/gpu_main.rt"; "src/multilayer.rt";
+      "src/transmission_glsl.rt"; "probe.ml";
+      "gpu_probe.ml" ]
   in
   List.iter
     (fun f ->

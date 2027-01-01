@@ -860,3 +860,100 @@ welcome/car 材质比与 bloom/reflect 未动（见下）。
   anisotropy）未做，只有吸收。envAtlas/area
   LTC 仍 blocked（probe/light 线面）；真显卡
   未验（SwiftShader 软件 Vulkan）。
+
+## multi-layer refraction 真执行（嵌套 shell+core，854×480 SwiftShader）
+
+二选一诊断：scene G-buffer SSS feed 依赖跨线
+G-buffer（volume/deferred 面），本线自洽可深做的是
+multi-layer refraction——攻掉残余一项，不再
+blocked。（上一节 thin glass/BSSRDF 已落地，
+commit 6ad5b28，本节不重复。）bob traced 仍唯一
+验收；帧只进 `build/`，不进 preview/台账。
+welcome 五比值未动、未靠 gain 追（见下）。
+
+- 新模块 `src/multilayer.rt`（756 行）：嵌套双壳
+  ——外椭球 shell（layer1）包 0.72 缩放内椭球
+  core（layer2）。主光线 Snell 逐界面折射：
+  air→L1 前表面、位移后位置的 L1→L2 内前表面、
+  L2→L1 core 背面、L1→air shell 背面（背面与
+  前面局部平行，薄壳 canopy 非实心球：出射方向
+  近入射、横向位移累积）；边缘光线错过 core 时
+  只遇 2 界面（interfaces mean 3.123，2/4 混合
+  真几何）。界面权重 exact Fresnel（非 Schlick），
+  TIR 时 F=1、透射分支恰 0。
+- 能量：界面链非相干多次反射级数（packet 在
+  界面间弹跳、每次穿越乘该层 Beer-Lambert 衰减、
+  前出累 R、后出累 T），逐通道
+  **R+T+absorbed+trapped=1** 构造守恒；trapped
+  为弹跳上限后残余包权重，如实登记不静默丢。
+  反向 Fresnel 复用主光线 F（平行界面互易精确；
+  弯曲嵌套下为标注的非相干链近似）。
+- roughness 摊开：每界面锥散布按剩余路径
+  quadrature 求和（独立方差相加）得透射 sigma；
+  反射 sigma 混外界面锥 + 内反射份额。BTDF 背光
+  峰对准主光线出射方向（互易）、GGX 形、权重
+  stack T 亮度（已含界面 Fresnel+体积吸收）/NoV、
+  roughness 双层 quadrature。
+- 接通：`GlassParams.stack`，car 为 count=0 关
+  机制；证据配置 `car_glass_multilayer`（shell
+  1.5/0.05、core 1.9/0.12 + 青体积
+  (0.55,0.85,0.75)/0.6/0.4，非 car GLB 值如实
+  标注）、`_rough`（双层 0.25）、`_tir`（空心
+  core IOR 1.0，边缘带真 TIR）、`_off` 负向探针。
+  GLSL 镜像（`transmission_glsl.rt` 自
+  transmission.rt 按语义拆分保 1000 行上限，
+  API 再导出不变）：uniform 8→12 vec4
+  （128→192B，layout 逐项断言），bounce 级数
+  展开镜像 CPU 同序。
+
+### 量化（2027-01-01 本机 SwiftShader 软件 Vulkan，非真 GPU）
+
+- readback vs CPU（409920px/配置，854×480）：
+  car 0.3685B（与改前逐字一致）、multilayer
+  **0.3673**、multilayer_off 0.3685、rough
+  **0.3670**、tir **0.3672**、重跑 0.3685，max
+  全 1B、bad 0；multilayer_off 与 car 逐字节
+  一致（关机制 bit-identical，CPU+GPU 双证）、
+  重跑字节一致；坏 ICD BLOCKED exit 3、无帧。
+  fragment SPIR-V 5832→10145 词。产物
+  `build/eevee-material-transmission-multilayer
+  {,-off,-rough,-tir}.ppm`（各 1229775B，不进仓）。
+- 能量审计（canopy 均值）：multilayer
+  **R 0.1678 / T 0.7697 / absorbed 0.0623 /
+  trapped 0.000001**（和 0.999896，f32 累加
+  135k px 误差；逐光线审计 selftest 精确
+  1e-6）；中心四界面 R/T 与独立 adding 公式
+  递归对拍 1e-4 内，单层 stack 恰等于 thin
+  slab R/T。空心 core：R 0.3680 / T 0.6319 /
+  absorbed 0，**TIR 像素占比 0.1822**（边缘带
+  真全反射、T 恰 0，中心透射），flint core
+  TIR 占比恰 0。
+- 折射/磨砂：multilayer 平均 offset 12.21px
+  （car 单层 12.54px，嵌套弯折不同路）、canopy
+  内均亮 0.1407（car 0.1370）；sigma_t 均值
+  0.0135→rough **0.0428**，透射亮度 std
+  **0.0966→0.0681**（−29% 双界面磨砂），透射
+  均亮 0.1240→0.1271（能量守恒非压暗）。
+- crate selftest 101→**110**（multilayer +8：
+  off/IOR1 恒等、中心 adding 对拍、单层=thin
+  slab、边缘错 core/中部穿 core、空心 TIR 带、
+  吸收审计、roughness quadrature、审计扫掠；
+  transmission +1）；CPU probe（98）/
+  transmission_probe / gpu_probe 全绿。welcome
+  五比值复测不变 body 0.879 / floor 1.127 /
+  backdrop 1.072 / logo 0.959 / softbox 0.899
+  （display shape 属 core 线，未靠 gain 追）。
+
+### 残余（loud 登记，不假修）
+
+- scene G-buffer SSS feed 仍 blocked（跨线
+  G-buffer 面，本轮二选一未选）；envAtlas/area
+  LTC 仍 blocked（probe/light 线面）。
+- 嵌套几何是 screen-space 薄壳模型：背面局部
+  平行、thickness 命名标度非物理米制、canopy
+  合成椭球；非相干级数不含相干薄膜干涉
+  （iridescence 未做）、偏振只取非偏振平均；
+  反向 Fresnel 复用主光线 F 为标注近似。
+  粗糙 gather 仍固定 5×5 核（sigma 大时截断
+  ±2sigma），非真 mip 链。真显卡未验
+  （SwiftShader 软件 Vulkan）。

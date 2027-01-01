@@ -1,0 +1,499 @@
+// Transmission fragment GLSL face (eevee branch,
+// material line): own shader mirroring the CPU
+// shade in transmission.rt operation for
+// operation -- single-layer Snell refraction,
+// thin slab, volume attenuation, and the
+// multi-layer nested stack (multilayer.rt:
+// shell/core chief ray, exact Fresnel per
+// interface, incoherent bounce series R/T,
+// roughness quadrature sigmas). Split from
+// transmission.rt for the 1000-line cap; API
+// re-exported there unchanged. GPL: no Eevee
+// code copied; Snell / Schlick / GGX / exact
+// Fresnel / Beer-Lambert are published formulas.
+// bob traced remains sole acceptance; frames
+// build/ only.
+
+/// Twelve std140 vec4 members (192 bytes):
+///   glass   x transmission, y ior, z roughness,
+///           w thickness
+///   tint    rgb tint, w unused
+///   light_dir / light_color rgb
+///   view_size x width, y height, zw unused
+///   canopy  cx, cy, rx, ry
+///   attenuation rgb colour, w distance
+///           (<= 0 absent-volume identity)
+///   volume  x centre thickness, y thin-slab flag,
+///           z stack layer count (0 off),
+///           w inner shell scale
+///   layer1  x ior, y thickness, z roughness,
+///           w attenuation distance
+///   layer1_att rgb colour, w attenuation
+///           thickness
+///   layer2 / layer2_att same for the core
+pub const UNIFORM_VEC4S: usize = 12;
+pub const UNIFORM_BYTES: usize = 192;
+
+pub const FRAGMENT_GLSL: &str = "#version 450\n\
+layout(location = 0) out vec4 out_color;\n\
+layout(binding = 1) uniform sampler2D backdrop_tex;\n\
+layout(std140, set = 0, binding = 0) uniform Trans {\n\
+    vec4 glass;\n\
+    vec4 tint;\n\
+    vec4 light_dir;\n\
+    vec4 light_color;\n\
+    vec4 view_size;\n\
+    vec4 canopy;\n\
+    vec4 attenuation;\n\
+    vec4 volume;\n\
+    vec4 layer1;\n\
+    vec4 layer1_att;\n\
+    vec4 layer2;\n\
+    vec4 layer2_att;\n\
+} trans;\n\
+const float PI_G = 3.141592653589793;\n\
+float sat(float x) { return clamp(x, 0.0, 1.0); }\n\
+vec3 safe_normalize(vec3 v) {\n\
+    float len = sqrt(dot(v, v));\n\
+    if (len <= 0.0) { return vec3(0.0, 0.0, 1.0); }\n\
+    return v / len;\n\
+}\n\
+float srgb_one(float c) {\n\
+    if (c <= 0.04045) { return c / 12.92; }\n\
+    return pow((c + 0.055) / 1.055, 2.4);\n\
+}\n\
+vec3 sample_backdrop(vec2 uv) {\n\
+    vec3 s = texture(backdrop_tex, uv).rgb;\n\
+    return vec3(srgb_one(s.x), srgb_one(s.y),\n\
+                srgb_one(s.z));\n\
+}\n\
+float binomial5(float k) {\n\
+    float a = max(k, -k);\n\
+    return (6.0 - 1.5 * a - 0.5 * k * k) / 16.0;\n\
+}\n\
+vec3 sample_backdrop_rough(vec2 uv, float sigma) {\n\
+    if (sigma <= 0.0) { return sample_backdrop(uv); }\n\
+    vec3 acc = vec3(0.0);\n\
+    for (int ky = -2; ky <= 2; ky++) {\n\
+        float wy = binomial5(float(ky));\n\
+        for (int kx = -2; kx <= 2; kx++) {\n\
+            float w = wy * binomial5(float(kx));\n\
+            acc += sample_backdrop(uv\n\
+                + vec2(float(kx), float(ky)) * sigma) * w;\n\
+        }\n\
+    }\n\
+    return acc;\n\
+}\n\
+vec3 snell_refract(vec3 i, vec3 n, float eta) {\n\
+    float cos_i = -dot(n, i);\n\
+    float k = 1.0 - eta * eta * (1.0 - cos_i * cos_i);\n\
+    float coeff = eta * cos_i - sqrt(max(k, 0.0));\n\
+    return eta * i + coeff * n;\n\
+}\n\
+float ggx_alpha(float roughness) {\n\
+    float r = max(sat(roughness), 0.02);\n\
+    return r * r;\n\
+}\n\
+float ggx_d(float no_h, float roughness) {\n\
+    float alpha = ggx_alpha(roughness);\n\
+    float a2 = alpha * alpha;\n\
+    float d = no_h * no_h * (a2 - 1.0) + 1.0;\n\
+    return a2 / (PI_G * d * d);\n\
+}\n\
+float smith_g(float no_l, float no_v, float roughness) {\n\
+    float alpha = ggx_alpha(roughness);\n\
+    float a2 = alpha * alpha;\n\
+    float l = sat(no_l);\n\
+    float v = sat(no_v);\n\
+    float lambda_l = (-1.0 + sqrt(1.0 + a2\n\
+        * (1.0 - l * l) / max(l * l, 0.00000001))) * 0.5;\n\
+    float lambda_v = (-1.0 + sqrt(1.0 + a2\n\
+        * (1.0 - v * v) / max(v * v, 0.00000001))) * 0.5;\n\
+    return 1.0 / (1.0 + lambda_l + lambda_v);\n\
+}\n\
+vec3 ggx_spec(vec3 f0, float roughness,\n\
+              vec3 n, vec3 l, vec3 v) {\n\
+    float no_l = dot(n, l);\n\
+    float no_v = dot(n, v);\n\
+    if (no_l <= 0.0 || no_v <= 0.0) {\n\
+        return vec3(0.0);\n\
+    }\n\
+    vec3 h = safe_normalize(l + v);\n\
+    float no_h = sat(dot(n, h));\n\
+    float vo_h = sat(dot(v, h));\n\
+    float d = ggx_d(no_h, roughness);\n\
+    float g = smith_g(no_l, no_v, roughness);\n\
+    float m = 1.0 - sat(vo_h);\n\
+    float m2 = m * m;\n\
+    vec3 f = f0 + (vec3(1.0) - f0) * (m2 * m2 * m);\n\
+    return f * (d * g / (4.0 * no_l * no_v));\n\
+}\n\
+float fabs1(float x) { return max(x, -x); }\n\
+vec3 volume_att(vec3 n, vec3 bent) {\n\
+    if (trans.attenuation.w <= 0.0\n\
+        || trans.volume.x <= 0.0) {\n\
+        return vec3(1.0);\n\
+    }\n\
+    float path = trans.volume.x * sat(n.z)\n\
+        / max(-bent.z, 0.05);\n\
+    return pow(clamp(trans.attenuation.rgb,\n\
+                     vec3(0.0), vec3(1.0)),\n\
+               vec3(path / trans.attenuation.w));\n\
+}\n\
+float fresnel_exact(float cos_i, float eta_i,\n\
+                    float eta_o) {\n\
+    if (eta_i <= 0.0 || eta_o <= 0.0) { return 1.0; }\n\
+    float c = sat(cos_i);\n\
+    float ratio = eta_i / eta_o;\n\
+    float sin2_t = ratio * ratio * (1.0 - c * c);\n\
+    if (sin2_t >= 1.0) { return 1.0; }\n\
+    float cos_t = sqrt(1.0 - sin2_t);\n\
+    float rs = (eta_i * c - eta_o * cos_t)\n\
+        / (eta_i * c + eta_o * cos_t);\n\
+    float rp = (eta_i * cos_t - eta_o * c)\n\
+        / (eta_i * cos_t + eta_o * c);\n\
+    return sat(0.5 * (rs * rs + rp * rp));\n\
+}\n\
+\n\
+vec3 shell_normal(vec2 uv, float scale) {\n\
+    vec2 p = vec2(\n\
+        (uv.x - trans.canopy.x)\n\
+            / (trans.canopy.z * scale),\n\
+        (uv.y - trans.canopy.y)\n\
+            / (trans.canopy.w * scale));\n\
+    float d2 = p.x * p.x + p.y * p.y;\n\
+    if (d2 >= 1.0) { return vec3(0.0, 0.0, -1.0); }\n\
+    return safe_normalize(\n\
+        vec3(p.x, p.y, sqrt(1.0 - d2)));\n\
+}\n\
+vec4 refract_tir(vec3 i, vec3 n, float eta) {\n\
+    float cos_i = -dot(n, i);\n\
+    float k = 1.0 - eta * eta * (1.0 - cos_i * cos_i);\n\
+    if (k < 0.0) {\n\
+        return vec4(i - 2.0 * dot(i, n) * n, 1.0);\n\
+    }\n\
+    float coeff = eta * cos_i - sqrt(k);\n\
+    return vec4(eta * i + coeff * n, 0.0);\n\
+}\n\
+vec3 region_att(vec4 att, float att_dist,\n\
+                float shell_nz, float cos_in) {\n\
+    if (att_dist <= 0.0 || att.w <= 0.0) {\n\
+        return vec3(1.0);\n\
+    }\n\
+    float path = att.w * sat(shell_nz)\n\
+        / max(cos_in, 0.05);\n\
+    return pow(clamp(att.rgb, vec3(0.0), vec3(1.0)),\n\
+               vec3(path / att_dist));\n\
+}\n\
+vec3 thin_btdf(vec3 tint, float roughness,\n\
+               float ior, vec3 n, vec3 l, vec3 v) {\n\
+    float no_l = dot(n, l);\n\
+    float no_v = dot(n, v);\n\
+    if (no_l >= 0.0 || no_v <= 0.0 || ior <= 0.0) {\n\
+        return vec3(0.0);\n\
+    }\n\
+    float cos_dev = sat(dot(v, -l));\n\
+    float f = fresnel_exact(no_v, 1.0, ior);\n\
+    float t = (1.0 - f) / (1.0 + f);\n\
+    float w = t * ggx_d(cos_dev, roughness)\n\
+        / max(no_v, 0.05);\n\
+    return tint * w;\n\
+}\n\
+vec3 ggx_btdf(vec3 tint, float roughness,\n\
+              float ior, vec3 n, vec3 l, vec3 v) {\n\
+    float no_l = dot(n, l);\n\
+    float no_v = dot(n, v);\n\
+    if (no_l >= 0.0 || no_v <= 0.0 || ior <= 0.0) {\n\
+        return vec3(0.0);\n\
+    }\n\
+    vec3 h_raw = -(ior * l + v);\n\
+    if (dot(h_raw, h_raw) <= 0.000000000001) {\n\
+        return vec3(0.0);\n\
+    }\n\
+    vec3 h = safe_normalize(h_raw);\n\
+    float no_h = dot(n, h);\n\
+    if (no_h <= 0.0) { return vec3(0.0); }\n\
+    float lo_h = dot(l, h);\n\
+    float vo_h = dot(v, h);\n\
+    float denom = ior * lo_h + vo_h;\n\
+    if (fabs1(denom) <= 0.00000001) {\n\
+        return vec3(0.0);\n\
+    }\n\
+    float fres = fresnel_exact(fabs1(lo_h), ior, 1.0);\n\
+    float d = ggx_d(sat(no_h), roughness);\n\
+    float g = smith_g(-no_l, no_v, roughness);\n\
+    float jac = fabs1(lo_h * vo_h) / (-no_l * no_v)\n\
+        * (ior * ior * (1.0 - fres) * g * d)\n\
+        / (denom * denom);\n\
+    return tint * jac;\n\
+}\n\
+void main() {\n\
+    vec2 uv = vec2(gl_FragCoord.x / trans.view_size.x,\n\
+                   gl_FragCoord.y / trans.view_size.y);\n\
+    vec3 bg = sample_backdrop(uv);\n\
+    vec2 p = vec2((uv.x - trans.canopy.x) / trans.canopy.z,\n\
+                  (uv.y - trans.canopy.y) / trans.canopy.w);\n\
+    float d2 = p.x * p.x + p.y * p.y;\n\
+    vec3 linear = bg;\n\
+    if (d2 < 1.0) {\n\
+        vec3 n = safe_normalize(\n\
+            vec3(p.x, p.y, sqrt(1.0 - d2)));\n\
+        float coverage = sat((1.0 - sqrt(d2)) / 0.015);\n\
+        vec3 view = vec3(0.0, 0.0, 1.0);\n\
+        float cos_v = sat(dot(n, view));\n\
+        float ft = (trans.glass.y - 1.0)\n\
+            / (trans.glass.y + 1.0);\n\
+        float f0 = ft * ft;\n\
+        float fm = 1.0 - cos_v;\n\
+        float fm2 = fm * fm;\n\
+        float fres = f0 + (1.0 - f0) * (fm2 * fm2 * fm);\n\
+        vec3 bent = snell_refract(vec3(0.0, 0.0, -1.0), n,\n\
+                                  1.0 / trans.glass.y);\n\
+        float thin = trans.volume.y;\n\
+        vec2 tuv = uv + bent.xy * trans.glass.w\n\
+            * (1.0 - thin);\n\
+        float sigma_t = sat(trans.glass.z)\n\
+            * trans.glass.w * (1.0 - thin);\n\
+        float sigma_r = sat(trans.glass.z) * 0.12;\n\
+        vec3 att = volume_att(n, bent);\n\
+        if (thin > 0.5) { att = vec3(1.0); }\n\
+        float w_body = 1.0 - fres;\n\
+        float w_refl = fres;\n\
+        if (thin > 0.5) {\n\
+            float sf = fresnel_exact(cos_v, 1.0,\n\
+                                     trans.glass.y);\n\
+            w_body = (1.0 - sf) / (1.0 + sf);\n\
+            w_refl = 2.0 * sf / (1.0 + sf);\n\
+        }\n\
+        vec3 w_body3 = vec3(w_body);\n\
+        vec3 w_refl3 = vec3(w_refl);\n\
+        vec3 back_l = safe_normalize(\n\
+            vec3(0.35, 0.30, -0.89));\n\
+        vec3 back_f = ggx_btdf(trans.tint.rgb,\n\
+            trans.glass.z, trans.glass.y, n, back_l,\n\
+            view);\n\
+        if (thin > 0.5) {\n\
+            back_f = thin_btdf(trans.tint.rgb,\n\
+                trans.glass.z, trans.glass.y, n,\n\
+                back_l, view);\n\
+        }\n\
+        if (trans.volume.z > 0.5) {\n\
+            // Multi-layer nested stack: chief ray\n\
+            // through shell (+ core when the\n\
+            // displaced ray meets it), exact\n\
+            // Fresnel per interface, incoherent\n\
+            // bounce series for R/T weights.\n\
+            float l1_ior = trans.layer1.x;\n\
+            float l1_d = trans.layer1.y;\n\
+            float l1_r = sat(trans.layer1.z);\n\
+            float l2_ior = trans.layer2.x;\n\
+            float l2_d = trans.layer2.y;\n\
+            float l2_r = sat(trans.layer2.z);\n\
+            vec4 fr = vec4(0.0);\n\
+            fr.x = fresnel_exact(sat(n.z), 1.0, l1_ior);\n\
+            vec4 dir0t = refract_tir(\n\
+                vec3(0.0, 0.0, -1.0), n, 1.0 / l1_ior);\n\
+            vec3 dir0 = dir0t.xyz;\n\
+            vec2 uv1 = uv + dir0.xy * l1_d;\n\
+            vec3 att0 = region_att(trans.layer1_att,\n\
+                trans.layer1.w, n.z, -dir0.z);\n\
+            vec3 att1 = vec3(1.0);\n\
+            vec3 att2 = vec3(1.0);\n\
+            float interfaces = 2.0;\n\
+            vec2 exit_uv = uv1;\n\
+            vec3 exit_dir = dir0;\n\
+            float sigma_t_stack = 0.0;\n\
+            float sigma_r_stack = 0.0;\n\
+            vec3 n_inner = shell_normal(uv1,\n\
+                                        trans.volume.w);\n\
+            if (trans.volume.z > 1.5\n\
+                && n_inner.z >= 0.0) {\n\
+                interfaces = 4.0;\n\
+                fr.y = fresnel_exact(\n\
+                    sat(-dot(dir0, n_inner)),\n\
+                    l1_ior, l2_ior);\n\
+                vec4 dir1t = refract_tir(dir0, n_inner,\n\
+                                         l1_ior / l2_ior);\n\
+                vec3 dir1 = dir1t.xyz;\n\
+                vec2 uv2 = uv1 + dir1.xy * l2_d;\n\
+                att1 = region_att(trans.layer2_att,\n\
+                    trans.layer2.w, n_inner.z,\n\
+                    -dir1.z);\n\
+                fr.z = fresnel_exact(\n\
+                    sat(-dot(dir1, n_inner)),\n\
+                    l2_ior, l1_ior);\n\
+                vec4 dir2t = refract_tir(dir1, n_inner,\n\
+                                         l2_ior / l1_ior);\n\
+                vec3 dir2 = dir2t.xyz;\n\
+                vec2 uv3 = uv2 + dir2.xy * l1_d;\n\
+                vec3 front2 = shell_normal(\n\
+                    uv2, trans.volume.w);\n\
+                float front2_nz = n_inner.z;\n\
+                if (front2.z >= 0.0) {\n\
+                    front2_nz = front2.z;\n\
+                }\n\
+                att2 = region_att(trans.layer1_att,\n\
+                    trans.layer1.w, front2_nz,\n\
+                    -dir2.z);\n\
+                fr.w = fresnel_exact(\n\
+                    sat(-dot(dir2, n)), l1_ior, 1.0);\n\
+                vec4 exit_t = refract_tir(dir2, n,\n\
+                                          l1_ior);\n\
+                exit_dir = exit_t.xyz;\n\
+                exit_uv = uv3;\n\
+                float plane = 0.06;\n\
+                float s0 = l1_r\n\
+                    * (l1_d + l2_d + l1_d + plane);\n\
+                float s1 = l2_r\n\
+                    * (l2_d + l1_d + plane);\n\
+                float s2 = l2_r * (l1_d + plane);\n\
+                float s3 = l1_r * plane;\n\
+                sigma_t_stack = sqrt(s0 * s0 + s1 * s1\n\
+                    + s2 * s2 + s3 * s3);\n\
+                float inner_share = (1.0 - fr.x)\n\
+                    * (1.0 - fr.x) * fr.y;\n\
+                float sr0 = l1_r * 0.12;\n\
+                float sr1 = l2_r * (l1_d + 0.12);\n\
+                sigma_r_stack = sqrt(sr0 * sr0\n\
+                    + inner_share * sr1 * sr1);\n\
+            } else {\n\
+                fr.y = fresnel_exact(\n\
+                    sat(-dot(dir0, n)), l1_ior, 1.0);\n\
+                vec4 exit_t = refract_tir(dir0, n,\n\
+                                          l1_ior);\n\
+                exit_dir = exit_t.xyz;\n\
+                float s0 = l1_r * (l1_d + 0.06);\n\
+                float s1 = l1_r * 0.06;\n\
+                sigma_t_stack = sqrt(s0 * s0 + s1 * s1);\n\
+                sigma_r_stack = l1_r * 0.12;\n\
+            }\n\
+            // Incoherent bounce series (mirror of\n\
+            // multilayer::stack_energy).\n\
+            vec3 stack_r = vec3(fr.x);\n\
+            vec3 stack_t = vec3(0.0);\n\
+            vec3 stack_abs = vec3(0.0);\n\
+            vec3 fwd0 = vec3(1.0 - fr.x);\n\
+            stack_abs += fwd0 * (vec3(1.0) - att0);\n\
+            fwd0 = fwd0 * att0;\n\
+            vec3 fwd1 = vec3(0.0);\n\
+            vec3 fwd2 = vec3(0.0);\n\
+            vec3 bwd0 = vec3(0.0);\n\
+            vec3 bwd1 = vec3(0.0);\n\
+            vec3 bwd2 = vec3(0.0);\n\
+            for (int step = 0; step < 48; step++) {\n\
+                float live = fwd0.x + bwd0.x + fwd1.x\n\
+                    + bwd1.x + fwd2.x + bwd2.x;\n\
+                if (live >= 0.000000001) {\n\
+                    vec3 nf0 = vec3(0.0);\n\
+                    vec3 nf1 = vec3(0.0);\n\
+                    vec3 nf2 = vec3(0.0);\n\
+                    vec3 nb0 = vec3(0.0);\n\
+                    vec3 nb1 = vec3(0.0);\n\
+                    vec3 nb2 = vec3(0.0);\n\
+                    vec3 back_w = fwd0 * fr.y;\n\
+                    stack_abs += back_w\n\
+                        * (vec3(1.0) - att0);\n\
+                    nb0 += back_w * att0;\n\
+                    vec3 on_w = fwd0 * (1.0 - fr.y);\n\
+                    if (interfaces < 2.5) {\n\
+                        stack_t += on_w;\n\
+                    } else {\n\
+                        stack_abs += on_w\n\
+                            * (vec3(1.0) - att1);\n\
+                        nf1 += on_w * att1;\n\
+                    }\n\
+                    back_w = bwd0 * fr.x;\n\
+                    stack_abs += back_w\n\
+                        * (vec3(1.0) - att0);\n\
+                    nf0 += back_w * att0;\n\
+                    stack_r += bwd0 * (1.0 - fr.x);\n\
+                    if (interfaces > 2.5) {\n\
+                        back_w = fwd1 * fr.z;\n\
+                        stack_abs += back_w\n\
+                            * (vec3(1.0) - att1);\n\
+                        nb1 += back_w * att1;\n\
+                        on_w = fwd1 * (1.0 - fr.z);\n\
+                        stack_abs += on_w\n\
+                            * (vec3(1.0) - att2);\n\
+                        nf2 += on_w * att2;\n\
+                        back_w = bwd1 * fr.y;\n\
+                        stack_abs += back_w\n\
+                            * (vec3(1.0) - att1);\n\
+                        nf1 += back_w * att1;\n\
+                        on_w = bwd1 * (1.0 - fr.y);\n\
+                        stack_abs += on_w\n\
+                            * (vec3(1.0) - att0);\n\
+                        nb0 += on_w * att0;\n\
+                        back_w = fwd2 * fr.w;\n\
+                        stack_abs += back_w\n\
+                            * (vec3(1.0) - att2);\n\
+                        nb2 += back_w * att2;\n\
+                        stack_t += fwd2 * (1.0 - fr.w);\n\
+                        back_w = bwd2 * fr.z;\n\
+                        stack_abs += back_w\n\
+                            * (vec3(1.0) - att2);\n\
+                        nf2 += back_w * att2;\n\
+                        on_w = bwd2 * (1.0 - fr.z);\n\
+                        stack_abs += on_w\n\
+                            * (vec3(1.0) - att1);\n\
+                        nb1 += on_w * att1;\n\
+                    }\n\
+                    fwd0 = nf0;\n\
+                    fwd1 = nf1;\n\
+                    fwd2 = nf2;\n\
+                    bwd0 = nb0;\n\
+                    bwd1 = nb1;\n\
+                    bwd2 = nb2;\n\
+                }\n\
+            }\n\
+            tuv = exit_uv;\n\
+            sigma_t = sigma_t_stack;\n\
+            sigma_r = sigma_r_stack;\n\
+            att = vec3(1.0);\n\
+            w_body3 = stack_t;\n\
+            w_refl3 = stack_r;\n\
+            float rough_eff = l1_r;\n\
+            if (trans.volume.z > 1.5) {\n\
+                rough_eff = sat(sqrt(l1_r * l1_r\n\
+                    + l2_r * l2_r));\n\
+            }\n\
+            float cos_dev = sat(dot(back_l, exit_dir));\n\
+            float t_lum = dot(stack_t,\n\
+                vec3(0.2126, 0.7152, 0.0722));\n\
+            back_f = trans.tint.rgb\n\
+                * (t_lum * ggx_d(cos_dev, rough_eff)\n\
+                   / max(cos_v, 0.05));\n\
+        }\n\
+        vec3 transmitted = sample_backdrop_rough(tuv,\n\
+                                                 sigma_t);\n\
+        vec3 r = vec3(2.0 * cos_v * n.x,\n\
+                      2.0 * cos_v * n.y,\n\
+                      2.0 * cos_v * n.z - 1.0);\n\
+        vec3 reflected = sample_backdrop_rough(\n\
+            uv + r.xy * 0.12, sigma_r);\n\
+        vec3 l = safe_normalize(trans.light_dir.xyz);\n\
+        float no_l = sat(dot(n, l));\n\
+        vec3 spec = ggx_spec(vec3(f0), trans.glass.z,\n\
+                             n, l, view);\n\
+        vec3 through = transmitted * trans.tint.rgb * att;\n\
+        vec3 opaque = trans.tint.rgb\n\
+            * (0.35 + 0.65 * no_l);\n\
+        vec3 body = opaque * (1.0 - trans.glass.x)\n\
+            + through * trans.glass.x;\n\
+        float back_w = max(-dot(n, back_l), 0.0)\n\
+            * trans.glass.x;\n\
+        vec3 back = back_f\n\
+            * vec3(0.0064, 0.0060, 0.0056) * back_w * att;\n\
+        vec3 glass = body * w_body3\n\
+            + reflected * w_refl3\n\
+            + spec * trans.light_color.rgb * no_l\n\
+            + back;\n\
+        linear = bg * (1.0 - coverage)\n\
+            + glass * coverage;\n\
+    }\n\
+    vec3 t = max(linear, vec3(0.0));\n\
+    vec3 mapped = pow(t / (vec3(1.0) + t),\n\
+                      vec3(1.0 / 2.2));\n\
+    out_color = vec4(clamp(mapped, vec3(0.0), vec3(1.0)),\n\
+                     1.0);\n\
+}\n";
