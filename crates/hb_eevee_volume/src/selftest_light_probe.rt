@@ -10,13 +10,15 @@ use crate::composite::preview_frame;
 use crate::gpu_kernels::gpu_modules;
 use crate::gpu_plan::{
     gpu_glsl, gpu_params_frame, GPU_PARAM_FLOATS, PARAM_PROBE_MODE,
-    PARAM_PROBE_SH, PARAM_PROBE_VALUES,
+    PARAM_PROBE_SH, PARAM_PROBE_SH2, PARAM_PROBE_VALUES,
 };
 use crate::gpu_spirv::spirv_sane;
 use crate::light_probe::{
-    sample_probes, sample_probes_sh, validate_probe_mode,
-    PROBE_COUNT, PROBE_FLOATS, PROBE_MODE_GRID, PROBE_MODE_OFF,
-    PROBE_MODE_SH, PROBE_SH_FLOATS,
+    bake_probes, sample_probes, sample_probes_sh,
+    sample_probes_sh2, validate_probe_mode, ProbeBake,
+    PROBE_COUNT, PROBE_FLOATS, PROBE_MODE_GRID,
+    PROBE_MODE_OFF, PROBE_MODE_SH, PROBE_MODE_SH_L2,
+    PROBE_SH2_FLOATS, PROBE_SH_FLOATS,
 };
 use crate::scene::{
     bake_scene_probe, car_scene, render_scene, synthetic_scene,
@@ -31,16 +33,17 @@ pub fn run() -> Result<usize, &'static str> {
     let mut n = 0usize;
     let welcome = welcome_scene();
     let car = car_scene();
-    // Registered modes: welcome SH grid, synthetic
+    // Registered modes: welcome SH L2 grid, synthetic
     // constant (exec oracle pinned), car off (ambient 0
     // upstream); unknown modes loud.
-    if welcome.probe_mode != PROBE_MODE_SH
+    if welcome.probe_mode != PROBE_MODE_SH_L2
         || synthetic_scene().probe_mode != PROBE_MODE_OFF
         || car.probe_mode != PROBE_MODE_OFF
-        || validate_probe_mode(3.0).is_ok()
+        || validate_probe_mode(4.0).is_ok()
         || validate_probe_mode(-1.0).is_ok()
         || validate_probe_mode(PROBE_MODE_GRID).is_err()
         || validate_probe_mode(PROBE_MODE_SH).is_err()
+        || validate_probe_mode(PROBE_MODE_SH_L2).is_err()
     {
         return Err("light probe mode registration");
     }
@@ -57,9 +60,12 @@ pub fn run() -> Result<usize, &'static str> {
         return Err("light probe bake energy/variation");
     }
     n += 1;
-    // Determinism: rebake byte-identical (DC + SH L1).
+    // Determinism: rebake byte-identical (DC + L1 + L2).
     let again = bake_scene_probe(&welcome)?;
-    if again.values != grid.values || again.sh_l1 != grid.sh_l1 {
+    if again.values != grid.values
+        || again.sh_l1 != grid.sh_l1
+        || again.sh_l2 != grid.sh_l2
+    {
         return Err("light probe bake determinism");
     }
     n += 1;
@@ -93,12 +99,14 @@ pub fn run() -> Result<usize, &'static str> {
         return Err("light probe spatial tint/bounce");
     }
     n += 1;
-    // Car ambient exactly 0 bakes exactly-zero DC + SH:
-    // no indirect light or direction invented.
+    // Car ambient exactly 0 bakes exactly-zero DC + SH
+    // L1 + L2: no indirect light or direction invented.
     let car_grid = bake_scene_probe(&car)?;
     let mut k = 0usize;
     let mut car_zero = car_grid.sh_l1.len() == PROBE_SH_FLOATS
-        && car_grid.sh_max_moment == 0.0;
+        && car_grid.sh_l2.len() == PROBE_SH2_FLOATS
+        && car_grid.sh_max_moment == 0.0
+        && car_grid.sh2_max_quad == 0.0;
     while k < car_grid.values.len() {
         if car_grid.values[k] != 0.0 {
             car_zero = false;
@@ -111,6 +119,13 @@ pub fn run() -> Result<usize, &'static str> {
             car_zero = false;
         }
         k2 += 1;
+    }
+    let mut k3 = 0usize;
+    while k3 < car_grid.sh_l2.len() {
+        if car_grid.sh_l2[k3] != 0.0 {
+            car_zero = false;
+        }
+        k3 += 1;
     }
     if !car_zero {
         return Err("light probe car zero grid");
@@ -126,16 +141,18 @@ pub fn run() -> Result<usize, &'static str> {
         welcome.sss_channel,
     )?;
     if params.len() != GPU_PARAM_FLOATS
-        || GPU_PARAM_FLOATS != PARAM_PROBE_SH + PROBE_SH_FLOATS
+        || GPU_PARAM_FLOATS != PARAM_PROBE_SH2 + PROBE_SH2_FLOATS
+        || PARAM_PROBE_SH2 != PARAM_PROBE_SH + PROBE_SH_FLOATS
         || PARAM_PROBE_SH != PARAM_PROBE_VALUES + PROBE_FLOATS
-        || params[PARAM_PROBE_MODE] != PROBE_MODE_SH
+        || params[PARAM_PROBE_MODE] != PROBE_MODE_SH_L2
         || params[PARAM_PROBE_VALUES] != grid.values[0]
         || params[PARAM_PROBE_SH] != grid.sh_l1[0]
+        || params[PARAM_PROBE_SH2] != grid.sh_l2[0]
         || params[GPU_PARAM_FLOATS - 1]
-            != grid.sh_l1[PROBE_SH_FLOATS - 1]
+            != grid.sh_l2[PROBE_SH2_FLOATS - 1]
         || !gpu_glsl(1)
             .ok_or("light probe scatter glsl")?
-            .contains("probe_sample")
+            .contains("quad5")
     {
         return Err("light probe params/glsl chain");
     }
@@ -237,8 +254,8 @@ pub fn run() -> Result<usize, &'static str> {
         return Err("light probe twin delta/energy");
     }
     n += 1;
-    // SH vs scalar twin (preview): directionality is a
-    // real frame delta, occupancy/transmittance exact
+    // SH L2 vs scalar twin (preview): directionality is
+    // a real frame delta, occupancy/transmittance exact
     // unchanged, mean shift small (redistribution).
     let mut scalar_desc = welcome;
     scalar_desc.probe_mode = PROBE_MODE_GRID;
@@ -267,12 +284,146 @@ pub fn run() -> Result<usize, &'static str> {
         return Err("light probe sh twin delta/energy");
     }
     n += 1;
+    // SH L2 bake: real quadrupole, ratio within the
+    // derived bound sqrt(2/3)/2 * share-sum <= 0.6124,
+    // and L(u) = DC + A.u + u^T B u >= 0 on a dense
+    // direction sweep per probe/channel (the lobe
+    // mixture premise, verified not assumed).
+    if grid.sh_l2.len() != PROBE_SH2_FLOATS
+        || !(grid.sh2_mean_quad > 0.01)
+        || !(grid.sh2_max_quad > grid.sh2_mean_quad)
+        || grid.sh2_max_quad > 0.6124
+    {
+        return Err("light probe sh2 quad bounds");
+    }
+    let mut min_rad = 1.0e30f32;
+    let mut pk2 = 0usize;
+    while pk2 < PROBE_COUNT {
+        let mut ch = 0usize;
+        while ch < 3 {
+            let dc = grid.values[pk2 * 3 + ch];
+            let a = [
+                grid.sh_l1[(pk2 * 3 + ch) * 3],
+                grid.sh_l1[(pk2 * 3 + ch) * 3 + 1],
+                grid.sh_l1[(pk2 * 3 + ch) * 3 + 2],
+            ];
+            let qb = (pk2 * 3 + ch) * 5;
+            let bq = [
+                grid.sh_l2[qb],
+                grid.sh_l2[qb + 1],
+                grid.sh_l2[qb + 2],
+                grid.sh_l2[qb + 3],
+                grid.sh_l2[qb + 4],
+            ];
+            let mut ia = 0usize;
+            while ia < 16 {
+                let phi = ia as f32 * 0.3926991;
+                let mut ib = 0usize;
+                while ib <= 8 {
+                    let mu = -1.0 + ib as f32 * 0.25;
+                    let ring = (1.0 - mu * mu).max(0.0).sqrt();
+                    let u = [
+                        ring * phi.cos(),
+                        mu,
+                        ring * phi.sin(),
+                    ];
+                    let rad = dc
+                        + a[0] * u[0]
+                        + a[1] * u[1]
+                        + a[2] * u[2]
+                        + bq[0] * u[0] * u[0]
+                        + bq[1] * u[1] * u[1]
+                        - (bq[0] + bq[1]) * u[2] * u[2]
+                        + 2.0
+                            * (bq[2] * u[0] * u[1]
+                                + bq[3] * u[1] * u[2]
+                                + bq[4] * u[0] * u[2]);
+                    if rad < min_rad {
+                        min_rad = rad;
+                    }
+                    ib += 1;
+                }
+                ia += 1;
+            }
+            ch += 1;
+        }
+        pk2 += 1;
+    }
+    if !(min_rad >= -1.0e-6) {
+        return Err("light probe sh2 nonnegative radiance");
+    }
+    n += 1;
+    // SH L2 evaluation identities at the centre: g = 0
+    // exactly scalar; L2-L1 delta is the even g^2 term
+    // (same for v and -v, quadruples when g doubles);
+    // bad g/view loud.
+    let v = [0.26726124f32, 0.53452248, -0.80178373];
+    let nv = [-v[0], -v[1], -v[2]];
+    let l2_g0 = sample_probes_sh2(&grid, centre, v, 0.0)?;
+    let l2_v = sample_probes_sh2(&grid, centre, v, 0.3)?;
+    let l1_v = sample_probes_sh(&grid, centre, v, 0.3)?;
+    let l2_nv = sample_probes_sh2(&grid, centre, nv, 0.3)?;
+    let l1_nv = sample_probes_sh(&grid, centre, nv, 0.3)?;
+    let l2_v6 = sample_probes_sh2(&grid, centre, v, 0.6)?;
+    let l1_v6 = sample_probes_sh(&grid, centre, v, 0.6)?;
+    let d_v = l2_v[1] - l1_v[1];
+    let d_nv = l2_nv[1] - l1_nv[1];
+    let d_v6 = l2_v6[1] - l1_v6[1];
+    if l2_g0 != dc_c
+        || !(d_v.abs() > 1.0e-5)
+        || !near(d_v, d_nv, 1.0e-6)
+        || !near(d_v6, 4.0 * d_v, 1.0e-6)
+        || sample_probes_sh2(&grid, centre, v, 1.5).is_ok()
+        || sample_probes_sh2(
+            &grid,
+            centre,
+            [f32::NAN, 0.0, 0.0],
+            0.3,
+        )
+        .is_ok()
+    {
+        return Err("light probe sh2 evaluation");
+    }
+    n += 1;
+    // SH L2 vs L1 frame twin (preview): quadrupole is a
+    // real frame delta, occupancy/transmittance exact
+    // unchanged, mean shift small (redistribution).
+    let mut l1_desc = welcome;
+    l1_desc.probe_mode = PROBE_MODE_SH;
+    let l1_frame = render_scene(&l1_desc)?;
+    let mut l2_max_delta = 0.0f32;
+    let mut lpx = 0usize;
+    while lpx < on.hdr.len() {
+        let d = (on.hdr[lpx] - l1_frame.hdr[lpx]).abs();
+        if d > l2_max_delta {
+            l2_max_delta = d;
+        }
+        lpx += 1;
+    }
+    let l2_mean_delta_g =
+        on.stats.mean_rgb[1] - l1_frame.stats.mean_rgb[1];
+    if !(l2_max_delta > 1.0e-6)
+        || !(l2_mean_delta_g.abs()
+            < 0.01 * l1_frame.stats.mean_rgb[1])
+        || on.stats.occupied != l1_frame.stats.occupied
+        || !near(
+            on.stats.mean_transmittance,
+            l1_frame.stats.mean_transmittance,
+            1.0e-6,
+        )
+    {
+        return Err("light probe sh2 twin delta/energy");
+    }
+    n += 1;
     // Negative probes: bad mode in render + params loud,
     // never silently constant-ambient.
     let mut bad = welcome;
     bad.probe_mode = 7.0;
+    let mut bad4 = welcome;
+    bad4.probe_mode = 4.0;
     if render_scene(&bad).is_ok()
         || bake_scene_probe(&bad).is_ok()
+        || render_scene(&bad4).is_ok()
         || gpu_params_frame(
             &bad,
             preview_frame(),
@@ -283,6 +434,32 @@ pub fn run() -> Result<usize, &'static str> {
         .is_ok()
     {
         return Err("light probe bad mode loud");
+    }
+    n += 1;
+    // Negative probes: share bound loud -- negative
+    // floor share and share-sum > 3/2 both break the
+    // lobe-mixture premise, never silently baked.
+    let base_bake = ProbeBake {
+        box_min: [-1.0, -1.0, -6.0],
+        box_max: [1.0, 1.0, -4.0],
+        floor_y: -1.0,
+        floor_dim: 1.0,
+        ambient: [0.1, 0.1, 0.1],
+        scene_base: [0.05, 0.05, 0.05],
+        scene_slope: [0.0, 0.0, 0.0],
+        cube_center: [0.0, 0.0, -5.0],
+        cube_half: 0.0,
+        cube_color: [0.0, 0.0, 0.0],
+    };
+    let mut neg_share = base_bake;
+    neg_share.floor_dim = -1.0;
+    let mut over_share = base_bake;
+    over_share.scene_base = [-0.4, -0.4, -0.4];
+    if bake_probes(&base_bake).is_err()
+        || bake_probes(&neg_share).is_ok()
+        || bake_probes(&over_share).is_ok()
+    {
+        return Err("light probe sh2 share bound loud");
     }
     n += 1;
     Ok(n)

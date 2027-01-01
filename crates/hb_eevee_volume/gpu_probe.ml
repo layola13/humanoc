@@ -491,21 +491,25 @@ let () =
        (cv "shadow_atlas_min_depth_l0")
        (cv "shadow_atlas_min_depth_l1") (cv "cpu_shadow_delta_r")
        (cv "cpu_shadow_delta_g") (cv "cpu_shadow_delta_b"));
-  (* Light-probe SH chain: welcome mode 2 with nonzero
-     L1 payload in the 1027-float params; car mode 0
-     with exactly-zero L1 (ambient 0 upstream). *)
-  check "welcome full probe sh params chain"
-    (fv "probe_mode" = 2. && fv "probe_sh_max_abs" > 0.
-     && fv "probe_param_floats" = 1027.)
-    (Printf.sprintf "mode %.0f sh_max_abs %.6f floats %.0f"
+  (* Light-probe SH chain: welcome mode 3 with nonzero
+     L1+L2 payload in the 2152-float params; car mode 0
+     with exactly-zero L1+L2 (ambient 0 upstream). *)
+  check "welcome full probe sh2 params chain"
+    (fv "probe_mode" = 3. && fv "probe_sh_max_abs" > 0.
+     && fv "probe_sh2_max_abs" > 0.
+     && fv "probe_param_floats" = 2152.)
+    (Printf.sprintf
+       "mode %.0f sh_max_abs %.6f sh2_max_abs %.6f floats %.0f"
        (fv "probe_mode") (fv "probe_sh_max_abs")
-       (fv "probe_param_floats"));
+       (fv "probe_sh2_max_abs") (fv "probe_param_floats"));
   check "car full probe off zero sh payload"
     (cv "probe_mode" = 0. && cv "probe_sh_max_abs" = 0.
-     && cv "probe_param_floats" = 1027.)
-    (Printf.sprintf "mode %.0f sh_max_abs %.6f floats %.0f"
+     && cv "probe_sh2_max_abs" = 0.
+     && cv "probe_param_floats" = 2152.)
+    (Printf.sprintf
+       "mode %.0f sh_max_abs %.6f sh2_max_abs %.6f floats %.0f"
        (cv "probe_mode") (cv "probe_sh_max_abs")
-       (cv "probe_param_floats"));
+       (cv "probe_sh2_max_abs") (cv "probe_param_floats"));
   (* Froxel-glow bloom: resolve scatter image feeds
      the bloom stage; GPU halo matches CPU halo,
      welcome halo broad, car halo local to beam core,

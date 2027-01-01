@@ -2,14 +2,18 @@
 // sample (light_probe.rt CPU mirror), split from
 // gpu_kernels.rt for the 1000-line cap. Baked DC RGB
 // rides params at PARAM_PROBE_VALUES, SH L1 vectors at
-// PARAM_PROBE_SH (5x3x5 probes); mode at
-// PARAM_PROBE_MODE selects 0 constant ambient
-// (params 29..32) / 1 scalar grid / 2 SH grid
-// DC + g * (A . view_dir) -- replacement, never
-// addition (no direct-light or bloom double count).
+// PARAM_PROBE_SH, SH L2 quadrupoles (5 traceless
+// components per probe/channel) at PARAM_PROBE_SH2
+// (5x3x5 probes); mode at PARAM_PROBE_MODE selects
+// 0 constant ambient (params 29..32) / 1 scalar grid /
+// 2 SH grid DC + g * (A . view_dir) / 3 SH L2 grid
+// + g^2 * (view_dir^T B view_dir) -- replacement,
+// never addition (no direct-light or bloom double
+// count).
 
 use crate::gpu_plan::{
-    PARAM_PROBE_MODE, PARAM_PROBE_SH, PARAM_PROBE_VALUES,
+    PARAM_PROBE_MODE, PARAM_PROBE_SH, PARAM_PROBE_SH2,
+    PARAM_PROBE_VALUES,
 };
 use crate::gpu_spirv::{ComputeModule, Id};
 use crate::light_probe::{PROBE_NX, PROBE_NY, PROBE_NZ};
@@ -18,7 +22,7 @@ type V3 = [Id; 3];
 
 /// Ambient term for scatter: SH/scalar probe sample
 /// when registered, else constant ambient. view_dir +
-/// g feed the SH L1 HG convolution (mode 2 only).
+/// g feed the SH HG convolution (L1 mode 2, +L2 mode 3).
 pub fn probe_ambient(
     m: &mut ComputeModule,
     pos: V3,
@@ -50,12 +54,18 @@ pub fn probe_ambient(
         frac[i] = m.fclamp(f_raw, zero, one);
         i += 1;
     }
-    // SH weight: g in mode 2, exactly 0 in scalar mode
-    // (mode 1 twin reproduces the scalar grid).
+    // SH weights: g in modes 2/3, g^2 in mode 3 only,
+    // exactly 0 in scalar mode (mode 1 twin reproduces
+    // the scalar grid, mode 2 the L1 grid).
     let mode = m.param(PARAM_PROBE_MODE as u32);
     let one_five = m.fconst(1.5);
     let is_sh = m.flt(one_five, mode);
     let sh_w = m.select_f(is_sh, g, zero);
+    let two_five = m.fconst(2.5);
+    let is_sh2 = m.flt(two_five, mode);
+    let g_sq = m.fmul(g, g);
+    let sh2_w = m.select_f(is_sh2, g_sq, zero);
+    let two = m.fconst(2.0);
     let mut acc = [zero; 3];
     let mut dz = 0u32;
     while dz < 2 {
@@ -104,6 +114,11 @@ pub fn probe_ambient(
                 let sh_base_u =
                     m.uconst(PARAM_PROBE_SH as u32);
                 let sh0 = m.iadd(cell9, sh_base_u);
+                let fifteen_u = m.uconst(15);
+                let cell15 = m.imul(cell, fifteen_u);
+                let sh2_base_u =
+                    m.uconst(PARAM_PROBE_SH2 as u32);
+                let sh2_0 = m.iadd(cell15, sh2_base_u);
                 let mut ch = 0u32;
                 while ch < 3 {
                     let ch_u = m.uconst(ch);
@@ -123,8 +138,48 @@ pub fn probe_ambient(
                         dot = m.fadd(dot, part);
                         axis += 1;
                     }
+                    // v^T B v from the L2 block (stored
+                    // Bxx/Byy/Bxy/Byz/Bxz, Bzz=-Bxx-Byy),
+                    // same form as CPU quad_form / GLSL
+                    // quad5.
+                    let five_u = m.uconst(5);
+                    let ch5 = m.imul(ch_u, five_u);
+                    let q_base = m.iadd(sh2_0, ch5);
+                    let mut bc = [zero; 5];
+                    let mut bk = 0u32;
+                    while bk < 5 {
+                        let bk_u = m.uconst(bk);
+                        let b_idx = m.iadd(q_base, bk_u);
+                        bc[bk as usize] =
+                            m.buf_load(0, b_idx);
+                        bk += 1;
+                    }
+                    let vx = view_dir[0];
+                    let vy = view_dir[1];
+                    let vz = view_dir[2];
+                    let vx2 = m.fmul(vx, vx);
+                    let vy2 = m.fmul(vy, vy);
+                    let vz2 = m.fmul(vz, vz);
+                    let t_xx = m.fmul(bc[0], vx2);
+                    let t_yy = m.fmul(bc[1], vy2);
+                    let bxx_byy = m.fadd(bc[0], bc[1]);
+                    let t_zz_raw = m.fmul(bxx_byy, vz2);
+                    let diag_a = m.fadd(t_xx, t_yy);
+                    let diag = m.fsub(diag_a, t_zz_raw);
+                    let vxy = m.fmul(vx, vy);
+                    let vyz = m.fmul(vy, vz);
+                    let vxz = m.fmul(vx, vz);
+                    let o_xy = m.fmul(bc[2], vxy);
+                    let o_yz = m.fmul(bc[3], vyz);
+                    let o_xz = m.fmul(bc[4], vxz);
+                    let off_a = m.fadd(o_xy, o_yz);
+                    let off = m.fadd(off_a, o_xz);
+                    let off2 = m.fmul(two, off);
+                    let quad = m.fadd(diag, off2);
                     let dir_term = m.fmul(sh_w, dot);
-                    let v = m.fadd(dc, dir_term);
+                    let quad_term = m.fmul(sh2_w, quad);
+                    let v_a = m.fadd(dc, dir_term);
+                    let v = m.fadd(v_a, quad_term);
                     let term = m.fmul(w, v);
                     acc[ch as usize] =
                         m.fadd(acc[ch as usize], term);

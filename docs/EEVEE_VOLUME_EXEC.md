@@ -636,3 +636,92 @@ render/bake/params 三处大声（负探针）。
 拒绝、temporal reprojection、bloom ring 非 mip
 pyramid、froxel 3D 纹理形态、真 GPU 帧率未验）。
 探针方向性一项残余本轮解除。
+
+## volume light-probe SH L2 方向性执行（线5，本轮）
+
+攻残余「SH 只到 L1（无 L2+）」：welcome froxel scatter
+的间接项从 SH L1 网格升级为 SH L2 网格，CPU/GPU/GLSL
+三面同式真执行；captured cubemap GI bake 仍残余（下）。
+
+**形态与推导（非拟合旋钮）**：入射辐亮度
+`L(u)=(DC + A·u + uᵀBu)/4π`，B 对称无迹四极
+（存 5 分量 Bxx/Byy/Bxy/Byz/Bxz，Bzz=−Bxx−Byy）。
+每个方向项（share s=term/raw、朝源单位方向 d）取
+lobe `K(μ)=3/4(1+μ)²`（μ=d·u、球面平均 1）权重
+2s/3 加各向同性余量 `1−Σ2s/3`。K 精确展开
+（二次多项式、无截断）`1+3/2μ+1/2P₂(μ)`，故混合
+逐项复现 DC 与 `A=DC·Σs·d`（L1 算术序不变、mode 2
+孪生数字不变），新增 `Q(u)=DC/3·Σs·P₂(d·u)`，即
+`B=DC/2·Σs(ddᵀ−I/3)`。底层混合 manifestly ≥0 故
+L(u)≥0；share 离开 [0, 3/2] 和界（余量变负）bake
+大声失败，不静默烘焙。scatter 消费 HG 精确卷积
+l=2 系数 g²：`DC + g·A·v + g²·vᵀBv`；g=0 恰标量
+网格、去 g² 项恰 L1，球面平均能量不变。**防双计
+不变**：探针仍替换常数 ambient、不含直射能量（直射
+仍 shadow atlas × HG 一条路），bloom 喂入仍
+integrated in-scatter 单独导出、glow-off 恰 0（bloom
+数字随 scatter 喂入微移，见下，非双计）。
+
+**接线**：probe_mode 新增 3=SH L2（welcome 注册 3；
+2=L1、1=标量留作孪生对照；synthetic/car 0 不变，car
+ambient 0 烘焙 DC+L1+L2 恰零）。params 1027→**2152**
+float（DC 127..352、L1 352..1027 不动，L2 块
+1027..2152，逐探针/通道 5 分量共 1125）；CPU
+`sample_probes_sh2`（g 越界/非有限 view 大声）、GLSL
+`quad5`+`probe_sample` 与手发 SPIR-V
+`gpu_light_probe` 三线性同权同索引镜像；scatter
+SPIR-V 8731→13395 words。未知 mode（含 4）
+render/bake/params 三处大声。
+
+验证（SwiftShader 软件 Vulkan，非真 GPU、不报帧率，
+854×480 全帧）：
+
+    ocaml -I tools crates/hb_eevee_volume/probe.ml
+    ocaml -I tools crates/hb_eevee_volume/gpu_probe.ml
+
+- selftest 179→**183**（+4：L2 quad 界+逐探针/通道
+  16×9 方向扫 L(u)≥0、求值恒等 g=0 标量/L2−L1 偶
+  函数 v 与 −v 同值/g 加倍差 ×4/坏 g·view 大声、
+  L2-vs-L1 帧孪生、share 界负探针负 share 与
+  share-sum>3/2 双大声）；probe + gpu_probe 全绿。
+- welcome quad 比 |B|_F/DC mean **0.075103** / max
+  **0.130613**（推导界 0.6124 内）；L2 payload
+  max|B| **0.046092**（L1 max|A| 0.137492 不变）；
+  中心点 DC_G 0.430712、L2 fwd(−z,g=0.3) 0.436128、
+  back(+z) 0.423958，均值偏 DC −0.000669 恰偶 g²
+  项（L1 fwd/back 0.436797/0.424627 均值=DC 不变）。
+- welcome full GPU=CPU 六位一致：occupied
+  1,240,344 diff 0、meanT 0.924560/0.924561、mean
+  RGB (0.247365,0.230941,0.204094) 双侧同（L1 时代
+  (0.247368,0.230944,0.204095)）、glow
+  32.7373/32.7374（L1 32.7336）；bloom 随 scatter
+  喂入更新：bright 45806、core 2523、halo mean_g
+  GPU=CPU=0.002300、max 0.091372/0.091369（diff
+  4.11e-6）、cover 40326/40321、byte_delta 0.7329；
+  sentinel 0。
+- 孪生量化（preview，L2 − L1）：max delta
+  **0.000012**、mean delta G **−0.000002**，
+  occupied/meanT 恰不变——g²=0.09 × quad 比 ~0.075
+  的真量级如实小，不注水。
+- 不回退：synthetic shaft 1.8289 / meanT 0.522993 /
+  occupied 76,411 逐位不变（mode 0）；car 全数字
+  逐位不变（beam 6.7378、mean RGB
+  (0.044052,0.018052,0.020886)、bloom bright
+  1232/cover 1371、L1+L2 payload 恰 0）；SSS
+  gather/LUT 不变；glow-off 恰 0。
+- 证据 build/eevee-volume-{welcome,car}-full-gpu.ppm
+  + .txt（含 probe_mode/probe_sh_max_abs/
+  probe_sh2_max_abs/probe_param_floats），只在
+  build/，不进 preview/台账；bob traced 唯一验收。
+  负探针：无 ICD → BLOCKED exit 3 不回退 CPU；
+  mode=4/7 render/bake/params 大声；share 界大声。
+  hb_cli 构建核查 ok（light_probe 纯模块不破主
+  构建、不链 libvulkan）。
+
+残余（大声登记，不假修）：SH 只到 L2（无 L3+），
+烘焙自解析代理非捕获 cubemap/真 GI（cubemap GI
+bake 仍未做，本轮攻的是 SH L2 一项）；其余同上
+（module execute GPU_BLOCKED、SSS object-id/depth
+拒绝、temporal reprojection、bloom ring 非 mip
+pyramid、froxel 3D 纹理形态、真 GPU 帧率未验）。
+探针 L2 方向性一项残余本轮解除。

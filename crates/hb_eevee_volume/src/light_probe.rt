@@ -21,7 +21,7 @@
 // ambient intensity 0) bakes an exactly-zero grid: no
 // indirect light is invented. Synthetic keeps mode OFF
 // (exec.rt oracle pinned, constant ambient); welcome
-// registers SH (its ambient is the exp2 fog colour).
+// registers SH L2 (its ambient is the exp2 fog colour).
 // Residual: probes bake from analytic proxies, not a
 // captured scene cubemap / true GI bake (loud, docs).
 //
@@ -41,10 +41,31 @@
 // scalar grid exactly and the sphere-average energy is
 // unchanged: directionality redistributes, never adds.
 // Mode 1 (scalar grid) stays as the twin/A-B surface.
+//
+// SH L2 (mode 3, welcome): L(u) gains the quadrupole
+// u^T B u / 4pi, B symmetric traceless (5 stored
+// components Bxx/Byy/Bxy/Byz/Bxz, Bzz = -Bxx-Byy).
+// Derivation, not a fitted knob: each directional term
+// with share s = term/raw toward unit d is the lobe
+// K(mu) = 3/4 (1+mu)^2 (mu = d.u, sphere-average 1)
+// taken with weight 2s/3, plus an isotropic remainder
+// 1 - sum(2s/3) >= 0 (bake loud-fails if shares leave
+// [0, 3/2] in sum). K expands exactly (degree-2
+// polynomial, no truncation) as 1 + 3/2 mu + 1/2 P2(mu),
+// so the mixture reproduces DC and A = DC * sum(s d)
+// bit-for-bit and adds Q(u) = DC/3 * sum(s P2(d.u)),
+// i.e. B = DC/2 * sum(s (d d^T - I/3)). The underlying
+// mixture is manifestly >= 0, hence so is L(u). HG
+// convolution scales l=2 by g^2 exactly (Legendre
+// coefficient g^l), so scatter consumes
+// DC + g * A.v + g^2 * v^T B v: g = 0 is the scalar
+// grid, mode 2 the L1 twin, sphere-average energy
+// unchanged. Mode 2 stays as the L1 A/B surface.
 
 pub const PROBE_MODE_OFF: f32 = 0.0;
 pub const PROBE_MODE_GRID: f32 = 1.0;
 pub const PROBE_MODE_SH: f32 = 2.0;
+pub const PROBE_MODE_SH_L2: f32 = 3.0;
 pub const PROBE_NX: usize = 5;
 pub const PROBE_NY: usize = 3;
 pub const PROBE_NZ: usize = 5;
@@ -53,15 +74,19 @@ pub const PROBE_COUNT: usize = PROBE_NX * PROBE_NY * PROBE_NZ;
 pub const PROBE_FLOATS: usize = PROBE_COUNT * 3;
 /// L1 floats: per probe, per channel, xyz vector.
 pub const PROBE_SH_FLOATS: usize = PROBE_COUNT * 9;
+/// L2 floats: per probe, per channel, 5 traceless
+/// quadrupole components Bxx/Byy/Bxy/Byz/Bxz.
+pub const PROBE_SH2_FLOATS: usize = PROBE_COUNT * 15;
 
 pub fn validate_probe_mode(mode: f32) -> Result<(), &'static str> {
     if mode == PROBE_MODE_OFF
         || mode == PROBE_MODE_GRID
         || mode == PROBE_MODE_SH
+        || mode == PROBE_MODE_SH_L2
     {
         Ok(())
     } else {
-        Err("volume light probe mode unknown (0 off / 1 grid / 2 sh)")
+        Err("volume light probe mode unknown (0 off / 1 grid / 2 sh / 3 sh2)")
     }
 }
 
@@ -89,6 +114,10 @@ pub struct ProbeGrid {
     /// SH L1 vectors A, index ((probe*3 + ch)*3 + axis),
     /// ambient units; |A| <= DC per probe/channel.
     pub sh_l1: Vec<f32>,
+    /// SH L2 quadrupoles B, index ((probe*3 + ch)*5 + k),
+    /// k = Bxx/Byy/Bxy/Byz/Bxz (Bzz = -Bxx-Byy, traceless
+    /// by construction), ambient units.
+    pub sh_l2: Vec<f32>,
     pub box_min: [f32; 3],
     pub box_max: [f32; 3],
     /// Factor (= value/ambient, or normalised raw factor
@@ -101,6 +130,11 @@ pub struct ProbeGrid {
     /// DC > 0 (0 for an exactly-zero bake).
     pub sh_mean_moment: f32,
     pub sh_max_moment: f32,
+    /// |B|_F / DC quadrupole ratio over probe/channels
+    /// with DC > 0 (0 for an exactly-zero bake); bounded
+    /// by sqrt(2/3)/2 * share-sum <= 0.6124 by derivation.
+    pub sh2_mean_quad: f32,
+    pub sh2_max_quad: f32,
 }
 
 fn clamp01(x: f32) -> f32 {
@@ -123,18 +157,29 @@ fn probe_pos(b: &ProbeBake, ix: usize, iy: usize, iz: usize) -> [f32; 3] {
 }
 
 /// Raw (pre-normalisation) spatial factor at one probe
-/// plus the SH L1 moment ratio per channel: each
-/// directional term contributes term/raw * direction
-/// toward its indirect source (floor bounce from below
-/// (0,-1,0); backdrop env from ahead/above
-/// (0,1/3,-sqrt(8)/3); body bounce toward the cube
-/// centre); the 0.52 base is isotropic. |moment| < 1
-/// by the triangle bound (clamped 0.95 as a guard), so
-/// baked L(u) = DC + A.u stays nonnegative.
+/// plus per channel: SH L1 moment ratio, SH L2
+/// quadrupole ratio B/DC (5 traceless components), and
+/// directional share (sum, min). Each directional term
+/// contributes share = term/raw toward its indirect
+/// source (floor bounce from below (0,-1,0); backdrop
+/// env from ahead/above (0,1/3,-sqrt(8)/3); body bounce
+/// toward the cube centre); the 0.52 base is isotropic.
+/// Moment = sum(share * d); quadrupole =
+/// 1/2 sum(share * (d d^T - I/3)) -- the exact SH
+/// expansion of the 3/4(1+mu)^2 lobe mixture in the
+/// header. |moment| < 1 by the triangle bound (clamped
+/// 0.95 as a guard, quadrupole scaled by the same
+/// factor), so baked L(u) stays nonnegative.
 fn raw_terms(
     b: &ProbeBake,
     p: [f32; 3],
-) -> ([f32; 3], [[f32; 3]; 3]) {
+) -> (
+    [f32; 3],
+    [[f32; 3]; 3],
+    [[f32; 5]; 3],
+    [f32; 3],
+    [f32; 3],
+) {
     let span_y = (b.box_max[1] - b.box_min[1]).max(1.0e-6);
     let grad = clamp01((p[1] - b.box_min[1]) / span_y);
     let bounce = (-(p[1] - b.floor_y).max(0.0) / 2.5).exp();
@@ -158,8 +203,17 @@ fn raw_terms(
         [0.0, 0.0, 0.0]
     };
     let floor_term = 0.55 * bounce * b.floor_dim;
+    // Directional terms (share numerator, unit direction
+    // toward source); cube term is isotropic when the
+    // probe sits at the cube centre (zero direction).
+    let cube_live = cube_dir[0] != 0.0
+        || cube_dir[1] != 0.0
+        || cube_dir[2] != 0.0;
     let mut f = [0.0f32; 3];
     let mut moment = [[0.0f32; 3]; 3];
+    let mut quad = [[0.0f32; 5]; 3];
+    let mut share_sum = [0.0f32; 3];
+    let mut share_min = [0.0f32; 3];
     let mut i = 0usize;
     while i < 3 {
         let env = b.scene_base[i] + b.scene_slope[i] * grad;
@@ -167,6 +221,23 @@ fn raw_terms(
         let env_term = (2.0 * env).max(0.0);
         f[i] = 0.52 + floor_term + cube_term + 2.0 * env;
         if f[i] > 0.0 {
+            let terms = [
+                (floor_term / f[i], [0.0f32, -1.0, 0.0]),
+                (
+                    env_term / f[i],
+                    [0.0f32, 1.0 / 3.0, -0.942809],
+                ),
+                (
+                    if cube_live {
+                        cube_term / f[i]
+                    } else {
+                        0.0
+                    },
+                    cube_dir,
+                ),
+            ];
+            // L1 moment in its original arithmetic order
+            // (mode-2 twin numbers unchanged by L2).
             let mut m = [
                 cube_term * cube_dir[0] / f[i],
                 (-floor_term + env_term / 3.0
@@ -176,18 +247,42 @@ fn raw_terms(
                     + cube_term * cube_dir[2])
                     / f[i],
             ];
+            let mut q = [0.0f32; 5];
+            let mut t = 0usize;
+            while t < 3 {
+                let (s, d) = terms[t];
+                share_sum[i] += s;
+                if s < share_min[i] {
+                    share_min[i] = s;
+                }
+                // B/DC += s/2 (d d^T - I/3), stored
+                // Bxx/Byy/Bxy/Byz/Bxz.
+                let h = 0.5 * s;
+                q[0] += h * (d[0] * d[0] - 1.0 / 3.0);
+                q[1] += h * (d[1] * d[1] - 1.0 / 3.0);
+                q[2] += h * d[0] * d[1];
+                q[3] += h * d[1] * d[2];
+                q[4] += h * d[0] * d[2];
+                t += 1;
+            }
             let len = (m[0] * m[0] + m[1] * m[1]
                 + m[2] * m[2])
                 .sqrt();
             if len > 0.95 {
                 let s = 0.95 / len;
                 m = [m[0] * s, m[1] * s, m[2] * s];
+                let mut k = 0usize;
+                while k < 5 {
+                    q[k] *= s;
+                    k += 1;
+                }
             }
             moment[i] = m;
+            quad[i] = q;
         }
         i += 1;
     }
-    (f, moment)
+    (f, moment, quad, share_sum, share_min)
 }
 
 pub fn bake_probes(b: &ProbeBake) -> Result<ProbeGrid, &'static str> {
@@ -203,6 +298,7 @@ pub fn bake_probes(b: &ProbeBake) -> Result<ProbeGrid, &'static str> {
     }
     let mut raw: Vec<f32> = Vec::new();
     let mut moments: Vec<f32> = Vec::new();
+    let mut quads: Vec<f32> = Vec::new();
     let mut mean = [0.0f32; 3];
     let mut iz = 0usize;
     while iz < PROBE_NZ {
@@ -210,16 +306,33 @@ pub fn bake_probes(b: &ProbeBake) -> Result<ProbeGrid, &'static str> {
         while iy < PROBE_NY {
             let mut ix = 0usize;
             while ix < PROBE_NX {
-                let (f, moment) =
+                let (f, moment, quad, share_sum, share_min) =
                     raw_terms(b, probe_pos(b, ix, iy, iz));
                 let mut c = 0usize;
                 while c < 3 {
+                    // Lobe-mixture premise (header): shares
+                    // in [0, 3/2] sum, else the isotropic
+                    // remainder goes negative and L(u) >= 0
+                    // is no longer guaranteed -- loud.
+                    if share_min[c] < 0.0
+                        || share_sum[c] > 1.5
+                        || !share_sum[c].is_finite()
+                    {
+                        return Err(
+                            "volume light probe sh2 share bound",
+                        );
+                    }
                     raw.push(f[c]);
                     mean[c] += f[c];
                     let mut axis = 0usize;
                     while axis < 3 {
                         moments.push(moment[c][axis]);
                         axis += 1;
+                    }
+                    let mut qk = 0usize;
+                    while qk < 5 {
+                        quads.push(quad[c][qk]);
+                        qk += 1;
                     }
                     c += 1;
                 }
@@ -239,11 +352,14 @@ pub fn bake_probes(b: &ProbeBake) -> Result<ProbeGrid, &'static str> {
     }
     let mut values: Vec<f32> = Vec::new();
     let mut sh_l1: Vec<f32> = Vec::new();
+    let mut sh_l2: Vec<f32> = Vec::new();
     let mut min_factor = 1.0e30f32;
     let mut max_factor = 0.0f32;
     let mut sum_factor = 0.0f32;
     let mut sum_moment = 0.0f32;
     let mut max_moment = 0.0f32;
+    let mut sum_quad = 0.0f32;
+    let mut max_quad = 0.0f32;
     let mut moment_n = 0usize;
     let mut k = 0usize;
     while k < PROBE_COUNT {
@@ -262,11 +378,35 @@ pub fn bake_probes(b: &ProbeBake) -> Result<ProbeGrid, &'static str> {
                 len_sq += m * m;
                 axis += 1;
             }
+            // B = DC * quad ratio: zero ambient (car)
+            // bakes exactly-zero L2 too. |B|_F/DC from the
+            // stored 5 (Bzz = -Bxx-Byy, off-diagonals
+            // counted twice in the Frobenius norm).
+            let mut qfro_sq = 0.0f32;
+            let qb = (k * 3 + ch) * 5;
+            let bzz = -quads[qb] - quads[qb + 1];
+            qfro_sq += quads[qb] * quads[qb]
+                + quads[qb + 1] * quads[qb + 1]
+                + bzz * bzz
+                + 2.0
+                    * (quads[qb + 2] * quads[qb + 2]
+                        + quads[qb + 3] * quads[qb + 3]
+                        + quads[qb + 4] * quads[qb + 4]);
+            let mut qk = 0usize;
+            while qk < 5 {
+                sh_l2.push(dc * quads[qb + qk]);
+                qk += 1;
+            }
             if dc > 0.0 {
                 let ratio = len_sq.sqrt();
                 sum_moment += ratio;
                 if ratio > max_moment {
                     max_moment = ratio;
+                }
+                let qratio = qfro_sq.sqrt();
+                sum_quad += qratio;
+                if qratio > max_quad {
+                    max_quad = qratio;
                 }
                 moment_n += 1;
             }
@@ -284,6 +424,7 @@ pub fn bake_probes(b: &ProbeBake) -> Result<ProbeGrid, &'static str> {
     Ok(ProbeGrid {
         values,
         sh_l1,
+        sh_l2,
         box_min: b.box_min,
         box_max: b.box_max,
         min_factor,
@@ -295,6 +436,12 @@ pub fn bake_probes(b: &ProbeBake) -> Result<ProbeGrid, &'static str> {
             0.0
         },
         sh_max_moment: max_moment,
+        sh2_mean_quad: if moment_n > 0 {
+            sum_quad / moment_n as f32
+        } else {
+            0.0
+        },
+        sh2_max_quad: max_quad,
     })
 }
 
@@ -408,6 +555,86 @@ pub fn sample_probes_sh(
                     out[ch] += w
                         * (grid.values[probe * 3 + ch]
                             + g * dot);
+                    ch += 1;
+                }
+                dx += 1;
+            }
+            dy += 1;
+        }
+        dz += 1;
+    }
+    Ok(out)
+}
+
+/// Quadrupole form v^T B v from the stored 5 traceless
+/// components (Bzz = -Bxx-Byy). Shared shape with the
+/// GLSL quad5 helper + gpu_light_probe SPIR-V.
+fn quad_form(b: [f32; 5], v: [f32; 3]) -> f32 {
+    b[0] * v[0] * v[0]
+        + b[1] * v[1] * v[1]
+        - (b[0] + b[1]) * v[2] * v[2]
+        + 2.0
+            * (b[2] * v[0] * v[1]
+                + b[3] * v[1] * v[2]
+                + b[4] * v[0] * v[2])
+}
+
+/// Directional SH L2 sample: DC + g * (A . view_dir)
+/// + g^2 * (view_dir^T B view_dir) per channel, all
+/// trilinear (header derivation: exact HG-convolved
+/// indirect term through l=2, ambient units). Loud
+/// error on g outside [-1, 1] or non-finite view_dir;
+/// g = 0 is exactly sample_probes and dropping the
+/// g^2 term is exactly sample_probes_sh. Mirror:
+/// gpu_light_probe SPIR-V + gpu_plan GLSL probe_sample.
+pub fn sample_probes_sh2(
+    grid: &ProbeGrid,
+    p: [f32; 3],
+    view_dir: [f32; 3],
+    g: f32,
+) -> Result<[f32; 3], &'static str> {
+    if !(g >= -1.0 && g <= 1.0)
+        || !view_dir[0].is_finite()
+        || !view_dir[1].is_finite()
+        || !view_dir[2].is_finite()
+    {
+        return Err("volume light probe sh2 g/view invalid");
+    }
+    let (base, frac) = trilinear_cell(grid, p);
+    let mut out = [0.0f32; 3];
+    let mut dz = 0usize;
+    while dz < 2 {
+        let mut dy = 0usize;
+        while dy < 2 {
+            let mut dx = 0usize;
+            while dx < 2 {
+                let w = corner_weight(frac, [dx, dy, dz]);
+                let probe = corner_probe(base, [dx, dy, dz]);
+                let mut ch = 0usize;
+                while ch < 3 {
+                    let mut dot = 0.0f32;
+                    let mut axis = 0usize;
+                    while axis < 3 {
+                        dot += grid.sh_l1
+                            [(probe * 3 + ch) * 3 + axis]
+                            * view_dir[axis];
+                        axis += 1;
+                    }
+                    let qb = (probe * 3 + ch) * 5;
+                    let quad = quad_form(
+                        [
+                            grid.sh_l2[qb],
+                            grid.sh_l2[qb + 1],
+                            grid.sh_l2[qb + 2],
+                            grid.sh_l2[qb + 3],
+                            grid.sh_l2[qb + 4],
+                        ],
+                        view_dir,
+                    );
+                    out[ch] += w
+                        * (grid.values[probe * 3 + ch]
+                            + g * dot
+                            + g * g * quad);
                     ch += 1;
                 }
                 dx += 1;

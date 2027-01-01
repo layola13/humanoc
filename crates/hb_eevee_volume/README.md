@@ -21,16 +21,20 @@ SSS channel weight registered), `shadow_map`
 (per-light 128x128 depth shadow atlas, true outer-cone frustum, cube/body box + floor
 occluders, 3x3 PCF sampled in froxel scatter for
 welcome/car; synthetic keeps analytic sphere),
-`light_probe` (5x3x5 baked SH L1 irradiance grid
-sampled trilinearly in froxel scatter, welcome mode 2;
-DC replaces the constant ambient term mean-normalised
--- same total energy, spatial floor-bounce/backdrop/
-body-colour distribution -- and the L1 vector enters
-through the exact HG phase convolution
-DC + g*(A.view_dir), |A| <= DC so radiance stays
-nonnegative, g = 0 reproduces the scalar grid;
-no direct-light or bloom double count; car ambient 0
-bakes exact-zero DC+L1, synthetic constant),
+`light_probe` (5x3x5 baked SH L2 irradiance grid
+sampled trilinearly in froxel scatter, welcome mode 3,
+mode 2 = L1 twin; DC replaces the constant ambient
+term mean-normalised -- same total energy, spatial
+floor-bounce/backdrop/body-colour distribution -- and
+the L1 vector + L2 traceless quadrupole enter through
+the exact HG phase convolution DC + g*(A.view_dir)
++ g^2*(view_dir^T B view_dir); B derived from the
+3/4(1+mu)^2 lobe mixture of the same directional
+terms, so DC/L1 are preserved and radiance stays
+nonnegative (share bound loud-fails), g = 0
+reproduces the scalar grid; no direct-light or bloom
+double count; car ambient 0 bakes exact-zero
+DC+L1+L2, synthetic constant),
 `bloom`
 (froxel-glow bloom feed: resolve exports the integrated
 in-scatter image alone, soft-threshold bright pass at
@@ -42,9 +46,9 @@ soft rolloff cap 0.012 on the core excess converging
 the linear-core overshoot, ring intensity partly
 restored 2.2 -> 2.35 so coverage/mean recover),
 composited over HDR before tonemap; welcome bright
-45823 core 2524 halo coverage 40341px mean_g 0.002301
-max 0.091374 (legacy linear 0.113668, pre-core
-0.066007) byte_delta 0.734, car bright 1232 core 240
+45806 core 2523 halo coverage 40326px mean_g 0.002300
+max 0.091372 (legacy linear 0.113668, pre-core
+0.066007) byte_delta 0.733, car bright 1232 core 240
 coverage 1371px mean_g 0.000098 max 0.094702 (legacy
 0.153921, pre-core 0.063918) byte_delta 0.078;
 factorial legacy/lincut/rollonly/core-off/glow-off
@@ -56,9 +60,9 @@ diffusion kernel + disk gather + formula-generated
 channel consumed in composite resolve), and the GPU
 compute face: `gpu_plan` (own GLSL for occupancy /
 scatter / integrate / resolve / sss_gather / bloom +
-stage and buffer plan, params 1027 floats with bloom
+stage and buffer plan, params 2152 floats with bloom
 chain at 118..125 + light-probe DC 127..352 + SH L1
-352..1027), `gpu_spirv` (own SPIR-V 1.0 compute
+352..1027 + SH L2 1027..2152), `gpu_spirv` (own SPIR-V 1.0 compute
 emitter; hb_pc_spirv's GLSL frontend loud-blocks
 compute/SSBO), `gpu_kernels` (five kernel bodies) +
 `gpu_bloom` (bloom halo gather + centre core kernel,
@@ -90,8 +94,8 @@ bloom belongs to the post chain, not double-counted
 here); `VolumeModule::execute`
 still errors (`GPU_BLOCKED`) — GPU execution lives in
 the standalone gpu_main binary, not yet wired back
-into the semantic module; light-probe SH L1 grid now
-executed in scatter (welcome; L1 only, no L2+; baked
+into the semantic module; light-probe SH L2 grid now
+executed in scatter (welcome; L2 only, no L3+; baked
 from analytic proxies, not a captured cubemap/true
 GI bake; shadow
 atlas likewise analytic occluder proxies, not true

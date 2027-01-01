@@ -388,14 +388,17 @@ let () =
   in
   convergence "welcome_full" 0.066007;
   convergence "car_full" 0.063918;
-  (* Light-probe SH grid replaces constant ambient
-     (welcome mode 2): mean factor 1 = energy preserved,
+  (* Light-probe SH L2 grid replaces constant ambient
+     (welcome mode 3): mean factor 1 = energy preserved,
      no double count; L1 moment real but bounded <= 0.95
-     (nonnegative radiance); fwd/back antisymmetrise
-     around DC; SH-vs-scalar twin delta measurable but
-     mean shift tiny vs frame mean. *)
-  check "welcome light probe sh energy + twin"
-    (value "welcome_probe_mode" = 2.
+     and L2 quadrupole ratio within the derived 0.6124
+     bound (nonnegative radiance); L1 fwd/back
+     antisymmetrise around DC while L2 fwd/back mean is
+     offset from DC by the even g^2 term; L2-vs-L1 and
+     SH-vs-scalar twin deltas measurable but mean shift
+     tiny vs frame mean. *)
+  check "welcome light probe sh2 energy + twin"
+    (value "welcome_probe_mode" = 3.
      && near (value "welcome_probe_mean_factor") 1. 1e-5
      && value "welcome_probe_min_factor" < 0.95
      && value "welcome_probe_max_factor" > 1.05
@@ -409,6 +412,18 @@ let () =
           (value "welcome_probe_sh_fwd_g"
            +. value "welcome_probe_sh_back_g")
           (2. *. value "welcome_probe_sh_dc_g") 2e-6
+     && value "welcome_probe_sh2_mean_quad" > 0.01
+     && value "welcome_probe_sh2_max_quad"
+        > value "welcome_probe_sh2_mean_quad"
+     && value "welcome_probe_sh2_max_quad" <= 0.6124
+     && abs_float
+          (value "welcome_probe_sh2_fwd_g"
+           +. value "welcome_probe_sh2_back_g"
+           -. 2. *. value "welcome_probe_sh_dc_g")
+        > 1e-4
+     && value "welcome_probe_sh2_twin_max_delta" > 1e-6
+     && abs_float (value "welcome_probe_sh2_twin_mean_delta_g")
+        < 0.01 *. value "welcome_mean_g"
      && value "welcome_probe_twin_max_delta" > 1e-4
      && abs_float (value "welcome_probe_twin_mean_delta_g")
         < 0.01 *. value "welcome_mean_g"
@@ -417,17 +432,23 @@ let () =
         < 0.01 *. value "welcome_mean_g")
     (Printf.sprintf
        "factor min %.6f max %.6f mean %.6f moment %.6f/%.6f \
-        dc/fwd/back g %.6f/%.6f/%.6f twin max %.6f \
-        sh twin max %.6f mean_delta_g %.6f"
+        quad %.6f/%.6f dc/fwd/back g %.6f/%.6f/%.6f \
+        sh2 fwd/back %.6f/%.6f twin max %.6f \
+        sh2 twin max %.6f sh twin max %.6f mean_delta_g %.6f"
        (value "welcome_probe_min_factor")
        (value "welcome_probe_max_factor")
        (value "welcome_probe_mean_factor")
        (value "welcome_probe_sh_mean_moment")
        (value "welcome_probe_sh_max_moment")
+       (value "welcome_probe_sh2_mean_quad")
+       (value "welcome_probe_sh2_max_quad")
        (value "welcome_probe_sh_dc_g")
        (value "welcome_probe_sh_fwd_g")
        (value "welcome_probe_sh_back_g")
+       (value "welcome_probe_sh2_fwd_g")
+       (value "welcome_probe_sh2_back_g")
        (value "welcome_probe_twin_max_delta")
+       (value "welcome_probe_sh2_twin_max_delta")
        (value "welcome_probe_sh_twin_max_delta")
        (value "welcome_probe_sh_twin_mean_delta_g"));
   (* House rules inside the new crate *)
