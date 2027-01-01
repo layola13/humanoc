@@ -7,11 +7,13 @@ GTAO 式 AO 求值；再其上 GPU 真执行（下节）：自有 GLSL
 经 hb_pc_spirv lowering、hb_gpu Vulkan fragment draw
 （SwiftShader），readback 与 CPU 执行器逐像素对拍；
 其上场景接线：bob traced welcome 真帧 + 解析重建场景
-深度/法线过 GTAO→DOF→TAA 全链（下节）。chain 集成
-GPU pass（上游形态）仍全部 loud BLOCKED
-（`chain::BLOCKED_REGISTRY` 8 项，理由已注明 standalone
-GPU 面）；CPU/GPU 执行图不进 preview/台账，bob traced
-唯一验收。
+深度/法线过 GTAO→DOF→TAA 全链（下节）；再其上合成
+全帧后期段：五段 GTAO→composite→DOF→TAA→film 串成
+单一 post chain 入口消费合成帧 color+depth（末节）。
+chain 集成 GPU pass（上游形态：渲染器缓冲/hiz/tile/
+overscan/cryptomatte）仍全部 loud BLOCKED
+（`chain::BLOCKED_REGISTRY` 8 项，理由已注明全帧链面）；
+CPU/GPU 执行图不进 preview/台账，bob traced 唯一验收。
 
 ## 模块（crates/hb_eevee_post/src/）
 
@@ -96,13 +98,14 @@ hb_gpu::sys）：
 
 | 文件 | 内容 |
 |---|---|
-| `gpu_shaders.rt` | 自有 GLSL（GPL 一行不抄）：全屏 vertex + DOF/TAA/AO fragment，texelFetch 精确取样，uniform 三 vec4；hb_pc_spirv lowering，子集外 loud |
+| `gpu_shaders.rt` | 自有 GLSL（GPL 一行不抄）：全屏 vertex + DOF/TAA/AO/AO-composite/film fragment，texelFetch 精确取样，uniform 三 vec4；hb_pc_spirv lowering，子集外 loud |
 | `gpu_pass.rt` | 通用 pass runner：上传 sampled image、descriptor/pipeline、RGBA16F attachment draw、readback、输出图可作下 pass 输入（TAA ping-pong GPU 常驻）；half 编解码 |
 | `gpu_scene.rt` | 合成场景 + CPU/GPU 对拍指标（MAE/max/梯度能量）+ 断言收集 |
-| `gpu_run.rt` | 三 pass 编排与断言、证据 PPM/report |
+| `gpu_run.rt` | 合成 pass 编排（DOF/TAA/AO/film 对拍）与断言、证据 PPM/report |
 | `frame_png.rt` | 自有 DEFLATE inflate + PNG unfilter（8bit 灰/RGB/RGBA、非隔行，其余 loud），sRGB→linear |
 | `welcome_scene.rt` | welcome 场景解析重建：相机/圆角立方 SDF/地板/softbox OBB raycast → depth/CoC/view pos+normal/class 掩膜 |
-| `gpu_welcome.rt` | welcome 链编排 GTAO→AO composite→DOF→TAA jitter 累积 + 对 traced 量化与断言 |
+| `gpu_chain.rt` | 合成全帧 post chain 单入口：color+depth（+pos/normal）→ GTAO→composite→DOF（CoC 从 depth 派生）→TAA→film 累积/resolve，来源 loud 守卫 |
+| `gpu_welcome.rt` | welcome 场景接线：解析缓冲对齐 + 分段区域指标 + 对 traced 量化（基线对照）与断言，chain 机制在 gpu_chain |
 | `gpu_main.rt` + `gpu.ml` | 独立二进制 root + OCaml 驱动（imports/image/link 链、std .rti、ICD pin SwiftShader、exit 3 = BLOCKED） |
 
 入口：`ocaml -I tools crates/hb_eevee_post/gpu.ml [out_dir]
@@ -204,27 +207,97 @@ depth,coc,diff-x4}.ppm，不进 preview/台账。负向探针：
 welcome PNG 缺失 loud exit1、320×180 错尺寸 loud
 exit1（854×480 规格守卫）。
 
+## 合成全帧后期段 post chain（2027-01-01，五段串联）
+
+单一入口 `gpu_chain::run_post_chain` 消费合成帧
+color + depth（+ view position/normal 供 GTAO），
+854×480 全程 GPU 常驻串联五段：GTAO → AO composite
+→ DOF（CoC 由 chain 内从 depth 派生，不再吃预计算
+CoC）→ TAA 8 帧 jitter 历史累积 → film 加权累积 +
+resolve（新 fragment，SPIR-V 732w）。welcome 接线
+（gpu_welcome）只剩场景知识：解析缓冲对齐（IoU）、
+分段区域指标、对 traced 量化；chain 机制与场景解耦，
+真渲染器帧到位时只换输入来源、chain 不变。
+
+film 语义明说：上游 film 累积与 TAA 历史整流是同一
+film 系统的两种模式、不是两次串联累积；本链按
+GTAO/composite/DOF/TAA/film 段序串联，film 累积
+TAA 输出流（样本0=首 jitter 帧、样本k=TAA 第 k 帧
+状态），权重 = `film::film_filter_weight`（filter
+radius 1.5 = FilmParams 默认，jitter 偏移处求值，
+权重和 4.6415），resolve = 归一化 × exposure
+（2^exposure，welcome exposure=0 恒等）+ mist 值
+pass 入 alpha（`film::mist_factor` 语义，mist 不混入
+rgb；mist_start=2.5/distance=10 为探针参数，welcome
+场景未声明 mist）。双重累积的早期样本偏置量化登记
+（下），不隐藏。合成面新增 film 对拍（96×54，8 样本
++0.5EV + 定深 mist）：GPU-vs-CPU MAE 0.000265、
+max 0.002025、mist 0.2500=期望、收敛 0.0735→0.0257。
+
+来源 loud 守卫进代码：`PostChainParams.depth_source/
+jitter_source` 声明 `RendererGBuffer`/`RendererSamples`
+时 `validate_post_chain` 直接 BLOCKED 报错（负向探针
+2 项进 checks），不静默降级模拟；现用
+`AnalyticReconstruction`（解析深度）+
+`ResampleSimulated`（双线性重采样 jitter）如实命名。
+
+实测（SwiftShader，46/46 checks、48 draws，chain 本身
+19 draws = GTAO1+composite1+DOF1+TAA7+film 累积8+
+resolve1；CPU selftest 144 不变）：
+
+```
+post-chain: gtao mean=0.9915 min=0.7661 scatter_sources=0 jitter_mae_vs_dof=0.005627 shimmer=0.007977 taa_mae_vs_dof=0.001768 film_weight_sum=4.6406 (expected 4.6415) mist_mean=0.4347 mist_range=[0,1] draws=19
+welcome-post: chain coc-from-depth mae=0.000000000
+welcome-post: taa-stage vs bob-traced mae=0.004540 psnr_lum=33.48dB (baseline mae=0.004540 psnr=33.48dB, delta mae -0.000000)
+welcome-post: film-final vs bob-traced mae=0.004681 psnr_lum=33.80dB mean_lum ratio=0.9928 grad ratio=0.3951 film_vs_taa_mae=0.001859 mist mean=0.4347 cube=0.0828 bg+softbox=0.9267
+film 8f gpu-vs-cpu mae=0.000265 max=0.002025 weight_sum=4.6415 mae-vs-clean first=0.073453 gpu=0.025690 mist mean=0.2500 expected=0.2500
+```
+
+判读：chain 重构精确——TAA 段 MAE/PSNR 与上轮基线
+0.004540/33.48dB 逐位复现（delta -0.000000，断言
+|delta|<0.0005），GTAO/composite/DOF 区域数与上轮
+全同（接触环 0.9646 vs 开阔 0.9988、DOF 内缩
+0.000624 等）。film 终帧 vs traced MAE 0.004681
+（基线 +0.000141，早期样本偏置的代价）但 PSNR
+33.80dB（+0.32dB，大误差/噪声被加权平均压低）、
+梯度比 0.3951（TAA 段 0.3538，过平滑减轻）、均值
+亮度比 0.9928——MAE 与 PSNR 方向相反，如实并报，
+不挑好看的。mist 值 pass 深度有序（立方 0.0828 vs
+bg+softbox 0.9267，均值 0.4347）。目检终帧：立方锐、
+softbox/背景虚、接触暗角可辨；mist 图立方暗、背景
+白、地板渐变、softbox 灰，深度序成立。证据 PPM
+新增 welcome-post-{taa,mist}.ppm 与 film 合成三图，
+仍只进 build/。负向探针：welcome PNG 缺失 loud
+exit1（复验）、renderer 来源声明 BLOCKED（上）。
+
 ## Blocked（未假装完成）
 
-- chain 集成 GPU pass 全部：DOF gather/scatter/resolve 与
-  bokeh LUT、film accumulate/copy、TAA 历史整流、AO hiz
-  地平线扫描、motion blur、velocity prepass、cryptomatte
-  （registry 8 项；standalone fragment 面不等于 chain 接线）。
+- chain 集成 GPU pass（上游形态）全部：DOF tile/
+  half-res/resolve 与 bokeh LUT、film overscan/
+  scaling/copy、TAA 上游 film 历史整流、AO hiz
+  地平线扫描、motion blur、velocity prepass、
+  cryptomatte（registry 8 项；全帧 post chain 面
+  gpu_chain 不等于上游集成接线）。
 - compute 路径：hb_pc_spirv compute-stage lowering loud
   BLOCKED、hb_gpu::sys 无 vkCreateComputePipelines/
   vkCmdDispatch extern——本面 fragment，不绕。
 - DOF：上游 tile dilate/flatten、half-res gather、hole fill、
   slight-focus 与 jitter 累积、polygon blades（GPU）未做；
   本面全分辨率单 pass gather+scatter 圆盘。
-- TAA：上游 film 像素滤波权重、overscan/scaling、panoramic
-  历史未接；本面为邻域盒 clamp + EMA 的执行参考。
+- TAA/film：film 像素滤波权重已接（gpu_chain 累积段），
+  但上游 overscan/scaling/panoramic 历史、cryptomatte、
+  sample table GPU 权重（本面权重 CPU 表 + uniform）未接；
+  TAA 本面为邻域盒 clamp + EMA 的执行参考，film+TAA
+  串联双累积非上游单 film 双模式（见上节明说）。
 - AO：上游 bitmask 地平线 + 法线弧积分、fast-GI 辐照度、
   thickness 启发式未做；本面 cos 可见度近似。
 - 渲染器 GBuffer 接线仍 BLOCKED：bob/eevee 无
   depth/normal/motion/jitter 缓冲出口，welcome 链的
-  depth/normal 为解析重建（IoU/recall 量化对齐）、TAA
-  jitter 为重采样模拟；真 GBuffer 到位后替换
-  welcome_scene 输入面，链本身不变。眼睛/腮红/logo
+  depth/normal 为解析重建（IoU/recall 量化对齐）、TAA/
+  film jitter 为重采样模拟；来源声明 renderer 时
+  chain validate loud BLOCKED（代码守卫+负向探针），
+  真 GBuffer 到位后替换 welcome_scene 输入面并翻
+  来源枚举，链本身不变。眼睛/腮红/logo
   贴花深度忽略（立方表面近似）、立方 turn clip 预览
   时刻姿态未记录（恒等姿态 + IoU 守卫）、HDR scatter
   在 LDR traced 帧源=0 关断。真 GPU 帧率未验

@@ -35,9 +35,14 @@ use crate::gpu_scene::{
     mae_max_rgb, mae_max_scalar, mean_luminance_gpu, rgba_of,
     taa_clean, taa_noisy_frame, Checks,
 };
+use crate::gpu_chain::{
+    film_resolve_cpu, film_sample_weights, PostChainParams,
+    PostChainWords,
+};
 use crate::gpu_shaders::{
     lower_post_shader, AO_COMPOSITE_FRAGMENT_GLSL,
-    AO_FRAGMENT_GLSL, DOF_FRAGMENT_GLSL, TAA_FRAGMENT_GLSL,
+    AO_FRAGMENT_GLSL, DOF_FRAGMENT_GLSL,
+    FILM_FRAGMENT_GLSL, TAA_FRAGMENT_GLSL,
 };
 use crate::gpu_welcome::run_welcome;
 use crate::image::{mean_abs_error, Image};
@@ -84,21 +89,29 @@ pub fn run_gpu_post(
     let ao_words = lower(AO_FRAGMENT_GLSL, "ao fragment")?;
     let composite_words = lower(
         AO_COMPOSITE_FRAGMENT_GLSL, "ao composite fragment")?;
+    let film_words = lower(
+        FILM_FRAGMENT_GLSL, "film fragment")?;
     let mut report = String::new();
     report.push_str(&format!(
         "eevee-post-gpu: spirv words dof={} taa={} ao={} \
-         ao_composite={}\n",
+         ao_composite={} film={}\n",
         dof_words.len(), taa_words.len(), ao_words.len(),
-        composite_words.len()
+        composite_words.len(), film_words.len()
     ));
     let mut gpu = PostGpu::bring_up()?;
     report.push_str(&format!(
         "eevee-post-gpu: device {} type={} api={:#x}\n",
         gpu.dev.name, gpu.dev.device_type, gpu.dev.api_version
     ));
+    let words = PostChainWords {
+        dof: dof_words,
+        taa: taa_words,
+        ao: ao_words,
+        composite: composite_words,
+        film: film_words,
+    };
     let result = run_all(
-        &mut gpu, &dof_words, &taa_words, &ao_words,
-        &composite_words, welcome_png,
+        &mut gpu, &words, welcome_png,
         out_dir, &mut checks, &mut report);
     let draws = gpu.draws;
     gpu.teardown();
@@ -120,10 +133,7 @@ pub fn run_gpu_post(
 
 fn run_all(
     gpu: &mut PostGpu,
-    dof_words: &[u32],
-    taa_words: &[u32],
-    ao_words: &[u32],
-    composite_words: &[u32],
+    words: &PostChainWords,
     welcome_png: &str,
     out_dir: &str,
     checks: &mut Checks,
@@ -136,14 +146,171 @@ fn run_all(
                 "hb_eevee_post gpu: cannot create {}", out_dir)));
         }
     }
-    run_dof(gpu, dof_words, out_dir, checks, report)?;
-    run_taa(gpu, taa_words, out_dir, checks, report)?;
-    run_ao(gpu, ao_words, out_dir, checks, report)?;
+    run_dof(gpu, &words.dof[..], out_dir, checks, report)?;
+    run_taa(gpu, &words.taa[..], out_dir, checks, report)?;
+    run_ao(gpu, &words.ao[..], out_dir, checks, report)?;
+    run_film(gpu, &words.film[..], out_dir, checks, report)?;
     // Scene wiring: traced welcome frame + reconstructed
-    // depth through GTAO -> composite -> DOF -> TAA.
+    // depth through the full post chain GTAO ->
+    // composite -> DOF -> TAA -> film (gpu_chain).
     run_welcome(
-        gpu, dof_words, taa_words, ao_words, composite_words,
-        welcome_png, out_dir, checks, report)?;
+        gpu, words, welcome_png, out_dir, checks, report)?;
+    Ok(())
+}
+
+/// Synthetic film check: 8 noisy samples accumulated
+/// with pixel-filter weights + resolve (exposure
+/// +0.5EV, mist at constant depth) vs CPU reference.
+fn run_film(
+    gpu: &mut PostGpu,
+    words: &[u32],
+    out_dir: &str,
+    checks: &mut Checks,
+    report: &mut String,
+) -> Result<(), GpuOutcome> {
+    let (w, h) = (96u32, 54u32);
+    let clean = post(taa_clean(w, h))?;
+    let params = PostChainParams::welcome();
+    let weights = film_sample_weights(params);
+    let exposure = 0.5f64;
+    let mut samples: Vec<Image> = Vec::new();
+    let mut t = 0u32;
+    while t < params.samples {
+        samples.push(taa_noisy_frame(&clean, t, 0.15));
+        t += 1;
+    }
+    let cpu = post(film_resolve_cpu(
+        &samples[..], &weights[..], exposure))?;
+    let first_mae = post(mean_abs_error(&samples[0], &clean))?;
+    // GPU accumulate ping-pong, sample re-uploaded.
+    let sample_img = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&rgba_of(&samples[0], 1.0))[..],
+        "film sample")?;
+    let mut zero: Vec<[f64; 4]> = Vec::new();
+    let mut i = 0usize;
+    while i < (w * h) as usize {
+        zero.push([0.0, 0.0, 0.0, 0.0]);
+        i += 1;
+    }
+    let zero_img = gpu.upload_image(
+        FORMAT_RGBA16F, w, h, &rgba16f_bytes(&zero[..])[..],
+        "film zero")?;
+    let mut acc_a = gpu.create_output(w, h, "film acc a")?;
+    let mut acc_b = gpu.create_output(w, h, "film acc b")?;
+    let depth_const = 5.0f64;
+    let mist_start = 2.5f64;
+    let mist_distance = 10.0f64;
+    let film_uniform = |mode: f64, weight: f64| -> [f32; 12] {
+        [
+            w as f32, h as f32, mode as f32, weight as f32,
+            crate::film::exposure_scale(exposure) as f32,
+            (1.0 / mist_distance) as f32,
+            (-mist_start / mist_distance) as f32, 1.0,
+            0.0, 0.0, 0.0, 0.0,
+        ]
+    };
+    let mut latest_is_a = false;
+    let mut f = 0u32;
+    while f < params.samples {
+        if f > 0 {
+            gpu.rewrite_image(
+                &sample_img,
+                &rgba16f_bytes(
+                    &rgba_of(&samples[f as usize], 1.0))[..],
+                "film sample rewrite")?;
+        }
+        if f == 0 {
+            gpu.run_pass(
+                words, film_uniform(0.0, weights[0]),
+                &[&sample_img, &zero_img], &mut acc_a, false,
+                "film accumulate")?;
+            latest_is_a = true;
+        } else if latest_is_a {
+            gpu.run_pass(
+                words, film_uniform(0.0, weights[f as usize]),
+                &[&sample_img, &acc_a], &mut acc_b, false,
+                "film accumulate")?;
+            latest_is_a = false;
+        } else {
+            gpu.run_pass(
+                words, film_uniform(0.0, weights[f as usize]),
+                &[&sample_img, &acc_b], &mut acc_a, false,
+                "film accumulate")?;
+            latest_is_a = true;
+        }
+        f += 1;
+    }
+    let depth_buf: Vec<f64> =
+        vec![depth_const; (w * h) as usize];
+    let depth_img = gpu.upload_image(
+        FORMAT_R32F, w, h, &r32f_bytes(&depth_buf[..])[..],
+        "film depth")?;
+    let mut out_img = gpu.create_output(w, h, "film resolve")?;
+    let pixels = if latest_is_a {
+        gpu.run_pass(
+            words, film_uniform(1.0, 0.0),
+            &[&acc_a, &depth_img], &mut out_img, true,
+            "film resolve")?
+    } else {
+        gpu.run_pass(
+            words, film_uniform(1.0, 0.0),
+            &[&acc_b, &depth_img], &mut out_img, true,
+            "film resolve")?
+    }
+    .ok_or_else(|| GpuOutcome::Err(String::from(
+        "film readback missing")))?;
+    gpu.destroy_image(&sample_img);
+    gpu.destroy_image(&zero_img);
+    gpu.destroy_image(&acc_a);
+    gpu.destroy_image(&acc_b);
+    gpu.destroy_image(&depth_img);
+    gpu.destroy_image(&out_img);
+    let (mae, max_e) = mae_max_rgb(&pixels, &cpu);
+    let gpu_img = post(image_of_gpu(&pixels, w, h))?;
+    // Undo exposure for the convergence comparison.
+    let mut unexposed = gpu_img.clone();
+    let inv = 1.0 / crate::film::exposure_scale(exposure);
+    let mut p = 0usize;
+    while p < unexposed.pixels.len() {
+        let c = unexposed.pixels[p];
+        unexposed.pixels[p] = [c[0] * inv, c[1] * inv, c[2] * inv];
+        p += 1;
+    }
+    let gpu_mae_clean = post(mean_abs_error(&unexposed, &clean))?;
+    let mist_expected =
+        (depth_const - mist_start) / mist_distance;
+    let mut mist_sum = 0.0;
+    let mut m = 0usize;
+    while m < pixels.len() {
+        mist_sum += pixels[m][3] as f64;
+        m += 1;
+    }
+    let mist_mean = mist_sum / pixels.len() as f64;
+    let mut weight_sum = 0.0;
+    let mut wi = 0usize;
+    while wi < weights.len() {
+        weight_sum += weights[wi];
+        wi += 1;
+    }
+    report.push_str(&format!(
+        "film {}f gpu-vs-cpu mae={:.6} max={:.6} \
+         weight_sum={:.4} mae-vs-clean first={:.6} \
+         gpu={:.6} mist mean={:.4} expected={:.4}\n",
+        params.samples, mae, max_e, weight_sum, first_mae,
+        gpu_mae_clean, mist_mean, mist_expected
+    ));
+    checks.check(mae < 0.005, "film gpu-vs-cpu MAE < 0.005");
+    checks.check(max_e < 0.03, "film gpu-vs-cpu max err < 0.03");
+    checks.check(
+        gpu_mae_clean < first_mae * 0.5,
+        "film weighted accumulation converges (<50% first MAE)");
+    checks.check(
+        (mist_mean - mist_expected).abs() < 0.01,
+        "film mist value matches depth formula");
+    write_ppm(&samples[0], out_dir, "eevee-post-gpu-film-input.ppm")?;
+    write_ppm(&gpu_img, out_dir, "eevee-post-gpu-film-output.ppm")?;
+    write_ppm(&cpu, out_dir, "eevee-post-gpu-film-cpu.ppm")?;
     Ok(())
 }
 

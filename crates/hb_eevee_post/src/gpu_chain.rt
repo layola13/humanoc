@@ -1,0 +1,823 @@
+// Full-frame post chain (line6, eevee branch): one
+// entry consuming a synthesized frame's color + depth
+// (+ view position/normal for GTAO) and running the
+// five stages GPU-resident on SwiftShader at the
+// frame's own resolution:
+//
+//   GTAO horizon AO -> AO composite (color x ao)
+//   -> DOF gather (CoC derived from depth here)
+//   -> TAA history accumulation over jittered samples
+//   -> film weighted accumulation + resolve
+//      (pixel-filter weights, exposure, mist value)
+//
+// This is the seam a real renderer frame plugs into:
+// when bob/eevee emit GBuffer depth/normal/motion and
+// jittered samples, only the input provenance changes,
+// the chain does not. Until then provenance is explicit
+// and loud: DepthSource::RendererGBuffer and
+// JitterSource::RendererSamples are BLOCKED errors in
+// validate (no such buffers exist; claiming them would
+// be fabrication), while AnalyticReconstruction /
+// ResampleSimulated name exactly what the welcome
+// wiring feeds today (analytic raycast depth, bilinear
+// resample jitter -- aliasing understated vs true
+// point-sampled jitter, registered in
+// docs/EEVEE_POST_EXEC.md).
+//
+// Film semantics note, stated plainly: upstream film
+// accumulation and TAA history rectification are two
+// modes of one film system, not two sequential
+// accumulations. This chain runs them sequentially
+// because the stage list under construction is
+// GTAO/composite/DOF/TAA/film: film accumulates the
+// TAA output stream (sample 0 = first jittered frame,
+// sample k = TAA state after k frames) with
+// film::film_filter_weight weights at each sample's
+// jitter offset, then resolves (normalize, exposure
+// 2^exposure, mist factor into alpha as a value pass).
+// The double-accumulation bias toward early samples is
+// quantified against the TAA-stage frame and against
+// bob traced by the caller, not hidden. Own GLSL /
+// semantic reimplementation; upstream GPL code not
+// copied. Output never enters preview/ledger; bob
+// traced is sole acceptance.
+
+use crate::film::{exposure_scale, film_filter_weight};
+use crate::gpu_pass::{
+    r32f_bytes, rgba16f_bytes, rgba32f_bytes, GpuOutcome,
+    PostGpu, FORMAT_R32F, FORMAT_RGBA16F, FORMAT_RGBA32F,
+};
+use crate::gpu_scene::{image_of_gpu, rgba_of, Checks};
+use crate::image::{luminance, mean_abs_error, Image};
+use crate::params::{clamp_f, PostResult};
+
+/// Where the depth/position/normal buffers came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DepthSource {
+    /// Raycast against declared scene constants
+    /// (welcome_scene today), alignment quantified by
+    /// the caller against the traced frame.
+    AnalyticReconstruction,
+    /// True renderer GBuffer. BLOCKED: bob/eevee emit
+    /// no depth/normal/motion buffers yet.
+    RendererGBuffer,
+}
+
+/// Where the TAA/film jittered samples came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JitterSource {
+    /// Bilinear resamples of the DOF frame + hash
+    /// noise, exact motion = jitter delta. Understates
+    /// point-sample aliasing; named, not hidden.
+    ResampleSimulated,
+    /// True renderer jittered samples + motion buffer.
+    /// BLOCKED: no such buffer exists yet.
+    RendererSamples,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PostChainParams {
+    pub depth_source: DepthSource,
+    pub jitter_source: JitterSource,
+    // GTAO.
+    pub ao_slices: u32,
+    pub ao_steps: u32,
+    pub ao_radius_px: f64,
+    pub ao_distance: f64,
+    pub ao_angle_bias: f64,
+    pub ao_strength: f64,
+    // DOF: coc = clamp(coc_scale*(1-focus/depth),
+    // -coc_max, coc_max), >0 background, <0 foreground.
+    pub focus_depth: f64,
+    pub coc_scale: f64,
+    pub coc_max: f64,
+    pub dof_samples: u32,
+    pub scatter_coc_threshold: f64,
+    pub scatter_color_threshold: f64,
+    // TAA + film samples (jitter table length 8).
+    pub samples: u32,
+    pub jitter_noise_amp: f64,
+    pub taa_min_alpha: f64,
+    pub taa_depth_tolerance: f64,
+    // Film.
+    pub film_filter_radius: f64,
+    pub exposure: f64,
+    pub mist_start: f64,
+    pub mist_distance: f64,
+    pub mist_exponent: f64,
+}
+
+impl PostChainParams {
+    /// Welcome-frame parameters (the values the
+    /// standalone welcome wiring used, plus film:
+    /// filter radius 1.5 = FilmParams default, exposure
+    /// 0 = identity on the LDR traced frame, mist
+    /// start/distance chosen as probe values so the
+    /// mist value pass spans the scene depth range --
+    /// the welcome scene declares no mist).
+    pub fn welcome() -> PostChainParams {
+        PostChainParams {
+            depth_source: DepthSource::AnalyticReconstruction,
+            jitter_source: JitterSource::ResampleSimulated,
+            ao_slices: 4,
+            ao_steps: 12,
+            ao_radius_px: 48.0,
+            ao_distance: 0.9,
+            ao_angle_bias: 1.0,
+            ao_strength: 1.0,
+            focus_depth: 3.45,
+            coc_scale: 8.0,
+            coc_max: 5.0,
+            dof_samples: 64,
+            scatter_coc_threshold: 3.0,
+            scatter_color_threshold: 1.0,
+            samples: 8,
+            jitter_noise_amp: 0.01,
+            taa_min_alpha: 0.1,
+            taa_depth_tolerance: 0.5,
+            film_filter_radius: 1.5,
+            exposure: 0.0,
+            mist_start: 2.5,
+            mist_distance: 10.0,
+            mist_exponent: 1.0,
+        }
+    }
+}
+
+/// Lowered fragment words for the five stages.
+#[derive(Drop)]
+pub struct PostChainWords {
+    pub dof: Vec<u32>,
+    pub taa: Vec<u32>,
+    pub ao: Vec<u32>,
+    pub composite: Vec<u32>,
+    pub film: Vec<u32>,
+}
+
+/// Stage outputs + quantified intermediates. Region
+/// metrics against a reference frame are the caller's
+/// job (scene knowledge lives there, not in the chain).
+#[derive(Drop)]
+pub struct PostChainOutput {
+    pub ao_field: Vec<f64>,
+    pub ao_min: f64,
+    pub composite: Image,
+    pub dof: Image,
+    pub taa: Image,
+    pub film: Image,
+    pub coc: Vec<f64>,
+    pub scatter_sources: u64,
+    pub color_max_lum: f64,
+    pub jitter_mae_vs_dof: f64,
+    pub shimmer_frame_to_frame: f64,
+    pub taa_mae_vs_dof: f64,
+    pub film_weight_sum: f64,
+    pub film_weight_expected: f64,
+    pub mist_mean: f64,
+    pub mist_field: Vec<f64>,
+    pub draws: u64,
+}
+
+fn post<T>(r: PostResult<T>) -> Result<T, GpuOutcome> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(e) => Err(GpuOutcome::Err(String::from(e.msg))),
+    }
+}
+
+fn blocked(what: &str) -> GpuOutcome {
+    GpuOutcome::Err(format!(
+        "hb_eevee_post post-chain: BLOCKED {} \
+         (no renderer buffer exists yet; refusing to \
+         fabricate provenance)", what))
+}
+
+/// Validate inputs + provenance. Renderer provenance
+/// is a loud BLOCKED error, never a silent downgrade
+/// to the simulated path.
+pub fn validate_post_chain(
+    color: &Image,
+    depth: &[f64],
+    pos_view: &[[f64; 3]],
+    normal_view: &[[f64; 3]],
+    params: PostChainParams,
+) -> Result<(), GpuOutcome> {
+    if params.depth_source == DepthSource::RendererGBuffer {
+        return Err(blocked(
+            "renderer GBuffer depth/normal/motion"));
+    }
+    if params.jitter_source == JitterSource::RendererSamples {
+        return Err(blocked(
+            "renderer jittered samples / motion buffer"));
+    }
+    let n = (color.width * color.height) as usize;
+    if depth.len() != n || pos_view.len() != n
+        || normal_view.len() != n
+        || color.pixels.len() != n
+    {
+        return Err(GpuOutcome::Err(format!(
+            "hb_eevee_post post-chain: buffer size \
+             mismatch color={} depth={} pos={} normal={} \
+             for {}x{}", color.pixels.len(), depth.len(),
+            pos_view.len(), normal_view.len(),
+            color.width, color.height)));
+    }
+    let mut i = 0usize;
+    while i < n {
+        let d = depth[i];
+        if !d.is_finite() || d <= 0.0 {
+            return Err(GpuOutcome::Err(format!(
+                "hb_eevee_post post-chain: depth[{}]={} \
+                 not positive finite", i, d)));
+        }
+        i += 1;
+    }
+    if params.samples < 2 || params.samples > 8 {
+        return Err(GpuOutcome::Err(String::from(
+            "hb_eevee_post post-chain: samples must be \
+             2..=8 (jitter table length)")));
+    }
+    if !(params.focus_depth > 0.0)
+        || !(params.coc_max > 0.0)
+        || !(params.mist_distance > 0.0)
+        || !(params.film_filter_radius > 0.0)
+        || params.dof_samples == 0
+        || params.ao_slices == 0
+        || params.ao_steps == 0
+    {
+        return Err(GpuOutcome::Err(String::from(
+            "hb_eevee_post post-chain: invalid params \
+             (focus/coc_max/mist_distance/filter_radius \
+             > 0, counts >= 1)")));
+    }
+    Ok(())
+}
+
+/// CoC field from depth (chain owns the derivation so
+/// depth is the real DOF input, not a precomputed CoC).
+pub fn coc_from_depth(
+    depth: &[f64],
+    params: PostChainParams,
+) -> Vec<f64> {
+    let mut coc: Vec<f64> = Vec::new();
+    let mut i = 0usize;
+    while i < depth.len() {
+        coc.push(clamp_f(
+            params.coc_scale
+                * (1.0 - params.focus_depth / depth[i]),
+            -params.coc_max, params.coc_max));
+        i += 1;
+    }
+    coc
+}
+
+/// Deterministic jitter table (subpixel offsets, px).
+pub fn jitter_table() -> [[f64; 2]; 8] {
+    [
+        [0.0, 0.0], [0.5, 0.25], [-0.25, 0.5], [0.25, -0.5],
+        [-0.5, -0.25], [0.375, 0.125], [-0.375, -0.125],
+        [0.125, -0.375],
+    ]
+}
+
+/// Film pixel-filter weight per sample (film semantics:
+/// Gaussian fitted to Blackman-Harris at jitter offset).
+pub fn film_sample_weights(
+    params: PostChainParams,
+) -> Vec<f64> {
+    let jitters = jitter_table();
+    let mut weights: Vec<f64> = Vec::new();
+    let mut t = 0u32;
+    while t < params.samples {
+        let j = jitters[t as usize];
+        weights.push(film_filter_weight(
+            params.film_filter_radius,
+            j[0] * j[0] + j[1] * j[1]));
+        t += 1;
+    }
+    weights
+}
+
+/// CPU reference for film accumulate+resolve (weighted
+/// average x exposure), the synthetic GPU check's
+/// oracle. Mist is a value pass, checked separately.
+pub fn film_resolve_cpu(
+    samples: &[Image],
+    weights: &[f64],
+    exposure: f64,
+) -> PostResult<Image> {
+    if samples.is_empty() || samples.len() != weights.len() {
+        return Err(crate::params::post_err(
+            "hb_eevee_post: film cpu samples/weights mismatch"));
+    }
+    let mut total = 0.0;
+    let mut s = 0usize;
+    while s < weights.len() {
+        total += weights[s];
+        s += 1;
+    }
+    if !(total > 0.0) {
+        return Err(crate::params::post_err(
+            "hb_eevee_post: film cpu weight sum not > 0"));
+    }
+    let scale = exposure_scale(exposure) / total;
+    let mut out = Image::new(samples[0].width, samples[0].height)?;
+    let mut i = 0usize;
+    while i < out.pixels.len() {
+        let mut acc = [0.0, 0.0, 0.0];
+        let mut k = 0usize;
+        while k < samples.len() {
+            let p = samples[k].pixels[i];
+            acc[0] += p[0] * weights[k];
+            acc[1] += p[1] * weights[k];
+            acc[2] += p[2] * weights[k];
+            k += 1;
+        }
+        out.pixels[i] = [
+            acc[0] * scale, acc[1] * scale, acc[2] * scale];
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn hash_noise(x: u32, y: u32, t: u32) -> f64 {
+    let mut h = x.wrapping_mul(0x9E3779B1)
+        ^ y.wrapping_mul(0x85EBCA6B)
+        ^ t.wrapping_mul(0x27D4EB2F);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xC2B2AE35);
+    h ^= h >> 16;
+    (h % 2048) as f64 / 1024.0 - 1.0
+}
+
+fn readback(
+    pixels: Option<Vec<[f32; 4]>>,
+    what: &str,
+) -> Result<Vec<[f32; 4]>, GpuOutcome> {
+    match pixels {
+        Some(p) => Ok(p),
+        None => Err(GpuOutcome::Err(format!(
+            "hb_eevee_post post-chain: {} readback missing",
+            what))),
+    }
+}
+
+/// Run the full chain. Passes stay GPU-resident between
+/// stages; readbacks only for stage quantification.
+pub fn run_post_chain(
+    gpu: &mut PostGpu,
+    words: &PostChainWords,
+    color: &Image,
+    depth: &[f64],
+    pos_view: &[[f64; 3]],
+    normal_view: &[[f64; 3]],
+    params: PostChainParams,
+    checks: &mut Checks,
+    report: &mut String,
+) -> Result<PostChainOutput, GpuOutcome> {
+    validate_post_chain(
+        color, depth, pos_view, normal_view, params)?;
+    let (w, h) = (color.width, color.height);
+    let draws_start = gpu.draws;
+    let coc = coc_from_depth(depth, params);
+    report.push_str(&format!(
+        "post-chain: {}x{} depth_source={} \
+         jitter_source={} samples={} focus={:.2} \
+         coc_max={:.1} film_filter_radius={:.2} \
+         exposure={:.2} mist_start={:.2} \
+         mist_distance={:.2}\n",
+        w, h,
+        if params.depth_source
+            == DepthSource::AnalyticReconstruction {
+            "analytic-reconstruction"
+        } else {
+            "renderer-gbuffer"
+        },
+        if params.jitter_source
+            == JitterSource::ResampleSimulated {
+            "resample-simulated"
+        } else {
+            "renderer-samples"
+        },
+        params.samples, params.focus_depth, params.coc_max,
+        params.film_filter_radius, params.exposure,
+        params.mist_start, params.mist_distance));
+
+    // ---- GTAO ----
+    let mut pos_rgba: Vec<[f64; 4]> = Vec::new();
+    let mut nrm_rgba: Vec<[f64; 4]> = Vec::new();
+    let mut i = 0usize;
+    while i < pos_view.len() {
+        let p = pos_view[i];
+        let n = normal_view[i];
+        pos_rgba.push([p[0], p[1], p[2], 1.0]);
+        nrm_rgba.push([n[0], n[1], n[2], 1.0]);
+        i += 1;
+    }
+    let pos_img = gpu.upload_image(
+        FORMAT_RGBA32F, w, h,
+        &rgba32f_bytes(&pos_rgba[..])[..], "chain position")?;
+    let nrm_img = gpu.upload_image(
+        FORMAT_RGBA32F, w, h,
+        &rgba32f_bytes(&nrm_rgba[..])[..], "chain normal")?;
+    let mut ao_img = gpu.create_output(w, h, "chain ao out")?;
+    let ao_uniform: [f32; 12] = [
+        w as f32, h as f32, params.ao_slices as f32,
+        params.ao_steps as f32, params.ao_radius_px as f32,
+        params.ao_distance as f32,
+        params.ao_angle_bias as f32,
+        params.ao_strength as f32,
+        0.0, 0.0, 0.0, 0.0,
+    ];
+    let ao_pixels = readback(
+        gpu.run_pass(
+            &words.ao[..], ao_uniform, &[&pos_img, &nrm_img],
+            &mut ao_img, true, "chain gtao")?,
+        "chain ao")?;
+    gpu.destroy_image(&pos_img);
+    gpu.destroy_image(&nrm_img);
+    let mut ao_field: Vec<f64> = Vec::new();
+    let mut ao_min = f64::MAX;
+    let mut ao_sum = 0.0;
+    let mut j = 0usize;
+    while j < ao_pixels.len() {
+        let v = ao_pixels[j][0] as f64;
+        ao_field.push(v);
+        ao_sum += v;
+        if v < ao_min {
+            ao_min = v;
+        }
+        j += 1;
+    }
+    let ao_mean = ao_sum / ao_field.len() as f64;
+    checks.check(
+        ao_min >= 0.0 && ao_mean <= 1.0,
+        "post-chain GTAO field within [0,1]");
+
+    // ---- AO composite ----
+    let color_img = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&rgba_of(color, 1.0))[..],
+        "chain color")?;
+    let mut comp_img =
+        gpu.create_output(w, h, "chain ao composite")?;
+    let comp_uniform: [f32; 12] = [
+        w as f32, h as f32, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    ];
+    let comp_pixels = readback(
+        gpu.run_pass(
+            &words.composite[..], comp_uniform,
+            &[&color_img, &ao_img], &mut comp_img, true,
+            "chain ao composite")?,
+        "chain composite")?;
+    gpu.destroy_image(&color_img);
+    gpu.destroy_image(&ao_img);
+    let composite = post(image_of_gpu(&comp_pixels, w, h))?;
+
+    // ---- DOF (scatter gated by CPU source count) ----
+    let mut scatter_sources = 0u64;
+    let mut color_max_lum = 0.0f64;
+    let mut s = 0usize;
+    while s < color.pixels.len() {
+        let lum = luminance(color.pixels[s]);
+        if lum > color_max_lum {
+            color_max_lum = lum;
+        }
+        if coc[s].abs() > params.scatter_coc_threshold
+            && lum > params.scatter_color_threshold
+        {
+            scatter_sources += 1;
+        }
+        s += 1;
+    }
+    let coc_img = gpu.upload_image(
+        FORMAT_R32F, w, h, &r32f_bytes(&coc[..])[..],
+        "chain coc")?;
+    let mut dof_img = gpu.create_output(w, h, "chain dof")?;
+    let dof_uniform: [f32; 12] = [
+        w as f32, h as f32, params.coc_max as f32,
+        params.dof_samples as f32,
+        params.scatter_coc_threshold as f32,
+        params.scatter_color_threshold as f32,
+        if scatter_sources > 0 { 1.0 } else { 0.0 }, 0.0,
+        0.0, 0.0, 0.0, 0.0,
+    ];
+    let dof_pixels = readback(
+        gpu.run_pass(
+            &words.dof[..], dof_uniform,
+            &[&comp_img, &coc_img], &mut dof_img, true,
+            "chain dof gather")?,
+        "chain dof")?;
+    gpu.destroy_image(&coc_img);
+    gpu.destroy_image(&comp_img);
+    let dof = post(image_of_gpu(&dof_pixels, w, h))?;
+    gpu.destroy_image(&dof_img);
+
+    // ---- TAA + film over jittered samples ----
+    let jitters = jitter_table();
+    let weights = film_sample_weights(params);
+    let mut weight_expected = 0.0;
+    let mut wi = 0usize;
+    while wi < weights.len() {
+        weight_expected += weights[wi];
+        wi += 1;
+    }
+    let jitter_frame = |t: u32| -> Image {
+        let off = jitters[t as usize];
+        let mut img = dof.clone();
+        let mut y = 0u32;
+        while y < h {
+            let mut x = 0u32;
+            while x < w {
+                let c = dof.sample_bilinear(
+                    x as f64 + off[0], y as f64 + off[1]);
+                let n = hash_noise(x, y, t)
+                    * params.jitter_noise_amp;
+                img.set(x, y, [c[0] + n, c[1] + n, c[2] + n]);
+                x += 1;
+            }
+            y += 1;
+        }
+        img
+    };
+    let mut jitter_mae_sum = 0.0;
+    let mut shimmer_sum = 0.0;
+    let mut prev_frame: Option<Image> = None;
+    let mut t = 0u32;
+    while t < params.samples {
+        let frame = jitter_frame(t);
+        jitter_mae_sum += post(mean_abs_error(&frame, &dof))?;
+        if let Some(prev) = &prev_frame {
+            shimmer_sum +=
+                post(mean_abs_error(&frame, prev))?;
+        }
+        prev_frame = Some(frame);
+        t += 1;
+    }
+    let jitter_mae = jitter_mae_sum / params.samples as f64;
+    let shimmer =
+        shimmer_sum / (params.samples - 1) as f64;
+
+    let frame0 = jitter_frame(0);
+    let current_img = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&rgba_of(&frame0, 1.0))[..],
+        "chain taa current")?;
+    let mut hist_rgba: Vec<[f64; 4]> = Vec::new();
+    let mut zero_rgba: Vec<[f64; 4]> = Vec::new();
+    let mut k = 0usize;
+    while k < frame0.pixels.len() {
+        let p = frame0.pixels[k];
+        hist_rgba.push([p[0], p[1], p[2], depth[k]]);
+        zero_rgba.push([0.0, 0.0, 0.0, 0.0]);
+        k += 1;
+    }
+    let history_img = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&hist_rgba[..])[..],
+        "chain taa history seed")?;
+    let film_zero = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&zero_rgba[..])[..],
+        "chain film zero")?;
+    let mut film_a = gpu.create_output(w, h, "chain film a")?;
+    let mut film_b = gpu.create_output(w, h, "chain film b")?;
+    let mut out_a = gpu.create_output(w, h, "chain taa a")?;
+    let mut out_b = gpu.create_output(w, h, "chain taa b")?;
+    let film_uniform = |mode: f64, weight: f64| -> [f32; 12] {
+        [
+            w as f32, h as f32, mode as f32, weight as f32,
+            exposure_scale(params.exposure) as f32,
+            (1.0 / params.mist_distance) as f32,
+            (-params.mist_start / params.mist_distance)
+                as f32,
+            params.mist_exponent as f32,
+            0.0, 0.0, 0.0, 0.0,
+        ]
+    };
+    // Film sample 0: first jittered frame (TAA seed).
+    let last_is_one = params.samples == 1;
+    let mut film_pixels = gpu.run_pass(
+        &words.film[..], film_uniform(0.0, weights[0]),
+        &[&current_img, &film_zero], &mut film_a,
+        last_is_one, "chain film accumulate")?;
+    let mut film_latest_is_a = true;
+    let mut motion_img: Option<crate::gpu_pass::GpuImage> =
+        None;
+    let mut taa_pixels: Vec<[f32; 4]> = Vec::new();
+    let mut f = 1u32;
+    while f < params.samples {
+        let frame = jitter_frame(f);
+        gpu.rewrite_image(
+            &current_img,
+            &rgba16f_bytes(&rgba_of(&frame, 1.0))[..],
+            "chain taa current rewrite")?;
+        let motion = [
+            jitters[f as usize][0]
+                - jitters[(f - 1) as usize][0],
+            jitters[f as usize][1]
+                - jitters[(f - 1) as usize][1],
+        ];
+        let mut md: Vec<[f64; 4]> = Vec::new();
+        let mut m = 0usize;
+        while m < depth.len() {
+            md.push([motion[0], motion[1], depth[m], 0.0]);
+            m += 1;
+        }
+        let motion_bytes = rgba16f_bytes(&md[..]);
+        match &motion_img {
+            None => {
+                motion_img = Some(gpu.upload_image(
+                    FORMAT_RGBA16F, w, h, &motion_bytes[..],
+                    "chain taa motion/depth")?);
+            }
+            Some(img) => {
+                gpu.rewrite_image(
+                    img, &motion_bytes[..],
+                    "chain taa motion rewrite")?;
+            }
+        }
+        let motion_ref = match &motion_img {
+            Some(img) => img,
+            None => {
+                return Err(GpuOutcome::Err(String::from(
+                    "chain taa motion image missing")))
+            }
+        };
+        let running = 1.0 / (f as f64 + 1.0);
+        let alpha = if running > params.taa_min_alpha {
+            running
+        } else {
+            params.taa_min_alpha
+        };
+        let uniform: [f32; 12] = [
+            w as f32, h as f32, alpha as f32, 1.0,
+            params.taa_depth_tolerance as f32,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        ];
+        let last = f + 1 == params.samples;
+        // TAA ping-pong: f=1 history seed -> out_a,
+        // then alternate (same schedule as before, so
+        // the TAA stage reproduces the prior baseline).
+        let got = if f == 1 {
+            gpu.run_pass(
+                &words.taa[..], uniform,
+                &[&current_img, &history_img, motion_ref],
+                &mut out_a, last, "chain taa accumulate")?
+        } else if f % 2 == 0 {
+            gpu.run_pass(
+                &words.taa[..], uniform,
+                &[&current_img, &out_a, motion_ref],
+                &mut out_b, last, "chain taa accumulate")?
+        } else {
+            gpu.run_pass(
+                &words.taa[..], uniform,
+                &[&current_img, &out_b, motion_ref],
+                &mut out_a, last, "chain taa accumulate")?
+        };
+        if let Some(p) = got {
+            taa_pixels = p;
+        }
+        // Film accumulate this TAA state.
+        let taa_latest_is_a = f % 2 == 1;
+        let film_got = if film_latest_is_a {
+            if taa_latest_is_a {
+                gpu.run_pass(
+                    &words.film[..],
+                    film_uniform(0.0, weights[f as usize]),
+                    &[&out_a, &film_a], &mut film_b, last,
+                    "chain film accumulate")?
+            } else {
+                gpu.run_pass(
+                    &words.film[..],
+                    film_uniform(0.0, weights[f as usize]),
+                    &[&out_b, &film_a], &mut film_b, last,
+                    "chain film accumulate")?
+            }
+        } else if taa_latest_is_a {
+            gpu.run_pass(
+                &words.film[..],
+                film_uniform(0.0, weights[f as usize]),
+                &[&out_a, &film_b], &mut film_a, last,
+                "chain film accumulate")?
+        } else {
+            gpu.run_pass(
+                &words.film[..],
+                film_uniform(0.0, weights[f as usize]),
+                &[&out_b, &film_b], &mut film_a, last,
+                "chain film accumulate")?
+        };
+        if film_got.is_some() {
+            film_pixels = film_got;
+        }
+        film_latest_is_a = !film_latest_is_a;
+        f += 1;
+    }
+    if taa_pixels.is_empty() {
+        return Err(GpuOutcome::Err(String::from(
+            "chain taa readback missing")));
+    }
+    let taa = post(image_of_gpu(&taa_pixels, w, h))?;
+    let taa_mae = post(mean_abs_error(&taa, &dof))?;
+    let film_acc = readback(film_pixels, "chain film accum")?;
+    let mut weight_sum = 0.0;
+    let mut q = 0usize;
+    while q < film_acc.len() {
+        weight_sum += film_acc[q][3] as f64;
+        q += 1;
+    }
+    weight_sum /= film_acc.len() as f64;
+    checks.check(
+        (weight_sum - weight_expected).abs()
+            < weight_expected * 0.01,
+        "post-chain film weight sum matches filter weights");
+    checks.check(
+        taa_mae < jitter_mae,
+        "post-chain TAA MAE below mean jittered frame MAE");
+
+    // ---- Film resolve (exposure + mist value) ----
+    let depth_img = gpu.upload_image(
+        FORMAT_R32F, w, h, &r32f_bytes(depth)[..],
+        "chain depth")?;
+    let mut film_out =
+        gpu.create_output(w, h, "chain film resolve")?;
+    let resolve_pixels = readback(
+        if film_latest_is_a {
+            gpu.run_pass(
+                &words.film[..], film_uniform(1.0, 0.0),
+                &[&film_a, &depth_img], &mut film_out, true,
+                "chain film resolve")?
+        } else {
+            gpu.run_pass(
+                &words.film[..], film_uniform(1.0, 0.0),
+                &[&film_b, &depth_img], &mut film_out, true,
+                "chain film resolve")?
+        },
+        "chain film resolve")?;
+    let film = post(image_of_gpu(&resolve_pixels, w, h))?;
+    let mut mist_sum = 0.0;
+    let mut mist_min = f64::MAX;
+    let mut mist_max = f64::MIN;
+    let mut mist_field: Vec<f64> = Vec::new();
+    let mut r = 0usize;
+    while r < resolve_pixels.len() {
+        let v = resolve_pixels[r][3] as f64;
+        mist_field.push(v);
+        mist_sum += v;
+        if v < mist_min {
+            mist_min = v;
+        }
+        if v > mist_max {
+            mist_max = v;
+        }
+        r += 1;
+    }
+    let mist_mean = mist_sum / resolve_pixels.len() as f64;
+    checks.check(
+        mist_min >= 0.0 && mist_max <= 1.0,
+        "post-chain mist value pass within [0,1]");
+    gpu.destroy_image(&current_img);
+    gpu.destroy_image(&history_img);
+    gpu.destroy_image(&film_zero);
+    gpu.destroy_image(&film_a);
+    gpu.destroy_image(&film_b);
+    gpu.destroy_image(&out_a);
+    gpu.destroy_image(&out_b);
+    gpu.destroy_image(&depth_img);
+    gpu.destroy_image(&film_out);
+    if let Some(img) = &motion_img {
+        gpu.destroy_image(img);
+    }
+    let draws = gpu.draws - draws_start;
+    report.push_str(&format!(
+        "post-chain: gtao mean={:.4} min={:.4} \
+         scatter_sources={} color_max_lum={:.4} \
+         jitter_mae_vs_dof={:.6} shimmer={:.6} \
+         taa_mae_vs_dof={:.6} film_weight_sum={:.4} \
+         (expected {:.4}) mist_mean={:.4} \
+         mist_range=[{:.4},{:.4}] draws={}\n",
+        ao_mean, ao_min, scatter_sources, color_max_lum,
+        jitter_mae, shimmer, taa_mae, weight_sum,
+        weight_expected, mist_mean, mist_min, mist_max,
+        draws));
+    Ok(PostChainOutput {
+        ao_field,
+        ao_min,
+        composite,
+        dof,
+        taa,
+        film,
+        coc,
+        scatter_sources,
+        color_max_lum,
+        jitter_mae_vs_dof: jitter_mae,
+        shimmer_frame_to_frame: shimmer,
+        taa_mae_vs_dof: taa_mae,
+        film_weight_sum: weight_sum,
+        film_weight_expected: weight_expected,
+        mist_mean,
+        mist_field,
+        draws,
+    })
+}
