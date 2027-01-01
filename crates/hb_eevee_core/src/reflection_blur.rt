@@ -183,6 +183,126 @@ pub fn glossy_blur_layer(
     blur_reflection_layer(layer, width, height, sigma_x, sigma_y);
 }
 
+/// Contribution-weighted glossy spread: the glossy
+/// lobe transports the reflected CONTRIBUTION
+/// C = w*a*Lr and the diffuse suppression S = w*a
+/// together, not the straight radiance alone. The
+/// old form blurred premultiplied radiance a*Lr and
+/// re-multiplied by the LOCAL unblurred w at apply:
+/// energy spread across the mirror silhouette into
+/// w=0 floor texels was discarded, texels inside
+/// the edge kept full (1-w) diffuse suppression
+/// while their reflected term had already spread
+/// away, and radiance crossing the ndv weight
+/// gradient was re-weighted by the destination
+/// weight instead of the source weight -- a sharp
+/// dark seam at the reflection edge bob traced
+/// (glossy lobe) does not carry. Here C and S blur
+/// in the same passes (S rides the alpha channel),
+/// then layer = C/S (weighted-mean radiance) and
+/// weight = S, so every apply site
+/// lit*(1-weight) + layer*gain*weight evaluates
+/// exactly lit*(1-S_blur) + gain*C_blur: total
+/// reflected energy and total suppression are both
+/// conserved by the spread, and reflection lands
+/// on floor texels the mirror raster never hit.
+/// Sigma below threshold is the exact identity
+/// (mirror stays mirror, weight untouched).
+pub fn glossy_blur_weighted(
+    layer: &mut [[f64; 4]],
+    weight: &mut [f64],
+    width: usize,
+    height: usize,
+    sigma_x: f64,
+    sigma_y: f64,
+) {
+    if (sigma_x < 0.5 && sigma_y < 0.5)
+        || width == 0
+        || height == 0
+        || layer.len() < width * height
+        || weight.len() < width * height
+    {
+        return;
+    }
+    let n = width * height;
+    let mut i = 0usize;
+    while i < n {
+        let s = weight[i].clamp(0.0, 1.0) * layer[i][3];
+        layer[i][0] *= s;
+        layer[i][1] *= s;
+        layer[i][2] *= s;
+        layer[i][3] = s;
+        i += 1;
+    }
+    blur_reflection_layer(layer, width, height, sigma_x, sigma_y);
+    let mut i = 0usize;
+    while i < n {
+        let s = layer[i][3];
+        if s > 1.0e-9 {
+            layer[i][0] /= s;
+            layer[i][1] /= s;
+            layer[i][2] /= s;
+            weight[i] = s.clamp(0.0, 0.95);
+        } else {
+            layer[i] = [0.0, 0.0, 0.0, 0.0];
+            weight[i] = 0.0;
+        }
+        i += 1;
+    }
+}
+
+/// Suppression-matched glossy spread: blur the
+/// premultiplied layer (C = a*Lr, alpha = a) as
+/// glossy_blur_layer, then fold the blurred
+/// coverage into the weight (weight *= a_blur) and
+/// un-premultiply the layer (rgb /= a_blur), so
+/// apply evaluates lit*(1-w*a_blur) + gain*w*C_blur.
+/// The old form suppressed diffuse by the full
+/// local w even where the lobe had spread the
+/// reflected energy away (a_blur << 1 at the
+/// mirror silhouette): a dark seam ring around the
+/// reflection bob traced does not carry. Unlike
+/// glossy_blur_weighted this does not transport
+/// contribution onto w=0 texels -- measured welcome
+/// MAE +1.0 there (misplaced panel-dipole energy
+/// spread wider into bob-dark floor-left), while
+/// car improved; the suppression form is the
+/// conservative half both scenes accept (docs).
+/// Sigma below threshold: exact identity.
+pub fn glossy_blur_suppression(
+    layer: &mut [[f64; 4]],
+    weight: &mut [f64],
+    width: usize,
+    height: usize,
+    sigma_x: f64,
+    sigma_y: f64,
+) {
+    if (sigma_x < 0.5 && sigma_y < 0.5)
+        || width == 0
+        || height == 0
+        || layer.len() < width * height
+        || weight.len() < width * height
+    {
+        return;
+    }
+    glossy_blur_layer(layer, width, height, sigma_x, sigma_y);
+    let n = width * height;
+    let mut i = 0usize;
+    while i < n {
+        let a = layer[i][3].clamp(0.0, 1.0);
+        if a > 1.0e-9 {
+            layer[i][0] /= a;
+            layer[i][1] /= a;
+            layer[i][2] /= a;
+            weight[i] *= a;
+        } else {
+            layer[i] = [0.0, 0.0, 0.0, 0.0];
+            weight[i] = 0.0;
+        }
+        i += 1;
+    }
+}
+
 /// Anisotropic sigmas [x, y]: y stretched by the
 /// grazing factor 1/ndv (clamped), x the lobe sigma.
 pub fn reflection_sigmas_px(
@@ -197,21 +317,28 @@ pub fn reflection_sigmas_px(
 }
 
 /// Planar-reflection blend weight for a dielectric
-/// reflector: GGX directional-albedo form
-///   w = A * F_schlick(ndv, F0_eff),
+/// reflector: pure GGX directional-albedo form
+///   w = F_schlick(ndv, F0_eff),
 ///   F0_eff = 0.04 + 0.5 * roughness^2
 /// (roughness lifts normal-incidence directional
-/// albedo), A = 0.75 named calibration (the compose
-/// reflection gain scale). Replaces the old
+/// albedo), clamped to 0.95 (grazing masking bound:
+/// a rough lobe never returns the full Schlick 1).
+/// The layer radiance scale lives in ONE place --
+/// the apply-site reflection gain (compose cfg
+/// 0.5625 welcome / 0.55 car). The previous form
+/// hid a second 0.75 inside w on top of the apply
+/// gain, so the welcome floor reflected at
+/// 0.5625*F while every calibration note priced
+/// the gain as 0.75. Raising the single gain to
+/// 0.75 was factorial-rejected (MAE/dark/G worse,
+/// floor-left panel dipole already over bob), so
+/// the calibrated product lives in cfg alone.
+/// Replaces the older
 /// base + 0.40 * Fresnel form whose constant base
 /// (0.22) over-reflected the near floor at steep
-/// view angles: welcome bottom-row core>200 was
-/// 4.5-5.5% vs bob traced 0-0.6% while the grazing
-/// far-floor streak bob does show was underweighted
-/// (spatial diagnosis 2027-01-01). Near floor
-/// (ndv 0.9) w ~ 0.03, grazing (ndv 0.05) w ~ 0.59:
-/// reflection energy moves to where the dielectric
-/// actually reflects instead of a uniform trim.
+/// view angles (spatial diagnosis 2027-01-01).
+/// Near floor (ndv 0.9) w ~ 0.042, grazing
+/// (ndv 0.05) w ~ 0.78 before the single gain.
 pub fn planar_reflection_weight(
     ndv: f64,
     roughness: f64,
@@ -220,7 +347,7 @@ pub fn planar_reflection_weight(
     let r = roughness.clamp(0.0, 1.0);
     let f0 = 0.04 + 0.5 * r * r;
     let fresnel = f0 + (1.0 - f0) * (1.0 - ndv).powi(5);
-    (0.75 * fresnel).clamp(0.0, 0.85)
+    fresnel.clamp(0.0, 0.95)
 }
 
 fn check(cond: bool, msg: &'static str) -> EeveeResult<usize> {
@@ -306,6 +433,117 @@ pub fn selftest() -> EeveeResult<usize> {
             && planar_reflection_weight(1.0, 0.5)
                 > planar_reflection_weight(1.0, 0.07),
         "planar weight directional albedo",
+    )?;
+    // Single-source gain: w is pure Schlick F (no
+    // hidden 0.75 -- the apply gain is the only
+    // radiance scale), grazing clamped at the 0.95
+    // masking bound, never 1.
+    let f0 = 0.04 + 0.5 * 0.07 * 0.07;
+    let f_mid = f0 + (1.0 - f0) * 0.6f64.powi(5);
+    n += check(
+        (w_mid - f_mid).abs() < 1.0e-12
+            && planar_reflection_weight(0.0, 0.07) == 0.95,
+        "planar weight pure fresnel single gain",
+    )?;
+    // Contribution-weighted spread: a mirror block
+    // (w=0.6, L=2) on w=0 floor. After spread the
+    // total contribution sum(layer*weight) and total
+    // suppression sum(weight) are conserved, texels
+    // outside the block (old form: discarded) carry
+    // weight > 0 with finite radiance, and the
+    // block interior keeps L=2 (uniform field).
+    let (w2, h2) = (64usize, 64usize);
+    let mut lay = vec![[0.0f64; 4]; w2 * h2];
+    let mut wt = vec![0.0f64; w2 * h2];
+    let mut y = 24usize;
+    while y < 40 {
+        let mut x = 24usize;
+        while x < 40 {
+            lay[y * w2 + x] = [2.0, 2.0, 2.0, 1.0];
+            wt[y * w2 + x] = 0.6;
+            x += 1;
+        }
+        y += 1;
+    }
+    let contrib_before: f64 = lay
+        .iter()
+        .zip(wt.iter())
+        .map(|(p, w)| p[1] * w)
+        .sum();
+    let suppress_before: f64 = wt.iter().sum();
+    glossy_blur_weighted(&mut lay, &mut wt, w2, h2, 6.0, 6.0);
+    let contrib_after: f64 = lay
+        .iter()
+        .zip(wt.iter())
+        .map(|(p, w)| p[1] * w)
+        .sum();
+    let suppress_after: f64 = wt.iter().sum();
+    n += check(
+        (contrib_after / contrib_before - 1.0).abs() < 0.02
+            && (suppress_after / suppress_before - 1.0).abs()
+                < 0.02,
+        "weighted spread conserves contribution",
+    )?;
+    n += check(
+        wt[32 * w2 + 16] > 0.0
+            && lay[32 * w2 + 16][1] > 1.9
+            && lay[32 * w2 + 16][1] < 2.1
+            && (lay[32 * w2 + 32][1] - 2.0).abs() < 0.01,
+        "weighted spread lands outside mirror",
+    )?;
+    // Negative probes: zero weight everywhere stays
+    // exactly zero after spread (reflect collapse),
+    // sub-threshold sigma is the exact identity.
+    let mut lay0 = vec![[3.0f64, 3.0, 3.0, 1.0]; 64];
+    let mut wt0 = vec![0.0f64; 64];
+    glossy_blur_weighted(&mut lay0, &mut wt0, 8, 8, 4.0, 4.0);
+    let mut lay1 = vec![[0.0f64; 4]; 16];
+    let mut wt1 = vec![0.0f64; 16];
+    lay1[5] = [2.0, 2.0, 2.0, 1.0];
+    wt1[5] = 0.6;
+    glossy_blur_weighted(&mut lay1, &mut wt1, 4, 4, 0.25, 0.25);
+    n += check(
+        wt0.iter().all(|w| *w == 0.0)
+            && lay0.iter().all(|p| p[1] == 0.0)
+            && lay1[5] == [2.0, 2.0, 2.0, 1.0]
+            && wt1[5] == 0.6,
+        "weighted spread zero and identity probes",
+    )?;
+    // Suppression-matched spread: radiance stays
+    // the uniform 2.0, silhouette texel weight
+    // scales down with blurred coverage (old form
+    // kept full suppression there), contribution
+    // spread onto w=0 texels is discarded.
+    let mut lay2 = vec![[0.0f64; 4]; w2 * h2];
+    let mut wt2 = vec![0.0f64; w2 * h2];
+    let mut y = 24usize;
+    while y < 40 {
+        let mut x = 24usize;
+        while x < 40 {
+            lay2[y * w2 + x] = [2.0, 2.0, 2.0, 1.0];
+            wt2[y * w2 + x] = 0.6;
+            x += 1;
+        }
+        y += 1;
+    }
+    glossy_blur_suppression(&mut lay2, &mut wt2, w2, h2, 6.0, 6.0);
+    let contrib2: f64 = lay2
+        .iter()
+        .zip(wt2.iter())
+        .map(|(p, w)| p[1] * w)
+        .sum();
+    n += check(
+        wt2[32 * w2 + 32] > 0.3
+            && wt2[32 * w2 + 32] < 0.6
+            && (lay2[32 * w2 + 32][1] - 2.0).abs() < 0.01
+            && wt2[32 * w2 + 24] < wt2[32 * w2 + 32] - 0.05
+            && wt2[32 * w2 + 24] > 0.0
+            // Contribution landing on w=0 texels is
+            // discarded by design (suppression form);
+            // what remains inside is a proper fraction.
+            && contrib2 / (0.6 * 2.0 * 256.0) > 0.3
+            && contrib2 / (0.6 * 2.0 * 256.0) < 0.7,
+        "suppression spread edge weight",
     )?;
     Ok(n)
 }

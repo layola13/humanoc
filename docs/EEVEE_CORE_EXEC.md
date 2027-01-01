@@ -1589,6 +1589,70 @@ glare loud blocked、真 GPU 未验；eevee 帧
 只落 build/，不进 preview/台账，bob traced
 唯一验收。
 
+## planar 反射 gain 单源 + suppression 匹配 spread（线1 s36，2027-01-02）
+
+诊断先行（同树同二进制 A/B 筛选 2 samples，
+旧 spread 格 welcome mean (72.2,70.0,63.4)
+bright 12.61/core 4.95/halo 9.05/dark 28.27、
+MAE (27.85,27.57,28.61) vs bob traced
+(70.4,71.4,60.1) 14.95/4.69/6.19/28.29；car
+(61.5,46.3,37.5) 12.90/2.02/4.78/60.37、MAE
+(33.73,25.55,21.88) vs bob (63.6,50.8,40.3)
+15.81/2.63/7.91/62.21）：两个机制缺陷。
+(1) planar 权重藏第二份 0.75（w=0.75*F）叠
+apply gain 0.75，welcome 地板实际按 0.5625*F
+反射而标定记录按 0.75 计价。(2) glossy spread
+模糊预乘层后 apply 仍按本地全 w 压 diffuse：
+镜像轮廓处反射能量已 spread 走（a_blur<<1）
+diffuse 仍全压，轮廓暗缝；car 金属 reflector
+w 大、该缝更重。
+
+机制（Eevee GPL/BSL 一行不抄）：权重改纯
+Schlick F（F0_eff=0.04+0.5r^2，grazing clamp
+0.95 masking 界），gain 单源入 cfg（welcome
+0.5625=旧标定乘积，raster blend 同值；car
+raster stale 0.35 对齐 cfg 0.55）；
+`glossy_blur_suppression` 模糊预乘层后
+weight*=a_blur、层去预乘，apply =
+lit*(1-w*a_blur)+gain*w*C_blur；reflector
+mask 防 spread 落非地板 texel；compose CLI
+factorial arg17 reflection_gain（0=塌陷探针）。
+
+factorial 否决登记（勿重试）：gain 0.75 纯 F
+welcome bright 13.70 向 bob 但 MAE
+(29.50,29.42,30.49) 全涨、dark 26.69 远离、
+G mean 过冲 +0.8（floor-left 面板偶极已 +29
+过 bob，gain 抬升被偶极封顶）；贡献输运式
+`glossy_blur_weighted`（C=w*a*Lr 与 S=w*a 同
+模糊、落 w=0 texel）welcome MAE
+(28.82,28.71,29.81) 全涨否决接线（函数+自测
+保留登记），car 与 suppression 式近同。
+
+真编译真跑（SwiftShader 软件 Vulkan 非真
+GPU，854x480 2 samples 筛选、core selftest
+230->235、GPU/CPU exact 100% max_byte_diff 1、
+bloom mean_added G 0.03663 welcome / reflect
+39379px、car reflect 153958px 双 present 未
+削；全 probe 八线 selftest 全绿 core235
+light53 deferred69 material151 probe147
+volume235 post263 shader108，坏 ICD exit3
+loud BLOCKED 帧 mtime 不变、gain0 塌陷
+mean 72.3->69.7/dark 28.20->29.80）：
+welcome (72.3,70.0,63.5)
+bright 12.63/core 4.99/halo 9.06/dark 28.20、
+MAE (27.92,27.65,28.70)，对旧 spread 格
+MAE +0.07/+0.08/+0.09 小回退如实登记、G 缺口
+-1.4 不变；car (62.1,46.8,38.0) bright
+12.93/core 2.05/halo 4.80 向 bob、dark
+59.43 远离登记、MAE (33.55,25.40,21.77)
+三通道全降。残余：bright -2.32 面板偶极
+（场景版本 skew 非 core）、halo +2.87、core
++0.30、G -1.4、top-right 蓝 +31.8、centre
+body-mirror 仍暗（偶极封顶 gain）、LTC/真
+GGX/envAtlas/GPU glare loud blocked、真 GPU
+未验；eevee 帧只落 build/，不进 preview/台
+账，bob traced 唯一验收。
+
 ## blocked 残余（不注水）
 
 - GPU shading/capture/postfx 步执行（deferred/background/volume/
