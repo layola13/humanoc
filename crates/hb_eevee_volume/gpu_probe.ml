@@ -633,6 +633,7 @@ let () =
       "src/gpu_device.rt"; "src/gpu_run.rt";
       "src/bloom.rt"; "src/gpu_bloom.rt";
       "src/selftest_bloom.rt"; "src/gpu_sss.rt";
+      "src/gpu_shadow.rt";
       "src/selftest_sss_reject.rt";
       "src/gpu_main.rt"; "gpu_probe.ml" ]
   in

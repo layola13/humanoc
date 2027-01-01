@@ -465,6 +465,44 @@ let () =
        (value "welcome_probe_sh2_twin_max_delta")
        (value "welcome_probe_sh_twin_max_delta")
        (value "welcome_probe_sh_twin_mean_delta_g"));
+  (* PCSS penumbra + SH magnitude hierarchy + SSS
+     surface entry: representative penumbra radii are
+     few-texel (not old fixed 1, not cap 4); DC span
+     >> L1 relative band >> L2 band at g = 0.3; car SSS
+     front-face incident blue-deep positive, back-face
+     exactly zero. *)
+  check "pcss radius + sh magnitude + sss surface"
+    (value "welcome_pcss_radius_texels" > 1.5
+     && value "welcome_pcss_radius_texels" < 4.
+     && value "car_pcss_radius_texels" > 1.5
+     && value "car_pcss_radius_texels" < 4.
+     && value "welcome_probe_dc_span" > 0.3
+     && value "welcome_probe_l1_rel_mean" > 0.01
+     && value "welcome_probe_l1_rel_max" < 0.15
+     && value "welcome_probe_l2_rel_mean" > 0.001
+     && value "welcome_probe_l2_rel_max" < 0.02
+     && value "welcome_probe_dc_span"
+        > value "welcome_probe_l1_rel_max"
+     && value "welcome_probe_l1_rel_mean"
+        > value "welcome_probe_l2_rel_max"
+     && value "car_sss_front_incident_b"
+        > value "car_sss_front_incident_g"
+     && value "car_sss_front_incident_g"
+        > value "car_sss_front_incident_r"
+     && value "car_sss_front_incident_r" > 0.
+     && value "car_sss_back_incident_b" = 0.)
+    (Printf.sprintf
+       "pcss welcome %.3f car %.3f texels dc_span %.3f \
+        l1 %.4f/%.4f l2 %.4f/%.4f sss front b %.4f back %.4f"
+       (value "welcome_pcss_radius_texels")
+       (value "car_pcss_radius_texels")
+       (value "welcome_probe_dc_span")
+       (value "welcome_probe_l1_rel_mean")
+       (value "welcome_probe_l1_rel_max")
+       (value "welcome_probe_l2_rel_mean")
+       (value "welcome_probe_l2_rel_max")
+       (value "car_sss_front_incident_b")
+       (value "car_sss_back_incident_b"));
   (* House rules inside the new crate *)
   let files =
     [ "src/lib.rt"; "src/main.rt"; "src/grid.rt"; "src/depth.rt";
@@ -479,7 +517,8 @@ let () =
       "src/gpu_device.rt"; "src/gpu_run.rt";
       "src/bloom.rt"; "src/gpu_bloom.rt";
       "src/selftest_bloom.rt"; "src/light_probe.rt";
-      "src/gpu_light_probe.rt"; "src/selftest_light_probe.rt";
+      "src/gpu_light_probe.rt"; "src/gpu_shadow.rt";
+      "src/selftest_light_probe.rt";
       "src/gpu_sss.rt"; "src/selftest_sss_reject.rt";
       "src/gpu_main.rt"; "probe.ml"; "gpu_probe.ml" ]
   in

@@ -1,0 +1,202 @@
+// SPIR-V emission of the froxel PCSS shadow sample
+// (shadow_map::sample_atlas CPU mirror), split from
+// gpu_kernels.rt for the 1000-line cap. Binding 3 is
+// the baked two-tile depth atlas; the light frame
+// rides the params shadow chain and the emitter
+// radius is the descriptor panel_radius slot of the
+// light params block (welcome softbox 0.38, car
+// headlight 0.07). Blocker search 3x3 -> average
+// occluder depth -> similar-triangles penumbra radius
+// in texels (cap SHADOW_PENUMBRA_MAX_TEXELS) -> 5x5
+// PCF at step radius/2: contact hardening plus
+// distance softening. Emitter <= 0 selects exactly
+// the old 3x3 PCF (point-light twin); no occluding
+// tap selects exactly lit. Unselected arms stay
+// finite (floored denominators), as elsewhere.
+
+use crate::gpu_plan::{
+    PARAM_SHADOW_BIAS, PARAM_SHADOW_FLOOR,
+    PARAM_SHADOW_LIGHT0, PARAM_SHADOW_LIGHT_STRIDE,
+    PARAM_SHADOW_RES,
+};
+use crate::gpu_spirv::{ComputeModule, Id};
+use crate::shadow_map::SHADOW_PENUMBRA_MAX_TEXELS;
+
+type V3 = [Id; 3];
+
+fn p3(m: &mut ComputeModule, base: u32) -> V3 {
+    [m.param(base), m.param(base + 1), m.param(base + 2)]
+}
+
+fn v3_sub(m: &mut ComputeModule, a: V3, b: V3) -> V3 {
+    [m.fsub(a[0], b[0]), m.fsub(a[1], b[1]), m.fsub(a[2], b[2])]
+}
+
+fn v3_dot(m: &mut ComputeModule, a: V3, b: V3) -> Id {
+    let x = m.fmul(a[0], b[0]);
+    let y = m.fmul(a[1], b[1]);
+    let z = m.fmul(a[2], b[2]);
+    let xy = m.fadd(x, y);
+    m.fadd(xy, z)
+}
+
+/// One atlas texel load, coordinates clamped to the
+/// tile (CPU atlas_texel mirror; inputs integral).
+fn texel(
+    m: &mut ComputeModule,
+    tile_base: Id,
+    res_u: Id,
+    res_m1: Id,
+    tx: Id,
+    ty: Id,
+) -> Id {
+    let zero = m.fconst(0.0);
+    let tx_c = m.fclamp(tx, zero, res_m1);
+    let ty_c = m.fclamp(ty, zero, res_m1);
+    let tx_u = m.f_to_u(tx_c);
+    let ty_u = m.f_to_u(ty_c);
+    let row = m.imul(ty_u, res_u);
+    let idx0 = m.iadd(tile_base, row);
+    let idx = m.iadd(idx0, tx_u);
+    m.buf_load(3, idx)
+}
+
+/// PCSS shadow factor, exact mirror of
+/// shadow_map::sample_atlas (see header). Outside the
+/// cone frustum / behind the light / beyond far: lit.
+pub fn shadow_atlas_sample(
+    m: &mut ComputeModule,
+    li: u32,
+    pos: V3,
+    light_pos: V3,
+    spot_dir: V3,
+    dist: Id,
+    emitter_radius: Id,
+) -> Id {
+    let sb = (PARAM_SHADOW_LIGHT0
+        + li as usize * PARAM_SHADOW_LIGHT_STRIDE) as u32;
+    let right = p3(m, sb);
+    let up = p3(m, sb + 3);
+    let tan_outer = m.param(sb + 6);
+    let far = m.param(sb + 7);
+    let rel = v3_sub(m, pos, light_pos);
+    let z = v3_dot(m, rel, spot_dir);
+    let eps = m.fconst(1.0e-9);
+    let denom_raw = m.fmul(z, tan_outer);
+    let denom = m.fmax(denom_raw, eps);
+    let u_num = v3_dot(m, rel, right);
+    let u = m.fdiv(u_num, denom);
+    let v_num = v3_dot(m, rel, up);
+    let v = m.fdiv(v_num, denom);
+    let res = m.param(PARAM_SHADOW_RES as u32);
+    let half = m.fconst(0.5);
+    let u_half = m.fmul(u, half);
+    let u_shift = m.fadd(u_half, half);
+    let cx_raw = m.fmul(u_shift, res);
+    let cx = m.ffloor(cx_raw);
+    let v_half = m.fmul(v, half);
+    let v_shift = m.fadd(v_half, half);
+    let cy_raw = m.fmul(v_shift, res);
+    let cy = m.ffloor(cy_raw);
+    let zero = m.fconst(0.0);
+    let one = m.fconst(1.0);
+    let res_m1 = m.fsub(res, one);
+    let bias = m.param(PARAM_SHADOW_BIAS as u32);
+    let res_u = m.f_to_u(res);
+    let tile = m.imul(res_u, res_u);
+    let li_u = m.uconst(li);
+    let tile_base = m.imul(tile, li_u);
+    // Blocker search + point-light PCF share the 3x3.
+    let mut lit3 = zero;
+    let mut blocker_sum = zero;
+    let mut blocker_n = zero;
+    let mut dy = -1i32;
+    while dy <= 1 {
+        let dy_f = m.fconst(dy as f32);
+        let ty = m.fadd(cy, dy_f);
+        let mut dx = -1i32;
+        while dx <= 1 {
+            let dx_f = m.fconst(dx as f32);
+            let tx = m.fadd(cx, dx_f);
+            let stored =
+                texel(m, tile_base, res_u, res_m1, tx, ty);
+            let stored_bias = m.fadd(stored, bias);
+            let is_lit = m.fge(stored_bias, dist);
+            let lit_tap = m.select_f(is_lit, one, zero);
+            lit3 = m.fadd(lit3, lit_tap);
+            let blk_tap = m.select_f(is_lit, zero, stored);
+            blocker_sum = m.fadd(blocker_sum, blk_tap);
+            let blk_n = m.select_f(is_lit, zero, one);
+            blocker_n = m.fadd(blocker_n, blk_n);
+            dx += 1;
+        }
+        dy += 1;
+    }
+    let floor_v = m.param(PARAM_SHADOW_FLOOR as u32);
+    let span = m.fsub(one, floor_v);
+    let nine = m.fconst(9.0);
+    let frac3 = m.fdiv(lit3, nine);
+    let scaled3 = m.fmul(span, frac3);
+    let pcf = m.fadd(floor_v, scaled3);
+    // Penumbra radius (shadow_map::penumbra_radius_
+    // texels arithmetic; guards as max/select so the
+    // unselected arm stays finite).
+    let blocker_denom = m.fmax(blocker_n, one);
+    let blocker = m.fdiv(blocker_sum, blocker_denom);
+    let sep = m.fsub(dist, blocker);
+    let r_num = m.fmul(emitter_radius, sep);
+    let blocker_safe = m.fmax(blocker, eps);
+    let r_world = m.fdiv(r_num, blocker_safe);
+    let two = m.fconst(2.0);
+    let tw0 = m.fmul(two, dist);
+    let tw1 = m.fmul(tw0, tan_outer);
+    let texel_world = m.fdiv(tw1, res);
+    let radius_raw = m.fdiv(r_world, texel_world);
+    let cap = m.fconst(SHADOW_PENUMBRA_MAX_TEXELS);
+    let radius_capped = m.fmin(radius_raw, cap);
+    let radius = m.fmax(radius_capped, zero);
+    let step = m.fmul(radius, half);
+    let mut lit = zero;
+    let mut ky = -2i32;
+    while ky <= 2 {
+        let ky_f = m.fconst(ky as f32);
+        let oy = m.fmul(ky_f, step);
+        let ty_raw = m.fadd(cy, oy);
+        let ty = m.ffloor(ty_raw);
+        let mut kx = -2i32;
+        while kx <= 2 {
+            let kx_f = m.fconst(kx as f32);
+            let ox = m.fmul(kx_f, step);
+            let tx_raw = m.fadd(cx, ox);
+            let tx = m.ffloor(tx_raw);
+            let stored =
+                texel(m, tile_base, res_u, res_m1, tx, ty);
+            let stored_bias = m.fadd(stored, bias);
+            let tap_lit = m.fge(stored_bias, dist);
+            let tap = m.select_f(tap_lit, one, zero);
+            lit = m.fadd(lit, tap);
+            kx += 1;
+        }
+        ky += 1;
+    }
+    let twenty_five = m.fconst(25.0);
+    let frac = m.fdiv(lit, twenty_five);
+    let scaled = m.fmul(span, frac);
+    let pcss = m.fadd(floor_v, scaled);
+    let has_blocker = m.flt(zero, blocker_n);
+    let pcss_or_lit = m.select_f(has_blocker, pcss, one);
+    let is_area = m.flt(zero, emitter_radius);
+    let shadow = m.select_f(is_area, pcss_or_lit, pcf);
+    // Inside test: z > eps, dist <= far, |u|,|v| <= 1.
+    let z_eps = m.fconst(1.0e-6);
+    let z_ok = m.flt(z_eps, z);
+    let far_ok = m.fge(far, dist);
+    let abs_u = m.fabs(u);
+    let u_ok = m.fge(one, abs_u);
+    let abs_v = m.fabs(v);
+    let v_ok = m.fge(one, abs_v);
+    let inside0 = m.land(z_ok, far_ok);
+    let inside1 = m.land(u_ok, v_ok);
+    let inside = m.land(inside0, inside1);
+    m.select_f(inside, shadow, one)
+}

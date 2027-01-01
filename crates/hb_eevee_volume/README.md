@@ -18,9 +18,16 @@ headlight beams with analytic SSS test channel), `composite`
 (composite-frame descriptor: preview 320x180 / full
 854x480 extent+tile+samples through the params chain,
 SSS channel weight registered), `shadow_map`
-(per-light 128x128 depth shadow atlas, true outer-cone frustum, cube/body box + floor
-occluders, 3x3 PCF sampled in froxel scatter for
-welcome/car; synthetic keeps analytic sphere),
+(per-light 128x128 depth shadow atlas, true outer-cone
+frustum, cube/body box + floor occluders, PCSS sampled
+in froxel scatter for welcome/car: 3x3 blocker search
+-> average blocker depth -> similar-triangles penumbra
+radius for the descriptor emitter/panel radius
+(welcome 0.38, car 0.07; representative 2.50/2.81
+texels, cap 4) -> 5x5 PCF at step radius/2, contact
+hardening + distance softening; emitter <= 0 is exactly
+the old 3x3 PCF point-light twin, no-blocker exactly
+lit; synthetic keeps analytic sphere),
 `light_probe` (5x3x5 baked SH L2 irradiance grid
 sampled trilinearly in froxel scatter, welcome mode 3,
 mode 2 = L1 twin; DC replaces the constant ambient
@@ -34,7 +41,11 @@ terms, so DC/L1 are preserved and radiance stays
 nonnegative (share bound loud-fails), g = 0
 reproduces the scalar grid; no direct-light or bloom
 double count; car ambient 0 bakes exact-zero
-DC+L1+L2, synthetic constant),
+DC+L1+L2, synthetic constant; magnitude hierarchy at
+welcome g=0.3 audited: DC factor span 0.518 >> L1
+relative band g*|A|/DC mean 0.055/max 0.088 >> L2
+g^2*|B|/DC mean 0.0068/max 0.0118, interpolated
+sample positivity swept over the box),
 `bloom`
 (froxel-glow bloom feed: resolve exports the integrated
 in-scatter image alone, soft-threshold bright pass at
@@ -46,9 +57,9 @@ soft rolloff cap 0.012 on the core excess converging
 the linear-core overshoot, ring intensity partly
 restored 2.2 -> 2.35 so coverage/mean recover),
 composited over HDR before tonemap; welcome bright
-45806 core 2523 halo coverage 40326px mean_g 0.002300
-max 0.091372 (legacy linear 0.113668, pre-core
-0.066007) byte_delta 0.733, car bright 1232 core 240
+45694 core 2523 halo coverage 40286px mean_g 0.002298
+max 0.091369 (legacy linear 0.113659, pre-core
+0.066007) byte_delta 0.732, car bright 1232 core 240
 coverage 1371px mean_g 0.000098 max 0.094702 (legacy
 0.153921, pre-core 0.063918) byte_delta 0.078;
 factorial legacy/lincut/rollonly/core-off/glow-off
@@ -57,9 +68,15 @@ glow-off falls back exactly, GPU halo vs CPU max
 diff <= 4.2e-6 full frame SwiftShader), `sss_kernel` (Burley
 diffusion kernel + disk gather + formula-generated
 64-entry transmit LUT, no table copied; SSS scattering
-channel consumed in composite resolve; object-id/depth
-rejection gather with renormalisation, CPU + GPU taps
-64..128 sharp-edge/constant-preserved), and the GPU
+channel consumed in composite resolve, surface-coupled:
+entry irradiance at the hit point/face normal
+(colour*intensity/dist^2 * max(ndl,0), back face
+exactly 0) + grazing slab thickness/cos_view capped
+3x, replacing the flat body-centre incident; cone/
+shadow exclusion registered, test channel only;
+object-id/depth rejection gather with renormalisation,
+CPU + GPU taps 64..128 sharp-edge/constant-preserved),
+and the GPU
 compute face: `gpu_plan` (own GLSL for occupancy /
 scatter / integrate / resolve / sss_gather / bloom +
 stage and buffer plan, params 2152 floats with bloom
@@ -67,6 +84,7 @@ chain at 118..125 + light-probe DC 127..352 + SH L1
 352..1027 + SH L2 1027..2152), `gpu_spirv` (own SPIR-V 1.0 compute
 emitter; hb_pc_spirv's GLSL frontend loud-blocks
 compute/SSBO), `gpu_kernels` (four kernel bodies) +
+`gpu_shadow` (PCSS atlas sample SPIR-V mirror) +
 `gpu_sss` (SSS gather incl. rejection taps) +
 `gpu_bloom` (bloom halo gather + centre core kernel,
 taps unrolled from bloom.rt constants).
@@ -102,7 +120,9 @@ executed in scatter (welcome; L2 only, no L3+; baked
 from analytic proxies, not a captured cubemap/true
 GI bake; shadow
 atlas likewise analytic occluder proxies, not true
-GLB depth), SSS rejection against a real scene
+GLB depth; PCSS blocker search window 3x3 + penumbra
+cap 4 texels truncate wider penumbrae), SSS cone/
+shadow-coupled entry and rejection against a real scene
 G-buffer (synthetic surface fields execute; per-pixel
 id/depth feed not wired), history reprojection
 execution, 3D-texture froxel

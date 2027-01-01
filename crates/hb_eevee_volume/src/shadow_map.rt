@@ -24,10 +24,26 @@
 // the scene descriptors), so texel density follows the
 // real cone, wide for welcome and tight for car.
 // Scatter sampling projects the froxel centre into the
-// light frame, 3x3 PCF-compares stored depth + bias
-// against the froxel distance, and maps the lit
-// fraction through the same 0.08 floor the analytic
-// shadow used (ambient leak floor, kept for continuity).
+// light frame and PCSS-compares stored depth + bias
+// against the froxel distance: a 3x3 blocker search
+// averages the occluding tap depths, the penumbra
+// radius follows similar triangles for the descriptor
+// emitter (panel) radius --
+//   r_world = emitter * (dist - blocker) / blocker
+// at the receiver, converted to atlas texels through
+// the cone footprint 2*dist*tan_outer/RES and capped
+// at SHADOW_PENUMBRA_MAX_TEXELS -- then a 5x5 PCF at
+// step r/2 texels gives contact hardening (blocker at
+// the receiver -> r -> 0 -> hard) and distance
+// softening from one formula, instead of the old fixed
+// 3x3 texel blur at every depth. Emitter radius <= 0
+// is the point-light twin: exactly the old 3x3 PCF.
+// No occluding tap in the search window is exactly lit
+// (the old all-lit case); an occluder farther than the
+// search window whose penumbra would reach the froxel
+// is the registered tap-cap residual. The lit fraction
+// maps through the same 0.08 floor the analytic shadow
+// used (ambient leak floor, kept for continuity).
 // Modes (SceneDesc::shadow_mode): 0 = off (shadow 1,
 // quantification twin), 1 = analytic occluder sphere
 // (synthetic exec-oracle scene, pinned), 2 = this atlas
@@ -39,6 +55,35 @@
 pub const SHADOW_RES: u32 = 128;
 pub const SHADOW_BIAS: f32 = 0.03;
 pub const SHADOW_FLOOR: f32 = 0.08;
+/// PCSS penumbra cap in atlas texels (5x5 taps at step
+/// r/2 span at most +-4 texels; wider true penumbrae
+/// truncate, registered tap-cap residual).
+pub const SHADOW_PENUMBRA_MAX_TEXELS: f32 = 4.0;
+
+/// PCSS penumbra radius in atlas texels (header
+/// derivation). Pure: emitter <= 0 (point light),
+/// blocker <= 0, or receiver at/before the blocker
+/// gives exactly 0 (hard/contact); radius grows with
+/// emitter size and blocker-receiver separation and
+/// shrinks with cone width, capped. GPU mirrors this
+/// arithmetic (gpu_shadow + gpu_plan GLSL).
+pub fn penumbra_radius_texels(
+    emitter_radius: f32,
+    dist: f32,
+    blocker: f32,
+    tan_outer: f32,
+) -> f32 {
+    if !(emitter_radius > 0.0)
+        || !(blocker > 0.0)
+        || !(dist > blocker)
+        || !(tan_outer > 0.0)
+    {
+        return 0.0;
+    }
+    let r_world = emitter_radius * (dist - blocker) / blocker;
+    let texel_world = 2.0 * dist * tan_outer / SHADOW_RES as f32;
+    (r_world / texel_world).min(SHADOW_PENUMBRA_MAX_TEXELS)
+}
 pub const SHADOW_MODE_OFF: f32 = 0.0;
 pub const SHADOW_MODE_ANALYTIC: f32 = 1.0;
 pub const SHADOW_MODE_ATLAS: f32 = 2.0;
@@ -321,17 +366,32 @@ pub fn bake_atlas(
     }
 }
 
-/// PCF shadow factor for froxel centre p from light li:
-/// 1 = fully lit, SHADOW_FLOOR = fully occluded.
+fn atlas_texel(atlas: &ShadowAtlas, li: usize, tx: f32, ty: f32) -> f32 {
+    let res = SHADOW_RES as f32;
+    let ix = tx.max(0.0).min(res - 1.0) as usize;
+    let iy = ty.max(0.0).min(res - 1.0) as usize;
+    atlas.depth[li * (SHADOW_RES as usize) * (SHADOW_RES as usize)
+        + iy * (SHADOW_RES as usize)
+        + ix]
+}
+
+/// PCSS shadow factor for froxel centre p from light
+/// li: 1 = fully lit, SHADOW_FLOOR = fully occluded.
+/// emitter_radius is the descriptor panel radius
+/// (welcome softbox 0.38, car headlight 0.07); <= 0 is
+/// the point-light twin, exactly the old 3x3 PCF.
 /// Outside the cone frustum / behind the light / beyond
 /// far: lit (cone falloff already zeroes the source
 /// outside the outer cone; far is registered margin).
-/// GPU scatter mirrors this formula exactly.
+/// GPU scatter mirrors this formula exactly
+/// (gpu_shadow SPIR-V + gpu_plan GLSL, emitter from
+/// the light params block panel_radius slot).
 pub fn sample_atlas(
     atlas: &ShadowAtlas,
     li: usize,
     light_pos: [f32; 3],
     p: [f32; 3],
+    emitter_radius: f32,
 ) -> f32 {
     let frame = atlas.lights[li];
     let rel = sub(p, light_pos);
@@ -347,26 +407,65 @@ pub fn sample_atlas(
         return 1.0;
     }
     let res = SHADOW_RES as f32;
-    let cx = ((u * 0.5 + 0.5) * res).floor() as i32;
-    let cy = ((v * 0.5 + 0.5) * res).floor() as i32;
-    let res_i = SHADOW_RES as i32;
-    let mut lit = 0.0f32;
+    let cx = ((u * 0.5 + 0.5) * res).floor();
+    let cy = ((v * 0.5 + 0.5) * res).floor();
+    // Blocker search + point-light PCF share the 3x3
+    // window: lit count for the twin, occluding-depth
+    // sum/count for the PCSS average blocker.
+    let mut lit3 = 0.0f32;
+    let mut blocker_sum = 0.0f32;
+    let mut blocker_n = 0.0f32;
     let mut dy = -1i32;
     while dy <= 1 {
-        let ty = (cy + dy).max(0).min(res_i - 1) as usize;
         let mut dx = -1i32;
         while dx <= 1 {
-            let tx = (cx + dx).max(0).min(res_i - 1) as usize;
-            let stored = atlas.depth
-                [li * (SHADOW_RES as usize) * (SHADOW_RES as usize)
-                    + ty * (SHADOW_RES as usize)
-                    + tx];
+            let stored = atlas_texel(
+                atlas,
+                li,
+                cx + dx as f32,
+                cy + dy as f32,
+            );
             if stored + SHADOW_BIAS >= dist {
-                lit += 1.0;
+                lit3 += 1.0;
+            } else {
+                blocker_sum += stored;
+                blocker_n += 1.0;
             }
             dx += 1;
         }
         dy += 1;
     }
-    SHADOW_FLOOR + (1.0 - SHADOW_FLOOR) * (lit / 9.0)
+    if !(emitter_radius > 0.0) {
+        return SHADOW_FLOOR + (1.0 - SHADOW_FLOOR) * (lit3 / 9.0);
+    }
+    if blocker_n == 0.0 {
+        return 1.0;
+    }
+    let blocker = blocker_sum / blocker_n;
+    let radius = penumbra_radius_texels(
+        emitter_radius,
+        dist,
+        blocker,
+        frame.tan_outer,
+    );
+    let step = radius * 0.5;
+    let mut lit = 0.0f32;
+    let mut ky = -2i32;
+    while ky <= 2 {
+        let mut kx = -2i32;
+        while kx <= 2 {
+            let stored = atlas_texel(
+                atlas,
+                li,
+                (cx + kx as f32 * step).floor(),
+                (cy + ky as f32 * step).floor(),
+            );
+            if stored + SHADOW_BIAS >= dist {
+                lit += 1.0;
+            }
+            kx += 1;
+        }
+        ky += 1;
+    }
+    SHADOW_FLOOR + (1.0 - SHADOW_FLOOR) * (lit / 25.0)
 }
