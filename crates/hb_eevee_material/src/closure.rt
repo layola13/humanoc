@@ -1,0 +1,692 @@
+// Closure type table + closure value semantics, transcribed
+// from upstream EEVEE (GPL-2.0-or-later, Blender Authors;
+// reference read-only, semantics reimplemented in Rattle):
+//   draw/engines/eevee/eevee_material.hh
+//     eClosureBits, shader_closure_bits_from_flag,
+//     to_gbuffer_bin_count
+//   draw/engines/eevee/shaders/eevee_closure.bsl.hh
+//     light_eval_context_create{,_transmission} type remaps
+//   draw/engines/eevee/shaders/eevee_nodetree_closures_lib.bsl.hh
+//     Reservoir sampling, closure_type_get overloads
+//   gpu/shaders/gpu_shader_codegen_lib.bsl.hh
+//     ClosureType ids, ClosureUndetermined + typed closure
+//     structs, closure_has_transmission, to_closure_*
+//   gpu/GPU_material.hh  GPU_MATFLAG_* bit values
+//
+// One X-macro list per table (iron rule: no reflection) so
+// enum, descriptor table and lookup cannot drift. The ids
+// have upstream TODO gaps (3, 5, 8..11, 14): those ids are
+// refused loudly, never mapped to a neighbour closure.
+// Nothing here evaluates a BSDF: light/BxDF evaluation is
+// GPU shader execution and stays blocked (see lib.rt).
+
+use crate::error::{expect, EeveeMaterialError, EeveeMaterialResult};
+
+/// Which upstream comment block the id sits under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClosureCategory {
+    None,
+    Diffuse,
+    Glossy,
+    Transmission,
+    Bssrdf,
+}
+
+impl ClosureCategory {
+    pub fn name(&self) -> &'static str {
+        match self {
+            ClosureCategory::None => "none",
+            ClosureCategory::Diffuse => "diffuse",
+            ClosureCategory::Glossy => "glossy",
+            ClosureCategory::Transmission => "transmission",
+            ClosureCategory::Bssrdf => "bssrdf",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ClosureDesc {
+    /// ClosureType id (uchar upstream).
+    pub id: u32,
+    pub name: &'static str,
+    pub category: ClosureCategory,
+    /// closure_has_transmission() membership.
+    pub has_transmission: bool,
+    /// Typed closure struct the codegen lib converts into,
+    /// "" for CLOSURE_NONE_ID (no struct upstream).
+    pub struct_name: &'static str,
+    /// What ClosureUndetermined.data carries for this type
+    /// (to_closure_* field picks), "" when unused.
+    pub data_fields: &'static str,
+}
+
+macro_rules! eevee_closures {
+    ($($variant:ident $id:literal $name:literal $cat:ident
+       $trans:literal $struct_name:literal $data:literal);*
+     $(;)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum ClosureType { $($variant),* }
+
+        pub const CLOSURE_TYPE_COUNT: usize = CLOSURE_TYPES.len();
+
+        pub const CLOSURE_TYPES: &[ClosureDesc] = &[
+            $(ClosureDesc {
+                id: $id,
+                name: $name,
+                category: ClosureCategory::$cat,
+                has_transmission: $trans,
+                struct_name: $struct_name,
+                data_fields: $data,
+            }),*
+        ];
+
+        pub const CLOSURE_TYPE_ALL: &[ClosureType] =
+            &[$(ClosureType::$variant),*];
+
+        impl ClosureType {
+            pub fn desc(&self) -> &'static ClosureDesc {
+                // Table order is id order but ids have gaps,
+                // so index by position in CLOSURE_TYPE_ALL,
+                // never by id.
+                let mut i = 0usize;
+                while i < CLOSURE_TYPE_ALL.len() {
+                    if CLOSURE_TYPE_ALL[i] == *self {
+                        return &CLOSURE_TYPES[i];
+                    }
+                    i += 1;
+                }
+                &CLOSURE_TYPES[0]
+            }
+            pub fn id(&self) -> u32 {
+                self.desc().id
+            }
+            pub fn name(&self) -> &'static str {
+                self.desc().name
+            }
+        }
+    };
+}
+
+eevee_closures! {
+    None 0 "CLOSURE_NONE_ID" None false "" "";
+    BsdfDiffuse 1 "CLOSURE_BSDF_DIFFUSE_ID" Diffuse false
+        "ClosureDiffuse" "";
+    BsdfOrenNayar 2 "CLOSURE_BSDF_OREN_NAYAR_ID" Diffuse
+        false "ClosureOrenNayar" "roughness=data.x";
+    BsdfSheen 4 "CLOSURE_BSDF_SHEEN_ID" Diffuse false
+        "ClosureSheen" "roughness=data.x";
+    BsdfTranslucent 6 "CLOSURE_BSDF_TRANSLUCENT_ID" Diffuse
+        true "ClosureTranslucent" "";
+    BsdfMicrofacetGgxReflection 7
+        "CLOSURE_BSDF_MICROFACET_GGX_REFLECTION_ID" Glossy
+        false "ClosureReflection" "roughness=data.x";
+    BsdfMicrofacetGgxRefraction 12
+        "CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID"
+        Transmission true "ClosureRefraction"
+        "roughness=data.x,ior=data.y";
+    BsdfThinGlassTransmission 13
+        "CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID"
+        Transmission true "ClosureThinRefraction"
+        "roughness=data.x";
+    BssrdfBurley 15 "CLOSURE_BSSRDF_BURLEY_ID" Bssrdf false
+        "ClosureSubsurface" "sss_radius=data.xyz"
+}
+
+/// Id -> type. Gap ids (3, 5, 8..11, 14, >=16) are upstream
+/// TODO reservations; refusing them is the honest mapping.
+pub fn closure_type_from_id(
+    id: u32,
+) -> EeveeMaterialResult<ClosureType> {
+    let mut i = 0usize;
+    while i < CLOSURE_TYPES.len() {
+        if CLOSURE_TYPES[i].id == id {
+            return Ok(CLOSURE_TYPE_ALL[i]);
+        }
+        i += 1;
+    }
+    Err(EeveeMaterialError::named(
+        "unknown closure type id (upstream TODO gap or out of range)",
+        "closure",
+    ))
+}
+
+pub fn closure_type_by_name(
+    name: &str,
+) -> EeveeMaterialResult<ClosureType> {
+    let mut i = 0usize;
+    while i < CLOSURE_TYPES.len() {
+        if CLOSURE_TYPES[i].name == name {
+            return Ok(CLOSURE_TYPE_ALL[i]);
+        }
+        i += 1;
+    }
+    Err(EeveeMaterialError::named("unknown closure type", name))
+}
+
+/// closure_has_transmission: translucent / GGX refraction /
+/// thin glass only. Note BSSRDF Burley is NOT in the set
+/// even though its light term is evaluated as transmission
+/// (see light_eval_type_transmission).
+pub fn closure_has_transmission(t: ClosureType) -> bool {
+    t.desc().has_transmission
+}
+
+// ---- ClosureUndetermined value + typed surface params ----
+
+/// gpu_shader_codegen_lib ClosureUndetermined: color, N,
+/// type, and a float4 of per-type data. Value semantics.
+#[derive(Clone, Copy, Debug)]
+pub struct ClosureUndetermined {
+    pub color: [f32; 3],
+    pub n: [f32; 3],
+    pub ty: ClosureType,
+    pub data: [f32; 4],
+}
+
+impl ClosureUndetermined {
+    /// closure_new(type): only the type is set upstream;
+    /// the rest is uninitialised there, zero here (named
+    /// deviation: no uninitialised reads in this crate).
+    pub fn new(ty: ClosureType) -> ClosureUndetermined {
+        ClosureUndetermined {
+            color: [0.0, 0.0, 0.0],
+            n: [0.0, 0.0, 0.0],
+            ty,
+            data: [0.0, 0.0, 0.0, 0.0],
+        }
+    }
+    /// weight(): reduce_add(abs(color)).
+    pub fn weight(&self) -> f32 {
+        abs_f32(self.color[0]) + abs_f32(self.color[1])
+            + abs_f32(self.color[2])
+    }
+}
+
+pub fn abs_f32(v: f32) -> f32 {
+    if v < 0.0 { -v } else { v }
+}
+
+/// The surface parameters a typed closure carries after
+/// to_closure_* conversion. Fields a type does not carry
+/// stay at the zero the conversion never writes; `present`
+/// names which ones are real, so nobody reads a fake ior
+/// off a diffuse closure.
+#[derive(Clone, Copy, Debug)]
+pub struct ClosureSurfaceParams {
+    pub ty: ClosureType,
+    pub color: [f32; 3],
+    pub n: [f32; 3],
+    pub roughness: f32,
+    pub ior: f32,
+    pub sss_radius: [f32; 3],
+    pub has_roughness: bool,
+    pub has_ior: bool,
+    pub has_sss_radius: bool,
+}
+
+/// to_closure_* dispatch. CLOSURE_NONE_ID has no typed
+/// struct upstream: refused, not converted to diffuse
+/// (that remap belongs to light-eval context creation).
+pub fn closure_surface_params(
+    cl: ClosureUndetermined,
+) -> EeveeMaterialResult<ClosureSurfaceParams> {
+    let mut p = ClosureSurfaceParams {
+        ty: cl.ty,
+        color: cl.color,
+        n: cl.n,
+        roughness: 0.0,
+        ior: 0.0,
+        sss_radius: [0.0, 0.0, 0.0],
+        has_roughness: false,
+        has_ior: false,
+        has_sss_radius: false,
+    };
+    match cl.ty {
+        ClosureType::None => {
+            return Err(EeveeMaterialError::new(
+                "CLOSURE_NONE_ID has no typed closure struct",
+            ));
+        }
+        ClosureType::BsdfDiffuse
+        | ClosureType::BsdfTranslucent => {}
+        ClosureType::BsdfOrenNayar
+        | ClosureType::BsdfSheen
+        | ClosureType::BsdfMicrofacetGgxReflection
+        | ClosureType::BsdfThinGlassTransmission => {
+            p.roughness = cl.data[0];
+            p.has_roughness = true;
+        }
+        ClosureType::BsdfMicrofacetGgxRefraction => {
+            p.roughness = cl.data[0];
+            p.has_roughness = true;
+            p.ior = cl.data[1];
+            p.has_ior = true;
+        }
+        ClosureType::BssrdfBurley => {
+            p.sss_radius = [cl.data[0], cl.data[1], cl.data[2]];
+            p.has_sss_radius = true;
+        }
+    }
+    Ok(p)
+}
+
+// ---- Reservoir (eevee_nodetree_closures_lib) ----
+
+/// Reservoir<ClosureUndetermined>: weighted reservoir
+/// sampling over closure candidates during nodetree
+/// evaluation. Pure arithmetic, transcribed exactly,
+/// including the 1e-5 candidate-weight cut and the rand
+/// remapping that keeps it uniform on the chosen branch.
+#[derive(Clone, Copy, Debug)]
+pub struct ClosureReservoir {
+    pub data: ClosureUndetermined,
+    pub rand: f32,
+    pub chosen_weight: f32,
+    pub total_weight: f32,
+    /// Upstream data starts as T{} (type NONE here); this
+    /// flag distinguishes "nothing chosen yet" from a
+    /// chosen NONE closure, which upstream cannot.
+    pub has_data: bool,
+}
+
+impl ClosureReservoir {
+    pub fn reset(rng: f32) -> ClosureReservoir {
+        ClosureReservoir {
+            data: ClosureUndetermined::new(ClosureType::None),
+            rand: rng,
+            chosen_weight: 0.0,
+            total_weight: 0.0,
+            has_data: false,
+        }
+    }
+    pub fn add(
+        &mut self,
+        candidate: ClosureUndetermined,
+        candidate_weight: f32,
+    ) {
+        if candidate_weight < 1e-5 {
+            return;
+        }
+        self.total_weight += candidate_weight;
+        let x = candidate_weight / self.total_weight;
+        let chosen = self.rand < x;
+        if chosen {
+            self.data = candidate;
+            self.chosen_weight = candidate_weight;
+            self.has_data = true;
+        }
+        self.rand = if chosen {
+            self.rand / x
+        } else {
+            (self.rand - x) / (1.0 - x)
+        };
+    }
+    /// closure_select: candidate weight is its color weight.
+    pub fn select(&mut self, candidate: ClosureUndetermined) {
+        let w = candidate.weight();
+        self.add(candidate, w);
+    }
+    pub fn get_final_weight(&self) -> f32 {
+        if self.chosen_weight <= 0.0 {
+            0.0
+        } else {
+            self.total_weight / self.chosen_weight
+        }
+    }
+}
+
+// ---- light-eval context type remaps (eevee_closure) ----
+
+/// light_eval_context_create type decision: NONE becomes
+/// diffuse (avoid UB, shadow pass on emissive surfaces);
+/// transmission closures also become diffuse because
+/// transmission is evaluated in a separate pass and shadow
+/// uses the first reflection closure's normal.
+pub fn light_eval_type(t: ClosureType) -> ClosureType {
+    if t == ClosureType::None || closure_has_transmission(t) {
+        ClosureType::BsdfDiffuse
+    } else {
+        t
+    }
+}
+
+/// light_eval_context_create_transmission type decision:
+/// NONE becomes diffuse; BSSRDF Burley is approximated as
+/// translucent (back-facing term) for the transmission
+/// pass. Everything else keeps its type.
+pub fn light_eval_type_transmission(
+    t: ClosureType,
+) -> ClosureType {
+    if t == ClosureType::None {
+        ClosureType::BsdfDiffuse
+    } else if t == ClosureType::BssrdfBurley {
+        ClosureType::BsdfTranslucent
+    } else {
+        t
+    }
+}
+
+// ---- eClosureBits + GPU_MATFLAG mapping ----
+
+/// GPU_MATFLAG_* values (gpu/GPU_material.hh), only the
+/// ones shader_closure_bits_from_flag reads, plus the
+/// volume pair world sync reads. Bits not listed here set
+/// no closure bit upstream.
+pub const GPU_MATFLAG_DIFFUSE: u32 = 1 << 0;
+pub const GPU_MATFLAG_SUBSURFACE: u32 = 1 << 1;
+pub const GPU_MATFLAG_GLOSSY: u32 = 1 << 2;
+pub const GPU_MATFLAG_REFRACT: u32 = 1 << 3;
+pub const GPU_MATFLAG_EMISSION: u32 = 1 << 4;
+pub const GPU_MATFLAG_TRANSPARENT: u32 = 1 << 5;
+pub const GPU_MATFLAG_HOLDOUT: u32 = 1 << 6;
+pub const GPU_MATFLAG_SHADER_TO_RGBA: u32 = 1 << 7;
+pub const GPU_MATFLAG_AO: u32 = 1 << 8;
+pub const GPU_MATFLAG_COAT: u32 = 1 << 9;
+pub const GPU_MATFLAG_TRANSLUCENT: u32 = 1 << 10;
+pub const GPU_MATFLAG_VOLUME_SCATTER: u32 = 1 << 16;
+pub const GPU_MATFLAG_VOLUME_ABSORPTION: u32 = 1 << 17;
+
+#[derive(Clone, Copy, Debug)]
+pub struct ClosureBitDesc {
+    pub name: &'static str,
+    pub bit: u32,
+    /// GPU_MATFLAG_* that sets it, 0 when no flag maps to
+    /// it in shader_closure_bits_from_flag (CLOSURE_VOLUME
+    /// is declared but never set there).
+    pub gpu_matflag: u32,
+    pub gpu_matflag_name: &'static str,
+}
+
+macro_rules! eevee_closure_bits {
+    ($($variant:ident $name:literal $bit:literal
+       $flag:expr $flag_name:literal);* $(;)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum ClosureBit { $($variant),* }
+
+        pub const CLOSURE_BIT_COUNT: usize =
+            CLOSURE_BITS.len();
+
+        pub const CLOSURE_BITS: &[ClosureBitDesc] = &[
+            $(ClosureBitDesc {
+                name: $name,
+                bit: $bit,
+                gpu_matflag: $flag,
+                gpu_matflag_name: $flag_name,
+            }),*
+        ];
+
+        pub const CLOSURE_BIT_ALL: &[ClosureBit] =
+            &[$(ClosureBit::$variant),*];
+
+        impl ClosureBit {
+            pub fn desc(&self) -> &'static ClosureBitDesc {
+                &CLOSURE_BITS[*self as usize]
+            }
+            pub fn bit(&self) -> u32 {
+                self.desc().bit
+            }
+        }
+    };
+}
+
+eevee_closure_bits! {
+    Diffuse "CLOSURE_DIFFUSE" 1 GPU_MATFLAG_DIFFUSE
+        "GPU_MATFLAG_DIFFUSE";
+    Sss "CLOSURE_SSS" 2 GPU_MATFLAG_SUBSURFACE
+        "GPU_MATFLAG_SUBSURFACE";
+    Reflection "CLOSURE_REFLECTION" 4 GPU_MATFLAG_GLOSSY
+        "GPU_MATFLAG_GLOSSY";
+    Refraction "CLOSURE_REFRACTION" 8 GPU_MATFLAG_REFRACT
+        "GPU_MATFLAG_REFRACT";
+    Translucent "CLOSURE_TRANSLUCENT" 16
+        GPU_MATFLAG_TRANSLUCENT "GPU_MATFLAG_TRANSLUCENT";
+    Transparency "CLOSURE_TRANSPARENCY" 256
+        GPU_MATFLAG_TRANSPARENT "GPU_MATFLAG_TRANSPARENT";
+    Emission "CLOSURE_EMISSION" 512 GPU_MATFLAG_EMISSION
+        "GPU_MATFLAG_EMISSION";
+    Holdout "CLOSURE_HOLDOUT" 1024 GPU_MATFLAG_HOLDOUT
+        "GPU_MATFLAG_HOLDOUT";
+    Volume "CLOSURE_VOLUME" 2048 0 "";
+    AmbientOcclusion "CLOSURE_AMBIENT_OCCLUSION" 4096
+        GPU_MATFLAG_AO "GPU_MATFLAG_AO";
+    ShaderToRgba "CLOSURE_SHADER_TO_RGBA" 8192
+        GPU_MATFLAG_SHADER_TO_RGBA
+        "GPU_MATFLAG_SHADER_TO_RGBA";
+    Clearcoat "CLOSURE_CLEARCOAT" 16384 GPU_MATFLAG_COAT
+        "GPU_MATFLAG_COAT"
+}
+
+pub const CLOSURE_NONE_BITS: u32 = 0;
+/// CLOSURE_TRANSMISSION composite (SSS|REFRACTION|TRANSLUCENT).
+pub const CLOSURE_TRANSMISSION_BITS: u32 =
+    (1 << 1) | (1 << 3) | (1 << 4);
+
+/// shader_closure_bits_from_flag, table-driven off the
+/// same X-macro list. Flags with no closure bit (raycast,
+/// lighting, volume scatter/absorption, ...) set nothing.
+pub fn closure_bits_from_gpu_flags(gpu_flags: u32) -> u32 {
+    let mut bits = 0u32;
+    let mut i = 0usize;
+    while i < CLOSURE_BITS.len() {
+        let d = CLOSURE_BITS[i];
+        if d.gpu_matflag != 0 && (gpu_flags & d.gpu_matflag) != 0
+        {
+            bits |= d.bit;
+        }
+        i += 1;
+    }
+    bits
+}
+
+/// to_gbuffer_bin_count slot mask: diffuse normally slot 0,
+/// but diffuse+translucent without clearcoat moves diffuse
+/// to slot 2 (noise-free special case); SSS / refraction /
+/// translucent share slot 0, reflection slot 1, clearcoat
+/// slot 2. Other bits (transparency, emission, ...) take
+/// no G-buffer closure slot.
+pub fn gbuffer_bin_slot_mask(closure_bits: u32) -> u32 {
+    let mut slots = 0u32;
+    if (closure_bits & ClosureBit::Diffuse.bit()) != 0 {
+        if (closure_bits & ClosureBit::Translucent.bit()) != 0
+            && (closure_bits & ClosureBit::Clearcoat.bit()) == 0
+        {
+            slots |= 1 << 2;
+        } else {
+            slots |= 1 << 0;
+        }
+    }
+    if (closure_bits & ClosureBit::Sss.bit()) != 0 {
+        slots |= 1 << 0;
+    }
+    if (closure_bits & ClosureBit::Refraction.bit()) != 0 {
+        slots |= 1 << 0;
+    }
+    if (closure_bits & ClosureBit::Translucent.bit()) != 0 {
+        slots |= 1 << 0;
+    }
+    if (closure_bits & ClosureBit::Reflection.bit()) != 0 {
+        slots |= 1 << 1;
+    }
+    if (closure_bits & ClosureBit::Clearcoat.bit()) != 0 {
+        slots |= 1 << 2;
+    }
+    slots
+}
+
+pub fn gbuffer_bin_count(closure_bits: u32) -> u32 {
+    let mut mask = gbuffer_bin_slot_mask(closure_bits);
+    let mut count = 0u32;
+    while mask != 0 {
+        count += mask & 1;
+        mask >>= 1;
+    }
+    count
+}
+
+fn close(a: f32, b: f32) -> bool {
+    abs_f32(a - b) < 1e-6
+}
+
+pub fn selftest() -> EeveeMaterialResult<usize> {
+    let mut passed = 0usize;
+    // table: 9 live ids, gaps refused, name round-trip
+    expect(CLOSURE_TYPE_COUNT == 9, "closure count")?;
+    expect(
+        closure_type_from_id(15)? == ClosureType::BssrdfBurley
+            && closure_type_from_id(0)? == ClosureType::None
+            && closure_type_by_name(
+                "CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID",
+            )? == ClosureType::BsdfMicrofacetGgxRefraction,
+        "closure lookup",
+    )?;
+    expect(
+        closure_type_from_id(3).is_err()
+            && closure_type_from_id(5).is_err()
+            && closure_type_from_id(14).is_err()
+            && closure_type_from_id(16).is_err()
+            && closure_type_by_name("CLOSURE_BSDF_TOON_ID")
+                .is_err(),
+        "closure gap ids refused",
+    )?;
+    passed += 1;
+    // transmission set is exactly translucent/refraction/
+    // thin-glass; Burley and sheen are not in it
+    expect(
+        closure_has_transmission(ClosureType::BsdfTranslucent)
+            && closure_has_transmission(
+                ClosureType::BsdfMicrofacetGgxRefraction,
+            )
+            && closure_has_transmission(
+                ClosureType::BsdfThinGlassTransmission,
+            )
+            && !closure_has_transmission(
+                ClosureType::BssrdfBurley,
+            )
+            && !closure_has_transmission(ClosureType::BsdfSheen)
+            && !closure_has_transmission(ClosureType::None),
+        "has_transmission set",
+    )?;
+    passed += 1;
+    // typed params: data picks per type, NONE refused
+    let mut cl = ClosureUndetermined::new(
+        ClosureType::BsdfMicrofacetGgxRefraction,
+    );
+    cl.color = [0.5, -0.25, 1.0];
+    cl.data = [0.3, 1.45, 9.0, 9.0];
+    let p = closure_surface_params(cl)?;
+    expect(
+        p.has_roughness && close(p.roughness, 0.3)
+            && p.has_ior && close(p.ior, 1.45)
+            && !p.has_sss_radius
+            && close(cl.weight(), 1.75),
+        "refraction params + weight",
+    )?;
+    let mut sss =
+        ClosureUndetermined::new(ClosureType::BssrdfBurley);
+    sss.data = [1.0, 0.5, 0.25, 7.0];
+    let p = closure_surface_params(sss)?;
+    expect(
+        p.has_sss_radius && p.sss_radius[1] == 0.5
+            && !p.has_roughness,
+        "sss params",
+    )?;
+    expect(
+        closure_surface_params(ClosureUndetermined::new(
+            ClosureType::None,
+        ))
+        .is_err(),
+        "none params refused",
+    )?;
+    passed += 1;
+    // reservoir: sub-threshold candidate ignored entirely;
+    // rand remap pinned on both branches
+    let mut r = ClosureReservoir::reset(0.5);
+    let mut tiny =
+        ClosureUndetermined::new(ClosureType::BsdfDiffuse);
+    tiny.color = [1e-6, 0.0, 0.0];
+    r.select(tiny);
+    expect(
+        !r.has_data && r.total_weight == 0.0
+            && r.get_final_weight() == 0.0,
+        "reservoir threshold",
+    )?;
+    let mut a =
+        ClosureUndetermined::new(ClosureType::BsdfDiffuse);
+    a.color = [1.0, 0.0, 0.0];
+    r.select(a); // x=1, rand 0.5<1 chosen, rand=0.5
+    expect(
+        r.has_data && close(r.rand, 0.5)
+            && close(r.get_final_weight(), 1.0),
+        "reservoir first pick",
+    )?;
+    let mut b = ClosureUndetermined::new(
+        ClosureType::BsdfMicrofacetGgxReflection,
+    );
+    b.color = [3.0, 0.0, 0.0];
+    r.select(b); // total 4, x=0.75, rand 0.5<0.75 chosen
+    expect(
+        r.data.ty == ClosureType::BsdfMicrofacetGgxReflection
+            && close(r.rand, 0.5 / 0.75)
+            && close(r.get_final_weight(), 4.0 / 3.0),
+        "reservoir second pick",
+    )?;
+    let mut r2 = ClosureReservoir::reset(0.9);
+    r2.select(a); // x=1 chosen, rand 0.9
+    r2.select(a); // total 2, x=0.5, rand 0.9 not chosen,
+    // rand=(0.9-0.5)/0.5=0.8
+    expect(close(r2.rand, 0.8), "reservoir reject remap")?;
+    passed += 1;
+    // light-eval remaps
+    expect(
+        light_eval_type(ClosureType::None)
+            == ClosureType::BsdfDiffuse
+            && light_eval_type(ClosureType::BsdfTranslucent)
+                == ClosureType::BsdfDiffuse
+            && light_eval_type(ClosureType::BssrdfBurley)
+                == ClosureType::BssrdfBurley
+            && light_eval_type_transmission(ClosureType::None)
+                == ClosureType::BsdfDiffuse
+            && light_eval_type_transmission(
+                ClosureType::BssrdfBurley,
+            ) == ClosureType::BsdfTranslucent
+            && light_eval_type_transmission(
+                ClosureType::BsdfTranslucent,
+            ) == ClosureType::BsdfTranslucent,
+        "light eval remaps",
+    )?;
+    passed += 1;
+    // closure bits from GPU flags; volume flag sets nothing
+    let bits = closure_bits_from_gpu_flags(
+        GPU_MATFLAG_DIFFUSE | GPU_MATFLAG_GLOSSY
+            | GPU_MATFLAG_COAT | GPU_MATFLAG_VOLUME_SCATTER,
+    );
+    expect(
+        bits == ClosureBit::Diffuse.bit()
+            | ClosureBit::Reflection.bit()
+            | ClosureBit::Clearcoat.bit()
+            && closure_bits_from_gpu_flags(0) == 0
+            && CLOSURE_TRANSMISSION_BITS == 0b11010,
+        "closure bits mapping",
+    )?;
+    passed += 1;
+    // gbuffer bins incl. diffuse+translucent special case
+    let d = ClosureBit::Diffuse.bit();
+    let t = ClosureBit::Translucent.bit();
+    let c = ClosureBit::Clearcoat.bit();
+    let rfl = ClosureBit::Reflection.bit();
+    expect(
+        gbuffer_bin_count(0) == 0
+            && gbuffer_bin_count(d) == 1
+            && gbuffer_bin_slot_mask(d | t) == 0b101
+            && gbuffer_bin_count(d | t) == 2
+            && gbuffer_bin_slot_mask(d | t | c) == 0b101
+            && gbuffer_bin_count(d | rfl | c) == 3
+            && gbuffer_bin_count(
+                ClosureBit::Emission.bit()
+                    | ClosureBit::Transparency.bit(),
+            ) == 0,
+        "gbuffer bin count",
+    )?;
+    passed += 1;
+    Ok(passed)
+}

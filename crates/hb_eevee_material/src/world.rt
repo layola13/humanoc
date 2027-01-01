@@ -1,0 +1,593 @@
+// World / background semantics, transcribed from upstream
+// (GPL-2.0-or-later, Blender Authors; reference read-only):
+//   draw/engines/eevee/eevee_world.{hh,cc}
+//     World::sync / sync_volume world selection order,
+//     sun_threshold, default (black) world substitution
+//   draw/engines/eevee/shaders/eevee_surf_world.bsl.hh
+//     surf_world background output math,
+//     closure_to_rgba_world, background blur mix factors
+//   draw/engines/eevee/shaders/eevee_colorspace_lib.bsl.hh
+//     safe_color, brightness_clamp_max
+//   makesdna/DNA_world_types.h  World sun/probe fields
+//
+// The world nodetree evaluation itself (nodetree_surface)
+// is node-graph codegen + GPU execution and stays blocked;
+// emission/transmittance/holdout arrive here as inputs,
+// exactly the values surf_world reads off ShadingData.
+
+use crate::closure::{abs_f32, GPU_MATFLAG_VOLUME_ABSORPTION, GPU_MATFLAG_VOLUME_SCATTER};
+use crate::error::{expect, EeveeMaterialError, EeveeMaterialResult};
+use crate::options::GpuMaterialStatus;
+
+// ---- DNA world parameters EEVEE reads ----
+
+pub const WO_USE_EEVEE_FINITE_VOLUME: u32 = 1 << 3;
+pub const WO_USE_SUN_SHADOW: u32 = 1 << 4;
+pub const WO_USE_SUN_SHADOW_JITTER: u32 = 1 << 5;
+/// DNA default flag.
+pub const WO_FLAG_DEFAULT: u32 = WO_USE_SUN_SHADOW;
+
+/// eLightProbeResolution: value is log2 of the resolution.
+pub const LIGHT_PROBE_RESOLUTION_128: i32 = 7;
+pub const LIGHT_PROBE_RESOLUTION_256: i32 = 8;
+pub const LIGHT_PROBE_RESOLUTION_512: i32 = 9;
+pub const LIGHT_PROBE_RESOLUTION_1024: i32 = 10;
+pub const LIGHT_PROBE_RESOLUTION_2048: i32 = 11;
+pub const LIGHT_PROBE_RESOLUTION_4096: i32 = 12;
+
+#[derive(Clone, Copy, Debug)]
+pub struct WorldParams {
+    pub flag: u32,
+    pub probe_resolution: i32,
+    pub sun_threshold: f32,
+    /// Radians (DNA stores DEG2RADF(0.526)).
+    pub sun_angle: f32,
+    pub sun_shadow_maximum_resolution: f32,
+    pub sun_shadow_jitter_overblur: f32,
+    pub sun_shadow_filter_radius: f32,
+    /// Horizon color (horr/horg/horb), legacy background.
+    pub horizon: [f32; 3],
+}
+
+impl WorldParams {
+    pub fn defaults() -> WorldParams {
+        WorldParams {
+            flag: WO_FLAG_DEFAULT,
+            probe_resolution: LIGHT_PROBE_RESOLUTION_1024,
+            sun_threshold: 10.0,
+            sun_angle: 0.526 * 3.141592653589793 / 180.0,
+            sun_shadow_maximum_resolution: 0.001,
+            sun_shadow_jitter_overblur: 0.0,
+            sun_shadow_filter_radius: 1.0,
+            horizon: [0.05, 0.05, 0.05],
+        }
+    }
+    pub fn use_sun_shadow(&self) -> bool {
+        (self.flag & WO_USE_SUN_SHADOW) != 0
+    }
+    pub fn use_sun_shadow_jitter(&self) -> bool {
+        (self.flag & WO_USE_SUN_SHADOW_JITTER) != 0
+    }
+    pub fn probe_resolution_px(
+        &self,
+    ) -> EeveeMaterialResult<u32> {
+        if self.probe_resolution >= LIGHT_PROBE_RESOLUTION_128
+            && self.probe_resolution
+                <= LIGHT_PROBE_RESOLUTION_4096
+        {
+            Ok(1u32 << (self.probe_resolution as u32))
+        } else {
+            Err(EeveeMaterialError::new(
+                "probe_resolution outside upstream set",
+            ))
+        }
+    }
+    pub fn validate(&self) -> EeveeMaterialResult<()> {
+        self.probe_resolution_px()?;
+        let floats = [
+            self.sun_threshold,
+            self.sun_angle,
+            self.sun_shadow_maximum_resolution,
+            self.sun_shadow_jitter_overblur,
+            self.sun_shadow_filter_radius,
+            self.horizon[0],
+            self.horizon[1],
+            self.horizon[2],
+        ];
+        let mut i = 0usize;
+        while i < floats.len() {
+            crate::surface::validate_number(
+                "world parameter",
+                floats[i],
+            )?;
+            i += 1;
+        }
+        Ok(())
+    }
+}
+
+/// World::sun_threshold: no sun extraction while baking;
+/// studio light scales by studiolight intensity.
+pub fn sun_threshold(
+    params: WorldParams,
+    is_baking: bool,
+    use_studio_light: bool,
+    studiolight_intensity: f32,
+) -> f32 {
+    if is_baking {
+        return 0.0;
+    }
+    if use_studio_light {
+        params.sun_threshold * studiolight_intensity
+    } else {
+        params.sun_threshold
+    }
+}
+
+// ---- world selection (World::sync / sync_volume) ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorldSource {
+    Scene,
+    Lookdev,
+    /// Dummy black default world ("EEVEE default world").
+    DefaultBlack,
+    ViewLayerOverride,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct WorldVolumeState {
+    pub has_volume: bool,
+    pub has_volume_scatter: bool,
+    pub has_volume_absorption: bool,
+    /// pipelines.world_volume always syncs (parameter
+    /// buffer clearing), even with no volume shader.
+    pub sync_world_volume_pipeline: bool,
+    /// volume.world_sync runs when volume appears or was
+    /// present last sync.
+    pub sync_volume_module: bool,
+}
+
+/// sync_volume decision: only the scene world nodetree can
+/// carry a volume shader, studio light never does; flags
+/// count only on GPU_MAT_SUCCESS.
+pub fn world_volume_state(
+    use_studio_light: bool,
+    scene_world_has_nodetree: bool,
+    status: Option<GpuMaterialStatus>,
+    has_volume_output: bool,
+    gpu_matflags: u32,
+    had_volume: bool,
+) -> WorldVolumeState {
+    let attempted =
+        !use_studio_light && scene_world_has_nodetree;
+    let success = attempted
+        && match status {
+            Some(GpuMaterialStatus::Success) => true,
+            _ => false,
+        };
+    let has_volume = success && has_volume_output;
+    WorldVolumeState {
+        has_volume,
+        has_volume_scatter: success
+            && (gpu_matflags & GPU_MATFLAG_VOLUME_SCATTER) != 0,
+        has_volume_absorption: success
+            && (gpu_matflags & GPU_MATFLAG_VOLUME_ABSORPTION)
+                != 0,
+        sync_world_volume_pipeline: true,
+        sync_volume_module: has_volume || had_volume,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct WorldSyncInputs {
+    pub use_studio_light: bool,
+    /// SCE_LAY_SKY view-layer flag.
+    pub layer_sky: bool,
+    pub has_volume_absorption: bool,
+    pub has_world_override: bool,
+    pub scene_has_world: bool,
+    pub is_viewport: bool,
+    pub world_recalc: bool,
+    pub lookdev_updated: bool,
+    pub original_world_changed: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct WorldSyncDecision {
+    pub source: WorldSource,
+    /// nodetree falls back to the default world's tree
+    /// when the chosen world has none.
+    pub nodetree_from_default: bool,
+    pub has_update: bool,
+    /// Viewport + update resets sampling (lookdev edits).
+    pub reset_sampling: bool,
+}
+
+/// World::sync selection order, branch for branch. The
+/// subtle part: the view-layer override is applied, and
+/// *then* volume absorption replaces even the override
+/// with the black default world.
+pub fn world_sync_decision(
+    input: WorldSyncInputs,
+    chosen_world_has_nodetree: bool,
+) -> WorldSyncDecision {
+    let mut has_update = input.world_recalc;
+    let mut source = if input.use_studio_light {
+        has_update = has_update || input.lookdev_updated;
+        WorldSource::Lookdev
+    } else if !input.layer_sky {
+        WorldSource::DefaultBlack
+    } else if input.has_volume_absorption {
+        WorldSource::DefaultBlack
+    } else if input.scene_has_world {
+        WorldSource::Scene
+    } else {
+        // scene_world_get falls back to the default world.
+        WorldSource::DefaultBlack
+    };
+    if input.has_world_override {
+        source = WorldSource::ViewLayerOverride;
+    }
+    if input.has_volume_absorption {
+        source = WorldSource::DefaultBlack;
+    }
+    if input.original_world_changed {
+        has_update = true;
+    }
+    WorldSyncDecision {
+        source,
+        nodetree_from_default: !chosen_world_has_nodetree,
+        has_update,
+        reset_sampling: input.is_viewport && has_update,
+    }
+}
+
+/// After world_shader_get: FAILED retries once with the
+/// default world, QUEUED means not ready this sync.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorldShaderOutcome {
+    Ready,
+    RetryDefaultWorld,
+    NotReadyQueued,
+}
+
+pub fn world_shader_outcome(
+    status: GpuMaterialStatus,
+) -> WorldShaderOutcome {
+    match status {
+        GpuMaterialStatus::Success => WorldShaderOutcome::Ready,
+        GpuMaterialStatus::Failed => {
+            WorldShaderOutcome::RetryDefaultWorld
+        }
+        GpuMaterialStatus::Queued => {
+            WorldShaderOutcome::NotReadyQueued
+        }
+    }
+}
+
+/// Background opacity / blur sources: studio light reads
+/// lookdev, otherwise film opacity and no blur.
+pub fn background_opacity_blur(
+    use_studio_light: bool,
+    lookdev_opacity: f32,
+    lookdev_blur: f32,
+    film_opacity: f32,
+) -> (f32, f32) {
+    if use_studio_light {
+        (lookdev_opacity, lookdev_blur)
+    } else {
+        (film_opacity, 0.0)
+    }
+}
+
+// ---- surf_world background math ----
+
+pub fn saturate(v: f32) -> f32 {
+    if v < 0.0 {
+        0.0
+    } else if v > 1.0 {
+        1.0
+    } else {
+        v
+    }
+}
+
+pub fn average3(v: [f32; 3]) -> f32 {
+    (v[0] + v[1] + v[2]) / 3.0
+}
+
+/// colorspace::safe_color: clamp to [0, 1e20] per channel.
+pub fn safe_color(c: [f32; 3]) -> [f32; 3] {
+    let mut out = [0.0f32; 3];
+    let mut i = 0usize;
+    while i < 3 {
+        out[i] = if c[i] < 0.0 {
+            0.0
+        } else if c[i] > 1e20 {
+            1e20
+        } else {
+            c[i]
+        };
+        i += 1;
+    }
+    out
+}
+
+/// colorspace::brightness_clamp_max: scale down (never up,
+/// no hue shift) so max |component| fits the limit.
+pub fn brightness_clamp_max(
+    color: [f32; 3],
+    limit: f32,
+) -> [f32; 3] {
+    let mut m = abs_f32(color[0]);
+    if abs_f32(color[1]) > m {
+        m = abs_f32(color[1]);
+    }
+    if abs_f32(color[2]) > m {
+        m = abs_f32(color[2]);
+    }
+    let denom = if m > 1e-8 { m } else { 1e-8 };
+    let scale = saturate(limit / denom);
+    [
+        color[0] * scale,
+        color[1] * scale,
+        color[2] * scale,
+    ]
+}
+
+/// Camera-ray radiance cap (16-bit float max).
+pub const WORLD_CAMERA_RADIANCE_MAX: f32 = 65504.0;
+
+#[derive(Clone, Copy, Debug)]
+pub struct BackgroundOutput {
+    pub background: [f32; 4],
+    /// Environment render-pass output: alpha inverted,
+    /// rgb premultiplied by it.
+    pub environment: [f32; 4],
+}
+
+/// surf_world output math without blur (blur needs probe
+/// sampling: blocked, see background_blur_factors).
+/// holdout is saturated first; rgb = safe_color(emission)
+/// * (1-holdout); alpha = saturate(avg(transmittance)) *
+/// holdout; camera ray clamps brightness; finally the
+/// whole background mixes toward opaque black by
+/// world_opacity_fade.
+pub fn background_output(
+    emission: [f32; 3],
+    transmittance: [f32; 3],
+    holdout: f32,
+    is_camera_ray: bool,
+    world_opacity_fade: f32,
+) -> BackgroundOutput {
+    let holdout = saturate(holdout);
+    let safe = safe_color(emission);
+    let mut rgb = [
+        safe[0] * (1.0 - holdout),
+        safe[1] * (1.0 - holdout),
+        safe[2] * (1.0 - holdout),
+    ];
+    let alpha = saturate(average3(transmittance)) * holdout;
+    if is_camera_ray {
+        rgb = brightness_clamp_max(rgb, WORLD_CAMERA_RADIANCE_MAX);
+    }
+    let env_alpha = 1.0 - alpha;
+    let environment = [
+        rgb[0] * env_alpha,
+        rgb[1] * env_alpha,
+        rgb[2] * env_alpha,
+        env_alpha,
+    ];
+    let fade = world_opacity_fade;
+    BackgroundOutput {
+        background: [
+            rgb[0] * fade,
+            rgb[1] * fade,
+            rgb[2] * fade,
+            1.0 * (1.0 - fade) + alpha * fade,
+        ],
+        environment,
+    }
+}
+
+/// closure_to_rgba_world: rgb zero, alpha =
+/// saturate(1 - avg(transmittance)).
+pub fn closure_to_rgba_world(
+    transmittance: [f32; 3],
+) -> [f32; 4] {
+    [
+        0.0,
+        0.0,
+        0.0,
+        saturate(1.0 - average3(transmittance)),
+    ]
+}
+
+/// Background blur factors: lod = max(1, base_lod),
+/// mix = min(1, base_lod), where base_lod comes from
+/// lightprobe roughness_to_lod (probe line's table).
+/// Sampling the probe / SH volume is GPU execution and
+/// blocked; only the factor derivation lives here.
+pub fn background_blur_factors(base_lod: f32) -> (f32, f32) {
+    let lod = if base_lod > 1.0 { base_lod } else { 1.0 };
+    let mix = if base_lod < 1.0 { base_lod } else { 1.0 };
+    (lod, mix)
+}
+
+fn close(a: f32, b: f32) -> bool {
+    abs_f32(a - b) < 1e-6
+}
+
+fn sync_inputs() -> WorldSyncInputs {
+    WorldSyncInputs {
+        use_studio_light: false,
+        layer_sky: true,
+        has_volume_absorption: false,
+        has_world_override: false,
+        scene_has_world: true,
+        is_viewport: true,
+        world_recalc: false,
+        lookdev_updated: false,
+        original_world_changed: false,
+    }
+}
+
+pub fn selftest() -> EeveeMaterialResult<usize> {
+    let mut passed = 0usize;
+    let d = WorldParams::defaults();
+    d.validate()?;
+    expect(
+        d.use_sun_shadow() && !d.use_sun_shadow_jitter()
+            && d.probe_resolution_px()? == 1024
+            && close(d.sun_threshold, 10.0)
+            && close(sun_threshold(d, true, false, 1.0), 0.0)
+            && close(sun_threshold(d, false, true, 0.5), 5.0)
+            && close(sun_threshold(d, false, false, 0.5), 10.0),
+        "world defaults / sun threshold",
+    )?;
+    let mut bad = d;
+    bad.probe_resolution = 13;
+    expect(bad.validate().is_err(), "probe resolution refused")?;
+    passed += 1;
+    // volume state: studio/no-tree/queued all clear flags,
+    // pipeline still syncs, module syncs on disappearance
+    let v = world_volume_state(
+        false,
+        true,
+        Some(GpuMaterialStatus::Success),
+        true,
+        GPU_MATFLAG_VOLUME_SCATTER
+            | GPU_MATFLAG_VOLUME_ABSORPTION,
+        false,
+    );
+    expect(
+        v.has_volume && v.has_volume_scatter
+            && v.has_volume_absorption
+            && v.sync_world_volume_pipeline
+            && v.sync_volume_module,
+        "world volume success",
+    )?;
+    let v = world_volume_state(
+        true,
+        true,
+        Some(GpuMaterialStatus::Success),
+        true,
+        GPU_MATFLAG_VOLUME_ABSORPTION,
+        true,
+    );
+    expect(
+        !v.has_volume && !v.has_volume_absorption
+            && v.sync_world_volume_pipeline
+            && v.sync_volume_module,
+        "studio light has no world volume",
+    )?;
+    passed += 1;
+    // selection order incl. override-then-absorption
+    expect(
+        world_sync_decision(sync_inputs(), true).source
+            == WorldSource::Scene,
+        "scene world",
+    )?;
+    let mut input = sync_inputs();
+    input.has_world_override = true;
+    input.has_volume_absorption = true;
+    expect(
+        world_sync_decision(input, true).source
+            == WorldSource::DefaultBlack,
+        "absorption overrides the override",
+    )?;
+    input = sync_inputs();
+    input.layer_sky = false;
+    expect(
+        world_sync_decision(input, true).source
+            == WorldSource::DefaultBlack,
+        "sky layer off",
+    )?;
+    input = sync_inputs();
+    input.use_studio_light = true;
+    input.lookdev_updated = true;
+    let dec = world_sync_decision(input, false);
+    expect(
+        dec.source == WorldSource::Lookdev && dec.has_update
+            && dec.reset_sampling
+            && dec.nodetree_from_default,
+        "lookdev world",
+    )?;
+    input = sync_inputs();
+    input.scene_has_world = false;
+    expect(
+        world_sync_decision(input, true).source
+            == WorldSource::DefaultBlack,
+        "no scene world",
+    )?;
+    expect(
+        world_shader_outcome(GpuMaterialStatus::Failed)
+            == WorldShaderOutcome::RetryDefaultWorld
+            && world_shader_outcome(GpuMaterialStatus::Queued)
+                == WorldShaderOutcome::NotReadyQueued
+            && background_opacity_blur(true, 0.5, 0.25, 1.0)
+                == (0.5, 0.25)
+            && background_opacity_blur(false, 0.5, 0.25, 1.0)
+                == (1.0, 0.0),
+        "world shader outcome / opacity",
+    )?;
+    passed += 1;
+    // background math: holdout, env pass, fade, clamp
+    let out = background_output(
+        [2.0, 1.0, -1.0],
+        [0.6, 0.6, 0.6],
+        0.5,
+        false,
+        1.0,
+    );
+    expect(
+        close(out.background[0], 1.0)
+            && close(out.background[1], 0.5)
+            && close(out.background[2], 0.0)
+            && close(out.background[3], 0.3)
+            && close(out.environment[3], 0.7)
+            && close(out.environment[0], 0.7),
+        "background output",
+    )?;
+    let faded = background_output(
+        [2.0, 1.0, 0.0],
+        [1.0, 1.0, 1.0],
+        0.0,
+        false,
+        0.0,
+    );
+    expect(
+        faded.background == [0.0, 0.0, 0.0, 1.0],
+        "opacity fade to opaque black",
+    )?;
+    let clamped = background_output(
+        [131008.0, 65504.0, 0.0],
+        [0.0, 0.0, 0.0],
+        0.0,
+        true,
+        1.0,
+    );
+    expect(
+        close(clamped.background[0], 65504.0)
+            && close(clamped.background[1], 32752.0),
+        "camera radiance clamp keeps ratio",
+    )?;
+    let probe_ray = background_output(
+        [131008.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        0.0,
+        false,
+        1.0,
+    );
+    expect(
+        probe_ray.background[0] == 131008.0
+            && closure_to_rgba_world([0.25, 0.25, 0.25])[3]
+                == 0.75
+            && background_blur_factors(0.5) == (1.0, 0.5)
+            && background_blur_factors(3.0) == (3.0, 1.0),
+        "probe ray unclamped / rgba / blur factors",
+    )?;
+    passed += 1;
+    Ok(passed)
+}

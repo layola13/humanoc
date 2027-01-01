@@ -1,0 +1,880 @@
+// Material options derivation: pipeline/geometry tables,
+// shader uuid packing, MaterialKey / ShaderKey options,
+// and the material_sync / material_pass_get pass plan.
+// Transcribed from upstream (GPL-2.0-or-later, Blender
+// Authors; reference read-only):
+//   draw/engines/eevee/eevee_material_shared.hh
+//     eMaterialPipeline (12), eMaterialGeometry (6)
+//   draw/engines/eevee/eevee_material.{hh,cc}
+//     shader_uuid_from_material_type /
+//     material_type_from_shader_uuid, MaterialKey,
+//     ShaderKey, MaterialModule::begin_sync,
+//     material_pass_get, material_sync,
+//     default_materials_load
+//   makesdna/DNA_object_types.h  OB_HIDE_* values
+//
+// This is the decision face only: which passes a material
+// needs and which key bins it. Compiling the shader for a
+// pass (GPU_material) and executing it are blocked, see
+// lib.rt. Presence facts (has_surface_output etc.) are
+// inputs here because upstream reads them off the compiled
+// GPUMaterial; this crate never invents them.
+
+use crate::closure::closure_bits_from_gpu_flags;
+use crate::error::{expect, EeveeMaterialError, EeveeMaterialResult};
+use crate::surface::{
+    to_displacement_type, to_thickness_type, ObjectKind,
+    MA_BL_TRANSPARENT_SHADOW, MA_SURFACE_METHOD_FORWARD,
+    MAT_PROBE_NONE,
+};
+
+// ---- eMaterialPipeline / eMaterialGeometry (X-macro) ----
+
+#[derive(Clone, Copy, Debug)]
+pub struct PipelineDesc {
+    pub name: &'static str,
+    pub value: u32,
+}
+
+macro_rules! eevee_pipelines {
+    ($($variant:ident $name:literal $value:literal);*
+     $(;)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum MaterialPipeline { $($variant),* }
+
+        pub const MATERIAL_PIPELINE_COUNT: usize =
+            MATERIAL_PIPELINES.len();
+
+        pub const MATERIAL_PIPELINES: &[PipelineDesc] = &[
+            $(PipelineDesc { name: $name, value: $value }),*
+        ];
+
+        pub const MATERIAL_PIPELINE_ALL: &[MaterialPipeline] =
+            &[$(MaterialPipeline::$variant),*];
+
+        impl MaterialPipeline {
+            pub fn desc(&self) -> &'static PipelineDesc {
+                &MATERIAL_PIPELINES[*self as usize]
+            }
+            pub fn value(&self) -> u32 {
+                self.desc().value
+            }
+            pub fn name(&self) -> &'static str {
+                self.desc().name
+            }
+        }
+    };
+}
+
+eevee_pipelines! {
+    Deferred "MAT_PIPE_DEFERRED" 0;
+    Forward "MAT_PIPE_FORWARD" 1;
+    PrepassDeferred "MAT_PIPE_PREPASS_DEFERRED" 2;
+    PrepassDeferredVelocity
+        "MAT_PIPE_PREPASS_DEFERRED_VELOCITY" 3;
+    PrepassForward "MAT_PIPE_PREPASS_FORWARD" 4;
+    PrepassForwardVelocity
+        "MAT_PIPE_PREPASS_FORWARD_VELOCITY" 5;
+    PrepassOverlap "MAT_PIPE_PREPASS_OVERLAP" 6;
+    PrepassPlanar "MAT_PIPE_PREPASS_PLANAR" 7;
+    VolumeOccupancy "MAT_PIPE_VOLUME_OCCUPANCY" 8;
+    VolumeMaterial "MAT_PIPE_VOLUME_MATERIAL" 9;
+    Shadow "MAT_PIPE_SHADOW" 10;
+    Capture "MAT_PIPE_CAPTURE" 11
+}
+
+impl MaterialPipeline {
+    pub fn from_value(
+        value: u32,
+    ) -> EeveeMaterialResult<MaterialPipeline> {
+        let mut i = 0usize;
+        while i < MATERIAL_PIPELINES.len() {
+            if MATERIAL_PIPELINES[i].value == value {
+                return Ok(MATERIAL_PIPELINE_ALL[i]);
+            }
+            i += 1;
+        }
+        Err(EeveeMaterialError::new(
+            "material pipeline value out of upstream set",
+        ))
+    }
+    pub fn is_volume(&self) -> bool {
+        *self == MaterialPipeline::VolumeOccupancy
+            || *self == MaterialPipeline::VolumeMaterial
+    }
+    /// is_forward set in material_pass_get.
+    pub fn is_forward(&self) -> bool {
+        *self == MaterialPipeline::Forward
+            || *self == MaterialPipeline::PrepassForward
+            || *self == MaterialPipeline::PrepassForwardVelocity
+            || *self == MaterialPipeline::PrepassOverlap
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct GeometryDesc {
+    pub name: &'static str,
+    pub value: u32,
+}
+
+macro_rules! eevee_geometries {
+    ($($variant:ident $name:literal $value:literal);*
+     $(;)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum MaterialGeometry { $($variant),* }
+
+        pub const MATERIAL_GEOMETRY_COUNT: usize =
+            MATERIAL_GEOMETRIES.len();
+
+        pub const MATERIAL_GEOMETRIES: &[GeometryDesc] = &[
+            $(GeometryDesc { name: $name, value: $value }),*
+        ];
+
+        pub const MATERIAL_GEOMETRY_ALL: &[MaterialGeometry] =
+            &[$(MaterialGeometry::$variant),*];
+
+        impl MaterialGeometry {
+            pub fn desc(&self) -> &'static GeometryDesc {
+                &MATERIAL_GEOMETRIES[*self as usize]
+            }
+            pub fn value(&self) -> u32 {
+                self.desc().value
+            }
+            pub fn name(&self) -> &'static str {
+                self.desc().name
+            }
+        }
+    };
+}
+
+// MAT_GEOM_VOLUME sits after the surface geometries on
+// purpose (geometry_type_has_surface), MAT_GEOM_WORLD is
+// the background/HDRI shader geometry.
+eevee_geometries! {
+    Mesh "MAT_GEOM_MESH" 0;
+    PointCloud "MAT_GEOM_POINTCLOUD" 1;
+    Curves "MAT_GEOM_CURVES" 2;
+    Gsplat "MAT_GEOM_GSPLAT" 3;
+    Volume "MAT_GEOM_VOLUME" 4;
+    World "MAT_GEOM_WORLD" 5
+}
+
+impl MaterialGeometry {
+    pub fn from_value(
+        value: u32,
+    ) -> EeveeMaterialResult<MaterialGeometry> {
+        let mut i = 0usize;
+        while i < MATERIAL_GEOMETRIES.len() {
+            if MATERIAL_GEOMETRIES[i].value == value {
+                return Ok(MATERIAL_GEOMETRY_ALL[i]);
+            }
+            i += 1;
+        }
+        Err(EeveeMaterialError::new(
+            "material geometry value out of upstream set",
+        ))
+    }
+}
+
+/// geometry_type_has_surface: value < MAT_GEOM_VOLUME, so
+/// world geometry has no surface either.
+pub fn geometry_type_has_surface(g: MaterialGeometry) -> bool {
+    g.value() < MaterialGeometry::Volume.value()
+}
+
+/// to_material_geometry / to_pointcloud_material_geometry.
+pub fn to_material_geometry(
+    kind: ObjectKind,
+) -> MaterialGeometry {
+    match kind {
+        ObjectKind::Curves => MaterialGeometry::Curves,
+        ObjectKind::Volume => MaterialGeometry::Volume,
+        ObjectKind::PointCloud => MaterialGeometry::PointCloud,
+        ObjectKind::Gsplat => MaterialGeometry::Gsplat,
+        ObjectKind::Mesh => MaterialGeometry::Mesh,
+    }
+}
+
+// ---- shader uuid packing ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShaderUuidParts {
+    pub pipeline: MaterialPipeline,
+    pub geometry: MaterialGeometry,
+    pub displacement: u32,
+    pub thickness: u32,
+    pub transparent_shadows: bool,
+}
+
+/// shader_uuid_from_material_type bit layout:
+/// geometry[0..4) pipeline[4..8) displacement[8]
+/// thickness[9] transparent_shadows[10]. Upstream asserts
+/// the field widths; here out-of-width refuses loudly.
+/// blend_flags contributes only MA_BL_TRANSPARENT_SHADOW.
+pub fn shader_uuid(
+    pipeline: MaterialPipeline,
+    geometry: MaterialGeometry,
+    displacement: u32,
+    thickness: u32,
+    blend_flag: u32,
+) -> EeveeMaterialResult<u64> {
+    if displacement > 1 || thickness > 1 {
+        return Err(EeveeMaterialError::new(
+            "displacement/thickness outside uuid 1-bit fields",
+        ));
+    }
+    let transparent =
+        if (blend_flag & MA_BL_TRANSPARENT_SHADOW) != 0 {
+            1u64
+        } else {
+            0u64
+        };
+    Ok((geometry.value() as u64)
+        | ((pipeline.value() as u64) << 4)
+        | ((displacement as u64) << 8)
+        | ((thickness as u64) << 9)
+        | (transparent << 10))
+}
+
+/// material_type_from_shader_uuid: mask decode. Unknown
+/// pipeline/geometry values refuse instead of casting
+/// blindly like upstream.
+pub fn shader_uuid_parts(
+    uuid: u64,
+) -> EeveeMaterialResult<ShaderUuidParts> {
+    Ok(ShaderUuidParts {
+        geometry: MaterialGeometry::from_value(
+            (uuid & 0xf) as u32,
+        )?,
+        pipeline: MaterialPipeline::from_value(
+            ((uuid >> 4) & 0xf) as u32,
+        )?,
+        displacement: ((uuid >> 8) & 1) as u32,
+        thickness: ((uuid >> 9) & 1) as u32,
+        transparent_shadows: ((uuid >> 10) & 1) != 0,
+    })
+}
+
+// ---- MaterialKey / ShaderKey options ----
+
+/// OB_HIDE_* visibility bits MaterialKey reads.
+pub const OB_HIDE_CAMERA: u32 = 1 << 3;
+pub const OB_HIDE_SHADOW: u32 = 1 << 8;
+pub const OB_HIDE_PROBE_VOLUME: u32 = 1 << 11;
+pub const OB_HIDE_PROBE_CUBEMAP: u32 = 1 << 12;
+pub const OB_HIDE_PROBE_PLANAR: u32 = 1 << 13;
+pub const OB_HIDE_RAYCAST: u32 = 1 << 15;
+
+/// MaterialKey options: shader uuid (from the material's
+/// displacement/thickness/blend_flag) shifted left by the
+/// five inverted hide bits, camera first. The material
+/// pointer half of the key is identity, not options, and
+/// stays with the caller.
+pub fn material_key_options(
+    geometry: MaterialGeometry,
+    pipeline: MaterialPipeline,
+    displacement_method: i32,
+    thickness_mode: i32,
+    blend_flag: u32,
+    visibility_flags: u32,
+) -> EeveeMaterialResult<u64> {
+    let mut options = shader_uuid(
+        pipeline,
+        geometry,
+        to_displacement_type(displacement_method),
+        to_thickness_type(thickness_mode),
+        blend_flag,
+    )?;
+    let hides = [
+        OB_HIDE_CAMERA,
+        OB_HIDE_SHADOW,
+        OB_HIDE_PROBE_CUBEMAP,
+        OB_HIDE_PROBE_PLANAR,
+        OB_HIDE_RAYCAST,
+    ];
+    let mut i = 0usize;
+    while i < hides.len() {
+        options = (options << 1)
+            | if (visibility_flags & hides[i]) != 0 {
+                0
+            } else {
+                1
+            };
+        i += 1;
+    }
+    Ok(options)
+}
+
+/// ShaderKey options: closure bits, then blend_flag (8
+/// bits), probe (2), hide_from_raycast (1). Upstream
+/// ORs the signed char blend_flag into a uint64_t, so
+/// MA_BL_THICKNESS_FROM_SHADOW (1<<7) sign-extends and
+/// sets every high bit; pinned here, not "fixed", because
+/// key equality upstream depends on it. The shader pointer
+/// half of the key stays with the caller.
+pub fn shader_key_options(
+    gpu_matflags: u32,
+    blend_flag: u32,
+    probe_capture: u32,
+    hide_from_raycast: bool,
+) -> EeveeMaterialResult<u64> {
+    if blend_flag > 0xff || probe_capture > 2 {
+        return Err(EeveeMaterialError::new(
+            "blend_flag/probe outside ShaderKey fields",
+        ));
+    }
+    let mut options =
+        closure_bits_from_gpu_flags(gpu_matflags) as u64;
+    let blend_signed = if blend_flag >= 0x80 {
+        // char sign extension into uint64_t.
+        (blend_flag as u64) | !0xffu64
+    } else {
+        blend_flag as u64
+    };
+    options = (options << 8) | blend_signed;
+    options = (options << 2) | (probe_capture as u64);
+    options = (options << 1)
+        | if hide_from_raycast { 1 } else { 0 };
+    Ok(options)
+}
+
+// ---- material_pass_get decision ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuMaterialStatus {
+    Success,
+    Queued,
+    Failed,
+}
+
+/// Which material's shader a pass ends up drawing with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PassShaderSource {
+    Own,
+    DefaultSurface,
+    DefaultVolume,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PassDecision {
+    pub source: PassShaderSource,
+    /// Deferred compilation is off only for viewport image
+    /// render (cannot re-sync there, upstream #130235).
+    pub use_deferred_compilation: bool,
+    pub is_transparent: bool,
+    /// Sub-pass is created later (per object) for volume
+    /// passes and forward transparent shading.
+    pub sub_pass_deferred: bool,
+    /// Queued shaders bump queued_shaders_count; a queued
+    /// optimization on a successful shader bumps
+    /// queued_optimize_shaders_count.
+    pub counts_queued_shader: bool,
+    pub counts_queued_optimize: bool,
+}
+
+pub fn material_pass_decision(
+    pipeline: MaterialPipeline,
+    geometry: MaterialGeometry,
+    is_viewport_image_render: bool,
+    status: GpuMaterialStatus,
+    optimization_queued: bool,
+    gpu_matflag_transparent: bool,
+) -> PassDecision {
+    let is_volume = pipeline.is_volume();
+    let source = match status {
+        GpuMaterialStatus::Success => PassShaderSource::Own,
+        GpuMaterialStatus::Queued => {
+            if is_volume {
+                PassShaderSource::DefaultVolume
+            } else {
+                PassShaderSource::DefaultSurface
+            }
+        }
+        GpuMaterialStatus::Failed => PassShaderSource::Error,
+    };
+    let is_transparent = gpu_matflag_transparent
+        || geometry == MaterialGeometry::Gsplat;
+    PassDecision {
+        source,
+        use_deferred_compilation: !is_viewport_image_render,
+        is_transparent,
+        sub_pass_deferred: is_volume
+            || (pipeline.is_forward() && is_transparent),
+        counts_queued_shader: status
+            == GpuMaterialStatus::Queued,
+        counts_queued_optimize: status
+            == GpuMaterialStatus::Success
+            && optimization_queued,
+    }
+}
+
+/// Viewport sampling/shadow reset side effects when a
+/// freshly compiled pass replaces the default material:
+/// any updated pass resets sampling; shadow reset only
+/// for shadow passes with transparency/displacement, or
+/// any pass with a volume output.
+#[derive(Clone, Copy, Debug)]
+pub struct PassResetDecision {
+    pub reset_sampling: bool,
+    pub reset_shadows: bool,
+}
+
+pub fn material_pass_resets(
+    pipeline: MaterialPipeline,
+    is_viewport: bool,
+    use_deferred_compilation: bool,
+    pass_updated: bool,
+    is_transparent: bool,
+    has_displacement_output: bool,
+    displacement_method_is_bump: bool,
+    has_volume_output: bool,
+) -> PassResetDecision {
+    let active =
+        is_viewport && use_deferred_compilation && pass_updated;
+    if !active {
+        return PassResetDecision {
+            reset_sampling: false,
+            reset_shadows: false,
+        };
+    }
+    let has_displacement =
+        has_displacement_output && !displacement_method_is_bump;
+    PassResetDecision {
+        reset_sampling: true,
+        reset_shadows: (pipeline == MaterialPipeline::Shadow
+            && (is_transparent || has_displacement))
+            || has_volume_output,
+    }
+}
+
+// ---- material_sync pass plan ----
+
+#[derive(Clone, Copy, Debug)]
+pub struct MaterialSyncInputs {
+    pub geometry: MaterialGeometry,
+    pub surface_render_method: i32,
+    pub has_motion: bool,
+    pub visibility_flags: u32,
+    pub is_baking: bool,
+    pub needs_lightprobe_sphere_passes: bool,
+    pub needs_planar_probe_passes: bool,
+    /// Read off the compiled shading GPUMaterial upstream.
+    pub has_surface_output: bool,
+    pub has_volume_output: bool,
+    pub gpu_matflag_transparent: bool,
+    pub blend_flag: u32,
+}
+
+/// Which MaterialPass slots material_sync fills. Pipelines
+/// are the ones each slot is requested with; probe slots
+/// record their MAT_PROBE_* flavour.
+#[derive(Clone, Copy, Debug)]
+pub struct MaterialPassPlan {
+    pub surface_pipeline: MaterialPipeline,
+    pub prepass_pipeline: MaterialPipeline,
+    pub key_pipeline: MaterialPipeline,
+    pub shadow: bool,
+    pub shading: bool,
+    pub shading_sub_pass_nulled: bool,
+    pub prepass: bool,
+    pub capture: bool,
+    pub lightprobe_sphere: bool,
+    pub planar_probe: bool,
+    pub overlap_masking: bool,
+    pub volume_occupancy: bool,
+    pub volume_material: bool,
+    pub has_surface: bool,
+    pub has_volume: bool,
+    pub is_alpha_blend_transparent: bool,
+    pub has_transparent_shadows: bool,
+}
+
+pub fn material_pass_plan(
+    input: MaterialSyncInputs,
+) -> MaterialPassPlan {
+    let hide_camera =
+        (input.visibility_flags & OB_HIDE_CAMERA) != 0;
+    let mut plan = MaterialPassPlan {
+        surface_pipeline: MaterialPipeline::Deferred,
+        prepass_pipeline: MaterialPipeline::PrepassDeferred,
+        key_pipeline: MaterialPipeline::PrepassDeferred,
+        shadow: false,
+        shading: false,
+        shading_sub_pass_nulled: false,
+        prepass: false,
+        capture: false,
+        lightprobe_sphere: false,
+        planar_probe: false,
+        // Filled per-object by SyncModule upstream, never
+        // by material_sync itself.
+        overlap_masking: false,
+        volume_occupancy: false,
+        volume_material: false,
+        has_surface: false,
+        has_volume: false,
+        is_alpha_blend_transparent: false,
+        has_transparent_shadows: false,
+    };
+    if input.geometry == MaterialGeometry::Volume {
+        plan.surface_pipeline = MaterialPipeline::VolumeMaterial;
+        plan.prepass_pipeline =
+            MaterialPipeline::VolumeOccupancy;
+        plan.key_pipeline = MaterialPipeline::VolumeMaterial;
+        plan.volume_occupancy = true;
+        plan.volume_material = true;
+        plan.has_volume = input.has_volume_output;
+        return plan;
+    }
+    let use_forward = input.surface_render_method
+        == MA_SURFACE_METHOD_FORWARD;
+    if use_forward {
+        plan.surface_pipeline = MaterialPipeline::Forward;
+        plan.prepass_pipeline = if input.has_motion {
+            MaterialPipeline::PrepassForwardVelocity
+        } else {
+            MaterialPipeline::PrepassForward
+        };
+    } else {
+        plan.surface_pipeline = MaterialPipeline::Deferred;
+        plan.prepass_pipeline = if input.has_motion {
+            MaterialPipeline::PrepassDeferredVelocity
+        } else {
+            MaterialPipeline::PrepassDeferred
+        };
+    }
+    // Key uses the prepass pipeline (velocity variants must
+    // not leak across objects sharing a material).
+    plan.key_pipeline = plan.prepass_pipeline;
+    if input.is_baking {
+        if (input.visibility_flags & OB_HIDE_PROBE_VOLUME) == 0 {
+            plan.capture = true;
+        }
+        plan.shading = true;
+        plan.has_volume = false; // upstream TODO, pinned
+        plan.has_surface = input.has_surface_output;
+    } else {
+        if !hide_camera {
+            plan.prepass = true;
+        }
+        plan.shading = true;
+        plan.shading_sub_pass_nulled = hide_camera;
+        if input.needs_lightprobe_sphere_passes
+            && (input.visibility_flags & OB_HIDE_PROBE_CUBEMAP)
+                == 0
+        {
+            plan.lightprobe_sphere = true;
+        }
+        if input.needs_planar_probe_passes
+            && (input.visibility_flags & OB_HIDE_PROBE_PLANAR)
+                == 0
+        {
+            plan.planar_probe = true;
+        }
+        plan.has_surface = input.has_surface_output;
+        plan.has_volume = input.has_volume_output;
+        if plan.has_volume && !hide_camera {
+            plan.volume_occupancy = true;
+            plan.volume_material = true;
+        }
+    }
+    if (input.visibility_flags & OB_HIDE_SHADOW) == 0 {
+        plan.shadow = true;
+    }
+    let is_transparent = input.gpu_matflag_transparent
+        || input.geometry == MaterialGeometry::Gsplat;
+    plan.is_alpha_blend_transparent =
+        is_transparent && use_forward;
+    plan.has_transparent_shadows = is_transparent
+        && (input.blend_flag & MA_BL_TRANSPARENT_SHADOW) != 0;
+    plan
+}
+
+// ---- begin_sync + default_materials_load ----
+
+#[derive(Clone, Copy, Debug)]
+pub struct BeginSyncDecision {
+    pub material_frame: f32,
+    pub material_time: f32,
+    pub material_time_changed: bool,
+}
+
+/// begin_sync time bookkeeping: frame from the scene,
+/// time = frame / fps (FRA2TIME), changed when either
+/// moves. Queue counters reset and material/shader maps
+/// clear every begin_sync (caller-side state).
+pub fn begin_sync_time(
+    prev_frame: f32,
+    prev_time: f32,
+    frame: f32,
+    fps: f32,
+) -> EeveeMaterialResult<BeginSyncDecision> {
+    if fps == 0.0 || fps != fps {
+        return Err(EeveeMaterialError::new(
+            "begin_sync fps must be non-zero",
+        ));
+    }
+    let time = frame / fps;
+    Ok(BeginSyncDecision {
+        material_frame: frame,
+        material_time: time,
+        material_time_changed: time != prev_time
+            || frame != prev_frame,
+    })
+}
+
+/// default_materials_load requests exactly these four
+/// (pipeline, geometry) variants of default_surface;
+/// ready means every one compiled successfully.
+pub const DEFAULT_MATERIAL_REQUESTS: &[(MaterialPipeline, MaterialGeometry)] = &[
+    (
+        MaterialPipeline::PrepassDeferred,
+        MaterialGeometry::Mesh,
+    ),
+    (
+        MaterialPipeline::PrepassDeferredVelocity,
+        MaterialGeometry::Mesh,
+    ),
+    (MaterialPipeline::Deferred, MaterialGeometry::Mesh),
+    (MaterialPipeline::Shadow, MaterialGeometry::Mesh),
+];
+
+pub fn default_materials_ready(statuses: &[bool]) -> bool {
+    let mut i = 0usize;
+    let mut ready = statuses.len()
+        == DEFAULT_MATERIAL_REQUESTS.len();
+    while i < statuses.len() {
+        ready = ready && statuses[i];
+        i += 1;
+    }
+    ready
+}
+
+fn sync_inputs() -> MaterialSyncInputs {
+    MaterialSyncInputs {
+        geometry: MaterialGeometry::Mesh,
+        surface_render_method: 0,
+        has_motion: false,
+        visibility_flags: 0,
+        is_baking: false,
+        needs_lightprobe_sphere_passes: false,
+        needs_planar_probe_passes: false,
+        has_surface_output: true,
+        has_volume_output: false,
+        gpu_matflag_transparent: false,
+        blend_flag: MA_BL_TRANSPARENT_SHADOW,
+    }
+}
+
+pub fn selftest() -> EeveeMaterialResult<usize> {
+    let mut passed = 0usize;
+    expect(
+        MATERIAL_PIPELINE_COUNT == 12
+            && MATERIAL_GEOMETRY_COUNT == 6
+            && MaterialPipeline::from_value(12).is_err()
+            && MaterialGeometry::from_value(6).is_err()
+            && geometry_type_has_surface(
+                MaterialGeometry::Gsplat,
+            )
+            && !geometry_type_has_surface(
+                MaterialGeometry::Volume,
+            )
+            && !geometry_type_has_surface(
+                MaterialGeometry::World,
+            )
+            && to_material_geometry(ObjectKind::Gsplat)
+                == MaterialGeometry::Gsplat,
+        "pipeline/geometry tables",
+    )?;
+    passed += 1;
+    // uuid round-trip + bit positions + width refusal
+    let uuid = shader_uuid(
+        MaterialPipeline::Shadow,
+        MaterialGeometry::Curves,
+        1,
+        1,
+        MA_BL_TRANSPARENT_SHADOW,
+    )?;
+    let parts = shader_uuid_parts(uuid)?;
+    expect(
+        uuid == 2 | (10 << 4) | (1 << 8) | (1 << 9) | (1 << 10)
+            && parts.pipeline == MaterialPipeline::Shadow
+            && parts.geometry == MaterialGeometry::Curves
+            && parts.displacement == 1 && parts.thickness == 1
+            && parts.transparent_shadows
+            && shader_uuid(
+                MaterialPipeline::Deferred,
+                MaterialGeometry::Mesh,
+                2,
+                0,
+                0,
+            )
+            .is_err()
+            && shader_uuid_parts(15).is_err(),
+        "shader uuid",
+    )?;
+    passed += 1;
+    // MaterialKey: hide bits inverted, camera first
+    let key = material_key_options(
+        MaterialGeometry::Mesh,
+        MaterialPipeline::PrepassDeferred,
+        0,
+        0,
+        MA_BL_TRANSPARENT_SHADOW,
+        OB_HIDE_CAMERA | OB_HIDE_RAYCAST,
+    )?;
+    let base = shader_uuid(
+        MaterialPipeline::PrepassDeferred,
+        MaterialGeometry::Mesh,
+        0,
+        0,
+        MA_BL_TRANSPARENT_SHADOW,
+    )?;
+    expect(
+        key == (base << 5) | 0b01110,
+        "material key options",
+    )?;
+    passed += 1;
+    // ShaderKey incl. signed-char sign extension pin
+    let sk = shader_key_options(
+        crate::closure::GPU_MATFLAG_DIFFUSE,
+        MA_BL_TRANSPARENT_SHADOW,
+        MAT_PROBE_NONE,
+        false,
+    )?;
+    expect(
+        sk == (((1u64 << 8) | 0x40) << 3),
+        "shader key options",
+    )?;
+    let sk2 = shader_key_options(0, 0x80, 0, true)?;
+    expect(
+        sk2 == (((!0xffu64) | 0x80) << 3) | 1
+            && shader_key_options(0, 0x100, 0, false).is_err()
+            && shader_key_options(0, 0, 3, false).is_err(),
+        "shader key sign extension",
+    )?;
+    passed += 1;
+    // pass decision: queued->default, failed->error,
+    // gsplat transparent, forward transparent defers sub
+    let q = material_pass_decision(
+        MaterialPipeline::Deferred,
+        MaterialGeometry::Mesh,
+        false,
+        GpuMaterialStatus::Queued,
+        false,
+        false,
+    );
+    let f = material_pass_decision(
+        MaterialPipeline::VolumeMaterial,
+        MaterialGeometry::Volume,
+        true,
+        GpuMaterialStatus::Failed,
+        false,
+        false,
+    );
+    let g = material_pass_decision(
+        MaterialPipeline::Forward,
+        MaterialGeometry::Gsplat,
+        false,
+        GpuMaterialStatus::Success,
+        true,
+        false,
+    );
+    expect(
+        q.source == PassShaderSource::DefaultSurface
+            && q.counts_queued_shader
+            && q.use_deferred_compilation
+            && f.source == PassShaderSource::Error
+            && !f.use_deferred_compilation
+            && f.sub_pass_deferred
+            && g.is_transparent && g.sub_pass_deferred
+            && g.counts_queued_optimize,
+        "material pass decision",
+    )?;
+    let r = material_pass_resets(
+        MaterialPipeline::Shadow,
+        true,
+        true,
+        true,
+        false,
+        true,
+        true,
+        false,
+    );
+    expect(
+        r.reset_sampling && !r.reset_shadows,
+        "bump displacement no shadow reset",
+    )?;
+    passed += 1;
+    // sync plan: deferred+motion key, forward transparent,
+    // volume geometry, baking, hide-camera
+    let mut input = sync_inputs();
+    input.has_motion = true;
+    let plan = material_pass_plan(input);
+    expect(
+        plan.surface_pipeline == MaterialPipeline::Deferred
+            && plan.key_pipeline
+                == MaterialPipeline::PrepassDeferredVelocity
+            && plan.prepass && plan.shading && plan.shadow
+            && !plan.is_alpha_blend_transparent,
+        "deferred plan",
+    )?;
+    input = sync_inputs();
+    input.surface_render_method = MA_SURFACE_METHOD_FORWARD;
+    input.gpu_matflag_transparent = true;
+    let plan = material_pass_plan(input);
+    expect(
+        plan.is_alpha_blend_transparent
+            && plan.has_transparent_shadows
+            && plan.prepass_pipeline
+                == MaterialPipeline::PrepassForward,
+        "forward transparent plan",
+    )?;
+    input = sync_inputs();
+    input.geometry = MaterialGeometry::Volume;
+    input.has_volume_output = true;
+    let plan = material_pass_plan(input);
+    expect(
+        plan.volume_occupancy && plan.volume_material
+            && !plan.shading && !plan.shadow && plan.has_volume,
+        "volume plan",
+    )?;
+    input = sync_inputs();
+    input.is_baking = true;
+    input.has_volume_output = true;
+    let plan = material_pass_plan(input);
+    expect(
+        plan.capture && !plan.has_volume && !plan.prepass,
+        "baking plan",
+    )?;
+    input = sync_inputs();
+    input.visibility_flags = OB_HIDE_CAMERA | OB_HIDE_SHADOW;
+    input.has_volume_output = true;
+    input.needs_lightprobe_sphere_passes = true;
+    let plan = material_pass_plan(input);
+    expect(
+        !plan.prepass && plan.shading_sub_pass_nulled
+            && !plan.shadow && !plan.volume_material
+            && plan.lightprobe_sphere,
+        "hide camera plan",
+    )?;
+    passed += 1;
+    // begin_sync + default materials
+    let b = begin_sync_time(1.0, 1.0 / 24.0, 2.0, 24.0)?;
+    expect(
+        b.material_time_changed && b.material_frame == 2.0
+            && begin_sync_time(2.0, 2.0 / 24.0, 2.0, 24.0)?
+                .material_time_changed
+                == false
+            && begin_sync_time(0.0, 0.0, 1.0, 0.0).is_err()
+            && DEFAULT_MATERIAL_REQUESTS.len() == 4
+            && default_materials_ready(&[true, true, true, true])
+            && !default_materials_ready(&[true, true, true])
+            && !default_materials_ready(
+                &[true, false, true, true],
+            ),
+        "begin sync / default materials",
+    )?;
+    passed += 1;
+    Ok(passed)
+}
