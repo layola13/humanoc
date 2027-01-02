@@ -218,6 +218,18 @@ let () =
        (value "nest_env_grey_sheen_r1")
        (value "nest_env_grey_coat_r025")
        (value "nest_env_white_both_head"));
+  (* Stack diffuse coupling (nesting.rt two-flux
+     combine): white both-layers r0.35 combined
+     1.4444 vs product form 1.4893 (ratio 1.031,
+     double-counted inter-layer bounce); direct
+     both-layers furnace mu0.1 1.0121 -> 1.0020 *)
+  check "stack diffuse coupling combined, furnace tight"
+    (near (value "stack_coup_white_both") 1.4444 0.002
+     && value "underside_both_r035_mu01" > 0.99
+     && value "underside_both_r035_mu01" <= 1.01)
+    (Printf.sprintf "stackCoup %.4f both01 %.4f"
+       (value "stack_coup_white_both")
+       (value "underside_both_r035_mu01"));
   (* LUT texture binding: 17x18 RGBA8 texels carrying
      sheen/coat (rows 0..8) and GGX env A/B (rows
      9..17) as 16-bit fixed-point pairs; decoded

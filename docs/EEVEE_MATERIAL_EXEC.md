@@ -1382,3 +1382,57 @@ A_avg+B_avg+D_avg=1）；rough 1 正入射 0.956 量级
   游走；env 嵌套 rho<1 仍 share 形非级数形。
 - 方向性 envAtlas/LTC/G-buffer SSS 仍 blocked
   （他线面）；真显卡未验（SwiftShader 软件 Vulkan）。
+
+## diffuse stack coupling 合并（two-flux layer combine，SwiftShader）
+
+上一节后登记残余「diffuse coupling separable ~0.005、
+both-layers 炉温 +0.0121」（underside.rt）本节攻掉。
+诊断：直射 diffuse 乘三独立耦合
+1/(1-ρ·sr_base)·1/(1-ρ·s_sheen)·1/(1-ρ·s_coat)，但
+diffuse 通量对单一合并层栈反射率循环——上层返回通量
+须再穿下层，乘积形重复计层间反弹，ρ=1 时多读
+1/((1-sr_b·s_s)(1-R1·s_c))。白 r0.35 双层（sheen
+rough1 s_s=0.2418、coat rough1 s_c=0.0465）乘积
+1.4893 vs 合并 1.4444（比 1.031），直射炉温 mu0.1
+细网格 1.0121 vs env nesting 恰 1。bob traced 仍唯一
+验收；帧只进 `build/`，不进 preview/台账。GPL/BSL
+一行不抄。
+
+- 形态（`nesting.rt` stack_diffuse_coupling + GLSL
+  twin）：层自下而上 two-flux 合并
+  R=a+(1-a)²b/(1-ab)（T=1-R），耦合 1/(1-ρ·R_stack)；
+  四面接通 bxdf/mirror CPU、glsl/frame GLSL（传已算
+  ms_avg）。单层/无层精确退化旧因子，ρ=0/metallic=1
+  恰 1。旧 per-layer GLSL coupling 定义删除（无消费者，
+  SPIR-V 瘦身）；CPU sheen/clearcoat_coupling 保留导出
+  供 hb_eevee_core compose（其乘积形为跨线残余登记，
+  本线不碰他 crate）。
+- 量化（2027-01-02 本机 SwiftShader 软件 Vulkan，非真
+  GPU；基线先复现 probe 全绿、both01 1.0121）：白双层
+  炉温 mu0.1 **1.0121→1.0020**、mu0.25 0.9942；sheen
+  单层 mu0.1 1.0022→0.9961、coat 单层 0.9966→0.9944
+  （略 under，残差见下）；ball disc mean lum
+  0.317138→0.315980；bloom glow bright 68064 不变
+  非零。SPIR-V frag 16839→16931、frame 20524→20606、
+  hdr 20440→20522（cap 17500/21000/21000 内；中间形
+  frame 21099 超 cap，删死 GLSL + 传 ms_avg 后落回）。
+- 验证：selftest main 148→**150**（stack +2：恒等/
+  单层退化/黑金属恰 1/乘积比 pin，two-flux 400 sweep
+  通量游走 oracle ρ=0.3/0.7/1.0 对闭式；GLSL 负向
+  per-layer coupling 调用与定义皆 gone）；CPU probe
+  78 ok 全绿（新增 stack 检查、both01 上界收紧 1.01）；
+  gpu_probe 81 ok 全绿，readback bad_pixels 全 0；
+  transmission_probe 全绿；坏 ICD BLOCKED exit 3
+  无帧无 CPU fallback。
+
+### 残余（loud 登记，不假修）
+
+- 单层炉温略 under（sheen 0.996/coat 0.994）：
+  specular/sheen return lobe 的 separable avg 与
+  sheen-lobe-under-coat mirror 形、sheen-return-under-
+  coat / coat-return re-entry 二阶 cross terms 未执行。
+- hb_eevee_core compose 仍乘积形 coupling（跨线，
+  待 line1 同步合并形）；sr/s 仍半球平均份额，非
+  Heitz/fiber walk。
+- 方向性 envAtlas/LTC/G-buffer SSS 仍 blocked
+  （他线面）；真显卡未验（SwiftShader 软件 Vulkan）。
