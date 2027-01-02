@@ -240,7 +240,10 @@ let () =
      fixes: coat035 mu0.1 1.0046->0.9972, head
      0.9839->1.0014; cubic-Hermite LUT + GL strata
      round: mu0.1 0.9985 mu0.25 0.9978 (64x128 grid;
-     fine-grid decomp 0.9985/0.9991) head 0.9999
+     fine-grid decomp 0.9985/0.9991) head 0.9999;
+     GL-6-u avg_sheen/ams round: fine mu0.1
+     0.998533 mu0.25 0.999120 head 0.999834,
+     residual -0.0015 class registered untrimmed
      (smooth grazing quadrature-
      contaminated, coat-only 0.4799 not pinned) *)
   check "cnd_sheen lobe coat035 furnace"
@@ -533,6 +536,17 @@ let () =
        (value "bloom_hdr_bright_pixels_post")
        (value "bloom_glow_excess_energy")
        (value "bloom_hdr_peak_lum"));
+  check "car headlight boost5 bloom feed nonzero"
+    (value "car_headlight_boost" = 5.
+     && near (value "car_headlight_emissive_lum")
+          (5. *. (0.2126 *. 0.85 +. 0.7152 *. 0.92 +. 0.0722)) 1e-4
+     && value "car_headlight_bloom_weight" = 1.
+     && value "car_headlight_bloom_excess" > 3.5)
+    (Printf.sprintf "boost %.1f lum %.4f w %.3f excess %.4f"
+       (value "car_headlight_boost")
+       (value "car_headlight_emissive_lum")
+       (value "car_headlight_bloom_weight")
+       (value "car_headlight_bloom_excess"));
   check "bloom glow cells bright, backdrop none"
     (value "bloom_cell_softbox_l_bright" > 10000.
      && value "bloom_cell_softbox_r_bright" > 10000.
@@ -677,7 +691,8 @@ let () =
       "src/transmission_lut.rt"; "src/multiscatter.rt";
       "src/btdf_absorbing.rt"; "src/main.rt";
       "src/coat.rt"; "src/sheen.rt"; "src/nesting.rt";
-      "src/underside.rt"; "src/underside_glsl.rt";
+      "src/underside.rt"; "src/underside_cnd.rt";
+      "src/probe_prints.rt"; "src/car_lights.rt"; "src/underside_glsl.rt";
       "src/underside_cross.rt";
       "probe.ml";
       "gpu_probe.ml" ]
