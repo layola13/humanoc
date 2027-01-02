@@ -1,15 +1,10 @@
 (* hb_eevee_volume GPU compute probe driver (OCaml
-   4.14.1). Builds the gpu_main binary through the
-   hb_gpu foreign-code chain (per-crate interface /
-   bodies / object, rattle imports, cc image with
-   libvulkan, rattle link --image --unproved; std from
-   the shared precompiled .rti cache), runs it on
-   SwiftShader Vulkan (VK_ICD_FILENAMES, overridable;
-   software ICD, not a real GPU and no fps claim),
-   and asserts the readback-vs-CPU numbers it prints.
-   Evidence: build/eevee-volume-gpu.ppm + .txt (never
-   preview/). Exit 3 from the binary (no ICD/device)
-   is loud BLOCKED here too, never a pass.
+   4.14.1). Builds gpu_main through the hb_gpu chain
+   (rattle imports, cc image libvulkan, link --image
+   --unproved; std precompiled .rti), runs SwiftShader
+   Vulkan (software ICD, no fps claim), asserts
+   readback-vs-CPU. Evidence build/ only, never
+   preview/. Exit 3 (no ICD/device) is loud BLOCKED.
    Usage from repo root:
      ocaml -I tools crates/hb_eevee_volume/gpu_probe.ml
    Env: RATTLE, RATTLE_SRC, CC, VULKAN_LIB,
@@ -929,43 +924,46 @@ let () =
        (rv "resident_cpu_f2_valid_froxels") (rv "resident_cpu_f2_total_froxels")
        (rv "resident_gpu_f2_mean_g") (rv "resident_cpu_f2_mean_g")
        (rv "resident_history_cpu_grid_max_diff") (rv "resident_gpu_bloom_bright_px"));
-  (* Slice-quadrature variant preview: Gauss segment
-     source live GPU=CPU, mode 1 in params (registered
-     car/welcome above mode exactly 0), bloom > 0. *)
-  let q_ppm = "build/eevee-volume-car-slicequad-gpu.ppm" in
-  let q_report = "build/eevee-volume-car-slicequad-gpu.txt" in
-  let q_txt = Filename.temp_file "hb_eevee_volume_slicequad" ".txt" in
-  let q_cmd = Printf.sprintf
-      "VK_ICD_FILENAMES=%s %s --scene car_slicequad \
-       --frame preview --out %s --report %s > %s 2>&1"
-      (Filename.quote icd) (Filename.quote out_bin)
-      (Filename.quote q_ppm) (Filename.quote q_report)
-      (Filename.quote q_txt) in
-  Printf.printf "+ %s\n%!" q_cmd;
-  let q_code = Sys.command q_cmd in
-  let q_output = read_file q_txt in
-  print_string q_output;
-  if q_code <> 0 then begin
-    Printf.eprintf "gpu_probe: car_slicequad gpu failed (%d)\n%!" q_code;
-    exit 1
-  end;
-  let qv = value_in q_output in
-  check "car_slicequad preview gauss source gpu=cpu"
-    (qv "slice_quad" = 1.
-     && qv "probe_param_floats" = 2166.
-     && qv "gpu_sentinel_left" = 0.
-     && near (qv "gpu_mean_r") (qv "cpu_mean_r") 0.001
-     && near (qv "gpu_mean_g") (qv "cpu_mean_g") 0.001
-     && near (qv "gpu_mean_b") (qv "cpu_mean_b") 0.001
-     && near (qv "gpu_mean_transmittance")
-          (qv "cpu_mean_transmittance") 0.001
-     && qv "gpu_bloom_bright_px" > 0.
-     && qv "gpu_bloom_halo_max_lum" > 0.)
-    (Printf.sprintf
-       "slice_quad %.0f gpu/cpu mean_b %.6f/%.6f meanT %.6f/%.6f bloom %.0f"
-       (qv "slice_quad") (qv "gpu_mean_b") (qv "cpu_mean_b")
-       (qv "gpu_mean_transmittance") (qv "cpu_mean_transmittance")
-       (qv "gpu_bloom_bright_px"));
+  (* Slice variants preview: mode 1 Gauss factored,
+     mode 2 Gauss node-density weighted; GPU=CPU,
+     registered car/welcome above mode exactly 0. *)
+  List.iter
+    (fun (scene, mode) ->
+      let q_ppm = "build/eevee-volume-" ^ scene ^ "-gpu.ppm" in
+      let q_report = "build/eevee-volume-" ^ scene ^ "-gpu.txt" in
+      let q_txt = Filename.temp_file "hb_eevee_volume_slice" ".txt" in
+      let q_cmd = Printf.sprintf
+          "VK_ICD_FILENAMES=%s %s --scene %s \
+           --frame preview --out %s --report %s > %s 2>&1"
+          (Filename.quote icd) (Filename.quote out_bin) scene
+          (Filename.quote q_ppm) (Filename.quote q_report)
+          (Filename.quote q_txt) in
+      Printf.printf "+ %s\n%!" q_cmd;
+      let q_code = Sys.command q_cmd in
+      let q_output = read_file q_txt in
+      print_string q_output;
+      if q_code <> 0 then begin
+        Printf.eprintf "gpu_probe: %s gpu failed (%d)\n%!" scene q_code;
+        exit 1
+      end;
+      let qv = value_in q_output in
+      check (scene ^ " preview slice source gpu=cpu")
+        (qv "slice_quad" = mode
+         && qv "probe_param_floats" = 2166.
+         && qv "gpu_sentinel_left" = 0.
+         && near (qv "gpu_mean_r") (qv "cpu_mean_r") 0.001
+         && near (qv "gpu_mean_g") (qv "cpu_mean_g") 0.001
+         && near (qv "gpu_mean_b") (qv "cpu_mean_b") 0.001
+         && near (qv "gpu_mean_transmittance")
+              (qv "cpu_mean_transmittance") 0.001
+         && qv "gpu_bloom_bright_px" > 0.
+         && qv "gpu_bloom_halo_max_lum" > 0.)
+        (Printf.sprintf
+           "slice_quad %.0f gpu/cpu mean_b %.6f/%.6f meanT %.6f/%.6f bloom %.0f"
+           (qv "slice_quad") (qv "gpu_mean_b") (qv "cpu_mean_b")
+           (qv "gpu_mean_transmittance") (qv "cpu_mean_transmittance")
+           (qv "gpu_bloom_bright_px")))
+    [ ("car_slicequad", 1.); ("welcome_slicecov", 2.) ];
   (* Negative probe: unknown scene fails loudly (exit 1),
      never a silent substitute scene. *)
   let bad_code =

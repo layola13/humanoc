@@ -763,6 +763,32 @@ let () =
        (value "slice_quad_delta_mean_b")
        (value "slice_quad_delta_shaft")
        (value "car_slicequad_bloom_bright_px"));
+  check "slice covariance node-density weighted vs factored twin"
+    (near (value "slice_cov_step_exact") 0.75 1e-6
+     && value "slice_cov_step_factored_err" > 0.24
+     && value "slice_cov_step_weighted_err"
+        < value "slice_cov_step_factored_err" /. 4.
+     && near (value "slice_cov_ramp_exact") (7. /. 3.) 1e-6
+     && value "slice_cov_ramp_factored_err" > 0.33
+     && value "slice_cov_ramp_weighted_err" < 1e-5
+     && value "slice_cov_delta_mean_r" <> 0.
+     && value "slice_cov_delta_mean_g" <> 0.
+     && value "slice_cov_delta_mean_b" <> 0.
+     && near (value "slice_cov_mean_transmittance")
+          (value "slice_cov_twin_mean_transmittance") 1e-9
+     && value "slice_cov_occupied" = value "slice_cov_twin_occupied"
+     && value "welcome_slicecov_bloom_bright_px" > 0.
+     && value "welcome_slicecov_bloom_halo_max_lum" > 0.)
+    (Printf.sprintf
+       "step factored %.6f weighted %.6f ramp factored %.6f \
+        weighted %.8f dmean_r %.8f dmean_b %.8f bloom %.0f"
+       (value "slice_cov_step_factored_err")
+       (value "slice_cov_step_weighted_err")
+       (value "slice_cov_ramp_factored_err")
+       (value "slice_cov_ramp_weighted_err")
+       (value "slice_cov_delta_mean_r")
+       (value "slice_cov_delta_mean_b")
+       (value "welcome_slicecov_bloom_bright_px"));
   (* House rules inside the new crate *)
   let files =
     [ "src/lib.rt"; "src/main.rt"; "src/grid.rt"; "src/depth.rt";
