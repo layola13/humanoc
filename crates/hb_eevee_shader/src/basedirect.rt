@@ -1,0 +1,283 @@
+// Direct-light base GGX specular (eevee branch,
+// line 8/8; blocked #12).
+//
+// The env base lobe (crate::brdflut) is GGX split-
+// sum: alpha = max(roughness^2, 0.0001), separable
+// Smith G = G1(NoL) G1(NoV), Schlick F factored as
+// F0 A + B. The direct base specular was still
+// Blinn pow(NoH, mix(256, 4, roughness)) scaled by
+// a constant specColor = mix(0.04, albedo,
+// metallic) -- peak 1 at every roughness, no
+// fresnel rise, a different lobe from the env one.
+// Offline L-hemisphere quadrature of the old term
+// (0.04 * int pow(NoH, s) NoL dL, dielectric)
+// against the GGX directional albedo F0 A + B:
+// mu 0.5 / r 0.25 (welcome body roughness) 0.0013
+// vs 0.0709, 54x under; mu 0.5 / r 0.07 (welcome
+// floor) 0.0011 vs 0.0377, 34x under; mu 0.2 /
+// r 0.25 0.0003 vs 0.2913, ~1000x under (no
+// grazing fresnel); mu 1 / r 1 0.0890 vs 0.0123,
+// 7.2x over. A glossy closure under a spot
+// therefore contributed almost no direct specular
+// at welcome roughnesses while its env response
+// carried the full GGX albedo -- the specular
+// band was env-only in practice.
+//
+// Executed direct BRDF is the same microfacet
+// lobe the split-sum LUT integrated (Walter et
+// al. 2007 published form, own code; Eevee
+// GPL/BSL body never copied):
+// f = F_schlick(VoH, F0) * D_ggx(NoH) *
+// G1(NoL) G1(NoV) / (4 NoL NoV), alpha and G1
+// shared with crate::brdflut (ggx_alpha /
+// smith_g1) so env and direct can never drift.
+// Its directional albedo int f NoL dL is exactly
+// F0 A + B (selftest L-hemisphere quadrature vs
+// brdflut::integrate_texel + specular_factor,
+// dielectric and metal F0). F0 = mix(0.04,
+// albedo, clamp(metallic)) as before, now inside
+// the fresnel instead of a constant scale. The
+// mirror peak at floor roughness 0.07 head-on is
+// f = 132.6 dielectric (Blinn peak term was
+// 0.04): narrow and bright is the registered
+// lobe, not a gain knob -- welcome floor/body/
+// logo rows really execute this, bands are
+// re-measured, never re-calibrated to Blinn.
+//
+// Wiring: crate::emit channel emission (suffix
+// "") and crate::frame dual spots (suffix per
+// light), vec3 spec{suffix} = f, ndl- and
+// shadow/atten-scaled by the caller's direct sum
+// exactly as the Blinn term was.
+//
+// Residuals stay loud (blocked #12): direct
+// multi-scatter compensation (env carries the
+// Kulla-Conty ms term, direct is single-scatter
+// F0 A + B exactly), diffuse energy coupling
+// (diffuse still albedo * (1 - metallic), no
+// (1 - F) / roughness diffuse lobe), specular
+// IOR level / anisotropy, transmission
+// thickness/multi-scatter, sheen env kernel
+// shape, split-sum V = N, planar pass, shadow
+// atlas/tilemap/VSM, BSL body 134/134 loud
+// blocked, pc cyan missing retained until eevee
+// correct. bob traced sole acceptance; frames
+// build/ only; SwiftShader software Vulkan.
+
+use crate::brdflut::{ggx_alpha, smith_g1};
+
+fn clamp01(x: f32) -> f32 {
+    if x < 0.0 {
+        0.0
+    } else if x > 1.0 {
+        1.0
+    } else {
+        x
+    }
+}
+
+// Direct-light base BRDF (module header): vec3 f
+// for unit-geometry cosines and per-channel F0.
+// Back-facing light or view is exactly 0, never
+// a clamped leak through the 1/(4 NoL NoV) term.
+pub fn base_direct_brdf(
+    no_l: f32,
+    no_v: f32,
+    no_h: f32,
+    vo_h: f32,
+    roughness: f32,
+    f0: [f32; 3],
+) -> [f32; 3] {
+    let ndl = clamp01(no_l);
+    let ndv = clamp01(no_v);
+    if ndl <= 0.0 || ndv <= 0.0 {
+        return [0.0; 3];
+    }
+    let a = ggx_alpha(roughness);
+    let a2 = a * a;
+    let ndh = clamp01(no_h);
+    let d_den = ndh * ndh * (a2 - 1.0) + 1.0;
+    let d = a2 / (3.1415927 * d_den * d_den);
+    let g = smith_g1(ndl, a2) * smith_g1(ndv, a2);
+    let m = 1.0 - clamp01(vo_h);
+    let m2 = m * m;
+    let fc = m2 * m2 * m;
+    let scale = d * g / (4.0 * ndl * ndv);
+    let mut out = [0.0f32; 3];
+    for k in 0..3 {
+        let f = f0[k] + (1.0 - f0[k]) * fc;
+        out[k] = f * scale;
+    }
+    out
+}
+
+// GLSL direct base specular for one light, mirror
+// of base_direct_brdf: requires n, v, h{suffix},
+// ndl{suffix} (clamped >= 0 by both callers), the
+// roughness/metallic uniforms and the albedo
+// expression in scope; emits vec3 spec{suffix} =
+// f with F0 = mix(0.04, albedo, clamp(metallic)),
+// ndl-scaled by the caller's direct sum.
+pub fn base_direct_glsl(
+    suffix: &str,
+    albedo: &str,
+) -> String {
+    format!(
+        "    float baseNdv{s} = clamp(dot(n, v), \
+         0.0, 1.0);\n\
+         \x20   float baseNdh{s} = clamp(dot(n, \
+         h{s}), 0.0, 1.0);\n\
+         \x20   float baseVoh{s} = clamp(dot(v, \
+         h{s}), 0.0, 1.0);\n\
+         \x20   float baseAlpha{s} = max(pow(clamp(\
+         roughness, 0.0, 1.0), 2.0), 0.0001);\n\
+         \x20   float baseA2{s} = baseAlpha{s} * \
+         baseAlpha{s};\n\
+         \x20   float baseDDen{s} = baseNdh{s} * \
+         baseNdh{s} * (baseA2{s} - 1.0) + 1.0;\n\
+         \x20   float baseD{s} = baseA2{s} / \
+         (3.1415927 * baseDDen{s} * baseDDen{s});\n\
+         \x20   float baseG1L{s} = 2.0 * ndl{s} / \
+         max(ndl{s} + sqrt(baseA2{s} + (1.0 - \
+         baseA2{s}) * ndl{s} * ndl{s}), \
+         0.000001);\n\
+         \x20   float baseG1V{s} = 2.0 * baseNdv{s} \
+         / max(baseNdv{s} + sqrt(baseA2{s} + (1.0 \
+         - baseA2{s}) * baseNdv{s} * baseNdv{s}), \
+         0.000001);\n\
+         \x20   float baseM{s} = 1.0 - baseVoh{s};\n\
+         \x20   float baseM2{s} = baseM{s} * \
+         baseM{s};\n\
+         \x20   vec3 baseF0{s} = mix(vec3(0.04), \
+         {albedo}, clamp(metallic, 0.0, 1.0));\n\
+         \x20   vec3 baseF{s} = baseF0{s} + (1.0 - \
+         baseF0{s}) * (baseM2{s} * baseM2{s} * \
+         baseM{s});\n\
+         \x20   vec3 spec{s} = baseF{s} * baseD{s} \
+         * baseG1L{s} * baseG1V{s} / max(4.0 * \
+         ndl{s} * baseNdv{s}, 0.000001) * \
+         step(0.000001, ndl{s}) * step(0.000001, \
+         baseNdv{s});\n",
+        s = suffix,
+        albedo = albedo
+    )
+}
+
+pub fn selftest() -> Result<usize, &'static str> {
+    // L-hemisphere quadrature of base_direct_brdf
+    // * NoL must reproduce the split-sum env
+    // albedo F0 A + B at the same (mu, roughness)
+    // -- one lobe, direct and env (old Blinn
+    // direct albedo was 0.0013 at mu 0.5 / r 0.25
+    // vs 0.0709 and 0.0890 at mu 1 / r 1 vs
+    // 0.0123). Points keep roughness >= 0.25 so
+    // the uniform L grid resolves the lobe (floor
+    // r 0.07 peak is pinned pointwise instead:
+    // mirror f = 132.6 head-on dielectric, Blinn
+    // peak term was 0.04). Metal F0 channel
+    // checked on the same quadrature. Negative
+    // probes: back-facing light / view exactly 0.
+    // GLSL pin: GGX D + separable G1 + F0 mix +
+    // metallic clamp, no Blinn shininess.
+    let albedo = |mu: f32,
+                  rough: f32,
+                  f0: [f32; 3]|
+     -> [f32; 3] {
+        let vx = (1.0 - mu * mu).max(0.0).sqrt();
+        let (nu, nphi) = (256usize, 256usize);
+        let mut acc = [0.0f32; 3];
+        for i in 0..nu {
+            let ndl = (i as f32 + 0.5) / nu as f32;
+            let stl = (1.0 - ndl * ndl).max(0.0).sqrt();
+            for j in 0..nphi {
+                let phi = 6.2831855 * (j as f32 + 0.5)
+                    / nphi as f32;
+                let lx = stl * phi.cos();
+                let ly = stl * phi.sin();
+                let hz = ndl + mu;
+                let hl = ((lx + vx) * (lx + vx)
+                    + ly * ly
+                    + hz * hz)
+                    .sqrt();
+                let f = base_direct_brdf(
+                    ndl,
+                    mu,
+                    hz / hl,
+                    (vx * (lx + vx) + mu * hz) / hl,
+                    rough,
+                    f0,
+                );
+                for k in 0..3 {
+                    acc[k] += f[k] * ndl;
+                }
+            }
+        }
+        let w = 6.2831855 / (nu * nphi) as f32;
+        [acc[0] * w, acc[1] * w, acc[2] * w]
+    };
+    let near = |a: f32, b: f32, tol: f32| {
+        (a - b).abs() <= tol
+    };
+    let mut ok = true;
+    for (mu, rough) in [
+        (0.5f32, 0.25f32),
+        (0.2, 0.5),
+        (0.5, 1.0),
+        (1.0, 0.5),
+    ] {
+        let ab =
+            crate::brdflut::integrate_texel(mu, rough);
+        for f0 in [
+            [0.04f32, 0.04, 0.04],
+            [0.9, 0.6, 0.3],
+        ] {
+            let want =
+                crate::brdflut::specular_factor(f0, ab);
+            let got = albedo(mu, rough, f0);
+            for k in 0..3 {
+                if !near(got[k], want[k], 0.006)
+                    || want[k] <= 0.01
+                {
+                    ok = false;
+                }
+            }
+        }
+    }
+    let glsl = base_direct_glsl("0", "albedo");
+    let peak = base_direct_brdf(
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.07,
+        [0.04, 0.04, 0.04],
+    );
+    if !ok
+        || !near(peak[0], 132.6, 3.0)
+        || base_direct_brdf(
+            0.0,
+            0.5,
+            0.5,
+            0.5,
+            0.5,
+            [0.04; 3],
+        ) != [0.0; 3]
+        || base_direct_brdf(
+            0.5,
+            0.0,
+            0.5,
+            0.5,
+            0.5,
+            [0.04; 3],
+        ) != [0.0; 3]
+        || !glsl.contains("vec3 spec0")
+        || !glsl.contains("baseD0")
+        || !glsl.contains("baseG1L0")
+        || !glsl.contains("mix(vec3(0.04), albedo")
+        || !glsl.contains("clamp(metallic")
+        || glsl.contains("shininess")
+    {
+        return Err("base direct ggx");
+    }
+    Ok(1)
+}
