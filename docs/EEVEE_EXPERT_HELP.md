@@ -390,12 +390,30 @@ probe+bloom_probe 双 exit 0、坏 ICD exit 3。
 eta²/厚度/多散射、planar projective/
 shadow atlas；pc 青光缺失保留登记待 eevee
 正确后回修。细节见 EEVEE_SHADER_EXEC 末节。
+本轮补 **transmission 直接光 BTDF + eta²
+辐射口径**（其间 sheen 直接光 Charlie BRDF
+selftest 110→111）：背光 transmission 闭包
+直接项恒 0（两直接路径 clamp NoL≥0）、env
+响应通量 E 非辐射 E/eta² 过亮 2.25× 同源
+出清——单界面微面 BTDF h=normalize(-(1.5l+v))
+接通 emit/frame、门 NoL<0 正面光精确 0，
+下半球求积对 E/eta² (0.5,0.25) 0.4038 vs
+0.4031 等三点，env 响应 E/2.25、嵌套保留
+通量 E；selftest 111→112、env/all words
+4841/21888→6994/24041，五带逐数不变
+（transmission 权重 0，非画面收益），
+probe+bloom_probe 双 exit 0、坏 ICD exit 3。
+残余：coat 直接 Blinn 非 GGX、transmission
+厚度/多散射、sheen 核形 GGX 近似、split-sum
+V=N、planar projective/shadow atlas、BSL
+body 134/134；pc 青光缺失保留登记待 eevee
+正确后回修。细节见 EEVEE_SHADER_EXEC 末节。
 
 ### 2.5 各线 selftest（他线为 HEAD `e810abc` 时点自报未复测，线8 本轮更新）
 
 core 224 / light 53 / deferred 66 / material
 main 125 / probe 124 / volume 223 /
-post 243 / shader 110（本轮），各线 commit
+post 243 / shader 112（本轮），各线 commit
 自报全绿，GPU/CPU exact 100%、
 max_byte_diff 1（线1轮）。各线独立计数，
 不求和。已真执行清单（各线最新轮）：

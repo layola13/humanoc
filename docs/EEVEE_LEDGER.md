@@ -206,6 +206,18 @@
   selftest 109→110、env/all words
   4037/21092→4189/21244，五带逐数不变
   sheen 权重 0，见 EEVEE_SHADER_EXEC 末节）。
+  后续轮：sheen 直接光 Charlie BRDF（selftest
+  110→111，见 EEVEE_SHADER_EXEC 末节前节）。
+  本轮：transmission 直接光 BTDF + eta² 辐射
+  口径（背光闭包直接项恒 0、env 响应通量 E
+  2.25× 过亮同源出清：单界面微面 BTDF
+  h=normalize(-(1.5l+v)) 接通 emit/frame 双
+  直接路径、门 NoL<0 正面光精确 0，下半球
+  求积对 E/eta² 三点差 ≤0.0055，env 响应改
+  E/2.25、嵌套保留通量 E；selftest 111→112、
+  env/all words 4841/21888→6994/24041，五带
+  逐数不变 transmission 权重 0，见
+  EEVEE_SHADER_EXEC 末节）。
   台账快照刷新：
   诊断时点 eevee HEAD `ec27e20c`（线5
   exact partial-slice froxel density，
@@ -452,8 +464,10 @@ crate 名为 2027-01-01 工作树实测的各线 crate（他线未提交文件
     仍 blocked：
     Extract 几何 sphere-probe 烘焙（body/logo 网格
     不在烘焙场景、无 Eevee probe pass）、
-    transmission eta² 辐射因子/厚度衰减/多散射
-    回收、sheen env 核形 GGX 近似（质心向
+    transmission 厚度衰减/多散射回收（eta²
+    辐射口径 + 直接光 BTDF 已真执行，见
+    EEVEE_SHADER_EXEC 末节）、sheen env 核形
+    GGX 近似（质心向
     lod4 已真执行，无 SH/Charlie 加权 env
     积分、低粗糙亮盘过冲登记；sheen/clearcoat/
     transmission 本线采样接线已真执行：自有求积

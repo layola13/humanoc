@@ -1245,3 +1245,62 @@ transmission 直接项缺失、sheen env 核形仍
 pass/捕获几何非 Extract、shadow atlas/
 tilemap/VSM；bob traced 唯一验收。pc 青光
 缺失待 eevee 正确后回修，保留登记。
+
+## transmission 直接光 BTDF + eta² 辐射口径（2027-01-02，blocked #12 再出清两项）
+
+语义面（与执行面分开，语义抄入仍 0、未抄 0 ≠
+抄完）：诊断先行——同树基线复现五带
+17.5/26.2/31.5/16.2/33.2（delta env
++8.7/planar +14.0/shadow -1.3/all +15.7）、
+env/all words 4841/21888、bloom halo 5.11/255。
+机制缺陷在登记残余「transmission 直接项缺失」
++「eta² 辐射因子」同源：transmission 只有 env
+项，通量 E 高达 0.96（光滑正入射）直接光贡献
+恒 0，且两条直接光路径都 clamp NoL≥0，表面
+背后的光对所有项不可见；同时 env 响应使用
+通量口径 E 而非辐射口径 E/eta²，非零权重时
+2.25× 过亮。离线 OCaml 求积验证单界面微面
+BTDF（Walter et al. 2007 公开式、自有代码）：
+h=normalize(-(1.5l+v))，f_t=|LoH||VoH|/(|NoL|NoV)
+·(1-F_exact(VoH))·G·D_ggx(NoH)/(1.5LoH+VoH)²，
+下半球 ∫f_t|NoL|dL 对 E/eta²：(mu0.5,r0.25)
+0.4038 vs 0.4031、(0.2,0.5) 0.3472 vs
+0.3423、(0.5,1) 0.3199 vs 0.3145。本轮
+`lobelut` 自有重实现（Eevee GPL/BSL body 一行
+不抄）：trans_direct_btdf CPU / trans_direct_glsl
+逐光（emits 权重·f_t·|NoL|，门 NoL<0/NoH>0/
+LoH<0/VoH>0，正面光精确 0 不漏），接通 emit
+channel 发射与 frame 双 spot，albedo 染色、
+shadow 因子同乘（shadow map 正面口径登记）；
+env 响应改 E/2.25（transmission_radiance_e，
+CPU/GLSL 同形），嵌套衰减保留通量 E——一
+lobe 双面同辐射口径不漂移。拒绝登记：coat
+直接 Blinn→GGX 峰值校准问题保留（上轮登记）。
+
+执行面（SwiftShader 软件 Vulkan 非真显卡，
+854×480，帧只落 build/）：selftest 111→112
+（BTDF 下半球求积 192×192 对 E/eta² 三点容差
+0.012、背光正入射峰 r0.5 f≈19.6、负向探针
+正面光/平面内光/背向视线精确 0、GLSL pin
+facet 形/gate/权重 clamp，env 响应 /2.25 pin
+与 CPU 精确式同步）。probe+bloom_probe 双
+exit 0（bloom halo 5.11/255、core_px 10952、
+mae 0.001B 不变）；env/all words
+4841/21888→6994/24041（+2153 双 spot BTDF
+真展开，成本如实），SwiftShader module/
+pipeline 全 0、真 draw 五带逐数不变
+17.5/26.2/31.5/16.2/33.2——welcome 行
+transmission 权重 0，如实登记非画面收益，
+收益为背光 transmission 闭包直接光真值 +
+env 辐射口径（运行时权重非零即执行）。
+负向探针：HB_ENV_MAX_LOD=0 env delta
++8.7→+8.5、planar/shadow 真隔离不变；坏 ICD
+harness exit 3 BLOCKED vkCreateInstance、
+channel 帧 mtime 不变无假帧。
+残余 blocked #12：coat 直接仍 Blinn 非 GGX、
+transmission 厚度衰减/多散射回收、sheen env
+核形仍质心向 GGX 预滤波、split-sum V=N、
+planar projective pass/捕获几何非 Extract、
+shadow atlas/tilemap/VSM、BSL body 134/134
+loud blocked；bob traced 唯一验收。pc 青光
+缺失待 eevee 正确后回修，保留登记。
