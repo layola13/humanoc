@@ -1,0 +1,272 @@
+// spot_beam: local volumetric spot/point beam light
+// face (eevee branch, line 3 light, s49).
+//
+// Diagnosis: the PlayCanvas car original declares two
+// headlight spots (inner 12 / outer 28 deg half-angle,
+// range 16, intensity 10, volumetricScattering 1) plus
+// volumetric fog lit ONLY by those spots (density
+// 0.04, anisotropy 0.5, ambient 0, maxDistance 30,
+// localSpotLights, localIntensity 0.24 lit / 2 dark).
+// Our Extract carried the spots at 24/0.5 with no fog
+// (gen.ml BLOCKED "fog would haze the room") and the
+// eevee compose car cfg ran volume_sigma 0, so the
+// froxel channel integrated zero beam: BLOCKED car
+// Volume in compose.rt, trace volume delta exactly 0.
+// The froxel build already iterates every light with
+// cone_factor_cfg; what was missing is the light-side
+// contract: which lights may scatter (spot-only gate,
+// area/studio lights excluded so the room does not
+// haze), the declared cone/range form, and the
+// volume-vs-surface intensity ratio (froxel incident
+// = intensity * localIntensity / d^2, surface att in
+// compose = extract power * light_scale / d^2).
+//
+// Same contract serves the Bevy volumetric_fog
+// example on the eevee side: white spot inner 0.76 /
+// outer 0.94 rad + red point, FogVolume sigma_ext
+// 0.06 (density_factor 0.1 x (0.3+0.3)); preset below
+// carries those declared values so a fog scene wires
+// lights through one face instead of per-scene hacks.
+// bob traced remains sole acceptance; eevee frames
+// build/ only; GPL/BSL nothing copied (values are the
+// examples' declared scene parameters, MIT).
+
+/// PlayCanvas car headlight truth (declared upstream
+/// scene values; half-angles in degrees).
+pub const CAR_BEAM_INNER_DEG: f64 = 12.0;
+pub const CAR_BEAM_OUTER_DEG: f64 = 28.0;
+pub const CAR_BEAM_RANGE: f64 = 16.0;
+pub const CAR_BEAM_INTENSITY: f64 = 10.0;
+/// volumetricFog.localIntensity, studio-lit state
+/// (dark state 2.0 registered, not shipped: compose
+/// car is the lit showroom frame).
+pub const CAR_BEAM_LOCAL_INTENSITY: f64 = 0.24;
+pub const CAR_BEAM_LOCAL_INTENSITY_DARK: f64 = 2.0;
+pub const CAR_BEAM_DENSITY: f64 = 0.04;
+pub const CAR_BEAM_ANISOTROPY: f64 = 0.5;
+pub const CAR_BEAM_MAX_DISTANCE: f64 = 30.0;
+
+/// Bevy volumetric_fog declared lights: spot inner
+/// 0.76 rad / outer 0.94 rad, intensity 50000 lm;
+/// red point 10000 lm range 150; sigma_ext 0.06.
+pub const FOG_BEAM_INNER_DEG: f64 = 43.544_792_4;
+pub const FOG_BEAM_OUTER_DEG: f64 = 53.858_032_7;
+pub const FOG_BEAM_SIGMA_EXT: f64 = 0.06;
+
+/// One local volumetric light: cone half-angles
+/// (deg; inner == outer == 180 = point/omni),
+/// range cutoff (m; <= 0 = unbounded), declared
+/// intensity and the fog local-intensity multiplier.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LocalBeam {
+    pub inner_deg: f64,
+    pub outer_deg: f64,
+    pub range: f64,
+    pub intensity: f64,
+    pub local_intensity: f64,
+}
+
+impl LocalBeam {
+    pub fn car_headlight() -> LocalBeam {
+        LocalBeam {
+            inner_deg: CAR_BEAM_INNER_DEG,
+            outer_deg: CAR_BEAM_OUTER_DEG,
+            range: CAR_BEAM_RANGE,
+            intensity: CAR_BEAM_INTENSITY,
+            local_intensity: CAR_BEAM_LOCAL_INTENSITY,
+        }
+    }
+
+    pub fn bevy_fog_spot() -> LocalBeam {
+        LocalBeam {
+            inner_deg: FOG_BEAM_INNER_DEG,
+            outer_deg: FOG_BEAM_OUTER_DEG,
+            range: 0.0,
+            intensity: 50000.0,
+            local_intensity: 1.0,
+        }
+    }
+
+    /// Loud validation, never clamped: bad cone
+    /// order / negative intensity is a scene bug.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !self.inner_deg.is_finite()
+            || !self.outer_deg.is_finite()
+            || self.inner_deg < 0.0
+            || self.outer_deg <= 0.0
+            || self.inner_deg > self.outer_deg
+            || self.outer_deg > 180.0
+        {
+            return Err("spot_beam cone angles out of order");
+        }
+        if !self.range.is_finite() || self.range < 0.0 {
+            return Err("spot_beam range negative");
+        }
+        if !self.intensity.is_finite()
+            || self.intensity < 0.0
+            || !self.local_intensity.is_finite()
+            || self.local_intensity < 0.0
+        {
+            return Err("spot_beam intensity negative");
+        }
+        Ok(())
+    }
+
+    /// Cone factor: 1 inside inner, 0 outside outer,
+    /// smoothstep in cos between (same form the
+    /// compose cone_factor_cfg surface path uses, so
+    /// beam edge and floor pool edge agree).
+    pub fn cone_factor(&self, cos_angle: f64) -> f64 {
+        if self.outer_deg >= 180.0 {
+            return 1.0;
+        }
+        let cos_outer = self.outer_deg.to_radians().cos();
+        let cos_inner = self.inner_deg.to_radians().cos();
+        if cos_inner <= cos_outer {
+            return if cos_angle >= cos_outer { 1.0 } else { 0.0 };
+        }
+        let t = ((cos_angle - cos_outer)
+            / (cos_inner - cos_outer))
+            .clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    /// Range window: (1 - (d/range)^4)^2 inside
+    /// range, 0 at/beyond; unbounded range = 1.
+    /// Keeps the beam finite without a hard clip
+    /// ring in the froxel grid.
+    pub fn range_window(&self, dist: f64) -> f64 {
+        if self.range <= 0.0 {
+            return 1.0;
+        }
+        if dist >= self.range {
+            return 0.0;
+        }
+        let q = dist / self.range;
+        let w = 1.0 - q * q * q * q;
+        w * w
+    }
+
+    /// Froxel incident radiance scale at a sample:
+    /// intensity * local_intensity * cone * window
+    /// / d^2 (inverse-square falloff declared
+    /// upstream; d floored like compose volume).
+    pub fn incident(&self, dist: f64, cos_angle: f64) -> f64 {
+        let d = dist.max(0.05);
+        self.intensity
+            * self.local_intensity
+            * self.cone_factor(cos_angle)
+            * self.range_window(dist)
+            / (d * d)
+    }
+
+    /// Ratio volume incident / compose surface att
+    /// for the same light: surface att carries
+    /// extract power * light_scale / d^2 (cone
+    /// already applied there), so the froxel path
+    /// multiplies by this gain and the range window.
+    /// Car: 10*0.24 / (250*0.0036) = 2.6667.
+    pub fn gain_vs_surface(
+        &self,
+        surface_power: f64,
+        light_scale: f64,
+    ) -> f64 {
+        let denom = surface_power * light_scale;
+        if denom <= 0.0 || !denom.is_finite() {
+            return 0.0;
+        }
+        self.intensity * self.local_intensity / denom
+    }
+}
+
+/// Spot-only scatter gate: in a spot-declared scene
+/// (compose spot_cones non-empty) only cone lights
+/// feed the froxel source; area/studio lights and
+/// the background ambient term stay out, matching
+/// the original "fog lit only by the spot lights".
+/// Welcome (no spot_cones) keeps every light: the
+/// gate is exactly legacy there.
+pub fn volume_light_admitted(
+    spot_declared_scene: bool,
+    light_has_cone: bool,
+) -> bool {
+    !spot_declared_scene || light_has_cone
+}
+
+fn near(a: f64, b: f64, eps: f64) -> bool {
+    (a - b).abs() <= eps
+}
+
+pub fn spot_beam_selftest() -> Result<usize, &'static str> {
+    let car = LocalBeam::car_headlight();
+    car.validate()?;
+    // Cone known points: axis 1, outer edge 0,
+    // inner edge 1, outside 0, monotone mid.
+    let mid_cos = 20.0f64.to_radians().cos();
+    if car.cone_factor(1.0) != 1.0
+        || car.cone_factor(CAR_BEAM_INNER_DEG.to_radians().cos())
+            < 0.999_999
+        || car.cone_factor(CAR_BEAM_OUTER_DEG.to_radians().cos())
+            > 1.0e-9
+        || car.cone_factor(40.0f64.to_radians().cos()) != 0.0
+        || car.cone_factor(mid_cos) <= 0.0
+        || car.cone_factor(mid_cos) >= 1.0
+    {
+        return Err("spot_beam cone points");
+    }
+    // Range window: 1 at source, 0 at range, small
+    // but nonzero just inside.
+    if car.range_window(0.0) != 1.0
+        || car.range_window(CAR_BEAM_RANGE) != 0.0
+        || car.range_window(CAR_BEAM_RANGE * 2.0) != 0.0
+        || car.range_window(8.0) <= 0.0
+        || car.range_window(8.0) >= 1.0
+    {
+        return Err("spot_beam range window");
+    }
+    // Incident inverse-square: doubling distance
+    // quarters it (window ~1 at both points).
+    let near_i = car.incident(1.0, 1.0);
+    let far_i = car.incident(2.0, 1.0);
+    if !near(near_i, 2.4 * car.range_window(1.0), 1.0e-9)
+        || far_i >= near_i / 3.9
+        || far_i <= near_i / 4.1
+        || car.incident(3.0, 0.0) != 0.0
+    {
+        return Err("spot_beam incident falloff");
+    }
+    // Gain vs compose surface att (car extract).
+    if !near(car.gain_vs_surface(250.0, 0.0036), 2.666_666_7, 1.0e-6)
+        || car.gain_vs_surface(0.0, 0.0036) != 0.0
+    {
+        return Err("spot_beam gain vs surface");
+    }
+    // Spot-only gate truth table (welcome legacy).
+    if !volume_light_admitted(false, false)
+        || !volume_light_admitted(false, true)
+        || volume_light_admitted(true, false)
+        || !volume_light_admitted(true, true)
+    {
+        return Err("spot_beam admission gate");
+    }
+    // Bevy fog preset + loud invalid cones.
+    let fog = LocalBeam::bevy_fog_spot();
+    fog.validate()?;
+    if !near(fog.inner_deg.to_radians(), 0.76, 1.0e-6)
+        || !near(fog.outer_deg.to_radians(), 0.94, 1.0e-6)
+        || fog.range_window(1000.0) != 1.0
+    {
+        return Err("spot_beam fog preset");
+    }
+    let mut bad = car;
+    bad.inner_deg = 40.0;
+    if bad.validate().is_ok() {
+        return Err("spot_beam invalid cone loud");
+    }
+    bad = car;
+    bad.intensity = -1.0;
+    if bad.validate().is_ok() {
+        return Err("spot_beam invalid intensity loud");
+    }
+    Ok(7)
+}
