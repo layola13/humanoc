@@ -296,6 +296,24 @@ and varying-density fields alike; vacuum is exactly
 the previous form, ambient/probe indirect carries
 no T_light (already travelled).
 
+Volumetric emission now executes: the properties
+emission channel was stored/validated/additive but
+never entered scene/GPU scatter. SceneDesc carries
+an emission coefficient e (params 2166..2169,
+registered scenes exactly 0, frames bit-unchanged);
+source += density * e per froxel -- isotropic Le,
+no phase/shadow/T_light/light-scale, density-coupled
+so vacuum emits exactly 0 and slice modes 1/2/3 use
+the factored/node point density like sigma_s.
+CPU scene + GLSL + SPIR-V emission-select
+(kernel_scatter_emission, registered module
+word-identical). car_emission variant (warm analytic
+test coefficient, upstream declares none) vs car
+twin: occupied/transmittance exact, warm-ordered
+delta, bloom nonzero; homogeneous-slab oracle
+L = e/(albedo+absorption) * (1-exp(-sigma*L)) and
+density-doubling saturation pinned in selftest.
+
 Residuals (loud, not faked): bloom halo is a direct
 multi-radius ring gather, not a mip-pyramid
 downsample/upsample chain (true pyramid passes
@@ -330,12 +348,12 @@ layout and real-GPU frame rate are not wired/verified
 software Vulkan only); slice quadrature/covariance/
 exp integration is live only on the car_slicequad/
 welcome_slicequad/welcome_slicecov/car_sliceexp
-variants (welcome ambient/probe
-source makes the covariance delta measurable at the
-floor boundary; car ambient 0/cone-only does not) --
-enabling it in a registered scene
-changes that frame and needs its own bob-side
-calibration call, the synthetic exec oracle stays
+variants, emission only on car_emission (registered
+coefficient 0; enabling either in a registered
+scene needs its own bob-side calibration call;
+welcome ambient/probe source makes the covariance
+delta measurable at the floor boundary, car ambient
+0/cone-only does not) -- the synthetic exec oracle stays
 centre-form, two-point Gauss does not integrate
 shadow/cone discontinuities inside a slice exactly
 (smooth variation only; mode 3's linear

@@ -815,6 +815,22 @@ let () =
        (value "slice_exp_delta_mean_b")
        (value "slice_exp_delta_shaft")
        (value "car_sliceexp_bloom_bright_px"));
+  check "volumetric emission vs registered car twin"
+    (value "emission_delta_mean_r" > value "emission_delta_mean_g"
+     && value "emission_delta_mean_g" > value "emission_delta_mean_b"
+     && value "emission_delta_mean_b" > 0.
+     && near (value "emission_mean_transmittance")
+          (value "emission_twin_mean_transmittance") 1e-9
+     && value "emission_occupied" = value "emission_twin_occupied"
+     && value "car_emission_bloom_bright_px" > 0.
+     && value "car_emission_bloom_halo_max_lum" > 0.)
+    (Printf.sprintf
+       "dmean r %.8f g %.8f b %.8f dshaft %.8f bloom %.0f"
+       (value "emission_delta_mean_r")
+       (value "emission_delta_mean_g")
+       (value "emission_delta_mean_b")
+       (value "emission_delta_shaft")
+       (value "car_emission_bloom_bright_px"));
   (* House rules inside the new crate *)
   let files =
     [ "src/lib.rt"; "src/main.rt"; "src/grid.rt"; "src/depth.rt";
@@ -837,7 +853,7 @@ let () =
       "src/temporal.rt"; "src/gpu_temporal.rt";
       "src/gpu_resident.rt";
       "src/selftest_temporal.rt"; "src/slice_quad.rt";
-      "src/selftest_slice_quad.rt";
+      "src/selftest_slice_quad.rt"; "src/selftest_emission.rt";
       "src/gpu_main.rt"; "probe.ml"; "gpu_probe.ml" ]
   in
   List.iter

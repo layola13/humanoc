@@ -1,0 +1,214 @@
+// Volumetric emission selftests (eevee line 5):
+// density-coupled isotropic Le = density * emission
+// source (properties emission channel, previously
+// stored but never executed in scene/GPU scatter).
+// Oracles: homogeneous-slab closed form
+// L = e/(albedo+absorption) * (1 - exp(-sigma*L))
+// (S/sigma with S = density*e), density-doubling
+// saturation (not linear), vacuum exact zero,
+// registered descriptors pinned emission 0,
+// car_emission variant vs car twin (occupied/T
+// exact, warm-ordered delta, bloom nonzero),
+// lights-off isolation, slice mode-2 node-density
+// emission, invalid coefficient loud, GPU
+// params/GLSL/SPIR-V emission-select pins.
+
+use crate::bloom::{bloom_halo, bloom_stats, BloomParams};
+use crate::composite::preview_frame;
+use crate::gpu_kernels::gpu_modules;
+use crate::gpu_plan::{
+    gpu_glsl, gpu_params_frame, GPU_PARAM_FLOATS,
+    PARAM_EMISSION,
+};
+use crate::integration::{integrate_column, SliceInput};
+use crate::properties::validate_emission;
+use crate::scene::{
+    car_emission_scene, car_scene, render_scene_frame,
+    synthetic_scene, welcome_scene, CAR_EMISSION,
+};
+
+/// Homogeneous emission-only slab through the real
+/// integrator: 64 slices of h, S = density*e,
+/// sigma = density*(albedo+absorption) per channel.
+fn slab(density: f32, h: f32) -> Result<[f32; 3], &'static str> {
+    let albedo = [1.0f32, 0.8, 0.6];
+    let absorb = [0.0f32, 0.1, 0.2];
+    let mut slices: Vec<SliceInput> = Vec::new();
+    let mut i = 0usize;
+    while i < 64 {
+        let mut source = [0.0f32; 3];
+        let mut extinction = [0.0f32; 3];
+        let mut c = 0usize;
+        while c < 3 {
+            source[c] = density * CAR_EMISSION[c];
+            extinction[c] = density * (albedo[c] + absorb[c]);
+            c += 1;
+        }
+        slices.push(SliceInput { source, extinction, thickness: h });
+        i += 1;
+    }
+    let col = integrate_column(&slices)?;
+    Ok(col[63].scatter)
+}
+
+pub fn run() -> Result<usize, &'static str> {
+    let mut n = 0usize;
+    // Validation: zero/positive ok, negative/NaN loud.
+    if validate_emission([0.0, 0.0, 0.0]).is_err()
+        || validate_emission(CAR_EMISSION).is_err()
+        || validate_emission([-0.01, 0.0, 0.0]).is_ok()
+        || validate_emission([0.0, f32::NAN, 0.0]).is_ok()
+    {
+        return Err("emission validation loudness");
+    }
+    n += 1;
+    // Registered descriptors carry exactly no emission
+    // (registered frames bit-unchanged); variant warm.
+    if synthetic_scene().emission != [0.0, 0.0, 0.0]
+        || welcome_scene().emission != [0.0, 0.0, 0.0]
+        || car_scene().emission != [0.0, 0.0, 0.0]
+        || car_emission_scene().emission != CAR_EMISSION
+        || !(CAR_EMISSION[0] > CAR_EMISSION[1]
+            && CAR_EMISSION[1] > CAR_EMISSION[2]
+            && CAR_EMISSION[2] > 0.0)
+    {
+        return Err("emission registered pins");
+    }
+    n += 1;
+    // Slab oracle: L = e/(albedo+abs) * (1-exp(-sigma*L)).
+    let density = 0.04f32;
+    let h = 0.5f32;
+    let got = slab(density, h)?;
+    let coeff = [1.0f32, 0.9, 0.8];
+    let mut c = 0usize;
+    while c < 3 {
+        let sigma = density * coeff[c];
+        let exact = CAR_EMISSION[c] / coeff[c]
+            * (1.0 - (-sigma * 64.0 * h).exp());
+        if (got[c] - exact).abs() > 1.0e-6 {
+            return Err("emission slab closed form");
+        }
+        c += 1;
+    }
+    n += 1;
+    // Density coupling saturates: doubling density
+    // doubles S and sigma, so L grows sub-linearly
+    // toward e/coeff, never doubles (self-extinction).
+    let doubled = slab(density * 2.0, h)?;
+    let mut c2 = 0usize;
+    while c2 < 3 {
+        if !(doubled[c2] > got[c2]
+            && doubled[c2] < 2.0 * got[c2]
+            && doubled[c2] < CAR_EMISSION[c2] / coeff[c2])
+        {
+            return Err("emission density saturation");
+        }
+        c2 += 1;
+    }
+    n += 1;
+    // Vacuum: zero density emits exactly nothing even
+    // with a nonzero coefficient (Le = density * e).
+    if slab(0.0, h)? != [0.0, 0.0, 0.0] {
+        return Err("emission vacuum exact zero");
+    }
+    n += 1;
+    // Frame twin: car_emission vs registered car at
+    // preview; occupancy/transmittance exact (source
+    // only), warm-ordered positive delta, bloom live.
+    let frame = preview_frame();
+    let live = render_scene_frame(&car_emission_scene(), frame, 1.0, 1.0)?;
+    let twin = render_scene_frame(&car_scene(), frame, 1.0, 1.0)?;
+    let d = [
+        live.stats.mean_rgb[0] - twin.stats.mean_rgb[0],
+        live.stats.mean_rgb[1] - twin.stats.mean_rgb[1],
+        live.stats.mean_rgb[2] - twin.stats.mean_rgb[2],
+    ];
+    if live.stats.occupied != twin.stats.occupied
+        || live.stats.mean_transmittance
+            != twin.stats.mean_transmittance
+        || !(d[0] > d[1] && d[1] > d[2] && d[2] > 0.0)
+    {
+        return Err("emission frame twin delta");
+    }
+    n += 1;
+    let p = BloomParams::defaults();
+    let halo = bloom_halo(&live.scatter, live.width, live.height, p)?;
+    let stats = bloom_stats(&live.scatter, &halo, p);
+    if stats.bright_px == 0 || stats.halo_max_lum <= 0.0 {
+        return Err("emission bloom nonzero");
+    }
+    n += 1;
+    // Lights-off isolation: no direct/ambient source
+    // left, emission alone still lifts the frame; the
+    // emission-free twin is the exact dark control.
+    let mut dark_em = car_emission_scene();
+    dark_em.lights[0].intensity = 0.0;
+    dark_em.lights[1].intensity = 0.0;
+    let mut dark = dark_em;
+    dark.emission = [0.0, 0.0, 0.0];
+    let dark_live = render_scene_frame(&dark_em, frame, 1.0, 1.0)?;
+    let dark_twin = render_scene_frame(&dark, frame, 1.0, 1.0)?;
+    if !(dark_live.stats.mean_rgb[0]
+        > dark_twin.stats.mean_rgb[0] + 0.001)
+        || dark_live.stats.mean_transmittance
+            != dark_twin.stats.mean_transmittance
+    {
+        return Err("emission lights-off isolation");
+    }
+    n += 1;
+    // Slice mode 2: node point-density emission
+    // (avg(density*e) covariance form) still lifts
+    // vs the mode-2 emission-free twin, T exact.
+    let mut cov_em = car_emission_scene();
+    cov_em.slice_quad = 2.0;
+    let mut cov = car_scene();
+    cov.slice_quad = 2.0;
+    let cov_live = render_scene_frame(&cov_em, frame, 1.0, 1.0)?;
+    let cov_twin = render_scene_frame(&cov, frame, 1.0, 1.0)?;
+    if !(cov_live.stats.mean_rgb[0]
+        > cov_twin.stats.mean_rgb[0])
+        || cov_live.stats.mean_transmittance
+            != cov_twin.stats.mean_transmittance
+        || cov_live.stats.occupied != cov_twin.stats.occupied
+    {
+        return Err("emission slice cov delta");
+    }
+    n += 1;
+    // Invalid coefficient in a descriptor is loud at
+    // render, never a silent light sink.
+    let mut bad = car_emission_scene();
+    bad.emission = [0.03, -0.01, 0.0];
+    if render_scene_frame(&bad, frame, 1.0, 1.0).is_ok() {
+        return Err("emission invalid render not loud");
+    }
+    n += 1;
+    // GPU chain pins: params carry the coefficient at
+    // the appended slots (registered exact 0), GLSL
+    // scatter reads density * p3(2166u), SPIR-V
+    // emission-select grew past the registered module
+    // (registered emission word-identical by select).
+    let car = car_scene();
+    let em = car_emission_scene();
+    let params0 = gpu_params_frame(&car, frame, 0.5, 0.7, car.sss_channel)?;
+    let params1 = gpu_params_frame(&em, frame, 0.5, 0.7, em.sss_channel)?;
+    if GPU_PARAM_FLOATS != PARAM_EMISSION + 3
+        || params0[PARAM_EMISSION] != 0.0
+        || params0[PARAM_EMISSION + 1] != 0.0
+        || params0[PARAM_EMISSION + 2] != 0.0
+        || params1[PARAM_EMISSION] != CAR_EMISSION[0]
+        || params1[PARAM_EMISSION + 1] != CAR_EMISSION[1]
+        || params1[PARAM_EMISSION + 2] != CAR_EMISSION[2]
+        || !match gpu_glsl(1) {
+            Some(s) => s.contains("density * p3(2166u)"),
+            None => false,
+        }
+        || crate::gpu_kernels::kernel_scatter_emission(0.0).len()
+            <= gpu_modules()[1].len()
+        || crate::gpu_kernels::kernel_scatter_emission(3.0).len()
+            <= crate::gpu_kernels::kernel_scatter_exp().len()
+    {
+        return Err("emission gpu chain pins");
+    }
+    n += 1;
+    Ok(n)
+}

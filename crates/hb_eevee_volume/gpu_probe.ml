@@ -659,12 +659,12 @@ let () =
        (cv "sss_frame_delta_max_b") (cv "sss_frame_delta_mean_r")
        (cv "sss_frame_gpu_body_changed_px"));
   (* Light-probe SH chain: welcome mode 3 with nonzero
-     L1+L2 payload in the 2166-float params (temporal
+     L1+L2 payload in the 2169-float params (temporal
      opacity/shift/basis appended); car mode 0 zero. *)
   check "welcome full probe sh2 params chain"
     (fv "probe_mode" = 3. && fv "probe_sh_max_abs" > 0.
      && fv "probe_sh2_max_abs" > 0.
-     && fv "probe_param_floats" = 2166.
+     && fv "probe_param_floats" = 2169.
      && fv "temporal_opacity" = 0.
      && fv "slice_quad" = 0.
      && fv "temporal_basis_sin" = 0.
@@ -676,7 +676,7 @@ let () =
   check "car full probe off zero sh payload"
     (cv "probe_mode" = 0. && cv "probe_sh_max_abs" = 0.
      && cv "probe_sh2_max_abs" = 0.
-     && cv "probe_param_floats" = 2166.
+     && cv "probe_param_floats" = 2169.
      && cv "temporal_opacity" = 0.
      && cv "slice_quad" = 0.
      && cv "temporal_basis_sin" = 0.)
@@ -949,7 +949,7 @@ let () =
       let qv = value_in q_output in
       check (scene ^ " preview slice source gpu=cpu")
         (qv "slice_quad" = mode
-         && qv "probe_param_floats" = 2166.
+         && qv "probe_param_floats" = 2169.
          && qv "gpu_sentinel_left" = 0.
          && near (qv "gpu_mean_r") (qv "cpu_mean_r") 0.001
          && near (qv "gpu_mean_g") (qv "cpu_mean_g") 0.001
@@ -964,7 +964,7 @@ let () =
            (qv "gpu_mean_transmittance") (qv "cpu_mean_transmittance")
            (qv "gpu_bloom_bright_px")))
     [ ("car_slicequad", 1.); ("welcome_slicecov", 2.);
-      ("car_sliceexp", 3.) ];
+      ("car_sliceexp", 3.); ("car_emission", 0.) ];
   (* Negative probe: unknown scene fails loudly (exit 1),
      never a silent substitute scene. *)
   let bad_code =
@@ -984,7 +984,7 @@ let () =
       "src/bloom.rt"; "src/gpu_bloom.rt"; "src/selftest_bloom.rt"; "src/gpu_sss.rt"; "src/gpu_shadow.rt";
       "src/selftest_sss_reject.rt"; "src/sss_frame.rt"; "src/selftest_sss_frame.rt"; "src/selftest_sss_split.rt";
       "src/scene_desc.rt"; "src/temporal.rt"; "src/gpu_temporal.rt"; "src/selftest_temporal.rt";
-      "src/gpu_resident.rt"; "src/gpu_main.rt"; "src/slice_quad.rt"; "src/selftest_slice_quad.rt"; "gpu_probe.ml" ]
+      "src/gpu_resident.rt"; "src/gpu_main.rt"; "src/slice_quad.rt"; "src/selftest_slice_quad.rt"; "src/selftest_emission.rt"; "gpu_probe.ml" ]
   in
   List.iter
     (fun f ->
