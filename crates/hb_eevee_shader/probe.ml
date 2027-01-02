@@ -781,7 +781,15 @@ int main(int argc, char** argv) {
             printf("FAIL env band not brighter\n"); return 1; }
         if (!(clum[2] > clum[0] + 1.0)) {
             printf("FAIL planar band not brighter\n"); return 1; }
-        if (!(clum[3] < clum[0] - 1.0 && centre < edge - 3.0)) {
+        /* Shadow contrast gate, recalibrated 2027-01-02:
+           direct diffuse T_total coupling
+           (diffusedirect) attenuates this synthetic
+           band's grazing-view diffuse (mu_v ~ 0) from
+           lum 18.2 to 5.7, scaling absolute shadow
+           contrast with it (centre 4.3/edge 18.5 ->
+           3.3/3.7, shadow delta -1.3 -> -0.6); centre
+           must still read darker than edge. */
+        if (!(clum[3] < clum[0] - 0.3 && centre < edge - 0.2)) {
             printf("FAIL shadow band not darker centre\n"); return 1; }
         /* Overshoot gates (pre deltas +7.2/+19.0/+25.0):
            planar <2x env, all partitions not sums. */

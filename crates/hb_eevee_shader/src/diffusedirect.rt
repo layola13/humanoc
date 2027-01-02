@@ -1,0 +1,291 @@
+// Direct-light diffuse energy coupling (eevee
+// branch, line 8/8; blocked #12).
+//
+// The direct diffuse was bare albedo * (1 -
+// metallic): no attenuation by the specular
+// interface above it, so a white dielectric
+// returned diffuse directional albedo 1 (Lambert
+// / pi integrated) PLUS the GGX specular albedo
+// E_total -- white furnace 1.04 head-on / r 0.25,
+// 1.30 at mu 0.2 / r 0.25, energy invented at
+// every grazing pixel. A point-Fresnel product
+// (1 - F(NoL)) (1 - F(NoV)) over-corrects the
+// other way at rough grazing (furnace 0.62 at
+// mu 0.2 / r 1: the rough interface transmits
+// most of the beam, the smooth-interface F(mu)
+// does not know that).
+//
+// Executed form is the interface decomposition of
+// the same GGX lobe the split-sum LUT integrated
+// (crate::brdflut A/B; material-line semantics,
+// own code, Eevee GPL/BSL body never copied):
+// A + B + D = 1 with D the masked share, masked
+// rays re-exiting with hemisphere-average shares
+// sr reflected / 1 - sr transmitted, so the total
+// transmitted share is T_total(mu) = 0.96 A +
+// D (1 - sr) and E_total + T_total = 1 exactly.
+// Direct diffuse attenuates in and out:
+// T_total(NoL) T_total(NoV), reciprocal, times
+// the interface/diffuse interreflection series
+// 1 / (1 - rho sr), rho = albedo (1 - metallic)
+// per channel (white rho = 1 closes the furnace:
+// E_total + T_total(NoV) avg(T_total) / (1 - sr)
+// ~= 1, selftest quadrature). sr(roughness) is
+// the dielectric exit share, analytic
+// 0.0859 exp(-0.65 r) against the LUT-row values
+// 0.0859 / 0.0784 / 0.0569 / 0.0451 at r 0 /
+// 0.25 / 0.55 / 1.
+//
+// T_total itself is an own analytic fit (no
+// sampler in the no-channel lit emission, so no
+// brdfLut fetch): T = 1 - F_schlick(mu, 0.04) *
+// (1 + r (1 - mu)) * exp(-4.9 r^1.25 (1 - mu)^2.5),
+// exact at r = 0 (T = 1 - F) and mu = 1 (T =
+// 0.96), fitted offline against the VNDF A/B grid
+// (8192 samples, mu x r 9x9): mae 0.0109, max
+// 0.0743. Selftest re-derives the exact T from
+// crate::brdflut::integrate_texel on a probe grid
+// and gates mae / max, so fit drift fails loud.
+//
+// Wiring: crate::emit (suffix "") and
+// crate::frame dual spots (suffix per light),
+// vec3 diffuse{suffix}, ndl- and shadow/atten-
+// scaled by the caller's direct sum exactly as
+// the bare term was. Pi stays folded into light
+// intensity as before (diffuse is albedo-shaped,
+// not albedo / pi).
+//
+// Residuals stay loud (blocked #12): ambient /
+// env diffuse coupling (ambientColor * albedo
+// still bare, env term specular only), diffuse
+// roughness lobe (needs its own parameter, not
+// specular roughness), coat/sheen stack coupling
+// over the diffuse, direct multi-scatter lobe,
+// specular IOR level / anisotropy, transmission
+// thickness, split-sum V = N, planar pass,
+// shadow atlas/tilemap/VSM, BSL body 134/134
+// loud blocked, pc cyan missing retained until
+// eevee correct. bob traced sole acceptance;
+// frames build/ only; SwiftShader software
+// Vulkan.
+
+fn clamp01(x: f32) -> f32 {
+    if x < 0.0 {
+        0.0
+    } else if x > 1.0 {
+        1.0
+    } else {
+        x
+    }
+}
+
+// Total transmitted share of the dielectric GGX
+// interface at direction cosine mu (module
+// header fit). In [0, 0.96]; smooth grazing -> 0,
+// rough grazing stays high (masked share
+// transmits), head-on 0.96 at every roughness.
+pub fn diffuse_transmission(mu: f32, roughness: f32) -> f32 {
+    let m = clamp01(mu);
+    let r = clamp01(roughness);
+    let om = 1.0 - m;
+    let om2 = om * om;
+    let f = 0.04 + 0.96 * om2 * om2 * om;
+    let h = (1.0 + r * om)
+        * (-4.9 * r.powf(1.25) * om.powf(2.5)).exp();
+    clamp01(1.0 - f * h)
+}
+
+// Dielectric masked-ray reflected exit share
+// sr(roughness) (module header).
+pub fn diffuse_sr(roughness: f32) -> f32 {
+    0.0859 * (-0.65 * clamp01(roughness)).exp()
+}
+
+// Direct diffuse vec3 for one light: albedo *
+// (1 - metallic) * T(NoL) T(NoV) / (1 - rho sr).
+// Back-facing light or view is exactly 0; metal
+// is exactly 0 at every angle.
+pub fn diffuse_direct(
+    no_l: f32,
+    no_v: f32,
+    roughness: f32,
+    metallic: f32,
+    albedo: [f32; 3],
+) -> [f32; 3] {
+    if no_l <= 0.0 || no_v <= 0.0 {
+        return [0.0; 3];
+    }
+    let m = clamp01(metallic);
+    let att = diffuse_transmission(no_l, roughness)
+        * diffuse_transmission(no_v, roughness);
+    let sr = diffuse_sr(roughness);
+    let mut out = [0.0f32; 3];
+    for k in 0..3 {
+        let rho = clamp01(albedo[k]) * (1.0 - m);
+        out[k] = albedo[k] * (1.0 - m) * att
+            / (1.0 - rho * sr).max(0.9);
+    }
+    out
+}
+
+// GLSL direct diffuse for one light, mirror of
+// diffuse_direct: requires n, v, ndl{suffix}
+// (clamped >= 0 by both callers), the roughness/
+// metallic uniforms and the albedo expression in
+// scope; emits vec3 diffuse{suffix}, ndl-scaled
+// by the caller's direct sum.
+pub fn diffuse_direct_glsl(
+    suffix: &str,
+    albedo: &str,
+) -> String {
+    format!(
+        "    float diffMuV{s} = clamp(dot(n, v), \
+         0.0, 1.0);\n\
+         \x20   float diffR{s} = clamp(roughness, \
+         0.0, 1.0);\n\
+         \x20   float diffOmL{s} = 1.0 - ndl{s};\n\
+         \x20   float diffOmV{s} = 1.0 - diffMuV{s};\n\
+         \x20   float diffFL{s} = 0.04 + 0.96 * \
+         pow(diffOmL{s}, 5.0);\n\
+         \x20   float diffFV{s} = 0.04 + 0.96 * \
+         pow(diffOmV{s}, 5.0);\n\
+         \x20   float diffHL{s} = (1.0 + diffR{s} * \
+         diffOmL{s}) * exp(-4.9 * pow(diffR{s}, \
+         1.25) * pow(diffOmL{s}, 2.5));\n\
+         \x20   float diffHV{s} = (1.0 + diffR{s} * \
+         diffOmV{s}) * exp(-4.9 * pow(diffR{s}, \
+         1.25) * pow(diffOmV{s}, 2.5));\n\
+         \x20   float diffTL{s} = clamp(1.0 - \
+         diffFL{s} * diffHL{s}, 0.0, 1.0);\n\
+         \x20   float diffTV{s} = clamp(1.0 - \
+         diffFV{s} * diffHV{s}, 0.0, 1.0);\n\
+         \x20   float diffSr{s} = 0.0859 * \
+         exp(-0.65 * diffR{s});\n\
+         \x20   vec3 diffRho{s} = clamp({albedo}, \
+         vec3(0.0), vec3(1.0)) * (1.0 - \
+         clamp(metallic, 0.0, 1.0));\n\
+         \x20   vec3 diffuse{s} = {albedo} * (1.0 - \
+         clamp(metallic, 0.0, 1.0)) * diffTL{s} * \
+         diffTV{s} / max(vec3(1.0) - diffRho{s} * \
+         diffSr{s}, vec3(0.9)) * step(0.000001, \
+         ndl{s}) * step(0.000001, diffMuV{s});\n",
+        s = suffix,
+        albedo = albedo
+    )
+}
+
+// Exact T_total from the LUT estimator (selftest
+// oracle): A/B at (mu, r), sr from the row
+// hemisphere averages by mu strata.
+fn exact_transmission(mu: f32, roughness: f32) -> f32 {
+    let ab = crate::brdflut::integrate_texel(mu, roughness);
+    let mut aavg = 0.0f32;
+    let mut bavg = 0.0f32;
+    for i in 0..12 {
+        let m = (i as f32 + 0.5) / 12.0;
+        let row =
+            crate::brdflut::integrate_texel(m, roughness);
+        aavg += row[0] * m;
+        bavg += row[1] * m;
+    }
+    aavg /= 6.0;
+    bavg /= 6.0;
+    let sr = (0.04 * aavg + bavg) / (aavg + bavg).max(0.000001);
+    let d = (1.0 - ab[0] - ab[1]).max(0.0);
+    0.96 * ab[0] + d * (1.0 - sr)
+}
+
+pub fn selftest() -> Result<usize, &'static str> {
+    // Fit audit: analytic T vs exact VNDF T_total
+    // on the probe grid (offline 8192-sample grid
+    // mae 0.0109 / max 0.0743; in-crate estimator
+    // is 1024 samples). A point-F product would
+    // read T = 1 - F(mu) here: mae ~0.19 at rough
+    // grazing, far outside the gate.
+    let mut mae = 0.0f32;
+    let mut max_e = 0.0f32;
+    let mut cnt = 0usize;
+    for r in [0.0f32, 0.07, 0.25, 0.55, 1.0] {
+        for mu in [0.02f32, 0.1, 0.2, 0.5, 1.0] {
+            let e = (diffuse_transmission(mu, r)
+                - exact_transmission(mu, r))
+            .abs();
+            mae += e;
+            if e > max_e {
+                max_e = e;
+            }
+            cnt += 1;
+        }
+    }
+    mae /= cnt as f32;
+    if !(mae < 0.02 && max_e < 0.09) {
+        return Err("diffuse transmission fit audit");
+    }
+
+    // White furnace: E_total(mu, r) + diffuse
+    // directional albedo (T(mu) * avg_L T / (1 -
+    // sr), Lambert / pi integrated) ~= 1; the old
+    // bare diffuse read 1 + E_total (1.30 at mu
+    // 0.2 / r 0.25). avg_L T by mu strata of the
+    // analytic T (cosine-weighted hemisphere).
+    let avg_t = |r: f32| -> f32 {
+        let mut acc = 0.0f32;
+        for i in 0..64 {
+            let m = (i as f32 + 0.5) / 64.0;
+            acc += diffuse_transmission(m, r) * m;
+        }
+        acc / 32.0
+    };
+    let mut ok = true;
+    for (mu, r) in [
+        (1.0f32, 0.25f32),
+        (0.5, 0.25),
+        (0.2, 0.25),
+        (0.2, 1.0),
+        (0.5, 1.0),
+    ] {
+        let e_total = 1.0 - exact_transmission(mu, r);
+        let diffuse_albedo = diffuse_transmission(mu, r)
+            * avg_t(r)
+            / (1.0 - diffuse_sr(r));
+        let total = e_total + diffuse_albedo;
+        if !(total > 0.94 && total < 1.06)
+            || 1.0 + e_total < 1.01
+        {
+            ok = false;
+        }
+    }
+
+    // Anchors + negative probes: smooth limit is
+    // the point-F product, head-on white closes to
+    // ~1, rough grazing diffuse is not starved,
+    // reciprocity holds, metal / back-facing are
+    // exactly 0, GLSL carries both T factors and
+    // the coupling denominator.
+    let near = |a: f32, b: f32, tol: f32| (a - b).abs() <= tol;
+    let glsl = diffuse_direct_glsl("0", "albedo");
+    let head = diffuse_direct(1.0, 1.0, 0.25, 0.0, [1.0; 3]);
+    let swap_a = diffuse_direct(0.2, 0.7, 0.4, 0.0, [0.8; 3]);
+    let swap_b = diffuse_direct(0.7, 0.2, 0.4, 0.0, [0.8; 3]);
+    if !ok
+        || !near(diffuse_transmission(0.2, 0.0), 0.6454, 0.001)
+        || !near(diffuse_transmission(1.0, 1.0), 0.96, 0.001)
+        || !(diffuse_transmission(0.2, 1.0)
+            > diffuse_transmission(0.2, 0.0) + 0.2)
+        || !near(head[0], 1.0, 0.02)
+        || swap_a != swap_b
+        || diffuse_direct(0.5, 0.5, 0.25, 1.0, [1.0; 3])
+            != [0.0; 3]
+        || diffuse_direct(0.0, 0.5, 0.25, 0.0, [1.0; 3])
+            != [0.0; 3]
+        || diffuse_direct(0.5, 0.0, 0.25, 0.0, [1.0; 3])
+            != [0.0; 3]
+        || !glsl.contains("vec3 diffuse0")
+        || !glsl.contains("diffTL0 * diffTV0")
+        || !glsl.contains("diffSr0")
+        || !glsl.contains("pow(diffR0, 1.25)")
+    {
+        return Err("diffuse direct coupling");
+    }
+    Ok(1)
+}
