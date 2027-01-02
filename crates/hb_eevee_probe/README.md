@@ -1399,6 +1399,76 @@ shipped), zone -0.09, mip-chain colour
 bleeding across silhouettes, surfel/sunlight
 blocked, real GPU unverified; frames build/
 only, bob traced sole acceptance.
+
+Floor disc-integral lobe round (line 4):
+diagnosis first -- baseline exact selftest
+171, welcome 37, on zone 38.62 reflect+bloom
+39.50 vs bob traced 39.59, bands left +8.1 /
+streak +7.2 / centre -14.5; partition arm
+zone 59.83 bands left +39.9 / streak +58.3 /
+centre -7.2. The legacy direct allocation
+counts finite emitter size twice: taps
+integrate the panel AND alpha_eff^2 =
+alpha^2 + r^2/d^2 broadens the lobe, so its
+GGX tail reads alpha_eff^2/alpha^2 (~1000x
+at floor rough 0.07) too fat -- offline
+factor mirror 1.034 / centre 0.058 / left
+0.038, grid mean 0.120. Landed the physical
+disc integral in direct_spec (CPU
+floor_disc_factor + GLSL directSpecFloorSum,
+single source): L * sum F G D_sub/(4 ndv) *
+domega_tap, domega = area*w*emit/d^2, D_sub
+sub-panel broadening alpha^2 +
+(area*w/pi)/d^2, Gauss-Legendre 3x3 taps,
+body visibility once at panel centre, L =
+panel emissive radiance (SOFT_L/R_EM, the
+radiance the partition capture removes;
+front fill scaled by parsed intensity-per-
+area ratio 0.1). Offline mirror 0.373 (n3)
+-> 0.450 (n9) vs L*F 0.435, centre/left
+tail 0.0020/0.0012. Floor-spec/partition
+arms only; default composite/planar-off/
+bloom md5 bit-identical to baseline, env
+bake gain +0.0326/+0.0471 unchanged.
+Measured (SwiftShader software Vulkan, not
+real GPU, 854x480, welcome 37 checks):
+floor-spec delta +0.008458 px 49060 (legacy
++0.030521/159072), zone 61.01 -> 43.10 vs
+bob 39.59; partition delta -0.000473 abs
+0.004694 px 48681 (legacy +0.021590/
+0.023453/158756), zone 59.83 -> 40.69
+(+1.10 vs bob), bands left +39.9 -> +11.3 /
+streak +58.3 -> +9.6 / centre -7.2 -> -14.3
+(legacy tail was masking the panel scene
+skew; on centre -14.5) / x450-600 -3.1 /
+right +1.6, partition streak peak 150.2
+bright>150 px 4 (legacy 168.0/6164, bob
+212.0/2041 streak). Planar +15.58 p999 gap
++41.9 reflection plainly visible, planar-off
+zone 23.04 streak band 17.89 (no reflection),
+bloom glow 0.02800 halo 53566 nonzero.
+Gate floors re-sized ~55% of measured disc
+deltas. Selftest 171 -> 173, gpu_probe 7
+green reflect contrib 0.1159. Welcome
+segfaulted repeatedly in SwiftShader under
+8-line memory pressure (composite/env-off/
+floor-spec draws; disc GLSL only in its arms
++ module evict before them + GL3/centre-
+visibility shrink from 31799 words), green
+on retry with identical numbers, registered.
+Negative probes: disc weight mutation trips
+selftest (direct spec floor disc form,
+exit 1, restored); bad ICD BLOCKED exit 3
+frame mtime unchanged.
+Residual: centre -14.5 panel scene skew
+(never fitted), left +8.1 shipped / +11.3
+partition, partition zone +1.10 not shipped
+default (estimator now physical; ship
+decision needs streak peak/band parity),
+mip-chain colour bleeding across
+silhouettes, surfel/sunlight blocked, real
+GPU unverified; frames build/ only, bob
+traced sole acceptance.
 ## Loud blocked / residuals
 
 - GPU execution still blocked:
