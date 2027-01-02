@@ -338,13 +338,21 @@ let () =
      env nesting series form (nesting.rt) measured
      frag 12309 / frame 16075 / HDR 15991, caps
      raised to 13000/17000/17000, still under the
-     const-array sizes 14939/19140/19056 *)
+     const-array sizes 14939/19140/19056;
+     underside return lobe (underside.rt, one
+     combined Gauss-3 + separable function, the
+     per-node B(mu) form measured 15165/18805
+     and strata-s form 15480/19120, both cut)
+     measured frag 14545 / frame 18238 / HDR
+     18154, caps raised to 15000/19000/19000,
+     still under const-array sizes and the 19k
+     SwiftShader abort, readback bad_pixels 0 *)
   check "lut texture uploaded, spirv words under caps"
     (value "gpu_lut_texture_uploaded" = 1.
      && value "gpu_lut_texel_bytes" = 1224.
-     && value "spirv_fragment_words" < 13000.
-     && value "spirv_frame_fragment_words" < 17000.
-     && value "spirv_frame_hdr_fragment_words" < 17000.)
+     && value "spirv_fragment_words" < 15000.
+     && value "spirv_frame_fragment_words" < 19000.
+     && value "spirv_frame_hdr_fragment_words" < 19000.)
     (Printf.sprintf "frag %.0f frame %.0f hdr %.0f"
        (value "spirv_fragment_words")
        (value "spirv_frame_fragment_words")

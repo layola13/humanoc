@@ -572,6 +572,7 @@ let () =
       "src/transmission_glsl.rt";
       "src/transmission_lut.rt"; "src/multiscatter.rt";
       "src/coat.rt"; "src/sheen.rt"; "src/nesting.rt";
+      "src/underside.rt";
       "probe.ml";
       "gpu_probe.ml" ]
   in
