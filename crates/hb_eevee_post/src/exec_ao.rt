@@ -44,6 +44,37 @@
 // ambient_occlusion::slice_angle_turns with a fixed
 // per-pixel noise hash (deterministic, no RNG state);
 // both sides of each slice are marched.
+//
+// Projected-normal arc integration (opt-in,
+// AoExecParams.projected_normal, default off = the
+// legacy tangent-plane elevation form above,
+// bit-exact): the legacy form integrates each side
+// against a cosine lobe centred on the tangent plane
+// as if the normal lay in every slice plane, so a
+// tilted normal's lobe shift inside the slice is
+// lost -- occluders on the side the normal tilts
+// toward (near the lobe centre, high cosine weight)
+// and occluders on the far side (lobe edge) block
+// equal measure for equal elevation. The projected
+// form builds the true slice plane (screen slice
+// direction orthonormalized against the view
+// direction to the camera), projects the normal into
+// it (angle gamma from the view axis, projected
+// length L), and records each sample's front/back
+// direction angles phi in that plane in a 32-sector
+// arc mask whose sectors have equal cosine measure
+// in sin(phi-gamma); slice visibility is
+// 1 - popcount/32 (the normalized integral of
+// max(0,cos(phi-gamma)) over the unblocked arc), and
+// slices are averaged weighted by L (a slice the
+// normal barely projects into carries proportionally
+// less of the cosine lobe). Falloff/angle_bias scale
+// interval ends toward/away from the arc edges
+// gamma +/- pi/2 (the phi-space analog of scaling
+// elevation toward the tangent plane), so fading
+// shrinks blocked measure instead of dragging the
+// interval onto the lobe centre. Own semantics; no
+// upstream (GPL) code copied.
 
 use crate::ambient_occlusion::slice_angle_turns;
 use crate::params::{clamp_f, post_err, PostResult};
@@ -82,6 +113,13 @@ pub struct AoExecParams {
     /// near == far is the legacy uniform thickness,
     /// bit-exact.
     pub thickness_far: f64,
+    /// Projected-normal arc integration (see header):
+    /// true slice plane, normal projected to angle
+    /// gamma, cosine-measure arc mask, slices weighted
+    /// by projected normal length. false (default) is
+    /// the legacy tangent-plane elevation form,
+    /// bit-exact.
+    pub projected_normal: bool,
 }
 
 /// Horizon bitmask sectors per slice side (u32 mask,
@@ -99,6 +137,7 @@ impl AoExecParams {
             strength: 1.0,
             thickness: 0.5,
             thickness_far: 0.5,
+            projected_normal: false,
         }
     }
     pub fn validate(self) -> PostResult<()> {
@@ -224,6 +263,137 @@ pub fn ao_mask_measure(mask: u32) -> f64 {
     bits as f64 / AO_HORIZON_SECTORS as f64
 }
 
+/// Project the unit normal into one slice plane.
+/// The plane is spanned by the view direction to the
+/// camera (v = normalize(-center)) and the screen
+/// slice direction orthonormalized against v; pixel
+/// +y is view-space -y, so the 3D slice direction is
+/// (dir.x, -dir.y, 0). Returns (gamma, length, axis,
+/// view): gamma is the projected normal angle from
+/// the view axis toward the slice axis, length is
+/// |N projected| in [0,1] (1 = normal in plane).
+pub fn ao_slice_projection(
+    normal: [f64; 3],
+    center: [f64; 3],
+    dir: [f64; 2],
+) -> (f64, f64, [f64; 3], [f64; 3]) {
+    let c_len = dot3(center, center).sqrt();
+    let view = if c_len > 1.0e-9 {
+        [
+            -center[0] / c_len,
+            -center[1] / c_len,
+            -center[2] / c_len,
+        ]
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+    let raw = [dir[0], -dir[1], 0.0];
+    let along = dot3(raw, view);
+    let ortho = [
+        raw[0] - view[0] * along,
+        raw[1] - view[1] * along,
+        raw[2] - view[2] * along,
+    ];
+    let o_len = dot3(ortho, ortho).sqrt();
+    let axis = if o_len > 1.0e-9 {
+        [
+            ortho[0] / o_len,
+            ortho[1] / o_len,
+            ortho[2] / o_len,
+        ]
+    } else {
+        raw
+    };
+    let na = dot3(normal, axis);
+    let nv = dot3(normal, view);
+    let length = (na * na + nv * nv).sqrt().min(1.0);
+    (na.atan2(nv), length, axis, view)
+}
+
+/// Arc mask of the direction interval [phi_lo, phi_hi]
+/// (radians in the slice plane, from the view axis)
+/// against a projected normal at angle gamma: 32
+/// sectors of equal cosine measure over the arc
+/// [gamma-pi/2, gamma+pi/2], sector k centre at
+/// sin(phi-gamma) = -1+(k+0.5)/16, a bit set when
+/// the interval covers the centre. Blocked measure
+/// popcount/32 approximates
+/// 0.5*(sin(phi_hi-gamma)-sin(phi_lo-gamma)) with
+/// quantization error <= 1/64.
+pub fn ao_arc_mask(gamma: f64, phi_lo: f64, phi_hi: f64) -> u32 {
+    let half_pi = std::f64::consts::PI * 0.5;
+    let lo = clamp_f(phi_lo, gamma - half_pi, gamma + half_pi);
+    let hi = clamp_f(phi_hi, gamma - half_pi, gamma + half_pi);
+    if !(hi > lo) {
+        return 0;
+    }
+    let s_lo = (lo - gamma).sin();
+    let s_hi = (hi - gamma).sin();
+    let k_lo = (16.0 * (s_lo + 1.0) - 0.5).ceil() as i32;
+    let k_hi = (16.0 * (s_hi + 1.0) - 0.5).floor() as i32;
+    let mut mask = 0u32;
+    let mut k = 0i32;
+    while k < AO_HORIZON_SECTORS as i32 {
+        if k >= k_lo && k <= k_hi {
+            mask |= 1u32 << (k as u32);
+        }
+        k += 1;
+    }
+    mask
+}
+
+/// One interval end scaled toward (scale < 1, fade)
+/// or away from (scale > 1, angle_bias widening) its
+/// arc edge gamma +/- pi/2; scale == 1 is identity.
+/// The phi-space analog of the legacy elevation
+/// scaling toward the tangent plane.
+fn ao_arc_scale_end(gamma: f64, phi: f64, scale: f64) -> f64 {
+    let half_pi = std::f64::consts::PI * 0.5;
+    if phi >= gamma {
+        let edge = gamma + half_pi;
+        edge - scale * (edge - phi)
+    } else {
+        let edge = gamma - half_pi;
+        edge + scale * (phi - edge)
+    }
+}
+
+/// Arc mask of [phi_lo, phi_hi] with falloff/bias
+/// scaling applied per end. An interval straddling
+/// gamma splits at gamma before scaling, so fading
+/// (scale < 1) opens a gap at the lobe centre and
+/// blocked measure shrinks; it never drags the
+/// interval onto the centre.
+pub fn ao_projected_mask(
+    gamma: f64,
+    phi_lo: f64,
+    phi_hi: f64,
+    scale: f64,
+) -> u32 {
+    if !(phi_hi > phi_lo) || !(scale > 0.0) {
+        return 0;
+    }
+    if phi_lo < gamma && phi_hi > gamma {
+        let left = ao_arc_mask(
+            gamma,
+            ao_arc_scale_end(gamma, phi_lo, scale),
+            ao_arc_scale_end(gamma, gamma - 1.0e-12, scale),
+        );
+        let right = ao_arc_mask(
+            gamma,
+            ao_arc_scale_end(gamma, gamma, scale),
+            ao_arc_scale_end(gamma, phi_hi, scale),
+        );
+        left | right
+    } else {
+        ao_arc_mask(
+            gamma,
+            ao_arc_scale_end(gamma, phi_lo, scale),
+            ao_arc_scale_end(gamma, phi_hi, scale),
+        )
+    }
+}
+
 /// Blocked cosine measure along one slice side. Steps
 /// are quadratically spaced (denser near the pixel,
 /// where occlusion matters most). Each sample above the
@@ -340,6 +510,111 @@ fn blocked_measure_side(
     ao_mask_measure(mask)
 }
 
+/// Blocked arc mask along one slice side in
+/// projected-normal form: same march, tangent-plane
+/// gate (h > 0), thickness interpolation and
+/// falloff/bias scaling as the legacy side, but each
+/// sample blocks the slice-plane direction interval
+/// between its front and back points (phi angles
+/// from the view axis) in the cosine-measure arc
+/// mask around gamma. A back point at/below the
+/// tangent plane extends the interval to the arc
+/// edge on the front point's side (solid occluder,
+/// legacy horizon limit); zero thickness is a shell
+/// and blocks nothing.
+fn blocked_mask_side_projected(
+    positions: &Vec<[f64; 3]>,
+    width: u32,
+    height: u32,
+    x: u32,
+    y: u32,
+    normal: [f64; 3],
+    dir: [f64; 2],
+    gamma: f64,
+    axis: [f64; 3],
+    view: [f64; 3],
+    p: AoExecParams,
+) -> u32 {
+    let center = positions[(y * width + x) as usize];
+    let half_pi = std::f64::consts::PI * 0.5;
+    let mut mask = 0u32;
+    let mut s = 1u32;
+    while s <= p.step_count {
+        let frac = s as f64 / p.step_count as f64;
+        let dist_px = p.radius_px * frac * frac;
+        let sx = (x as f64 + dir[0] * dist_px).round() as i32;
+        let sy = (y as f64 + dir[1] * dist_px).round() as i32;
+        if sx >= 0
+            && sy >= 0
+            && sx < width as i32
+            && sy < height as i32
+            && (sx != x as i32 || sy != y as i32)
+        {
+            let q = positions[(sy as u32 * width + sx as u32)
+                as usize];
+            let d = [
+                q[0] - center[0],
+                q[1] - center[1],
+                q[2] - center[2],
+            ];
+            if dot3(d, normal) > 0.0 {
+                let dist = dot3(d, d).sqrt();
+                let falloff = 1.0
+                    / (1.0
+                        + (dist / p.distance)
+                            * (dist / p.distance));
+                let phi_front =
+                    dot3(d, axis).atan2(dot3(d, view));
+                let thick = ao_thickness_at(
+                    p.thickness, p.thickness_far, dist,
+                    p.distance);
+                let q_len = dot3(q, q).sqrt();
+                let mut phi_back = phi_front;
+                if thick == 0.0 {
+                    phi_back = phi_front;
+                } else if q_len > 1.0e-9 {
+                    let back = [
+                        q[0] + q[0] / q_len * thick,
+                        q[1] + q[1] / q_len * thick,
+                        q[2] + q[2] / q_len * thick,
+                    ];
+                    let db = [
+                        back[0] - center[0],
+                        back[1] - center[1],
+                        back[2] - center[2],
+                    ];
+                    if dot3(db, normal) > 0.0 {
+                        phi_back = dot3(db, axis)
+                            .atan2(dot3(db, view));
+                    } else if phi_front >= gamma {
+                        phi_back = gamma + half_pi;
+                    } else {
+                        phi_back = gamma - half_pi;
+                    }
+                } else if phi_front >= gamma {
+                    phi_back = gamma + half_pi;
+                } else {
+                    phi_back = gamma - half_pi;
+                }
+                let lo = if phi_back < phi_front {
+                    phi_back
+                } else {
+                    phi_front
+                };
+                let hi = if phi_back < phi_front {
+                    phi_front
+                } else {
+                    phi_back
+                };
+                mask |= ao_projected_mask(
+                    gamma, lo, hi, falloff * p.angle_bias);
+            }
+        }
+        s += 1;
+    }
+    mask
+}
+
 /// Full CPU AO. Returns per-pixel AO in [0,1]
 /// (1 = unoccluded) plus stats. Positions/normals are
 /// row-major width*height; normals need not be perfectly
@@ -396,6 +671,7 @@ pub fn execute_ao_cpu(
             ];
             let noise = pixel_noise(x, y);
             let mut vis_sum = 0.0;
+            let mut weight_sum = 0.0;
             let mut slice = 0u32;
             while slice < p.slice_count {
                 let turns = slice_angle_turns(
@@ -403,16 +679,51 @@ pub fn execute_ao_cpu(
                 let theta =
                     turns * 2.0 * std::f64::consts::PI;
                 let dir = [theta.cos(), theta.sin()];
-                let m_pos = blocked_measure_side(
-                    positions, width, height, x, y, normal,
-                    dir, p);
-                let m_neg = blocked_measure_side(
-                    positions, width, height, x, y, normal,
-                    [-dir[0], -dir[1]], p);
-                vis_sum += 1.0 - 0.5 * (m_pos + m_neg);
+                if p.projected_normal {
+                    let center =
+                        positions[(y * width + x) as usize];
+                    let (gamma, length, axis, view) =
+                        ao_slice_projection(
+                            normal, center, dir);
+                    let mask = blocked_mask_side_projected(
+                        positions, width, height, x, y,
+                        normal, dir, gamma, axis, view, p)
+                        | blocked_mask_side_projected(
+                            positions, width, height, x, y,
+                            normal, [-dir[0], -dir[1]],
+                            gamma, axis, view, p);
+                    // Weight by projected length: a
+                    // slice the normal barely projects
+                    // into carries less of the lobe. A
+                    // zero-length projection (normal
+                    // perpendicular to the plane) is
+                    // skipped, never a divide-by-zero.
+                    if length > 1.0e-9 {
+                        vis_sum += length
+                            * (1.0 - ao_mask_measure(mask));
+                        weight_sum += length;
+                    }
+                } else {
+                    let m_pos = blocked_measure_side(
+                        positions, width, height, x, y,
+                        normal, dir, p);
+                    let m_neg = blocked_measure_side(
+                        positions, width, height, x, y,
+                        normal, [-dir[0], -dir[1]], p);
+                    vis_sum += 1.0 - 0.5 * (m_pos + m_neg);
+                    weight_sum += 1.0;
+                }
                 slice += 1;
             }
-            let visibility = vis_sum / p.slice_count as f64;
+            // weight_sum == 0 only when every slice
+            // projection degenerates (grazing normal,
+            // single slice): no lobe in any slice
+            // plane, visibility 1 by definition here.
+            let visibility = if weight_sum > 0.0 {
+                vis_sum / weight_sum
+            } else {
+                1.0
+            };
             let v = clamp_f(
                 1.0 - p.strength * (1.0 - visibility),
                 0.0,

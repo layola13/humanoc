@@ -8,9 +8,10 @@
 
 // GTAO horizon AO: u.a=(w,h,slice_count,step_count),
 // u.b=(radius_px,distance,angle_bias,strength),
-// u.c.xy=(thickness_near,thickness_far). tex1=view
-// position xyz, tex2=normal xyz. Mirrors exec_ao:
-// slice_angle_turns directions with the same
+// u.c.xy=(thickness_near,thickness_far),
+// u.c.z=projected_normal flag (0 legacy, 1 projected).
+// tex1=view position xyz, tex2=normal xyz. Mirrors
+// exec_ao: slice_angle_turns directions with the same
 // deterministic pixel hash, quadratic step spacing,
 // per-sample elevation interval between front and
 // back surfaces (thickness interpolated near->far
@@ -21,6 +22,15 @@
 // averaged over slices. Thin/floating occluders block
 // only their interval, not every direction above the
 // top elevation (legacy horizon-max form).
+// Projected form (u.c.z > 0.5, opt-in; legacy branch
+// arithmetic unchanged): true slice plane from the
+// screen slice direction orthonormalized against the
+// view direction, normal projected to angle gamma
+// with length L, sample front/back direction angles
+// phi recorded in a 32-sector equal-cosine-measure
+// arc mask around gamma, slice visibility
+// 1-popcount/32 weighted by L; falloff/bias scale
+// interval ends toward/away from the arc edges.
 pub const AO_FRAGMENT_GLSL: &str = "#version 450\n\
 layout(location = 0) out vec4 outColor;\n\
 layout(std140, set = 0, binding = 0) uniform Params {\n\
@@ -28,6 +38,50 @@ layout(std140, set = 0, binding = 0) uniform Params {\n\
 } u;\n\
 layout(set = 0, binding = 1) uniform sampler2D texPosition;\n\
 layout(set = 0, binding = 2) uniform sampler2D texNormal;\n\
+uint arcMask(float gamma, float lo0, float hi0) {\n\
+    float lo = clamp(lo0, gamma - 1.57079633,\n\
+        gamma + 1.57079633);\n\
+    float hi = clamp(hi0, gamma - 1.57079633,\n\
+        gamma + 1.57079633);\n\
+    uint mask = 0u;\n\
+    if (hi > lo) {\n\
+        float kLo = ceil(16.0 * (sin(lo - gamma) + 1.0)\n\
+            - 0.5);\n\
+        float kHi = floor(16.0 * (sin(hi - gamma) + 1.0)\n\
+            - 0.5);\n\
+        for (int k = 0; k < 32; k++) {\n\
+            if (float(k) >= kLo && float(k) <= kHi) {\n\
+                mask |= 1u << uint(k);\n\
+            }\n\
+        }\n\
+    }\n\
+    return mask;\n\
+}\n\
+float arcScaleEnd(float gamma, float phi, float scale) {\n\
+    if (phi >= gamma) {\n\
+        float edge = gamma + 1.57079633;\n\
+        return edge - scale * (edge - phi);\n\
+    }\n\
+    float edge = gamma - 1.57079633;\n\
+    return edge + scale * (phi - edge);\n\
+}\n\
+uint projectedMask(float gamma, float lo, float hi,\n\
+        float scale) {\n\
+    if (hi <= lo || scale <= 0.0) {\n\
+        return 0u;\n\
+    }\n\
+    if (lo < gamma && hi > gamma) {\n\
+        return arcMask(gamma,\n\
+                arcScaleEnd(gamma, lo, scale),\n\
+                arcScaleEnd(gamma, gamma - 0.000000000001,\n\
+                    scale))\n\
+            | arcMask(gamma,\n\
+                arcScaleEnd(gamma, gamma, scale),\n\
+                arcScaleEnd(gamma, hi, scale));\n\
+    }\n\
+    return arcMask(gamma, arcScaleEnd(gamma, lo, scale),\n\
+        arcScaleEnd(gamma, hi, scale));\n\
+}\n\
 void main() {\n\
     ivec2 px = ivec2(gl_FragCoord.xy);\n\
     int w = int(u.a.x);\n\
@@ -42,6 +96,7 @@ void main() {\n\
     hash ^= hash >> 16;\n\
     float noise = float(hash % 1024u) / 1024.0;\n\
     float visSum = 0.0;\n\
+    float weightSum = 0.0;\n\
     for (int slice = 0; slice < slices; slice++) {\n\
         float turns = 0.0;\n\
         if (slices <= 2) {\n\
@@ -51,6 +106,79 @@ void main() {\n\
         }\n\
         float theta = turns * 6.28318531;\n\
         vec2 dir = vec2(cos(theta), sin(theta));\n\
+        if (u.c.z > 0.5) {\n\
+            float cLen = length(center);\n\
+            vec3 view = cLen > 0.000000001\n\
+                ? -center / cLen : vec3(0.0, 0.0, 1.0);\n\
+            vec3 raw = vec3(dir.x, -dir.y, 0.0);\n\
+            vec3 ortho = raw - view * dot(raw, view);\n\
+            float oLen = length(ortho);\n\
+            vec3 axis = oLen > 0.000000001\n\
+                ? ortho / oLen : raw;\n\
+            float na = dot(n, axis);\n\
+            float nv = dot(n, view);\n\
+            float gamma = atan(na, nv);\n\
+            float plen = min(sqrt(na * na + nv * nv), 1.0);\n\
+            uint pmask = 0u;\n\
+            for (int side = 0; side < 2; side++) {\n\
+                float sgn = side == 0 ? 1.0 : -1.0;\n\
+                for (int s = 1; s <= steps; s++) {\n\
+                    float frac = float(s) / float(steps);\n\
+                    float distPx = u.b.x * frac * frac;\n\
+                    vec2 march = dir * (sgn * distPx);\n\
+                    ivec2 sp = px + ivec2(\n\
+                        int(sign(march.x) * floor(abs(march.x) + 0.5)),\n\
+                        int(sign(march.y) * floor(abs(march.y) + 0.5)));\n\
+                    if (sp.x >= 0 && sp.y >= 0 && sp.x < w && sp.y < h\n\
+                        && (sp.x != px.x || sp.y != px.y)) {\n\
+                        vec3 q = texelFetch(texPosition, sp, 0).rgb;\n\
+                        vec3 d = q - center;\n\
+                        if (dot(d, n) > 0.0) {\n\
+                            float dist = length(d);\n\
+                            float ratio = dist / u.b.y;\n\
+                            float falloff = 1.0 / (1.0 + ratio * ratio);\n                            float phiFront = atan(dot(d, axis),\n\
+                                dot(d, view));\n\
+                            float thick = u.c.x + (u.c.y - u.c.x)\n\
+                                * clamp(ratio, 0.0, 1.0);\n\
+                            float phiBack = phiFront;\n\
+                            float qLen = length(q);\n\
+                            if (thick == 0.0) {\n\
+                                phiBack = phiFront;\n\
+                            } else if (qLen > 0.000000001) {\n\
+                                vec3 back = q + q / qLen * thick;\n\
+                                vec3 db = back - center;\n\
+                                if (dot(db, n) > 0.0) {\n\
+                                    phiBack = atan(dot(db, axis),\n\
+                                        dot(db, view));\n\
+                                } else if (phiFront >= gamma) {\n\
+                                    phiBack = gamma + 1.57079633;\n\
+                                } else {\n\
+                                    phiBack = gamma - 1.57079633;\n\
+                                }\n\
+                            } else if (phiFront >= gamma) {\n\
+                                phiBack = gamma + 1.57079633;\n\
+                            } else {\n\
+                                phiBack = gamma - 1.57079633;\n\
+                            }\n\
+                            pmask |= projectedMask(gamma,\n\
+                                min(phiBack, phiFront),\n\
+                                max(phiBack, phiFront),\n\
+                                falloff * u.b.z);\n\
+                        }\n\
+                    }\n\
+                }\n\
+            }\n\
+            float pbits = 0.0;\n\
+            for (int k = 0; k < 32; k++) {\n\
+                if (((pmask >> uint(k)) & 1u) == 1u) {\n\
+                    pbits += 1.0;\n\
+                }\n\
+            }\n\
+            if (plen > 0.000000001) {\n\
+                visSum += plen * (1.0 - pbits / 32.0);\n\
+                weightSum += plen;\n\
+            }\n\
+        } else {\n\
         float visSlice = 1.0;\n\
         for (int side = 0; side < 2; side++) {\n\
             float sgn = side == 0 ? 1.0 : -1.0;\n\
@@ -70,8 +198,7 @@ void main() {\n\
                     if (height > 0.0) {\n\
                         float t2 = dot(d, d) - height * height;\n\
                         float t = t2 > 0.0 ? sqrt(t2) : 0.0;\n\
-                        float dist = length(d);\n\
-                        float ratio = dist / u.b.y;\n\
+                        float dist = length(d);\n                        float ratio = dist / u.b.y;\n\
                         float falloff = 1.0 / (1.0 + ratio * ratio);\n\
                         float eFront = atan(height, max(t, 0.000000001));\n\
                         float thick = u.c.x + (u.c.y - u.c.x)\n\
@@ -105,20 +232,20 @@ void main() {\n\
                             }\n\
                         }\n\
                     }\n\
-                }\n\
-            }\n\
+                }\n            }\n\
             float bits = 0.0;\n\
             for (int k = 0; k < 32; k++) {\n\
                 if (((mask >> uint(k)) & 1u) == 1u) {\n\
                     bits += 1.0;\n\
-                }\n\
-            }\n\
+                }\n            }\n\
             visSlice -= 0.5 * bits / 32.0;\n\
         }\n\
         visSum += visSlice;\n\
+        weightSum += 1.0;\n\
+        }\n\
     }\n\
-    float visibility = visSum / float(slices);\n\
+    float visibility = weightSum > 0.0\n\
+        ? visSum / weightSum : 1.0;\n\
     float ao = clamp(1.0 - u.b.w * (1.0 - visibility), 0.0, 1.0);\n\
     outColor = vec4(ao, ao, ao, 1.0);\n\
 }\n";
-
