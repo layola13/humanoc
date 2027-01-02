@@ -1,0 +1,131 @@
+// Screen-space ambient occlusion for the deferred
+// indirect terms (eevee branch line 7). The combine
+// hemisphere placeholder and the envAtlas gross
+// irradiance were unoccluded: floor/wall pixels beside
+// the body and in room corners collected full teal
+// indirect although the body and walls block much of
+// their hemisphere (side-floor G/B excess vs bob
+// traced, centre under-lit: the spatial-cancellation
+// signature). This is the deferred AO mechanism in
+// horizon form: taps over the GBuffer header depth
+// (binding 0 in both combine and env shaders),
+// reconstructed view-space occluder points, occlusion
+// from the angle above the receiver tangent plane
+// with a quadratic range falloff. Direct rect-light
+// terms keep their analytic shadow; AO attenuates
+// indirect only (hemi diffuse+spec in combine, env
+// gross diffuse + the hemi term it replaces, so the
+// net-delta identity holds at every AO value).
+// Own formulation, no upstream (GPL) code copied;
+// bob traced remains the sole acceptance truth.
+
+/// Occluder search radius, metres (view space).
+pub const AO_RADIUS: f32 = 1.00;
+/// Occlusion-to-visibility strength.
+pub const AO_STRENGTH: f32 = 5.00;
+/// Tangent-plane bias: occluders within this cosine
+/// of the plane (same-plane neighbours) occlude 0.
+pub const AO_BIAS: f32 = 0.06;
+/// Tap count: 8 directions x 3 range steps.
+pub const AO_TAPS: usize = 24;
+
+/// CPU reference visibility in [0, 1] for a receiver
+/// at view-space `pos` with unit normal `n` against
+/// reconstructed occluder points. Empty occluder set
+/// is exactly 1; same-plane points occlude exactly 0
+/// (bias); points beyond AO_RADIUS occlude 0.
+pub fn ao_visibility(pos: [f32; 3], n: [f32; 3], occluders: &[[f32; 3]]) -> f32 {
+    let mut occ = 0.0f32;
+    let mut i = 0usize;
+    while i < occluders.len() {
+        let dv = [
+            occluders[i][0] - pos[0],
+            occluders[i][1] - pos[1],
+            occluders[i][2] - pos[2],
+        ];
+        let dist = (dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]).sqrt();
+        if dist > 1e-4 && dist < AO_RADIUS {
+            let nd = (n[0] * dv[0] + n[1] * dv[1] + n[2] * dv[2]) / dist;
+            let t = dist / AO_RADIUS;
+            let fall = (1.0 - t * t) * (1.0 - t * t);
+            occ += (nd - AO_BIAS).max(0.0) * fall;
+        }
+        i += 1;
+    }
+    (1.0 - AO_STRENGTH * occ / AO_TAPS as f32).clamp(0.0, 1.0)
+}
+
+fn f6(v: f32) -> String {
+    format!("{:.6}", v)
+}
+
+/// GLSL `aoVisibility(pos, n)` sampling the header
+/// depth texture bound as `gHeader` (binding 0 in
+/// both the combine and env layer shaders), taps
+/// unrolled, direction set mirrored on checkerboard
+/// parity so neighbouring pixels decorrelate.
+/// Constants single-sourced from AO_* above; camera
+/// near/span/focal and frame size baked by caller.
+pub fn ao_glsl(near: f32, span: f32, focal: f32, w: u32, h: u32) -> String {
+    let dirs: [[f32; 2]; 8] = [
+        [1.0, 0.0],
+        [0.707107, 0.707107],
+        [0.0, 1.0],
+        [-0.707107, 0.707107],
+        [-1.0, 0.0],
+        [-0.707107, -0.707107],
+        [0.0, -1.0],
+        [0.707107, -0.707107],
+    ];
+    let steps: [f32; 3] = [0.30, 0.65, 1.0];
+    let mut taps = String::new();
+    let mut d = 0usize;
+    while d < 8 {
+        let mut s = 0usize;
+        while s < 3 {
+            taps.push_str(&format!(
+                "{{ ivec2 q = clamp(p + ivec2(int(round({} * radiusPx * flip)), int(round({} * radiusPx))), ivec2(0, 0), ivec2({}, {}));\n\
+                 vec4 sh = texelFetch(gHeader, q, 0);\n\
+                 if (sh.r > 0.5) {{\n\
+                 float sz = {near} + sh.a * {span};\n\
+                 vec3 sp = vec3((float(q.x) + 0.5 - {cx}) / {focal} * sz, -(float(q.y) + 0.5 - {cy}) / {focal} * sz, sz);\n\
+                 vec3 dv = sp - pos;\n\
+                 float dist = length(dv);\n\
+                 if (dist > 0.0001 && dist < {radius}) {{\n\
+                 float tt = dist / {radius};\n\
+                 float fall = (1.0 - tt * tt) * (1.0 - tt * tt);\n\
+                 occ += max(dot(n, dv / dist) - {bias}, 0.0) * fall;\n\
+                 }} }} }}\n",
+                f6(dirs[d][0] * steps[s]),
+                f6(dirs[d][1] * steps[s]),
+                w - 1,
+                h - 1,
+                near = f6(near),
+                span = f6(span),
+                cx = f6(w as f32 * 0.5),
+                cy = f6(h as f32 * 0.5),
+                focal = f6(focal),
+                radius = f6(AO_RADIUS),
+                bias = f6(AO_BIAS),
+            ));
+            s += 1;
+        }
+        d += 1;
+    }
+    format!(
+        "float aoVisibility(vec3 pos, vec3 n) {{\n\
+         ivec2 p = ivec2(gl_FragCoord.xy);\n\
+         float radiusPx = {focal} * {radius} / max(pos.z, 0.1);\n\
+         int par = p.x + p.y;\n\
+         float flip = (par - par / 2 * 2) == 0 ? 1.0 : -1.0;\n\
+         float occ = 0.0;\n\
+         {taps}\
+         return clamp(1.0 - {strength} * occ / {taps_n}.0, 0.0, 1.0);\n\
+         }}\n",
+        focal = f6(focal),
+        radius = f6(AO_RADIUS),
+        strength = f6(AO_STRENGTH),
+        taps_n = AO_TAPS,
+        taps = taps,
+    )
+}
