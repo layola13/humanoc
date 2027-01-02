@@ -964,7 +964,8 @@ let () =
            (qv "gpu_mean_transmittance") (qv "cpu_mean_transmittance")
            (qv "gpu_bloom_bright_px")))
     [ ("car_slicequad", 1.); ("welcome_slicecov", 2.);
-      ("car_sliceexp", 3.); ("car_emission", 0.) ];
+      ("car_sliceexp", 3.); ("car_emission", 0.);
+      ("volumetric_fog", 3.) ];
   (* Negative probe: unknown scene fails loudly (exit 1),
      never a silent substitute scene. *)
   let bad_code =
@@ -984,7 +985,7 @@ let () =
       "src/bloom.rt"; "src/gpu_bloom.rt"; "src/selftest_bloom.rt"; "src/gpu_sss.rt"; "src/gpu_shadow.rt";
       "src/selftest_sss_reject.rt"; "src/sss_frame.rt"; "src/selftest_sss_frame.rt"; "src/selftest_sss_split.rt";
       "src/scene_desc.rt"; "src/temporal.rt"; "src/gpu_temporal.rt"; "src/selftest_temporal.rt";
-      "src/gpu_resident.rt"; "src/gpu_main.rt"; "src/slice_quad.rt"; "src/selftest_slice_quad.rt"; "src/selftest_emission.rt"; "gpu_probe.ml" ]
+      "src/gpu_resident.rt"; "src/gpu_main.rt"; "src/slice_quad.rt"; "src/selftest_slice_quad.rt"; "src/selftest_emission.rt"; "src/selftest_fog_scene.rt"; "gpu_probe.ml" ]
   in
   List.iter
     (fun f ->

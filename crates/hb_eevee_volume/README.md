@@ -314,6 +314,27 @@ delta, bloom nonzero; homogeneous-slab oracle
 L = e/(albedo+absorption) * (1-exp(-sigma*L)) and
 density-doubling saturation pinned in selftest.
 
+Bevy `volumetric_fog` example now renders on eevee
+(`--scene volumetric_fog`, user ask: the
+`preview/png/volumetric_fog.png` scene through the
+froxel pipeline; frame in `build/` only, never
+preview/ledger, bob traced sole acceptance).
+Descriptor truth from
+`examples/volumetric_fog/volumetric_fog.humanoc`:
+camera fov 45, FogVolume sigma_ext 0.06
+(= 0.1*(0.3+0.3), albedo/absorption 0.5/0.5 so
+sigma_s 0.03), asymmetry 0.5, ambient 0, warm sun
++ red point in view space, slice mode 3, shadow
+atlas, bloom live. Registered residuals: the
+descriptor carries only 2 lights, so the white
+spot is omitted (sun shafts + red halo ship);
+directional sun is a finite cone at the slat
+opening (no separated slat columns, panel slot
+blob); red point is a wide spot into the hall (no
+omni shadow tile); hall GLB is floor + far cube +
+checker backdrop analytic proxies (no walls/roof/
+normal map).
+
 Residuals (loud, not faked): bloom halo is a direct
 multi-radius ring gather, not a mip-pyramid
 downsample/upsample chain (true pyramid passes

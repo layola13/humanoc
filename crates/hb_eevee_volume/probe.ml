@@ -831,6 +831,23 @@ let () =
        (value "emission_delta_mean_b")
        (value "emission_delta_shaft")
        (value "car_emission_bloom_bright_px"));
+  check "volumetric_fog example on eevee shaft/red/bloom"
+    (value "fog_shaft_mean" > value "fog_off_shaft_mean"
+     && value "fog_mean_r" > value "fog_mean_b"
+     && value "fog_mean_transmittance" > 0.05
+     && value "fog_mean_transmittance" < 0.95
+     && value "fog_occupied" > 0.
+     && value "fog_dark_mean_g" < value "fog_mean_g"
+     && value "volumetric_fog_bloom_bright_px" > 0.
+     && value "volumetric_fog_bloom_halo_max_lum" > 0.)
+    (Printf.sprintf
+       "mean r/g/b %.6f/%.6f/%.6f shaft %.6f off %.6f \
+        meanT %.6f bloom %.0f"
+       (value "fog_mean_r") (value "fog_mean_g")
+       (value "fog_mean_b") (value "fog_shaft_mean")
+       (value "fog_off_shaft_mean")
+       (value "fog_mean_transmittance")
+       (value "volumetric_fog_bloom_bright_px"));
   (* House rules inside the new crate *)
   let files =
     [ "src/lib.rt"; "src/main.rt"; "src/grid.rt"; "src/depth.rt";
@@ -853,7 +870,7 @@ let () =
       "src/temporal.rt"; "src/gpu_temporal.rt";
       "src/gpu_resident.rt";
       "src/selftest_temporal.rt"; "src/slice_quad.rt";
-      "src/selftest_slice_quad.rt"; "src/selftest_emission.rt";
+      "src/selftest_slice_quad.rt"; "src/selftest_emission.rt"; "src/selftest_fog_scene.rt";
       "src/gpu_main.rt"; "probe.ml"; "gpu_probe.ml" ]
   in
   List.iter
