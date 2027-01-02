@@ -18,9 +18,9 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 - [todo] animation/vat-characters
 
 ### camera (4)
-- [todo] camera/first-person
-- [todo] camera/fly
-- [todo] camera/multi
+- [done] camera/first-person
+- [done] camera/fly
+- [done] camera/multi
 - [done] camera/orbit
 
 ### camera-frame (14)
@@ -56,7 +56,7 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 - [done] debug/lines
 - [todo] debug/mini-stats
 - [todo] debug/texture-renderer
-- [todo] debug/wire-shapes
+- [done] debug/wire-shapes
 
 ### demos (6)
 - [done] demos/car-showcase
@@ -120,14 +120,14 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 - [todo] gaussian-splatting-fx/wind
 
 ### gizmos (8)
-- [todo] gizmos/bounding-box
+- [done] gizmos/bounding-box
 - [todo] gizmos/camera
-- [todo] gizmos/icon
+- [done] gizmos/icon
 - [todo] gizmos/light
-- [todo] gizmos/shape
+- [done] gizmos/shape
 - [todo] gizmos/transform-rotate
 - [todo] gizmos/transform-scale
-- [todo] gizmos/transform-translate
+- [done] gizmos/transform-translate
 
 ### graphics (35)
 - [todo] graphics/area-picker
@@ -177,7 +177,7 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 - [todo] graphics-advanced/transform-feedback
 
 ### input (3)
-- [todo] input/gamepad
+- [done] input/gamepad
 - [done] input/keyboard
 - [done] input/mouse
 
@@ -189,18 +189,18 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 - [todo] integrations/spine
 
 ### lights-and-shadows (15)
-- [todo] lights-and-shadows/area-lights
+- [done] lights-and-shadows/area-lights
 - [todo] lights-and-shadows/clustered-area-lights
 - [todo] lights-and-shadows/clustered-light-cookies
-- [todo] lights-and-shadows/clustered-lighting
-- [todo] lights-and-shadows/clustered-omni-shadows
-- [todo] lights-and-shadows/clustered-spot-shadows
+- [done] lights-and-shadows/clustered-lighting
+- [done] lights-and-shadows/clustered-omni-shadows
+- [done] lights-and-shadows/clustered-spot-shadows
 - [todo] lights-and-shadows/light-physical-units
 - [todo] lights-and-shadows/lights-baked-a-o
 - [todo] lights-and-shadows/lights-baked
 - [todo] lights-and-shadows/lights-non-clustered
 - [done] lights-and-shadows/lights
-- [todo] lights-and-shadows/shadow-bounds
+- [done] lights-and-shadows/shadow-bounds
 - [todo] lights-and-shadows/shadow-cascades
 - [todo] lights-and-shadows/shadow-catcher
 - [todo] lights-and-shadows/shadow-soft
@@ -237,7 +237,7 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 - [todo] misc/animated-sprite
 - [todo] misc/annotations
 - [todo] misc/editor
-- [todo] misc/esm-script
+- [done] misc/esm-script
 - [done] misc/hello-world
 - [todo] misc/html-texture-configurator
 - [todo] misc/html-texture
