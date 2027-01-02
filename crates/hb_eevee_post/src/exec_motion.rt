@@ -10,12 +10,26 @@
 // Conventions of this face, stated plainly:
 // - velocity[p] is the surface displacement in pixels
 //   over the shutter interval, center shutter: the
-//   surface covers p + v*t for t in [-0.5, 0.5]. One
-//   vector per pixel (upstream carries a prev/next
-//   pair; with a linear shutter the pair is +-v/2, and
-//   the direction gate below is evaluated with the
-//   tap-side-signed sample motion, which is the
-//   single-vector form of the pair gate).
+//   surface covers p + v*t for t in [-0.5, 0.5].
+// - MotionPair is the prev/next form: prev = half-
+//   shutter displacement arriving at the center
+//   (surface was at p - prev at shutter open), next =
+//   half-shutter displacement leaving it (surface at
+//   p + next at shutter close), piecewise linear with
+//   the kink at the center. Accelerating or turning
+//   motion (prev != next) streaks asymmetrically; a
+//   single vector cannot express it (it extrapolates
+//   the mean displacement to both sides). Linear
+//   motion prev = next = v/2 reproduces the single-
+//   vector form exactly (same tap offset set, same
+//   per-offset weights; CPU bit-exact, checks below).
+//   pair_from_surface_motion converts the upstream
+//   surface-motion pair (prev-curr, curr-next) px per
+//   frame at a center shutter fraction. Gather taps
+//   fetch the center color of a surface that covers
+//   this pixel at time t, so tap offsets are the
+//   negated path: prev-side taps offset along +prev,
+//   next-side taps along -next.
 // - depth[p] is positive view distance in meters
 //   (smaller = nearer), like the rest of the chain.
 //   depth_scale is therefore per-meter here (probe
@@ -169,6 +183,106 @@ fn vec_len(v: [f64; 2]) -> f64 {
     (v[0] * v[0] + v[1] * v[1]).sqrt()
 }
 
+/// Prev/next half-shutter displacements in pixels
+/// (see header). prev: center minus shutter-open
+/// position; next: shutter-close position minus
+/// center. Both point along the direction of travel
+/// for ordinary motion (upstream surface motion
+/// stores the negated pair, prev-curr / curr-next).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MotionPair {
+    pub prev: [f64; 2],
+    pub next: [f64; 2],
+}
+
+impl MotionPair {
+    pub fn zero() -> MotionPair {
+        MotionPair {
+            prev: [0.0, 0.0],
+            next: [0.0, 0.0],
+        }
+    }
+    /// Linear-motion pair for a full-shutter velocity.
+    pub fn from_velocity(v: [f64; 2]) -> MotionPair {
+        MotionPair {
+            prev: [v[0] * 0.5, v[1] * 0.5],
+            next: [v[0] * 0.5, v[1] * 0.5],
+        }
+    }
+    /// Full-shutter path length |prev| + |next| (the
+    /// single-vector |v| in the linear case). Tile
+    /// selection, clamping, identity gate and stats
+    /// all use this, so linear pairs are exact.
+    pub fn speed(self) -> f64 {
+        vec_len(self.prev) + vec_len(self.next)
+    }
+}
+
+/// Convert upstream surface motion (prev-curr,
+/// curr-next) in px per frame (velocity::
+/// surface_velocity_from_uv + motion_blur::
+/// sample_velocity_px form) to a center-shutter
+/// MotionPair: each side spans shutter_fraction/2
+/// frames. Loud outside [0,2]: a wider shutter
+/// extrapolates past the prev/next samples, which
+/// this face does not invent. Start/end shutter
+/// positions are not this conversion (center only).
+pub fn pair_from_surface_motion(
+    motion_px: [f64; 4],
+    shutter_fraction: f64,
+) -> PostResult<MotionPair> {
+    let mut i = 0usize;
+    while i < 4 {
+        if !motion_px[i].is_finite() {
+            return Err(post_err(
+                "hb_eevee_post: motion surface pair \
+                 non-finite"));
+        }
+        i += 1;
+    }
+    if !(shutter_fraction >= 0.0)
+        || shutter_fraction > 2.0
+    {
+        return Err(post_err(
+            "hb_eevee_post: motion shutter fraction \
+             out of [0,2] (past prev/next samples)"));
+    }
+    let half = shutter_fraction * 0.5;
+    Ok(MotionPair {
+        prev: [-motion_px[0] * half, -motion_px[1] * half],
+        next: [-motion_px[2] * half, -motion_px[3] * half],
+    })
+}
+
+/// Panoramic period wrap of both pair sides' x
+/// (each half-shutter displacement modulo the frame
+/// period; y never wraps).
+pub fn wrap_pair_x(
+    pairs: &[MotionPair],
+    width: u32,
+) -> Vec<MotionPair> {
+    let period = width as f64;
+    let mut out: Vec<MotionPair> = Vec::new();
+    let mut i = 0usize;
+    while i < pairs.len() {
+        let p = pairs[i];
+        out.push(MotionPair {
+            prev: [
+                p.prev[0]
+                    - period * (p.prev[0] / period).round(),
+                p.prev[1],
+            ],
+            next: [
+                p.next[0]
+                    - period * (p.next[0] / period).round(),
+                p.next[1],
+            ],
+        });
+        i += 1;
+    }
+    out
+}
+
 /// Tile flatten: per 32px tile, the velocity vector of
 /// maximum length (the tile payload direction; the
 /// packed-payload form is motion_blur::pack_tile_payload).
@@ -264,19 +378,167 @@ pub fn search_motion(
     clamp_motion(max_offset_px, best).0
 }
 
+/// Pair tile flatten: per tile, the pair of maximum
+/// speed (path length). Loud on non-finite pairs.
+pub fn tile_flatten_pair(
+    width: u32,
+    height: u32,
+    pairs: &[MotionPair],
+) -> PostResult<(u32, u32, Vec<MotionPair>)> {
+    if pairs.len() != (width * height) as usize {
+        return Err(post_err(
+            "hb_eevee_post: motion pair size mismatch"));
+    }
+    let ts = MOTION_BLUR_TILE_SIZE;
+    let tiles_w = (width + ts - 1) / ts;
+    let tiles_h = (height + ts - 1) / ts;
+    let mut tiles: Vec<MotionPair> = Vec::new();
+    let mut i = 0u32;
+    while i < tiles_w * tiles_h {
+        tiles.push(MotionPair::zero());
+        i += 1;
+    }
+    let mut y = 0u32;
+    while y < height {
+        let mut x = 0u32;
+        while x < width {
+            let p = pairs[(y * width + x) as usize];
+            if !p.prev[0].is_finite()
+                || !p.prev[1].is_finite()
+                || !p.next[0].is_finite()
+                || !p.next[1].is_finite()
+            {
+                return Err(post_err(
+                    "hb_eevee_post: motion pair \
+                     non-finite"));
+            }
+            let ti = ((y / ts) * tiles_w + x / ts) as usize;
+            if p.speed() > tiles[ti].speed() {
+                tiles[ti] = p;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    Ok((tiles_w, tiles_h, tiles))
+}
+
+/// Dilated pair search motion: maximum-speed tile
+/// pair over the 3x3 tile neighborhood (panoramic
+/// wraps tile x), both sides scaled so speed <=
+/// max_offset_px (linear case = clamp_motion exact).
+pub fn search_motion_pair(
+    x: u32,
+    y: u32,
+    tiles_w: u32,
+    tiles_h: u32,
+    tiles: &[MotionPair],
+    max_offset_px: f64,
+    panoramic_wrap: bool,
+) -> MotionPair {
+    let ts = MOTION_BLUR_TILE_SIZE as i32;
+    let tx = (x as i32) / ts;
+    let ty = (y as i32) / ts;
+    let mut best = MotionPair::zero();
+    let mut best_speed = 0.0;
+    let mut dy = -1i32;
+    while dy <= 1 {
+        let mut dx = -1i32;
+        while dx <= 1 {
+            let mut nx = tx + dx;
+            let ny = ty + dy;
+            if panoramic_wrap && tiles_w > 0 {
+                if nx < 0 {
+                    nx += tiles_w as i32;
+                } else if nx >= tiles_w as i32 {
+                    nx -= tiles_w as i32;
+                }
+            }
+            if nx >= 0 && ny >= 0
+                && nx < tiles_w as i32
+                && ny < tiles_h as i32
+            {
+                let p = tiles[(ny as u32 * tiles_w
+                    + nx as u32) as usize];
+                let s = p.speed();
+                if s > best_speed {
+                    best_speed = s;
+                    best = p;
+                }
+            }
+            dx += 1;
+        }
+        dy += 1;
+    }
+    if best_speed > max_offset_px {
+        let k = max_offset_px / best_speed;
+        best.prev = [best.prev[0] * k, best.prev[1] * k];
+        best.next = [best.next[0] * k, best.next[1] * k];
+    }
+    best
+}
+
 /// Execute motion blur on CPU. `depth` is view distance
 /// in meters, `velocity` shutter displacement in px.
+/// Single-vector form = linear MotionPair (prev =
+/// next = v/2); panoramic wrap applies to the full
+/// velocity before halving, so vx and vx-w stay the
+/// same motion bit-exactly as before.
 pub fn execute_motion_cpu(
     color: &Image,
     depth: &[f64],
     velocity: &[[f64; 2]],
     params: MotionExecParams,
 ) -> PostResult<(Image, MotionExecStats)> {
+    if velocity.len()
+        != (color.width * color.height) as usize
+    {
+        return Err(post_err(
+            "hb_eevee_post: motion depth/velocity size \
+             mismatch"));
+    }
+    let wrapped;
+    let velocity: &[[f64; 2]] = if params.panoramic_wrap {
+        wrapped = wrap_velocity_x(velocity, color.width);
+        &wrapped[..]
+    } else {
+        velocity
+    };
+    let mut pairs: Vec<MotionPair> = Vec::new();
+    let mut i = 0usize;
+    while i < velocity.len() {
+        pairs.push(MotionPair::from_velocity(velocity[i]));
+        i += 1;
+    }
+    execute_pair_inner(color, depth, &pairs[..], params, false)
+}
+
+/// Prev/next pair form: accelerating/turning motion
+/// streaks along the piecewise path [-prev, +next]
+/// instead of the mean-displacement line. Panoramic
+/// wrap wraps each half-shutter displacement by the
+/// frame period.
+pub fn execute_motion_pair_cpu(
+    color: &Image,
+    depth: &[f64],
+    pairs: &[MotionPair],
+    params: MotionExecParams,
+) -> PostResult<(Image, MotionExecStats)> {
+    execute_pair_inner(color, depth, pairs, params, true)
+}
+
+fn execute_pair_inner(
+    color: &Image,
+    depth: &[f64],
+    pairs_in: &[MotionPair],
+    params: MotionExecParams,
+    wrap_pairs: bool,
+) -> PostResult<(Image, MotionExecStats)> {
     params.validate()?;
     color.validate_finite()?;
     let (w, h) = (color.width, color.height);
     let n = (w * h) as usize;
-    if depth.len() != n || velocity.len() != n {
+    if depth.len() != n || pairs_in.len() != n {
         return Err(post_err(
             "hb_eevee_post: motion depth/velocity size \
              mismatch"));
@@ -288,26 +550,23 @@ pub fn execute_motion_cpu(
             "hb_eevee_post: motion panoramic max_offset \
              exceeds half frame width (seam ambiguous)"));
     }
-    // Effective velocity: panoramic form wraps x by the
-    // frame period everywhere (flatten, sample length,
-    // direction gate, stats), so vx and vx-w are the
-    // same motion. Legacy form borrows the input as-is.
     let wrapped;
-    let velocity: &[[f64; 2]] = if params.panoramic_wrap {
-        wrapped = wrap_velocity_x(velocity, w);
-        &wrapped[..]
-    } else {
-        velocity
-    };
+    let pairs: &[MotionPair] =
+        if params.panoramic_wrap && wrap_pairs {
+            wrapped = wrap_pair_x(pairs_in, w);
+            &wrapped[..]
+        } else {
+            pairs_in
+        };
     let (tiles_w, tiles_h, tiles) =
-        tile_flatten(w, h, velocity)?;
+        tile_flatten_pair(w, h, pairs)?;
     let mut out = Image::new(w, h)?;
     let mut moving = 0u64;
     let mut max_vel = 0.0f64;
     let mut sum_vel = 0.0f64;
     let mut i = 0usize;
     while i < n {
-        let l = vec_len(velocity[i]);
+        let l = pairs[i].speed();
         if l >= 0.5 {
             moving += 1;
         }
@@ -320,7 +579,7 @@ pub fn execute_motion_cpu(
     let mut active_tiles = 0u64;
     let mut t = 0usize;
     while t < tiles.len() {
-        if vec_len(tiles[t]) >= 0.5 {
+        if tiles[t].speed() >= 0.5 {
             active_tiles += 1;
         }
         t += 1;
@@ -333,16 +592,16 @@ pub fn execute_motion_cpu(
         while x < w {
             let ci = (y * w + x) as usize;
             let center = color.pixels[ci];
-            let m = search_motion(
+            let m = search_motion_pair(
                 x, y, tiles_w, tiles_h, &tiles[..],
                 params.max_offset_px,
                 params.panoramic_wrap);
-            if vec_len(m) < 0.5 {
+            if m.speed() < 0.5 {
                 out.pixels[ci] = center;
                 x += 1;
                 continue;
             }
-            let center_len = vec_len(velocity[ci]);
+            let center_pair = pairs[ci];
             let center_depth = depth[ci];
             // Center tap enters via the residual weight
             // below, not as a gather tap.
@@ -350,8 +609,15 @@ pub fn execute_motion_cpu(
             let mut wsum = 0.0f64;
             let mut k = 0u32;
             while k < taps {
+                // Tap parameter s in [-0.5,0.5] walks
+                // the negated path: s<0 next-side
+                // offsets toward -next, s>0 prev-side
+                // toward +prev (header). Linear pair
+                // gives off = v*s in legacy tap order,
+                // bit-exact.
                 let s = k as f64 / (taps - 1) as f64 - 0.5;
-                let off = [m[0] * s, m[1] * s];
+                let side = if s < 0.0 { m.next } else { m.prev };
+                let off = [side[0] * 2.0 * s, side[1] * 2.0 * s];
                 let mut sx = x as i32
                     + (off[0].signum()
                         * (off[0].abs() + 0.5).floor())
@@ -380,8 +646,24 @@ pub fn execute_motion_cpu(
                     let weight = if k == (taps - 1) / 2 {
                         0.0
                     } else {
-                        let sample_v = velocity[si];
-                        let sample_len = vec_len(sample_v);
+                        // Side-specific lengths: full-
+                        // shutter equivalent of the side
+                        // this tap belongs to (2*|side|;
+                        // linear = |v| exact).
+                        let sample_side = if s < 0.0 {
+                            pairs[si].next
+                        } else {
+                            pairs[si].prev
+                        };
+                        let sample_len =
+                            2.0 * vec_len(sample_side);
+                        let center_side = if s < 0.0 {
+                            center_pair.next
+                        } else {
+                            center_pair.prev
+                        };
+                        let center_len =
+                            2.0 * vec_len(center_side);
                         let off_len = vec_len(off);
                         let d = depth[si] - center_depth;
                         let depth_w = [
@@ -399,9 +681,9 @@ pub fn execute_motion_cpu(
                         let cross = (depth_w[0] * spread[1])
                             .max(depth_w[1] * spread[0]);
                         let signed_v = if s < 0.0 {
-                            [-sample_v[0], -sample_v[1]]
+                            [-sample_side[0], -sample_side[1]]
                         } else {
-                            sample_v
+                            sample_side
                         };
                         cross * dir_compare(
                             off, signed_v, sample_len)

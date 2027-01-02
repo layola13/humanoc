@@ -1252,6 +1252,62 @@ film-accumulate 在真 renderer jitter feed 上
 未验（无此 feed）、OCIO Filmic LUT、真 GPU
 帧率未验。帧只进 build/，bob traced 唯一验收。
 
+## Motion prev/next 双向量真执行（线6）
+
+诊断：motion gather 此前单向量（快门位移 v、中心
+快门），加速/转向运动被外推成均速直线——prev 半
+快门位移 4px、next 20px（路径长同 24）的 mover，
+单向量在接近侧 x=38 造出 0.1500 条纹（真路径
+接近侧只伸 4px，该处应为精确背景 0.0500），
+离开侧 x=84 只给 0.3499（真路径伸 20px 应更
+强）。基线复现：selftest 270、GPU 224/224
+draws 413、motion gpu-vs-cpu mae 0.000021、
+welcome glow 0.015484、film mae 0.007291
+ratio 1.0186、HDR glow 0.006749。
+
+落地 `MotionPair{prev,next}`（半快门位移：开快门
+在 p-prev、关快门在 p+next，分段线性 kink 在
+中心）：tile flatten/dilate 按 speed=|prev|+|next|
+选/钳，gather tap 走负路径（s<0 向 -next、s>0 向
++prev），spread/方向门按 tap 侧向量（长 2|side|）。
+线性 prev=next=v/2 与单向量 CPU bit-exact（同
+tap 偏移集同序同权重，checks 断言图+stats 全等），
+单向量入口变 wrapper（panoramic 先 wrap 全 v 再
+折半，vx 与 vx-w 仍 bit-exact）；pair 入口
+panoramic 逐半位移 wrap。`pair_from_surface_
+motion` 转上游 surface motion (prev-curr,
+curr-next) px/frame + 中心快门分数，分数出
+[0,2] loud（不外推过 prev/next 采样点），
+start/end 快门位不是此转换。GPU 同式：tile 纹理
+带 pair 四分量，prev 骑 velocity 纹理右半
+（双宽 2w，hb_gpu descriptor 上限 4 binding 含
+uniform 只剩 3 输入，texelFetch 精确不跨缝滤波；
+首试 binding4 被 descriptor cap loud 拒绝后改此
+形）。chain 仍单向量 feed（线性 pair，数字
+不变）；renderer pair feed 无生产出口仍 BLOCKED。
+Eevee GPL 一行不抄。
+
+实测（SwiftShader 软件 Vulkan，非真 GPU）：
+selftest 270->277（线性 bit-exact、加速不对称、
+减速镜像、转向只离开侧条纹+右/上精确背景、
+转换+门 loud、零 pair 恒等、pano seam+周期
+等价），GPU checks 224->228/228、draws
+413->415、motion SPIR-V 2404->2706w：
+
+```
+motion-pair accel prev4/next20 gpu-vs-cpu mae=0.000021 max=0.000293 streak right84=0.3999 left44=0.1500 left38=0.0500 legacy left38=0.1500 right84=0.3499
+motion 128x64 gpu-vs-cpu mae=0.000021 max=0.000293 streak left=0.3499 right=0.3499 (unchanged)
+welcome glow=0.015484 film mae=0.007291 ratio=1.0186 HDR glow=0.006749 intensity0 glow=0.000000 (unchanged, bloom nonzero gate kept)
+```
+
+负向探针：legacy 对照对称条纹（上）、接近侧
+远场精确背景、转换越界/NaN loud、坏 ICD
+exit3 BLOCKED 报告 mtime 不变无 CPU fallback。
+残余：renderer surface-motion pair feed、
+shutter-step 重渲染、compute flatten/dilate、
+start/end 快门位 pair 形、真 GPU 帧率未验。
+帧只进 build/，bob traced 唯一验收。
+
 ## Blocked（未假装完成）
 
 - chain 集成 GPU pass（上游形态）全部：DOF tile/
@@ -1259,7 +1315,8 @@ film-accumulate 在真 renderer jitter feed 上
   scaling/copy、TAA 上游 film 历史整流、AO hiz
   地平线扫描、motion blur compute 形态与
   shutter-step 重渲染（fragment gather 已入链，
-  见上节）、velocity prepass、cryptomatte
+  prev/next pair 已真执行见末节）、velocity
+  prepass（含 renderer pair feed）、cryptomatte
   （registry 8 项；全帧 post chain 面 gpu_chain
   不等于上游集成接线）。
 - compute 路径：hb_pc_spirv compute-stage lowering loud
@@ -1280,8 +1337,11 @@ film-accumulate 在真 renderer jitter feed 上
   renderer jittered color/velocity prepass 未有；
   anamorphic bloom 双轴已真执行，残余未接
   welcome 链（无 profile 声明）。
-- AO：上游 bitmask 地平线 + 法线弧积分、fast-GI 辐照度、
-  thickness 启发式未做；本面 cos 可见度近似。
+- AO：32-sector cosine-weighted horizon bitmask +
+  thickness 区间遮挡 CPU+GPU 已真执行（a9c97e05）；
+  残余 hiz march、投影法线弧积分、fast-GI 辐照度、
+  thickness near/far 距离插值未做，sector 量化
+  可见度误差 ≤1/64。
 - GBuffer 已接真 deferred raster（上节），残余：
   float GBuffer dump 未有（8bit 证据编码 depth
   步长 0.312m 台阶误遮挡）、renderer jittered

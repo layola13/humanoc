@@ -1,7 +1,11 @@
-// Motion-blur stage execution (line6): tile flatten
-// (CPU, exec_motion::tile_flatten) -> tile texture +
-// velocity/depth texture -> fragment dilate+gather
-// (gpu_shaders MOTION_FRAGMENT_GLSL) on SwiftShader,
+// Motion-blur stage execution (line6): prev/next
+// pair tile flatten (CPU, exec_motion::
+// tile_flatten_pair) -> tile pair texture + next/
+// depth + prev textures -> fragment dilate+gather
+// (gpu_shaders MOTION_FRAGMENT_GLSL) on SwiftShader.
+// Single-vector stage = linear pair prev=next=v/2
+// (chain feed unchanged; renderer pair feed still
+// BLOCKED, no producer surface-motion dump),
 // GPU-resident in the post chain between DOF and
 // bloom. Split from gpu_chain (1000-line rule); chain
 // owns stage order/params/provenance, this module owns
@@ -12,8 +16,9 @@
 // acceptance.
 
 use crate::exec_motion::{
-    execute_motion_cpu, tile_flatten, wrap_velocity_x,
-    MotionExecParams,
+    execute_motion_cpu, execute_motion_pair_cpu,
+    tile_flatten_pair, wrap_pair_x, wrap_velocity_x,
+    MotionExecParams, MotionPair,
 };
 use crate::gpu_pass::{
     rgba16f_bytes, GpuImage, GpuOutcome, PostGpu,
@@ -51,8 +56,9 @@ pub struct MotionStageOutput {
     pub stats: MotionStageStats,
 }
 
-/// Run the motion stage over `base_img` (GPU) / `base`
-/// (CPU, delta quantification). One fragment draw.
+/// Single-vector stage (linear pair). Panoramic wrap
+/// applies to the full velocity before halving,
+/// mirroring execute_motion_cpu exactly.
 #[allow(clippy::too_many_arguments)]
 pub fn run_motion_stage(
     gpu: &mut PostGpu,
@@ -67,9 +73,65 @@ pub fn run_motion_stage(
     panoramic_wrap: bool,
     checks: &mut Checks,
 ) -> Result<MotionStageOutput, GpuOutcome> {
+    let wrapped;
+    let velocity: &[[f64; 2]] = if panoramic_wrap {
+        wrapped = wrap_velocity_x(velocity, base.width);
+        &wrapped[..]
+    } else {
+        velocity
+    };
+    let mut pairs: Vec<MotionPair> = Vec::new();
+    let mut i = 0usize;
+    while i < velocity.len() {
+        pairs.push(MotionPair::from_velocity(velocity[i]));
+        i += 1;
+    }
+    run_pair_stage_inner(
+        gpu, motion_words, base_img, base, depth,
+        &pairs[..], samples, max_offset_px, depth_scale,
+        panoramic_wrap, false, checks)
+}
+
+/// Prev/next pair stage: accelerating/turning path.
+/// Panoramic wrap wraps each half displacement.
+#[allow(clippy::too_many_arguments)]
+pub fn run_motion_pair_stage(
+    gpu: &mut PostGpu,
+    motion_words: &[u32],
+    base_img: &GpuImage,
+    base: &Image,
+    depth: &[f64],
+    pairs: &[MotionPair],
+    samples: u32,
+    max_offset_px: f64,
+    depth_scale: f64,
+    panoramic_wrap: bool,
+    checks: &mut Checks,
+) -> Result<MotionStageOutput, GpuOutcome> {
+    run_pair_stage_inner(
+        gpu, motion_words, base_img, base, depth, pairs,
+        samples, max_offset_px, depth_scale,
+        panoramic_wrap, true, checks)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_pair_stage_inner(
+    gpu: &mut PostGpu,
+    motion_words: &[u32],
+    base_img: &GpuImage,
+    base: &Image,
+    depth: &[f64],
+    pairs_in: &[MotionPair],
+    samples: u32,
+    max_offset_px: f64,
+    depth_scale: f64,
+    panoramic_wrap: bool,
+    wrap_pairs: bool,
+    checks: &mut Checks,
+) -> Result<MotionStageOutput, GpuOutcome> {
     let (w, h) = (base.width, base.height);
     let n = (w * h) as usize;
-    if depth.len() != n || velocity.len() != n {
+    if depth.len() != n || pairs_in.len() != n {
         return Err(GpuOutcome::Err(String::from(
             "hb_eevee_post motion stage: depth/velocity \
              size mismatch")));
@@ -79,25 +141,25 @@ pub fn run_motion_stage(
             "hb_eevee_post motion stage: panoramic \
              max_offset exceeds half frame width")));
     }
-    // Panoramic velocity.x period wrap before flatten
-    // and upload, mirroring execute_motion_cpu exactly.
     let wrapped;
-    let velocity: &[[f64; 2]] = if panoramic_wrap {
-        wrapped = wrap_velocity_x(velocity, w);
-        &wrapped[..]
-    } else {
-        velocity
-    };
+    let pairs: &[MotionPair] =
+        if panoramic_wrap && wrap_pairs {
+            wrapped = wrap_pair_x(pairs_in, w);
+            &wrapped[..]
+        } else {
+            pairs_in
+        };
     let (tiles_w, tiles_h, tiles) =
-        post(tile_flatten(w, h, velocity))?;
+        post(tile_flatten_pair(w, h, pairs))?;
     let mut moving = 0u64;
     let mut max_vel = 0.0f64;
     let mut sum_vel = 0.0f64;
     let mut vd: Vec<[f64; 4]> = Vec::new();
+    let mut prev_rgba: Vec<[f64; 4]> = Vec::new();
     let mut i = 0usize;
     while i < n {
-        let v = velocity[i];
-        let l = (v[0] * v[0] + v[1] * v[1]).sqrt();
+        let p = pairs[i];
+        let l = p.speed();
         if l >= 0.5 {
             moving += 1;
         }
@@ -105,27 +167,50 @@ pub fn run_motion_stage(
             max_vel = l;
         }
         sum_vel += l;
-        vd.push([v[0], v[1], depth[i], 0.0]);
+        vd.push([p.next[0], p.next[1], depth[i], 0.0]);
+        prev_rgba.push([p.prev[0], p.prev[1], 0.0, 0.0]);
         i += 1;
     }
     let mut active_tiles = 0u64;
     let mut tile_rgba: Vec<[f64; 4]> = Vec::new();
     let mut t = 0usize;
     while t < tiles.len() {
-        let v = tiles[t];
-        if (v[0] * v[0] + v[1] * v[1]).sqrt() >= 0.5 {
+        let p = tiles[t];
+        if p.speed() >= 0.5 {
             active_tiles += 1;
         }
-        tile_rgba.push([v[0], v[1], 0.0, 0.0]);
+        tile_rgba.push([
+            p.prev[0], p.prev[1], p.next[0], p.next[1],
+        ]);
         t += 1;
     }
+    // Double-width velocity texture: left half
+    // next/depth, right half prev (descriptor cap
+    // leaves 3 inputs; see gpu_shaders header).
+    let mut vd_wide: Vec<[f64; 4]> = Vec::new();
+    let mut row = 0u32;
+    while row < h {
+        let mut col = 0u32;
+        while col < w {
+            vd_wide.push(vd[(row * w + col) as usize]);
+            col += 1;
+        }
+        let mut col2 = 0u32;
+        while col2 < w {
+            vd_wide.push(
+                prev_rgba[(row * w + col2) as usize]);
+            col2 += 1;
+        }
+        row += 1;
+    }
     let vd_img = gpu.upload_image(
-        FORMAT_RGBA16F, w, h, &rgba16f_bytes(&vd[..])[..],
-        "chain motion velocity/depth")?;
+        FORMAT_RGBA16F, w * 2, h,
+        &rgba16f_bytes(&vd_wide[..])[..],
+        "chain motion pair/depth")?;
     let tile_img = gpu.upload_image(
         FORMAT_RGBA16F, tiles_w, tiles_h,
         &rgba16f_bytes(&tile_rgba[..])[..],
-        "chain motion tiles")?;
+        "chain motion pair tiles")?;
     let mut motion_img =
         gpu.create_output(w, h, "chain motion blur")?;
     let uniform: [f32; 12] = [
@@ -278,6 +363,110 @@ pub fn run_pano_seam_check(
         out_dir).as_str()))?;
     post(cpu.write_ppm(format!(
         "{}/eevee-post-gpu-motion-pano-cpu.ppm",
+        out_dir).as_str()))?;
+    Ok(())
+}
+
+/// Accelerating pair synthetic check: block prev=4
+/// next=20 (path 24) vs legacy single-vector 24
+/// control on identical buffers. Pair departure
+/// streak reaches x=84, approach x=38 exact
+/// background; legacy streaks both sides. GPU vs
+/// CPU pair executor, evidence PPMs build/ only.
+pub fn run_pair_accel_check(
+    gpu: &mut PostGpu,
+    words: &[u32],
+    out_dir: &str,
+    checks: &mut Checks,
+    report: &mut String,
+) -> Result<(), GpuOutcome> {
+    let (w, h) = (128u32, 64u32);
+    let npix = (w * h) as usize;
+    let params = MotionExecParams::defaults();
+    let mut img = post(Image::filled(
+        w, h, [0.05, 0.05, 0.05]))?;
+    let mut depth = vec![10.0f64; npix];
+    let mut pairs = vec![MotionPair::zero(); npix];
+    let mut vel = vec![[0.0f64, 0.0]; npix];
+    let mut y = 24u32;
+    while y < 40 {
+        let mut x = 48u32;
+        while x < 80 {
+            let i = (y * w + x) as usize;
+            img.pixels[i] = [0.9, 0.9, 0.9];
+            depth[i] = 3.0;
+            pairs[i] = MotionPair {
+                prev: [4.0, 0.0],
+                next: [20.0, 0.0],
+            };
+            vel[i] = [24.0, 0.0];
+            x += 1;
+        }
+        y += 1;
+    }
+    let (cpu, _) = post(execute_motion_pair_cpu(
+        &img, &depth[..], &pairs[..], params))?;
+    let base = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&rgba_of(&img, 1.0))[..],
+        "motion pair accel base")?;
+    let stage = run_motion_pair_stage(
+        gpu, words, &base, &img, &depth[..], &pairs[..],
+        params.samples, params.max_offset_px,
+        params.depth_scale, false, checks)?;
+    gpu.destroy_image(&stage.gpu_image);
+    let legacy = run_motion_stage(
+        gpu, words, &base, &img, &depth[..], &vel[..],
+        params.samples, params.max_offset_px,
+        params.depth_scale, false, checks)?;
+    gpu.destroy_image(&legacy.gpu_image);
+    gpu.destroy_image(&base);
+    let mae = post(mean_abs_error(&stage.image, &cpu))?;
+    let mut max_err = 0.0f64;
+    let mut j = 0usize;
+    while j < npix {
+        let mut k = 0usize;
+        while k < 3 {
+            let d = (stage.image.pixels[j][k]
+                - cpu.pixels[j][k]).abs();
+            if d > max_err {
+                max_err = d;
+            }
+            k += 1;
+        }
+        j += 1;
+    }
+    let right = luminance(stage.image.get(84, 32));
+    let left_far = luminance(stage.image.get(38, 32));
+    let left_near = luminance(stage.image.get(44, 32));
+    let legacy_left = luminance(legacy.image.get(38, 32));
+    let legacy_right = luminance(legacy.image.get(84, 32));
+    // Symmetric legacy points: 4px from each block
+    // edge (x=44 left of 48, x=83 right of 79).
+    let legacy_sym_l = luminance(legacy.image.get(44, 32));
+    let legacy_sym_r = luminance(legacy.image.get(83, 32));
+    report.push_str(&format!(
+        "motion-pair accel prev4/next20 gpu-vs-cpu \
+         mae={:.6} max={:.6} streak right84={:.4} \
+         left44={:.4} left38={:.4} legacy \
+         left38={:.4} right84={:.4}\n",
+        mae, max_err, right, left_near, left_far,
+        legacy_left, legacy_right));
+    checks.check(
+        mae < 0.005 && max_err < 0.03,
+        "motion pair gpu-vs-cpu MAE/max");
+    checks.check(
+        right > 0.25
+            && (left_far - 0.05).abs() < 0.01
+            && legacy_left > 0.06
+            && (legacy_sym_l - legacy_sym_r).abs() < 0.01
+            && left_near < legacy_sym_l,
+        "motion pair accel asymmetry vs legacy symmetric");
+    post(stage.image.write_ppm(format!(
+        "{}/eevee-post-gpu-motion-pair-output.ppm",
+        out_dir).as_str()))?;
+    post(cpu.write_ppm(format!(
+        "{}/eevee-post-gpu-motion-pair-cpu.ppm",
         out_dir).as_str()))?;
     Ok(())
 }
