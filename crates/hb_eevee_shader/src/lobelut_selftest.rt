@@ -194,10 +194,20 @@ pub fn selftest() -> Result<usize, &'static str> {
         return Err("lobe sheen normalized term");
     }
     // Transmission-only CPU term: albedo-tinted env
-    // response at radiance caliber E / eta^2 (raw E
-    // was 2.25x overbright) + nesting attenuation
-    // at flux caliber E, exact form.
-    let trans_e = sample_cpu(&lut, 0.5, 0.25)[3];
+    // response at radiance caliber T_total / eta^2
+    // (raw E was 2.25x overbright, ss-only lost
+    // the masked share) + nesting attenuation at
+    // flux caliber T_total, exact form. The total
+    // is built from the sampled ss shares at the
+    // transmission roughness (coat E read at that
+    // row, sample[1] here since both are 0.25).
+    let trans_ss = sample_cpu(&lut, 0.5, 0.25)[3];
+    let trans_e = crate::transms::trans_total_e(
+        0.5,
+        0.25,
+        sample_cpu(&lut, 0.5, 0.25)[1],
+        trans_ss,
+    );
     let transmitted = lobe_env_term_cpu(
         base,
         [env, env, env],
@@ -213,7 +223,8 @@ pub fn selftest() -> Result<usize, &'static str> {
     let want_t = base[0] * (1.0 - 0.8 * trans_e)
         + env[0] * 0.25 * 0.5 * 0.8 * trans_e / 2.25;
     if !near(transmitted[0], want_t, 0.000001)
-        || !(trans_e > 0.8 && trans_e < 0.95)
+        || !(trans_ss > 0.8 && trans_ss < 0.95)
+        || !(trans_e > trans_ss && trans_e <= 1.0)
     {
         return Err("lobe transmission term");
     }
@@ -228,6 +239,7 @@ pub fn selftest() -> Result<usize, &'static str> {
         || !glsl.contains("lobeSheenTex.r")
         || !glsl.contains("texture(lobeLut, lobeUvC).g")
         || !glsl.contains("texture(lobeLut, lobeUvT).a")
+        || !glsl.contains("lobeTransMsTotal")
         || !glsl.contains("lobeTransE / 2.25")
         || !glsl.contains("lobeNest")
         || !glsl.contains("lobeParams")
@@ -264,8 +276,9 @@ pub fn selftest() -> Result<usize, &'static str> {
     // caliber): smooth limit 1 - F_exact(mu)
     // (head 0.96, mu 0.5 ~0.9108, graze ~0.109),
     // passive everywhere (max <= 1), rough head-on
-    // masking loss (r1 head < 0.92, no multi-scatter
-    // recovery), rough grazing facet-facing rise
+    // stored-ss masking loss (r1 head < 0.92;
+    // recovery to ~0.985 is crate::transms),
+    // rough grazing facet-facing rise
     // (r1 graze > r1 mid -- facets tilted toward
     // the viewer transmit, unlike the smooth arm).
     // A constant-1 A channel or a 1-coatE shortcut
@@ -488,20 +501,34 @@ pub fn selftest() -> Result<usize, &'static str> {
     n += 1;
 
     // Direct transmission: lower-hemisphere
-    // quadrature of trans_direct_btdf * |NoL| over
-    // L must reproduce the radiance albedo
-    // E / eta^2 at the same (mu, roughness) -- the
-    // env response caliber (old direct term was
-    // exactly 0 at flux E up to 0.96, and the old
-    // env response raw E was 2.25x this). Backlit
-    // head-on peak r0.5 ~19.6; negative probes:
-    // front light (l = v), in-plane light and
-    // back-facing view all exactly 0, never a
-    // clamped leak. GLSL pin: facet form + gate +
-    // weight clamp present.
+    // quadrature of (trans_direct_btdf + recovery
+    // lobe) * |NoL| over L must reproduce the
+    // radiance albedo T_total / eta^2 at the same
+    // (mu, roughness) -- the env response caliber
+    // (single-scatter alone read T_ss / eta^2,
+    // masked share D up to 0.31 lost; raw E was
+    // 2.25x over). Backlit head-on peak r0.5
+    // ~19.6; negative probes: front light
+    // (l = v), in-plane light and back-facing
+    // view all exactly 0. GLSL pin: facet form +
+    // gate + weight clamp + recovery present.
     let trans_albedo = |mu: f32, rough: f32| -> f32 {
         let vx = (1.0 - mu * mu).max(0.0).sqrt();
         let (nu, nphi) = (192usize, 192usize);
+        let d_v = crate::transms::trans_deficit(
+            mu,
+            coat_e_quadrature(mu, rough),
+            transmission_e_quadrature(mu, rough),
+        );
+        let mut d_l_tab: Vec<f32> = Vec::new();
+        for i in 0..nu {
+            let mu_l = (i as f32 + 0.5) / nu as f32;
+            d_l_tab.push(crate::transms::trans_deficit(
+                mu_l,
+                coat_e_quadrature(mu_l, rough),
+                transmission_e_quadrature(mu_l, rough),
+            ));
+        }
         let mut acc = 0.0f32;
         for i in 0..nu {
             let no_l = -((i as f32 + 0.5) / nu as f32);
@@ -510,12 +537,16 @@ pub fn selftest() -> Result<usize, &'static str> {
             for j in 0..nphi {
                 let phi = 6.2831855 * (j as f32 + 0.5)
                     / nphi as f32;
-                acc += trans_direct_btdf(
+                acc += (trans_direct_btdf(
                     [0.0, 0.0, 1.0],
                     [stl * phi.cos(), stl * phi.sin(), no_l],
                     [vx, 0.0, mu],
                     rough,
-                ) * (-no_l);
+                ) + crate::transms::trans_recovery_btdf(
+                    d_l_tab[i],
+                    d_v,
+                    rough,
+                )) * (-no_l);
             }
         }
         acc * 6.2831855 / (nu * nphi) as f32
@@ -525,7 +556,12 @@ pub fn selftest() -> Result<usize, &'static str> {
         [(0.5f32, 0.25f32), (0.2, 0.5), (0.5, 1.0)]
     {
         let want = transmission_radiance_e(
-            transmission_e_quadrature(mu, rough),
+            crate::transms::trans_total_e(
+                mu,
+                rough,
+                coat_e_quadrature(mu, rough),
+                transmission_e_quadrature(mu, rough),
+            ),
         );
         if !near(trans_albedo(mu, rough), want, 0.012)
             || want <= 0.2
@@ -567,6 +603,7 @@ pub fn selftest() -> Result<usize, &'static str> {
         || !tglsl.contains("-(1.5 * l0 + v)")
         || !tglsl.contains("transGate0")
         || !tglsl.contains("clamp(transmissionParams.x")
+        || !tglsl.contains("transMsL0Deficit")
         || !tglsl.contains("abs(transNoL0)")
     {
         return Err("lobe direct transmission");

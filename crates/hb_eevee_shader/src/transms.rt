@@ -1,0 +1,382 @@
+// Transmission multi-scatter recovery (eevee
+// branch, line 8/8; blocked #12).
+//
+// The transmission lobe was single-scatter only:
+// flux E_ss(mu, r) from crate::lobelut's
+// quadrature (env response E_ss / eta^2,
+// eta^2 = 2.25, direct Walter BTDF integrating
+// to the same), so the masked share
+// D(mu, r) = 1 - R_ss - T_ss simply vanished --
+// D is 0.107 head-on at r 1 and 0.31 at mu 0.2 /
+// r 1, energy lost exactly where the lobe is
+// roughest, and the rough head-on env response
+// read 0.881 / 2.25 against the smooth 0.96 /
+// 2.25 with no physical sink.
+//
+// Executed recovery is the masked-share series
+// (same caliber as line 2's material recovery,
+// own code here; Eevee GPL/BSL body never
+// copied): a masked ray re-enters the interface
+// walk, each attempt exiting transmitted with
+// hemisphere-average share T_avg, reflected
+// R_avg, or masked again D_avg, so
+//   rec_T(mu) = D(mu) * T_avg / (1 - D_avg)
+//             = D(mu) * kT(r),
+//   rec_R(mu) = D(mu) * (1 - kT(r)),
+// kT = T_avg / (R_avg + T_avg), and the total
+// partition R_ss + rec_R + T_ss + rec_T = 1
+// exactly where D is unclamped. Averages are
+// own analytic fits against the lobelut
+// quadratures (offline cosine strata):
+// kT(r) = 1 - 0.086 exp(-0.5 r - 0.77 r^2)
+// (0.914 smooth -> 0.976 at r 1: masked rays
+// overwhelmingly exit transmitted, the internal
+// reflectance share is the small term) and
+// D_avg(r) = 0.004 + 0.207 r^2.55 (0.004 ->
+// 0.211), both gated in selftest against strata
+// of coat_e_quadrature /
+// transmission_e_quadrature. D itself is read
+// from the LUT shares at the crossing cosine,
+// with the reflected share rescaled from the
+// coat lobe's Schlick F to exact F by
+// F_exact(mu) / F_schlick(mu) -- without that,
+// the Schlick/exact mismatch invents D ~0.02
+// at smooth mid angles and recovery would lift
+// the smooth limit off 1 - F_exact; with it,
+// smooth D ~0.005 and T_total stays within
+// 0.01 of T_ss (selftest-pinned).
+//
+// Wiring: env response and layer nesting /
+// stack attenuation use T_total = T_ss + rec_T
+// (radiance / eta^2 for the response, flux for
+// nesting, as before); direct backlit BTDF adds
+// the recovery lobe f_rec = D(|NoL|) D(NoV) kT /
+// (pi D_avg eta^2), whose lower-hemisphere
+// integral is rec_T(NoV) / eta^2 -- one total,
+// env and direct. rec_R is not added as a
+// separate front term: the base specular lobe
+// already carries front reflection under the
+// stack (registered; adding rec_R would double
+// it). Welcome transmission weight is 0, so the
+// five bands are unchanged; runtime weight
+// executes the recovery.
+//
+// Residuals stay loud (blocked #12): thickness /
+// attenuation / refraction offset, front
+// rec_R term (above), coat direct
+// multi-scatter, sheen env kernel shape,
+// split-sum V = N, planar pass, shadow
+// atlas/tilemap/VSM, BSL body 134/134 loud
+// blocked, pc cyan missing retained until eevee
+// correct. bob traced sole acceptance; frames
+// build/ only; SwiftShader software Vulkan.
+
+fn clamp01(x: f32) -> f32 {
+    if x < 0.0 {
+        0.0
+    } else if x > 1.0 {
+        1.0
+    } else {
+        x
+    }
+}
+
+// Transmitted exit share of the recovery series
+// (module header fit): 0.914 at r 0, 0.976 at
+// r 1.
+pub fn trans_kt_fit(roughness: f32) -> f32 {
+    let r = clamp01(roughness);
+    1.0 - 0.086 * (-0.5 * r - 0.77 * r * r).exp()
+}
+
+// Hemisphere-average masked share (module
+// header fit): 0.004 at r 0 (alpha floor +
+// Schlick/exact residue), 0.211 at r 1.
+pub fn trans_davg_fit(roughness: f32) -> f32 {
+    let r = clamp01(roughness);
+    0.004 + 0.207 * r.powf(2.55)
+}
+
+// Exact dielectric Fresnel at IOR 1.5 (same
+// form as crate::lobelut's private copy; the
+// deficit rescale below is its consumer here).
+fn fresnel_exact(cos_i: f32) -> f32 {
+    let c = clamp01(cos_i);
+    let sin2_t = (1.0 - c * c) / 2.25;
+    if sin2_t >= 1.0 {
+        return 1.0;
+    }
+    let cos_t = (1.0 - sin2_t).sqrt();
+    let rs = (c - 1.5 * cos_t) / (c + 1.5 * cos_t);
+    let rp = (1.5 * c - cos_t) / (1.5 * c + cos_t);
+    0.5 * (rs * rs + rp * rp)
+}
+
+// Masked deficit D(mu, r) from the single-
+// scatter shares: refl_ss is the coat-lobe
+// (Schlick) E at the transmission roughness,
+// trans_ss the transmission E, both sampled
+// from lobeLut at mu. The reflected share is
+// rescaled to exact-F caliber (module header)
+// and D clamps at 0 (smooth grazing Schlick
+// overshoot never invents negative recovery).
+pub fn trans_deficit(
+    mu: f32,
+    refl_ss: f32,
+    trans_ss: f32,
+) -> f32 {
+    let m = clamp01(mu);
+    let om = 1.0 - m;
+    let om2 = om * om;
+    let f_schlick = 0.04 + 0.96 * om2 * om2 * om;
+    let refl_exact =
+        clamp01(refl_ss) * fresnel_exact(m) / f_schlick;
+    clamp01(1.0 - refl_exact - clamp01(trans_ss))
+}
+
+// Recovered transmitted flux share at cosine
+// mu: D(mu) * kT(r) (module header).
+pub fn trans_recovery_e(
+    mu: f32,
+    roughness: f32,
+    refl_ss: f32,
+    trans_ss: f32,
+) -> f32 {
+    trans_deficit(mu, refl_ss, trans_ss)
+        * trans_kt_fit(roughness)
+}
+
+// Total transmitted flux share T_ss + rec_T:
+// what env nesting, stack attenuation and the
+// env response (divided by eta^2) consume.
+pub fn trans_total_e(
+    mu: f32,
+    roughness: f32,
+    refl_ss: f32,
+    trans_ss: f32,
+) -> f32 {
+    clamp01(
+        clamp01(trans_ss)
+            + trans_recovery_e(
+                mu, roughness, refl_ss, trans_ss,
+            ),
+    )
+}
+
+// Direct recovery BTDF f_rec (module header):
+// d_l / d_v are trans_deficit at |NoL| / NoV
+// (LUT-sampled by the caller, GLSL twin fetches
+// them). Backlit gate and |NoL| factor are the
+// caller's, as with the single-scatter BTDF.
+pub fn trans_recovery_btdf(
+    d_l: f32,
+    d_v: f32,
+    roughness: f32,
+) -> f32 {
+    clamp01(d_l) * clamp01(d_v)
+        * trans_kt_fit(roughness)
+        / (3.1415927
+            * trans_davg_fit(roughness).max(0.001)
+            * 2.25)
+}
+
+// GLSL deficit + total for one cosine: requires
+// lobeLut and transmissionParams in scope; mu
+// and the output prefix are the caller's.
+// Emits {p}Refl / {p}Trans (single-scatter
+// shares at mu, transmission roughness row),
+// {p}Deficit and {p}Total, mirror of
+// trans_deficit / trans_total_e. The roughness
+// row uv matches crate::lobelut's lobeUvT form.
+pub fn trans_total_glsl(mu: &str, prefix: &str) -> String {
+    format!(
+        "    vec2 {p}Uv = vec2((sqrt(clamp({mu}, \
+         0.0, 1.0)) * 16.0 + 0.5) / 17.0, \
+         (sqrt(clamp(transmissionParams.y, 0.0, \
+         1.0)) * 8.0 + 0.5) / 18.0);\n\
+         \x20   vec4 {p}Tex = texture(lobeLut, \
+         {p}Uv);\n\
+         \x20   float {p}Refl = clamp({p}Tex.g, \
+         0.0, 1.0);\n\
+         \x20   float {p}Trans = clamp({p}Tex.a, \
+         0.0, 1.0);\n\
+         \x20   float {p}Om = 1.0 - clamp({mu}, \
+         0.0, 1.0);\n\
+         \x20   float {p}FSchlick = 0.04 + 0.96 * \
+         pow({p}Om, 5.0);\n\
+         \x20   float {p}CosT = sqrt(max(1.0 - \
+         (1.0 - clamp({mu}, 0.0, 1.0) * clamp({mu}, \
+         0.0, 1.0)) / 2.25, 0.0));\n\
+         \x20   float {p}Rs = (clamp({mu}, 0.0, \
+         1.0) - 1.5 * {p}CosT) / (clamp({mu}, 0.0, \
+         1.0) + 1.5 * {p}CosT);\n\
+         \x20   float {p}Rp = (1.5 * clamp({mu}, \
+         0.0, 1.0) - {p}CosT) / (1.5 * clamp({mu}, \
+         0.0, 1.0) + {p}CosT);\n\
+         \x20   float {p}FExact = 0.5 * ({p}Rs * \
+         {p}Rs + {p}Rp * {p}Rp);\n\
+         \x20   float {p}Deficit = clamp(1.0 - \
+         {p}Refl * {p}FExact / {p}FSchlick - \
+         {p}Trans, 0.0, 1.0);\n\
+         \x20   float {p}Kt = 1.0 - 0.086 * \
+         exp(-0.5 * clamp(transmissionParams.y, \
+         0.0, 1.0) - 0.77 * clamp(\
+         transmissionParams.y, 0.0, 1.0) * \
+         clamp(transmissionParams.y, 0.0, 1.0));\n\
+         \x20   float {p}Total = clamp({p}Trans + \
+         {p}Deficit * {p}Kt, 0.0, 1.0);\n",
+        p = prefix,
+        mu = mu
+    )
+}
+
+// GLSL direct recovery added into transSpec
+// {suffix}: requires n, v, l{suffix}, lobeNdv,
+// lobeLut, transmissionParams and the
+// single-scatter transSpec{suffix} / transGate
+// {suffix} in scope (crate::lobelut's direct
+// transmission GLSL, which appends this).
+// Mirror of trans_recovery_btdf folded with
+// weight * |NoL| and the backlit gate, exactly
+// as the single-scatter term is folded.
+pub fn trans_direct_recovery_glsl(suffix: &str) -> String {
+    let mut s = trans_total_glsl(
+        &format!("abs(transNoL{})", suffix),
+        &format!("transMsL{}", suffix),
+    );
+    s.push_str(
+        trans_total_glsl(
+            "lobeNdv",
+            &format!("transMsV{}", suffix),
+        )
+        .as_str(),
+    );
+    s.push_str(
+        format!(
+            "    float transMsDavg{s} = 0.004 + \
+             0.207 * pow(clamp(transmissionParams.y, \
+             0.0, 1.0), 2.55);\n\
+             \x20   transSpec{s} = transSpec{s} + \
+             clamp(transmissionParams.x, 0.0, 1.0) \
+             * transMsL{s}Deficit * transMsV{s}Deficit \
+             * transMsV{s}Kt / (3.1415927 * \
+             max(transMsDavg{s}, 0.001) * 2.25) * \
+             abs(transNoL{s}) * transGate{s};\n",
+            s = suffix
+        )
+        .as_str(),
+    );
+    s
+}
+
+pub fn selftest() -> Result<usize, &'static str> {
+    // Average fits vs cosine strata of the
+    // lobelut quadratures (offline kT 0.914 ->
+    // 0.976, D_avg 0.006 -> 0.211; a constant
+    // kT = 0.914 form misses r 1 by 0.06).
+    let near = |a: f32, b: f32, tol: f32| (a - b).abs() <= tol;
+    for r in [0.0f32, 0.25, 0.55, 0.85, 1.0] {
+        let mut r_avg = 0.0f32;
+        let mut t_avg = 0.0f32;
+        for i in 0..12 {
+            let m = (i as f32 + 0.5) / 12.0;
+            r_avg +=
+                crate::lobelut::coat_e_quadrature(m, r)
+                    * m;
+            t_avg +=
+                crate::lobelut::transmission_e_quadrature(
+                    m, r,
+                ) * m;
+        }
+        r_avg /= 6.0;
+        t_avg /= 6.0;
+        let d_avg = 1.0 - r_avg - t_avg;
+        let kt = t_avg / (r_avg + t_avg).max(0.001);
+        if !near(trans_kt_fit(r), kt, 0.01)
+            || !near(trans_davg_fit(r), d_avg, 0.015)
+        {
+            return Err("trans ms average fits");
+        }
+    }
+
+    // Partition + anchors from the quadratures
+    // directly: smooth total stays at the
+    // single-scatter limit (no invented lift),
+    // rough head-on recovers most of the masked
+    // share (T_ss 0.881 -> T_total ~0.985, the
+    // old form left D = 0.107 nowhere), totals
+    // passive, recovery ordered in roughness.
+    let total_at = |mu: f32, r: f32| -> f32 {
+        trans_total_e(
+            mu,
+            r,
+            crate::lobelut::coat_e_quadrature(mu, r),
+            crate::lobelut::transmission_e_quadrature(
+                mu, r,
+            ),
+        )
+    };
+    let smooth = total_at(0.5, 0.0);
+    let rough_head = total_at(1.0, 1.0);
+    let rough_mid = total_at(0.2, 1.0);
+    if !near(smooth, 0.9096, 0.01)
+        || !(rough_head > 0.96 && rough_head <= 1.0)
+        || !(rough_mid > 0.9 && rough_mid <= 1.0)
+        || !(total_at(0.5, 1.0) > total_at(0.5, 0.25))
+        || trans_deficit(0.02, 0.9, 0.2) != 0.0
+    {
+        return Err("trans ms partition anchors");
+    }
+
+    // Recovery lobe integral over the lower
+    // hemisphere = rec_T(NoV) / eta^2 (deficit at
+    // |NoL| from the quadratures, uniform grid;
+    // the lobe is diffuse-shaped so it resolves).
+    // Omitting the eta^2 divisor reads 2.25x
+    // over, omitting D_avg normalization reads
+    // D_avg x under -- both far outside the gate.
+    let (mu_v, r) = (0.5f32, 1.0f32);
+    let d_v = trans_deficit(
+        mu_v,
+        crate::lobelut::coat_e_quadrature(mu_v, r),
+        crate::lobelut::transmission_e_quadrature(
+            mu_v, r,
+        ),
+    );
+    let mut acc = 0.0f32;
+    let nu = 64usize;
+    for i in 0..nu {
+        let mu_l = (i as f32 + 0.5) / nu as f32;
+        let d_l = trans_deficit(
+            mu_l,
+            crate::lobelut::coat_e_quadrature(mu_l, r),
+            crate::lobelut::transmission_e_quadrature(
+                mu_l, r,
+            ),
+        );
+        acc += trans_recovery_btdf(d_l, d_v, r) * mu_l;
+    }
+    let integral = acc * 6.2831855 / nu as f32;
+    let want = d_v * trans_kt_fit(r) / 2.25;
+    if !near(integral, want, 0.02)
+        || !(want > 0.05)
+    {
+        return Err("trans ms recovery integral");
+    }
+
+    // GLSL pins: deficit rescale, kt/davg fits,
+    // eta^2 divisor, gate folding.
+    let glsl = trans_direct_recovery_glsl("0");
+    let total_glsl = trans_total_glsl("lobeNdv", "transEnv");
+    if !glsl.contains("transMsL0Deficit")
+        || !glsl.contains("transMsV0Kt")
+        || !glsl.contains("pow(clamp(transmissionParams.y")
+        || !glsl.contains("* 2.25) *")
+        || !glsl.contains("transGate0")
+        || !total_glsl.contains("transEnvTotal")
+        || !total_glsl.contains("transEnvFExact")
+    {
+        return Err("trans ms glsl pin");
+    }
+    Ok(1)
+}

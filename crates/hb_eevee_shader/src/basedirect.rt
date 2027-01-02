@@ -44,21 +44,59 @@
 // logo rows really execute this, bands are
 // re-measured, never re-calibrated to Blinn.
 //
+// Direct multi-scatter (this round): the env
+// term carried the Kulla-Conty compensation
+// (crate::brdflut specular_factor_ms) while
+// direct stayed single-scatter, so a rough metal
+// under a spot returned only F0 A + B (0.31
+// white head-on at r 1) against env's compensated
+// 1.0 -- the same closure, two energies. The
+// executed direct lobe is the directional form
+// of the same published compensation (own code):
+// f_ms = Fms (1 - E(NoL)) (1 - E(NoV)) /
+// (pi (1 - Eavg)), Fms = Favg^2 Eavg /
+// (1 - Favg (1 - Eavg)), Favg = F0 + (1 - F0)/21,
+// so its directional albedo is exactly the env
+// ms share Fms (1 - E(NoV)) and white F0 = 1
+// closes ss + ms = 1. E(mu, r) = A + B and
+// Eavg(r) are own analytic fits (no brdfLut
+// fetch in the no-channel lit emission, same
+// constraint as crate::diffusedirect): E =
+// exp(-(1.6136 r^3.4187 (0.0058 + 0.6465
+// mu^0.5749) + 0.2207 r^0.5194 exp(-(mu /
+// (1.2687 r + 0.0005))^2.9246) + 0.2218
+// r^7.2593 mu^0.0211 (1 - mu)^9.7056)), fitted
+// offline against the VNDF A/B grid (mae
+// 0.0079, max 0.0395, selftest re-gates vs
+// integrate_texel); Eavg = exp(-r^3), the
+// cosine average of the E fit (strata-checked,
+// so the lobe integral really is its albedo).
+// Dielectric ms is tiny (albedo 0.002 head-on
+// r 1) and crate::diffusedirect pays it out of
+// the diffuse transmission share, so the white
+// diffuse furnace does not double-count the
+// masked share; metal ms is the large term
+// (albedo 0.46 at F0 0.9 head-on r 1).
+//
 // Wiring: crate::emit channel emission (suffix
 // "") and crate::frame dual spots (suffix per
-// light), vec3 spec{suffix} = f, ndl- and
-// shadow/atten-scaled by the caller's direct sum
-// exactly as the Blinn term was.
+// light), vec3 spec{suffix} = f_ss + f_ms, ndl-
+// and shadow/atten-scaled by the caller's direct
+// sum exactly as the Blinn term was. The GLSL
+// also emits baseMsDielL/V{suffix}, the
+// dielectric ms albedo at both cosines, which
+// crate::diffusedirect subtracts from its
+// transmission share (base GLSL always precedes
+// diffuse GLSL at both call sites).
 //
-// Residuals stay loud (blocked #12): direct
-// multi-scatter compensation (env carries the
-// Kulla-Conty ms term, direct is single-scatter
-// F0 A + B exactly), diffuse roughness lobe
-// (direct diffuse energy coupling is
-// crate::diffusedirect), specular
-// IOR level / anisotropy, transmission
-// thickness/multi-scatter, sheen env kernel
-// shape, split-sum V = N, planar pass, shadow
+// Residuals stay loud (blocked #12): coat
+// direct multi-scatter (coat is dielectric,
+// ms albedo ~0.002, stack coupling still
+// single-pass), diffuse roughness lobe,
+// specular IOR level / anisotropy, transmission
+// thickness (multi-scatter recovery is
+// crate::transms), sheen env kernel shape,
+// split-sum V = N, planar pass, shadow
 // atlas/tilemap/VSM, BSL body 134/134 loud
 // blocked, pc cyan missing retained until eevee
 // correct. bob traced sole acceptance; frames
@@ -111,8 +149,95 @@ pub fn base_direct_brdf(
     out
 }
 
+// Directional albedo E(mu, r) = A + B of the
+// base lobe at F0 = 1, analytic fit (module
+// header). Exact 1 at r = 0, head-on r 1 ~0.35
+// (integrated 0.307), grazing stays higher.
+pub fn ms_e_fit(mu: f32, roughness: f32) -> f32 {
+    let m = clamp01(mu);
+    let r = clamp01(roughness);
+    let graze = m / (1.2687 * r + 0.0005);
+    let s = 1.6136
+        * r.powf(3.4187)
+        * (0.0058 + 0.6465 * m.powf(0.5749))
+        + 0.2207
+            * r.powf(0.5194)
+            * (-graze.powf(2.9246)).exp()
+        + 0.2218
+            * r.powf(7.2593)
+            * m.powf(0.0211)
+            * (1.0 - m).powf(9.7056);
+    clamp01((-s).exp())
+}
+
+// Cosine-weighted hemispherical average of
+// ms_e_fit (module header fit): 1 at r = 0,
+// ~0.37 at r 1 (LUT row average 0.377).
+pub fn ms_eavg_fit(roughness: f32) -> f32 {
+    let r = clamp01(roughness);
+    (-r * r * r).exp()
+}
+
+// Kulla-Conty Fms per channel (module header):
+// the factor whose (1 - E) share is the env ms
+// term in crate::brdflut::specular_factor_ms,
+// same formula, fit Eavg instead of the LUT row.
+pub fn ms_fms(f0: [f32; 3], roughness: f32) -> [f32; 3] {
+    let ea = ms_eavg_fit(roughness);
+    let mut out = [0.0f32; 3];
+    for k in 0..3 {
+        let favg = f0[k] + (1.0 - f0[k]) / 21.0;
+        out[k] = favg * favg * ea
+            / (1.0 - favg * (1.0 - ea)).max(0.001);
+    }
+    out
+}
+
+// Directional albedo of the direct ms lobe at
+// view cosine mu: Fms (1 - E(mu)), the env ms
+// share. White F0 = 1 gives 1 - E exactly.
+pub fn ms_albedo(
+    mu: f32,
+    roughness: f32,
+    f0: [f32; 3],
+) -> [f32; 3] {
+    let fms = ms_fms(f0, roughness);
+    let deficit = 1.0 - ms_e_fit(mu, roughness);
+    [
+        fms[0] * deficit,
+        fms[1] * deficit,
+        fms[2] * deficit,
+    ]
+}
+
+// Direct multi-scatter BRDF (module header):
+// reciprocal, back-facing light or view exactly
+// 0. Its L-hemisphere integral is ms_albedo at
+// NoV (selftest quadrature at rough points).
+pub fn base_ms_brdf(
+    no_l: f32,
+    no_v: f32,
+    roughness: f32,
+    f0: [f32; 3],
+) -> [f32; 3] {
+    if no_l <= 0.0 || no_v <= 0.0 {
+        return [0.0; 3];
+    }
+    let fms = ms_fms(f0, roughness);
+    let shape = (1.0 - ms_e_fit(no_l, roughness))
+        * (1.0 - ms_e_fit(no_v, roughness))
+        / (3.1415927
+            * (1.0 - ms_eavg_fit(roughness)).max(0.001));
+    [
+        fms[0] * shape,
+        fms[1] * shape,
+        fms[2] * shape,
+    ]
+}
+
 // GLSL direct base specular for one light, mirror
-// of base_direct_brdf: requires n, v, h{suffix},
+// of base_direct_brdf + base_ms_brdf: requires
+// n, v, h{suffix},
 // ndl{suffix} (clamped >= 0 by both callers), the
 // roughness/metallic uniforms and the albedo
 // expression in scope; emits vec3 spec{suffix} =
@@ -153,11 +278,48 @@ pub fn base_direct_glsl(
          \x20   vec3 baseF{s} = baseF0{s} + (1.0 - \
          baseF0{s}) * (baseM2{s} * baseM2{s} * \
          baseM{s});\n\
-         \x20   vec3 spec{s} = baseF{s} * baseD{s} \
+         \x20   vec3 baseSs{s} = baseF{s} * baseD{s} \
          * baseG1L{s} * baseG1V{s} / max(4.0 * \
-         ndl{s} * baseNdv{s}, 0.000001) * \
-         step(0.000001, ndl{s}) * step(0.000001, \
-         baseNdv{s});\n",
+         ndl{s} * baseNdv{s}, 0.000001);\n\
+         \x20   float baseMsR{s} = clamp(roughness, \
+         0.0, 1.0);\n\
+         \x20   float baseMsEL{s} = exp(-(1.6136 * \
+         pow(baseMsR{s}, 3.4187) * (0.0058 + 0.6465 \
+         * pow(ndl{s}, 0.5749)) + 0.2207 * \
+         pow(baseMsR{s}, 0.5194) * exp(-pow(ndl{s} \
+         / (1.2687 * baseMsR{s} + 0.0005), 2.9246)) \
+         + 0.2218 * pow(baseMsR{s}, 7.2593) * \
+         pow(ndl{s}, 0.0211) * pow(1.0 - ndl{s}, \
+         9.7056)));\n\
+         \x20   float baseMsEV{s} = exp(-(1.6136 * \
+         pow(baseMsR{s}, 3.4187) * (0.0058 + 0.6465 \
+         * pow(baseNdv{s}, 0.5749)) + 0.2207 * \
+         pow(baseMsR{s}, 0.5194) * \
+         exp(-pow(baseNdv{s} / (1.2687 * \
+         baseMsR{s} + 0.0005), 2.9246)) + 0.2218 * \
+         pow(baseMsR{s}, 7.2593) * pow(baseNdv{s}, \
+         0.0211) * pow(1.0 - baseNdv{s}, \
+         9.7056)));\n\
+         \x20   float baseMsEavg{s} = exp(-baseMsR{s} \
+         * baseMsR{s} * baseMsR{s});\n\
+         \x20   vec3 baseMsFavg{s} = baseF0{s} + \
+         (vec3(1.0) - baseF0{s}) * 0.047619;\n\
+         \x20   vec3 baseMsFms{s} = baseMsFavg{s} * \
+         baseMsFavg{s} * baseMsEavg{s} / \
+         max(vec3(1.0) - baseMsFavg{s} * (1.0 - \
+         baseMsEavg{s}), vec3(0.001));\n\
+         \x20   float baseMsDielFms{s} = 0.007347 * \
+         baseMsEavg{s} / max(1.0 - 0.085714 * (1.0 \
+         - baseMsEavg{s}), 0.001);\n\
+         \x20   float baseMsDielL{s} = \
+         baseMsDielFms{s} * (1.0 - baseMsEL{s});\n\
+         \x20   float baseMsDielV{s} = \
+         baseMsDielFms{s} * (1.0 - baseMsEV{s});\n\
+         \x20   vec3 spec{s} = (baseSs{s} + \
+         baseMsFms{s} * (1.0 - baseMsEL{s}) * (1.0 \
+         - baseMsEV{s}) / (3.1415927 * max(1.0 - \
+         baseMsEavg{s}, 0.001))) * step(0.000001, \
+         ndl{s}) * step(0.000001, baseNdv{s});\n",
         s = suffix,
         albedo = albedo
     )
@@ -279,5 +441,105 @@ pub fn selftest() -> Result<usize, &'static str> {
     {
         return Err("base direct ggx");
     }
-    Ok(1)
+
+    // Multi-scatter fit audit: analytic E vs the
+    // VNDF A + B grid (offline mae 0.0079 / max
+    // 0.0395 over 81 points; a constant-E or
+    // point-F form reads mae > 0.1), Eavg fit vs
+    // cosine strata of the integrated E.
+    let mut mae = 0.0f32;
+    let mut max_e = 0.0f32;
+    let mut cnt = 0usize;
+    for r in [0.0f32, 0.07, 0.25, 0.55, 1.0] {
+        for mu in [0.02f32, 0.1, 0.2, 0.5, 1.0] {
+            let ab =
+                crate::brdflut::integrate_texel(mu, r);
+            let e = (ms_e_fit(mu, r) - ab[0] - ab[1])
+                .abs();
+            mae += e;
+            if e > max_e {
+                max_e = e;
+            }
+            cnt += 1;
+        }
+    }
+    mae /= cnt as f32;
+    if !(mae < 0.02 && max_e < 0.09) {
+        return Err("base ms E fit audit");
+    }
+    for r in [0.25f32, 0.55, 1.0] {
+        let mut acc = 0.0f32;
+        for i in 0..12 {
+            let m = (i as f32 + 0.5) / 12.0;
+            let ab =
+                crate::brdflut::integrate_texel(m, r);
+            acc += (ab[0] + ab[1]) * m;
+        }
+        if !near(ms_eavg_fit(r), acc / 6.0, 0.02) {
+            return Err("base ms Eavg fit audit");
+        }
+    }
+
+    // Ms lobe integral = ms_albedo at NoV (rough
+    // points, diffuse-shaped lobe the uniform L
+    // grid resolves), white furnace ss + ms ~= 1
+    // where ss alone is 0.31, dielectric share
+    // tiny, metal share large, reciprocity and
+    // back-facing exact 0, GLSL carries the lobe
+    // plus the dielectric albedo vars diffuse
+    // coupling consumes.
+    let ms_albedo_quad = |mu: f32,
+                          rough: f32,
+                          f0: [f32; 3]|
+     -> [f32; 3] {
+        let (nu, nphi) = (128usize, 128usize);
+        let mut acc = [0.0f32; 3];
+        for i in 0..nu {
+            let ndl = (i as f32 + 0.5) / nu as f32;
+            for _j in 0..nphi {
+                let f = base_ms_brdf(ndl, mu, rough, f0);
+                for k in 0..3 {
+                    acc[k] += f[k] * ndl;
+                }
+            }
+        }
+        let w = 6.2831855 / (nu * nphi) as f32;
+        [acc[0] * w, acc[1] * w, acc[2] * w]
+    };
+    let mut ms_ok = true;
+    for (mu, rough) in [(1.0f32, 1.0f32), (0.5, 0.7)] {
+        let want = ms_albedo(mu, rough, [0.9, 0.6, 0.3]);
+        let got = ms_albedo_quad(mu, rough, [0.9, 0.6, 0.3]);
+        for k in 0..3 {
+            if !near(got[k], want[k], 0.01) {
+                ms_ok = false;
+            }
+        }
+    }
+    let ss_white = {
+        let ab = crate::brdflut::integrate_texel(1.0, 1.0);
+        ab[0] + ab[1]
+    };
+    let furnace =
+        ss_white + ms_albedo(1.0, 1.0, [1.0; 3])[0];
+    if !ms_ok
+        || !(ss_white < 0.4 && furnace > 0.93
+            && furnace < 1.07)
+        || !(ms_albedo(1.0, 1.0, [0.04; 3])[0] > 0.0
+            && ms_albedo(1.0, 1.0, [0.04; 3])[0] < 0.01)
+        || !(ms_albedo(1.0, 1.0, [0.9; 3])[0] > 0.4)
+        || ms_e_fit(0.5, 0.0) != 1.0
+        || base_ms_brdf(0.2, 0.7, 0.8, [0.9; 3])
+            != base_ms_brdf(0.7, 0.2, 0.8, [0.9; 3])
+        || base_ms_brdf(0.0, 0.5, 1.0, [1.0; 3])
+            != [0.0; 3]
+        || base_ms_brdf(0.5, 0.0, 1.0, [1.0; 3])
+            != [0.0; 3]
+        || !glsl.contains("baseMsFms0")
+        || !glsl.contains("baseMsDielL0")
+        || !glsl.contains("pow(baseMsR0, 3.4187)")
+    {
+        return Err("base direct multi-scatter");
+    }
+    Ok(2)
 }
