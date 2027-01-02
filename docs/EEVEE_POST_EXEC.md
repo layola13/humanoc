@@ -1366,6 +1366,47 @@ renderer surface-motion pair feed（无生产
 （快门位本为全局，不做）、真 GPU 帧率未验。
 帧只进 build/，bob traced 唯一验收。
 
+## AO thickness near/far 距离插值真执行（线6）
+
+诊断：AOData 有 thickness_near/thickness_far 两端，
+本面此前只有单一 thickness（uniform），远处遮挡体
+与近处同厚，far 语义无出口（上节 AO 残余
+「thickness near/far 距离插值未做」）。落地
+`AoExecParams.thickness_far`（thickness 即 near 端）
++ `ao_thickness_at(near, far, dist, distance)`：
+有效厚度按样本世界距离 |d|/distance（搜索半径）
+钳制 [0,1] 线性插值 near->far，端点精确、超距钳
+far；near == far 与旧 uniform 形 bit-exact（默认
+0.5/0.5，welcome/chain 数字全不变）。GPU 同形：
+uniform c.xy=(near, far)，shader 内
+`thick = near + (far-near)*clamp(dist/distance)`；
+chain 参数 `ao_thickness_far`（默认 0.5）+ validate
+loud。Eevee GPL 一行不抄（自有插值语义）。
+
+实测（SwiftShader 软件 Vulkan，非真 GPU）：
+
+```
+ao-corner gpu-vs-cpu mae=0.001630 max=0.054688 mean gpu=0.9822 cpu=0.9824 (legacy near==far)
+ao-corner-interp gpu-vs-cpu mae=0.001965 max=0.062500 mean gpu=0.9844 cpu=0.9846 (near0.02->far0.25)
+CPU corner mean: interp(0.02->0.25)=0.977456, uniform-near=0.990735, uniform-far=0.970594
+welcome glow=0.015484 film mae=0.007291 ratio=1.0186 HDR glow=0.006749 intensity0 glow=0.000000 (unchanged, bloom nonzero gate kept)
+```
+
+注：corner 上 thickness>=0.5 已饱和（back 落切平面
+下，interp 0.02->2.0 与 uniform-far/corner 三臂
+mean 全 0.970048），故 interp 探针 far 取未饱和的
+0.25；interp 场 crease kink 单像素 max=0.0625 恰
+2/32 sector 量化，该场 max 界 0.07、legacy 场
+0.06 不变，MAE 为绑定判据。负向探针：thickness_far
+负值 loud（CPU validate + chain validate）；坏 ICD
+exit3 BLOCKED、报告 mtime 不变、无 CPU fallback。
+selftest 281->284（near/far oracle 端点/中点/钳制、
+interp 介于两 uniform 臂、far 负值 loud），GPU
+checks 233->237/237、draws 418->419、AO SPIR-V
+2689w。残余：hiz march、投影法线弧积分、fast-GI
+辐照度、sector 量化可见度误差 <=1/64、真 GPU
+帧率未验。帧只进 build/，bob traced 唯一验收。
+
 ## Blocked（未假装完成）
 
 - chain 集成 GPU pass（上游形态）全部：DOF tile/
@@ -1397,10 +1438,10 @@ renderer surface-motion pair feed（无生产
   anamorphic bloom 双轴已真执行，残余未接
   welcome 链（无 profile 声明）。
 - AO：32-sector cosine-weighted horizon bitmask +
-  thickness 区间遮挡 CPU+GPU 已真执行（a9c97e05）；
-  残余 hiz march、投影法线弧积分、fast-GI 辐照度、
-  thickness near/far 距离插值未做，sector 量化
-  可见度误差 ≤1/64。
+  thickness 区间遮挡 CPU+GPU 已真执行（a9c97e05），
+  thickness near/far 距离插值已真执行（上节）；
+  残余 hiz march、投影法线弧积分、fast-GI 辐照度，
+  sector 量化可见度误差 ≤1/64。
 - GBuffer 已接真 deferred raster（上节），残余：
   float GBuffer dump 未有（8bit 证据编码 depth
   步长 0.312m 台阶误遮挡）、renderer jittered
