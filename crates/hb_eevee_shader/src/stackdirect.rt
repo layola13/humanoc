@@ -1,0 +1,420 @@
+// Direct-light layer-stack coupling (eevee
+// branch, line 8/8; blocked #12).
+//
+// The env term already nests the lobes over the
+// base (crate::lobelut lobeNest: base env scaled
+// by (1 - w E) per lobe), but the direct terms
+// summed bare: diffuse + base specular + coat +
+// sheen + transmission, every lobe at full
+// strength over an unattenuated base. A white
+// diffuse under a full coat therefore returned
+// coat directional albedo E_coat(mu) PLUS the
+// full diffuse albedo 1 -- white furnace up to
+// 1.60 at grazing (coat r 0.1 / mu 0.1, E 0.60
+// by crate::lobelut quadrature), energy invented
+// exactly where the coat lobe is strongest. The
+// welcome body row really executes this stack
+// (coat 0.6 / roughness 0.1 over the base).
+//
+// Executed form is the registered layer order
+// coat > sheen > transmission > base (coat on
+// top, unattenuated; sheen under coat;
+// transmission under coat + sheen; base diffuse
+// and base specular under all three). Light
+// crossing a lobe interface keeps the share the
+// lobe did not scatter back, (1 - w E(mu)) per
+// crossing, in at NoL and out at NoV -- the same
+// in/out product crate::diffusedirect applies
+// under the base specular interface, and the
+// same (1 - w E) factor the env nesting uses,
+// so env and direct can never drift in caliber.
+// E is each lobe's directional albedo at the
+// crossing cosine: sheen env E and transmission
+// E fetched from lobeLut at NoL (NoV values are
+// the prelude's lobeSheenE / lobeTransE), coat E
+// analytic -- the coat interface is the same
+// GGX dielectric the split-sum LUT integrated,
+// so E_coat(mu, r) = 1 - T_total(mu, r) with
+// T_total the crate::diffusedirect fit
+// (E = F_schlick(mu) * h(mu, r) exactly as
+// fitted; selftest gates it against
+// coat_e_quadrature, mae / max as the diffuse
+// fit). Analytic coat keeps the coupling live
+// in coat-only variants with no lobeLut bound
+// (welcome body emission), where a LUT fetch
+// would not exist. Backlit transmission crosses
+// coat + sheen at |NoL| on the way in.
+// Zero weights are an exact no-op factor 1;
+// no-coat no-env variants emit nothing, so the
+// base variant bytes and pins are unchanged.
+//
+// Wiring: crate::emit (suffix "") and
+// crate::frame dual spots (suffix per light),
+// after the direct lobes and the channel
+// prelude; diffuse/spec scaled by stackBase,
+// sheenSpec by the coat factor, transSpec by
+// coat + sheen at |NoL|. Coat weight/roughness
+// from coatWeight/coatRoughness when the coat
+// closure is present, else lobeParams.z/w (the
+// env coat row), one row either way.
+//
+// Residuals stay loud (blocked #12): ambient /
+// env diffuse coupling, interreflection series
+// between stack layers (single-pass (1 - w E)
+// crossings only, no coat<->base bounce series),
+// sheen env kernel shape, transmission
+// thickness/multi-scatter, split-sum V = N,
+// planar pass, shadow atlas/tilemap/VSM, BSL
+// body 134/134 loud blocked, pc cyan missing
+// retained until eevee correct. bob traced sole
+// acceptance; frames build/ only; SwiftShader
+// software Vulkan.
+
+fn clamp01(x: f32) -> f32 {
+    if x < 0.0 {
+        0.0
+    } else if x > 1.0 {
+        1.0
+    } else {
+        x
+    }
+}
+
+// Coat directional albedo fit (module header):
+// E_coat = 1 - T_total, the crate::diffusedirect
+// transmitted-share fit read from the reflected
+// side. Head-on 0.04 at every roughness, smooth
+// grazing -> 1, rough grazing stays moderate
+// (masked share transmits).
+pub fn coat_e_fit(mu: f32, roughness: f32) -> f32 {
+    1.0 - crate::diffusedirect::diffuse_transmission(
+        mu, roughness,
+    )
+}
+
+// One lobe crossing pair: share of direct light
+// reaching (and leaving) the layer below a lobe
+// of weight w and directional albedos e_l / e_v
+// at the in / out cosines. w = 0 or e = 0 is
+// exactly 1.
+pub fn layer_atten(w: f32, e_l: f32, e_v: f32) -> f32 {
+    (1.0 - clamp01(w) * clamp01(e_l))
+        * (1.0 - clamp01(w) * clamp01(e_v))
+}
+
+// Coat crossing pair at cosines mu_l / mu_v
+// (analytic E, module header).
+pub fn coat_atten(
+    mu_l: f32,
+    mu_v: f32,
+    weight: f32,
+    roughness: f32,
+) -> f32 {
+    layer_atten(
+        weight,
+        coat_e_fit(mu_l, roughness),
+        coat_e_fit(mu_v, roughness),
+    )
+}
+
+// Base-layer stack factor: coat x sheen x
+// transmission crossing pairs. sheen_e /
+// trans_e are [E(NoL), E(NoV)] sampled albedos
+// (lobeLut B / A channels); pass weight 0 where
+// a lobe is absent.
+pub fn stack_base_factor(
+    mu_l: f32,
+    mu_v: f32,
+    coat_w: f32,
+    coat_r: f32,
+    sheen_w: f32,
+    sheen_e: [f32; 2],
+    trans_w: f32,
+    trans_e: [f32; 2],
+) -> f32 {
+    coat_atten(mu_l, mu_v, coat_w, coat_r)
+        * layer_atten(sheen_w, sheen_e[0], sheen_e[1])
+        * layer_atten(trans_w, trans_e[0], trans_e[1])
+}
+
+// GLSL stack coupling for one light, mirror of
+// the CPU factors: requires n, v, ndl{suffix},
+// diffuse{suffix} and spec{suffix} in scope;
+// coat adds coatWeight/coatRoughness, env adds
+// l{suffix}, lobeParams, transmissionParams,
+// lobeLut, lobeSheenE, lobeTransE and the
+// sheenSpec/transSpec{suffix} direct terms
+// (channel prelude already emitted). Neither
+// coat nor env emits the empty string, so the
+// base variant bytes are unchanged. Scales
+// diffuse/spec by stackBase{suffix}, sheenSpec
+// by the coat pair, transSpec by coat + sheen
+// at |NoL|; coatSpec (top layer) untouched.
+pub fn stack_direct_glsl(
+    suffix: &str,
+    coat: bool,
+    env: bool,
+) -> String {
+    if !coat && !env {
+        return String::new();
+    }
+    let (coat_w, coat_r) = if coat {
+        ("coatWeight", "coatRoughness")
+    } else {
+        ("lobeParams.z", "lobeParams.w")
+    };
+    // Analytic coat E = F_schlick(mu) * h(mu, r)
+    // at mu = ndl{s} (in) and stackMuV{s} (out).
+    let mut s = format!(
+        "    float stackMuV{s} = clamp(dot(n, v), \
+         0.0, 1.0);\n\
+         \x20   float stackCoatR{s} = clamp({cr}, \
+         0.0, 1.0);\n\
+         \x20   float stackCoatW{s} = clamp({cw}, \
+         0.0, 1.0);\n\
+         \x20   float stackOmL{s} = 1.0 - ndl{s};\n\
+         \x20   float stackOmV{s} = 1.0 - \
+         stackMuV{s};\n\
+         \x20   float stackCoatEL{s} = clamp((0.04 \
+         + 0.96 * pow(stackOmL{s}, 5.0)) * (1.0 + \
+         stackCoatR{s} * stackOmL{s}) * exp(-4.9 * \
+         pow(stackCoatR{s}, 1.25) * \
+         pow(stackOmL{s}, 2.5)), 0.0, 1.0);\n\
+         \x20   float stackCoatEV{s} = clamp((0.04 \
+         + 0.96 * pow(stackOmV{s}, 5.0)) * (1.0 + \
+         stackCoatR{s} * stackOmV{s}) * exp(-4.9 * \
+         pow(stackCoatR{s}, 1.25) * \
+         pow(stackOmV{s}, 2.5)), 0.0, 1.0);\n\
+         \x20   float stackCoat{s} = (1.0 - \
+         stackCoatW{s} * stackCoatEL{s}) * (1.0 - \
+         stackCoatW{s} * stackCoatEV{s});\n",
+        s = suffix,
+        cw = coat_w,
+        cr = coat_r
+    );
+    if env {
+        // Sheen / transmission E at NoL from
+        // lobeLut (same uv form as lobe_term_glsl;
+        // B = sheen env E, A = transmission E),
+        // NoV values from the prelude. Backlit
+        // sheen E at |NoL| for transSpec.
+        s.push_str(
+            format!(
+                "    vec2 stackUvS{s} = vec2((sqrt(\
+                 ndl{s}) * 16.0 + 0.5) / 17.0, \
+                 (sqrt(clamp(lobeParams.y, 0.0, 1.0)) \
+                 * 8.0 + 0.5) / 18.0);\n\
+                 \x20   vec2 stackUvT{s} = \
+                 vec2(stackUvS{s}.x, (sqrt(clamp(\
+                 transmissionParams.y, 0.0, 1.0)) * \
+                 8.0 + 0.5) / 18.0);\n\
+                 \x20   float stackSheenEL{s} = \
+                 texture(lobeLut, stackUvS{s}).b;\n\
+                 \x20   float stackTransEL{s} = \
+                 texture(lobeLut, stackUvT{s}).a;\n\
+                 \x20   float stackSheen{s} = (1.0 - \
+                 clamp(lobeParams.x, 0.0, 1.0) * \
+                 clamp(stackSheenEL{s}, 0.0, 1.0)) * \
+                 (1.0 - clamp(lobeParams.x, 0.0, 1.0) \
+                 * clamp(lobeSheenE, 0.0, 1.0));\n\
+                 \x20   float stackTrans{s} = (1.0 - \
+                 clamp(transmissionParams.x, 0.0, \
+                 1.0) * clamp(stackTransEL{s}, 0.0, \
+                 1.0)) * (1.0 - clamp(\
+                 transmissionParams.x, 0.0, 1.0) * \
+                 clamp(lobeTransE, 0.0, 1.0));\n\
+                 \x20   float stackMuAbs{s} = \
+                 clamp(abs(dot(n, l{s})), 0.0, 1.0);\n\
+                 \x20   float stackOmAbs{s} = 1.0 - \
+                 stackMuAbs{s};\n\
+                 \x20   float stackCoatEAbs{s} = \
+                 clamp((0.04 + 0.96 * \
+                 pow(stackOmAbs{s}, 5.0)) * (1.0 + \
+                 stackCoatR{s} * stackOmAbs{s}) * \
+                 exp(-4.9 * pow(stackCoatR{s}, 1.25) \
+                 * pow(stackOmAbs{s}, 2.5)), 0.0, \
+                 1.0);\n\
+                 \x20   vec2 stackUvAbs{s} = \
+                 vec2((sqrt(stackMuAbs{s}) * 16.0 + \
+                 0.5) / 17.0, stackUvS{s}.y);\n\
+                 \x20   float stackSheenEAbs{s} = \
+                 texture(lobeLut, stackUvAbs{s}).b;\n",
+                s = suffix
+            )
+            .as_str(),
+        );
+        s.push_str(
+            format!(
+                "    float stackBase{s} = \
+                 stackCoat{s} * stackSheen{s} * \
+                 stackTrans{s};\n\
+                 \x20   diffuse{s} = diffuse{s} * \
+                 stackBase{s};\n\
+                 \x20   spec{s} = spec{s} * \
+                 stackBase{s};\n\
+                 \x20   sheenSpec{s} = sheenSpec{s} * \
+                 stackCoat{s};\n\
+                 \x20   transSpec{s} = transSpec{s} * \
+                 (1.0 - stackCoatW{s} * \
+                 stackCoatEAbs{s}) * (1.0 - \
+                 stackCoatW{s} * stackCoatEV{s}) * \
+                 (1.0 - clamp(lobeParams.x, 0.0, 1.0) \
+                 * clamp(stackSheenEAbs{s}, 0.0, \
+                 1.0)) * (1.0 - clamp(lobeParams.x, \
+                 0.0, 1.0) * clamp(lobeSheenE, 0.0, \
+                 1.0));\n",
+                s = suffix
+            )
+            .as_str(),
+        );
+    } else {
+        s.push_str(
+            format!(
+                "    diffuse{s} = diffuse{s} * \
+                 stackCoat{s};\n\
+                 \x20   spec{s} = spec{s} * \
+                 stackCoat{s};\n",
+                s = suffix
+            )
+            .as_str(),
+        );
+    }
+    s
+}
+
+pub fn selftest() -> Result<usize, &'static str> {
+    // Coat E fit audit: analytic E_coat vs the
+    // lobe LUT quadrature oracle on the probe
+    // grid (same gates as the diffuse T fit; a
+    // point-F E = F_schlick(mu) would read mae
+    // ~0.19 at rough grazing, far outside).
+    let mut mae = 0.0f32;
+    let mut max_e = 0.0f32;
+    let mut cnt = 0usize;
+    for r in [0.0f32, 0.07, 0.25, 0.55, 1.0] {
+        for mu in [0.02f32, 0.1, 0.2, 0.5, 1.0] {
+            let e = (coat_e_fit(mu, r)
+                - crate::lobelut::coat_e_quadrature(
+                    mu, r,
+                ))
+            .abs();
+            mae += e;
+            if e > max_e {
+                max_e = e;
+            }
+            cnt += 1;
+        }
+    }
+    mae /= cnt as f32;
+    if !(mae < 0.02 && max_e < 0.09) {
+        return Err("coat E fit audit");
+    }
+
+    // White furnace, full coat over white diffuse
+    // (bare albedo 1 under the stack): reflected
+    // = E_coat(mu_i) + (1 - E_fit(mu_i)) *
+    // avg_o(1 - E_fit(mu_o)), cosine-weighted
+    // outgoing strata. The old bare sum read
+    // 1 + E_coat (1.60 at mu 0.1 / r 0.1).
+    let avg_keep = |r: f32| -> f32 {
+        let mut acc = 0.0f32;
+        for i in 0..64 {
+            let m = (i as f32 + 0.5) / 64.0;
+            acc += (1.0 - coat_e_fit(m, r)) * m;
+        }
+        acc / 32.0
+    };
+    let mut ok = true;
+    for (mu, r) in [
+        (1.0f32, 0.1f32),
+        (0.5, 0.1),
+        (0.1, 0.1),
+        (0.2, 0.25),
+        (0.2, 1.0),
+        (0.5, 1.0),
+    ] {
+        let e = crate::lobelut::coat_e_quadrature(
+            mu, r,
+        );
+        let total = e
+            + (1.0 - coat_e_fit(mu, r)) * avg_keep(r);
+        if !(total > 0.88 && total < 1.03) {
+            ok = false;
+        }
+    }
+    let graze_e =
+        crate::lobelut::coat_e_quadrature(0.1, 0.1);
+    if !ok || 1.0 + graze_e < 1.2 {
+        return Err("stack white furnace");
+    }
+
+    // Anchors + negative probes: zero weights
+    // exact 1, full sheen/transmission factors,
+    // reciprocity, monotone in coat weight,
+    // welcome body factor (coat 0.6 / r 0.1,
+    // head-on in/out) below 1 but not starved,
+    // empty GLSL without coat/env, needles in
+    // both GLSL forms.
+    let near = |a: f32, b: f32, tol: f32| {
+        (a - b).abs() <= tol
+    };
+    let body = stack_base_factor(
+        1.0,
+        1.0,
+        0.6,
+        0.1,
+        0.0,
+        [0.0; 2],
+        0.0,
+        [0.0; 2],
+    );
+    let swap_a = stack_base_factor(
+        0.2,
+        0.7,
+        0.6,
+        0.1,
+        0.5,
+        [0.8, 0.3],
+        0.4,
+        [0.9, 0.6],
+    );
+    let swap_b = stack_base_factor(
+        0.7,
+        0.2,
+        0.6,
+        0.1,
+        0.5,
+        [0.3, 0.8],
+        0.4,
+        [0.6, 0.9],
+    );
+    let glsl_env = stack_direct_glsl("0", true, true);
+    let glsl_coat = stack_direct_glsl("", true, false);
+    if stack_base_factor(
+        0.3,
+        0.4,
+        0.0,
+        0.1,
+        0.0,
+        [0.9; 2],
+        0.0,
+        [0.9; 2],
+    ) != 1.0
+        || !near(layer_atten(1.0, 0.85, 0.85), 0.0225, 1e-6)
+        || !near(body, 0.9526, 0.001)
+        || swap_a != swap_b
+        || !(coat_atten(0.5, 0.5, 1.0, 0.1)
+            < coat_atten(0.5, 0.5, 0.5, 0.1))
+        || !(coat_atten(0.5, 0.5, 0.5, 0.1) < 1.0)
+        || !stack_direct_glsl("", false, false).is_empty()
+        || !glsl_env.contains("stackBase0")
+        || !glsl_env.contains("texture(lobeLut, stackUvS0).b")
+        || !glsl_env.contains("sheenSpec0 = sheenSpec0 *")
+        || !glsl_env.contains("transSpec0 = transSpec0 *")
+        || !glsl_coat.contains("diffuse = diffuse * stackCoat;")
+        || glsl_coat.contains("lobeLut")
+    {
+        return Err("stack direct coupling");
+    }
+    Ok(1)
+}

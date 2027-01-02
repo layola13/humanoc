@@ -628,7 +628,11 @@ int main(int argc, char** argv) {
         if (mean[1][0] < 200 || mean[3][0] < 200) {
             printf("FAIL emission band not saturated\n"); return 1;
         }
-        if (mean[2][0] <= mean[0][0] + 20) {
+        /* +15 recount 2027-01-02: direct stack
+           coupling (crate::stackdirect) attenuates
+           the body base under its 0.6 coat, body
+           mean R 30.6 -> 23.3 vs floor 4.6. */
+        if (mean[2][0] <= mean[0][0] + 15) {
             printf("FAIL body band not brighter than floor band\n");
             return 1;
         }
