@@ -8,7 +8,7 @@ class Mat { constructor() { this.diffuse = new Color(); this.emissive = new Colo
 class Ent {
   constructor() { this.children = []; }
   addChild(c) { this.children.push(c); }
-  addComponent(type, opts) { this[type] = type === 'render' ? { material: opts?.material, meshInstances: [] }
+  addComponent(type, opts) { this[type] = type === 'render' ? { material: opts?.material, meshInstances: [{ setInstancing() {} }] }
     : type === 'light' ? { color: new Color() }
     : type === 'camera' ? { clearColor: new Color() } : {}; }
   setLocalPosition() {} setLocalEulerAngles() {} setLocalScale() {} rotate() {} lookAt() {}
@@ -29,7 +29,10 @@ const pc = {
   Geometry: class {}, Mesh: class { static fromGeometry() { return {}; } },
   MeshInstance: class { constructor() { this.material = new Mat(); } },
   Vec3: class { constructor(x, y, z) { this.x = x; this.y = y; this.z = z; } },
-  Mat4: class {},
+  Mat4: class { constructor() { this.data = new Float32Array(16); } setTRS() {} },
+  Quat: class { setFromEulerAngles() { return this; } },
+  VertexBuffer: class { constructor() {} },
+  VertexFormat: { getDefaultInstancingFormat: () => ({}) },
 };
 const arg = process.argv[2] || 'welcome';
 const logic = await import('../examples/' + (arg.includes('/') ? arg : 'demos/' + arg) + '/logic.mjs');

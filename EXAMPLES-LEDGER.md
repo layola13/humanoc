@@ -135,8 +135,8 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 - [todo] graphics/batching-dynamic
 - [todo] graphics/clipping-planes
 - [todo] graphics/dithered-transparency
-- [inflight] graphics/hierarchy
-- [inflight] graphics/instancing-basic
+- [done] graphics/hierarchy
+- [done] graphics/instancing-basic
 - [todo] graphics/instancing-custom
 - [todo] graphics/instancing-glb
 - [todo] graphics/instancing-gooch
@@ -145,8 +145,8 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 - [todo] graphics/mesh-generation
 - [todo] graphics/mesh-morph-many
 - [todo] graphics/mesh-morph
-- [inflight] graphics/model-asset
-- [inflight] graphics/model-textured-box
+- [done] graphics/model-asset
+- [done] graphics/model-textured-box
 - [todo] graphics/multi-view
 - [todo] graphics/outlines-colored
 - [todo] graphics/probe-volume
@@ -155,7 +155,7 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 - [todo] graphics/reflection-cubemap
 - [todo] graphics/reflection-planar-blurred
 - [todo] graphics/reflection-planar
-- [inflight] graphics/render-asset
+- [done] graphics/render-asset
 - [todo] graphics/shader-precompile
 - [todo] graphics/shapes
 - [todo] graphics/sky
