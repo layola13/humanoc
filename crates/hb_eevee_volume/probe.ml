@@ -690,18 +690,23 @@ let () =
        (value "welcome_sss_indirect_b")
        (value "welcome_sss_sss_rgb_plain_bleed_max_r"));
   (* Temporal history reprojection: linear sampler
-     oracle exact, disocclusion rejects, two-frame
+     oracle exact, basis rotation oracle (det/ortho/
+     roundtrip), disocclusion rejects, two-frame
      welcome blend live at opacity 1/2 with valid
-     history and measurable delta, meanT near twin. *)
+     history, disoccluded strip, measurable delta. *)
   check "temporal history reprojection"
     (value "temporal_linear_mae" < 1e-6
      && value "temporal_linear_max" < 1e-5
      && value "temporal_centre_max" < 1e-6
      && value "temporal_rejected" = 5.
+     && near (value "temporal_basis_det") 1. 1e-6
+     && value "temporal_basis_ortho" < 1e-6
+     && value "temporal_basis_roundtrip" < 1e-5
+     && value "temporal_basis_yaw" = 0.01
      && value "temporal_opacity" = 0.5
      && value "temporal_valid_froxels" > 0.
      && value "temporal_valid_froxels"
-        <= value "temporal_total_froxels"
+        < value "temporal_total_froxels"
      && value "temporal_max_source_delta" > 0.
      && value "temporal_delta_mean_g" <> 0.
      && abs_float

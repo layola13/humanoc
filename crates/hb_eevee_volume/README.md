@@ -143,23 +143,27 @@ frame bit-identical, cone variant body changed,
 registered car delta exactly 0, non-body 0,
 scatter/bloom feed untouched),
 `temporal` (history reprojection execution: previous
-blended source/extinction grid reprojected by camera
-translation into the current froxel lattice,
-trilinear-sampled, mixed at the decision-table opacity
-n/(n+1) capped by exponential_frame_count -- invalid
-history/render/panoramic/reset exactly 0 and the frame
-bit-identical, disoccluded froxels keep current exact,
-stored history is the blended grid; CPU scene loop +
-GPU stage between scatter and integrate, params
-2152..2156 opacity/shift; welcome_temporal two-frame
-variant nonzero, registered scenes opacity 0),
+blended source/extinction grid reprojected by previous
+basis rotation + shift, q = R p + shift, into the
+current froxel lattice, trilinear-sampled, mixed at
+the decision-table opacity n/(n+1) capped by
+exponential_frame_count -- invalid history/render/
+panoramic/reset exactly 0 and the frame bit-identical,
+disoccluded froxels keep current exact, stored history
+is the blended grid; basis must be a proper rotation,
+reflection/scale/shear loud, identity R is exactly the
+translation-only twin; CPU scene loop + GPU stage
+between scatter and integrate, params 2152..2165
+opacity/shift/basis; welcome_temporal two-frame
+variant nonzero with 0.01 rad yaw, registered scenes
+opacity 0 identity basis),
 and the GPU
 compute face: `gpu_plan` (own GLSL for occupancy /
 scatter / integrate / sss_resolve / resolve /
 sss_gather / bloom / temporal +
-stage and buffer plan, params 2156 floats with bloom
+stage and buffer plan, params 2165 floats with bloom
 chain at 118..125 + light-probe DC 127..352 + SH L1
-352..1027 + SH L2 1027..2152 + temporal 2152..2156),
+352..1027 + SH L2 1027..2152 + temporal 2152..2165),
 `gpu_spirv` (own SPIR-V 1.0 compute
 emitter; hb_pc_spirv's GLSL frontend loud-blocks
 compute/SSBO), `gpu_kernels` (four kernel bodies) +
@@ -240,10 +244,12 @@ DC/4+(A.n)/6+(n^T B n)/16 (ambient/4 twin, car exact
 rejection executes over the
 materialised analytic-geometry G-buffer; cross-line
 deferred/GLB G-buffer merge not wired -- body is still
-the analytic cube proxy; temporal reprojection is
-camera-translation only, no previous-basis rotation,
-and history is a CPU-uploaded grid not a persistent
-GPU texture), 3D-texture froxel
+the analytic cube proxy; temporal basis rotation now
+executes (previous_desc box is the mapped-corner AABB,
+floor/cube axis-aligned forms exact only for yaw /
+small angles, registered), but history is still a
+CPU-uploaded grid not a persistent GPU texture
+ping-pong), 3D-texture froxel
 layout and real-GPU frame rate are not wired/verified
 (analytic spot/occluder shadow, SSBO form, SwiftShader
 software Vulkan only).

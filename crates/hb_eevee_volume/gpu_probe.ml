@@ -664,12 +664,15 @@ let () =
        (cv "sss_frame_delta_max_b") (cv "sss_frame_delta_mean_r")
        (cv "sss_frame_gpu_body_changed_px"));
   (* Light-probe SH chain: welcome mode 3 with nonzero
-     L1+L2 payload in the 2156-float params (temporal
-     chain appended); car mode 0 zero L1+L2. *)
+     L1+L2 payload in the 2165-float params (temporal
+     opacity/shift/basis appended); car mode 0 zero. *)
   check "welcome full probe sh2 params chain"
     (fv "probe_mode" = 3. && fv "probe_sh_max_abs" > 0.
      && fv "probe_sh2_max_abs" > 0.
-     && fv "probe_param_floats" = 2156.)
+     && fv "probe_param_floats" = 2165.
+     && fv "temporal_opacity" = 0.
+     && fv "temporal_basis_sin" = 0.
+     && near (fv "temporal_basis_det") 1. 1e-6)
     (Printf.sprintf
        "mode %.0f sh_max_abs %.6f sh2_max_abs %.6f floats %.0f"
        (fv "probe_mode") (fv "probe_sh_max_abs")
@@ -677,8 +680,9 @@ let () =
   check "car full probe off zero sh payload"
     (cv "probe_mode" = 0. && cv "probe_sh_max_abs" = 0.
      && cv "probe_sh2_max_abs" = 0.
-     && cv "probe_param_floats" = 2156.
-     && cv "temporal_opacity" = 0.)
+     && cv "probe_param_floats" = 2165.
+     && cv "temporal_opacity" = 0.
+     && cv "temporal_basis_sin" = 0.)
     (Printf.sprintf
        "mode %.0f sh_max_abs %.6f sh2_max_abs %.6f floats %.0f"
        (cv "probe_mode") (cv "probe_sh_max_abs")
@@ -844,8 +848,9 @@ let () =
        (wv "cpu_sss_delta_r") (wv "cpu_sss_delta_b")
        (wv "sss_frame_delta_max_r")
        (wv "sss_frame_delta_max_diff_r"));
-  (* Temporal history variant preview: two-frame
-     reprojection blend live GPU=CPU at opacity 1/2
+  (* Temporal history variant preview: two-frame basis
+     reprojection blend live GPU=CPU at opacity 1/2,
+     yaw sin nonzero, disoccluded strip valid<total
      (registered scenes above opacity exactly 0). *)
   let t_ppm = "build/eevee-volume-welcome-temporal-gpu.ppm" in
   let t_report = "build/eevee-volume-welcome-temporal-gpu.txt" in
@@ -869,9 +874,11 @@ let () =
   let tv = value_in t_output in
   check "welcome_temporal preview history blend gpu=cpu"
     (tv "temporal_opacity" = 0.5
+     && tv "temporal_basis_sin" > 0.009
+     && near (tv "temporal_basis_det") 1. 1e-6
      && tv "cpu_temporal_valid_froxels" > 0.
      && tv "cpu_temporal_valid_froxels"
-        <= tv "cpu_temporal_total_froxels"
+        < tv "cpu_temporal_total_froxels"
      && tv "cpu_temporal_max_source_delta" > 0.
      && tv "cpu_temporal_delta_mean_g" <> 0.
      && tv "gpu_stage_temporal_groups" = 3600.

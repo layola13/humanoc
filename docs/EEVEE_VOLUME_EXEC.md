@@ -1680,3 +1680,87 @@ atlas analytic 代理非真 GLB 深度；SH L2 解析
 代理烘焙非真 GI；froxel XY tile 4；module
 execute GPU_BLOCKED、3D 纹理形态、真 GPU 帧率
 未验。temporal reprojection 一项残余本轮解除。
+
+## Temporal previous-basis rotation 执行（线5，本轮）
+
+攻登记残余「重投影只有相机平移、无上一帧基旋转」。
+基线（上节登记 + 本轮 CPU 复现注册帧）：selftest
+249、welcome full occupied 1,245,908 meanT cpu
+0.924557 glow 32.7850 bloom bright 43026、car
+occupied 987,892 meanT 0.547169 beam 7.0896 bloom
+1188；welcome_temporal 平移版 preview valid
+228,594/230,400 max source delta 0.23926878。
+
+**形态**：TemporalBlend 携带 previous basis 行主序
+旋转 R（R = R_prev^T R_cur）+ previous view 坐标
+shift，重投影 q = R p + shift（identity R 逐位退化
+旧平移式，translate_desc = previous_desc identity
+孪生断言相等）。validate_blend 大声校验 proper
+rotation：行单位正交 + det +1，反射/缩放/剪切/NaN
+全拒。previous_desc 同映射构造上一帧描述符：点
+q = R p + shift、光方向只旋 R、density box 取八角
+映射 AABB（保守扩张登记）、floor_y 取映射点 y
+（yaw 下地板平面不变恰精确，倾斜基为登记近似）、
+cube 轴对齐小角形登记。注册变体 welcome_temporal
+加 TEMPORAL_YAW = 0.01 rad（约 0.74 froxel 列位移，
+一侧开 disoccluded 条）。CPU scene 重投影 + GLSL +
+手发 SPIR-V（temporal stage 2795→2996w）四面同步，
+params 2152..2165 opacity/shift/basis（总
+2156→2165，注册帧默认 opacity/shift 恰 0 + identity
+basis，kernel 整段分支跳过、帧逐位不变）。防双计
+不变：history mix 替换非叠加，bloom 喂入仍
+integrated in-scatter 单独导出。Eevee GPL 一行不抄。
+
+验证（SwiftShader 软件 Vulkan，非真 GPU、不报
+帧率）：
+
+    ocaml -I tools crates/hb_eevee_volume/probe.ml
+    ocaml -I tools crates/hb_eevee_volume/gpu_probe.ml
+    build/eevee-volume-gpu-bin --scene welcome_temporal \
+      --frame full --out build/eevee-volume-welcome-temporal-full-gpu.ppm \
+      --report build/eevee-volume-welcome-temporal-full-gpu.txt
+
+- selftest 249→**250**（+1 basis rotation oracle：
+  det/正交/转置往返、直前方解析映射、yaw 列位移、
+  反射/缩放/剪切/NaN 大声；previous_desc 解析断言
+  并入原 translate 项）；probe **97 ok**、gpu_probe
+  **78 ok** 全绿。
+- oracle：basis det 1.00000000、正交误差
+  0.00000000、转置往返 max 0.00000048；线性
+  history 场 mae 0 / max 3e-8、中心恰精确、出格
+  5/5 拒绝（不变）；opacity 0 带真 history 帧
+  hdr/pixels 逐位相同（不变）。
+- welcome_temporal preview GPU=CPU：valid
+  227,617/230,400（98.8%，平移版 228,594，yaw
+  disoccluded 条如实）、max source delta
+  0.62884426（平移版 0.23926878，旋转重分布更
+  大）、delta mean G +2.98e-6、mean G gpu=cpu
+  0.231297、bloom 非零、sentinel 0。
+- welcome_temporal full 854×480 GPU=CPU 六位：
+  valid 1,622,966/1,643,520（98.7%）、occupied
+  1,245,908 双侧、mean RGB gpu=cpu
+  (0.247231,0.230770,0.203987)、shaft ratio
+  gpu=cpu 32.7831（无 history 孪生 32.7850）、
+  meanT gpu 0.924554/cpu 0.924555、delta mean G
+  +3.53e-6、bloom bright 43077/cover 38116 非零
+  （孪生 43026/38064，blend 微移登记）、basis
+  sin 0.00999983 det 1.00000000、sentinel 0。
+- 不回退：注册 welcome/car full occupied/meanT/
+  glow 32.7850/beam 7.0896/bloom 43026/1188 与
+  基线逐位一致，temporal opacity 恰 0、basis
+  identity（sin 恰 0、det 1）；unknown scene loud
+  exit 1（gpu_probe 内）；bad ICD → BLOCKED exit 3、
+  帧 mtime 不变、无 CPU 回退。证据 build/eevee-volume-
+  welcome-temporal-{gpu,full-gpu}.ppm + .txt，只在
+  build/，不进 preview/台账；bob traced 唯一验收。
+
+残余（大声登记，不假修）：history 仍是 CPU 上传
+网格、非 GPU 常驻纹理跨帧乒乓；previous_desc 的
+box AABB/floor/cube 轴对齐形只在 yaw/小角恰/
+近似，倾斜基真 OBB/地板平面描述符不带；切片内
+光源/阴影/探针变化仍中心点求值；penumbra cap 8
+截断（cap2 oracle mae 0.1206）；atlas analytic
+代理非真 GLB 深度；SH L2 解析代理烘焙非真 GI；
+froxel XY tile 4；module execute GPU_BLOCKED、
+3D 纹理形态、真 GPU 帧率未验。previous-basis
+rotation 一项残余本轮解除。
