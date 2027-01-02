@@ -1025,6 +1025,58 @@ BLOCKED exit 3 mtime held. Residual centre
 real GPU unverified; build/ only, bob traced
 sole acceptance.
 
+Planar projective footprint round (line 4):
+diagnosis first -- baseline exact selftest 159,
+reflect+bloom zone 41.58 vs bob traced 39.59,
+planar +17.83, bands x0-150 +12.86 / x150-300
++8.94 / centre x300-450 -14.13 / x450-600
+-2.00 / x600-854 +3.36 byte lum. The floor
+blur was distance-blind: lod from roughness +
+camera distance, aniso spacing from the GGX
+lobe at infinity, so the body mirror at floor
+contact blurred as much as the softbox streak
+metres past the reflector. Landed
+`src/planar_projective.rt` CPU + GLSL single
+source: planar capture alpha now stores inverse
+mirrored-camera distance (geometry 1/dist,
+background exactly 0 = infinity, RGB capture
+md5 unchanged), floor footprint factor
+f = 1 - d*invD (mirrored camera / reflector /
+reflected surface collinear on the centre ray;
+cone angular radius scales by f), lod shifts
+log2(f), tap spacing scales f, f=1 background
+is the old infinity form exactly. Eevee
+GPL/BSL nothing copied. Measured (SwiftShader
+software Vulkan, not real GPU, 854x480):
+projective A/B delta mean +0.000406 abs mean
+0.000627 px 14228 (gate floors ~55%), checks
+32 -> 33, reflect+bloom zone 41.58 -> 41.75
+vs bob 39.59 (+0.17 registered regression;
+sharpening raises streak peak more than
+centre), on 40.78 -> 40.91, planar-off 22.95 /
+both-off 21.79 / sharp / capture RGB /
+projective-off twin all md5 bit-identical to
+baseline (legacy form exact), planar contrib
++17.83 -> +17.96, env +5.17, interaction
++4.00, p999 gap +41.9, reflection plainly
+visible (reflect px orange 18363 -> 20416,
+teal 11716 -> 12016; planar-off none,
+side-by-side visual check), floor gradient
+blur 0.00003 -> 0.00005, core p999 0.520 ->
+0.560 (sharp 0.570); bands centre -14.13 ->
+-13.93 toward bob, x150-300 streak +5.21 ->
++5.73 composite away (panel surface f is
+also small; factor does not discriminate
+panel from body, registered), x0-150 +12.63
+unchanged. Selftest 159 -> 164. Negative
+probes: factor-form revert trips selftest,
+bad ICD BLOCKED exit 3 frame mtime unchanged.
+Residual: centre -13.93, left streak, zone
++2.16, depth-edge bleeding at silhouettes
+(bilinear inv-depth), surfel/sunlight blocked,
+real GPU unverified; frames build/ only, bob
+traced sole acceptance.
+
 ## Loud blocked / residuals
 
 - GPU execution still blocked:
