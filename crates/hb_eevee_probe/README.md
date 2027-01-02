@@ -991,6 +991,40 @@ Residual centre -14.13, left streak, mid halo,
 zone +2.00, surfel/sunlight blocked, real GPU
 unverified; build/ only, bob sole acceptance.
 
+GGX pdf-lod footprint round (line 4): diagnosis
+first -- registered "no pdf lod bias": at mip
+3/4 roughness one importance sample represents
+16-60x a 128^2 octahedral texel of solid angle
+(Omega_s = 1/(N pdf), pdf = D(h)/4) yet
+point-fetched mip 0, aliasing the panel edge
+into the rough mips. Landed ggx_convolve.rt
+CPU+GLSL single source (GPL/BSL nothing
+copied): per-sample 4-tap diagonal footprint,
+radius 0.5*2^lod-0.5 texels, lod =
+clamp(0.5 log2(Omega_s/Omega_p), 0, 4), manual
+mip footprint (source view is mip 0 only,
+target mips share the image); mip-1 lod exactly
+0, rough 0.35 lod ~0.97, 0.7 ~2.97. Selftest
+152 -> 154 (lod form + oracle: 64-sample
+footprint RMS vs 8192-sample reference beats
+64-sample point on a spike field). Measured:
+CPU sun rough0.35 2.501 -> 2.529, rough0.7
+0.764 -> 0.743; gpu_probe 7 green (SwiftShader
+software Vulkan, not real GPU), convolve mip4
+err mean 0.00103 (seam clamp-vs-fold taps,
+registered), reflect contrib 0.1159 held;
+welcome atlas peak mip0 2.649/mip1 1.779/mip4
+0.161 mean 0.0423/0.0421/0.0431. Welcome main
+frame segfaulted at the composite draw x3
+under 8-line memory pressure, same point on
+the pre-change baseline -- welcome checks/zone
+unverified this round, not faked. Negative
+probes: radius 0 trips selftest, bad ICD
+BLOCKED exit 3 mtime held. Residual centre
+-14.13, left streak, surfel/sunlight blocked,
+real GPU unverified; build/ only, bob traced
+sole acceptance.
+
 ## Loud blocked / residuals
 
 - GPU execution still blocked:

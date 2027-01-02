@@ -38,6 +38,28 @@
 // no upstream shader code copied (GPL reference
 // read-only, not consulted). Bob traced remains
 // the sole acceptance truth; frames build/ only.
+//
+// Pdf-lod footprint round (line 4): diagnosis
+// first -- every importance sample point-fetched
+// mip 0 (registered "no pdf lod bias"), but at
+// mip-3/4 roughness (0.525/0.7) one sample
+// represents Omega_s = 1/(N pdf) of solid angle
+// ~16-60x a 128^2 octahedral texel (Omega_p =
+// 4pi/extent^2), so the 64 point fetches alias
+// the panel edge into the rough mips (estimator
+// variance, not mean: the normalisation keeps
+// constant env exact either way). Each sample
+// now fetches a 4-tap footprint whose radius is
+// the pdf lod 0.5 log2(Omega_s/Omega_p) (manual
+// mip footprint: the GPU source view is mip 0
+// only and the target mips live in the same
+// image, so textureLod into a source chain
+// would feedback; taps are the same filter).
+// Lod 0 at mip-1 roughness (Omega_s < Omega_p)
+// keeps the sharp lobe exact. CPU + GLSL single
+// source; selftest oracle pins the footprint
+// form closer to an 8192-sample reference than
+// the point form on a spike field.
 
 use crate::sphere::{
     octahedral_decode, octahedral_encode, roughness_to_lod,
@@ -62,6 +84,68 @@ pub const GGX_CONVOLVE_SAMPLES: usize = 64;
 /// azimuth xi_x(i) = (i + 0.5) / N.
 pub const GGX_WEYL_STEP: f64 = 0.6180339887498949;
 
+/// Source atlas extent the GPU convolve draws
+/// read (exec/welcome/gpu faces all bake a
+/// 128^2 octahedral atlas); injected into the
+/// GLSL footprint radius. The CPU form takes
+/// the extent as a parameter.
+pub const GGX_SOURCE_EXTENT: usize = 128;
+
+/// Pdf-lod cap: the atlas chain depth. A sample
+/// representing more solid angle than the
+/// coarsest mip texel still fetches at most
+/// this footprint.
+pub const GGX_SOURCE_LOD_MAX: f64 = 4.0;
+
+/// Source footprint lod for one importance
+/// sample: 0.5 log2(Omega_s / Omega_p) with
+/// Omega_s = 1/(samples * pdf_wi),
+/// pdf_wi = D(h)/4 (V = N, so vdh = ndh and
+/// D(h) ndh / (4 vdh) collapses), Omega_p =
+/// 4pi/extent^2 (mean octahedral texel solid
+/// angle; per-texel variation registered).
+/// Clamped [0, GGX_SOURCE_LOD_MAX]; roughness
+/// 0 / bad input is lod 0 (delta lobe, point
+/// fetch exact).
+pub fn ggx_source_lod(
+    roughness: f64,
+    ndh: f64,
+    samples: usize,
+    extent: usize,
+) -> f64 {
+    if !roughness.is_finite()
+        || roughness <= 0.0
+        || roughness > 1.0
+        || !ndh.is_finite()
+        || ndh <= 0.0
+        || samples == 0
+        || extent < 2
+    {
+        return 0.0;
+    }
+    let alpha = roughness * roughness;
+    let denom = ndh * ndh * (alpha * alpha - 1.0) + 1.0;
+    let d = alpha * alpha / (PI * denom * denom);
+    let pdf = d * 0.25;
+    if pdf <= 0.0 {
+        return GGX_SOURCE_LOD_MAX;
+    }
+    let omega_s = 1.0 / (samples as f64 * pdf);
+    let omega_p =
+        4.0 * PI / (extent as f64 * extent as f64);
+    (0.5 * (omega_s / omega_p).log2())
+        .clamp(0.0, GGX_SOURCE_LOD_MAX)
+}
+
+/// Footprint tap radius in source texels for a
+/// lod: 0.5 * 2^lod - 0.5, so lod 0 is exactly
+/// the point fetch and lod k spans the mip-k
+/// texel footprint.
+pub fn ggx_footprint_radius_texels(lod: f64) -> f64 {
+    let l = lod.clamp(0.0, GGX_SOURCE_LOD_MAX);
+    (0.5 * (2.0f64).powf(l) - 0.5).max(0.0)
+}
+
 const PI: f64 = 3.141592653589793;
 
 /// Roughness a mip level is prefiltered at: the
@@ -81,12 +165,22 @@ pub fn mip_roughness(mip: usize) -> f64 {
 /// sample i of GGX_CONVOLVE_SAMPLES. Loud None
 /// out of range, never a wrapped duplicate.
 pub fn sample_variates(i: usize) -> Option<(f64, f64)> {
-    if i >= GGX_CONVOLVE_SAMPLES {
+    sample_variates_n(i, GGX_CONVOLVE_SAMPLES)
+}
+
+/// Variates for an arbitrary sample count (the
+/// selftest high-sample oracle); same sequence
+/// family, azimuth stratified over n.
+pub fn sample_variates_n(
+    i: usize,
+    samples: usize,
+) -> Option<(f64, f64)> {
+    if samples == 0 || i >= samples {
         return None;
     }
     let fi = i as f64 + 0.5;
     let y = fi * GGX_WEYL_STEP;
-    Some((fi / GGX_CONVOLVE_SAMPLES as f64, y - y.floor()))
+    Some((fi / samples as f64, y - y.floor()))
 }
 
 /// GGX half vector for variates (xi_x, xi_y) about
@@ -156,7 +250,20 @@ fn sample_source(
     dir: Vec3,
 ) -> Option<Vec3> {
     let uv = octahedral_encode(dir)?;
+    Some(sample_source_uv(source, extent, uv.x, uv.y))
+}
+
+/// Fold-aware bilinear fetch at raw octahedral
+/// uv (may sit outside [0,1] for footprint
+/// taps; texel indices fold through the seam).
+fn sample_source_uv(
+    source: &[Vec3],
+    extent: usize,
+    u: f64,
+    v: f64,
+) -> Vec3 {
     let e = extent as f64;
+    let uv = vec2(u, v);
     let fx = uv.x * e - 0.5;
     let fy = uv.y * e - 0.5;
     let ix = fx.floor() as i64;
@@ -194,7 +301,44 @@ fn sample_source(
     let bot = fetch(ix, iy + 1)
         .mul_scalar(1.0 - tx)
         .add(fetch(ix + 1, iy + 1).mul_scalar(tx));
-    Some(top.mul_scalar(1.0 - ty).add(bot.mul_scalar(ty)))
+    top.mul_scalar(1.0 - ty).add(bot.mul_scalar(ty))
+}
+
+/// One importance-sample source fetch with the
+/// pdf-lod footprint: 4 diagonal taps at
+/// +-radius texels in octahedral uv, averaged
+/// (manual mip footprint; radius 0 is exactly
+/// the point fetch). Constant source is exact
+/// at any radius.
+fn sample_source_footprint(
+    source: &[Vec3],
+    extent: usize,
+    dir: Vec3,
+    radius_texels: f64,
+) -> Option<Vec3> {
+    let uv = octahedral_encode(dir)?;
+    if radius_texels <= 0.01 {
+        return Some(sample_source_uv(
+            source, extent, uv.x, uv.y,
+        ));
+    }
+    let r = radius_texels / extent as f64;
+    let mut sum = Vec3::ZERO;
+    let mut sy = -1.0f64;
+    while sy <= 1.0 {
+        let mut sx = -1.0f64;
+        while sx <= 1.0 {
+            sum = sum.add(sample_source_uv(
+                source,
+                extent,
+                uv.x + sx * r,
+                uv.y + sy * r,
+            ));
+            sx += 2.0;
+        }
+        sy += 2.0;
+    }
+    Some(sum.mul_scalar(0.25))
 }
 
 /// Prefiltered radiance in direction dir at the
@@ -207,6 +351,29 @@ pub fn ggx_prefilter(
     extent: usize,
     dir: Vec3,
     roughness: f64,
+) -> Option<Vec3> {
+    ggx_prefilter_impl(
+        source,
+        extent,
+        dir,
+        roughness,
+        GGX_CONVOLVE_SAMPLES,
+        true,
+    )
+}
+
+/// Prefilter with explicit sample count and
+/// footprint on/off (selftest oracle: many
+/// samples point form is the reference the
+/// shipped 64-sample footprint form must beat
+/// the 64-sample point form against).
+fn ggx_prefilter_impl(
+    source: &[Vec3],
+    extent: usize,
+    dir: Vec3,
+    roughness: f64,
+    samples: usize,
+    footprint: bool,
 ) -> Option<Vec3> {
     if extent < 2
         || source.len() < extent * extent
@@ -223,8 +390,8 @@ pub fn ggx_prefilter(
     let mut acc = Vec3::ZERO;
     let mut weight = 0.0f64;
     let mut i = 0usize;
-    while i < GGX_CONVOLVE_SAMPLES {
-        let (xi_x, xi_y) = sample_variates(i)?;
+    while i < samples {
+        let (xi_x, xi_y) = sample_variates_n(i, samples)?;
         let h = ggx_half_vector(n, roughness, xi_x, xi_y)?;
         // w = reflect(-V, h) with V = N = R.
         let wi = h
@@ -233,7 +400,19 @@ pub fn ggx_prefilter(
             .normalize();
         let ndl = n.dot(wi);
         if ndl > 0.0 {
-            let l = sample_source(source, extent, wi)?;
+            let radius = if footprint {
+                ggx_footprint_radius_texels(ggx_source_lod(
+                    roughness,
+                    n.dot(h),
+                    samples,
+                    extent,
+                ))
+            } else {
+                0.0
+            };
+            let l = sample_source_footprint(
+                source, extent, wi, radius,
+            )?;
             acc = acc.add(l.mul_scalar(ndl));
             weight += ndl;
         }
@@ -363,8 +542,33 @@ pub fn ggx_convolve_glsl(mip: usize) -> String {
                      h * (2.0 * dot(n, h)) - n);\n\
                  float ndl = dot(n, wi);\n\
                  if (ndl > 0.0) {{\n\
-                     acc += textureLod(srcTex,\n\
-                         octaEncode(wi), 0.0).rgb * ndl;\n\
+                     float ndh = dot(n, h);\n\
+                     float denom = ndh * ndh\n\
+                         * (alpha * alpha - 1.0) + 1.0;\n\
+                     float pdf = alpha * alpha\n\
+                         / (3.14159265 * denom * denom)\n\
+                         * 0.25;\n\
+                     float omegaS = 1.0\n\
+                         / ({:.1} * max(pdf, 0.000001));\n\
+                     float lod = clamp(0.5 * log2(\n\
+                         omegaS / {:.8}), 0.0, {:.1});\n\
+                     float radius = max(0.5\n\
+                         * exp2(lod) - 0.5, 0.0)\n\
+                         / {:.1};\n\
+                     vec2 suv = octaEncode(wi);\n\
+                     vec3 src = (textureLod(srcTex,\n\
+                             suv + vec2(radius, radius),\n\
+                             0.0).rgb\n\
+                         + textureLod(srcTex,\n\
+                             suv + vec2(-radius, radius),\n\
+                             0.0).rgb\n\
+                         + textureLod(srcTex,\n\
+                             suv + vec2(radius, -radius),\n\
+                             0.0).rgb\n\
+                         + textureLod(srcTex,\n\
+                             suv + vec2(-radius, -radius),\n\
+                             0.0).rgb) * 0.25;\n\
+                     acc += src * ndl;\n\
                      weight += ndl;\n\
                  }}\n\
              }}\n\
@@ -373,7 +577,13 @@ pub fn ggx_convolve_glsl(mip: usize) -> String {
         mip_roughness(mip),
         GGX_CONVOLVE_SAMPLES,
         GGX_CONVOLVE_SAMPLES as f64,
-        GGX_WEYL_STEP
+        GGX_WEYL_STEP,
+        GGX_CONVOLVE_SAMPLES as f64,
+        4.0 * PI
+            / (GGX_SOURCE_EXTENT as f64
+                * GGX_SOURCE_EXTENT as f64),
+        GGX_SOURCE_LOD_MAX,
+        GGX_SOURCE_EXTENT as f64
     )
 }
 
@@ -619,6 +829,100 @@ pub fn selftest_ggx_convolve() -> Result<usize, &'static str> {
         && level_peak[1] > 0.02)
     {
         return Err("ggx convolve build peak fall");
+    }
+    n += 1;
+    // Pdf-lod footprint: lod 0 at mip-1 roughness
+    // on-axis (sample solid angle below a texel),
+    // ~1 at rough 0.35, ~3 at rough 0.7, monotone
+    // in roughness, larger in the lobe tail
+    // (ndh small, pdf small), capped; radius 0 at
+    // lod 0 exactly. Point-fetch reversion (lod
+    // always 0) trips the rough arms.
+    let lod1 = ggx_source_lod(0.175, 1.0, 64, 128);
+    let lod2 = ggx_source_lod(0.35, 1.0, 64, 128);
+    let lod4 = ggx_source_lod(0.7, 1.0, 64, 128);
+    if lod1 != 0.0
+        || !(lod2 > 0.7 && lod2 < 1.3)
+        || !(lod4 > 2.6 && lod4 < 3.4)
+        || ggx_source_lod(0.7, 0.3, 64, 128) <= lod4
+        || ggx_source_lod(0.0, 1.0, 64, 128) != 0.0
+        || ggx_source_lod(1.0, 0.01, 64, 128)
+            > GGX_SOURCE_LOD_MAX
+        || ggx_footprint_radius_texels(0.0) != 0.0
+        || ggx_footprint_radius_texels(3.0) != 3.5
+        || !ggx_convolve_glsl(4).contains("omegaS")
+    {
+        return Err("ggx convolve pdf lod footprint");
+    }
+    n += 1;
+    // Footprint oracle: spike field at extent
+    // 128, rough 0.7, directions around the
+    // spike: the shipped 64-sample footprint
+    // form must sit closer (RMS lum) to an
+    // 8192-sample point reference than the
+    // 64-sample point form -- the aliasing the
+    // footprint removes. Constant exactness
+    // above pins energy either way.
+    let big = 128usize;
+    let mut big_src = vec![vec3(0.02, 0.02, 0.02);
+        big * big];
+    y = 0;
+    while y < big {
+        let mut x = 0usize;
+        while x < big {
+            let uv = vec2(
+                (x as f64 + 0.5) / big as f64,
+                (y as f64 + 0.5) / big as f64,
+            );
+            let dir = match octahedral_decode(uv) {
+                Some(v) => v,
+                None => return Err("ggx convolve oracle"),
+            };
+            if dir.dot(spike_dir) > 0.995 {
+                big_src[y * big + x] =
+                    vec3(4.0, 3.6, 3.2);
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    let oracle_dirs = [
+        spike_dir,
+        vec3(0.45, 0.55, 0.7).normalize(),
+        vec3(0.05, 0.75, 0.65).normalize(),
+        vec3(0.25, 0.35, 0.9).normalize(),
+        vec3(-0.1, 0.55, 0.83).normalize(),
+    ];
+    let mut err_point = 0.0f64;
+    let mut err_foot = 0.0f64;
+    d = 0;
+    while d < oracle_dirs.len() {
+        let oracle = match ggx_prefilter_impl(
+            &big_src, big, oracle_dirs[d], 0.7, 8192,
+            false,
+        ) {
+            Some(c) => lum(c),
+            None => return Err("ggx convolve oracle ref"),
+        };
+        let point = match ggx_prefilter_impl(
+            &big_src, big, oracle_dirs[d], 0.7,
+            GGX_CONVOLVE_SAMPLES, false,
+        ) {
+            Some(c) => lum(c),
+            None => return Err("ggx convolve oracle point"),
+        };
+        let foot = match ggx_prefilter(
+            &big_src, big, oracle_dirs[d], 0.7,
+        ) {
+            Some(c) => lum(c),
+            None => return Err("ggx convolve oracle foot"),
+        };
+        err_point += (point - oracle) * (point - oracle);
+        err_foot += (foot - oracle) * (foot - oracle);
+        d += 1;
+    }
+    if !(err_foot < err_point) || err_point <= 0.0 {
+        return Err("ggx convolve footprint oracle");
     }
     n += 1;
     // Loud doors: bad roughness / direction /

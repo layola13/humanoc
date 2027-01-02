@@ -1288,3 +1288,56 @@ traced 唯一验收）。同树基线先精确复现 42.09。
   角部少遮、单 bounce 无二次反弹、真 GPU
   未验。帧只落 build/，bob traced 唯一验收。
   深夜本地 commit 不 push。
+
+## GGX prefilter pdf-lod footprint 真机制（线4，2027-01-02 本地实测）
+- 诊断：登记残余「GGX 预滤波源采样无 pdf lod bias」。
+  每重要性样本点采 mip0，但 mip3/4 粗糙度
+  （0.525/0.7）单样本代表立体角
+  Omega_s=1/(N·pdf)（pdf=D(h)/4，V=N）约为
+  128² 八面体 texel（Omega_p=4pi/128²）的
+  16–60 倍，64 个点采把 panel 边缘混叠进
+  粗 mip（估计方差问题；归一化使常数环境
+  两种形式都精确）。地板带基线（build 帧
+  分区）：x0-150 +12.85、x150-300 +8.94、
+  centre -14.13、x450-600 -2.00、x600-854
+  +3.37、zone +2.00 over bob traced，左
+  streak/centre 含 panel 场景版本 skew 登记，
+  本节不移 panel/camera、不削 reflect。
+- 落地 `ggx_convolve.rt`（CPU+GLSL 单源，
+  GPL/BSL 未抄）：每样本 4-tap 对角 footprint，
+  半径 = 0.5·2^lod-0.5 texel，
+  lod=clamp(0.5·log2(Omega_s/Omega_p),0,4)；
+  手工 mip footprint（GPU 源 view 只有 mip0、
+  目标 mip 同 image，textureLod 源链会
+  feedback）。mip1 粗糙度 lod 恰 0（锐瓣
+  精确），rough 0.35 lod~0.97、0.7 lod~2.97。
+  selftest 152->154（lod 形/半径/GLSL pin +
+  oracle：spike 场 extent128 rough0.7 五方向，
+  64 样本 footprint 形 RMS 误差 < 64 样本
+  point 形对 8192 样本 point 参考）。
+- 实测：CPU exec sun lum rough0.35
+  2.501->2.529、rough0.7 0.764->0.743；
+  gpu_probe 7 checks 全绿（SwiftShader 软件
+  Vulkan 非真 GPU）：convolve mip4 err mean
+  0.00017->0.00103/max 0.0032（footprint tap
+  跨八面体接缝更多，CPU fold vs GPU clamp
+  差放大，登记）、sun mip4 0.897、sample err
+  mean 0.00027、reflect contrib GPU/CPU
+  0.1159/0.1159 未削。welcome scene atlas
+  GGX peak mip0 2.649/mip1 1.779/mip4 0.161、
+  mean 0.0423/0.0421/0.0431，probe2 peak
+  mip4 0.195/mean 0.0515，planar capture
+  orange 22121/teal 12540。
+- 负向探针：footprint 半径清零自测挂
+  （ggx convolve pdf lod footprint，已还原）；
+  坏 ICD exit 3 loud BLOCKED、帧 mtime 不变。
+- Blocked/残余（如实登记）：welcome 主帧
+  本轮未出——SwiftShader 在 composite/main
+  draw（25762 words）segfault 三次，同树
+  基线（改动前）同点 segfault 一次，8 线
+  内存压（available ~0.5G），非本节引入；
+  welcome checks/zone/bloom 本轮未验，
+  不冒充。centre -14.13、左 streak
+  +12.85/+8.94、mid halo、surfel/sunlight
+  extraction blocked、真 GPU 未验。帧只落
+  build/，bob traced 唯一验收。
