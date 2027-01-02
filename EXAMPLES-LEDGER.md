@@ -9,12 +9,12 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 - [done] animation/blend-trees-1d
 - [todo] animation/blend-trees-2d-cartesian
 - [todo] animation/blend-trees-2d-directional
-- [todo] animation/component-properties
+- [done] animation/component-properties
 - [todo] animation/crowd
-- [todo] animation/events
-- [todo] animation/layer-masks
+- [done] animation/events
+- [done] animation/layer-masks
 - [todo] animation/locomotion
-- [todo] animation/tween
+- [done] animation/tween
 - [todo] animation/vat-characters
 
 ### camera (4)
@@ -121,20 +121,20 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 
 ### gizmos (8)
 - [done] gizmos/bounding-box
-- [todo] gizmos/camera
+- [done] gizmos/camera
 - [done] gizmos/icon
-- [todo] gizmos/light
+- [done] gizmos/light
 - [done] gizmos/shape
-- [todo] gizmos/transform-rotate
-- [todo] gizmos/transform-scale
+- [done] gizmos/transform-rotate
+- [done] gizmos/transform-scale
 - [done] gizmos/transform-translate
 
 ### graphics (35)
-- [todo] graphics/area-picker
+- [done] graphics/area-picker
 - [todo] graphics/asset-viewer
-- [todo] graphics/batching-dynamic
-- [todo] graphics/clipping-planes
-- [todo] graphics/dithered-transparency
+- [done] graphics/batching-dynamic
+- [done] graphics/clipping-planes
+- [done] graphics/dithered-transparency
 - [done] graphics/hierarchy
 - [done] graphics/instancing-basic
 - [todo] graphics/instancing-custom
@@ -384,11 +384,11 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 - [done] bevy/3d_viewport_to_world
 - [done] bevy/animated_material
 - [done] bevy/animated_mesh
-- [todo] bevy/animated_mesh_control
-- [todo] bevy/animated_mesh_events
+- [done] bevy/animated_mesh_control
+- [done] bevy/animated_mesh_events
 - [done] bevy/animated_transform
-- [todo] bevy/animation_events
-- [todo] bevy/animation_masks
+- [done] bevy/animation_events
+- [done] bevy/animation_masks
 - [done] bevy/anisotropy
 - [todo] bevy/anti_aliasing
 - [todo] bevy/app_custom_loop
