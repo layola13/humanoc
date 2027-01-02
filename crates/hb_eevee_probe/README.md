@@ -1195,6 +1195,73 @@ silhouettes, surfel/sunlight blocked, real
 GPU unverified; frames build/ only, bob
 traced sole acceptance.
 
+
+Capture-halo split round (line 4): diagnosis
+first -- baseline selftest 166, welcome 34,
+reflect+bloom zone 41.75 vs bob traced 39.59,
+bands y>=300 bloom vs bob x0-150 +12.9 /
+x150-300 +9.6 / centre x300-450 -13.9 /
+x450-600 -1.9 / x600-854 +3.4 byte lum; left
+both-off 15.70 on bob 16.33, planar alone
++3.4 there, env-in-capture interaction +8.6.
+The broad pow3 skybox lobe is fitted primary-
+ray halo (panel fog in-scatter), not scene
+radiance, and panel geometry is already in
+the planar capture at full emissive radiance:
+reflecting the broad halo at full
+env_intensity counted panel energy twice
+over the left floor. Offline floor-mirror
+simulation ranked forms: sharp IBL lobe in
+capture reads 3x broad on the left band
+(rejected); broad+glare both scaled by
+env_intensity in capture (base/front radiance
+field full, fitted halo env_intensity^2
+effective, no new constant) cuts left ~8
+byte. Landed skybox skybox_env_radiance_halo
+CPU + welcomeEnvSky haloScale GLSL single
+source; capture background/fog halo =
+env_intensity, legacy twin capture broad-full
+exact (halo-legacy zone 40.91 = baseline
+composite, planar-off 22.97 / env-off 35.74 /
+both-off 21.79 unchanged). WelcomeStats moved
+to welcome_chain, make_capture helper (1000-
+line rule). Eevee GPL/BSL nothing copied, no
+panel/camera move, reflect untrimmed.
+Measured (SwiftShader software Vulkan, not
+real GPU, 854x480): halo A/B delta mean
+-0.003148 abs 0.003148 px 183531 (pure
+darkening), zone reflect+bloom 41.75 ->
+39.42 vs bob 39.59 (-0.17), on 40.91 ->
+38.54, planar +17.94 -> +15.56, env +5.17 ->
++2.80, interaction +3.98 -> +1.61, halo
+-2.37 byte; bands left +12.9 -> +8.1,
+x150-300 +9.6 -> +7.2, centre -13.9 -> -14.7
+(registered worsening, body-mirror/panel
+skew), x450-600 -2.6, right +3.4 -> +0.6;
+p999 gap +41.9, reflection plainly visible
+(refl peak 0.578, planar-off bloom p999
+102.0 vs on 155.0, no reflection planar-off),
+bloom glow mean 0.02800 halo 53566 nonzero;
+env-coupled bloom floor glow fell to
+4.83e-6, gate floor re-sized to half of
+measured (same sizing rule, dead env still
+trips). Selftest 166 -> 167, welcome checks
+34 -> 35, gpu_probe 7 green. Baseline +
+two halo attempts segfaulted in SwiftShader
+at composite/variant draws under 8-line
+memory pressure (available <0.5G, same point
+pre-change), green on retry, registered.
+Negative probes: halo scale revert to 1.0
+trips selftest (skybox reflected split,
+exit 1, restored); bad ICD BLOCKED exit 3
+frame mtime unchanged. Residual: left +8.1
+(env geometry/base/front in capture +
+planar-alone +2.8), centre -14.7 panel scene
+skew, zone -0.17, mip-chain colour bleeding
+across silhouettes, envAtlas floor face flat
+diffuse in cubemap capture, surfel/sunlight
+blocked, real GPU unverified; frames build/
+only, bob traced sole acceptance.
 ## Loud blocked / residuals
 
 - GPU execution still blocked:
