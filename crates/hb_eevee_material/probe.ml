@@ -220,12 +220,13 @@ let () =
        (value "nest_env_white_both_head"));
   (* Stack diffuse coupling (coupling.rt true
      per-direction series): white both-layers
-     r0.35 coup 1.4796 (separable two-flux form
-     1.4444 under-read diffuse escape, product
-     form 1.4893 double-counted bounce); direct
+     r0.35 coup 1.4786 GL-6-u avg nodes (Jacobi-3
+     1.4796; separable two-flux form 1.4444
+     under-read diffuse escape, product form
+     1.4893 double-counted bounce); direct
      both-layers furnace mu0.1 near 1 *)
   check "stack diffuse coupling combined, furnace tight"
-    (near (value "stack_coup_white_both") 1.4796 0.002
+    (near (value "stack_coup_white_both") 1.4786 0.002
      && value "underside_both_r035_mu01" > 0.99
      && value "underside_both_r035_mu01" <= 1.01)
     (Printf.sprintf "stackCoup %.4f both01 %.4f"
