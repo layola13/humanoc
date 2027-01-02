@@ -1503,6 +1503,74 @@ vs CPU 2×8 + GPU 无 joint vis
 divergence；adapt specular 增益未
 保留；真 GPU 未验。
 
+## 24. LTC lobe-density gate 拒绝 + partial-cell fine strata（s39）
+
+基线复现 s38：CPU mean 0.2761 bright 0.1491
+dark 0.1657 bottom 0.1396/0.6479 tl 0.4761
+（bob traced 0.2761/0.1505/0.1698/0.1272/
+0.6060），selftest 55，conevis adapt diffuse
+RMS 0.0280（s38 weighted）specular wMAE
+0.0181 band 0.2092，bloom added 0.0187。
+
+**诊断**：s38 残余 specular band 的机制假设
+有二：(a) gate 按错误密度计价（GGX 权重
+已拒，cell 项实为 LTC edge integral，应按
+LTC lobe 密度计价）；(b) mean-gate strata
+分辨率不足。实现 (a) 真密度
+（`gated_ltc.rt` mode 4/5：w_s = cos_e/r² ·
+Σ coeff·|det Minv|·max(z′,0)/|Minv w|⁴，
+core+tail+dual-F0 混合系数与 ltc_terms
+所积分者逐项相同）与 (b) fine strata
+（mode 7/9/10/11/12/13：diffuse 加权 +
+specular mean gate 于 16/12/24/10/14/20
+strata，仅 partial cell）同审计裁决
+（336 例 vs 64×64 quadrature）：LTC 加权
+specular wMAE **0.0196** / band **0.2262**，
+16 strata 0.0196/0.2265——与 GGX 同拒。
+结论：密度加权本身在 floor roughness
+0.07 是 strata 噪声（被表示密度与 GGX
+同样尖），非密度错配。fine strata：
+diffuse RMS 16/12/24/10/14/20 =
+0.0272/**0.0129**/0.0271/0.0531/0.0129/
+0.0097（非单调，strata 与 occluder edge
+aliasing 登记，wMAE 全 0.0004），specular
+wMAE 全网格 ≥10 为 **0.0179**、band
+**0.2086**。出货 mode 9（12 strata，
+diffuse RMS 平台膝部最廉网格），
+`ltc_gate_fine` 2→3（4 = 16 strata 臂）。
+GPU 镜像（`gpu_welcome_shaders.rt`
+ltcRect）：diffuse gate 改 integrand 加权
+（CPU s38 形，8 v-strata），specular mean
+gate 2×2→4×4 strata；仍 1×2 cells、无
+joint vis，divergence 登记。GPL/BSL
+一行未抄，无曝光/gain 凑数。
+
+**实测**：factorial s39_base（gate_fine 2）
+精确复现 s38 帧统计，s39_fine12/fine16
+mean/bright/dark/bottom/bottom_dark/tl/
+bloom added/src_px 打印精度全守住
+（0.2761/0.1491/0.1657/0.1396/0.6479/
+0.4761/0.0187/25932，帧 build/ only，
+bob traced 唯一验收）。selftest 55
+（LTC mode4 cone-full 精确 whole-rect、
+mode>13 大声、weighted 与 mean gate
+在审计网格有别）。probe 55 ok + 1 FAIL：
+GPU 段 gpu_shadow 后 segfault exit 139，
+与 s36/s37/s38 基线同点（SwiftShader
+软件 Vulkan 非真 GPU，直跑重试同点），
+非本轮引入；GPU welcome 帧本轮未验，
+s39 GPU gate 改动未真执行验证，如实
+登记不冒充。bad-ICD BLOCKED exit 3、
+welcome 帧 mtime 不变、无 CPU 回退。
+
+残余：bottom-dark +4.19pp / bottom mean
++0.0124（planar/envAtlas 其他线 loud
+blocked）；dark −0.41pp；specular band
+0.2086/wMAE 0.0179（密度加权双拒，
+更细 strata 收益平台）；GPU grid 1×2
+vs CPU 2×8 + GPU 无 joint vis/refine；
+GPU segfault 点未解；真 GPU 未验。
+
 ## Blocked（如实登记，不假修）
 
 - GPU compute 四相 dispatch：见 §4（lowering + sys extern

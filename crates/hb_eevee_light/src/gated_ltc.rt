@@ -9,10 +9,13 @@
 // soft_shadow.rt. Own formulas, no GPL/BSL
 // code copied; bob traced sole acceptance.
 
-use crate::ltc::{RectLight, LTC_F0};
+use crate::ltc::{
+    ltc_f0_params, ltc_params, RectLight, LTC_F0,
+    LTC_TAIL_WIDEN,
+};
 use crate::soft_shadow::{emitter_sample, segment_blocked};
 use crate::welcome::{
-    dot, normalize, sub, SHADOW_NORMAL_OFFSET,
+    cross, dot, normalize, sub, SHADOW_NORMAL_OFFSET,
 };
 
 /// Cone-subdivided LTC terms (s35, bright_core
@@ -140,7 +143,60 @@ pub fn cone_vis_subdiv_terms(
 /// roughness 0.07 for gate strata,
 /// denominator noise) -- mode 1/3
 /// rejected registered, shipped form
-/// is mode 2 diffuse-only. Full/
+/// is mode 2 diffuse-only.
+/// LTC lobe-density specular weight
+/// (s39): the GGX weight failed as an
+/// estimator, not as an identity -- at
+/// floor roughness 0.07 the GGX peak is
+/// far narrower than the gate strata, so
+/// sum(g*w_s)/sum(w_s) is denominator
+/// noise, and it also prices the gate
+/// against a density the cell term does
+/// not integrate (cell specular is the
+/// LTC edge integral). Mode 4/5 weight
+/// the specular gate by the LTC lobe
+/// density itself, per emitter area:
+/// w_s = cos_e/r^2 * sum_lobes coeff *
+/// |det Minv| * max(z',0)/|Minv w|^4
+/// (w unit to sample in tangent frame,
+/// Minv w = (a x + b z, c y, d x + z);
+/// change of variables of the clamped-
+/// cosine edge integral, ltc.rt header
+/// distribution amp/pi cos' |det|/
+/// |Minv w|^3 per solid angle), summed
+/// over core+tail widened lobe and the
+/// dual-F0 lobe with the exact mixture
+/// coefficients ltc_terms integrates, so
+/// gate_s x cell term = gated integral
+/// of the represented density up to
+/// strata error. Mode 4 = diffuse +
+/// LTC specular, 5 = LTC specular only
+/// (attribution), 6/7/8 = mode 4 /
+/// diffuse-only / LTC-only with the
+/// weighted pass on a 16x16 strata grid
+/// (partial cells only) pricing strata
+/// resolution of the peaked density.
+/// Audit s39: LTC-weighted specular
+/// wMAE 0.0196 / band 0.2262, at 16
+/// strata 0.0196 / 0.2265 -- rejected
+/// like GGX; density weighting itself
+/// is strata noise at floor roughness
+/// (represented density is as peaked
+/// as GGX), not a density mismatch.
+/// The mechanism that works is finer
+/// mean-gate strata on partial cells:
+/// mode 7/9/10/11/12/13 = diffuse
+/// weighted + specular mean gate at
+/// 16/12/24/10/14/20 strata, diffuse
+/// RMS 0.0272/0.0129/0.0271/0.0531/
+/// 0.0129/0.0097 (non-monotone strata
+/// aliasing vs occluder edge, wMAE
+/// flat 0.0004), specular wMAE 0.0179
+/// and band 0.2086 at every grid >= 10
+/// (vs s38 0.0181 / 0.2092). Shipped
+/// mode 9 (12 strata, cheapest grid at
+/// the diffuse-RMS plateau knee).
+/// Full/
 /// empty cells keep gate 1/0 exactly
 /// (weighted average of a constant), zero
 /// weight sum falls back to the mean gate
@@ -159,7 +215,7 @@ pub fn gated_subdiv_terms(
         return Err("cone subdiv cone degenerate");
     }
     if gate_sub == 0 || gate_sub > 16
-        || refine_gate > 16 || weight_mode > 3 {
+        || refine_gate > 16 || weight_mode > 13 {
         return Err("cone subdiv gate grid range");
     }
     if cells_u == 0 || cells_v == 0
@@ -180,6 +236,37 @@ pub fn gated_subdiv_terms(
     let ndv = dot(normal, view).max(0.02);
     let kk = alpha * 0.5;
     let g_v = ndv / (ndv * (1.0 - kk) + kk);
+    // LTC lobe-density constants (s39).
+    let ndv_raw = dot(normal, view).max(-1.0).min(1.0);
+    let t1 = if ndv_raw > 0.999 {
+        let hint = if normal[2].abs() < 0.9 {
+            [0.0, 0.0, 1.0]
+        } else { [1.0, 0.0, 0.0] };
+        normalize(cross(normal, hint))
+    } else {
+        normalize(sub(view, [
+            normal[0] * ndv_raw,
+            normal[1] * ndv_raw,
+            normal[2] * ndv_raw,
+        ]))
+    };
+    let t2 = cross(normal, t1);
+    let lp = ltc_params(roughness, ndv_raw, knobs[1],
+        knobs[2], knobs[3], knobs[4], knobs[5]);
+    let fp = ltc_f0_params(roughness, ndv_raw, lp.d);
+    let tail_amp = knobs[0];
+    let widen = LTC_TAIL_WIDEN + 0.25 * knobs[6]
+        * ((roughness - 0.35) / 0.3).max(0.0).min(1.0);
+    let f_eff = LTC_F0 + (1.0 - LTC_F0) * lp.fres_ratio;
+    let dual_w = if knobs[6] != 0.0 {
+        0.15 * knobs[6]
+            * ((roughness - 0.35) / 0.3).max(0.0).min(1.0)
+    } else { 0.0 };
+    let coeff_main = (1.0 - dual_w) * lp.amp * f_eff
+        + dual_w * fp.amp * (1.0 - LTC_F0) * lp.fres_ratio;
+    let coeff_f = dual_w * fp.amp * LTC_F0;
+    let ltc_mode = weight_mode == 4 || weight_mode == 5
+        || weight_mode == 6 || weight_mode == 8;
     let mut gates = [0.0f64; 64];
     let mut gates_d = [0.0f64; 64];
     let mut gates_s = [0.0f64; 64];
@@ -215,6 +302,16 @@ pub fn gated_subdiv_terms(
             while pass < 2 {
                 let grid = if pass == 0 {
                     gate_sub
+                } else if weight_mode == 11 {
+                    10
+                } else if weight_mode == 9 || weight_mode == 12 {
+                    if weight_mode == 9 { 12 } else { 14 }
+                } else if weight_mode == 13 {
+                    20
+                } else if weight_mode == 10 {
+                    24
+                } else if weight_mode >= 6 {
+                    16
                 } else if refine_gate > gate_sub {
                     refine_gate
                 } else {
@@ -255,6 +352,49 @@ pub fn gated_subdiv_terms(
                                 let wd = ndl * dw;
                                 sum_wd += wd;
                                 sum_gwd += g * wd;
+                                if ltc_mode {
+                                    let wt = [dot(w, t1),
+                                        dot(w, t2),
+                                        dot(w, normal)];
+                                    let dens = |a: f64, b: f64,
+                                                c: f64, d: f64| {
+                                        let x = a * wt[0]
+                                            + b * wt[2];
+                                        let y = c * wt[1];
+                                        let z = d * wt[0]
+                                            + wt[2];
+                                        let det = c * (a - b * d);
+                                        if z <= 0.0 || det <= 0.0 {
+                                            0.0
+                                        } else {
+                                            let m2 = x * x
+                                                + y * y + z * z;
+                                            det * z / (m2 * m2)
+                                        }
+                                    };
+                                    let lobe_d = |a: f64, b: f64,
+                                                  c: f64, d: f64| {
+                                        if tail_amp != 0.0 {
+                                            (1.0 - tail_amp)
+                                                * dens(a, b, c, d)
+                                                + tail_amp * dens(
+                                                    a * widen,
+                                                    b * widen,
+                                                    c * widen, d)
+                                        } else {
+                                            dens(a, b, c, d)
+                                        }
+                                    };
+                                    let ws = dw * (coeff_main
+                                        * lobe_d(lp.a, lp.b,
+                                            lp.c, lp.d)
+                                        + coeff_f
+                                            * lobe_d(fp.a, fp.b,
+                                                fp.c, fp.d));
+                                    sum_ws += ws;
+                                    sum_gws += g * ws;
+                                } else if weight_mode != 2 && weight_mode != 7
+                                    && weight_mode < 9 {
                                 let half = normalize([
                                     w[0] + view[0],
                                     w[1] + view[1],
@@ -279,6 +419,7 @@ pub fn gated_subdiv_terms(
                                     * wd;
                                 sum_ws += ws;
                                 sum_gws += g * ws;
+                                }
                             }
                         }
                         sj += 1;
@@ -289,11 +430,13 @@ pub fn gated_subdiv_terms(
                 gate_d = gate;
                 gate_s = gate;
                 if weighted {
-                    if weight_mode != 3 && sum_wd > 0.0 {
+                    if weight_mode != 3 && weight_mode != 5
+                        && weight_mode != 8 && sum_wd > 0.0 {
                         gate_d = (sum_gwd / sum_wd)
                             .max(0.0).min(1.0);
                     }
-                    if weight_mode != 2 && sum_ws > 0.0 {
+                    if weight_mode != 2 && weight_mode != 7
+                        && weight_mode < 9 && sum_ws > 0.0 {
                         gate_s = (sum_gws / sum_ws)
                             .max(0.0).min(1.0);
                     }

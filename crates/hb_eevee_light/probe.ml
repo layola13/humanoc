@@ -610,14 +610,14 @@ let () =
          (gv "cpu_lightbuf_leaks") (gv "cpu_lightbuf_bytes")
          (gv "cpu_lightbuf_gbuffer_bytes")
          (gv "cpu_lightbuf_avg_candidates"));
-    check "cone x vis gate refine+weighted audit (s37/s38 diffuse-weighted ship, GGX-weighted rejected)"
+    check "cone x vis gate refine+weighted audit (s37-s39 fine strata ship, GGX+LTC density-weighted rejected)"
       (value "conevis_cases" = 336. && value "conevis_diff_rms_joint4" <= 0.10
        && value "conevis_diff_rms_joint4" < value "conevis_diff_rms_vis8"
        && value "conevis_diff_zero_cur" >= 1. && value "conevis_diff_zero_adapt_refine" = 0.
        && value "conevis_diff_wmae_adapt_refine" < value "conevis_diff_wmae_joint4"
        && value "conevis_diff_rms_adapt_refine" < value "conevis_diff_rms_adapt" && value "conevis_diff_rms_adapt_refine" <= 0.05
        && value "conevis_spec_wmae_adapt_refine" < value "conevis_spec_wmae_adapt" && value "conevis_spec_wmae_adapt16" > value "conevis_spec_wmae_adapt_refine"
-       && value "conevis_diff_rms_wdiff" < value "conevis_diff_rms_adapt_refine" && value "conevis_diff_rms_wdiff" <= 0.035 && value "conevis_diff_wmae_weighted" < value "conevis_diff_wmae_adapt_refine" && value "conevis_diff_zero_weighted" = 0. && value "conevis_spec_wmae_wdiff" <= value "conevis_spec_wmae_adapt_refine" && value "conevis_spec_wmae_wspec" > value "conevis_spec_wmae_adapt_refine")
+       && value "conevis_diff_rms_wdiff" < value "conevis_diff_rms_adapt_refine" && value "conevis_diff_rms_wdiff" <= 0.035 && value "conevis_diff_wmae_weighted" < value "conevis_diff_wmae_adapt_refine" && value "conevis_diff_zero_weighted" = 0. && value "conevis_spec_wmae_wdiff" <= value "conevis_spec_wmae_adapt_refine" && value "conevis_spec_wmae_wspec" > value "conevis_spec_wmae_adapt_refine" && value "conevis_spec_wmae_wltc" > value "conevis_spec_wmae_wdiff" && value "conevis_spec_band_wltc16" > value "conevis_spec_band_adapt_refine" && value "conevis_diff_rms_wdiff12" < value "conevis_diff_rms_wdiff" && value "conevis_diff_rms_wdiff12" <= 0.02 && value "conevis_spec_wmae_wdiff12" < value "conevis_spec_wmae_wdiff" && value "conevis_spec_band_wdiff12" < 0.2092)
       (Printf.sprintf "diff_rms adapt %.4f->refine %.4f->wdiff %.4f wmae %.4f->%.4f spec %.4f->%.4f wspec %.4f zero %.0f->%.0f"
          (value "conevis_diff_rms_adapt") (value "conevis_diff_rms_adapt_refine") (value "conevis_diff_rms_wdiff") (value "conevis_diff_wmae_adapt_refine") (value "conevis_diff_wmae_weighted")
          (value "conevis_spec_wmae_adapt") (value "conevis_spec_wmae_wdiff") (value "conevis_spec_wmae_wspec")
