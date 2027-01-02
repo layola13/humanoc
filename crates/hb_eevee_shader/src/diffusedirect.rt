@@ -64,17 +64,56 @@
 // substrate-facing interface); metal diffuse
 // is exactly 0 either way.
 //
+// Ambient diffuse coupling (this round): the
+// flat ambient was ambientColor * albedo bare --
+// no interface crossing at all, so a white
+// dielectric under uniform ambient returned
+// diffuse 1.0 PLUS the env specular albedo
+// (furnace 1.04 head-on, 1.29 at mu 0.1 / r 0.25
+// with E ~ 0.29, 1.56 at mu 0.1 / r 0.07),
+// energy invented exactly at grazing where the
+// interface reflects most. Uniform ambient
+// radiance crosses the same interface the direct
+// term crosses: in over the hemisphere
+// (cosine-weighted average of T'), out at NoV,
+// same interreflection series -- executed
+// ambientDiffuse = albedo (1 - metallic)
+// avgT'(r) T'(NoV) / (1 - rho sr), so white
+// ambient diffuse + env E_total + E_ms closes
+// ~1 (0.960 + 0.040 head-on, 0.617 + ~0.38 at
+// mu 0.1 / r 0.25 by the fits, selftest gated
+// against the exact T oracle). avgT'(r) is an
+// own cubic fit to the cosine-weighted strata
+// average of T' (mae 0.0005, max 0.0013 over
+// r 0..1; exact 0.914286 = 1 - Favg at r 0,
+// 0.9551 at r 1 -- rough masked share mostly
+// transmits). Metal ambient diffuse is exactly
+// 0 (was albedo * ambientColor at metallic 1).
+// GLSL reuses diffTV/diffSr/diffRho/diffR from
+// the direct emission (suffix "" in crate::emit,
+// spot 0 in crate::frame), so no second E/T fit
+// is emitted.
+//
 // Wiring: crate::emit (suffix "") and
 // crate::frame dual spots (suffix per light),
 // vec3 diffuse{suffix}, ndl- and shadow/atten-
 // scaled by the caller's direct sum exactly as
-// the bare term was. Pi stays folded into light
+// the bare term was; ambientColor *
+// ambientDiffuse replaces ambientColor * albedo
+// at both call sites. Pi stays folded into light
 // intensity as before (diffuse is albedo-shaped,
 // not albedo / pi).
 //
-// Residuals stay loud (blocked #12): ambient /
-// env diffuse coupling (ambientColor * albedo
-// still bare, env term specular only), diffuse
+// Residuals stay loud (blocked #12): ambient
+// stack crossings (coat/sheen/transmission
+// (1 - w E) pairs do not yet scale
+// ambientDiffuse; welcome body coat 0.6 / r 0.1
+// ambient over by ~7% head-on, ~37% at mu 0.1),
+// directional env diffuse (envAtlas irradiance,
+// env term specular only; flat ambient is the
+// diffuse env proxy), capture CPU ambient in
+// crate::envbake/planarpass still bare x4
+// calibrated, diffuse
 // roughness lobe (needs its own parameter, not
 // specular roughness), coat direct
 // multi-scatter, specular IOR level /
@@ -213,6 +252,77 @@ pub fn diffuse_direct_glsl(
     )
 }
 
+// Cosine-weighted hemisphere average of the
+// ms-paid crossing share T'(mu, r) (module
+// header fit): 0.914286 at r 0 (1 - Favg exact),
+// ~0.955 at r 1. Ambient light crosses in over
+// the whole hemisphere, not at one NoL.
+pub fn diffuse_avg_transmission_ms(
+    roughness: f32,
+) -> f32 {
+    let r = clamp01(roughness);
+    clamp01(
+        0.914286
+            + r * (0.041735
+                + r * (0.028185 - 0.029869 * r)),
+    )
+}
+
+// Ambient diffuse vec3 (module header): albedo *
+// (1 - metallic) * avgT'(r) * T'(NoV) /
+// (1 - rho sr), the uniform-radiance form of
+// diffuse_direct. Back-facing view and metal
+// are exactly 0; white head-on ~0.96, never the
+// bare 1.0 the env specular then overfilled.
+pub fn diffuse_ambient(
+    no_v: f32,
+    roughness: f32,
+    metallic: f32,
+    albedo: [f32; 3],
+) -> [f32; 3] {
+    if no_v <= 0.0 {
+        return [0.0; 3];
+    }
+    let m = clamp01(metallic);
+    let att = diffuse_avg_transmission_ms(roughness)
+        * diffuse_transmission_ms(no_v, roughness);
+    let sr = diffuse_sr(roughness);
+    let mut out = [0.0f32; 3];
+    for k in 0..3 {
+        let rho = clamp01(albedo[k]) * (1.0 - m);
+        out[k] = albedo[k] * (1.0 - m) * att
+            / (1.0 - rho * sr).max(0.9);
+    }
+    out
+}
+
+// GLSL ambient diffuse, mirror of
+// diffuse_ambient: requires diffR/diffMuV/
+// diffTV/diffSr/diffRho{suffix} from
+// diffuse_direct_glsl at the same suffix
+// (emitted first at both call sites) and the
+// metallic uniform; emits vec3
+// ambientDiffuse{suffix}, ambientColor-scaled
+// by the caller.
+pub fn diffuse_ambient_glsl(
+    suffix: &str,
+    albedo: &str,
+) -> String {
+    format!(
+        "    float ambAvgT{s} = clamp(0.914286 + \
+         diffR{s} * (0.041735 + diffR{s} * \
+         (0.028185 - 0.029869 * diffR{s})), 0.0, \
+         1.0);\n\
+         \x20   vec3 ambientDiffuse{s} = {albedo} * \
+         (1.0 - clamp(metallic, 0.0, 1.0)) * \
+         ambAvgT{s} * diffTV{s} / max(vec3(1.0) - \
+         diffRho{s} * diffSr{s}, vec3(0.9)) * \
+         step(0.000001, diffMuV{s});\n",
+        s = suffix,
+        albedo = albedo
+    )
+}
+
 // Exact T_total from the LUT estimator (selftest
 // oracle): A/B at (mu, r), sr from the row
 // hemisphere averages by mu strata.
@@ -341,5 +451,70 @@ pub fn selftest() -> Result<usize, &'static str> {
     {
         return Err("diffuse direct coupling");
     }
-    Ok(1)
+
+    // Ambient coupling: avgT' cubic vs the strata
+    // average of T' (fit mae 0.0005 / max 0.0013
+    // offline), white ambient furnace closes with
+    // the exact env albedo (bare ambient read
+    // 1 + E_total), anchors at head-on / grazing,
+    // metal and back-facing exactly 0, GLSL
+    // reuses the direct emission's diffTV/diffSr.
+    let mut amb_ok = true;
+    for r in [0.0f32, 0.07, 0.25, 0.55, 1.0] {
+        if !near(
+            diffuse_avg_transmission_ms(r),
+            avg_t(r),
+            0.003,
+        ) {
+            amb_ok = false;
+        }
+    }
+    for (mu, r) in [
+        (1.0f32, 0.0f32),
+        (1.0, 0.25),
+        (0.5, 0.25),
+        (0.1, 0.25),
+        (0.1, 0.07),
+        (0.2, 1.0),
+    ] {
+        let e_total = 1.0 - exact_transmission(mu, r);
+        let e_ms = crate::basedirect::ms_albedo(
+            mu,
+            r,
+            [0.04; 3],
+        )[0];
+        let amb = diffuse_ambient(mu, r, 0.0, [1.0; 3])[0];
+        let total = amb + e_total + e_ms;
+        if !(total > 0.94 && total < 1.06)
+            || amb >= 0.99
+        {
+            amb_ok = false;
+        }
+    }
+    let amb_glsl = diffuse_ambient_glsl("0", "albedo");
+    if !amb_ok
+        || !near(
+            diffuse_ambient(1.0, 0.0, 0.0, [1.0; 3])[0],
+            0.9602,
+            0.002,
+        )
+        || !near(
+            diffuse_ambient(0.1, 0.07, 0.0, [1.0; 3])[0],
+            0.4357,
+            0.01,
+        )
+        || !(diffuse_ambient(0.1, 0.25, 0.0, [1.0; 3])[0]
+            < diffuse_ambient(1.0, 0.25, 0.0, [1.0; 3])[0]
+                - 0.3)
+        || diffuse_ambient(0.5, 0.25, 1.0, [1.0; 3])
+            != [0.0; 3]
+        || diffuse_ambient(0.0, 0.25, 0.0, [1.0; 3])
+            != [0.0; 3]
+        || !amb_glsl.contains("vec3 ambientDiffuse0")
+        || !amb_glsl.contains("ambAvgT0 * diffTV0")
+        || !amb_glsl.contains("diffRho0 * diffSr0")
+    {
+        return Err("diffuse ambient coupling");
+    }
+    Ok(2)
 }

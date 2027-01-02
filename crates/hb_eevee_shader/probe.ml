@@ -762,21 +762,29 @@ int main(int argc, char** argv) {
                    i, cnames[i], cmean[i][0], cmean[i][1],
                    cmean[i][2], clum[i]);
         }
-        /* Shadow centre vs edge (band 3, middle rows). */
-        double centre = 0, edge = 0; int cn = 0, en = 0;
+        /* Shadow centre vs edge (band 3, middle rows),
+           plus the same centre window in the none band
+           (band 0): identical view/ambient, so the
+           centre difference isolates the shadow. */
+        double centre = 0, edge = 0, none_centre = 0;
+        int cn = 0, en = 0;
         for (uint32_t y = 3 * BAND + 32; y < 3 * BAND + 64; y++) {
             for (uint32_t x = 342; x < 512; x++) {
                 unsigned char* p = px + ((size_t)y * W + x) * 4;
                 centre += (p[0] + p[1] + p[2]) / 3.0; cn++;
+                unsigned char* q =
+                    px + ((size_t)(y - 3 * BAND) * W + x) * 4;
+                none_centre += (q[0] + q[1] + q[2]) / 3.0;
             }
             for (uint32_t x = 0; x < 128; x++) {
                 unsigned char* p = px + ((size_t)y * W + x) * 4;
                 edge += (p[0] + p[1] + p[2]) / 3.0; en++;
             }
         }
-        centre /= cn; edge /= en;
-        printf("channel shadow centre lum %.1f edge lum %.1f\n",
-               centre, edge);
+        centre /= cn; edge /= en; none_centre /= cn;
+        printf("channel shadow centre lum %.1f edge lum %.1f "
+               "none centre lum %.1f\n",
+               centre, edge, none_centre);
         printf("channel deltas vs none: env %+.1f planar %+.1f "
                "shadow %+.1f all %+.1f\n", clum[1] - clum[0],
                clum[2] - clum[0], clum[3] - clum[0],
@@ -785,15 +793,15 @@ int main(int argc, char** argv) {
             printf("FAIL env band not brighter\n"); return 1; }
         if (!(clum[2] > clum[0] + 1.0)) {
             printf("FAIL planar band not brighter\n"); return 1; }
-        /* Shadow contrast gate, recalibrated 2027-01-02:
-           direct diffuse T_total coupling
-           (diffusedirect) attenuates this synthetic
-           band's grazing-view diffuse (mu_v ~ 0) from
-           lum 18.2 to 5.7, scaling absolute shadow
-           contrast with it (centre 4.3/edge 18.5 ->
-           3.3/3.7, shadow delta -1.3 -> -0.6); centre
-           must still read darker than edge. */
-        if (!(clum[3] < clum[0] - 0.3 && centre < edge - 0.2)) {
+        /* Shadow gate recalibrated 2027-01-02: direct
+           then ambient diffuse coupling attenuate the
+           grazing edge more than the centre (centre/
+           edge 4.3/18.5 -> 3.3/3.7 -> 2.5/1.7), so
+           centre-vs-edge no longer isolates shadow;
+           gate centre vs none band (same view/ambient,
+           shadow delta unchanged -0.6 band mean). */
+        if (!(clum[3] < clum[0] - 0.3
+              && centre < none_centre - 0.2)) {
             printf("FAIL shadow band not darker centre\n"); return 1; }
         /* Overshoot gates (pre deltas +7.2/+19.0/+25.0):
            planar <2x env, all partitions not sums. */
@@ -909,48 +917,29 @@ int main(int argc, char** argv) {
 |}
 
 let variants = [
-  "eevee-shader-gpu-forward-mesh.vert.spv";
-  "eevee-shader-gpu-forward-mesh-base.frag.spv";
-  "eevee-shader-gpu-forward-mesh-emission-transparent.frag.spv";
-  "eevee-shader-gpu-forward-world.frag.spv";
-  "eevee-shader-gpu-welcome-unlit.frag.spv";
-  "eevee-shader-gpu-welcome-body-coat-vcolor.frag.spv";
-  "eevee-shader-gpu-welcome-logo-emission.frag.spv";
-  "eevee-shader-gpu-welcome-world-background.frag.spv";
+  "eevee-shader-gpu-forward-mesh.vert.spv"; "eevee-shader-gpu-forward-mesh-base.frag.spv";
+  "eevee-shader-gpu-forward-mesh-emission-transparent.frag.spv"; "eevee-shader-gpu-forward-world.frag.spv";
+  "eevee-shader-gpu-welcome-unlit.frag.spv"; "eevee-shader-gpu-welcome-body-coat-vcolor.frag.spv";
+  "eevee-shader-gpu-welcome-logo-emission.frag.spv"; "eevee-shader-gpu-welcome-world-background.frag.spv";
   (* Welcome frame segment: frame vertex + 5 variant
      fragments (representative rows), then their packed
      uniform payloads, then the frame PPM (build/ only). *)
-  "eevee-shader-gpu-frame.vert.spv";
-  "eevee-shader-gpu-frame-lit.frag.spv";
-  "eevee-shader-gpu-frame-unlit.frag.spv";
-  "eevee-shader-gpu-frame-body-coat-vcolor.frag.spv";
-  "eevee-shader-gpu-frame-logo-emission.frag.spv";
-  "eevee-shader-gpu-frame-world-background.frag.spv";
-  "eevee-shader-gpu-frame-lit.uniform.bin";
-  "eevee-shader-gpu-frame-unlit.uniform.bin";
-  "eevee-shader-gpu-frame-body-coat-vcolor.uniform.bin";
-  "eevee-shader-gpu-frame-logo-emission.uniform.bin";
-  "eevee-shader-gpu-frame-world-background.uniform.bin";
-  "eevee-shader-gpu-frame.ppm";
+  "eevee-shader-gpu-frame.vert.spv"; "eevee-shader-gpu-frame-lit.frag.spv";
+  "eevee-shader-gpu-frame-unlit.frag.spv"; "eevee-shader-gpu-frame-body-coat-vcolor.frag.spv";
+  "eevee-shader-gpu-frame-logo-emission.frag.spv"; "eevee-shader-gpu-frame-world-background.frag.spv";
+  "eevee-shader-gpu-frame-lit.uniform.bin"; "eevee-shader-gpu-frame-unlit.uniform.bin";
+  "eevee-shader-gpu-frame-body-coat-vcolor.uniform.bin"; "eevee-shader-gpu-frame-logo-emission.uniform.bin";
+  "eevee-shader-gpu-frame-world-background.uniform.bin"; "eevee-shader-gpu-frame.ppm";
   (* Channel bands + baked/generated textures + bloom. *)
-  "eevee-shader-gpu-channel-none.frag.spv";
-  "eevee-shader-gpu-channel-env.frag.spv";
-  "eevee-shader-gpu-channel-planar.frag.spv";
-  "eevee-shader-gpu-channel-shadow.frag.spv";
-  "eevee-shader-gpu-channel-all.frag.spv";
-  "eevee-shader-gpu-channel-none.uniform.bin";
-  "eevee-shader-gpu-channel-env.uniform.bin";
-  "eevee-shader-gpu-channel-planar.uniform.bin";
-  "eevee-shader-gpu-channel-shadow.uniform.bin";
-  "eevee-shader-gpu-channel-all.uniform.bin";
-  "eevee-shader-gpu-env-atlas.rgba16f.bin";
-  "eevee-shader-gpu-planar.rgba16f.bin";
-  "eevee-shader-gpu-shadow-depth.f32.bin";
-  "eevee-shader-gpu-brdf-lut.rgba16f.bin";
-  "eevee-shader-gpu-channel.ppm";
-  "eevee-shader-gpu-bloom-extract.frag.spv";
-  "eevee-shader-gpu-bloom-extract.uniform.bin";
-  "eevee-shader-gpu-bloom.ppm";
+  "eevee-shader-gpu-channel-none.frag.spv"; "eevee-shader-gpu-channel-env.frag.spv";
+  "eevee-shader-gpu-channel-planar.frag.spv"; "eevee-shader-gpu-channel-shadow.frag.spv";
+  "eevee-shader-gpu-channel-all.frag.spv"; "eevee-shader-gpu-channel-none.uniform.bin";
+  "eevee-shader-gpu-channel-env.uniform.bin"; "eevee-shader-gpu-channel-planar.uniform.bin";
+  "eevee-shader-gpu-channel-shadow.uniform.bin"; "eevee-shader-gpu-channel-all.uniform.bin";
+  "eevee-shader-gpu-env-atlas.rgba16f.bin"; "eevee-shader-gpu-planar.rgba16f.bin";
+  "eevee-shader-gpu-shadow-depth.f32.bin"; "eevee-shader-gpu-brdf-lut.rgba16f.bin";
+  "eevee-shader-gpu-channel.ppm"; "eevee-shader-gpu-bloom-extract.frag.spv";
+  "eevee-shader-gpu-bloom-extract.uniform.bin"; "eevee-shader-gpu-bloom.ppm";
   "eevee-shader-gpu-lobe-lut.rgba16f.bin" ]
 
 let () =
