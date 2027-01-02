@@ -180,6 +180,32 @@ let () =
        (value "coat_furnace_head_r1")
        (value "coat_furnace_head_r025")
        (value "coat_rough_albedo_head"));
+  (* Underside lobe-integrated C_nd (underside.rt):
+     white furnace grazing near 1 (mirror form
+     both-layers mu0.1 was 1.023, sheen 1.0151);
+     grey coat mu0.1 direct registered below env
+     by narrow-lobe quadrature, not hidden *)
+  check "underside lobe C furnace grazing"
+    (value "underside_sheen_r035_mu01" > 0.97
+     && value "underside_sheen_r035_mu01" <= 1.02
+     && value "underside_both_r035_mu01" > 0.97
+     && value "underside_both_r035_mu01" <= 1.02
+     && value "underside_both_r035_mu025" > 0.97
+     && value "underside_both_r035_mu025" <= 1.02
+     && value "underside_coat_r035_mu01" > 0.98
+     && value "underside_coat_r035_mu01" <= 1.02
+     && value "underside_sheen_r06_mu1" > 0.97
+     && value "underside_sheen_r06_mu1" <= 1.025
+     && near (value "underside_grey_coat_mu01")
+          (value "underside_grey_coat_env_mu01") 0.01)
+    (Printf.sprintf
+       "sheen01 %.4f both01 %.4f both025 %.4f coat01 %.4f sheenR06head %.4f greyCoat01 %.4f"
+       (value "underside_sheen_r035_mu01")
+       (value "underside_both_r035_mu01")
+       (value "underside_both_r035_mu025")
+       (value "underside_coat_r035_mu01")
+       (value "underside_sheen_r06_mu1")
+       (value "underside_grey_coat_mu01"));
   (* Env nesting series form (nesting.rt): grey env
      matches direct series closed form, share-form
      baselines 0.5707/0.5200 gone, white furnace 1 *)
@@ -572,7 +598,7 @@ let () =
       "src/transmission_glsl.rt";
       "src/transmission_lut.rt"; "src/multiscatter.rt";
       "src/coat.rt"; "src/sheen.rt"; "src/nesting.rt";
-      "src/underside.rt";
+      "src/underside.rt"; "src/underside_glsl.rt";
       "probe.ml";
       "gpu_probe.ml" ]
   in

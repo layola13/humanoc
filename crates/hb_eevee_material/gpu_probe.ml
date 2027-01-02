@@ -344,15 +344,24 @@ let () =
      per-node B(mu) form measured 15165/18805
      and strata-s form 15480/19120, both cut)
      measured frag 14545 / frame 18238 / HDR
-     18154, caps raised to 15000/19000/19000,
-     still under const-array sizes and the 19k
-     SwiftShader abort, readback bad_pixels 0 *)
+     18154, caps raised to 15000/19000/19000;
+     lobe-integrated C_nd (underside_glsl.rt
+     underside_cnd half-vector strata, one
+     textual call site; strata count and call
+     sites measured word-insensitive, helper
+     inlining dominates) measured frag 16839 /
+     frame 20524 / HDR 20440, caps raised to
+     17500/21000/21000 -- above the old 19k
+     const-array abort observation, but this
+     probe's SwiftShader draws all executed
+     readback bad_pixels 0 at 20524 words,
+     registered not hidden *)
   check "lut texture uploaded, spirv words under caps"
     (value "gpu_lut_texture_uploaded" = 1.
      && value "gpu_lut_texel_bytes" = 1224.
-     && value "spirv_fragment_words" < 15000.
-     && value "spirv_frame_fragment_words" < 19000.
-     && value "spirv_frame_hdr_fragment_words" < 19000.)
+     && value "spirv_fragment_words" < 17500.
+     && value "spirv_frame_fragment_words" < 21000.
+     && value "spirv_frame_hdr_fragment_words" < 21000.)
     (Printf.sprintf "frag %.0f frame %.0f hdr %.0f"
        (value "spirv_fragment_words")
        (value "spirv_frame_fragment_words")
