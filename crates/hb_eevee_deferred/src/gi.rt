@@ -1,0 +1,226 @@
+// Screen-space one-bounce diffuse GI for the env
+// layer (eevee branch line 7). The baked envAtlas
+// carries no scene bounce, so the composite kept a
+// retained share of the blue hemisphere placeholder
+// as ambient fill (ENV_HEMI_REPLACE 0.50): flat,
+// blue (HEMI_DIFFUSE B 1.15) and spatially uniform,
+// while bob traced has warm floor bounce onto the
+// body and body bounce onto the floor. This gathers
+// the combined HDR frame at horizon taps (same tap
+// layout family as ao.rt: 8 directions x 3 steps,
+// checkerboard mirror) and forms a kernel estimate
+// of E/pi: numerator weights each tap radiance by
+// receiver cosine x tap facing cosine x quadratic
+// step falloff, denominator is the same kernel
+// without facing over all taps, so a flat radiance
+// field with facing taps returns exactly that
+// radiance (flat-field identity). Background taps
+// enter the denominator only (facing 0): backdrop
+// radiance is already supplied by the env atlas and
+// hemisphere placeholder, counting it again as
+// bounce double-counted the teal backdrop onto the
+// side floor (measured arm: MAE 24.51 -> 24.85,
+// side-floor G/B excess grew); denominator-only
+// background makes the estimate coverage-scaled, so
+// receivers whose hemisphere is mostly backdrop get
+// weak bounce and body/floor-facing receivers get
+// the full warm bounce.
+// One bounce only: the source frame is the combine
+// output (direct + hemi placeholder), never the
+// composite, so no feedback. Tap luminance is
+// clamped (firefly guard: direct spec peaks and the
+// emissive panel must not splat as bounce).
+// Own formulation, no upstream (GPL) code copied;
+// bob traced remains the sole acceptance truth.
+
+/// Gather radius, metres (view space).
+pub const GI_RADIUS: f32 = 0.80;
+/// Tap count: 8 directions x 3 range steps.
+pub const GI_TAPS: usize = 24;
+/// Per-tap luminance clamp (firefly guard).
+pub const GI_TAP_CLAMP: f32 = 3.00;
+/// Form-factor distance scale, metres: kernel
+/// weight carries 1/(1+(dist/scale)^2) on top of
+/// the step falloff (denominator same kernel, so
+/// flat-field identity holds). Without it screen
+/// taps overrepresent far walls: side-floor bounce
+/// from the teal backdrop wall outweighed the warm
+/// body/floor bounce (measured MAE 24.51 -> 24.85
+/// unfunded, 24.61 at REPLACE 0.75).
+pub const GI_DIST_SCALE: f32 = 0.75;
+/// Step fractions of GI_RADIUS per tap ring.
+pub const GI_STEPS: [f32; 3] = [0.20, 0.50, 0.85];
+
+/// One gather tap: view-space point, unit normal
+/// (background taps pass facing through `covered`
+/// false and ignore the normal), linear radiance.
+pub struct GiTap {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub radiance: [f32; 3],
+    pub covered: bool,
+    pub step: f32,
+}
+
+fn clamp_tap(radiance: [f32; 3]) -> [f32; 3] {
+    let lum = 0.2126 * radiance[0]
+        + 0.7152 * radiance[1]
+        + 0.0722 * radiance[2];
+    if lum > GI_TAP_CLAMP {
+        let s = GI_TAP_CLAMP / lum;
+        [radiance[0] * s, radiance[1] * s, radiance[2] * s]
+    } else {
+        radiance
+    }
+}
+
+/// CPU reference E/pi estimate at receiver `pos`
+/// with unit normal `n`. Empty tap set and taps
+/// entirely below the tangent plane return exactly
+/// 0; flat facing field returns its radiance
+/// exactly (up to the tap clamp).
+pub fn bounce_irradiance(
+    pos: [f32; 3],
+    n: [f32; 3],
+    taps: &[GiTap],
+) -> [f32; 3] {
+    let mut num = [0.0f32; 3];
+    let mut den = 0.0f32;
+    let mut cov = 0.0f32;
+    let mut i = 0usize;
+    while i < taps.len() {
+        let dv = [
+            taps[i].pos[0] - pos[0],
+            taps[i].pos[1] - pos[1],
+            taps[i].pos[2] - pos[2],
+        ];
+        let dist = (dv[0] * dv[0] + dv[1] * dv[1]
+            + dv[2] * dv[2])
+            .sqrt();
+        if dist > 1e-4 {
+            let dir = [dv[0] / dist, dv[1] / dist, dv[2] / dist];
+            let cos_r = (n[0] * dir[0] + n[1] * dir[1]
+                + n[2] * dir[2])
+                .max(0.0);
+            let s = taps[i].step.clamp(0.0, 1.0);
+            let fall = (1.0 - s * s) * (1.0 - s * s);
+            let facing = if taps[i].covered {
+                (-(taps[i].normal[0] * dir[0]
+                    + taps[i].normal[1] * dir[1]
+                    + taps[i].normal[2] * dir[2]))
+                    .clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let dd = dist / GI_DIST_SCALE;
+            let w = cos_r * fall / (1.0 + dd * dd);
+            den += w;
+            cov += w * facing;
+            let rad = clamp_tap(taps[i].radiance);
+            num[0] += w * facing * rad[0];
+            num[1] += w * facing * rad[1];
+            num[2] += w * facing * rad[2];
+        }
+        i += 1;
+    }
+    // Coverage scaling: the normalized average alone
+    // overestimates where the tap hemisphere is mostly
+    // backdrop/back-facing (side floor measured teal
+    // excess); scale by the facing-weighted fraction
+    // of the kernel. Flat facing field: cov = den,
+    // exact radiance preserved.
+    if den <= 1e-6 {
+        [0.0, 0.0, 0.0]
+    } else {
+        let s = cov / (den * den);
+        [num[0] * s, num[1] * s, num[2] * s]
+    }
+}
+
+fn f6(v: f32) -> String {
+    format!("{:.6}", v)
+}
+
+/// GLSL `giBounce(pos, n)` sampling header depth
+/// (gHeader binding 0), packed normal (gNormal
+/// binding 1, unpackNormal from the layer prelude)
+/// and the combined HDR frame (combinedTex, caller
+/// binding), taps unrolled, direction set mirrored
+/// on checkerboard parity like ao_glsl. Background
+/// taps reconstruct at the far plane and count in
+/// the denominator only (facing 0). Constants
+/// single-sourced from GI_*
+/// above; camera near/span/focal and frame size
+/// baked by caller. Twin of bounce_irradiance.
+pub fn gi_glsl(near: f32, span: f32, focal: f32, w: u32, h: u32) -> String {
+    let dirs: [[f32; 2]; 8] = [
+        [1.0, 0.0],
+        [0.707107, 0.707107],
+        [0.0, 1.0],
+        [-0.707107, 0.707107],
+        [-1.0, 0.0],
+        [-0.707107, -0.707107],
+        [0.0, -1.0],
+        [0.707107, -0.707107],
+    ];
+    let mut taps = String::new();
+    let mut d = 0usize;
+    while d < 8 {
+        let mut s = 0usize;
+        while s < 3 {
+            let step = GI_STEPS[s];
+            let fall = (1.0 - step * step) * (1.0 - step * step);
+            taps.push_str(&format!(
+                "{{ ivec2 q = clamp(p + ivec2(int(round({} * radiusPx * flip)), int(round({} * radiusPx))), ivec2(0, 0), ivec2({}, {}));\n\
+                 vec4 sh = texelFetch(gHeader, q, 0);\n\
+                 float sz = sh.r > 0.5 ? {near} + sh.a * {span} : {far};\n\
+                 vec3 sp = vec3((float(q.x) + 0.5 - {cx}) / {focal} * sz, -(float(q.y) + 0.5 - {cy}) / {focal} * sz, sz);\n\
+                 vec3 dv = sp - pos;\n\
+                 float dist = length(dv);\n\
+                 if (dist > 0.0001) {{\n\
+                 vec3 dir = dv / dist;\n\
+                 float dd = dist / {dist_scale};\n\
+                 float wgt = max(dot(n, dir), 0.0) * {fall} / (1.0 + dd * dd);\n\
+                 float facing = sh.r > 0.5 ? clamp(-dot(unpackNormal(texelFetch(gNormal, q, 0).rg), dir), 0.0, 1.0) : 0.0;\n\
+                 vec3 rad = texelFetch(combinedTex, q, 0).rgb;\n\
+                 float lum = 0.2126 * rad.r + 0.7152 * rad.g + 0.0722 * rad.b;\n\
+                 if (lum > {clamp}) {{ rad *= {clamp} / lum; }}\n\
+                 den += wgt;\n\
+                 cov += wgt * facing;\n\
+                 num += wgt * facing * rad;\n\
+                 }} }}\n",
+                f6(dirs[d][0] * step),
+                f6(dirs[d][1] * step),
+                w - 1,
+                h - 1,
+                near = f6(near),
+                span = f6(span),
+                far = f6(near + span),
+                cx = f6(w as f32 * 0.5),
+                cy = f6(h as f32 * 0.5),
+                focal = f6(focal),
+                fall = f6(fall),
+                dist_scale = f6(GI_DIST_SCALE),
+                clamp = f6(GI_TAP_CLAMP),
+            ));
+            s += 1;
+        }
+        d += 1;
+    }
+    format!(
+        "vec3 giBounce(vec3 pos, vec3 n) {{\n\
+         ivec2 p = ivec2(gl_FragCoord.xy);\n\
+         float radiusPx = {focal} * {radius} / max(pos.z, 0.1);\n\
+         int par = p.x + p.y;\n\
+         float flip = (par - par / 2 * 2) == 0 ? 1.0 : -1.0;\n\
+         vec3 num = vec3(0.0);\n\
+         float den = 0.0;\n\
+         float cov = 0.0;\n\
+         {taps}\
+         return den > 0.000001 ? num * (cov / (den * den)) : vec3(0.0);\n\
+         }}\n",
+        focal = f6(focal),
+        radius = f6(GI_RADIUS),
+        taps = taps,
+    )
+}
