@@ -1,0 +1,232 @@
+// Motion executor analytic checks (line6), split
+// from exec_motion (1000-line rule): streak both
+// sides, far-field identity, zero/constant identity,
+// direction/depth gates, panoramic seam, loud
+// negatives. Scene: 128x64, dark static background
+// (depth 10), bright foreground block x 48..80,
+// y 24..40 (depth 3) moving +24px over the shutter.
+
+use crate::exec_motion::{
+    execute_motion_cpu, MotionExecParams,
+};
+use crate::image::{luminance, mean_abs_error, Image};
+use crate::params::{post_err, PostResult};
+
+pub fn run_motion_checks() -> PostResult<usize> {
+    let mut n = 0usize;
+    let check = |cond: bool, msg: &'static str|
+        -> PostResult<usize> {
+        if cond {
+            Ok(1)
+        } else {
+            Err(post_err(msg))
+        }
+    };
+    let (w, h) = (128u32, 64u32);
+    let npix = (w * h) as usize;
+    let params = MotionExecParams::defaults();
+    let mut img = Image::filled(w, h, [0.05, 0.05, 0.05])?;
+    let mut depth = vec![10.0f64; npix];
+    let mut velocity = vec![[0.0f64, 0.0]; npix];
+    let mut y = 24u32;
+    while y < 40 {
+        let mut x = 48u32;
+        while x < 80 {
+            let i = (y * w + x) as usize;
+            img.pixels[i] = [0.9, 0.9, 0.9];
+            depth[i] = 3.0;
+            velocity[i] = [24.0, 0.0];
+            x += 1;
+        }
+        y += 1;
+    }
+    let (out, stats) =
+        execute_motion_cpu(&img, &depth[..],
+            &velocity[..], params)?;
+    // Streak both sides of the block (center shutter),
+    // decaying away from the edge; far field untouched.
+    let lum = |im: &Image, x: u32, yy: u32| {
+        luminance(im.get(x, yy))
+    };
+    n += check(
+        lum(&out, 44, 32) > 0.25
+            && lum(&out, 84, 32) > 0.25
+            && lum(&out, 44, 32) > lum(&out, 38, 32)
+            && lum(&out, 38, 32) > lum(&img, 38, 32),
+        "motion streak both sides, decaying")?;
+    n += check(
+        (lum(&out, 8, 32) - 0.05).abs() < 1e-12
+            && (lum(&out, 120, 32) - 0.05).abs() < 1e-12
+            && (lum(&out, 64, 8) - 0.05).abs() < 1e-12,
+        "motion far field exact identity")?;
+    // Block interior stays bright (taps land on block).
+    n += check(
+        lum(&out, 64, 32) > 0.8,
+        "motion mover interior stays bright")?;
+    n += check(
+        stats.moving_pixels == 32 * 16
+            && stats.max_velocity_px == 24.0
+            && stats.active_tiles >= 1
+            && stats.mae_vs_input > 0.001
+            && stats.max_delta_lum > 0.1,
+        "motion stats moving/max/mae")?;
+    // Zero velocity = exact identity everywhere.
+    let zero = vec![[0.0f64, 0.0]; npix];
+    let (ident, istats) =
+        execute_motion_cpu(&img, &depth[..], &zero[..],
+            params)?;
+    n += check(
+        mean_abs_error(&ident, &img)? == 0.0
+            && istats.moving_pixels == 0
+            && istats.active_tiles == 0,
+        "motion zero velocity identity")?;
+    // Constant image invariant under any velocity.
+    let flat = Image::filled(w, h, [0.4, 0.3, 0.2])?;
+    let (flat_out, _) = execute_motion_cpu(
+        &flat, &depth[..], &velocity[..], params)?;
+    n += check(
+        mean_abs_error(&flat_out, &flat)? < 1e-12,
+        "motion constant image invariant")?;
+    // Direction gate: a vertically moving block must
+    // not streak horizontally beyond its tile reach
+    // rows; horizontally adjacent same-row pixels get
+    // no vertical-motion taps (search motion vertical,
+    // taps stay in column) so they stay background.
+    let mut vvel = vec![[0.0f64, 0.0]; npix];
+    let mut yy = 24u32;
+    while yy < 40 {
+        let mut x = 48u32;
+        while x < 80 {
+            vvel[(yy * w + x) as usize] = [0.0, 24.0];
+            x += 1;
+        }
+        yy += 1;
+    }
+    let (vout, _) = execute_motion_cpu(
+        &img, &depth[..], &vvel[..], params)?;
+    n += check(
+        (lum(&vout, 44, 32) - 0.05).abs() < 1e-12
+            && lum(&vout, 64, 20) > 0.25,
+        "motion direction gate vertical only")?;
+    // Depth compare: nearer mover streaks stronger
+    // than a same-depth mover (depth_w 1 vs 0.5).
+    let mut same_depth = depth.clone();
+    let mut i = 0usize;
+    while i < npix {
+        if velocity[i][0] > 0.0 {
+            same_depth[i] = 10.0;
+        }
+        i += 1;
+    }
+    let (sout, _) = execute_motion_cpu(
+        &img, &same_depth[..], &velocity[..], params)?;
+    n += check(
+        lum(&out, 44, 32) > lum(&sout, 44, 32) + 0.02,
+        "motion nearer mover streaks stronger")?;
+    // Loud negatives: even taps, size mismatch,
+    // non-finite velocity.
+    let mut bad = params;
+    bad.samples = 16;
+    n += check(
+        bad.validate().is_err()
+            && execute_motion_cpu(
+                &img, &depth[..], &velocity[..], bad)
+                .is_err()
+            && execute_motion_cpu(
+                &img, &depth[..10], &velocity[..], params)
+                .is_err(),
+        "motion invalid params/size loud")?;
+    let mut nan_vel = velocity.clone();
+    nan_vel[0] = [f64::NAN, 0.0];
+    n += check(
+        execute_motion_cpu(
+            &img, &depth[..], &nan_vel[..], params)
+            .is_err(),
+        "motion non-finite velocity loud")?;
+    // ---- panoramic wrap (equirect seam) ----
+    // Mover only at the right edge x 120..128: legacy
+    // form clips its streak at the seam (left edge exact
+    // background), wrap form streaks across onto x~4.
+    let mut simg =
+        Image::filled(w, h, [0.05, 0.05, 0.05])?;
+    let mut sdepth = vec![10.0f64; npix];
+    let mut svel = vec![[0.0f64, 0.0]; npix];
+    let mut sy2 = 24u32;
+    while sy2 < 40 {
+        let mut sx2 = 120u32;
+        while sx2 < 128 {
+            let i = (sy2 * w + sx2) as usize;
+            simg.pixels[i] = [0.9, 0.9, 0.9];
+            sdepth[i] = 3.0;
+            svel[i] = [24.0, 0.0];
+            sx2 += 1;
+        }
+        sy2 += 1;
+    }
+    let (seam_off, off_stats) = execute_motion_cpu(
+        &simg, &sdepth[..], &svel[..], params)?;
+    let mut pano = params;
+    pano.panoramic_wrap = true;
+    let (seam_on, on_stats) = execute_motion_cpu(
+        &simg, &sdepth[..], &svel[..], pano)?;
+    n += check(
+        (lum(&seam_off, 4, 32) - 0.05).abs() < 1e-12
+            && off_stats.seam_wrapped_taps == 0
+            && lum(&seam_on, 4, 32) > 0.25
+            && lum(&seam_on, 116, 32) > 0.25
+            && on_stats.seam_wrapped_taps > 0,
+        "motion pano seam streak crosses, legacy clips")?;
+    // Interior/far field undisturbed by wrap: mover
+    // interior stays well above background (8px mover
+    // over a 24px shutter is mostly time-share diluted,
+    // ~0.15 not 0.9), mid-frame exact background.
+    n += check(
+        lum(&seam_on, 124, 32) > 0.12
+            && (lum(&seam_on, 64, 32) - 0.05).abs()
+                < 1e-12
+            && (lum(&seam_on, 4, 8) - 0.05).abs()
+                < 1e-12,
+        "motion pano interior/far identity")?;
+    // Velocity period equivalence: vx=24-128=-104 is
+    // the same panoramic motion as +24, bit-exact.
+    let mut svel_period = svel.clone();
+    let mut i2 = 0usize;
+    while i2 < npix {
+        if svel_period[i2][0] != 0.0 {
+            svel_period[i2][0] -= w as f64;
+        }
+        i2 += 1;
+    }
+    let (seam_period, period_stats) = execute_motion_cpu(
+        &simg, &sdepth[..], &svel_period[..], pano)?;
+    n += check(
+        mean_abs_error(&seam_period, &seam_on)? == 0.0
+            && period_stats.max_velocity_px == 24.0,
+        "motion pano velocity period equivalence")?;
+    // Constant image + zero velocity stay exact under
+    // wrap (no seam energy invented).
+    let (pano_flat, _) = execute_motion_cpu(
+        &flat, &sdepth[..], &svel[..], pano)?;
+    let (pano_zero, _) = execute_motion_cpu(
+        &simg, &sdepth[..], &zero[..], pano)?;
+    n += check(
+        mean_abs_error(&pano_flat, &flat)? < 1e-12
+            && mean_abs_error(&pano_zero, &simg)? == 0.0,
+        "motion pano constant/zero identity")?;
+    // Gate: max_offset > w/2 loud under wrap, legal
+    // without it (legacy search may exceed half frame).
+    let mut wide = pano;
+    wide.max_offset_px = 65.0;
+    let mut wide_legacy = params;
+    wide_legacy.max_offset_px = 65.0;
+    n += check(
+        execute_motion_cpu(
+            &simg, &sdepth[..], &svel[..], wide)
+            .is_err()
+            && execute_motion_cpu(
+                &simg, &sdepth[..], &svel[..],
+                wide_legacy)
+                .is_ok(),
+        "motion pano half-frame gate loud")?;
+    Ok(n)
+}

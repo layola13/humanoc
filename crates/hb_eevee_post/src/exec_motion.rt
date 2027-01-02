@@ -25,7 +25,28 @@
 //   per-offset weights; CPU bit-exact, checks below).
 //   pair_from_surface_motion converts the upstream
 //   surface-motion pair (prev-curr, curr-next) px per
-//   frame at a center shutter fraction. Gather taps
+//   frame at a center shutter fraction;
+//   pair_from_surface_motion_position adds the start/
+//   end shutter positions (motion_blur::
+//   shutter_time_to_scene_time offsets 0/-0.5/-1):
+//   start shutter interval [0, f] frames from the
+//   center instant (prev = 0, next = full next-side
+//   displacement, kink 0), end [-f, 0] (prev full,
+//   next = 0, kink 1), center [-f/2, f/2] (kink 0.5).
+//   kink is the fraction of the shutter elapsed at
+//   the center instant; gather taps are shutter time
+//   slices u in [0,1] mapped through the kink, so a
+//   start/end shutter spends every tap on its one
+//   segment instead of half the taps on a zero-length
+//   segment (the old center-only form with prev = 0
+//   wasted half its taps at offset 0 and diluted the
+//   streak). Segment spread/dir lengths are segment
+//   displacement over segment duration (full-shutter
+//   equivalent speed; center kink 0.5 = 2*|side|
+//   exact, legacy bit-exact). Shutter position is a
+//   camera-global setting: all moving pairs in a
+//   field must share one kink, mixed kink is loud
+//   (GPU carries it as one uniform). Gather taps
 //   fetch the center color of a surface that covers
 //   this pixel at time t, so tap offsets are the
 //   negated path: prev-side taps offset along +prev,
@@ -94,7 +115,9 @@ use crate::image::{luminance, mean_abs_error, Image};
 use crate::motion_blur::{
     clamp_motion, dir_compare, MOTION_BLUR_TILE_SIZE,
 };
-use crate::params::{post_err, saturate, PostResult};
+use crate::params::{
+    post_err, saturate, PostResult, ShutterPosition,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MotionExecParams {
@@ -193,6 +216,11 @@ fn vec_len(v: [f64; 2]) -> f64 {
 pub struct MotionPair {
     pub prev: [f64; 2],
     pub next: [f64; 2],
+    /// Fraction of the shutter elapsed at the center
+    /// instant: 0 start, 0.5 center, 1 end. The prev
+    /// segment spans kink of the shutter, next spans
+    /// 1-kink.
+    pub kink: f64,
 }
 
 impl MotionPair {
@@ -200,6 +228,7 @@ impl MotionPair {
         MotionPair {
             prev: [0.0, 0.0],
             next: [0.0, 0.0],
+            kink: 0.5,
         }
     }
     /// Linear-motion pair for a full-shutter velocity.
@@ -207,6 +236,7 @@ impl MotionPair {
         MotionPair {
             prev: [v[0] * 0.5, v[1] * 0.5],
             next: [v[0] * 0.5, v[1] * 0.5],
+            kink: 0.5,
         }
     }
     /// Full-shutter path length |prev| + |next| (the
@@ -221,15 +251,20 @@ impl MotionPair {
 /// Convert upstream surface motion (prev-curr,
 /// curr-next) in px per frame (velocity::
 /// surface_velocity_from_uv + motion_blur::
-/// sample_velocity_px form) to a center-shutter
-/// MotionPair: each side spans shutter_fraction/2
-/// frames. Loud outside [0,2]: a wider shutter
-/// extrapolates past the prev/next samples, which
-/// this face does not invent. Start/end shutter
-/// positions are not this conversion (center only).
-pub fn pair_from_surface_motion(
+/// sample_velocity_px form) to a MotionPair at a
+/// shutter position and shutter fraction f (in
+/// frames). Center: interval [-f/2, f/2], each side
+/// spans f/2 frames, loud f outside [0,2]. Start:
+/// [0, f], prev = 0, next = next-side displacement
+/// over f frames, kink 0; end: [-f, 0], prev =
+/// prev-side displacement over f, next = 0, kink 1;
+/// start/end loud f outside [0,1] (a wider shutter
+/// extrapolates past the next/prev sample, which
+/// this face does not invent).
+pub fn pair_from_surface_motion_position(
     motion_px: [f64; 4],
     shutter_fraction: f64,
+    position: ShutterPosition,
 ) -> PostResult<MotionPair> {
     let mut i = 0usize;
     while i < 4 {
@@ -240,17 +275,94 @@ pub fn pair_from_surface_motion(
         }
         i += 1;
     }
+    let limit = match position {
+        ShutterPosition::Center => 2.0,
+        ShutterPosition::Start => 1.0,
+        ShutterPosition::End => 1.0,
+    };
     if !(shutter_fraction >= 0.0)
-        || shutter_fraction > 2.0
+        || shutter_fraction > limit
     {
         return Err(post_err(
             "hb_eevee_post: motion shutter fraction \
-             out of [0,2] (past prev/next samples)"));
+             past prev/next samples for its position"));
     }
-    let half = shutter_fraction * 0.5;
-    Ok(MotionPair {
-        prev: [-motion_px[0] * half, -motion_px[1] * half],
-        next: [-motion_px[2] * half, -motion_px[3] * half],
+    let f = shutter_fraction;
+    Ok(match position {
+        ShutterPosition::Center => MotionPair {
+            prev: [
+                -motion_px[0] * (f * 0.5),
+                -motion_px[1] * (f * 0.5),
+            ],
+            next: [
+                -motion_px[2] * (f * 0.5),
+                -motion_px[3] * (f * 0.5),
+            ],
+            kink: 0.5,
+        },
+        ShutterPosition::Start => MotionPair {
+            prev: [0.0, 0.0],
+            next: [-motion_px[2] * f, -motion_px[3] * f],
+            kink: 0.0,
+        },
+        ShutterPosition::End => MotionPair {
+            prev: [-motion_px[0] * f, -motion_px[1] * f],
+            next: [0.0, 0.0],
+            kink: 1.0,
+        },
+    })
+}
+
+/// Center-shutter conversion (legacy entry, exact).
+pub fn pair_from_surface_motion(
+    motion_px: [f64; 4],
+    shutter_fraction: f64,
+) -> PostResult<MotionPair> {
+    pair_from_surface_motion_position(
+        motion_px, shutter_fraction,
+        ShutterPosition::Center)
+}
+
+/// The field's shutter kink: every moving pair
+/// (speed > 0) must share it exactly (shutter
+/// position is camera-global; GPU uniform). Static
+/// pairs carry no path and are ignored. Loud on
+/// non-finite / out-of-[0,1] kink or mixed kink.
+/// No moving pair -> center 0.5.
+pub fn pair_field_kink(
+    pairs: &[MotionPair],
+) -> PostResult<f64> {
+    let mut kink: Option<f64> = None;
+    let mut i = 0usize;
+    while i < pairs.len() {
+        let p = pairs[i];
+        if !p.kink.is_finite()
+            || p.kink < 0.0
+            || p.kink > 1.0
+        {
+            return Err(post_err(
+                "hb_eevee_post: motion pair kink \
+                 out of [0,1]"));
+        }
+        if p.speed() > 0.0 {
+            match kink {
+                None => kink = Some(p.kink),
+                Some(k) => {
+                    if k != p.kink {
+                        return Err(post_err(
+                            "hb_eevee_post: motion \
+                             mixed shutter kink in \
+                             one field (position is \
+                             camera-global)"));
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(match kink {
+        Some(k) => k,
+        None => 0.5,
     })
 }
 
@@ -277,6 +389,7 @@ pub fn wrap_pair_x(
                     - period * (p.next[0] / period).round(),
                 p.next[1],
             ],
+            kink: p.kink,
         });
         i += 1;
     }
@@ -558,6 +671,8 @@ fn execute_pair_inner(
         } else {
             pairs_in
         };
+    // Shutter kink is field-global (loud mixed).
+    let kink = pair_field_kink(pairs)?;
     let (tiles_w, tiles_h, tiles) =
         tile_flatten_pair(w, h, pairs)?;
     let mut out = Image::new(w, h)?;
@@ -609,15 +724,41 @@ fn execute_pair_inner(
             let mut wsum = 0.0f64;
             let mut k = 0u32;
             while k < taps {
-                // Tap parameter s in [-0.5,0.5] walks
-                // the negated path: s<0 next-side
-                // offsets toward -next, s>0 prev-side
-                // toward +prev (header). Linear pair
-                // gives off = v*s in legacy tap order,
-                // bit-exact.
-                let s = k as f64 / (taps - 1) as f64 - 0.5;
-                let side = if s < 0.0 { m.next } else { m.prev };
-                let off = [side[0] * 2.0 * s, side[1] * 2.0 * s];
+                // Tap u in [0,1] is a shutter time
+                // slice (reverse order, legacy tap
+                // order): u > 1-kink walks the prev
+                // segment toward +prev, else the next
+                // segment toward -next (negated path,
+                // header). Kink 0.5 gives off = v*s,
+                // s = u-0.5, legacy bit-exact; kink 0
+                // spends every tap on next, kink 1
+                // every tap on prev.
+                let u = k as f64 / (taps - 1) as f64;
+                let is_prev = u > 1.0 - kink;
+                let off = if kink <= 0.0 {
+                    [
+                        -m.next[0] * (1.0 - u),
+                        -m.next[1] * (1.0 - u),
+                    ]
+                } else if kink >= 1.0 {
+                    [m.prev[0] * u, m.prev[1] * u]
+                } else if is_prev {
+                    let fr = (u - (1.0 - kink)) / kink;
+                    [m.prev[0] * fr, m.prev[1] * fr]
+                } else {
+                    let fr =
+                        ((1.0 - kink) - u) / (1.0 - kink);
+                    [-m.next[0] * fr, -m.next[1] * fr]
+                };
+                // Segment duration (shutter fraction);
+                // the chosen segment always has
+                // duration > 0 (kink 0 -> next 1,
+                // kink 1 -> prev 1).
+                let seg_dur = if is_prev {
+                    kink
+                } else {
+                    1.0 - kink
+                };
                 let mut sx = x as i32
                     + (off[0].signum()
                         * (off[0].abs() + 0.5).floor())
@@ -643,27 +784,34 @@ fn execute_pair_inner(
                 {
                     let si =
                         (sy as u32 * w + sx as u32) as usize;
-                    let weight = if k == (taps - 1) / 2 {
+                    // Center tap enters via residual
+                    // only at kink 0.5 (offset 0 there);
+                    // start/end middle taps are real
+                    // time slices and contribute.
+                    let weight = if k == (taps - 1) / 2
+                        && kink == 0.5
+                    {
                         0.0
                     } else {
-                        // Side-specific lengths: full-
-                        // shutter equivalent of the side
-                        // this tap belongs to (2*|side|;
+                        // Segment lengths: displacement
+                        // over segment duration (full-
+                        // shutter equivalent speed;
+                        // kink 0.5 = 2*|side| exact,
                         // linear = |v| exact).
-                        let sample_side = if s < 0.0 {
-                            pairs[si].next
-                        } else {
+                        let sample_side = if is_prev {
                             pairs[si].prev
+                        } else {
+                            pairs[si].next
                         };
                         let sample_len =
-                            2.0 * vec_len(sample_side);
-                        let center_side = if s < 0.0 {
-                            center_pair.next
-                        } else {
+                            vec_len(sample_side) / seg_dur;
+                        let center_side = if is_prev {
                             center_pair.prev
+                        } else {
+                            center_pair.next
                         };
                         let center_len =
-                            2.0 * vec_len(center_side);
+                            vec_len(center_side) / seg_dur;
                         let off_len = vec_len(off);
                         let d = depth[si] - center_depth;
                         let depth_w = [
@@ -680,10 +828,10 @@ fn execute_pair_inner(
                         ];
                         let cross = (depth_w[0] * spread[1])
                             .max(depth_w[1] * spread[0]);
-                        let signed_v = if s < 0.0 {
-                            [-sample_side[0], -sample_side[1]]
-                        } else {
+                        let signed_v = if is_prev {
                             sample_side
+                        } else {
+                            [-sample_side[0], -sample_side[1]]
                         };
                         cross * dir_compare(
                             off, signed_v, sample_len)
@@ -735,227 +883,4 @@ fn execute_pair_inner(
         max_delta_lum: max_delta,
         seam_wrapped_taps: seam_taps,
     }))
-}
-
-/// Analytic checks for the motion executor (selftest).
-/// Scene: 128x64, dark static background (depth 10),
-/// bright foreground block x 48..80, y 24..40 (depth 3)
-/// moving +24px over the shutter.
-pub fn run_motion_checks() -> PostResult<usize> {
-    let mut n = 0usize;
-    let check = |cond: bool, msg: &'static str|
-        -> PostResult<usize> {
-        if cond {
-            Ok(1)
-        } else {
-            Err(post_err(msg))
-        }
-    };
-    let (w, h) = (128u32, 64u32);
-    let npix = (w * h) as usize;
-    let params = MotionExecParams::defaults();
-    let mut img = Image::filled(w, h, [0.05, 0.05, 0.05])?;
-    let mut depth = vec![10.0f64; npix];
-    let mut velocity = vec![[0.0f64, 0.0]; npix];
-    let mut y = 24u32;
-    while y < 40 {
-        let mut x = 48u32;
-        while x < 80 {
-            let i = (y * w + x) as usize;
-            img.pixels[i] = [0.9, 0.9, 0.9];
-            depth[i] = 3.0;
-            velocity[i] = [24.0, 0.0];
-            x += 1;
-        }
-        y += 1;
-    }
-    let (out, stats) =
-        execute_motion_cpu(&img, &depth[..],
-            &velocity[..], params)?;
-    // Streak both sides of the block (center shutter),
-    // decaying away from the edge; far field untouched.
-    let lum = |im: &Image, x: u32, yy: u32| {
-        luminance(im.get(x, yy))
-    };
-    n += check(
-        lum(&out, 44, 32) > 0.25
-            && lum(&out, 84, 32) > 0.25
-            && lum(&out, 44, 32) > lum(&out, 38, 32)
-            && lum(&out, 38, 32) > lum(&img, 38, 32),
-        "motion streak both sides, decaying")?;
-    n += check(
-        (lum(&out, 8, 32) - 0.05).abs() < 1e-12
-            && (lum(&out, 120, 32) - 0.05).abs() < 1e-12
-            && (lum(&out, 64, 8) - 0.05).abs() < 1e-12,
-        "motion far field exact identity")?;
-    // Block interior stays bright (taps land on block).
-    n += check(
-        lum(&out, 64, 32) > 0.8,
-        "motion mover interior stays bright")?;
-    n += check(
-        stats.moving_pixels == 32 * 16
-            && stats.max_velocity_px == 24.0
-            && stats.active_tiles >= 1
-            && stats.mae_vs_input > 0.001
-            && stats.max_delta_lum > 0.1,
-        "motion stats moving/max/mae")?;
-    // Zero velocity = exact identity everywhere.
-    let zero = vec![[0.0f64, 0.0]; npix];
-    let (ident, istats) =
-        execute_motion_cpu(&img, &depth[..], &zero[..],
-            params)?;
-    n += check(
-        mean_abs_error(&ident, &img)? == 0.0
-            && istats.moving_pixels == 0
-            && istats.active_tiles == 0,
-        "motion zero velocity identity")?;
-    // Constant image invariant under any velocity.
-    let flat = Image::filled(w, h, [0.4, 0.3, 0.2])?;
-    let (flat_out, _) = execute_motion_cpu(
-        &flat, &depth[..], &velocity[..], params)?;
-    n += check(
-        mean_abs_error(&flat_out, &flat)? < 1e-12,
-        "motion constant image invariant")?;
-    // Direction gate: a vertically moving block must
-    // not streak horizontally beyond its tile reach
-    // rows; horizontally adjacent same-row pixels get
-    // no vertical-motion taps (search motion vertical,
-    // taps stay in column) so they stay background.
-    let mut vvel = vec![[0.0f64, 0.0]; npix];
-    let mut yy = 24u32;
-    while yy < 40 {
-        let mut x = 48u32;
-        while x < 80 {
-            vvel[(yy * w + x) as usize] = [0.0, 24.0];
-            x += 1;
-        }
-        yy += 1;
-    }
-    let (vout, _) = execute_motion_cpu(
-        &img, &depth[..], &vvel[..], params)?;
-    n += check(
-        (lum(&vout, 44, 32) - 0.05).abs() < 1e-12
-            && lum(&vout, 64, 20) > 0.25,
-        "motion direction gate vertical only")?;
-    // Depth compare: nearer mover streaks stronger
-    // than a same-depth mover (depth_w 1 vs 0.5).
-    let mut same_depth = depth.clone();
-    let mut i = 0usize;
-    while i < npix {
-        if velocity[i][0] > 0.0 {
-            same_depth[i] = 10.0;
-        }
-        i += 1;
-    }
-    let (sout, _) = execute_motion_cpu(
-        &img, &same_depth[..], &velocity[..], params)?;
-    n += check(
-        lum(&out, 44, 32) > lum(&sout, 44, 32) + 0.02,
-        "motion nearer mover streaks stronger")?;
-    // Loud negatives: even taps, size mismatch,
-    // non-finite velocity.
-    let mut bad = params;
-    bad.samples = 16;
-    n += check(
-        bad.validate().is_err()
-            && execute_motion_cpu(
-                &img, &depth[..], &velocity[..], bad)
-                .is_err()
-            && execute_motion_cpu(
-                &img, &depth[..10], &velocity[..], params)
-                .is_err(),
-        "motion invalid params/size loud")?;
-    let mut nan_vel = velocity.clone();
-    nan_vel[0] = [f64::NAN, 0.0];
-    n += check(
-        execute_motion_cpu(
-            &img, &depth[..], &nan_vel[..], params)
-            .is_err(),
-        "motion non-finite velocity loud")?;
-    // ---- panoramic wrap (equirect seam) ----
-    // Mover only at the right edge x 120..128: legacy
-    // form clips its streak at the seam (left edge exact
-    // background), wrap form streaks across onto x~4.
-    let mut simg =
-        Image::filled(w, h, [0.05, 0.05, 0.05])?;
-    let mut sdepth = vec![10.0f64; npix];
-    let mut svel = vec![[0.0f64, 0.0]; npix];
-    let mut sy2 = 24u32;
-    while sy2 < 40 {
-        let mut sx2 = 120u32;
-        while sx2 < 128 {
-            let i = (sy2 * w + sx2) as usize;
-            simg.pixels[i] = [0.9, 0.9, 0.9];
-            sdepth[i] = 3.0;
-            svel[i] = [24.0, 0.0];
-            sx2 += 1;
-        }
-        sy2 += 1;
-    }
-    let (seam_off, off_stats) = execute_motion_cpu(
-        &simg, &sdepth[..], &svel[..], params)?;
-    let mut pano = params;
-    pano.panoramic_wrap = true;
-    let (seam_on, on_stats) = execute_motion_cpu(
-        &simg, &sdepth[..], &svel[..], pano)?;
-    n += check(
-        (lum(&seam_off, 4, 32) - 0.05).abs() < 1e-12
-            && off_stats.seam_wrapped_taps == 0
-            && lum(&seam_on, 4, 32) > 0.25
-            && lum(&seam_on, 116, 32) > 0.25
-            && on_stats.seam_wrapped_taps > 0,
-        "motion pano seam streak crosses, legacy clips")?;
-    // Interior/far field undisturbed by wrap: mover
-    // interior stays well above background (8px mover
-    // over a 24px shutter is mostly time-share diluted,
-    // ~0.15 not 0.9), mid-frame exact background.
-    n += check(
-        lum(&seam_on, 124, 32) > 0.12
-            && (lum(&seam_on, 64, 32) - 0.05).abs()
-                < 1e-12
-            && (lum(&seam_on, 4, 8) - 0.05).abs()
-                < 1e-12,
-        "motion pano interior/far identity")?;
-    // Velocity period equivalence: vx=24-128=-104 is
-    // the same panoramic motion as +24, bit-exact.
-    let mut svel_period = svel.clone();
-    let mut i2 = 0usize;
-    while i2 < npix {
-        if svel_period[i2][0] != 0.0 {
-            svel_period[i2][0] -= w as f64;
-        }
-        i2 += 1;
-    }
-    let (seam_period, period_stats) = execute_motion_cpu(
-        &simg, &sdepth[..], &svel_period[..], pano)?;
-    n += check(
-        mean_abs_error(&seam_period, &seam_on)? == 0.0
-            && period_stats.max_velocity_px == 24.0,
-        "motion pano velocity period equivalence")?;
-    // Constant image + zero velocity stay exact under
-    // wrap (no seam energy invented).
-    let (pano_flat, _) = execute_motion_cpu(
-        &flat, &sdepth[..], &svel[..], pano)?;
-    let (pano_zero, _) = execute_motion_cpu(
-        &simg, &sdepth[..], &zero[..], pano)?;
-    n += check(
-        mean_abs_error(&pano_flat, &flat)? < 1e-12
-            && mean_abs_error(&pano_zero, &simg)? == 0.0,
-        "motion pano constant/zero identity")?;
-    // Gate: max_offset > w/2 loud under wrap, legal
-    // without it (legacy search may exceed half frame).
-    let mut wide = pano;
-    wide.max_offset_px = 65.0;
-    let mut wide_legacy = params;
-    wide_legacy.max_offset_px = 65.0;
-    n += check(
-        execute_motion_cpu(
-            &simg, &sdepth[..], &svel[..], wide)
-            .is_err()
-            && execute_motion_cpu(
-                &simg, &sdepth[..], &svel[..],
-                wide_legacy)
-                .is_ok(),
-        "motion pano half-frame gate loud")?;
-    Ok(n)
 }

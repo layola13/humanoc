@@ -1308,6 +1308,64 @@ shutter-step 重渲染、compute flatten/dilate、
 start/end 快门位 pair 形、真 GPU 帧率未验。
 帧只进 build/，bob traced 唯一验收。
 
+## Motion start/end 快门位真执行（线6）
+
+诊断：prev/next pair 此前只有中心快门
+（kink 0.5，区间 [-f/2,f/2] 帧）；start/end
+快门位（上节残余，`shutter_time_to_scene_time`
+偏移 0/-0.5/-1 即区间 [0,f]/[-f,0]）若硬写成
+prev=0/next=24 的中心形，半数 gather tap 落在
+零长 prev 段 offset 0 处、权重进 residual，
+离开侧条纹被稀释：同场景（128x64 块
+x48..80、+24px/frame、快门 1 帧）legacy 形
+x=84 读 0.3999，真 start 应为 0.7500。
+基线复现：selftest 277、GPU 228/228 draws 415、
+motion SPIR-V 2706w、welcome glow 0.015484
+film mae 0.007291 ratio 1.0186、HDR glow
+0.006749。
+
+落地 `MotionPair.kink`（中心瞬时在快门内的
+时间分数：start 0 / center 0.5 / end 1，prev
+段占 kink、next 段占 1-kink）+
+`pair_from_surface_motion_position`（start:
+prev=0、next=next 侧全量、快门 f>1 帧 loud
+越过 next 采样；end 镜像；center 与旧
+`pair_from_surface_motion` bit-exact，f 上限
+2 不变）。gather tap 改 shutter 时间片
+u in [0,1] 经 kink 映射（u>1-kink 走 prev 段、
+否则 next 段），段 spread/dir 长度 = 段位移/
+段时长（全快门等效速度，kink 0.5 时
+=2|side| 精确、旧形 bit-exact，accel/pano/
+welcome 数字全不变）；start/end 中间 tap 是
+真时间片参与 gather（仅 kink 0.5 中间 tap
+走 residual）。快门位是相机全局量：全场
+moving pair 必须同 kink，mixed/越界 loud
+（`pair_field_kink`，GPU 走 uniform c.x 单值，
+tile 纹理无空通道故不做逐像素 kink）。
+exec_motion 超 1000 行按语义拆 checks 至
+`motion_checks.rt`。Eevee GPL 一行不抄。
+
+实测（SwiftShader 软件 Vulkan，非真 GPU）：
+
+```
+motion-shutter start kink0 gpu-vs-cpu mae=0.000020 max=0.000293 start right84=0.7500 (cpu 0.7500) left44=0.0500 end kink1 left44=0.7500 right84=0.0500 legacy-form kink0.5 right84=0.3999
+motion-pair accel prev4/next20 gpu-vs-cpu mae=0.000021 max=0.000293 streak right84=0.3999 left44=0.1500 left38=0.0500 (unchanged)
+welcome glow=0.015484 film mae=0.007291 ratio=1.0186 HDR glow=0.006749 intensity0 glow=0.000000 (unchanged, bloom nonzero gate kept)
+```
+
+负向探针：start/end f=1.5 loud、mixed kink /
+kink 1.5 loud、零快门零 pair、坏 ICD exit3
+BLOCKED 报告 mtime 不变无 CPU fallback。
+selftest 277->281（转换+门、start/end 单侧
+条纹、legacy 形稀释对照、mixed/bad kink
+loud），GPU checks 228->233/233、draws
+415->418、motion SPIR-V 2706->2969w。残余：
+renderer surface-motion pair feed（无生产
+出口，含 start/end 真 feed）、shutter-step
+重渲染、compute flatten/dilate、逐像素 kink
+（快门位本为全局，不做）、真 GPU 帧率未验。
+帧只进 build/，bob traced 唯一验收。
+
 ## Blocked（未假装完成）
 
 - chain 集成 GPU pass（上游形态）全部：DOF tile/
@@ -1316,7 +1374,8 @@ start/end 快门位 pair 形、真 GPU 帧率未验。
   地平线扫描、motion blur compute 形态与
   shutter-step 重渲染（fragment gather 已入链，
   prev/next pair 已真执行见末节）、velocity
-  prepass（含 renderer pair feed）、cryptomatte
+  prepass（含 renderer pair feed，start/end
+  快门位 pair 形已真执行见末节）、cryptomatte
   （registry 8 项；全帧 post chain 面 gpu_chain
   不等于上游集成接线）。
 - compute 路径：hb_pc_spirv compute-stage lowering loud

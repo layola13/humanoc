@@ -17,8 +17,8 @@
 
 use crate::exec_motion::{
     execute_motion_cpu, execute_motion_pair_cpu,
-    tile_flatten_pair, wrap_pair_x, wrap_velocity_x,
-    MotionExecParams, MotionPair,
+    pair_field_kink, tile_flatten_pair, wrap_pair_x,
+    wrap_velocity_x, MotionExecParams, MotionPair,
 };
 use crate::gpu_pass::{
     rgba16f_bytes, GpuImage, GpuOutcome, PostGpu,
@@ -149,6 +149,9 @@ fn run_pair_stage_inner(
         } else {
             pairs_in
         };
+    // Shutter kink field-global -> uniform c.x
+    // (mixed kink loud, same gate as CPU).
+    let kink = post(pair_field_kink(pairs))?;
     let (tiles_w, tiles_h, tiles) =
         post(tile_flatten_pair(w, h, pairs))?;
     let mut moving = 0u64;
@@ -218,7 +221,7 @@ fn run_pair_stage_inner(
         max_offset_px as f32, depth_scale as f32,
         tiles_w as f32, tiles_h as f32,
         if panoramic_wrap { 1.0 } else { 0.0 },
-        0.0, 0.0, 0.0, 0.0,
+        kink as f32, 0.0, 0.0, 0.0,
     ];
     let pixels = gpu.run_pass(
         motion_words, uniform,
@@ -398,6 +401,7 @@ pub fn run_pair_accel_check(
             pairs[i] = MotionPair {
                 prev: [4.0, 0.0],
                 next: [20.0, 0.0],
+                kink: 0.5,
             };
             vel[i] = [24.0, 0.0];
             x += 1;
@@ -468,5 +472,138 @@ pub fn run_pair_accel_check(
     post(cpu.write_ppm(format!(
         "{}/eevee-post-gpu-motion-pair-cpu.ppm",
         out_dir).as_str()))?;
+    Ok(())
+}
+
+/// Start/end shutter synthetic check: block moving
+/// +24px/frame, shutter 1 frame. Start (prev 0,
+/// next 24, kink 0) streaks only departure side
+/// x=84, approach x=44 exact background; end
+/// (prev 24, next 0, kink 1) mirrors; legacy-form
+/// control (prev 0/next 24 at kink 0.5, half its
+/// taps wasted at offset 0) dilutes x=84. GPU vs
+/// CPU pair executor on identical buffers, evidence
+/// PPMs build/ only.
+pub fn run_pair_shutter_check(
+    gpu: &mut PostGpu,
+    words: &[u32],
+    out_dir: &str,
+    checks: &mut Checks,
+    report: &mut String,
+) -> Result<(), GpuOutcome> {
+    let (w, h) = (128u32, 64u32);
+    let npix = (w * h) as usize;
+    let params = MotionExecParams::defaults();
+    let mut img = post(Image::filled(
+        w, h, [0.05, 0.05, 0.05]))?;
+    let mut depth = vec![10.0f64; npix];
+    let mut y = 24u32;
+    while y < 40 {
+        let mut x = 48u32;
+        while x < 80 {
+            let i = (y * w + x) as usize;
+            img.pixels[i] = [0.9, 0.9, 0.9];
+            depth[i] = 3.0;
+            x += 1;
+        }
+        y += 1;
+    }
+    let mk = |pair: MotionPair| -> Vec<MotionPair> {
+        let mut pairs = vec![MotionPair::zero(); npix];
+        let mut yy = 24u32;
+        while yy < 40 {
+            let mut xx = 48u32;
+            while xx < 80 {
+                pairs[(yy * w + xx) as usize] = pair;
+                xx += 1;
+            }
+            yy += 1;
+        }
+        pairs
+    };
+    let start_pairs = mk(MotionPair {
+        prev: [0.0, 0.0],
+        next: [24.0, 0.0],
+        kink: 0.0,
+    });
+    let end_pairs = mk(MotionPair {
+        prev: [24.0, 0.0],
+        next: [0.0, 0.0],
+        kink: 1.0,
+    });
+    let legacy_pairs = mk(MotionPair {
+        prev: [0.0, 0.0],
+        next: [24.0, 0.0],
+        kink: 0.5,
+    });
+    let (cpu_start, _) = post(execute_motion_pair_cpu(
+        &img, &depth[..], &start_pairs[..], params))?;
+    let base = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&rgba_of(&img, 1.0))[..],
+        "motion shutter base")?;
+    let run = |gpu: &mut PostGpu,
+               pairs: &[MotionPair],
+               checks: &mut Checks|
+     -> Result<Image, GpuOutcome> {
+        let stage = run_motion_pair_stage(
+            gpu, words, &base, &img, &depth[..], pairs,
+            params.samples, params.max_offset_px,
+            params.depth_scale, false, checks)?;
+        gpu.destroy_image(&stage.gpu_image);
+        Ok(stage.image)
+    };
+    let gpu_start = run(gpu, &start_pairs[..], checks)?;
+    let gpu_end = run(gpu, &end_pairs[..], checks)?;
+    let gpu_legacy = run(gpu, &legacy_pairs[..], checks)?;
+    gpu.destroy_image(&base);
+    let mae = post(mean_abs_error(&gpu_start, &cpu_start))?;
+    let mut max_err = 0.0f64;
+    let mut j = 0usize;
+    while j < npix {
+        let mut k = 0usize;
+        while k < 3 {
+            let d = (gpu_start.pixels[j][k]
+                - cpu_start.pixels[j][k])
+                .abs();
+            if d > max_err {
+                max_err = d;
+            }
+            k += 1;
+        }
+        j += 1;
+    }
+    let s_right = luminance(gpu_start.get(84, 32));
+    let s_left = luminance(gpu_start.get(44, 32));
+    let e_left = luminance(gpu_end.get(44, 32));
+    let e_right = luminance(gpu_end.get(84, 32));
+    let l_right = luminance(gpu_legacy.get(84, 32));
+    let cpu_s_right = luminance(cpu_start.get(84, 32));
+    report.push_str(&format!(
+        "motion-shutter start kink0 gpu-vs-cpu \
+         mae={:.6} max={:.6} start right84={:.4} \
+         (cpu {:.4}) left44={:.4} end kink1 \
+         left44={:.4} right84={:.4} legacy-form \
+         kink0.5 right84={:.4}\n",
+        mae, max_err, s_right, cpu_s_right, s_left,
+        e_left, e_right, l_right));
+    checks.check(
+        mae < 0.005 && max_err < 0.03,
+        "motion shutter gpu-vs-cpu MAE/max");
+    checks.check(
+        s_right > 0.25
+            && (s_left - 0.05).abs() < 0.01
+            && e_left > 0.25
+            && (e_right - 0.05).abs() < 0.01
+            && s_right > l_right + 0.02,
+        "motion start/end one-sided vs legacy dilution");
+    post(gpu_start.write_ppm(format!(
+        "{}/eevee-post-gpu-motion-shutter-start.ppm",
+        out_dir)
+        .as_str()))?;
+    post(gpu_end.write_ppm(format!(
+        "{}/eevee-post-gpu-motion-shutter-end.ppm",
+        out_dir)
+        .as_str()))?;
     Ok(())
 }
