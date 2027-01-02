@@ -12,10 +12,11 @@ no code copied verbatim). Constants are anchored in
 
 Probe: `ocaml -I tools crates/hb_eevee_probe/probe.ml`
 (rattle `--unproved`, precompiled std `.rti` reuse via
-`tools/rattle_std.ml`). Selftest: 150 checks (semantic +
+`tools/rattle_std.ml`). Selftest: 152 checks (semantic +
 exec + planar blur + aniso GGX + reflection bloom +
 bright core + lit diffuse + cubemap + GGX convolve +
-planar coverage/Smith lobe/GGX mip kernel).
+planar coverage/Smith lobe/GGX mip kernel + volume
+visibility/offset).
 
 ## Landed
 
@@ -954,6 +955,40 @@ mix selftest, bad ICD BLOCKED exit 3 mtime held;
 welcome segfault x2 memory pressure, attempt3 ok.
 Residual centre -14.1, left streak, right-mid halo,
 surfel/sunlight/volume-visibility blocked, real GPU
+unverified; build/ only, bob sole acceptance.
+
+Volume visibility/offset round (line 4): diagnosis
+first -- baseline exact selftest 150, zone 41.59 vs
+bob traced 39.59, planar +17.83 env +5.19, bands
++12.85/+8.94/centre -14.13/-1.98/+3.37, right-mid
+halo -13.24. Volume diffuse was plain trilinear at
+the surface point: camera-side grid clamped, nodes
+behind the body leaked into floor/body diffuse.
+Landed volume_bake.rt CPU+GLSL single source:
+sample offset along normal 0.15 (0.25 x min grid
+spacing), per-node tent weight x analytic ellipsoid
+segment visibility (direct-light occluder centre/
+half/penumbra; ellipsoid inscribes superellipsoid,
+corner under-occlusion registered; 32-sample pow
+form segfaulted SwiftShader at composite twice),
+renormalised over visible weight (constant grid
+exact, all-occluded plain fallback), legacy A/B
+twin variant. Eevee GPL/BSL nothing copied.
+Measured (SwiftShader software Vulkan, not real
+GPU, 854x480): vis delta mean -0.000011 abs mean
+0.000011 px 12807, zone 41.59 -> 41.58 vs bob
+39.59, planar +17.83 held, env +5.18, p999 gap
++41.9, reflection plainly visible, planar-off
+none, bloom glow 0.02789/halo 52959 held;
+env-off/both-off md5 bit-unchanged; bands centre
+-14.13/left streak unchanged, x450-600 -2.00 and
+right-mid -13.27 small regressions registered
+(leak removal darkens, diffuse term small).
+Selftest 150 -> 152, welcome checks 22 -> 23,
+gpu_probe 7 green. Negative probes: offset 0
+trips selftest, bad ICD BLOCKED exit 3 mtime held.
+Residual centre -14.13, left streak, mid halo,
+zone +2.00, surfel/sunlight blocked, real GPU
 unverified; build/ only, bob sole acceptance.
 
 ## Loud blocked / residuals

@@ -1227,3 +1227,64 @@ traced 唯一验收）。同树基线先精确复现 42.09。
   无 visibility/offset、真 GPU 未验。帧只落
   build/，bob traced 唯一验收。深夜本地 commit
   不 push。
+
+## Volume visibility/offset 真机制（线4，2027-01-02 本地实测）
+- 诊断：同树基线精确复现 selftest 150、welcome
+  checks 22、reflect+bloom zone 41.59 vs bob
+  traced 39.59、planar +17.83、env +5.19、
+  interaction +4.01；地板带 x0-150 +12.85、
+  x150-300 +8.94、centre x300-450 -14.13、
+  x450-600 -1.98、x600-854 +3.37，right-mid
+  halo -13.24、left-mid -14.39、body-top
+  -24.58 byte lum。登记残余「volume 无
+  visibility/offset」可真做：volume diffuse
+  是表面点 plain trilinear，grid y 只在相机侧
+  clamp，body 后方地板/表面读穿 body 的节点
+  （leak），表面点读自身表面另一侧节点。
+- 落地 volume_bake.rt（CPU+GLSL 单源，GPL/BSL
+  未抄）：采样点沿 normal offset
+  VOLUME_NORMAL_OFFSET=0.15（0.25×最小格距
+  z 0.6）；每节点 tent 权重×segment visibility
+  （analytic ellipsoid chord，centre/half/
+  penumbra 0.35 同 direct_light occluder，
+  ellipsoid 内切 superellipsoid、角部少遮登记
+  近似），visible weight 重归一化（常数 grid
+  精确不变），全遮挡 fallback plain blend 不
+  黑；零权重节点跳过 visibility。legacy mode
+  精确旧形作 A/B twin（welcome 新增
+  volume-vis-off variant + diff x32 证据帧）。
+  首版用 direct 32-sample pow bodyVisibility
+  逐节点内联，composite 24854 words 在
+  SwiftShader segfault 两次（8 线内存压），改
+  analytic chord 后 composite 25762 words 真跑
+  通（words 含新 variant 计数口径变化登记）。
+- 实测（SwiftShader 软件 Vulkan 非真 GPU
+  854x480）：vis delta mean -0.000011、abs mean
+  0.000011、12807px（>0.0001；门 ~55% 实测
+  6e-6/7000px）；zone 41.59->41.58 vs bob
+  39.59，on 40.79->40.78、planar-off
+  22.96->22.95、env-off 35.60/both-off 21.79
+  md5 与基线逐字不变（隔离），planar +17.83
+  持平、env +5.19->+5.18、interaction +4.01、
+  p999 gap +41.9，reflect 肉眼可见（并排目检
+  panel streak+body 镜像）、planar-off 无反射、
+  bloom glow mean 0.02789/halo 52959 持平非零。
+  地板带基本不变（centre -14.13、左 streak
+  +12.85/+8.94；x450-600 -1.98->-2.00、
+  right-mid -13.24->-13.27 小回退登记：leak
+  去除是暗化项，diffuse 量级小，收益是机制
+  出清非均值）。selftest 150->152（leak oracle
+  body 后点 vis 读右节点、offset oracle、常数
+  不变、零 normal loud、GLSL pin）、welcome
+  checks 22->23、gpu_probe 7 全绿。
+- 负向探针：OFFSET 清零自测挂（volume
+  visibility offset，exit 1，已还原）；坏 ICD
+  exit 3 loud BLOCKED、帧 mtime 不变。
+- 残余：centre -14.13（panel 场景版本 skew）、
+  左 streak +12.85/+8.94、right/left-mid halo
+  -13.27/-14.39、zone +2.00 over bob（左右超/
+  中心欠抵消）、surfel bake/sunlight
+  extraction blocked、visibility ellipsoid
+  角部少遮、单 bounce 无二次反弹、真 GPU
+  未验。帧只落 build/，bob traced 唯一验收。
+  深夜本地 commit 不 push。

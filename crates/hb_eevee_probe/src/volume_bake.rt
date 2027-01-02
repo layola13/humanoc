@@ -33,7 +33,34 @@
 // exactly zero through the ENV_ON gate in the
 // raster shader. Bob traced sole acceptance;
 // frames build/ only.
+//
+// Visibility/offset round: sampling was plain
+// trilinear at the surface point -- nodes behind
+// the body leaked into floor/body diffuse (grid
+// y is camera-side only, clamped), and surface
+// points read nodes on the wrong side of their
+// own surface. Now the sample point is offset
+// along the normal by VOLUME_NORMAL_OFFSET
+// (0.25 x min grid spacing) and each node's tent
+// weight is multiplied by segment visibility
+// from the offset point to the node against the
+// body occluder (analytic ellipsoid chord, same
+// centre/half/penumbra scale as direct light;
+// ellipsoid inscribes the superellipsoid, so it
+// under-occludes corners -- registered; the
+// 32-sample pow form inlined per node segfaulted
+// SwiftShader at composite, 24854 words),
+// renormalised over visible weight so a
+// constant grid is still exact; if every weighted
+// node is occluded (visible weight ~0) the plain
+// blend is the registered fallback, never black.
+// Legacy mode (vis off) is the exact old form for
+// the A/B twin. Own formulation, GPL/BSL nothing
+// copied. Detail: docs/EEVEE_PROBE_EXEC.md.
 
+use crate::direct_light::{
+    BODY_OCCLUDER_CENTER, BODY_OCCLUDER_HALF,
+};
 use crate::sh_extract::{
     sh_irradiance_over_pi, ShCoeffs, SH_DIFFUSE_GAIN,
     SH_ZERO,
@@ -57,6 +84,15 @@ pub const VOLUME_MAX: [f64; 3] = [1.8, -0.9, 0.9];
 /// oversamples it while keeping the 72-face bake
 /// inside the SwiftShader budget.
 pub const VOLUME_FACE_EXTENT: usize = 48;
+/// Normal offset of the sample point: 0.25 x the
+/// smallest grid spacing (z: (0.9-0.3)/(2-1) =
+/// 0.6), enough to leave the surface's own cell
+/// side without crossing a node plane.
+pub const VOLUME_NORMAL_OFFSET: f64 = 0.15;
+/// Visible-weight floor: below this every weighted
+/// node is occluded and the plain blend is used
+/// (registered fallback, never black/div-zero).
+pub const VOLUME_VIS_EPS: f64 = 0.0001;
 
 /// Node world position, index x + 3*(y + 2*z).
 /// Loud None out of range.
@@ -119,31 +155,122 @@ pub fn volume_node_weight(
         * tent(local.z, iz)
 }
 
-/// Trilinearly blended SH coefficients at a world
-/// point. Loud None on a wrong node count or a
-/// non-finite point -- never a partial grid.
-pub fn sample_volume_sh(
+/// Segment visibility from sample point to a
+/// grid node against the body occluder ellipsoid
+/// (analytic quadratic chord; centre/half from
+/// direct_light, penumbra chord scale 0.35 same
+/// as body_visibility). 1 = clear, 0 = node fully
+/// behind the body. CPU mirror of GLSL
+/// volumeVisibility.
+pub fn volume_visibility(sample: Vec3, node: Vec3) -> f64 {
+    let o = vec3(
+        (sample.x - BODY_OCCLUDER_CENTER[0])
+            / BODY_OCCLUDER_HALF[0],
+        (sample.y - BODY_OCCLUDER_CENTER[1])
+            / BODY_OCCLUDER_HALF[1],
+        (sample.z - BODY_OCCLUDER_CENTER[2])
+            / BODY_OCCLUDER_HALF[2],
+    );
+    let seg = node.sub(sample);
+    let d = vec3(
+        seg.x / BODY_OCCLUDER_HALF[0],
+        seg.y / BODY_OCCLUDER_HALF[1],
+        seg.z / BODY_OCCLUDER_HALF[2],
+    );
+    let a = d.dot(d);
+    if a <= 0.0 {
+        return 1.0;
+    }
+    let b = 2.0 * o.dot(d);
+    let c = o.dot(o) - 1.0;
+    let disc = b * b - 4.0 * a * c;
+    if disc <= 0.0 {
+        return 1.0;
+    }
+    let root = disc.sqrt();
+    let t0 = ((-b - root) / (2.0 * a)).max(0.0);
+    let t1 = ((-b + root) / (2.0 * a)).min(1.0);
+    if t1 <= t0 {
+        return 1.0;
+    }
+    let chord = (t1 - t0) * seg.length();
+    1.0 - clamp(chord / 0.35, 0.0, 1.0)
+}
+
+/// Blended SH coefficients at a world point.
+/// vis_on: sample at pos + normal*OFFSET, tent
+/// weights x segment visibility to each node
+/// (body superellipsoid), renormalised over
+/// visible weight; visible weight <= EPS falls
+/// back to the plain blend at the offset point.
+/// Legacy mode is the exact pre-round form (plain
+/// trilinear at pos, normal unused). Loud None on
+/// a wrong node count, non-finite point, or (vis
+/// mode) a zero/non-finite normal.
+pub fn sample_volume_sh_mode(
     nodes: &[ShCoeffs],
     pos: Vec3,
+    normal: Vec3,
+    vis_on: bool,
 ) -> Option<ShCoeffs> {
     if nodes.len() != VOLUME_NODES || !pos.is_finite() {
         return None;
     }
-    let local = volume_local(pos);
-    let mut out = SH_ZERO;
+    let sample = if vis_on {
+        let n = normal.try_normalize()?;
+        pos.add(n.mul_scalar(VOLUME_NORMAL_OFFSET))
+    } else {
+        pos
+    };
+    let local = volume_local(sample);
+    let mut plain = SH_ZERO;
+    let mut visible = SH_ZERO;
+    let mut wsum = 0.0f64;
     let mut i = 0usize;
     while i < VOLUME_NODES {
         let w = volume_node_weight(i, local);
         if w > 0.0 {
+            let vis = if vis_on {
+                let np = volume_node_pos(i)?;
+                volume_visibility(
+                    sample,
+                    vec3(np[0], np[1], np[2]),
+                )
+            } else {
+                1.0
+            };
+            wsum += w * vis;
             let mut k = 0usize;
             while k < 4 {
-                out[k] = out[k].add_scaled(nodes[i][k], w);
+                plain[k] =
+                    plain[k].add_scaled(nodes[i][k], w);
+                visible[k] = visible[k]
+                    .add_scaled(nodes[i][k], w * vis);
                 k += 1;
             }
         }
         i += 1;
     }
-    Some(out)
+    if vis_on && wsum > VOLUME_VIS_EPS {
+        let mut out = SH_ZERO;
+        let mut k = 0usize;
+        while k < 4 {
+            out[k] = visible[k].mul_scalar(1.0 / wsum);
+            k += 1;
+        }
+        Some(out)
+    } else {
+        Some(plain)
+    }
+}
+
+/// Shipped form: visibility/offset on.
+pub fn sample_volume_sh(
+    nodes: &[ShCoeffs],
+    pos: Vec3,
+    normal: Vec3,
+) -> Option<ShCoeffs> {
+    sample_volume_sh_mode(nodes, pos, normal, true)
 }
 
 /// CPU mirror of the GLSL shDiffuse: blended
@@ -153,7 +280,7 @@ pub fn volume_diffuse(
     pos: Vec3,
     normal: Vec3,
 ) -> Option<Vec3> {
-    let coeffs = sample_volume_sh(nodes, pos)?;
+    let coeffs = sample_volume_sh(nodes, pos, normal)?;
     let e = sh_irradiance_over_pi(coeffs, normal)?;
     Some(e.mul_scalar(SH_DIFFUSE_GAIN))
 }
@@ -162,10 +289,18 @@ pub fn volume_diffuse(
 /// + shDiffuse(point, normal) with the same tent
 /// weights unrolled (no dynamic indexing -- that
 /// segfaulted SwiftShader in this crate before).
-/// Wrong node count yields an exactly-zero
-/// shDiffuse, never a partial grid; the welcome
-/// gate asserts the count before this is built.
-pub fn volume_diffuse_glsl(nodes: &[ShCoeffs]) -> String {
+/// vis_on adds the normal offset + per-node
+/// volumeVisibility weight renormalised over
+/// visible weight (CPU mirror, analytic ellipsoid
+/// chord emitted here). Legacy mode emits the
+/// exact pre-round
+/// form for the A/B twin. Wrong node count yields
+/// an exactly-zero shDiffuse, never a partial
+/// grid; the welcome gate asserts the count first.
+pub fn volume_diffuse_glsl_mode(
+    nodes: &[ShCoeffs],
+    vis_on: bool,
+) -> String {
     let mut s = String::new();
     if nodes.len() != VOLUME_NODES {
         s.push_str(
@@ -191,27 +326,86 @@ pub fn volume_diffuse_glsl(nodes: &[ShCoeffs]) -> String {
         }
         i += 1;
     }
+    if vis_on {
+        s.push_str(
+            format!(
+                "float volumeVisibility(vec3 p,\n\
+                 vec3 node) {{\n\
+                 vec3 o = (p - vec3({:.6}, {:.6},\n\
+                 {:.6})) / vec3({:.6}, {:.6}, {:.6});\n\
+                 vec3 seg = node - p;\n\
+                 vec3 d = seg / vec3({:.6}, {:.6},\n\
+                 {:.6});\n\
+                 float a = dot(d, d);\n\
+                 float b = 2.0 * dot(o, d);\n\
+                 float c = dot(o, o) - 1.0;\n\
+                 float disc = b * b - 4.0 * a * c;\n\
+                 if (a <= 0.0 || disc <= 0.0) {{\n\
+                 return 1.0; }}\n\
+                 float root = sqrt(disc);\n\
+                 float t0 = max((-b - root)\n\
+                 / (2.0 * a), 0.0);\n\
+                 float t1 = min((-b + root)\n\
+                 / (2.0 * a), 1.0);\n\
+                 if (t1 <= t0) {{ return 1.0; }}\n\
+                 float chord = (t1 - t0)\n\
+                 * length(seg);\n\
+                 return 1.0 - clamp(chord / 0.35,\n\
+                 0.0, 1.0);\n}}\n",
+                BODY_OCCLUDER_CENTER[0],
+                BODY_OCCLUDER_CENTER[1],
+                BODY_OCCLUDER_CENTER[2],
+                BODY_OCCLUDER_HALF[0],
+                BODY_OCCLUDER_HALF[1],
+                BODY_OCCLUDER_HALF[2],
+                BODY_OCCLUDER_HALF[0],
+                BODY_OCCLUDER_HALF[1],
+                BODY_OCCLUDER_HALF[2],
+            )
+            .as_str(),
+        );
+    }
+    let src = if vis_on { "poff" } else { "p" };
     s.push_str(
         format!(
             "vec3 shDiffuse(vec3 p, vec3 n) {{\n\
              vec3 nn = normalize(n);\n\
+             {}\
              vec3 local = vec3(\n\
-             clamp((p.x - ({:.6})) / {:.6}, 0.0, 1.0)\n\
+             clamp(({}.x - ({:.6})) / {:.6}, 0.0, 1.0)\n\
              * {:.1},\n\
-             clamp((p.y - ({:.6})) / {:.6}, 0.0, 1.0)\n\
+             clamp(({}.y - ({:.6})) / {:.6}, 0.0, 1.0)\n\
              * {:.1},\n\
-             clamp((p.z - ({:.6})) / {:.6}, 0.0, 1.0)\n\
+             clamp(({}.z - ({:.6})) / {:.6}, 0.0, 1.0)\n\
              * {:.1});\n\
-             vec3 e = vec3(0.0, 0.0, 0.0);\n",
+             vec3 e = vec3(0.0, 0.0, 0.0);\n\
+             {}",
+            if vis_on {
+                format!(
+                    "vec3 poff = p + nn * {:.6};\n",
+                    VOLUME_NORMAL_OFFSET
+                )
+            } else {
+                String::new()
+            },
+            src,
             VOLUME_MIN[0],
             VOLUME_MAX[0] - VOLUME_MIN[0],
             (VOLUME_DIMS.0 - 1) as f64,
+            src,
             VOLUME_MIN[1],
             VOLUME_MAX[1] - VOLUME_MIN[1],
             (VOLUME_DIMS.1 - 1) as f64,
+            src,
             VOLUME_MIN[2],
             VOLUME_MAX[2] - VOLUME_MIN[2],
             (VOLUME_DIMS.2 - 1) as f64,
+            if vis_on {
+                "vec3 ev = vec3(0.0, 0.0, 0.0);\n\
+                 float wsum = 0.0;\n"
+            } else {
+                ""
+            },
         )
         .as_str(),
     );
@@ -220,29 +414,57 @@ pub fn volume_diffuse_glsl(nodes: &[ShCoeffs]) -> String {
         let ix = i % VOLUME_DIMS.0;
         let iy = (i / VOLUME_DIMS.0) % VOLUME_DIMS.1;
         let iz = i / (VOLUME_DIMS.0 * VOLUME_DIMS.1);
+        let node_e = format!(
+            "(VOL{}_0 * {:.6} + {:.6} * (VOL{}_1 * nn.y\n\
+             + VOL{}_2 * nn.z + VOL{}_3 * nn.x))",
+            i,
+            SH_L0,
+            (2.0 / 3.0) * SH_L1,
+            i,
+            i,
+            i,
+        );
+        let accum = if vis_on {
+            let np = volume_node_pos(i)
+                .unwrap_or([0.0, 0.0, 0.0]);
+            // Zero-weight nodes skip visibility
+            // exactly (CPU mirror skips w == 0 too);
+            // only the <= 8 tent-support nodes pay
+            // the segment test.
+            format!(
+                "vec3 ne = {};\n\
+                 e += w * ne;\n\
+                 if (w > 0.0) {{\n\
+                 float vis = volumeVisibility(poff,\n\
+                 vec3({:.6}, {:.6}, {:.6}));\n\
+                 ev += w * vis * ne;\n\
+                 wsum += w * vis; }} }}\n",
+                node_e, np[0], np[1], np[2]
+            )
+        } else {
+            format!("e += w * {}; }}\n", node_e)
+        };
         s.push_str(
             format!(
                 "{{ float w = max(0.0, 1.0 - abs(\n\
                  local.x - {:.1})) * max(0.0, 1.0\n\
                  - abs(local.y - {:.1})) * max(0.0,\n\
                  1.0 - abs(local.z - {:.1}));\n\
-                 e += w * (VOL{}_0 * {:.6}\n\
-                 + {:.6} * (VOL{}_1 * nn.y\n\
-                 + VOL{}_2 * nn.z\n\
-                 + VOL{}_3 * nn.x)); }}\n",
-                ix as f64,
-                iy as f64,
-                iz as f64,
-                i,
-                SH_L0,
-                (2.0 / 3.0) * SH_L1,
-                i,
-                i,
-                i,
+                 {}",
+                ix as f64, iy as f64, iz as f64, accum,
             )
             .as_str(),
         );
         i += 1;
+    }
+    if vis_on {
+        s.push_str(
+            format!(
+                "if (wsum > {:.6}) {{ e = ev / wsum; }}\n",
+                VOLUME_VIS_EPS
+            )
+            .as_str(),
+        );
     }
     s.push_str(
         format!(
@@ -253,6 +475,11 @@ pub fn volume_diffuse_glsl(nodes: &[ShCoeffs]) -> String {
         .as_str(),
     );
     s
+}
+
+/// Shipped form: visibility/offset on.
+pub fn volume_diffuse_glsl(nodes: &[ShCoeffs]) -> String {
+    volume_diffuse_glsl_mode(nodes, true)
 }
 
 /// CPU selftest: lattice geometry, weight
@@ -360,13 +587,75 @@ pub fn selftest_volume_bake() -> Result<usize, &'static str> {
         return Err("volume spatial gradient");
     }
     n += 1;
+    // Visibility leak oracle: floor point behind
+    // the body (0.45, 1.2, 0) tent-reads centre
+    // (weight 0.75, segment through the body) +
+    // right node (0.25, segment clear) on the
+    // x-gradient grid. Legacy blends both (leak);
+    // vis mode must drop the occluded centre node
+    // and read ~the right node alone, never above
+    // it. Offset oracle: side point with +x normal
+    // samples 0.15 further +x, up-gradient.
+    let legacy = |pos: Vec3, nrm: Vec3| {
+        sample_volume_sh_mode(&grad, pos, nrm, false)
+            .and_then(|c| {
+                sh_irradiance_over_pi(c, nrm)
+            })
+            .map(|e| e.mul_scalar(SH_DIFFUSE_GAIN))
+    };
+    let behind = vec3(0.45, 1.2, 0.0);
+    let d_vis = volume_diffuse(&grad, behind, up)
+        .ok_or("volume vis behind")?;
+    let d_leg = legacy(behind, up)
+        .ok_or("volume legacy behind")?;
+    let right_e = (0.1 + 0.1 * 3.6) * SH_DIFFUSE_GAIN;
+    let side = vec3(0.5, -1.4, 0.6);
+    let d_off = volume_diffuse(
+        &grad,
+        side,
+        vec3(1.0, 0.0, 0.0),
+    )
+    .ok_or("volume offset side")?;
+    let d_side_leg = legacy(side, vec3(1.0, 0.0, 0.0))
+        .ok_or("volume legacy side")?;
+    if !(d_vis.x > d_leg.x * 1.2)
+        || d_vis.x > right_e + 1e-9
+        || !(d_off.x > d_side_leg.x + 0.001)
+        || (VOLUME_NORMAL_OFFSET
+            - 0.25 * (VOLUME_MAX[2] - VOLUME_MIN[2]))
+            .abs()
+            > 1e-12
+    {
+        return Err("volume visibility offset");
+    }
+    n += 1;
+    // Constant grid stays exact behind the body
+    // (renormalisation injects/removes nothing);
+    // zero normal is loud in vis mode.
+    let d_const_behind =
+        volume_diffuse(&grid, behind, up)
+            .ok_or("volume const behind")?;
+    if !d_const_behind.equals_approx(
+        l.mul_scalar(SH_DIFFUSE_GAIN),
+        1e-9,
+    ) || sample_volume_sh(
+        &grid,
+        behind,
+        Vec3::ZERO,
+    )
+    .is_some()
+    {
+        return Err("volume vis constant loud");
+    }
+    n += 1;
     // Loud bad input + GLSL completeness.
     let short: Vec<ShCoeffs> = vec![const_node; 3];
-    if sample_volume_sh(&short, vec3(0.0, 0.0, 0.0))
+    if sample_volume_sh(&short, vec3(0.0, 0.0, 0.0), up)
         .is_some()
         || sample_volume_sh(
             &grid,
             vec3(f64::NAN, 0.0, 0.0),
+            up,
         )
         .is_some()
         || !volume_diffuse_glsl(&short)
@@ -375,9 +664,14 @@ pub fn selftest_volume_bake() -> Result<usize, &'static str> {
         return Err("volume loud bad input");
     }
     let glsl = volume_diffuse_glsl(&grid);
+    let glsl_legacy =
+        volume_diffuse_glsl_mode(&grid, false);
     if !glsl.contains("shDiffuse")
         || !glsl.contains("VOL0_0")
         || !glsl.contains("VOL11_3")
+        || !glsl.contains("volumeVisibility(poff")
+        || glsl_legacy.contains("volumeVisibility")
+        || glsl_legacy.contains("poff")
     {
         return Err("volume glsl nodes");
     }
