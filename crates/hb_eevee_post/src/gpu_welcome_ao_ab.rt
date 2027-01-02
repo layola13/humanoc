@@ -1,0 +1,213 @@
+// Welcome AO projected-normal A/B evaluation
+// (line6, split from gpu_welcome for the 1000-line
+// rule): same analytic buffers, same welcome params,
+// only the AO form flips (legacy tangent-plane vs
+// projected-normal arc integral), one extra AO pass
+// per arm via gpu_chain::run_ao_field. Own code,
+// upstream GPL not copied; SwiftShader software
+// Vulkan; bob traced sole acceptance, frames build/
+// only. Decision + measured numbers live in the
+// function body and gpu_chain_params.
+
+use crate::gpu_chain::{
+    run_ao_field, PostChainParams, PostChainWords,
+};
+use crate::gpu_pass::{GpuOutcome, PostGpu};
+use crate::gpu_scene::Checks;
+use crate::image::{luminance, Image};
+use crate::welcome_scene::{region_mean, WelcomeBuffers};
+
+/// Run the non-profile AO form on the welcome
+/// buffers and gate the adoption decision against
+/// the chain (profile-form) field. Region ids are
+/// welcome_scene::region_mean ids.
+#[allow(clippy::too_many_arguments)]
+pub fn run_ao_ab(
+    gpu: &mut PostGpu,
+    words: &PostChainWords,
+    traced: &Image,
+    buf: &WelcomeBuffers,
+    params: PostChainParams,
+    chain_field: &[f64],
+    chain_min: f64,
+    checks: &mut Checks,
+    report: &mut String,
+) -> Result<(), GpuOutcome> {
+    let (w, h) = (traced.width, traced.height);
+    let (ao_contact, _) = region_mean(chain_field, buf, 0);
+    let (ao_open, _) = region_mean(chain_field, buf, 1);
+    let (ao_cube_bottom, _) =
+        region_mean(chain_field, buf, 2);
+    let (ao_cube, _) = region_mean(chain_field, buf, 3);
+    let (ao_floor, _) = region_mean(chain_field, buf, 5);
+    let mut ao_sum = 0.0;
+    let mut si = 0usize;
+    while si < chain_field.len() {
+        ao_sum += chain_field[si];
+        si += 1;
+    }
+    // ---- AO projected-normal A/B evaluation ----
+    // Same buffers, same params, only the AO form
+    // flips: the chain arm above is the welcome
+    // profile form, this arm is the other form, run
+    // as one extra AO pass (run_ao_field) so the
+    // decision to adopt projected into welcome()
+    // rests on measured region numbers, not on the
+    // synthetic oracle alone. Decision criteria,
+    // declared before measuring: projected is the
+    // geometrically truer arc integral (exec_ao
+    // header), so adoption requires (a) corner gap
+    // (open-contact) not smaller -- contact
+    // occlusion must not weaken, (b) open floor not
+    // darker -- no new false occlusion away from
+    // geometry, (c) cube mean not darker -- no new
+    // self-occlusion wash on the focused subject.
+    // Composite MAE vs bob-traced is reported but
+    // is NOT the criterion: the traced frame
+    // already contains traced GI/shadowing, so any
+    // AO on top double-darkens and MAE alone would
+    // select AO-off; it only bounds the cost.
+    // Composite here is CPU traced*ao for BOTH arms
+    // (chain composite is fp16-upload GPU; same-form
+    // CPU keeps the delta clean).
+    let mut alt_params = params;
+    alt_params.ao_projected_normal =
+        !params.ao_projected_normal;
+    let (alt_field, alt_min, alt_img) = run_ao_field(
+        gpu, &words.ao[..], w, h, &buf.pos_view[..],
+        &buf.normal_view[..], alt_params)?;
+    gpu.destroy_image(&alt_img);
+    let (alt_contact, _) =
+        region_mean(&alt_field[..], buf, 0);
+    let (alt_open, _) = region_mean(&alt_field[..], buf, 1);
+    let (alt_bottom, _) =
+        region_mean(&alt_field[..], buf, 2);
+    let (alt_cube, _) = region_mean(&alt_field[..], buf, 3);
+    let (alt_floor, _) = region_mean(&alt_field[..], buf, 5);
+    let mut alt_sum = 0.0;
+    let mut field_mae = 0.0;
+    let mut field_max = 0.0f64;
+    let mut comp_mae_chain = 0.0;
+    let mut comp_mae_alt = 0.0;
+    let mut dark_chain = 0u64;
+    let mut dark_alt = 0u64;
+    let mut deep_alt = 0u64;
+    let mut ai2 = 0usize;
+    while ai2 < alt_field.len() {
+        alt_sum += alt_field[ai2];
+        let d = (alt_field[ai2] - chain_field[ai2]).abs();
+        field_mae += d;
+        if d > field_max {
+            field_max = d;
+        }
+        if chain_field[ai2] < 0.5 {
+            dark_chain += 1;
+        }
+        if alt_field[ai2] < 0.5 {
+            dark_alt += 1;
+        }
+        if alt_field[ai2] < 0.1 {
+            deep_alt += 1;
+        }
+        let lum = luminance(traced.pixels[ai2]);
+        comp_mae_chain += lum * (1.0 - chain_field[ai2]);
+        comp_mae_alt += lum * (1.0 - alt_field[ai2]);
+        ai2 += 1;
+    }
+    let npix = alt_field.len() as f64;
+    // Name arms by form, whichever the profile runs.
+    let (leg, proj) = if params.ao_projected_normal {
+        ((alt_contact, alt_open, alt_bottom, alt_cube,
+          alt_floor, alt_sum / npix, alt_min,
+          comp_mae_alt / npix),
+         (ao_contact, ao_open, ao_cube_bottom, ao_cube,
+          ao_floor, ao_sum / npix, chain_min,
+          comp_mae_chain / npix))
+    } else {
+        ((ao_contact, ao_open, ao_cube_bottom, ao_cube,
+          ao_floor, ao_sum / npix, chain_min,
+          comp_mae_chain / npix),
+         (alt_contact, alt_open, alt_bottom, alt_cube,
+          alt_floor, alt_sum / npix, alt_min,
+          comp_mae_alt / npix))
+    };
+    report.push_str(&format!(
+        "welcome-post: ao-ab legacy mean={:.4} min={:.4} \
+         contact={:.4} open={:.4} gap={:.4} \
+         cube_bottom={:.4} cube={:.4} floor={:.4} \
+         comp_lum_mae_cpu={:.6} | projected mean={:.4} \
+         min={:.4} contact={:.4} open={:.4} gap={:.4} \
+         cube_bottom={:.4} cube={:.4} floor={:.4} \
+         comp_lum_mae_cpu={:.6} | field mae={:.6} \
+         max={:.4} dark_px(<0.5) chain={} alt={} \
+         alt_deep_px(<0.1)={} profile_projected={}\n",
+        leg.5, leg.6, leg.0, leg.1, leg.1 - leg.0, leg.2,
+        leg.3, leg.4, leg.7, proj.5, proj.6, proj.0,
+        proj.1, proj.1 - proj.0, proj.2, proj.3, proj.4,
+        proj.7, field_mae / npix, field_max, dark_chain,
+        dark_alt, deep_alt,
+        if params.ao_projected_normal { 1 } else { 0 }));
+    checks.check(
+        alt_min >= 0.0 && alt_sum / npix <= 1.0
+            && field_max > 0.01,
+        "welcome AO A/B alt form in [0,1] and measurably \
+         differs from profile form (not a no-op flip)");
+    checks.check(
+        alt_contact < alt_open - 0.02,
+        "welcome AO A/B alt form keeps contact corner \
+         occlusion (gap > 0.02)");
+    // Measured decision (first A/B run): projected
+    // passes (a) gap 0.1376 vs legacy 0.0351 (3.9x,
+    // contact 0.8562 vs 0.9638) but fails (b) open
+    // 0.9938 < 0.9989 and (c) cube 0.9592 < 0.9858
+    // (cube_bottom 0.6820 vs 0.8876), min 0.0000 vs
+    // 0.7656, field mae 0.012217, composite cost
+    // 0.001792 vs 0.000760 (2.36x). At profile
+    // strength/radius the arc integral is far
+    // stronger than the tangent-plane form it would
+    // replace, so flipping welcome() now would
+    // darken the whole frame (cube wash + deep
+    // pixels) on top of an already-traced frame.
+    // Decision: projected does NOT enter the
+    // welcome profile yet; it stays opt-in until
+    // strength/distance are recalibrated against a
+    // non-double-darkened reference (renderer HDR /
+    // deferred color without traced GI, BLOCKED).
+    // Gates below lock the measured shape so the
+    // decision is revisited on numbers, not drift:
+    // if a future recalibration moves these, the
+    // gate failure is the prompt to re-decide.
+    checks.check(
+        !params.ao_projected_normal
+            && proj.1 - proj.0 > 3.0 * (leg.1 - leg.0)
+            && proj.1 < leg.1 && proj.1 > 0.99
+            && proj.3 < leg.3 - 0.01
+            && proj.7 > 2.0 * leg.7,
+        "welcome AO decision locked: projected gap \
+         >3x legacy but open/cube darker + cost >2x, \
+         profile stays legacy pending recalibration");
+    // Negative probe: projected form at strength 0
+    // must be exactly 1 everywhere (ao = 1 - 0*(1-vis)
+    // in shader), like bloom intensity0 exact 0.
+    let mut zero_params = alt_params;
+    zero_params.ao_projected_normal = true;
+    zero_params.ao_strength = 0.0;
+    let (zero_field, zero_min, zero_img) = run_ao_field(
+        gpu, &words.ao[..], w, h, &buf.pos_view[..],
+        &buf.normal_view[..], zero_params)?;
+    gpu.destroy_image(&zero_img);
+    let mut zero_exact = zero_min == 1.0;
+    let mut zi = 0usize;
+    while zi < zero_field.len() {
+        if zero_field[zi] != 1.0 {
+            zero_exact = false;
+        }
+        zi += 1;
+    }
+    checks.check(
+        zero_exact,
+        "welcome AO projected strength0 field exactly \
+         1.0 everywhere (negative probe)");
+
+    Ok(())
+}

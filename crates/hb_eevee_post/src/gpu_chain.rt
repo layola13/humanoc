@@ -47,8 +47,9 @@ use crate::exec_taa::{HistoryFilter, RectifyMode};
 use crate::film::{exposure_scale, AccumulationMode};
 use crate::gbuffer_artifact::static_velocity_motion;
 use crate::gpu_pass::{
-    r32f_bytes, rgba16f_bytes, rgba32f_bytes, GpuOutcome,
-    PostGpu, FORMAT_R32F, FORMAT_RGBA16F, FORMAT_RGBA32F,
+    r32f_bytes, rgba16f_bytes, rgba32f_bytes, GpuImage,
+    GpuOutcome, PostGpu, FORMAT_R32F, FORMAT_RGBA16F,
+    FORMAT_RGBA32F,
 };
 use crate::gpu_scene::{image_of_gpu, rgba_of, Checks};
 use crate::image::{luminance, mean_abs_error, Image};
@@ -138,6 +139,73 @@ fn readback(
     }
 }
 
+/// One GTAO pass over pos/normal buffers: returns the
+/// readback field, its min, and the GPU image (caller
+/// composites from it or destroys it). Extracted from
+/// run_post_chain so a caller can run a second AO form
+/// (legacy vs projected-normal) on the SAME buffers as
+/// a controlled A/B arm without re-running the whole
+/// chain; the chain's own pass is this exact code, so
+/// the legacy arm stays bit-exact.
+#[allow(clippy::too_many_arguments)]
+pub fn run_ao_field(
+    gpu: &mut PostGpu,
+    ao_words: &[u32],
+    w: u32,
+    h: u32,
+    pos_view: &[[f64; 3]],
+    normal_view: &[[f64; 3]],
+    params: PostChainParams,
+) -> Result<(Vec<f64>, f64, GpuImage), GpuOutcome> {
+    let mut pos_rgba: Vec<[f64; 4]> = Vec::new();
+    let mut nrm_rgba: Vec<[f64; 4]> = Vec::new();
+    let mut i = 0usize;
+    while i < pos_view.len() {
+        let p = pos_view[i];
+        let n = normal_view[i];
+        pos_rgba.push([p[0], p[1], p[2], 1.0]);
+        nrm_rgba.push([n[0], n[1], n[2], 1.0]);
+        i += 1;
+    }
+    let pos_img = gpu.upload_image(
+        FORMAT_RGBA32F, w, h,
+        &rgba32f_bytes(&pos_rgba[..])[..], "chain position")?;
+    let nrm_img = gpu.upload_image(
+        FORMAT_RGBA32F, w, h,
+        &rgba32f_bytes(&nrm_rgba[..])[..], "chain normal")?;
+    let mut ao_img = gpu.create_output(w, h, "chain ao out")?;
+    let ao_uniform: [f32; 12] = [
+        w as f32, h as f32, params.ao_slices as f32,
+        params.ao_steps as f32, params.ao_radius_px as f32,
+        params.ao_distance as f32,
+        params.ao_angle_bias as f32,
+        params.ao_strength as f32,
+        params.ao_thickness as f32,
+        params.ao_thickness_far as f32,
+        if params.ao_projected_normal { 1.0 } else { 0.0 },
+        0.0,
+    ];
+    let ao_pixels = readback(
+        gpu.run_pass(
+            ao_words, ao_uniform, &[&pos_img, &nrm_img],
+            &mut ao_img, true, "chain gtao")?,
+        "chain ao")?;
+    gpu.destroy_image(&pos_img);
+    gpu.destroy_image(&nrm_img);
+    let mut ao_field: Vec<f64> = Vec::new();
+    let mut ao_min = f64::MAX;
+    let mut j = 0usize;
+    while j < ao_pixels.len() {
+        let v = ao_pixels[j][0] as f64;
+        ao_field.push(v);
+        if v < ao_min {
+            ao_min = v;
+        }
+        j += 1;
+    }
+    Ok((ao_field, ao_min, ao_img))
+}
+
 /// Run the full chain. Passes stay GPU-resident between
 /// stages; readbacks only for stage quantification.
 pub fn run_post_chain(
@@ -207,53 +275,15 @@ pub fn run_post_chain(
         },
         params.accumulation_mode.name()));
 
-    // ---- GTAO ----
-    let mut pos_rgba: Vec<[f64; 4]> = Vec::new();
-    let mut nrm_rgba: Vec<[f64; 4]> = Vec::new();
-    let mut i = 0usize;
-    while i < pos_view.len() {
-        let p = pos_view[i];
-        let n = normal_view[i];
-        pos_rgba.push([p[0], p[1], p[2], 1.0]);
-        nrm_rgba.push([n[0], n[1], n[2], 1.0]);
-        i += 1;
-    }
-    let pos_img = gpu.upload_image(
-        FORMAT_RGBA32F, w, h,
-        &rgba32f_bytes(&pos_rgba[..])[..], "chain position")?;
-    let nrm_img = gpu.upload_image(
-        FORMAT_RGBA32F, w, h,
-        &rgba32f_bytes(&nrm_rgba[..])[..], "chain normal")?;
-    let mut ao_img = gpu.create_output(w, h, "chain ao out")?;
-    let ao_uniform: [f32; 12] = [
-        w as f32, h as f32, params.ao_slices as f32,
-        params.ao_steps as f32, params.ao_radius_px as f32,
-        params.ao_distance as f32,
-        params.ao_angle_bias as f32,
-        params.ao_strength as f32,
-        params.ao_thickness as f32,
-        params.ao_thickness_far as f32,
-        if params.ao_projected_normal { 1.0 } else { 0.0 },
-        0.0,
-    ];
-    let ao_pixels = readback(
-        gpu.run_pass(
-            &words.ao[..], ao_uniform, &[&pos_img, &nrm_img],
-            &mut ao_img, true, "chain gtao")?,
-        "chain ao")?;
-    gpu.destroy_image(&pos_img);
-    gpu.destroy_image(&nrm_img);
-    let mut ao_field: Vec<f64> = Vec::new();
-    let mut ao_min = f64::MAX;
+    // ---- GTAO (run_ao_field: same pass the A/B
+    // evaluation arm reuses with the other form) ----
+    let (ao_field, ao_min, ao_img) = run_ao_field(
+        gpu, &words.ao[..], w, h, pos_view, normal_view,
+        params)?;
     let mut ao_sum = 0.0;
     let mut j = 0usize;
-    while j < ao_pixels.len() {
-        let v = ao_pixels[j][0] as f64;
-        ao_field.push(v);
-        ao_sum += v;
-        if v < ao_min {
-            ao_min = v;
-        }
+    while j < ao_field.len() {
+        ao_sum += ao_field[j];
         j += 1;
     }
     let ao_mean = ao_sum / ao_field.len() as f64;
