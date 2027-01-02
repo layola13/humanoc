@@ -63,10 +63,15 @@
 // 1/(1-rho*R_stack). Single-layer and layer-free
 // stacks reduce exactly to the old factor; rho = 0
 // or metallic = 1 is exactly 1. Four faces wired
-// (bxdf/mirror CPU, glsl/frame GLSL); the old
-// per-layer coupling functions stay exported for
-// hb_eevee_core compose (its product form is a
-// registered cross-line residual, not touched).
+// (bxdf/mirror CPU, glsl/frame GLSL). Core compose
+// sync (this section): compose multiplied coat and
+// base couplings independently, the same defect at
+// two layers (white over-read 1/(1-a*b), a = base
+// sr, b = w*sr_coat); stack_coupling_shares is the
+// two-layer face compose now prices (direct +
+// indirect), mode-off = zero share = old factor
+// exact. shade_pixel (welcome_shade, Schlick
+// constants) still multiplies: registered residual.
 
 use crate::bxdf::{saturate, Rgb};
 use crate::error::{expect, EeveeMaterialResult};
@@ -311,6 +316,33 @@ fn layer_combine(a: f32, b: f32) -> f32 {
         / (1.0 - a * b).max(1e-4)
 }
 
+/// Two-layer diffuse coupling from explicit
+/// underside return shares: lower per channel
+/// (base interface sr), upper scalar (coat
+/// w*sr_coat). R = layer_combine(lower, upper),
+/// coupling 1/(1-rho_eff*R). A zero share on
+/// either side reduces exactly to the old
+/// single-layer factor; rho_eff = 0 is exactly
+/// 1. Face for hb_eevee_core compose, which has
+/// no sheen channel and prices mode-off arms as
+/// a zero share (header diagnosis).
+pub fn stack_coupling_shares(
+    rho_eff: Rgb,
+    lower: Rgb,
+    upper: f32,
+) -> Rgb {
+    let mut out = [1.0f32; 3];
+    let mut c = 0usize;
+    while c < 3 {
+        let r = layer_combine(lower[c], upper);
+        out[c] = 1.0
+            / (1.0 - saturate(rho_eff[c]) * r)
+                .max(1e-4);
+        c += 1;
+    }
+    out
+}
+
 /// Direct diffuse stack coupling 1/(1-rho*R_stack)
 /// (header diagnosis): R_stack combines base
 /// interface sr, sheen share s and coat share
@@ -331,19 +363,17 @@ pub fn stack_diffuse_coupling(
         * crate::coat::clearcoat_sr(
             p.clearcoat_roughness,
         );
-    let mut out = [1.0f32; 3];
-    let mut c = 0usize;
-    while c < 3 {
-        let r = layer_combine(
-            layer_combine(sr[c], s[c]),
-            s_coat,
-        );
-        let rho =
-            saturate(p.base_color[c] * (1.0 - m));
-        out[c] = 1.0 / (1.0 - rho * r).max(1e-4);
-        c += 1;
-    }
-    out
+    let lower = [
+        layer_combine(sr[0], s[0]),
+        layer_combine(sr[1], s[1]),
+        layer_combine(sr[2], s[2]),
+    ];
+    let rho = [
+        p.base_color[0] * (1.0 - m),
+        p.base_color[1] * (1.0 - m),
+        p.base_color[2] * (1.0 - m),
+    ];
+    stack_coupling_shares(rho, lower, s_coat)
 }
 
 /// GLSL twin, spliced by lut::lut_glsl after
@@ -827,6 +857,82 @@ pub fn selftest() -> EeveeMaterialResult<usize> {
         format!(
             "stack coupling two-flux oracle worst={:.6}",
             oracle_worst
+        )
+        .as_str(),
+    )?;
+    passed += 1;
+    // Shares face (core compose sync): zero share
+    // either side is the old single factor exact,
+    // black exact 1, white furnace (1-R)*coupling
+    // = 1, and the product form over-reads white
+    // by exactly 1/(1-a*b). Welcome-body shares:
+    // a = base sr at roughness 0.35, b = coat
+    // 0.6 * sr(0.1); combined below product on
+    // every body channel (negative probe: the
+    // product form fails the furnace identity).
+    let a_sh = crate::env::interface_ms_avg(
+        0.35,
+        [0.04, 0.04, 0.04],
+        1.0,
+    )[0];
+    let b_sh = 0.6 * crate::coat::clearcoat_sr(0.1);
+    let body_rho = [0.94f32, 0.27, 0.045];
+    let combined = stack_coupling_shares(
+        body_rho,
+        [a_sh, a_sh, a_sh],
+        b_sh,
+    );
+    let mut prod = [0.0f32; 3];
+    let mut c = 0usize;
+    while c < 3 {
+        prod[c] = 1.0 / (1.0 - body_rho[c] * a_sh)
+            * (1.0 / (1.0 - body_rho[c] * b_sh));
+        c += 1;
+    }
+    let white_c = stack_coupling_shares(
+        [1.0, 1.0, 1.0],
+        [a_sh, a_sh, a_sh],
+        b_sh,
+    )[0];
+    let r_stack = layer_combine(a_sh, b_sh);
+    let white_prod = 1.0 / (1.0 - a_sh)
+        * (1.0 / (1.0 - b_sh));
+    expect(
+        stack_coupling_shares(body_rho, [0.0; 3], b_sh)
+            == crate::coat::clearcoat_coupling(
+                body_rho, 0.6, 0.1,
+            )
+            && stack_coupling_shares(
+                body_rho, [a_sh; 3], 0.0,
+            ) == crate::env::diffuse_coupling(
+                body_rho, 0.35, [0.04; 3], 1.0,
+            )
+            && stack_coupling_shares(
+                [0.0; 3], [a_sh; 3], b_sh,
+            ) == [1.0, 1.0, 1.0]
+            && close(
+                (1.0 - r_stack) * white_c,
+                1.0,
+                1e-6,
+            )
+            && close(
+                white_prod / white_c,
+                1.0 / (1.0 - a_sh * b_sh),
+                1e-5,
+            )
+            && combined[0] < prod[0]
+            && combined[1] < prod[1]
+            && combined[2] < prod[2]
+            && prod[0] / combined[0] > 1.001
+            && prod[0] / combined[0] < 1.01,
+        format!(
+            "stack shares compose sync a={:.6} b={:.6} bodyR combined={:.6} product={:.6} ratio={:.6} white ratio={:.6}",
+            a_sh,
+            b_sh,
+            combined[0],
+            prod[0],
+            prod[0] / combined[0],
+            white_prod / white_c
         )
         .as_str(),
     )?;

@@ -230,6 +230,28 @@ let () =
     (Printf.sprintf "stackCoup %.4f both01 %.4f"
        (value "stack_coup_white_both")
        (value "underside_both_r035_mu01"));
+  (* Shares face (core compose two-flux sync):
+     welcome body R combined below the old product
+     of base/coat couplings; independent closed
+     form here from the printed shares a/b *)
+  let a = value "stack_shares_a" in
+  let b = value "stack_shares_b" in
+  let r_stack = a +. (1. -. a) *. (1. -. a) *. b
+                /. (1. -. a *. b) in
+  let combined = 1. /. (1. -. 0.94 *. r_stack) in
+  check "stack shares body combined below product"
+    (near (value "stack_shares_body_r") combined 0.0005
+     && value "stack_shares_body_r"
+        < value "stack_shares_body_r_product"
+     && value "stack_shares_body_r_product"
+        /. value "stack_shares_body_r" > 1.001
+     && value "stack_shares_body_r_product"
+        /. value "stack_shares_body_r" < 1.01)
+    (Printf.sprintf "a %.4f b %.4f combined %.4f product %.4f ratio %.6f"
+       a b (value "stack_shares_body_r")
+       (value "stack_shares_body_r_product")
+       (value "stack_shares_body_r_product"
+        /. value "stack_shares_body_r"));
   (* LUT texture binding: 17x18 RGBA8 texels carrying
      sheen/coat (rows 0..8) and GGX env A/B (rows
      9..17) as 16-bit fixed-point pairs; decoded

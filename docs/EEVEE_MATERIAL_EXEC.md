@@ -1436,3 +1436,62 @@ rough1 s_s=0.2418、coat rough1 s_c=0.0465）乘积
   Heitz/fiber walk。
 - 方向性 envAtlas/LTC/G-buffer SSS 仍 blocked
   （他线面）；真显卡未验（SwiftShader 软件 Vulkan）。
+
+## core compose coupling two-flux 同步（SwiftShader）
+
+上一节残余「hb_eevee_core compose 仍乘积形 coupling
+（跨线，待 line1 同步合并形）」本节攻掉（线2 执行，
+compose 直射/间接两面）。诊断：compose diffuse 乘
+clearcoat_coupling × diffuse_coupling 两独立因子，
+与材料侧三层乘积同一缺陷的两层版——上层返回通量须
+再穿下层，乘积形重复计层间反弹，白 ρ=1 多读
+1/(1-a·b)（a=base sr、b=w·sr_coat）。welcome body
+（ρ_R=0.94、base rough 0.35 a=0.071081、coat
+0.6×sr(0.1) b=0.051336）：乘积 1.125932 vs 合并
+1.121840，比 1.003648，即 body diffuse R 通道此前
+高估 0.36%（G/B 更小）；白比 1/(1-ab)=1.003662。
+bob traced 仍唯一验收；帧只进 `build/`，不进
+preview/台账。GPL/BSL 一行不抄。
+
+- 形态（`nesting.rt` stack_coupling_shares +
+  lib 导出）：显式 shares 两层合并
+  R=layer_combine(lower,upper)、耦合 1/(1-ρR)；
+  stack_diffuse_coupling 改经此面（算式等价，
+  stack_coup_white_both 1.444428 不变、both01
+  炉温 1.002011 不变、ball disc 0.315980 不变）。
+  compose_lighting/compose_indirect 改价此面：
+  diffuse_fresnel_mode 0 传 lower=0、coat w=0 传
+  upper=0，均精确退化旧单因子；双关恰 1。
+- 量化（2027-01-02 本机 SwiftShader 软件 Vulkan，
+  非真 GPU；基线先复现 selftest 150、probe 78 ok、
+  bloom glow 68064）：body R 合并 **1.121840** vs
+  乘积 1.125932（**-0.36%** diffuse R）；白炉
+  (1-R)·coupling=1 精确。bloom glow bright
+  **68064 不变非零**，welcome 五比值 body 0.921 /
+  floor 1.131 / backdrop 1.072 / softbox_l 0.899 /
+  logo 0.960 不变（材料面未动）。
+- 验证：selftest main 150→**151**（shares +1：
+  双侧零 share 精确退化 clearcoat/diffuse 单因子、
+  黑恰 1、白炉恒等、乘积比=1/(1-ab) pin、body
+  三通道合并<乘积）；CPU probe 78→**79 ok**（新增
+  shares 检查，OCaml 独立闭式对拍 combined）；
+  gpu_probe **81 ok** 全绿，readback bad 0。
+  compose 整帧执行被他线 WIP 挡住未冒称：core
+  probe compose bodies 编译仅 1 error
+  （post thickness_far 未落、compose_volume_post
+  调用点未适配，line1 s41 已登记同一 blocker），
+  本节两文件无 error；compose 帧 delta 与
+  bloom/reflect 帧门待 post 落地后复测。
+
+### 残余（loud 登记，不假修）
+
+- shade_pixel（welcome_shade，Schlick 常数、无材料
+  依赖）仍乘积形 coupling（a=b=w·0.085 量级，
+  白多读约 0.4%）：该文件为 line1 活跃面，本节
+  未碰，待其同步或线2 下节。
+- 单层炉温略 under（sheen 0.996/coat 0.994）与
+  sheen-lobe-under-coat mirror 形、二阶 cross
+  terms 未执行（上节残余不变）。
+- compose 帧级 delta 未测（post WIP blocker 如上）；
+  方向性 envAtlas/LTC/G-buffer SSS 仍 blocked
+  （他线面）；真显卡未验（SwiftShader 软件 Vulkan）。
