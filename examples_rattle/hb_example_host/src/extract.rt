@@ -1,0 +1,894 @@
+// Extract: ExampleScene over the HumanApp World -> humanoc-project/1 text -> bob .pipe.
+//
+// This is the Bevy render-world Extract analogue for examples: the
+// ECS scene the Startup/Update systems built is frozen into the
+// project text tools/humanoc.ml + hb_cli consume, in spawn order,
+// deterministically. Values are fetched through hb_ecs
+// TypedQuery/TypedQuery2 over the typed columns — never from a
+// host-side copy — and validate_sync runs first, so presence/value
+// desync in either direction is a loud error, not a skipped or
+// invented scene element. The extracted text is immediately
+// re-parsed by hb_plugins_bob::project::parse_project and
+// validated as a BuildSnapshot, so Extract can never hand bob a
+// project the real pipeline would reject — and extract_pipe runs
+// the same snapshot through pipe_writer::render_pipe, the only
+// .pipe writer (PLAN iron rule 3), proving the pipe surface
+// without spawning bob.
+//
+// Line order: schema header, then buckets. Default bucket order
+// is canonical (rig, ground, camera, light, fog, bloom,
+// background, exposure, shutter, lens, part), matching the
+// flagship committed .humanoc files. An example whose committed
+// file orders buckets differently declares the order once via
+// host::set_extract_layout; Extract requires a declared layout
+// to cover exactly the buckets present (missing/extra is loud).
+// Inside the rig bucket, bone/clip/clipdecl/clippose lines are
+// in spawn order; inside part, part/mat lines are in spawn
+// order (meshlet/pccm mat interleaving). Rig references (bone
+// parents, clippose clip/bone, part bone binding, mat part) are
+// validated here: a dangling reference fails Extract, never
+// reaches bob. rig=custom iff at least one RigBone exists;
+// clips/poses/bindings without bones are loud errors.
+
+use crate::scene::ExampleScene;
+use crate::{
+    with_scene, AreaLight, Camera3d, FurCoat, Material, MaterialOverride,
+    MeshPart, PartTransform, PointLight, RigBone, RigClip, RigClipPose,
+    RigPose,
+    SceneSettings,
+    SpotLight, SunLight, TextureOverride, Transform3,
+};
+use hb_app::HumanApp;
+use hb_ecs::entity::Entity;
+use hb_ecs::error::EcsResult;
+use hb_ecs::query::QuerySpec;
+use hb_ecs::tick::Tick;
+use hb_ecs::typed_query::{TypedQuery, TypedQuery2};
+use hb_plugins_bob::pipe_writer;
+use hb_plugins_bob::project;
+
+/// Identity header of the extracted project (the schema=/character/
+/// topology/params_hash lines). rig is derived from RigBone
+/// presence (custom) or its absence (none), never declared twice.
+#[derive(Drop, Clone, Copy)]
+pub struct ProjectMeta {
+    pub character_id: u64,
+    pub topology: &'static str,
+    pub params_hash: &'static str,
+}
+
+/// Project-number formatting: 10 decimal places, trailing zeros and
+/// a bare dot trimmed, -0 normalised to 0. Matches the committed
+/// .humanoc spellings (0.486, -2.5, 3000, 0.035) so equivalence
+/// diffs stay clean. Non-finite values are loud errors.
+pub fn fmt_num(value: f64) -> Result<String, String> {
+    if !value.is_finite() {
+        return Err(format!("hb_example_host: non-finite number {}", value));
+    }
+    let raw = format!("{:.10}", value);
+    let trimmed = raw.trim_end_matches('0').trim_end_matches('.');
+    if trimmed == "-0" || trimmed.is_empty() {
+        return Ok(String::from("0"));
+    }
+    Ok(String::from(trimmed))
+}
+
+fn triple(v: (f64, f64, f64)) -> Result<String, String> {
+    Ok(format!(
+        "{},{},{}",
+        fmt_num(v.0)?,
+        fmt_num(v.1)?,
+        fmt_num(v.2)?
+    ))
+}
+
+fn fetch<'a, T: hb_ecs::component::Component>(
+    query: &TypedQuery<T>,
+    app: &'a HumanApp,
+    scene: &'a ExampleScene,
+    entity: Entity,
+) -> Result<Option<&'a T>, String>
+where
+    crate::ExampleColumns: hb_ecs::macros::TypedComponentColumn<T>,
+{
+    let found: EcsResult<Option<&T>> = query.get(app.world(), &scene.columns, entity);
+    found.map_err(|e| format!("hb_example_host: extract query: {:?}", e))
+}
+
+/// Push a per-part override line (mat=/texture=/fur=), replacing
+/// any earlier line for the same part+kind: a later override
+/// supersedes the earlier one (Bevy insert-replace semantics),
+/// and the project parser rejects duplicate override lines for
+/// one part, so emitting both would produce an invalid project.
+fn push_override_line(lines: &mut Vec<String>, prefix: &str, line: String) {
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].as_str() == prefix
+            || lines[i].starts_with(format!("{};", prefix).as_str())
+        {
+            lines.remove(i);
+        } else {
+            i = i + 1;
+        }
+    }
+    lines.push(line);
+}
+
+fn contains(names: &Vec<String>, name: &str) -> bool {
+    let mut i = 0;
+    while i < names.len() {
+        if names[i].as_str() == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+/// Bone reference resolves if spawned, or if it is bob's
+/// mirrored _r twin of a spawned _l bone (pipe_writer:
+/// "bob mirrors x_l to x_r"; animated_mesh clippose/part
+/// reference frontupper_r with only frontupper_l declared).
+fn bone_known(names: &Vec<String>, name: &str) -> bool {
+    if contains(names, name) {
+        return true;
+    }
+    if name.ends_with("_r") {
+        let mut mirror = String::from(&name[..name.len() - 2]);
+        mirror.push_str("_l");
+        return contains(names, mirror.as_str());
+    }
+    false
+}
+
+/// One presentation bucket: name + its lines in spawn order.
+#[derive(Drop)]
+struct Bucket {
+    name: &'static str,
+    lines: Vec<String>,
+}
+
+fn extract_from(
+    app: &HumanApp,
+    scene: &ExampleScene,
+    meta: &ProjectMeta,
+) -> Result<String, String> {
+    scene.validate_sync(app)?;
+    let spec = || QuerySpec::since(app.world(), Tick::ZERO);
+    let cameras: TypedQuery<Camera3d> = TypedQuery::new(spec());
+    let point_lights: TypedQuery<PointLight> = TypedQuery::new(spec());
+    let area_lights: TypedQuery<AreaLight> = TypedQuery::new(spec());
+    let sun_lights: TypedQuery<SunLight> = TypedQuery::new(spec());
+    let spot_lights: TypedQuery<SpotLight> = TypedQuery::new(spec());
+    let settings_q: TypedQuery<SceneSettings> = TypedQuery::new(spec());
+    let parts_q: TypedQuery<MeshPart> = TypedQuery::new(spec());
+    let part_material: TypedQuery2<MeshPart, Material> = TypedQuery2::new(spec());
+    let transforms: TypedQuery<Transform3> = TypedQuery::new(spec());
+    let bones_q: TypedQuery<RigBone> = TypedQuery::new(spec());
+    let clips_q: TypedQuery<RigClip> = TypedQuery::new(spec());
+    let poses_q: TypedQuery<RigClipPose> = TypedQuery::new(spec());
+    let mats_q: TypedQuery<MaterialOverride> = TypedQuery::new(spec());
+    let textures_q: TypedQuery<TextureOverride> = TypedQuery::new(spec());
+    let furs_q: TypedQuery<FurCoat> = TypedQuery::new(spec());
+    let static_poses_q: TypedQuery<RigPose> = TypedQuery::new(spec());
+    let part_transforms_q: TypedQuery<PartTransform> =
+        TypedQuery::new(spec());
+
+    let mut camera_line: Option<String> = None;
+    let mut light_lines: Vec<String> = Vec::new();
+    let mut part_lines: Vec<String> = Vec::new();
+    let mut rig_lines: Vec<String> = Vec::new();
+    let mut bloom_line: Option<String> = None;
+    let mut background_line: Option<String> = None;
+    let mut ground_line: Option<String> = None;
+    let mut fog_line: Option<String> = None;
+    let mut exposure_line: Option<String> = None;
+    let mut tonemap_line: Option<String> = None;
+    let mut environment_line: Option<String> = None;
+    let mut shutter_line: Option<String> = None;
+    let mut lens_line: Option<String> = None;
+    let mut asset_lines: Vec<String> = Vec::new();
+    let mut height_line: Option<String> = None;
+    let mut bounces_line: Option<String> = None;
+    let mut aperture_line: Option<String> = None;
+    let mut focus_line: Option<String> = None;
+    // Reference tables for loud validation (names only; the lines
+    // above are the presentation, these prove they resolve).
+    let mut bone_names: Vec<String> = Vec::new();
+    let mut bone_parents: Vec<(String, String)> = Vec::new();
+    let mut clip_names: Vec<String> = Vec::new();
+    let mut pose_refs: Vec<(String, String)> = Vec::new();
+    let mut static_pose_bones: Vec<String> = Vec::new();
+    let mut part_names: Vec<String> = Vec::new();
+    let mut part_bones: Vec<(String, String)> = Vec::new();
+    let mut mat_parts: Vec<String> = Vec::new();
+    let mut texture_parts: Vec<String> = Vec::new();
+    let mut fur_parts: Vec<String> = Vec::new();
+    let mut transform_parts: Vec<String> = Vec::new();
+    let mut part_count = 0usize;
+
+    let mut i = 0;
+    while i < scene.spawn_order.len() {
+        let e = scene.spawn_order[i];
+        if let Some(camera) = fetch(&cameras, app, scene, e)? {
+            if camera_line.is_some() {
+                return Err(String::from(
+                    "hb_example_host: extract found two Camera3d entities; \
+                     the project format has one camera= line",
+                ));
+            }
+            camera_line = Some(format!(
+                "camera={}:{}:{}",
+                triple(camera.at)?,
+                triple(camera.look)?,
+                fmt_num(camera.fov)?
+            ));
+        }
+        if let Some(light) = fetch(&point_lights, app, scene, e)? {
+            light_lines.push(format!(
+                "light=point:{}:{}:{}:{}",
+                triple(light.at)?,
+                triple(light.color)?,
+                fmt_num(light.power)?,
+                fmt_num(light.radius)?
+            ));
+        }
+        if let Some(light) = fetch(&area_lights, app, scene, e)? {
+            light_lines.push(format!(
+                "light=area:{}:{}:{}:{}:{},{}",
+                triple(light.at)?,
+                triple(light.look)?,
+                triple(light.color)?,
+                fmt_num(light.power)?,
+                fmt_num(light.size.0)?,
+                fmt_num(light.size.1)?
+            ));
+        }
+        if let Some(light) = fetch(&sun_lights, app, scene, e)? {
+            light_lines.push(format!(
+                "light=sun:{}:{}:{}",
+                triple(light.dir)?,
+                triple(light.color)?,
+                fmt_num(light.power)?
+            ));
+        }
+        if let Some(light) = fetch(&spot_lights, app, scene, e)? {
+            light_lines.push(format!(
+                "light=spot:{}:{}:{}:{}:{}:{}:{}",
+                triple(light.at)?,
+                triple(light.look)?,
+                triple(light.color)?,
+                fmt_num(light.power)?,
+                fmt_num(light.radius)?,
+                fmt_num(light.angle)?,
+                fmt_num(light.blend)?
+            ));
+        }
+        if let Some(settings) = fetch(&settings_q, app, scene, e)? {
+            if settings.bloom >= 0.0 {
+                bloom_line = Some(format!("bloom={}", fmt_num(settings.bloom)?));
+            }
+            if let Some((r, g, b, strength)) = settings.background {
+                background_line = Some(match strength {
+                    Some(s) => format!(
+                        "background={}:{}",
+                        triple((r, g, b))?,
+                        fmt_num(s)?
+                    ),
+                    None => format!("background={}", triple((r, g, b))?),
+                });
+            }
+            if let Some(ground) = settings.ground {
+                ground_line = Some(format!(
+                    "ground={}",
+                    if ground { "true" } else { "false" }
+                ));
+            }
+            if let Some((density, height)) = settings.fog {
+                fog_line = Some(match height {
+                    Some(height) => format!(
+                        "fog={}:{}",
+                        fmt_num(density)?,
+                        fmt_num(height)?
+                    ),
+                    None => format!("fog={}", fmt_num(density)?),
+                });
+            }
+            if let Some(value) = settings.exposure {
+                exposure_line = Some(format!("exposure={}", fmt_num(value)?));
+            }
+            if let Some(name) = &settings.tonemap {
+                tonemap_line = Some(format!("tonemap={}", name));
+            }
+            if let Some((atlas, intensity, room_box)) = &settings.environment {
+                environment_line = Some(match room_box {
+                    Some((center, half)) => format!(
+                        "environment={}:{}:{}:{}",
+                        atlas,
+                        fmt_num(*intensity)?,
+                        triple(*center)?,
+                        triple(*half)?
+                    ),
+                    None => format!(
+                        "environment={}:{}",
+                        atlas,
+                        fmt_num(*intensity)?
+                    ),
+                });
+            }
+            if let Some(value) = settings.shutter {
+                shutter_line = Some(format!("shutter={}", fmt_num(value)?));
+            }
+            if let Some(value) = settings.lens {
+                lens_line = Some(format!("lens={}", fmt_num(value)?));
+            }
+            if let Some(value) = settings.height {
+                height_line = Some(format!("height={}", fmt_num(value)?));
+            }
+            if let Some(value) = settings.bounces {
+                bounces_line = Some(format!("bounces={}", value));
+            }
+            if let Some(value) = settings.aperture {
+                aperture_line =
+                    Some(format!("aperture={}", fmt_num(value)?));
+            }
+            if let Some(value) = settings.focus {
+                focus_line = Some(format!("focus={}", fmt_num(value)?));
+            }
+            let mut ai = 0;
+            while ai < settings.assets.len() {
+                asset_lines.push(format!("asset={}", settings.assets[ai]));
+                ai += 1;
+            }
+        }
+        if let Some(bone) = fetch(&bones_q, app, scene, e)? {
+            bone_names.push(bone.name.clone());
+            bone_parents.push((bone.name.clone(), bone.parent.clone()));
+            rig_lines.push(format!(
+                "bone={}:{}:{}:{}",
+                bone.name,
+                bone.parent,
+                triple(bone.head)?,
+                triple(bone.tail)?
+            ));
+        }
+        if let Some(clip) = fetch(&clips_q, app, scene, e)? {
+            clip_names.push(clip.name.clone());
+            if clip.selected {
+                rig_lines.push(format!("clip={}", clip.name));
+            }
+            rig_lines.push(format!(
+                "clipdecl={}:{}",
+                clip.name,
+                fmt_num(clip.seconds)?
+            ));
+        }
+        if let Some(pose) = fetch(&poses_q, app, scene, e)? {
+            pose_refs.push((pose.clip.clone(), pose.bone.clone()));
+            rig_lines.push(format!(
+                "clippose={}:{}:{}:{}",
+                pose.clip,
+                pose.bone,
+                triple(pose.from)?,
+                triple(pose.to)?
+            ));
+        }
+        if let Some(pose) = fetch(&static_poses_q, app, scene, e)? {
+            static_pose_bones.push(pose.bone.clone());
+            rig_lines.push(format!(
+                "pose={}:{}",
+                pose.bone,
+                triple(pose.rot)?
+            ));
+        }
+        if let Some(mat) = fetch(&mats_q, app, scene, e)? {
+            mat_parts.push(mat.part.clone());
+            let mut line = format!("mat={}", mat.part);
+            let mut fi = 0;
+            while fi < mat.order.len() {
+                let field = mat.order[fi].as_str();
+                let value = match field {
+                    "alpha" => mat.alpha.map(|v| fmt_num(v)).transpose()?,
+                    "clearcoat" => {
+                        mat.clearcoat.map(|v| fmt_num(v)).transpose()?
+                    }
+                    "metallic" => {
+                        mat.metallic.map(|v| fmt_num(v)).transpose()?
+                    }
+                    "roughness" => {
+                        mat.roughness.map(|v| fmt_num(v)).transpose()?
+                    }
+                    "emissive" => mat.emissive.map(|v| triple(v)).transpose()?,
+                    "emission" => {
+                        mat.emission.map(|v| fmt_num(v)).transpose()?
+                    }
+                    "sheen" => mat.sheen.map(|v| fmt_num(v)).transpose()?,
+                    "subsurface" => {
+                        mat.subsurface.map(|v| fmt_num(v)).transpose()?
+                    }
+                    "sss_radius" => {
+                        mat.sss_radius.map(|v| fmt_num(v)).transpose()?
+                    }
+                    other => {
+                        return Err(format!(
+                            "hb_example_host: mat order field '{}' unknown",
+                            other
+                        ))
+                    }
+                };
+                match value {
+                    Some(text) => {
+                        line.push_str(format!(";{}={}", field, text).as_str());
+                    }
+                    None => {
+                        return Err(format!(
+                            "hb_example_host: mat order field '{}' is unset",
+                            field
+                        ))
+                    }
+                }
+                fi = fi + 1;
+            }
+            push_override_line(&mut part_lines, format!("mat={}", mat.part).as_str(), line);
+        }
+        if let Some(coat) = fetch(&furs_q, app, scene, e)? {
+            fur_parts.push(coat.part.clone());
+            let mut line = format!("fur={}", coat.part);
+            let mut fi = 0;
+            while fi < coat.order.len() {
+                let field = coat.order[fi].as_str();
+                let value = match field {
+                    "length" => coat.length.map(|v| fmt_num(v)).transpose()?,
+                    "density" => coat.density.map(|v| fmt_num(v)).transpose()?,
+                    "thick" => coat.thick.map(|v| fmt_num(v)).transpose()?,
+                    "lift" => coat.lift.map(|v| fmt_num(v)).transpose()?,
+                    "clump" => coat.clump.map(|v| fmt_num(v)).transpose()?,
+                    "curl" => coat.curl.map(|v| fmt_num(v)).transpose()?,
+                    "jitter" => coat.jitter.map(|v| fmt_num(v)).transpose()?,
+                    "lie" => coat.lie.map(|v| triple(v)).transpose()?,
+                    "color" => coat.color.map(|v| triple(v)).transpose()?,
+                    "tip" => coat.tip.map(|v| triple(v)).transpose()?,
+                    other => {
+                        return Err(format!(
+                            "hb_example_host: fur order field '{}' unknown",
+                            other
+                        ))
+                    }
+                };
+                match value {
+                    Some(text) => {
+                        line.push_str(format!(";{}={}", field, text).as_str());
+                    }
+                    None => {
+                        return Err(format!(
+                            "hb_example_host: fur order field '{}' is unset",
+                            field
+                        ))
+                    }
+                }
+                fi = fi + 1;
+            }
+            push_override_line(&mut part_lines, format!("fur={}", coat.part).as_str(), line);
+        }
+        if let Some(tex) = fetch(&textures_q, app, scene, e)? {
+            texture_parts.push(tex.part.clone());
+            let mut line = format!("texture={}", tex.part);
+            if let Some(v) = &tex.file {
+                line.push_str(format!(";file={}", v).as_str());
+            }
+            if let Some(v) = &tex.rough {
+                line.push_str(format!(";rough={}", v).as_str());
+            }
+            if let Some(v) = &tex.bump {
+                line.push_str(format!(";bump={}", v).as_str());
+            }
+            if let Some(v) = &tex.normal {
+                line.push_str(format!(";normal={}", v).as_str());
+            }
+            if let Some(v) = tex.tscale {
+                line.push_str(format!(";tscale={}", fmt_num(v)?).as_str());
+            }
+            if let Some(v) = tex.uv {
+                line.push_str(
+                    format!(";uv={}", if v { "true" } else { "false" }).as_str(),
+                );
+            }
+            push_override_line(&mut part_lines, format!("texture={}", tex.part).as_str(), line);
+        }
+        if let Some(tr) = fetch(&part_transforms_q, app, scene, e)? {
+            transform_parts.push(tr.part.clone());
+            let mut line = format!("transform={}", tr.part);
+            if let Some(v) = tr.pos {
+                line.push_str(format!(";pos={}", triple(v)?).as_str());
+            }
+            if let Some(v) = tr.rot {
+                line.push_str(format!(";rot={}", triple(v)?).as_str());
+            }
+            if let Some(v) = tr.scale {
+                line.push_str(format!(";scale={}", triple(v)?).as_str());
+            }
+            push_override_line(
+                &mut part_lines,
+                format!("transform={}", tr.part).as_str(),
+                line,
+            );
+        }
+        if let Some(part) = fetch(&parts_q, app, scene, e)? {
+            let pair = part_material
+                .get(app.world(), &scene.columns, e)
+                .map_err(|err| format!("hb_example_host: extract query: {:?}", err))?;
+            let material = match pair {
+                Some((_, material)) => material,
+                None => {
+                    return Err(format!(
+                        "hb_example_host: part '{}' has no Material component",
+                        part.name
+                    ))
+                }
+            };
+            if let Some(transform) = fetch(&transforms, app, scene, e)? {
+                if transform.x != 0.0 || transform.y != 0.0 || transform.z != 0.0 {
+                    return Err(format!(
+                        "hb_example_host: part '{}' has non-zero Transform3 \
+                         ({}, {}, {}); .humanoc has no per-part transform yet \
+                         (gap G3, docs/EXAMPLES_RATTLE.md) — bake placement \
+                         into the GLB via gen.ml",
+                        part.name, transform.x, transform.y, transform.z
+                    ));
+                }
+            }
+            part_count = part_count + 1;
+            part_names.push(part.name.clone());
+            if !part.bone.is_empty() && part.bone.as_str() != "-" {
+                part_bones.push((part.name.clone(), part.bone.clone()));
+            }
+            let mut line = format!(
+                "part={}:{}:{}:{}",
+                part.name,
+                part.file,
+                material.preset,
+                triple((material.r, material.g, material.b))?
+            );
+            if !part.group.is_empty() {
+                line.push(':');
+                line.push_str(if part.bone.is_empty() {
+                    "-"
+                } else {
+                    part.bone.as_str()
+                });
+                line.push(':');
+                line.push_str(part.group.as_str());
+            } else if !part.bone.is_empty() {
+                line.push(':');
+                line.push_str(part.bone.as_str());
+            }
+            part_lines.push(line);
+            // Declared exact component count rides right after
+            // its part= line (components=<part>:<n>); 1 is the
+            // undeclared default and a direct-bundle 1 is loud.
+            if part.declared_components == 1 {
+                return Err(format!(
+                    "hb_example_host: part '{}' declared_components=1 \
+                     (undeclared default, must be 0 or >= 2)",
+                    part.name
+                ));
+            }
+            if part.declared_components >= 2 {
+                part_lines.push(format!(
+                    "components={}:{}",
+                    part.name, part.declared_components
+                ));
+            }
+        }
+        i = i + 1;
+    }
+
+    let camera_line = match camera_line {
+        Some(line) => line,
+        None => {
+            return Err(String::from(
+                "hb_example_host: extract found no Camera3d entity",
+            ))
+        }
+    };
+    if part_count == 0 {
+        return Err(String::from(
+            "hb_example_host: extract found no MeshPart entities",
+        ));
+    }
+
+    // Rig reference validation: every name must resolve.
+    let rigged = !bone_names.is_empty();
+    if !rigged
+        && (!clip_names.is_empty() || !pose_refs.is_empty()
+            || !static_pose_bones.is_empty() || !part_bones.is_empty())
+    {
+        return Err(String::from(
+            "hb_example_host: clip/clippose/part bone binding without any RigBone (rig would be none)",
+        ));
+    }
+    let mut j = 0;
+    while j < bone_parents.len() {
+        let parent = bone_parents[j].1.as_str();
+        if parent != "-" && !contains(&bone_names, parent) {
+            return Err(format!(
+                "hb_example_host: bone '{}' parent '{}' is not a spawned bone",
+                bone_parents[j].0, parent
+            ));
+        }
+        j = j + 1;
+    }
+    j = 0;
+    while j < pose_refs.len() {
+        if !contains(&clip_names, pose_refs[j].0.as_str()) {
+            return Err(format!(
+                "hb_example_host: clippose clip '{}' is not a spawned clip",
+                pose_refs[j].0
+            ));
+        }
+        if !bone_known(&bone_names, pose_refs[j].1.as_str()) {
+            return Err(format!(
+                "hb_example_host: clippose bone '{}' is not a spawned bone",
+                pose_refs[j].1
+            ));
+        }
+        j = j + 1;
+    }
+    j = 0;
+    while j < static_pose_bones.len() {
+        if !bone_known(&bone_names, static_pose_bones[j].as_str()) {
+            return Err(format!(
+                "hb_example_host: pose bone '{}' is not a spawned bone",
+                static_pose_bones[j]
+            ));
+        }
+        j = j + 1;
+    }
+    j = 0;
+    while j < part_bones.len() {
+        for one in part_bones[j].1.split('+') {
+            if !bone_known(&bone_names, one) {
+                return Err(format!(
+                    "hb_example_host: part '{}' bone '{}' is not a spawned bone",
+                    part_bones[j].0, one
+                ));
+            }
+        }
+        j = j + 1;
+    }
+    j = 0;
+    while j < mat_parts.len() {
+        if !contains(&part_names, mat_parts[j].as_str()) {
+            return Err(format!(
+                "hb_example_host: mat override part '{}' is not a spawned part",
+                mat_parts[j]
+            ));
+        }
+        j = j + 1;
+    }
+    j = 0;
+    while j < fur_parts.len() {
+        if !contains(&part_names, fur_parts[j].as_str()) {
+            return Err(format!(
+                "hb_example_host: fur coat part '{}' is not a spawned part",
+                fur_parts[j]
+            ));
+        }
+        j = j + 1;
+    }
+    j = 0;
+    while j < transform_parts.len() {
+        if !contains(&part_names, transform_parts[j].as_str()) {
+            return Err(format!(
+                "hb_example_host: part transform part '{}' is not a spawned part",
+                transform_parts[j]
+            ));
+        }
+        j = j + 1;
+    }
+    j = 0;
+    while j < texture_parts.len() {
+        if !contains(&part_names, texture_parts[j].as_str()) {
+            return Err(format!(
+                "hb_example_host: texture override part '{}' is not a spawned part",
+                texture_parts[j]
+            ));
+        }
+        j = j + 1;
+    }
+
+    // Buckets in canonical order; a declared layout reorders them
+    // and must cover exactly the buckets present.
+    let mut rig_bucket: Vec<String> = Vec::new();
+    rig_bucket.push(String::from(if rigged { "rig=custom" } else { "rig=none" }));
+    for line in &rig_lines {
+        rig_bucket.push(line.clone());
+    }
+    let mut buckets: Vec<Bucket> = Vec::new();
+    if let Some(line) = height_line {
+        buckets.push(Bucket { name: "height", lines: vec![line] });
+    }
+    buckets.push(Bucket { name: "rig", lines: rig_bucket });
+    if let Some(line) = ground_line {
+        buckets.push(Bucket { name: "ground", lines: vec![line] });
+    }
+    if let Some(line) = bounces_line {
+        buckets.push(Bucket { name: "bounces", lines: vec![line] });
+    }
+    let mut camera_bucket: Vec<String> = Vec::new();
+    camera_bucket.push(camera_line);
+    buckets.push(Bucket { name: "camera", lines: camera_bucket });
+    if !light_lines.is_empty() {
+        buckets.push(Bucket { name: "light", lines: light_lines });
+    }
+    if let Some(line) = fog_line {
+        buckets.push(Bucket { name: "fog", lines: vec![line] });
+    }
+    if let Some(line) = bloom_line {
+        buckets.push(Bucket { name: "bloom", lines: vec![line] });
+    }
+    if let Some(line) = aperture_line {
+        buckets.push(Bucket { name: "aperture", lines: vec![line] });
+    }
+    if let Some(line) = focus_line {
+        buckets.push(Bucket { name: "focus", lines: vec![line] });
+    }
+    if let Some(line) = background_line {
+        buckets.push(Bucket { name: "background", lines: vec![line] });
+    }
+    if let Some(line) = exposure_line {
+        buckets.push(Bucket { name: "exposure", lines: vec![line] });
+    }
+    if let Some(line) = tonemap_line {
+        buckets.push(Bucket { name: "tonemap", lines: vec![line] });
+    }
+    if let Some(line) = environment_line {
+        buckets.push(Bucket { name: "environment", lines: vec![line] });
+    }
+    if let Some(line) = shutter_line {
+        buckets.push(Bucket { name: "shutter", lines: vec![line] });
+    }
+    if let Some(line) = lens_line {
+        buckets.push(Bucket { name: "lens", lines: vec![line] });
+    }
+    if !asset_lines.is_empty() {
+        buckets.push(Bucket { name: "asset", lines: asset_lines });
+    }
+    buckets.push(Bucket { name: "part", lines: part_lines });
+
+    let order: Vec<String> = match scene.layout.clone() {
+        Some(layout) => {
+            // Exact cover: every present bucket declared, every
+            // declared bucket present.
+            let mut a = 0;
+            while a < buckets.len() {
+                if !contains(&layout, buckets[a].name) {
+                    return Err(format!(
+                        "hb_example_host: extract layout omits present bucket '{}'",
+                        buckets[a].name
+                    ));
+                }
+                a = a + 1;
+            }
+            let mut b = 0;
+            while b < layout.len() {
+                let mut present = false;
+                let mut c = 0;
+                while c < buckets.len() {
+                    if buckets[c].name == layout[b].as_str() {
+                        present = true;
+                    }
+                    c = c + 1;
+                }
+                if !present {
+                    return Err(format!(
+                        "hb_example_host: extract layout declares absent bucket '{}'",
+                        layout[b]
+                    ));
+                }
+                b = b + 1;
+            }
+            layout
+        }
+        None => {
+            let mut names: Vec<String> = Vec::new();
+            let mut a = 0;
+            while a < buckets.len() {
+                names.push(String::from(buckets[a].name));
+                a = a + 1;
+            }
+            names
+        }
+    };
+
+    let mut out = String::new();
+    out.push_str("# Extracted by hb_example_host from the Rattle example ECS scene.\n");
+    out.push_str("# Source of truth is the example main.rt; do not hand-edit.\n");
+    out.push_str("schema=humanoc-project/1\n");
+    out.push_str(format!("character_id={}\n", meta.character_id).as_str());
+    out.push_str(format!("topology={}\n", meta.topology).as_str());
+    out.push_str(format!("params_hash={}\n", meta.params_hash).as_str());
+    // A layout declaring "rig" twice splits the bucket: first
+    // occurrence emits only the rig= line, second the bone/clip
+    // stream (transforms order). One occurrence emits both.
+    let mut rig_occurrences = 0;
+    let mut a = 0;
+    while a < order.len() {
+        if order[a].as_str() == "rig" {
+            rig_occurrences = rig_occurrences + 1;
+        }
+        a = a + 1;
+    }
+    let mut rig_seen = 0;
+    let mut a = 0;
+    while a < order.len() {
+        let mut b = 0;
+        while b < buckets.len() {
+            if buckets[b].name == order[a].as_str() {
+                let mut c = 0;
+                while c < buckets[b].lines.len() {
+                    let emit = if order[a].as_str() == "rig"
+                        && rig_occurrences == 2
+                    {
+                        if rig_seen == 0 { c == 0 } else { c > 0 }
+                    } else {
+                        true
+                    };
+                    if emit {
+                        out.push_str(buckets[b].lines[c].as_str());
+                        out.push('\n');
+                    }
+                    c = c + 1;
+                }
+            }
+            b = b + 1;
+        }
+        if order[a].as_str() == "rig" {
+            rig_seen = rig_seen + 1;
+        }
+        a = a + 1;
+    }
+    Ok(out)
+}
+
+/// Freeze an app-bound scene into project text, re-parsed and
+/// validated by the real hb_plugins_bob pipeline before returning.
+pub fn extract_project_from(
+    app: &HumanApp,
+    scene: &ExampleScene,
+    meta: &ProjectMeta,
+) -> Result<String, String> {
+    let text = extract_from(app, scene, meta)?;
+    let snapshot = project::parse_project(text.as_str())
+        .map_err(|e| format!("hb_example_host: extracted project rejected: {}", e.message))?;
+    snapshot
+        .validate()
+        .map_err(|e| format!("hb_example_host: extracted snapshot invalid: {}", e.message))?;
+    Ok(text)
+}
+
+/// The same Extract, lowered through pipe_writer to the .pipe text
+/// bob eval consumes (mount.pipe evidence; bob itself is spawned
+/// only by the OCaml driver, never from Rattle).
+pub fn extract_pipe_from(
+    app: &HumanApp,
+    scene: &ExampleScene,
+    meta: &ProjectMeta,
+) -> Result<String, String> {
+    let text = extract_project_from(app, scene, meta)?;
+    let snapshot = project::parse_project(text.as_str())
+        .map_err(|e| format!("hb_example_host: extracted project rejected: {}", e.message))?;
+    pipe_writer::render_pipe(&snapshot)
+        .map_err(|e| format!("hb_example_host: pipe_writer rejected snapshot: {}", e.message))
+}
+
+/// Legacy free-function Extract over the process-global
+/// (HumanApp, ExampleScene) shim (lib.rt).
+pub fn extract_project(meta: &ProjectMeta) -> Result<String, String> {
+    with_scene(|app, scene| scene.extract_project(app, meta))
+}
+
+/// Legacy free-function pipe Extract over the shim.
+pub fn extract_pipe(meta: &ProjectMeta) -> Result<String, String> {
+    with_scene(|app, scene| scene.extract_pipe(app, meta))
+}

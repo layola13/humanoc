@@ -1,0 +1,534 @@
+// hb_gpu::fog_local_scene — probe scene + readback criteria
+// for the per-light bounding-quad fog pass with shadow
+// atlas (line2, 2026-12-31; docs/FOG_CHANNEL.md section 12).
+// Pure: no Vulkan, no extern. fog_local_frame.rt owns the
+// device chain, fog_local_spirv.rt the hand-assembled
+// shaders (formula mirror of the registered local GLSL,
+// crates/hb_volumetric_fog/shaders/
+// volumetric_fog_local.frag.glsl, probe form below).
+//
+// Registered probe form (deviations named, not hidden):
+// uniform density (height falloff 0, analytic camera
+// transmittance exp(-sigma*s)), sphere interval clip +
+// per-sample spot cone (no cone-quadratic interval clip),
+// fixed 24 unrolled steps (contract localSteps 2..=64 is
+// the CPU reference's variable form), no depth texture
+// (main march already depth-bound, fog_frame.rt; here the
+// interval far end is max_distance), atlas producer is a
+// CPU-uploaded D32 atlas (occluder depth written directly,
+// no shadow-render pass yet), spot slots only (omni cube
+// slots stay CPU contract). What is NOT simplified: one
+// bounding quad draw per light (not fullscreen), additive
+// inscatter only into the RGBA16F fog buffer with alpha
+// (transmittance) write-masked off, exactly one shadow
+// atlas comparison tap per step on the radius-1-texel
+// golden-angle (2.39996 rad/step) spiral, tap clamped
+// inside the light's atlas slot, no normal offset.
+//
+// Scenarios judged from readback (all four clear the fog
+// buffer to the same base (L_ins0, T0), standing in for
+// the main march result):
+//   off    light1 quad drawn, volumetric = 0: zero gain
+//   single light1 quad, clear atlas: warm gain in its
+//          shaft region, none in light2's region
+//   dual   both quads, clear atlas: light2 region gains,
+//          light1 region unchanged (additive, no T move)
+//   occ    light1 quad, atlas slot0 left half occluded:
+//          left shaft region killed, right shaft region
+//          stays lit (spiral tap never bleeds slots)
+// Every scenario: alpha == T0 at every pixel (T untouched
+// by construction and by readback), outside-quad region
+// == base exactly. bob remains the sole acceptance truth;
+// this frame enters no preview/ledger/verify.
+
+pub const LOCAL_SIGMA: f32 = 0.08;
+pub const LOCAL_ALBEDO: f32 = 0.5;
+pub const LOCAL_G: f32 = 0.5;
+pub const LOCAL_INTENSITY: f32 = 400.0;
+pub const LOCAL_STEPS: u32 = 24;
+pub const LOCAL_TAN_HALF_FOV: f32 = 0.5;
+pub const LOCAL_MAX_DISTANCE: f32 = 30.0;
+pub const LOCAL_BASE_RGB: [f32; 3] = [0.02, 0.03, 0.04];
+pub const LOCAL_BASE_T: f32 = 0.42;
+pub const LOCAL_UNIFORM_BYTES: usize = 240;
+pub const ATLAS_WIDTH: u32 = 256;
+pub const ATLAS_HEIGHT: u32 = 128;
+pub const ATLAS_OCCLUDER_DEPTH: f32 = 0.2;
+pub const ATLAS_CLEAR_DEPTH: f32 = 1.0;
+pub const GOLDEN_ANGLE: f32 = 2.39996;
+
+#[derive(Drop, Clone, Copy)]
+pub struct LocalLight {
+    pub pos: [f32; 3],
+    pub range: f32,
+    pub dir: [f32; 3],
+    pub cos_outer: f32,
+    pub cos_inner: f32,
+    pub color: [f32; 3],
+    pub slot: [f32; 4], // uv offset xy, uv scale zw
+    /// Shadow view-proj, column-major (std140 mat4):
+    /// clip = vp * vec4(point, 1), proj = clip.xyz/clip.w,
+    /// uv = proj.xy*0.5+0.5, dref = proj.z - bias.
+    pub shadow_vp: [f32; 16],
+}
+
+fn normalize3(v: [f32; 3]) -> [f32; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    [v[0] / len, v[1] / len, v[2] / len]
+}
+
+/// Orthographic shadow projection centred at (cx, cy) with
+/// half-extent 2.5 in x/y (wide enough that every shaft
+/// sample projects inside the slot; outside-projection
+/// taps are lit by contract, so a narrow projection
+/// would leak); proj.z = 0.5 + 0.08*(z - lz),
+/// so fog samples sit near dref 0.5, between the occluder
+/// depth 0.2 and the clear depth 1.0.
+fn shadow_vp(cx: f32, cy: f32, lz: f32) -> [f32; 16] {
+    let s = 1.0 / 2.5;
+    [
+        s, 0.0, 0.0, 0.0,
+        0.0, s, 0.0, 0.0,
+        0.0, 0.0, 0.08, 0.0,
+        -cx * s, -cy * s, 0.5 - 0.08 * lz, 1.0,
+    ]
+}
+
+pub fn probe_lights() -> [LocalLight; 2] {
+    [
+        LocalLight {
+            pos: [-1.6, 0.6, 6.0],
+            range: 3.0,
+            dir: normalize3([0.3, -0.12, 1.0]),
+            cos_outer: 0.574, // cos 55deg
+            cos_inner: 0.819, // cos 35deg
+            color: [1.0, 0.72, 0.42],
+            slot: [0.0, 0.0, 0.5, 1.0],
+            // Occlusion split at world x = -0.7 (uv.x = 0.5
+            // of slot0): left shaft shadowed, right lit.
+            shadow_vp: shadow_vp(-0.7, 0.6, 6.0),
+        },
+        LocalLight {
+            pos: [1.7, -0.5, 6.5],
+            range: 2.8,
+            dir: normalize3([-0.28, 0.18, 1.0]),
+            cos_outer: 0.574,
+            cos_inner: 0.819,
+            color: [0.45, 0.65, 1.0],
+            slot: [0.5, 0.0, 0.5, 1.0],
+            shadow_vp: shadow_vp(1.7, -0.5, 6.5),
+        },
+    ]
+}
+
+/// Screen bounding quad (NDC min_x, min_y, max_x, max_y)
+/// of the light's range sphere, camera at origin looking
+/// +Z, right +X, up +Y, clamped to the screen.
+/// Conservative: selftest samples the sphere surface and
+/// checks every projected point lands inside.
+pub fn bounding_quad(light: &LocalLight, aspect: f32) -> [f32; 4] {
+    // Exact tangent-ray bounds per axis: extremes of X/Z
+    // over the sphere are the tangent rays to the circle
+    // (cx, cz, r) in the XZ plane, atan2(cx, cz) +/-
+    // asin(r / sqrt(cx^2 + cz^2)); same for Y/Z. A plain
+    // centre +/- tangent-cone extent under-covers off-axis
+    // (selftest sphere sampling caught it).
+    let r = light.range;
+    let cz = light.pos[2];
+    let dxz = (light.pos[0] * light.pos[0] + cz * cz).sqrt();
+    let dyz = (light.pos[1] * light.pos[1] + cz * cz).sqrt();
+    let ax = light.pos[0].atan2(cz);
+    let ay = light.pos[1].atan2(cz);
+    let spread_x = (clamp_f32(r / dxz, -1.0, 1.0)).asin();
+    let spread_y = (clamp_f32(r / dyz, -1.0, 1.0)).asin();
+    let eps = 0.01f32;
+    [
+        clamp_f32((ax - spread_x).tan() / (aspect * LOCAL_TAN_HALF_FOV) - eps,
+                  -1.0, 1.0),
+        clamp_f32((ay - spread_y).tan() / LOCAL_TAN_HALF_FOV - eps,
+                  -1.0, 1.0),
+        clamp_f32((ax + spread_x).tan() / (aspect * LOCAL_TAN_HALF_FOV) + eps,
+                  -1.0, 1.0),
+        clamp_f32((ay + spread_y).tan() / LOCAL_TAN_HALF_FOV + eps,
+                  -1.0, 1.0),
+    ]
+}
+
+pub fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Quad vertices for both lights: 6 per light (two
+/// triangles), pos vec2 NDC + uv vec2 screen (top-left
+/// origin, matching the march convention), stride 16.
+pub fn quad_vertices(aspect: f32) -> Vec<u8> {
+    let lights = probe_lights();
+    let mut buf: Vec<u8> = Vec::new();
+    let mut li = 0;
+    while li < 2 {
+        let q = bounding_quad(&lights[li], aspect);
+        // corners: (min,min) (max,min) (min,max) /
+        //          (max,min) (max,max) (min,max) in NDC;
+        // uv.x = ndc.x*0.5+0.5, uv.y = 0.5-ndc.y*0.5.
+        let corners = [
+            [q[0], q[1]], [q[2], q[1]], [q[0], q[3]],
+            [q[2], q[1]], [q[2], q[3]], [q[0], q[3]],
+        ];
+        let mut ci = 0;
+        while ci < 6 {
+            let ndc = corners[ci];
+            push_f32(&mut buf, ndc[0]);
+            push_f32(&mut buf, ndc[1]);
+            push_f32(&mut buf, ndc[0] * 0.5 + 0.5);
+            push_f32(&mut buf, 0.5 - ndc[1] * 0.5);
+            ci += 1;
+        }
+        li += 1;
+    }
+    buf
+}
+
+fn push_f32(buf: &mut Vec<u8>, v: f32) {
+    let b = v.to_le_bytes();
+    let mut i = 0;
+    while i < 4 {
+        buf.push(b[i]);
+        i += 1;
+    }
+}
+
+/// 240B std140 uniform, layout pinned against the SPIR-V
+/// struct decorations (fog_local_spirv.rt header):
+/// 9 vec4 + mat4 @144 + atlas_slot @208 + atlas_params @224.
+pub fn pack_local_uniform(
+    light: &LocalLight,
+    aspect: f32,
+    volumetric: f32,
+) -> Vec<u8> {
+    let mut buf: Vec<u8> = Vec::new();
+    let vec4s: [[f32; 4]; 9] = [
+        [LOCAL_SIGMA, LOCAL_ALBEDO, LOCAL_G, LOCAL_INTENSITY],
+        [0.0, 0.0, 0.0, LOCAL_TAN_HALF_FOV], // cam pos, tan
+        [1.0, 0.0, 0.0, aspect],             // cam right, aspect
+        [0.0, 1.0, 0.0, LOCAL_STEPS as f32], // cam up, steps
+        [0.0, 0.0, 1.0, LOCAL_MAX_DISTANCE], // cam fwd, max d
+        [light.pos[0], light.pos[1], light.pos[2], light.range],
+        [light.dir[0], light.dir[1], light.dir[2], light.cos_outer],
+        [light.color[0], light.color[1], light.color[2], 1.0],
+        [light.cos_inner, volumetric, 1.0, 0.001], // shadow int, bias
+    ];
+    let mut i = 0;
+    while i < 9 {
+        let mut j = 0;
+        while j < 4 {
+            push_f32(&mut buf, vec4s[i][j]);
+            j += 1;
+        }
+        i += 1;
+    }
+    let mut i = 0;
+    while i < 16 {
+        push_f32(&mut buf, light.shadow_vp[i]);
+        i += 1;
+    }
+    let mut j = 0;
+    while j < 4 {
+        push_f32(&mut buf, light.slot[j]);
+        j += 1;
+    }
+    push_f32(&mut buf, ATLAS_WIDTH as f32);
+    push_f32(&mut buf, ATLAS_HEIGHT as f32);
+    push_f32(&mut buf, 0.0);
+    push_f32(&mut buf, 0.0);
+    buf
+}
+
+/// D32 atlas texels (f32 depth, row-major). Clear form:
+/// all 1.0. Occluded form: slot0 (x < 128) left half
+/// (x < 64) at occluder depth 0.2, everything else clear
+/// — slot1 stays clear, so a tap bleeding across slots
+/// would show up as light2 shadowing (not drawn in occ,
+/// but the slot-clamp arithmetic is selftest-pinned).
+pub fn atlas_texels(occluded: bool) -> Vec<u8> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut y = 0;
+    while y < ATLAS_HEIGHT {
+        let mut x = 0;
+        while x < ATLAS_WIDTH {
+            let depth = if occluded && x < ATLAS_WIDTH / 4 {
+                ATLAS_OCCLUDER_DEPTH
+            } else {
+                ATLAS_CLEAR_DEPTH
+            };
+            push_f32(&mut buf, depth);
+            x += 1;
+        }
+        y += 1;
+    }
+    buf
+}
+
+/// IEEE half -> f32 (fog buffer readback is RGBA16F).
+pub fn half_to_f32(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = ((h >> 10) & 0x1f) as i32;
+    let frac = (h & 0x3ff) as f32;
+    if exp == 0 {
+        sign * (frac / 1024.0) * 0.00006097555 // 2^-14 subnormal scale
+    } else if exp == 31 {
+        if frac == 0.0 { sign * f32::INFINITY } else { f32::NAN }
+    } else {
+        let mut scale = 1.0f32;
+        let mut e = exp - 15;
+        while e > 0 {
+            scale *= 2.0;
+            e -= 1;
+        }
+        while e < 0 {
+            scale /= 2.0;
+            e += 1;
+        }
+        sign * (1.0 + frac / 1024.0) * scale
+    }
+}
+
+/// One fog-buffer pixel (L_ins rgb, T) from RGBA16F bytes.
+pub fn fog_pixel(bytes: &[u8], width: u32, x: u32, y: u32) -> [f32; 4] {
+    let base = ((y * width + x) * 8) as usize;
+    let mut out = [0.0f32; 4];
+    let mut c = 0;
+    while c < 4 {
+        let h = (bytes[base + c * 2] as u16)
+            | ((bytes[base + c * 2 + 1] as u16) << 8);
+        out[c] = half_to_f32(h);
+        c += 1;
+    }
+    out
+}
+
+/// Mean rgb over a uv-fraction region [x0,x1) x [y0,y1).
+pub fn region_mean(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    region: [f32; 4],
+) -> [f32; 3] {
+    let x0 = (region[0] * width as f32) as u32;
+    let x1 = (region[2] * width as f32) as u32;
+    let y0 = (region[1] * height as f32) as u32;
+    let y1 = (region[3] * height as f32) as u32;
+    let mut sum = [0.0f32; 3];
+    let mut count = 0.0f32;
+    let mut y = y0;
+    while y < y1 {
+        let mut x = x0;
+        while x < x1 {
+            let p = fog_pixel(bytes, width, x, y);
+            sum[0] += p[0];
+            sum[1] += p[1];
+            sum[2] += p[2];
+            count += 1.0;
+            x += 1;
+        }
+        y += 1;
+    }
+    if count == 0.0 {
+        return [0.0, 0.0, 0.0];
+    }
+    [sum[0] / count, sum[1] / count, sum[2] / count]
+}
+
+/// Max |alpha - T0| and max |rgb - base| over all pixels.
+pub fn max_deviation(bytes: &[u8], width: u32, height: u32) -> (f32, f32) {
+    let mut max_t = 0.0f32;
+    let mut max_rgb = 0.0f32;
+    let mut y = 0;
+    while y < height {
+        let mut x = 0;
+        while x < width {
+            let p = fog_pixel(bytes, width, x, y);
+            let dt = abs_f32(p[3] - LOCAL_BASE_T);
+            if dt > max_t { max_t = dt; }
+            let mut c = 0;
+            while c < 3 {
+                let d = abs_f32(p[c] - LOCAL_BASE_RGB[c]);
+                if d > max_rgb { max_rgb = d; }
+                c += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    (max_t, max_rgb)
+}
+
+pub fn abs_f32(v: f32) -> f32 {
+    if v < 0.0 { -v } else { v }
+}
+
+// Region boxes (uv fractions), placed from the CPU mirror
+// of the shader math; see header scenario list.
+pub const REGION_L1_SHAFT: [f32; 4] = [0.34, 0.40, 0.40, 0.48];
+pub const REGION_L1_LIT: [f32; 4] = [0.45, 0.40, 0.50, 0.48];
+pub const REGION_L2_SHAFT: [f32; 4] = [0.60, 0.52, 0.66, 0.60];
+pub const REGION_OUTSIDE: [f32; 4] = [0.75, 0.01, 0.95, 0.06];
+
+#[derive(Drop, Clone, Copy)]
+pub struct LocalReport {
+    pub off_max_gain: f32,
+    pub single_l1_gain_r: f32,
+    pub single_l2_gain_b: f32,
+    pub dual_l1_gain_r: f32,
+    pub dual_l2_gain_b: f32,
+    pub occ_l1_gain_r: f32,
+    pub occ_lit_gain_r: f32,
+    pub clear_lit_gain_r: f32,
+    pub max_t_dev: f32,
+    pub outside_max_dev: f32,
+}
+
+fn gain(mean: [f32; 3], channel: usize) -> f32 {
+    mean[channel] - LOCAL_BASE_RGB[channel]
+}
+
+/// Judge the four scenario readbacks. Thresholds sit well
+/// below the CPU-mirror predictions (single L1 R ~0.15
+/// region mean, dual L2 B ~0.15, occluded left ~0) and
+/// far above half-float readback noise (~0.001).
+pub fn verify_local_pixels(
+    off: &[u8],
+    single: &[u8],
+    dual: &[u8],
+    occ: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<LocalReport, String> {
+    let expected = (width * height * 8) as usize;
+    if off.len() != expected || single.len() != expected
+        || dual.len() != expected || occ.len() != expected {
+        return Err(String::from(
+            "fog local readback size mismatch (RGBA16F expected)",
+        ));
+    }
+    let (off_t, off_rgb) = max_deviation(off, width, height);
+    let mut max_t = off_t;
+    let frames = [single, dual, occ];
+    let mut i = 0;
+    while i < 3 {
+        let (t, _) = max_deviation(frames[i], width, height);
+        if t > max_t { max_t = t; }
+        i += 1;
+    }
+    let mut outside_dev = 0.0f32;
+    let all = [off, single, dual, occ];
+    let mut i = 0;
+    while i < 4 {
+        let m = region_mean(all[i], width, height, REGION_OUTSIDE);
+        let mut c = 0;
+        while c < 3 {
+            let d = abs_f32(m[c] - LOCAL_BASE_RGB[c]);
+            if d > outside_dev { outside_dev = d; }
+            c += 1;
+        }
+        i += 1;
+    }
+    let report = LocalReport {
+        off_max_gain: off_rgb,
+        single_l1_gain_r: gain(
+            region_mean(single, width, height, REGION_L1_SHAFT), 0),
+        single_l2_gain_b: gain(
+            region_mean(single, width, height, REGION_L2_SHAFT), 2),
+        dual_l1_gain_r: gain(
+            region_mean(dual, width, height, REGION_L1_SHAFT), 0),
+        dual_l2_gain_b: gain(
+            region_mean(dual, width, height, REGION_L2_SHAFT), 2),
+        occ_l1_gain_r: gain(
+            region_mean(occ, width, height, REGION_L1_SHAFT), 0),
+        occ_lit_gain_r: gain(
+            region_mean(occ, width, height, REGION_L1_LIT), 0),
+        clear_lit_gain_r: gain(
+            region_mean(single, width, height, REGION_L1_LIT), 0),
+        max_t_dev: max_t,
+        outside_max_dev: outside_dev,
+    };
+    if report.off_max_gain > 0.002 {
+        return Err(format!(
+            "fog local off scenario gained {} (volumetric=0 must \
+             add exactly nothing)", report.off_max_gain));
+    }
+    if report.max_t_dev > 0.002 {
+        return Err(format!(
+            "fog local transmittance moved: max |T-T0| {} \
+             (additive pass must not touch alpha)",
+            report.max_t_dev));
+    }
+    if report.outside_max_dev > 0.002 {
+        return Err(format!(
+            "fog local outside-quad region deviated {} from base",
+            report.outside_max_dev));
+    }
+    if report.single_l1_gain_r < 0.05 {
+        return Err(format!(
+            "fog local single-light shaft gain R {} < 0.05",
+            report.single_l1_gain_r));
+    }
+    if report.single_l2_gain_b > 0.02 {
+        return Err(format!(
+            "fog local single-light leaked into light2 region \
+             B gain {}", report.single_l2_gain_b));
+    }
+    if report.dual_l2_gain_b < 0.05 {
+        return Err(format!(
+            "fog local dual-light second shaft gain B {} < 0.05",
+            report.dual_l2_gain_b));
+    }
+    if abs_f32(report.dual_l1_gain_r - report.single_l1_gain_r)
+        > 0.25 * report.single_l1_gain_r + 0.005 {
+        return Err(format!(
+            "fog local dual changed light1 region: single {} \
+             dual {} (additive quads must not interact)",
+            report.single_l1_gain_r, report.dual_l1_gain_r));
+    }
+    if report.occ_l1_gain_r > 0.30 * report.single_l1_gain_r {
+        return Err(format!(
+            "fog local atlas occlusion failed: occluded gain {} \
+             vs clear {} (shadow tap not killing inscatter)",
+            report.occ_l1_gain_r, report.single_l1_gain_r));
+    }
+    if report.clear_lit_gain_r < 0.008 {
+        return Err(format!(
+            "fog local lit control region gain {} too small to \
+             judge occlusion separation", report.clear_lit_gain_r));
+    }
+    if report.occ_lit_gain_r < 0.65 * report.clear_lit_gain_r {
+        return Err(format!(
+            "fog local lit region shadowed too: occ {} vs clear \
+             {} (tap bleeding across the slot split)",
+            report.occ_lit_gain_r, report.clear_lit_gain_r));
+    }
+    Ok(report)
+}
+
+/// RGBA8 artefact pixels from the dual fog buffer (rgb
+/// clamped, alpha 255). Spike artefact only, never
+/// acceptance evidence.
+pub fn dual_rgba8(bytes: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut y = 0;
+    while y < height {
+        let mut x = 0;
+        while x < width {
+            let p = fog_pixel(bytes, width, x, y);
+            let mut c = 0;
+            while c < 3 {
+                let v = clamp_f32(p[c], 0.0, 1.0);
+                out.push((v * 255.0) as u8);
+                c += 1;
+            }
+            out.push(255);
+            x += 1;
+        }
+        y += 1;
+    }
+    out
+}

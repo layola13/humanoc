@@ -1,0 +1,433 @@
+// bob_lower fragment consumption (line 3): parse the
+// `| mat(...)` chain op bob_lower.rt emits back into
+// structured host values, exact-or-loud.
+//
+// Why parse our own fragment: hb_plugins_bob pipe_writer
+// is the sole whole-script .pipe writer, so a host (the
+// welcome/car examples) cannot splice fragment text into
+// mount.pipe directly. The host instead consumes the
+// fragment through this parser and spawns its material
+// overrides from the parsed values; Extract then lowers
+// those overrides through pipe_writer as before. The
+// fragment text is therefore a real interface, not a
+// display string: if bob_lower renames a key, drops a
+// value or changes a number's spelling beyond the
+// grammar below, host consumption fails loudly in setup
+// instead of silently drifting from the lowered material.
+//
+// Grammar (exactly what bob_lower::fmt_num emits):
+//   "| mat(" arg (", " arg)* ")\n"
+//   arg = key "=" (number | "(" number ", " number ", "
+//         number ")" | '"' identifier ".png" '"' | "true")
+// Keys: color/metallic/roughness (required, bob_lower
+// always emits them), clearcoat/aniso/emissive/emission/
+// alpha/texture/rough_tex/clearcoat_tex/double_sided
+// (optional). Unknown or duplicate keys, malformed
+// numbers, out-of-range scalars and trailing bytes all
+// refuse by name. No reflection, no silent defaults.
+
+use crate::error::{str_of, PcMaterialError, PcMaterialResult};
+
+/// Structured values parsed from one bob mat() fragment.
+#[derive(Drop, Clone, Debug)]
+pub struct BobFragmentValues {
+    pub color: [f64; 3],
+    pub metallic: f64,
+    pub roughness: f64,
+    pub clearcoat: Option<f64>,
+    pub aniso: Option<f64>,
+    pub emissive: Option<[f64; 3]>,
+    pub emission: Option<f64>,
+    pub alpha: Option<f64>,
+    pub texture: Option<String>,
+    pub rough_tex: Option<String>,
+    pub clearcoat_tex: Option<String>,
+    pub double_sided: bool,
+}
+
+fn bad(what: &str) -> PcMaterialError {
+    PcMaterialError::named("bob material fragment parse", what)
+}
+
+#[derive(Drop)]
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn peek(&self) -> Option<u8> {
+        if self.pos < self.bytes.len() {
+            Some(self.bytes[self.pos])
+        } else {
+            None
+        }
+    }
+
+    fn eat(&mut self, lit: &str) -> PcMaterialResult<()> {
+        let want = lit.as_bytes();
+        let mut i = 0;
+        while i < want.len() {
+            if self.pos + i >= self.bytes.len()
+                || self.bytes[self.pos + i] != want[i]
+            {
+                return Err(bad(lit));
+            }
+            i += 1;
+        }
+        self.pos += want.len();
+        Ok(())
+    }
+
+    fn try_eat(&mut self, lit: &str) -> bool {
+        let saved = self.pos;
+        match self.eat(lit) {
+            Ok(()) => true,
+            Err(_) => {
+                self.pos = saved;
+                false
+            }
+        }
+    }
+
+    /// fmt_num spelling: optional '-', digits, optional
+    /// '.' + digits. No exponent, no bare dot, no '+'.
+    fn number(&mut self) -> PcMaterialResult<f64> {
+        let neg = self.try_eat("-");
+        let mut value = 0.0f64;
+        let mut digits = 0usize;
+        while let Some(c) = self.peek() {
+            if c < b'0' || c > b'9' {
+                break;
+            }
+            value = value * 10.0 + (c - b'0') as f64;
+            digits += 1;
+            self.pos += 1;
+        }
+        if digits == 0 {
+            return Err(bad("number"));
+        }
+        if self.try_eat(".") {
+            // Integer-scaled fraction: 85/100 rounds to the
+            // same f64 as the literal 0.85, digit-by-digit
+            // 0.1 accumulation would not.
+            let mut frac = 0.0f64;
+            let mut scale = 1.0f64;
+            let mut frac_digits = 0usize;
+            while let Some(c) = self.peek() {
+                if c < b'0' || c > b'9' {
+                    break;
+                }
+                frac = frac * 10.0 + (c - b'0') as f64;
+                scale *= 10.0;
+                frac_digits += 1;
+                self.pos += 1;
+            }
+            if frac_digits == 0 {
+                return Err(bad("fraction digits"));
+            }
+            value += frac / scale;
+        }
+        let value = if neg { -value } else { value };
+        if !value.is_finite() {
+            return Err(bad("non-finite number"));
+        }
+        Ok(value)
+    }
+
+    fn unit(&mut self, key: &str) -> PcMaterialResult<f64> {
+        let v = self.number()?;
+        if v < 0.0 || v > 1.0 {
+            return Err(PcMaterialError::named(
+                "bob material fragment scalar out of [0,1]",
+                key,
+            ));
+        }
+        Ok(v)
+    }
+
+    fn triple(&mut self, key: &str) -> PcMaterialResult<[f64; 3]> {
+        self.eat("(")?;
+        let a = self.unit(key)?;
+        self.eat(", ")?;
+        let b = self.unit(key)?;
+        self.eat(", ")?;
+        let c = self.unit(key)?;
+        self.eat(")")?;
+        Ok([a, b, c])
+    }
+
+    fn key(&mut self) -> PcMaterialResult<String> {
+        let start = self.pos;
+        while let Some(c) = self.peek() {
+            if (c >= b'a' && c <= b'z') || c == b'_' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            return Err(bad("key"));
+        }
+        let mut out = String::new();
+        let mut i = start;
+        while i < self.pos {
+            out.push(self.bytes[i] as char);
+            i += 1;
+        }
+        Ok(out)
+    }
+
+    /// Quoted "<identifier>.png" map file (bob_lower
+    /// convention); returns the full file name.
+    fn png_name(&mut self) -> PcMaterialResult<String> {
+        self.eat("\"")?;
+        let start = self.pos;
+        while let Some(c) = self.peek() {
+            if (c >= b'a' && c <= b'z')
+                || (c >= b'0' && c <= b'9')
+                || c == b'_' || c == b'.'
+            {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        let mut name = String::new();
+        let mut i = start;
+        while i < self.pos {
+            name.push(self.bytes[i] as char);
+            i += 1;
+        }
+        self.eat("\"")?;
+        if !name.ends_with(".png") || name.len() <= 4 {
+            return Err(bad("map file must be <identifier>.png"));
+        }
+        Ok(name)
+    }
+}
+
+fn set_once<T: Drop>(
+    slot: &mut Option<T>, value: T, key: &str,
+) -> PcMaterialResult<()> {
+    if slot.is_some() {
+        return Err(PcMaterialError::named(
+            "bob material fragment duplicate key",
+            key,
+        ));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+/// Parse one bob_lower fragment into host values.
+pub fn parse_bob_material_fragment(
+    text: &str,
+) -> PcMaterialResult<BobFragmentValues> {
+    let mut cur = Cursor { bytes: text.as_bytes(), pos: 0 };
+    cur.eat("| mat(")?;
+    let mut color: Option<[f64; 3]> = None;
+    let mut metallic: Option<f64> = None;
+    let mut roughness: Option<f64> = None;
+    let mut clearcoat: Option<f64> = None;
+    let mut aniso: Option<f64> = None;
+    let mut emissive: Option<[f64; 3]> = None;
+    let mut emission: Option<f64> = None;
+    let mut alpha: Option<f64> = None;
+    let mut texture: Option<String> = None;
+    let mut rough_tex: Option<String> = None;
+    let mut clearcoat_tex: Option<String> = None;
+    let mut double_sided: Option<bool> = None;
+    loop {
+        let key = cur.key()?;
+        cur.eat("=")?;
+        match key.as_str() {
+            "color" => {
+                let v = cur.triple("color")?;
+                set_once(&mut color, v, "color")?;
+            }
+            "metallic" => {
+                let v = cur.unit("metallic")?;
+                set_once(&mut metallic, v, "metallic")?;
+            }
+            "roughness" => {
+                let v = cur.unit("roughness")?;
+                set_once(&mut roughness, v, "roughness")?;
+            }
+            "clearcoat" => {
+                let v = cur.unit("clearcoat")?;
+                set_once(&mut clearcoat, v, "clearcoat")?;
+            }
+            "aniso" => {
+                let v = cur.unit("aniso")?;
+                set_once(&mut aniso, v, "aniso")?;
+            }
+            "emissive" => {
+                let v = cur.triple("emissive")?;
+                set_once(&mut emissive, v, "emissive")?;
+            }
+            "emission" => {
+                let v = cur.number()?;
+                if v < 0.0 {
+                    return Err(bad("emission < 0"));
+                }
+                set_once(&mut emission, v, "emission")?;
+            }
+            "alpha" => {
+                let v = cur.unit("alpha")?;
+                set_once(&mut alpha, v, "alpha")?;
+            }
+            "texture" => {
+                let v = cur.png_name()?;
+                set_once(&mut texture, v, "texture")?;
+            }
+            "rough_tex" => {
+                let v = cur.png_name()?;
+                set_once(&mut rough_tex, v, "rough_tex")?;
+            }
+            "clearcoat_tex" => {
+                let v = cur.png_name()?;
+                set_once(&mut clearcoat_tex, v, "clearcoat_tex")?;
+            }
+            "double_sided" => {
+                cur.eat("true")?;
+                set_once(&mut double_sided, true, "double_sided")?;
+            }
+            other => {
+                return Err(PcMaterialError::named(
+                    "bob material fragment unknown key",
+                    other,
+                ));
+            }
+        }
+        if cur.try_eat(", ") {
+            continue;
+        }
+        break;
+    }
+    cur.eat(")\n")?;
+    if cur.pos != cur.bytes.len() {
+        return Err(bad("trailing bytes"));
+    }
+    // emissive/emission travel as a pair in bob_lower.
+    if emissive.is_some() != emission.is_some() {
+        return Err(bad("emissive/emission must pair"));
+    }
+    match (color, metallic, roughness) {
+        (Some(color), Some(metallic), Some(roughness)) => {
+            Ok(BobFragmentValues {
+                color,
+                metallic,
+                roughness,
+                clearcoat,
+                aniso,
+                emissive,
+                emission,
+                alpha,
+                texture,
+                rough_tex,
+                clearcoat_tex,
+                double_sided: double_sided.unwrap_or(false),
+            })
+        }
+        _ => Err(bad("color/metallic/roughness required")),
+    }
+}
+
+fn expect(cond: bool, what: &str) -> PcMaterialResult<()> {
+    if cond {
+        Ok(())
+    } else {
+        Err(PcMaterialError::named("selftest: bob_fragment", what))
+    }
+}
+
+pub fn selftest() -> PcMaterialResult<usize> {
+    use crate::bob_lower::{
+        bob_material_fragment, bob_material_fragment_with_maps,
+        BobMapNames,
+    };
+    use crate::values::StandardMaterialValues;
+    let mut passed = 0usize;
+    // Roundtrip: defaults fragment parses to its values.
+    let frag = bob_material_fragment(
+        &StandardMaterialValues::defaults(),
+    )?;
+    let v = parse_bob_material_fragment(frag.text.as_str())?;
+    expect(
+        v.color == [1.0, 1.0, 1.0] && v.metallic == 0.0
+            && v.roughness == 0.75 && v.clearcoat.is_none()
+            && v.emission.is_none() && !v.double_sided,
+        "defaults roundtrip",
+    )?;
+    passed += 1;
+    // Roundtrip: clearcoat + emissive pair + alpha +
+    // double_sided in one fragment.
+    let mut m = StandardMaterialValues::defaults();
+    m.set_diffuse([0.5, 0.5, 0.52])?;
+    m.set_use_metalness(true);
+    m.set_metalness(0.85)?;
+    m.set_gloss(0.93)?;
+    m.set_clear_coat(0.6)?;
+    m.set_emissive([1.0, 0.95, 0.9])?;
+    m.set_emissive_intensity(8.0)?;
+    m.set_blend_type(crate::options::BLEND_NORMAL)?;
+    m.set_opacity(0.35)?;
+    m.set_cull(crate::options::CULLFACE_NONE)?;
+    let frag = bob_material_fragment(&m)?;
+    let v = parse_bob_material_fragment(frag.text.as_str())?;
+    expect(
+        v.color == [0.5, 0.5, 0.52] && v.metallic == 0.85
+            && (v.roughness - 0.07).abs() < 1e-9
+            && v.clearcoat == Some(0.6)
+            && v.emissive == Some([1.0, 0.95, 0.9])
+            && v.emission == Some(8.0)
+            && v.alpha == Some(0.35) && v.double_sided,
+        "full fragment roundtrip",
+    )?;
+    passed += 1;
+    // Roundtrip: named maps keep their file names.
+    let mut mapped = StandardMaterialValues::defaults();
+    mapped.set_diffuse_map(true);
+    mapped.set_gloss_map(true);
+    mapped.set_gloss_invert(true);
+    mapped.set_clear_coat(0.6)?;
+    mapped.set_clear_coat_map(true);
+    let names = BobMapNames {
+        diffuse: Some(str_of("body_albedo")),
+        gloss: Some(str_of("body_rough")),
+        clear_coat: Some(str_of("coat_mask")),
+    };
+    let frag = bob_material_fragment_with_maps(&mapped, &names)?;
+    let v = parse_bob_material_fragment(frag.text.as_str())?;
+    expect(
+        v.texture.as_deref() == Some("body_albedo.png")
+            && v.rough_tex.as_deref() == Some("body_rough.png")
+            && v.clearcoat_tex.as_deref() == Some("coat_mask.png"),
+        "map names roundtrip",
+    )?;
+    passed += 1;
+    // Negative probes: every malformed class refuses.
+    let bad_texts: [&str; 10] = [
+        "mat(color=(1, 1, 1), metallic=0, roughness=0.75)\n",
+        "| mat(color=(1, 1, 1), metallic=0)\n",
+        "| mat(color=(1, 1, 1), metallic=0, roughness=0.75, bogus=1)\n",
+        "| mat(color=(1, 1, 1), metallic=0, metallic=0, roughness=0.75)\n",
+        "| mat(color=(2, 1, 1), metallic=0, roughness=0.75)\n",
+        "| mat(color=(1, 1, 1), metallic=0, roughness=-0.5)\n",
+        "| mat(color=(1, 1, 1), metallic=0, roughness=0.75, emission=2)\n",
+        "| mat(color=(1, 1, 1), metallic=0, roughness=0.75) extra\n",
+        "| mat(color=(1, 1, 1), metallic=0, roughness=0.75, texture=\"x.jpg\")\n",
+        "| mat(color=(1, 1, 1), metallic=0, roughness=1e-1)\n",
+    ];
+    let mut i = 0;
+    while i < bad_texts.len() {
+        expect(
+            parse_bob_material_fragment(bad_texts[i]).is_err(),
+            "malformed fragment must refuse",
+        )?;
+        i += 1;
+    }
+    passed += 10;
+    Ok(passed)
+}

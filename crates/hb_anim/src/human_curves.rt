@@ -1,0 +1,213 @@
+// human-curves/1: the FixedUpdate product format (PLAN 5.4).
+// Shape pinned by PLAN:
+//   {"schema":"human-curves/1","fps":30,"layers":[
+//     {"id":"idle","blend":"add","channels":{"breath":[[0,0.0],[2.1,1.0]]}}]}
+// Channel values are [time_seconds, value] pairs, linear between keys.
+// Stepped/cubic tracks therefore must be baked to linear keys at fps
+// before export (bake_track); export refuses nothing silently: baking is
+// explicit and its key count is the caller's to inspect.
+// This module validates + emits; JSON parsing belongs to the asset loader
+// (line 3) so unknown keys are rejected in one place, not two.
+
+use crate::curve::{key, CurveError, Interp, Repeat, Track};
+use crate::layers::{blend_mode_name, Layer};
+
+pub const SCHEMA: &str = "human-curves/1";
+
+#[derive(Drop, Clone, Debug)]
+pub struct HumanCurves {
+    pub fps: u32,
+    pub layers: Vec<Layer>,
+}
+
+impl HumanCurves {
+    pub fn new(fps: u32, layers: Vec<Layer>) -> HumanCurves {
+        HumanCurves { fps, layers }
+    }
+
+    pub fn validate(&self) -> Result<(), CurveError> {
+        if self.fps == 0 || self.fps > 1000 {
+            return Err(CurveError::BadFps);
+        }
+        let mut i = 0usize;
+        while i < self.layers.len() {
+            self.layers[i].validate()?;
+            let mut j = i + 1;
+            while j < self.layers.len() {
+                if self.layers[i].id == self.layers[j].id {
+                    return Err(CurveError::DuplicateLayer);
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// Deterministic JSON: layer order and channel order as declared,
+    /// numbers via Rust f32 Display (shortest round-trip). Same input ->
+    /// same bytes, so exports diff cleanly.
+    pub fn to_json(&self) -> Result<String, CurveError> {
+        self.validate()?;
+        // human-curves/1 carries only id/blend/weight + linear
+        // [t,v] channels. Anything else in a Layer/Track would be
+        // silently dropped or silently linearized: refuse loudly
+        // (bake_track first; repeat/phase/mask have no encoding).
+        for layer in self.layers.iter() {
+            if layer.repeat != Repeat::Once
+                || layer.phase != 0.0
+                || !layer.masked_prefixes.is_empty()
+            {
+                return Err(CurveError::UnrepresentableLayer);
+            }
+            for track in layer.tracks.iter() {
+                if track.interp != Interp::Linear {
+                    return Err(CurveError::UnbakedTrack);
+                }
+            }
+        }
+        let mut out = String::new();
+        out.push_str("{\"schema\":\"");
+        out.push_str(SCHEMA);
+        out.push_str("\",\"fps\":");
+        out.push_str(self.fps.to_string().as_str());
+        out.push_str(",\"layers\":[");
+        let mut first_layer = true;
+        for layer in self.layers.iter() {
+            if !first_layer {
+                out.push_str(",");
+            }
+            first_layer = false;
+            out.push_str("{\"id\":");
+            push_json_string(&mut out, layer.id.as_str());
+            out.push_str(",\"blend\":\"");
+            out.push_str(blend_mode_name(layer.blend));
+            out.push_str("\"");
+            if layer.weight != 1.0 {
+                out.push_str(",\"weight\":");
+                out.push_str(layer.weight.to_string().as_str());
+            }
+            out.push_str(",\"channels\":{");
+            let mut first_channel = true;
+            for track in layer.tracks.iter() {
+                if !first_channel {
+                    out.push_str(",");
+                }
+                first_channel = false;
+                push_json_string(&mut out, track.channel.as_str());
+                out.push_str(":[");
+                let mut first_key = true;
+                for k in track.keys.iter() {
+                    if !first_key {
+                        out.push_str(",");
+                    }
+                    first_key = false;
+                    out.push_str("[");
+                    out.push_str(k.time.to_string().as_str());
+                    out.push_str(",");
+                    out.push_str(k.value.to_string().as_str());
+                    out.push_str("]");
+                }
+                out.push_str("]");
+            }
+            out.push_str("}}");
+        }
+        out.push_str("]}");
+        Ok(out)
+    }
+}
+
+fn push_json_string(out: &mut String, s: &str) {
+    out.push_str("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => {
+                if (c as u32) < 0x20 {
+                    out.push_str("\\u00");
+                    let hex = "0123456789abcdef";
+                    let code = c as usize;
+                    out.push_str(&hex[code / 16..code / 16 + 1]);
+                    out.push_str(&hex[code % 16..code % 16 + 1]);
+                } else {
+                    out.push(c);
+                }
+            }
+        }
+    }
+    out.push_str("\"");
+}
+
+/// Check a schema string read by the loader; anything but exact
+/// "human-curves/1" is loud BadSchema (version mismatch never guessed).
+pub fn check_schema(schema: &str) -> Result<(), CurveError> {
+    if schema == SCHEMA {
+        Ok(())
+    } else {
+        Err(CurveError::BadSchema)
+    }
+}
+
+/// Bake any track to linear keys sampled at fps over [0, duration],
+/// always including exact first/last key times. This is how stepped/
+/// cubic dynamics enter human-curves/1 without changing its shape.
+pub fn bake_track(track: &Track, fps: u32) -> Result<Track, CurveError> {
+    track.validate()?;
+    if fps == 0 || fps > 1000 {
+        return Err(CurveError::BadFps);
+    }
+    if track.interp == Interp::Linear {
+        return Ok(track.clone());
+    }
+    let duration = track.duration();
+    // Preserve the first key time: baking from 0 would invent a
+    // hold segment before a track that starts late.
+    let start = match track.keys.first() {
+        Some(k) => k.time,
+        None => 0.0,
+    };
+    let span = duration - start;
+    // Cap the baked key count (1000 s at 1000 fps): a huge span
+    // would otherwise saturate the u32 cast and allocate/run
+    // effectively forever. Checked in f64 before any cast.
+    if (span as f64) * (fps as f64) > 1_000_000.0 {
+        return Err(CurveError::BakeTooLarge);
+    }
+    let mut keys = Vec::new();
+    let steps = (span * fps as f32).ceil() as u32;
+    let mut i = 0u32;
+    while i <= steps {
+        let t = (start + i as f32 / fps as f32).min(duration);
+        keys.push(key(t, track.sample(t)));
+        if t >= duration {
+            break;
+        }
+        i += 1;
+    }
+    if keys.is_empty() {
+        keys.push(key(start, track.sample(start)));
+    }
+    // A zero-duration stepped track bakes to a single key; duplicate-time
+    // keys from ceil rounding are merged by keeping the last sample.
+    let mut deduped = Vec::new();
+    for k in keys.into_iter() {
+        let replace = match deduped.last() {
+            Some(prev) => {
+                let p: &crate::curve::Keyframe = prev;
+                p.time == k.time
+            }
+            None => false,
+        };
+        if replace {
+            let n = deduped.len();
+            deduped[n - 1] = k;
+        } else {
+            deduped.push(k);
+        }
+    }
+    Ok(Track::new(track.channel.clone(), Interp::Linear, deduped))
+}

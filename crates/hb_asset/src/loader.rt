@@ -1,0 +1,729 @@
+// Asset loaders and the compile-time registries that replace reflection.
+//
+// Transcribed semantics from bevy_asset (loader.rs / loader_builders.rs),
+// MIT/Apache-2.0, Bevy contributors; reimplemented in Rattle.
+// Deviations, registered in docs/tracks/line3-asset.md:
+//   * Loading is synchronous and deterministic: the cli layer supplies
+//     bytes, the server pumps loaders in registration order. Bevy's
+//     async task-pool loading is blocked in this line (no executor in
+//     scope; PLAN iron rule 7 wants determinism first anyway).
+//   * Registration is a list macro (loaders! / asset_types!), the
+//     single data source. There is no runtime type discovery: a loader
+//     or asset type not in the list does not exist.
+//   * The erased loader boundary carries packed bytes, never an
+//     erased `Any` box (PLAN section 2 packed-asset rule).
+
+use crate::error::AssetError;
+use crate::handle::{Asset, AssetPath, AssetTypeId, UntypedAssetId, UntypedHandle};
+use crate::util;
+
+/// Context handed to a loader while it runs (bevy LoadContext):
+/// the loader declares dependencies and labeled sub-assets through it;
+/// the server turns those declarations into catalog entries and load
+/// states. A loader must not do IO itself (confined); bytes arrive
+/// from the server, dependency bytes are requested by path.
+#[derive(Drop, Clone, Debug)]
+pub struct LoadContext {
+    path: AssetPath,
+    dependencies: Vec<AssetPath>,
+    /// Dependencies with a pinned asset type (bevy
+    /// `load_context.load::<T>(path)` shape): needed when the
+    /// extension alone is ambiguous, e.g. scene asset_refs pinning
+    /// `hair-preset` on a `.packed` path.
+    typed_dependencies: Vec<(AssetPath, String)>,
+    labeled: Vec<LabeledAsset>,
+}
+
+/// A labeled sub-asset produced by a loader: addressable as
+/// `path#label`, with its own asset type and packed bytes.
+#[derive(Drop, Clone, PartialEq, Debug)]
+pub struct LabeledAsset {
+    pub label: String,
+    pub type_id: AssetTypeId,
+    pub type_name: String,
+    pub bytes: Vec<u8>,
+}
+
+impl LoadContext {
+    pub fn new(path: AssetPath) -> LoadContext {
+        LoadContext {
+            path,
+            dependencies: Vec::new(),
+            typed_dependencies: Vec::new(),
+            labeled: Vec::new(),
+        }
+    }
+
+    pub fn path(&self) -> &AssetPath {
+        &self.path
+    }
+
+    /// Declare a dependency on another asset path. The server loads it
+    /// (recursively) and this asset is not LoadedWithDependencies
+    /// until the dependency is. Duplicate declarations are loud.
+    pub fn depend_on(&mut self, dep: AssetPath) -> Result<(), AssetError> {
+        for existing in self.dependencies.iter() {
+            if existing.to_text().as_str() == dep.to_text().as_str() {
+                return Err(crate::error::err_duplicate(
+                    "loader dependency",
+                    dep.to_text().as_str(),
+                ));
+            }
+        }
+        if dep.without_label().to_text().as_str()
+            == self.path.without_label().to_text().as_str()
+            && dep.label().is_none()
+        {
+            let mut s = util::text("asset depends on itself: ");
+            s.push_str(dep.to_text().as_str());
+            return Err(AssetError::DependencyCycle(s));
+        }
+        self.dependencies.push(dep);
+        Ok(())
+    }
+
+    /// Declare a dependency with its asset type pinned by registry
+    /// name. The server creates/reuses the (path, type) entry
+    /// directly instead of guessing from the extension. Unknown
+    /// type names and duplicates are loud.
+    pub fn depend_on_typed(
+        &mut self,
+        dep: AssetPath,
+        type_name: &str,
+    ) -> Result<(), AssetError> {
+        if asset_type_by_name(type_name).is_none() {
+            return Err(crate::error::err_unknown(type_name));
+        }
+        for existing in self.dependencies.iter() {
+            if existing.to_text().as_str() == dep.to_text().as_str() {
+                return Err(crate::error::err_duplicate(
+                    "loader dependency",
+                    dep.to_text().as_str(),
+                ));
+            }
+        }
+        for (existing, existing_type) in self.typed_dependencies.iter() {
+            if existing.to_text().as_str() == dep.to_text().as_str() {
+                if existing_type.as_str() == type_name {
+                    return Err(crate::error::err_duplicate(
+                        "loader dependency",
+                        dep.to_text().as_str(),
+                    ));
+                }
+                let mut s = util::text("dependency declared with two types: ");
+                s.push_str(dep.to_text().as_str());
+                return Err(AssetError::TypeMismatch(s));
+            }
+        }
+        if dep.without_label().to_text().as_str()
+            == self.path.without_label().to_text().as_str()
+            && dep.label().is_none()
+        {
+            let mut s = util::text("asset depends on itself: ");
+            s.push_str(dep.to_text().as_str());
+            return Err(AssetError::DependencyCycle(s));
+        }
+        self.typed_dependencies.push((dep, util::text(type_name)));
+        Ok(())
+    }
+
+    /// Register a labeled sub-asset. Duplicate labels are loud.
+    pub fn add_labeled<T: Asset>(
+        &mut self,
+        label: &str,
+        value: &T,
+    ) -> Result<(), AssetError> {
+        if !util::is_registry_id(label) {
+            return Err(crate::error::err_malformed(
+                "labeled asset",
+                "label is not a registry identifier",
+            ));
+        }
+        for existing in self.labeled.iter() {
+            if existing.label.as_str() == label {
+                return Err(crate::error::err_duplicate("labeled asset", label));
+            }
+        }
+        self.labeled.push(LabeledAsset {
+            label: util::text(label),
+            type_id: T::TYPE_ID,
+            type_name: util::text(T::TYPE_NAME),
+            bytes: value.encode(),
+        });
+        Ok(())
+    }
+
+    pub fn dependencies(&self) -> &Vec<AssetPath> {
+        &self.dependencies
+    }
+
+    pub fn typed_dependencies(&self) -> &Vec<(AssetPath, String)> {
+        &self.typed_dependencies
+    }
+
+    pub fn labeled(&self) -> &Vec<LabeledAsset> {
+        &self.labeled
+    }
+
+    /// Drain declarations after the loader returns (server side).
+    pub fn take_declarations(
+        &mut self,
+    ) -> (Vec<AssetPath>, Vec<(AssetPath, String)>, Vec<LabeledAsset>) {
+        let deps = std::mem::replace(&mut self.dependencies, Vec::new());
+        let typed = std::mem::replace(&mut self.typed_dependencies, Vec::new());
+        let labeled = std::mem::replace(&mut self.labeled, Vec::new());
+        (deps, typed, labeled)
+    }
+}
+
+/// What a typed loader produces (bevy LoadedAsset<A>).
+#[derive(Drop, Clone)]
+pub struct LoadedAsset<T> {
+    pub value: T,
+    /// Handles the value keeps alive (from Asset::dependencies).
+    pub dependencies: Vec<UntypedHandle>,
+}
+
+/// What crosses the erased boundary into the server catalog:
+/// packed bytes plus the loader's declarations. Typed values are
+/// recovered with Asset::decode, checked against the type tag.
+#[derive(Drop, Clone, Debug)]
+pub struct ErasedLoadedAsset {
+    pub type_id: AssetTypeId,
+    pub type_name: String,
+    pub bytes: Vec<u8>,
+    pub dependencies: Vec<AssetPath>,
+    /// Dependencies with pinned type names (depend_on_typed).
+    pub typed_dependencies: Vec<(AssetPath, String)>,
+    /// Dependencies declared as handles (`Asset::dependencies` /
+    /// `LoadedAsset::dependencies`), by id. Kept separate from
+    /// path dependencies: a uuid handle has no path to declare.
+    pub dependency_ids: Vec<UntypedAssetId>,
+    pub labeled: Vec<LabeledAsset>,
+}
+
+/// A loader for one asset type (bevy AssetLoader).
+/// `create` replaces bevy's Default-settings-plus-instance shape:
+/// loaders are stateless values built on demand by the registry.
+pub trait AssetLoader: Drop {
+    type Asset: Asset;
+    type Settings: Drop;
+
+    /// Loader name, unique in the registry (e.g. "base-mesh-packed").
+    const NAME: &'static str;
+    /// File extensions handled, without the dot (e.g. ["packed"]).
+    const EXTENSIONS: &'static [&'static str];
+
+    fn create() -> Self;
+    fn default_settings() -> Self::Settings;
+    fn load(
+        &self,
+        bytes: &[u8],
+        settings: &Self::Settings,
+        ctx: &mut LoadContext,
+    ) -> Result<LoadedAsset<Self::Asset>, AssetError>;
+}
+
+/// Erased adapter generated into every LoaderDescriptor by loaders!.
+/// Uses default settings; per-load custom settings are blocked in
+/// this line (registered), because settings text would need a
+/// descriptor-driven parser that belongs with the params registry.
+pub fn erased_load<L: AssetLoader>(
+    bytes: &[u8],
+    ctx: &mut LoadContext,
+) -> Result<ErasedLoadedAsset, AssetError> {
+    let loader = L::create();
+    let settings = L::default_settings();
+    let loaded = loader.load(bytes, &settings, ctx)?;
+    let (dependencies, typed_dependencies, labeled) = ctx.take_declarations();
+    let mut dependency_ids: Vec<UntypedAssetId> = Vec::new();
+    for handle in loaded.dependencies.iter() {
+        dependency_ids.push(handle.id());
+    }
+    Ok(ErasedLoadedAsset {
+        type_id: <L::Asset as Asset>::TYPE_ID,
+        type_name: util::text(<L::Asset as Asset>::TYPE_NAME),
+        bytes: loaded.value.encode(),
+        dependencies,
+        typed_dependencies,
+        dependency_ids,
+        labeled,
+    })
+}
+
+/// One row of the loader registry: everything the server needs,
+/// generated from the loaders! list. Function pointer, no trait
+/// object, no reflection.
+#[derive(Clone, Copy)]
+pub struct LoaderDescriptor {
+    pub name: &'static str,
+    pub asset_type_id: AssetTypeId,
+    pub asset_type_name: &'static str,
+    pub extensions: &'static [&'static str],
+    pub load: fn(&[u8], &mut LoadContext) -> Result<ErasedLoadedAsset, AssetError>,
+}
+
+impl LoaderDescriptor {
+    pub fn handles_extension(&self, ext: &str) -> bool {
+        for e in self.extensions.iter() {
+            if *e == ext {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// The loader list macro: single data source for the registry.
+///
+/// ```text
+/// loaders! {
+///     base_mesh: PackedLoader<BaseMesh>;
+///     rig: PackedLoader<RigData>;
+/// }
+/// ```
+/// expands to `LOADERS: &[LoaderDescriptor]`, `LOADER_COUNT`, and
+/// `loader_by_name`. The ident is documentation-grade (it names the
+/// slot in the list); the descriptor itself comes from the loader
+/// type's associated constants, so name/extensions cannot drift from
+/// the implementation.
+macro_rules! loaders {
+    ($($slot:ident : $Loader:ty);* $(;)?) => {
+        pub const LOADERS: &[LoaderDescriptor] = &[
+            $(
+                LoaderDescriptor {
+                    name: <$Loader as AssetLoader>::NAME,
+                    asset_type_id: <<$Loader as AssetLoader>::Asset as Asset>::TYPE_ID,
+                    asset_type_name: <<$Loader as AssetLoader>::Asset as Asset>::TYPE_NAME,
+                    extensions: <$Loader as AssetLoader>::EXTENSIONS,
+                    load: erased_load::<$Loader>,
+                }
+            ),*
+        ];
+
+        pub const LOADER_COUNT: usize = LOADERS.len();
+
+        /// Registry lookup by loader name; unknown names do not exist.
+        pub fn loader_by_name(name: &str) -> Option<&'static LoaderDescriptor> {
+            let mut i = 0;
+            while i < LOADERS.len() {
+                match LOADERS.get(i) {
+                    Some(d) => {
+                        if d.name == name {
+                            return Some(d);
+                        }
+                    }
+                    None => {}
+                }
+                i = i + 1;
+            }
+            None
+        }
+    };
+}
+
+/// One row of the asset-type registry.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct AssetTypeDescriptor {
+    pub type_id: AssetTypeId,
+    pub type_name: &'static str,
+}
+
+/// The asset-type list macro: single data source for asset types.
+///
+/// ```text
+/// asset_types! {
+///     1 BaseMesh "base-mesh";
+///     2 MorphTargetSet "morph-target-set";
+/// }
+/// ```
+/// expands to one packed-carrier struct per row (implementing Asset),
+/// `ASSET_TYPES: &[AssetTypeDescriptor]`, `ASSET_TYPE_COUNT`, and
+/// name/id lookups. Type ids are written explicitly and are stable:
+/// append new rows at the tail, never renumber (PLAN section 3.3).
+/// The carrier holds packed bytes; domain lines replace `decode`
+/// semantics by introducing their own Asset impls under the same
+/// type id/name when they take ownership of the payload format.
+macro_rules! asset_types {
+    ($($id:literal $Name:ident $name:literal);* $(;)?) => {
+        $(
+            /// Packed carrier for this asset type (see asset_types!).
+            #[derive(Drop, Clone, PartialEq, Debug)]
+            pub struct $Name {
+                pub packed: Vec<u8>,
+            }
+
+            impl $Name {
+                pub fn new(packed: Vec<u8>) -> $Name {
+                    $Name { packed }
+                }
+            }
+
+            impl Asset for $Name {
+                const TYPE_ID: AssetTypeId = AssetTypeId($id);
+                const TYPE_NAME: &'static str = $name;
+
+                fn decode(bytes: &[u8]) -> Result<$Name, AssetError> {
+                    if bytes.is_empty() {
+                        let mut s = util::text($name);
+                        s.push_str(": packed asset is empty");
+                        return Err(AssetError::LoaderFailed(s));
+                    }
+                    let mut packed: Vec<u8> = Vec::new();
+                    for b in bytes.iter() {
+                        packed.push(*b);
+                    }
+                    Ok($Name { packed })
+                }
+
+                fn encode(&self) -> Vec<u8> {
+                    self.packed.clone()
+                }
+
+                fn dependencies(&self) -> Vec<UntypedHandle> {
+                    Vec::new()
+                }
+            }
+        )*
+
+        pub const ASSET_TYPES: &[AssetTypeDescriptor] = &[
+            $(
+                AssetTypeDescriptor {
+                    type_id: AssetTypeId($id),
+                    type_name: $name,
+                }
+            ),*
+        ];
+
+        pub const ASSET_TYPE_COUNT: usize = ASSET_TYPES.len();
+
+        /// Registry lookup by type name; unknown names do not exist.
+        pub fn asset_type_by_name(name: &str) -> Option<&'static AssetTypeDescriptor> {
+            let mut i = 0;
+            while i < ASSET_TYPES.len() {
+                match ASSET_TYPES.get(i) {
+                    Some(d) => {
+                        if d.type_name == name {
+                            return Some(d);
+                        }
+                    }
+                    None => {}
+                }
+                i = i + 1;
+            }
+            None
+        }
+
+        /// Registry lookup by type id; unknown ids do not exist.
+        pub fn asset_type_by_id(id: AssetTypeId) -> Option<&'static AssetTypeDescriptor> {
+            let mut i = 0;
+            while i < ASSET_TYPES.len() {
+                match ASSET_TYPES.get(i) {
+                    Some(d) => {
+                        if d.type_id == id {
+                            return Some(d);
+                        }
+                    }
+                    None => {}
+                }
+                i = i + 1;
+            }
+            None
+        }
+    };
+}
+
+// The asset type list (PLAN section 6). Ids are stable; append only.
+asset_types! {
+    1 BaseMesh "base-mesh";
+    2 MorphTargetSet "morph-target-set";
+    3 MacroTable "macro-table";
+    4 RigData "rig-data";
+    5 PoseData "pose-data";
+    6 ExpressionRegistry "expression-registry";
+    7 TextureSet "texture-set";
+    8 HairPreset "hair-preset";
+    9 WearPreset "wear-preset";
+    10 AccessoryPreset "accessory-preset";
+    11 CurvePreset "curve-preset";
+    12 MaterialPreset "material-preset";
+    13 SceneArchiveAsset "scene-archive";
+    // LoadedFolder (folder.rt): registered type with deliberately
+    // no file loader below, like bevy's init_asset-only folder.
+    // The carrier struct only pins the id/name in this table; the
+    // real value type is folder::LoadedFolder under the same id.
+    14 LoadedFolderAsset "loaded-folder";
+    // glTF family (glb.rt): carriers pin id/name; the real value
+    // types are glb::GlbAsset / GlbSceneAsset / GlbMeshAsset under
+    // the same ids (LoadedFolder precedent). Scene/Mesh are
+    // labeled-only sub-assets, no file loader.
+    15 GltfPacked "gltf";
+    16 GltfScenePacked "gltf-scene";
+    17 GltfMeshPacked "gltf-mesh";
+    // Raw dependency bytes (external glTF buffers/images): the
+    // carrier is the value; decoding belongs to bob / hb_image.
+    18 RawBytes "raw-bytes"
+}
+
+/// Generic packed loader: validates non-empty bytes and decodes.
+/// Domain loaders (real format parsers) register beside these under
+/// their own names/extensions when their lines land; a second loader
+/// for the same asset type must use a distinct name and the server
+/// refuses ambiguous untyped extension loads loudly.
+#[derive(Drop)]
+pub struct PackedLoader<T> {
+    marker: [T; 0],
+}
+
+macro_rules! packed_loader {
+    ($Loader:ident, $Asset:ty, $name:literal) => {
+        pub type $Loader = PackedLoader<$Asset>;
+
+        impl AssetLoader for PackedLoader<$Asset> {
+            type Asset = $Asset;
+            type Settings = ();
+
+            const NAME: &'static str = $name;
+            const EXTENSIONS: &'static [&'static str] = &["packed"];
+
+            fn create() -> PackedLoader<$Asset> {
+                PackedLoader { marker: [] }
+            }
+
+            fn default_settings() -> () {
+                ()
+            }
+
+            fn load(
+                &self,
+                bytes: &[u8],
+                _settings: &(),
+                _ctx: &mut LoadContext,
+            ) -> Result<LoadedAsset<$Asset>, AssetError> {
+                let value = <$Asset as Asset>::decode(bytes)?;
+                let dependencies = value.dependencies();
+                Ok(LoadedAsset { value, dependencies })
+            }
+        }
+    };
+}
+
+packed_loader!(BaseMeshLoader, BaseMesh, "base-mesh-packed");
+packed_loader!(MorphTargetSetLoader, MorphTargetSet, "morph-target-set-packed");
+packed_loader!(MacroTableLoader, MacroTable, "macro-table-packed");
+packed_loader!(RigDataLoader, RigData, "rig-data-packed");
+packed_loader!(PoseDataLoader, PoseData, "pose-data-packed");
+packed_loader!(ExpressionRegistryLoader, ExpressionRegistry, "expression-registry-packed");
+packed_loader!(TextureSetLoader, TextureSet, "texture-set-packed");
+packed_loader!(HairPresetLoader, HairPreset, "hair-preset-packed");
+packed_loader!(WearPresetLoader, WearPreset, "wear-preset-packed");
+packed_loader!(AccessoryPresetLoader, AccessoryPreset, "accessory-preset-packed");
+packed_loader!(CurvePresetLoader, CurvePreset, "curve-preset-packed");
+packed_loader!(MaterialPresetLoader, MaterialPreset, "material-preset-packed");
+// SceneArchiveLoader is the real archive loader in scene_asset.rt
+// (parse + params validation + asset_ref dependencies), no longer
+// the generic packed carrier. GlbLoader lives in glb.rt.
+
+/// Raw-bytes loader for external glTF buffers/images (.bin and
+/// image files): bytes are the asset; image/buffer decoding is
+/// bob / hb_image territory, registered in the ledger.
+#[derive(Drop)]
+pub struct RawBytesLoader {
+    marker: [RawBytes; 0],
+}
+
+impl AssetLoader for RawBytesLoader {
+    type Asset = RawBytes;
+    type Settings = ();
+    const NAME: &'static str = "raw-bytes";
+    const EXTENSIONS: &'static [&'static str] =
+        &["bin", "png", "jpg", "jpeg", "webp", "ktx2"];
+
+    fn create() -> RawBytesLoader {
+        RawBytesLoader { marker: [] }
+    }
+    fn default_settings() -> () {
+        ()
+    }
+    fn load(
+        &self,
+        bytes: &[u8],
+        _settings: &(),
+        _ctx: &mut LoadContext,
+    ) -> Result<LoadedAsset<RawBytes>, AssetError> {
+        let value = RawBytes::decode(bytes)?;
+        Ok(LoadedAsset { value, dependencies: Vec::new() })
+    }
+}
+
+// The loader list: single data source for the built-in registry.
+loaders! {
+    base_mesh: BaseMeshLoader;
+    morph_target_set: MorphTargetSetLoader;
+    macro_table: MacroTableLoader;
+    rig_data: RigDataLoader;
+    pose_data: PoseDataLoader;
+    expression_registry: ExpressionRegistryLoader;
+    texture_set: TextureSetLoader;
+    hair_preset: HairPresetLoader;
+    wear_preset: WearPresetLoader;
+    accessory_preset: AccessoryPresetLoader;
+    curve_preset: CurvePresetLoader;
+    material_preset: MaterialPresetLoader;
+    scene_archive: crate::scene_asset::SceneArchiveLoader;
+    gltf: crate::glb_loader::GlbLoader;
+    raw_bytes: RawBytesLoader
+}
+
+/// Validate one loader descriptor's shape: registry-id name, at
+/// least one extension, extensions are bare lowercase-ish tokens
+/// (no dot, no slash, no label separator), no repeated extension.
+pub fn validate_loader_descriptor(desc: &LoaderDescriptor) -> Result<(), AssetError> {
+    if !util::is_registry_id(desc.name) {
+        let mut s = util::text("loader name is not a registry id: ");
+        s.push_str(desc.name);
+        return Err(AssetError::Malformed(s));
+    }
+    if desc.extensions.is_empty() {
+        let mut s = util::text("loader ");
+        s.push_str(desc.name);
+        s.push_str(" declares no extensions");
+        return Err(AssetError::Malformed(s));
+    }
+    let mut i = 0;
+    while i < desc.extensions.len() {
+        let ext = match desc.extensions.get(i) {
+            Some(e) => *e,
+            None => "",
+        };
+        let mut bad = ext.is_empty();
+        for b in ext.bytes() {
+            let ok = (b >= b'a' && b <= b'z')
+                || (b >= b'A' && b <= b'Z')
+                || (b >= b'0' && b <= b'9')
+                || b == b'-'
+                || b == b'_';
+            if !ok {
+                bad = true;
+            }
+        }
+        if bad {
+            let mut s = util::text("loader ");
+            s.push_str(desc.name);
+            s.push_str(" has bad extension '");
+            s.push_str(ext);
+            s.push('\'');
+            return Err(AssetError::Malformed(s));
+        }
+        let mut j = i + 1;
+        while j < desc.extensions.len() {
+            match desc.extensions.get(j) {
+                Some(other) => {
+                    if *other == ext {
+                        let mut s = util::text("loader ");
+                        s.push_str(desc.name);
+                        s.push_str(" repeats extension '");
+                        s.push_str(ext);
+                        s.push('\'');
+                        return Err(AssetError::DuplicateId(s));
+                    }
+                }
+                None => {}
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    Ok(())
+}
+
+/// Validate a loader registry table: duplicate loader names and
+/// duplicate (asset type, extension) pairs are loud. The same
+/// extension for different asset types is legal (typed loads select
+/// by type; untyped loads then require an unambiguous extension).
+pub fn validate_loader_table(table: &[LoaderDescriptor]) -> Result<(), AssetError> {
+    for desc in table.iter() {
+        validate_loader_descriptor(desc)?;
+    }
+    let mut i = 0;
+    while i < table.len() {
+        let mut j = i + 1;
+        while j < table.len() {
+            match (table.get(i), table.get(j)) {
+                (Some(a), Some(b)) => {
+                    if a.name == b.name {
+                        return Err(crate::error::err_duplicate("loader", a.name));
+                    }
+                    if a.asset_type_id == b.asset_type_id {
+                        for ext in a.extensions.iter() {
+                            if b.handles_extension(ext) {
+                                let mut s = util::text("two loaders for ");
+                                s.push_str(a.asset_type_name);
+                                s.push_str(" handle extension ");
+                                s.push_str(ext);
+                                s.push_str(": ");
+                                s.push_str(a.name);
+                                s.push_str(" and ");
+                                s.push_str(b.name);
+                                return Err(AssetError::DuplicateId(s));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    Ok(())
+}
+
+/// Validate an asset-type table: duplicate ids or names are loud.
+pub fn validate_asset_type_table(table: &[AssetTypeDescriptor]) -> Result<(), AssetError> {
+    let mut i = 0;
+    while i < table.len() {
+        match table.get(i) {
+            Some(d) => {
+                if !util::is_registry_id(d.type_name) {
+                    let mut s = util::text("asset type name is not a registry id: ");
+                    s.push_str(d.type_name);
+                    return Err(AssetError::Malformed(s));
+                }
+                if d.type_id.0 == 0 {
+                    return Err(crate::error::err_malformed(
+                        "asset type table",
+                        "type id 0 is reserved",
+                    ));
+                }
+            }
+            None => {}
+        }
+        let mut j = i + 1;
+        while j < table.len() {
+            match (table.get(i), table.get(j)) {
+                (Some(a), Some(b)) => {
+                    if a.type_id == b.type_id {
+                        let mut s = util::text("asset type id ");
+                        util::push_u64(&mut s, a.type_id.0 as u64);
+                        s.push_str(" used by both ");
+                        s.push_str(a.type_name);
+                        s.push_str(" and ");
+                        s.push_str(b.type_name);
+                        return Err(AssetError::DuplicateId(s));
+                    }
+                    if a.type_name == b.type_name {
+                        return Err(crate::error::err_duplicate(
+                            "asset type",
+                            a.type_name,
+                        ));
+                    }
+                }
+                _ => {}
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    Ok(())
+}

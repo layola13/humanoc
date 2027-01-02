@@ -1,0 +1,1038 @@
+// GLSL subset -> SPIR-V lowering (line 3 of the SPIR-V
+// round): the first real frontend over the emitter core.
+// It lowers the simplest lit-program shape end to end --
+// constants, assignment, vector construction, in/out
+// interface variables and builtin outputs -- from GLSL text
+// to a validated SPIR-V word stream through ModuleBuilder.
+//
+// Supported subset (anything else is loud blocked with the
+// construct named, never approximated):
+//   #version, `#define gl_FragColor <out>` (PlayCanvas
+//     device-chunk alias), precision statements/qualifiers
+//   global in/out (layout(location=N) or deterministic
+//     auto-location), attribute/varying legacy spellings,
+//     flat/smooth/noperspective/centroid/invariant, const
+//     globals with constant initializers
+//   user functions (glsl_func.rt): definitions +
+//     prototypes before/after main, overloads, in/out/
+//     inout parameters, return with/without value;
+//     recursion loud (GLSL forbids it)
+//   control flow (glsl_ctrl.rt): if/else, for, while,
+//     do-while, break, continue, discard; structured
+//     OpSelectionMerge/OpLoopMerge emission
+//   local declarations (const or not, comma declarators,
+//     nested blocks with scope), plain and compound
+//     assignment incl. swizzle/index/matrix-column
+//     lvalues, ++/--, assignment/comma expressions
+//   expressions: literals, identifiers, vector/scalar
+//     constructors, swizzle + index reads, unary - + ! ~,
+//     arithmetic + - * / %, comparisons, equality, logical
+//     && ||, bitwise & | ^ << >>, ternary ?:, implicit
+//     int->float / uint->float / int->uint conversion,
+//     scalar-vector broadcast in binary operators
+//   builtins: gl_Position, gl_PointSize, gl_VertexID,
+//     gl_InstanceID (vertex); gl_FragColor (location 0),
+//     gl_FragCoord, gl_FrontFacing, gl_PointCoord,
+//     gl_FragDepth (fragment)
+//   uniform combined samplers (2D/3D/Cube/2DArray/
+//     CubeArray + shadow forms, float/int/uint) with
+//     layout(set/binding) or counted auto-binding,
+//     sampler function parameters (plain or device
+//     TEXTURE_ACCEPT/SHADOWMAP_ACCEPT macro form, passed
+//     bare or TEXTURE_PASS/SHADOWMAP_PASS), and
+//     texture2D/textureCube/texture/textureProj/
+//     textureLod/textureGrad/texelFetch/textureGather/
+//     textureSize/textureQueryLevels calls plus the
+//     device spellings texture2DBias/texture2DLod/
+//     texture2DGrad/textureShadow
+//     (glsl_sampler.rt + glsl_texture.rt +
+//     glsl_sampler_param.rt)
+// Uniforms/matrices: glsl_uniform.rt (loose uniforms ->
+// synthesized std140 block, explicit uniform/push blocks)
+// and glsl_matrix.rt (mat2/3/4 + rectangular, ops).
+// Mutable globals without a storage qualifier lower to
+// SPIR-V Private OpVariables (glsl_private.rt, constant
+// initializers only); dead code after a terminator
+// lowers into an unreachable block, still type-checked.
+// Math builtins: glsl_math.rt + glsl_math_ops.rt (91
+// calls via GLSL.std.450 OpExtInst + core opcodes;
+// 34 known builtins stay loud blocked by name).
+// User structs: glsl_struct.rt (declaration, constructor,
+// member read/write, whole-struct assignment, in/out/
+// inout parameters and returns, equality, ternary;
+// scalar/vector/matrix/bool/nested-struct members).
+// Local arrays: glsl_array.rt (fixed-size declaration,
+// constructor/brace/unsized-inferred initializer, index
+// read/write incl dynamic index and chained segments,
+// whole-array assignment, in/out/inout parameters and
+// returns, equality, ternary, .length(), const/Private
+// array globals, arrays of structs).
+// Blocked (registered in blocked.rt): buffer (SSBO)
+// blocks, shared globals, struct interface/uniform/block
+// members and array members, multi-dimensional/unsized/
+// interface arrays,
+// sampler arrays/MS/1D/Rect/Buffer + storage images +
+// separate texture/sampler types, switch, other
+// preprocessor directives, compute stage. &&/||/?:
+// branch for real when the skipped side can have side
+// effects (glsl_branch.rt).
+//
+// Mutable locals are Function OpVariables hoisted into
+// the entry block (builder splice), so branches/loops
+// merge through memory exactly; const locals/globals
+// stay SSA (const globals re-lowered at each function
+// entry). Interface
+// variables are real OpVariables; the entry point lists
+// only statically used globals (SPIR-V 1.0 rule). This is
+// still not a full GLSL compiler and Shader.ready in
+// hb_pc_graphics stays false until the lit program as a
+// whole lowers; bob traced remains sole acceptance truth.
+
+use crate::blocked::ShaderStage;
+use crate::builder::{Id, ModuleBuilder};
+use crate::error::{str_of, SpirvError, SpirvResult};
+use crate::glsl_lex::{lex, TokKind, Token};
+use crate::opcodes::{
+    AddressingModel, BuiltIn, Capability, Decoration, ExecutionMode,
+    ExecutionModel, MemoryModel, SourceLanguage, StorageClass,
+};
+
+pub use crate::glsl_type::{
+    blocked_type_name, type_of_name, Base, GlslType,
+};
+use crate::glsl_type::starts_with;
+
+#[derive(Drop, Clone, Copy, Debug, PartialEq)]
+pub enum SymKind {
+    Local,
+    Const,
+    GlobalIn,
+    GlobalOut,
+    BuiltinIn,
+    BuiltinOut,
+    // Member of a uniform/push-constant block (loose
+    // uniforms are gathered into one synthesized std140
+    // block): loaded via OpAccessChain on block_var.
+    UniformMember,
+    PushMember,
+    // Block instance name itself: only `instance.member`
+    // access is legal, never a bare load/store.
+    UniformBlock,
+    // Mutable global without a storage qualifier (the lit
+    // program's dPositionW / litArgs_* / dDiffuseLight
+    // shape): SPIR-V Private OpVariable, writable, never
+    // an entry interface operand.
+    PrivateGlobal,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct Symbol {
+    pub name: String,
+    pub ty: GlslType,
+    pub kind: SymKind,
+    // Local: Function OpVariable id (or out/inout
+    // parameter pointer). Const: SSA value id (0 = const
+    // global not yet lowered in this function).
+    // Global/Builtin: OpVariable id.
+    pub id: Id,
+    pub writable: bool,
+    pub scope: usize,
+    pub used: bool,
+    pub location: i32,
+    // UniformMember/PushMember: member index inside the
+    // block struct and the block OpVariable id (0 until
+    // the synthesized loose-uniform block is finalized).
+    pub member: i32,
+    pub block_var: Id,
+}
+
+#[derive(Drop, Clone, Copy, Debug)]
+pub struct Value {
+    pub id: Id,
+    pub ty: GlslType,
+    pub is_const: bool,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub(crate) struct PendingConst {
+    pub(crate) name: String,
+    pub(crate) ty: GlslType,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) line: usize,
+}
+
+// One uniform-block member's std140 placement: the caller
+// fills the uniform buffer at `offset` (matrix columns /
+// array elements every matrix_stride / array_stride bytes,
+// 0 when not applicable). size = bytes occupied incl.
+// trailing padding of the last column/element stride slot
+// rounded as std140 lays it out (see glsl_uniform.rt).
+#[derive(Drop, Clone, Debug)]
+pub struct UniformMemberLayout {
+    pub name: String,
+    pub ty: GlslType,
+    pub offset: u32,
+    pub size: u32,
+    pub array_stride: u32,
+    pub matrix_stride: u32,
+    pub row_major: bool,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct UniformBlockLayout {
+    // Block name (synthesized loose-uniform block:
+    // "pcLooseUniforms"; instance name when present).
+    pub name: String,
+    pub set: u32,
+    pub binding: u32,
+    pub push_constant: bool,
+    // True when set/binding were auto-assigned (no layout
+    // binding in source): counted, never hidden.
+    pub auto_binding: bool,
+    pub size: u32,
+    pub members: Vec<UniformMemberLayout>,
+}
+
+// One declared interface variable (attribute/varying/
+// in/out, builtins excluded) in declaration order: the
+// caller-side link face. `used` = statically used, i.e.
+// listed in the SPIR-V 1.0 entry interface; a declared
+// but unused varying still owns its location, so a
+// vertex/fragment pair assembled from the same varying
+// declarations links location-for-location even when a
+// stage drops one from its interface (line1 lit link).
+#[derive(Drop, Clone, Debug)]
+pub struct InterfaceVar {
+    pub name: String,
+    pub location: u32,
+    pub ty: GlslType,
+    pub used: bool,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct LoweredGlsl {
+    pub words: Vec<u32>,
+    pub stage: ShaderStage,
+    // Interface variables that got a deterministic
+    // auto-location (no layout(location=) in source). The
+    // caller must match vertex inputs / varyings to these;
+    // they are counted, never hidden.
+    pub auto_locations: usize,
+    pub inputs: usize,
+    pub outputs: usize,
+    // Declared interface variables (see InterfaceVar):
+    // vertex inputs are the attributes to feed, fragment
+    // inputs must match vertex outputs name/location/type
+    // at link time.
+    pub interface_in: Vec<InterfaceVar>,
+    pub interface_out: Vec<InterfaceVar>,
+    pub statements: usize,
+    // Uniform/push-constant blocks in declaration order
+    // (synthesized loose-uniform block first when present),
+    // with std140 member offsets for buffer filling.
+    pub uniform_blocks: Vec<UniformBlockLayout>,
+    // Uniform combined samplers in declaration order with
+    // their descriptor set/binding (glsl_sampler.rt); the
+    // caller builds the descriptor layout from this.
+    pub samplers: Vec<crate::glsl_sampler::SamplerBinding>,
+    // Mutable Private-storage globals declared (lit
+    // d*/litArgs_* shape), counted for the caller.
+    pub private_globals: usize,
+    // Unreachable blocks opened for dead code after a
+    // terminator (PlayCanvas chunks carry it, e.g.
+    // addFog's second return); the dead statements are
+    // still parsed and type-checked, never dropped.
+    pub dead_blocks: usize,
+    // Samplers that got a deterministic auto-binding (no
+    // layout(binding=) in source), counted like
+    // auto_locations.
+    pub auto_bindings: usize,
+    // User struct types declared (glsl_struct.rt),
+    // counted for the caller.
+    pub structs: usize,
+    // Local array declarations lowered (glsl_array.rt;
+    // const locals included, parameters/globals not),
+    // counted for the caller.
+    pub arrays: usize,
+}
+
+#[derive(Drop, Clone, Copy, PartialEq)]
+pub(crate) enum Storage {
+    None,
+    In,
+    Out,
+    Uniform,
+    Const,
+    Attribute,
+    Varying,
+    Buffer,
+    Shared,
+    Inout,
+}
+
+#[derive(Drop, Clone, Copy)]
+pub(crate) struct Quals {
+    pub(crate) storage: Storage,
+    pub(crate) location: i32,
+    pub(crate) flat: bool,
+    pub(crate) noperspective: bool,
+    pub(crate) centroid: bool,
+    pub(crate) invariant: bool,
+    // layout(...) uniform-block qualifiers.
+    pub(crate) binding: i32,
+    pub(crate) set: i32,
+    pub(crate) offset: i32,
+    pub(crate) std140: bool,
+    pub(crate) std430: bool,
+    pub(crate) push_constant: bool,
+    pub(crate) row_major: bool,
+    pub(crate) column_major: bool,
+}
+
+// A loose uniform waiting for the synthesized std140
+// block (built once all globals are parsed, before main).
+#[derive(Drop, Clone, Debug)]
+pub(crate) struct PendingUniform {
+    pub(crate) name: String,
+    pub(crate) ty: GlslType,
+    pub(crate) sym: usize,
+    pub(crate) row_major: bool,
+    pub(crate) line: usize,
+}
+
+#[derive(Drop)]
+pub struct Lowerer {
+    pub(crate) toks: Vec<Token>,
+    pub(crate) pos: usize,
+    pub(crate) stage: ShaderStage,
+    pub(crate) b: ModuleBuilder,
+    pub(crate) syms: Vec<Symbol>,
+    pub(crate) pending: Vec<PendingConst>,
+    pub(crate) frag_alias: String,
+    pub(crate) auto_locations: usize,
+    pub(crate) used_loc_in: Vec<u32>,
+    pub(crate) used_loc_out: Vec<u32>,
+    pub(crate) terminated: bool,
+    pub(crate) statements: usize,
+    pub(crate) scope: usize,
+    pub(crate) frag_depth_used: bool,
+    pub(crate) loose: Vec<PendingUniform>,
+    pub(crate) loose_binding: i32,
+    pub(crate) loose_set: i32,
+    pub(crate) uniform_blocks: Vec<UniformBlockLayout>,
+    // (set, binding) pairs already claimed by blocks.
+    pub(crate) used_bindings: Vec<(u32, u32)>,
+    pub(crate) push_block_seen: bool,
+    pub(crate) samplers: Vec<crate::glsl_sampler::SamplerSym>,
+    // Sampler function parameters in scope (glsl_sampler.rt
+    // SamplerLocal): opaque values that flow through
+    // OpFunctionParameter, never through Value/locals.
+    pub(crate) sampler_locals:
+        Vec<crate::glsl_sampler::SamplerLocal>,
+    pub(crate) auto_bindings: usize,
+    pub(crate) loose_blocks: usize,
+    pub(crate) funcs: Vec<crate::glsl_func::FuncSig>,
+    pub(crate) loops: Vec<crate::glsl_ctrl::LoopCtx>,
+    pub(crate) cur_ret: GlslType,
+    pub(crate) cur_func: i32,
+    pub(crate) in_const: bool,
+    pub(crate) main_id: Id,
+    pub(crate) call_edges: Vec<(usize, usize)>,
+    pub(crate) private_globals: usize,
+    pub(crate) dead_blocks: usize,
+    // GLSL.std.450 OpExtInstImport id, 0 until the first
+    // math builtin (glsl_math.rt) lazily imports it.
+    pub(crate) glsl_ext_set: Id,
+    // User struct registry (glsl_struct.rt); GlslType
+    // struct_idx indexes this.
+    pub(crate) structs: Vec<crate::glsl_struct::StructDef>,
+    // Local array declarations lowered (glsl_array.rt).
+    pub(crate) arrays: usize,
+}
+
+impl Lowerer {
+    pub(crate) fn peek(&self) -> Token {
+        self.toks[self.pos].clone()
+    }
+
+    pub(crate) fn peek_at(&self, ahead: usize) -> Token {
+        let idx = self.pos + ahead;
+        if idx >= self.toks.len() {
+            self.toks[self.toks.len() - 1].clone()
+        } else {
+            self.toks[idx].clone()
+        }
+    }
+
+    pub(crate) fn bump(&mut self) -> Token {
+        let tok = self.toks[self.pos].clone();
+        if self.pos + 1 < self.toks.len() {
+            self.pos += 1;
+        }
+        tok
+    }
+
+    pub(crate) fn at_sym(&self, sym: &str) -> bool {
+        let tok = self.peek();
+        tok.kind == TokKind::Sym && tok.text.as_str() == sym
+    }
+
+    pub(crate) fn at_ident(&self, name: &str) -> bool {
+        let tok = self.peek();
+        tok.kind == TokKind::Ident && tok.text.as_str() == name
+    }
+
+    pub(crate) fn eat_sym(&mut self, sym: &str) -> bool {
+        if self.at_sym(sym) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn err_at(&self, line: usize, what: &str) -> SpirvError {
+        SpirvError::named(
+            format!("GLSL error at line {}", line).as_str(),
+            what,
+        )
+    }
+
+    pub(crate) fn err_here(&self, what: &str) -> SpirvError {
+        self.err_at(self.peek().line, what)
+    }
+
+    pub(crate) fn blocked_at(
+        &self,
+        line: usize,
+        what: &str,
+    ) -> SpirvError {
+        SpirvError::blocked(
+            format!("GLSL subset lowering, line {}: {}", line, what)
+                .as_str(),
+        )
+    }
+
+    pub(crate) fn expect_sym(&mut self, sym: &str) -> SpirvResult<()> {
+        if self.eat_sym(sym) {
+            Ok(())
+        } else {
+            let tok = self.peek();
+            Err(self.err_at(
+                tok.line,
+                format!("expected '{}', got '{}'", sym, tok.text).as_str(),
+            ))
+        }
+    }
+
+    pub(crate) fn expect_name(&mut self) -> SpirvResult<Token> {
+        let tok = self.peek();
+        if tok.kind == TokKind::Ident {
+            self.bump();
+            Ok(tok)
+        } else {
+            Err(self.err_at(
+                tok.line,
+                format!("expected identifier, got '{}'", tok.text).as_str(),
+            ))
+        }
+    }
+
+    pub(crate) fn type_id(&mut self, ty: GlslType) -> SpirvResult<Id> {
+        if ty.is_struct() && !ty.is_array() {
+            return self.struct_type_id(ty);
+        }
+        if ty.is_array() {
+            let elem = self.type_id(ty.elem())?;
+            let int_t = self.b.type_int(32, false)?;
+            let len = self.b.constant_u32(int_t, ty.array_len)?;
+            return self.b.type_array(elem, len);
+        }
+        let scalar = match ty.base {
+            Base::Float => self.b.type_float(32)?,
+            Base::Int => self.b.type_int(32, true)?,
+            Base::UInt => self.b.type_int(32, false)?,
+            Base::Bool => self.b.type_bool()?,
+            Base::Void => self.b.type_void()?,
+        };
+        if ty.cols >= 2 {
+            let column = self.b.type_vector(scalar, ty.comps)?;
+            self.b.type_matrix(column, ty.cols)
+        } else if ty.comps == 1 {
+            Ok(scalar)
+        } else {
+            self.b.type_vector(scalar, ty.comps)
+        }
+    }
+
+    pub(crate) fn lookup(&self, name: &str) -> Option<usize> {
+        let mut i = self.syms.len();
+        while i > 0 {
+            i -= 1;
+            if self.syms[i].name.as_str() == name {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn declare(&mut self, sym: Symbol) -> SpirvResult<usize> {
+        if self.is_struct_name(sym.name.as_str()) {
+            return Err(self.err_here(
+                format!(
+                    "declaration of '{}' collides with struct type '{}'",
+                    sym.name, sym.name
+                )
+                .as_str(),
+            ));
+        }
+        if self.lookup_sampler(sym.name.as_str()).is_some() {
+            return Err(self.err_here(
+                format!(
+                    "duplicate declaration of '{}' (uniform sampler)",
+                    sym.name
+                )
+                .as_str(),
+            ));
+        }
+        let mut s = 0usize;
+        while s < self.sampler_locals.len() {
+            if self.sampler_locals[s].name.as_str()
+                == sym.name.as_str()
+                && self.sampler_locals[s].scope == sym.scope
+            {
+                return Err(self.err_here(
+                    format!(
+                        "duplicate declaration of '{}' (sampler parameter)",
+                        sym.name
+                    )
+                    .as_str(),
+                ));
+            }
+            s += 1;
+        }
+        let mut i = 0usize;
+        while i < self.syms.len() {
+            if self.syms[i].name.as_str() == sym.name.as_str()
+                && self.syms[i].scope == sym.scope
+            {
+                return Err(self.err_here(
+                    format!("duplicate declaration of '{}'", sym.name)
+                        .as_str(),
+                ));
+            }
+            i += 1;
+        }
+        self.syms.push(sym);
+        Ok(self.syms.len() - 1)
+    }
+
+    // span = locations consumed (matrix interface vars take
+    // one location per column, consecutive).
+    fn alloc_location(
+        &mut self,
+        input: bool,
+        explicit: i32,
+        span: u32,
+        line: usize,
+        name: &str,
+    ) -> SpirvResult<u32> {
+        let span = if span == 0 { 1 } else { span };
+        if explicit >= 0 {
+            let loc = explicit as u32;
+            let mut s = 0u32;
+            while s < span {
+                let used = if input {
+                    &self.used_loc_in
+                } else {
+                    &self.used_loc_out
+                };
+                let mut i = 0usize;
+                while i < used.len() {
+                    if used[i] == loc + s {
+                        return Err(self.err_at(
+                            line,
+                            format!(
+                                "duplicate {} location {} ('{}')",
+                                if input { "input" } else { "output" },
+                                loc + s,
+                                name
+                            )
+                            .as_str(),
+                        ));
+                    }
+                    i += 1;
+                }
+                s += 1;
+            }
+            let mut s = 0u32;
+            while s < span {
+                if input {
+                    self.used_loc_in.push(loc + s);
+                } else {
+                    self.used_loc_out.push(loc + s);
+                }
+                s += 1;
+            }
+            Ok(loc)
+        } else {
+            let mut loc = 0u32;
+            loop {
+                let used = if input {
+                    &self.used_loc_in
+                } else {
+                    &self.used_loc_out
+                };
+                let mut taken = false;
+                let mut i = 0usize;
+                while i < used.len() {
+                    if used[i] >= loc && used[i] < loc + span {
+                        taken = true;
+                    }
+                    i += 1;
+                }
+                if !taken {
+                    break;
+                }
+                loc += 1;
+            }
+            let mut s = 0u32;
+            while s < span {
+                if input {
+                    self.used_loc_in.push(loc + s);
+                } else {
+                    self.used_loc_out.push(loc + s);
+                }
+                s += 1;
+            }
+            self.auto_locations += 1;
+            Ok(loc)
+        }
+    }
+
+    pub(crate) fn make_global(
+        &mut self,
+        name: &str,
+        ty: GlslType,
+        kind: SymKind,
+        location: i32,
+        builtin: Option<BuiltIn>,
+        quals: Option<Quals>,
+        line: usize,
+    ) -> SpirvResult<usize> {
+        let storage = match kind {
+            SymKind::GlobalIn | SymKind::BuiltinIn => StorageClass::Input,
+            _ => StorageClass::Output,
+        };
+        let ty_id = self.type_id(ty)?;
+        let ptr = self.b.type_pointer(storage, ty_id)?;
+        let var = self.b.global_variable(ptr, storage, None)?;
+        self.b.name(var, name)?;
+        let mut loc = -1i32;
+        if let Some(bi) = builtin {
+            self.b.decorate_builtin(var, bi)?;
+        } else {
+            let input = kind == SymKind::GlobalIn;
+            let assigned = self.alloc_location(
+                input,
+                location,
+                ty.cols,
+                line,
+                name,
+            )?;
+            self.b.decorate_location(var, assigned)?;
+            loc = assigned as i32;
+        }
+        if let Some(q) = quals {
+            // Integer/bool interface variables must be flat
+            // in Vulkan; add it when the source did not pick
+            // an interpolation mode.
+            let needs_flat = ty.base != Base::Float;
+            if q.flat || (needs_flat && !q.noperspective && !q.centroid) {
+                self.b.decorate(var, Decoration::Flat, &[])?;
+            }
+            if q.noperspective {
+                if needs_flat {
+                    return Err(self.err_at(
+                        line,
+                        "noperspective on a non-float interface variable",
+                    ));
+                }
+                self.b.decorate(var, Decoration::NoPerspective, &[])?;
+            }
+            if q.centroid {
+                self.b.decorate(var, Decoration::Centroid, &[])?;
+            }
+            if q.invariant {
+                self.b.decorate(var, Decoration::Invariant, &[])?;
+            }
+        }
+        let writable =
+            kind == SymKind::GlobalOut || kind == SymKind::BuiltinOut;
+        self.declare(Symbol {
+            name: str_of(name),
+            ty,
+            kind,
+            id: var,
+            writable,
+            scope: 0,
+            used: false,
+            location: loc,
+            member: -1,
+            block_var: 0,
+        })
+    }
+
+    pub(crate) fn load_symbol(
+        &mut self,
+        idx: usize,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        let sym = self.syms[idx].clone();
+        self.syms[idx].used = true;
+        match sym.kind {
+            SymKind::Const => {
+                if sym.id == 0 {
+                    return Err(self.err_at(
+                        line,
+                        format!(
+                            "'{}' used before its constant definition",
+                            sym.name
+                        )
+                        .as_str(),
+                    ));
+                }
+                Ok(Value {
+                    id: sym.id,
+                    ty: sym.ty,
+                    is_const: true,
+                })
+            }
+            SymKind::UniformMember | SymKind::PushMember => {
+                self.load_uniform_member(idx, None, line)
+            }
+            SymKind::UniformBlock => Err(self.err_at(
+                line,
+                format!(
+                    "uniform block instance '{}' used without a member",
+                    sym.name
+                )
+                .as_str(),
+            )),
+            _ => {
+                let ty_id = self.type_id(sym.ty)?;
+                let id = self.b.load(ty_id, sym.id)?;
+                Ok(Value { id, ty: sym.ty, is_const: false })
+            }
+        }
+    }
+
+    pub(crate) fn store_symbol(
+        &mut self,
+        idx: usize,
+        value: Value,
+        line: usize,
+    ) -> SpirvResult<()> {
+        let sym = self.syms[idx].clone();
+        if !sym.writable {
+            return Err(self.err_at(
+                line,
+                format!("assignment to read-only '{}'", sym.name).as_str(),
+            ));
+        }
+        self.syms[idx].used = true;
+        match sym.kind {
+            SymKind::Local
+            | SymKind::GlobalOut
+            | SymKind::BuiltinOut
+            | SymKind::PrivateGlobal => {
+                self.b.store(sym.id, value.id)
+            }
+            _ => Err(self.err_at(
+                line,
+                format!("assignment to read-only '{}'", sym.name).as_str(),
+            )),
+        }
+    }
+}
+
+fn split_words(s: &str) -> Vec<String> {
+    let bytes = s.as_bytes();
+    let mut words: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len()
+            && (bytes[i] == 32 || bytes[i] == 9 || bytes[i] == 13)
+        {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        while i < bytes.len()
+            && bytes[i] != 32
+            && bytes[i] != 9
+            && bytes[i] != 13
+        {
+            i += 1;
+        }
+        let mut word = String::new();
+        let mut j = start;
+        while j < i {
+            word.push(bytes[j] as char);
+            j += 1;
+        }
+        words.push(word);
+    }
+    words
+}
+
+pub fn lower_glsl_subset(
+    source: &str,
+    stage: ShaderStage,
+) -> SpirvResult<LoweredGlsl> {
+    if stage == ShaderStage::Compute {
+        return Err(SpirvError::blocked(
+            "GLSL subset lowering: compute stage",
+        ));
+    }
+    let lexed = lex(source)?;
+    let mut frag_alias = String::new();
+    let mut d = 0usize;
+    while d < lexed.directives.len() {
+        let words = split_words(lexed.directives[d].as_str());
+        let line = lexed.directive_lines[d];
+        if words.is_empty() {
+            // Bare '#': null directive, legal GLSL.
+        } else if words[0].as_str() == "version" {
+            // Accepted spelling; the subset is ES 3.00 /
+            // 450-shaped regardless of the number.
+        } else if words.len() == 3
+            && words[0].as_str() == "define"
+            && words[1].as_str() == "gl_FragColor"
+        {
+            frag_alias = words[2].clone();
+        } else {
+            return Err(SpirvError::blocked(
+                format!(
+                    "GLSL subset lowering, line {}: preprocessor directive '#{}'",
+                    line, words[0]
+                )
+                .as_str(),
+            ));
+        }
+        d += 1;
+    }
+    let mut lw = Lowerer {
+        toks: lexed.tokens,
+        pos: 0,
+        stage,
+        b: ModuleBuilder::new(),
+        syms: Vec::new(),
+        pending: Vec::new(),
+        frag_alias,
+        auto_locations: 0,
+        used_loc_in: Vec::new(),
+        used_loc_out: Vec::new(),
+        terminated: false,
+        statements: 0,
+        scope: 0,
+        frag_depth_used: false,
+        loose: Vec::new(),
+        loose_binding: -1,
+        loose_set: -1,
+        uniform_blocks: Vec::new(),
+        used_bindings: Vec::new(),
+        push_block_seen: false,
+        samplers: Vec::new(),
+        sampler_locals: Vec::new(),
+        auto_bindings: 0,
+        loose_blocks: 0,
+        funcs: Vec::new(),
+        loops: Vec::new(),
+        cur_ret: GlslType::scalar(Base::Void),
+        cur_func: -1,
+        in_const: false,
+        main_id: 0,
+        call_edges: Vec::new(),
+        private_globals: 0,
+        dead_blocks: 0,
+        glsl_ext_set: 0,
+        structs: Vec::new(),
+        arrays: 0,
+    };
+    lw.b.capability(Capability::Shader)?;
+    lw.b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450)?;
+    lw.b.source(SourceLanguage::GLSL, 450)?;
+    // Top level: globals and user functions (prototype or
+    // definition) in source order; main is a void no-param
+    // function definition among them (glsl_func.rt). Loose
+    // uniforms finalize before each function definition.
+    while lw.peek().kind != TokKind::Eof {
+        lw.parse_toplevel()?;
+    }
+    if lw.main_id == 0 {
+        return Err(lw.err_here("no void main() in GLSL source"));
+    }
+    let main = lw.main_id;
+    if !lw.loose.is_empty() {
+        lw.finalize_loose_uniforms()?;
+    }
+    // Synthesized loose-uniform blocks first in the report
+    // (declaration order within each class).
+    {
+        let all =
+            std::mem::replace(&mut lw.uniform_blocks, Vec::new());
+        let mut ordered: Vec<UniformBlockLayout> = Vec::new();
+        let mut pass = 0usize;
+        while pass < 2 {
+            let mut bi = 0usize;
+            while bi < all.len() {
+                let synth = starts_with(
+                    all[bi].name.as_str(),
+                    "pcLooseUniforms",
+                );
+                if (pass == 0) == synth {
+                    ordered.push(all[bi].clone());
+                }
+                bi += 1;
+            }
+            pass += 1;
+        }
+        lw.uniform_blocks = ordered;
+    }
+    // A prototype that was called but never defined would
+    // leave a reserved id; name it here instead of letting
+    // the builder finish() report a bare id.
+    let mut f = 0usize;
+    while f < lw.funcs.len() {
+        if !lw.funcs[f].defined {
+            let mut called = false;
+            let mut e = 0usize;
+            while e < lw.call_edges.len() {
+                if lw.call_edges[e].1 == f {
+                    called = true;
+                }
+                e += 1;
+            }
+            if called {
+                return Err(lw.err_at(
+                    lw.funcs[f].line,
+                    format!(
+                        "function '{}' is called but never defined",
+                        lw.funcs[f].name
+                    )
+                    .as_str(),
+                ));
+            }
+        }
+        f += 1;
+    }
+    // Entry point last (section-buffered builder): interface
+    // lists only statically used globals, SPIR-V 1.0 rule.
+    let mut interface: Vec<Id> = Vec::new();
+    let mut inputs = 0usize;
+    let mut outputs = 0usize;
+    let mut interface_in: Vec<InterfaceVar> = Vec::new();
+    let mut interface_out: Vec<InterfaceVar> = Vec::new();
+    let mut i = 0usize;
+    while i < lw.syms.len() {
+        let sym = &lw.syms[i];
+        match sym.kind {
+            SymKind::GlobalIn => {
+                interface_in.push(InterfaceVar {
+                    name: sym.name.clone(),
+                    location: sym.location as u32,
+                    ty: sym.ty,
+                    used: sym.used,
+                });
+            }
+            SymKind::GlobalOut => {
+                interface_out.push(InterfaceVar {
+                    name: sym.name.clone(),
+                    location: sym.location as u32,
+                    ty: sym.ty,
+                    used: sym.used,
+                });
+            }
+            _ => {}
+        }
+        if sym.used {
+            match sym.kind {
+                SymKind::GlobalIn => {
+                    interface.push(sym.id);
+                    inputs += 1;
+                }
+                SymKind::GlobalOut => {
+                    interface.push(sym.id);
+                    outputs += 1;
+                }
+                SymKind::BuiltinIn | SymKind::BuiltinOut => {
+                    interface.push(sym.id);
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let model = if stage == ShaderStage::Vertex {
+        ExecutionModel::Vertex
+    } else {
+        ExecutionModel::Fragment
+    };
+    lw.b.entry_point(model, main, "main", &interface[..])?;
+    if stage == ShaderStage::Fragment {
+        lw.b.execution_mode(main, ExecutionMode::OriginUpperLeft, &[])?;
+        if lw.frag_depth_used {
+            lw.b.execution_mode(main, ExecutionMode::DepthReplacing, &[])?;
+        }
+    }
+    let words = lw.b.finish()?;
+    // Sampler variables are UniformConstant: not entry
+    // interface operands in SPIR-V 1.0, reported here for
+    // descriptor-layout construction instead.
+    let mut samplers: Vec<crate::glsl_sampler::SamplerBinding> =
+        Vec::new();
+    let mut s = 0usize;
+    while s < lw.samplers.len() {
+        let sym = &lw.samplers[s];
+        samplers.push(crate::glsl_sampler::SamplerBinding {
+            name: sym.name.clone(),
+            type_name: str_of(sym.ty.name),
+            set: sym.set,
+            binding: sym.binding,
+            used: sym.used,
+            auto_binding: sym.auto_binding,
+        });
+        s += 1;
+    }
+    Ok(LoweredGlsl {
+        words,
+        stage,
+        auto_locations: lw.auto_locations,
+        inputs,
+        outputs,
+        interface_in,
+        interface_out,
+        statements: lw.statements,
+        uniform_blocks: lw.uniform_blocks.clone(),
+        samplers,
+        auto_bindings: lw.auto_bindings,
+        private_globals: lw.private_globals,
+        dead_blocks: lw.dead_blocks,
+        structs: lw.structs.len(),
+        arrays: lw.arrays,
+    })
+}
+
+// Full-entry spelling kept from the emitter round: now it
+// really lowers the subset and stays loud blocked outside
+// it. It is not a complete GLSL compiler (blocked.rt).
+pub fn compile_glsl_to_spirv(
+    source: &str,
+    stage: ShaderStage,
+) -> SpirvResult<Vec<u32>> {
+    Ok(lower_glsl_subset(source, stage)?.words)
+}

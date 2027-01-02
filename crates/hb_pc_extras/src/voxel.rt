@@ -1,0 +1,399 @@
+// hb_pc_extras voxel — PlayCanvas extras/voxel
+// (voxel-occupancy.js, 615 lines) semantic copy of the CPU
+// face: octree node walk (_findBlock), readBlock,
+// isVoxelSolid/isSolid, DDA raycast, and _decodeBlocks into
+// a packed block buffer (the CPU half of texture upload).
+// Metadata validation is loud where upstream Debug.asserts
+// (leafSize 4, version 1.x warn -> error here, noted).
+// Residual: volume Texture creation/upload + devicerestored
+// hook BLOCKED (plan constants registered); data words are
+// caller-supplied u32s (no splat-transform file parsing).
+// bob traced sole acceptance.
+
+use crate::errors::{blocked, pc_err, PcExtrasResult};
+
+pub const SOLID_NODE: u32 = 0xff00_0000;
+pub const BLOCK_EMPTY: i64 = -1;
+pub const BLOCK_SOLID: i64 = -2;
+pub const LEAF_SIZE: u32 = 4;
+
+pub fn count_bits8(mut value: u32) -> u32 {
+    value -= (value >> 1) & 0x55;
+    value = (value & 0x33) + ((value >> 2) & 0x33);
+    (value + (value >> 4)) & 0x0f
+}
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct VoxelMetadata {
+    pub version_major: u32,
+    pub version_minor: u32,
+    pub leaf_size: u32,
+    pub node_count: usize,
+    pub leaf_data_count: usize,
+    pub tree_depth: u32,
+    pub voxel_resolution: f64,
+    pub grid_min: [f64; 3],
+    pub grid_max: [f64; 3],
+}
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct VoxelOccupancy {
+    pub nodes: Vec<u32>,
+    pub leaf_data: Vec<u32>,
+    pub tree_depth: u32,
+    pub root_span: u32,
+    pub voxel_size: f64,
+    pub min: [f64; 3],
+    pub blocks: [u32; 3],
+    pub grid_size: [u32; 3],
+}
+
+impl VoxelOccupancy {
+    pub fn new(meta: &VoxelMetadata, words: &[u32]) -> PcExtrasResult<VoxelOccupancy> {
+        if meta.version_major != 1 || meta.version_minor < 1 {
+            return Err(pc_err("VoxelOccupancy: voxel format version not supported (need 1.1+)"));
+        }
+        if meta.leaf_size != LEAF_SIZE {
+            return Err(pc_err("VoxelOccupancy: only blocks of 4x4x4 voxels are supported"));
+        }
+        if meta.tree_depth > 30 {
+            return Err(pc_err("VoxelOccupancy: treeDepth too large"));
+        }
+        if !(meta.voxel_resolution > 0.0) || !meta.voxel_resolution.is_finite() {
+            return Err(pc_err("VoxelOccupancy: voxelResolution must be positive finite"));
+        }
+        if words.len() < meta.node_count + meta.leaf_data_count {
+            return Err(pc_err("VoxelOccupancy: data shorter than nodeCount+leafDataCount"));
+        }
+        let block_size = 4.0 * meta.voxel_resolution;
+        let mut blocks = [0u32; 3];
+        for a in 0..3 {
+            let span = meta.grid_max[a] - meta.grid_min[a];
+            if !(span > 0.0) || !span.is_finite() {
+                return Err(pc_err("VoxelOccupancy: gridBounds max must exceed min"));
+            }
+            blocks[a] = (span / block_size).round() as u32;
+        }
+        Ok(VoxelOccupancy {
+            nodes: words[0..meta.node_count].to_vec(),
+            leaf_data: words[meta.node_count..meta.node_count + meta.leaf_data_count].to_vec(),
+            tree_depth: meta.tree_depth,
+            root_span: 1u32 << meta.tree_depth,
+            voxel_size: meta.voxel_resolution,
+            min: meta.grid_min,
+            blocks,
+            grid_size: [blocks[0] * 4, blocks[1] * 4, blocks[2] * 4],
+        })
+    }
+
+    /// bounds max = min + gridSize * voxelSize.
+    pub fn bounds_max(&self) -> [f64; 3] {
+        [
+            self.min[0] + self.grid_size[0] as f64 * self.voxel_size,
+            self.min[1] + self.grid_size[1] as f64 * self.voxel_size,
+            self.min[2] + self.grid_size[2] as f64 * self.voxel_size,
+        ]
+    }
+
+    fn find_block(&self, bx: u32, by: u32, bz: u32) -> PcExtrasResult<i64> {
+        let span = self.root_span;
+        if self.nodes.is_empty() || bx >= span || by >= span || bz >= span {
+            return Ok(BLOCK_EMPTY);
+        }
+        let mut index = 0usize;
+        let mut level = self.tree_depth;
+        loop {
+            if index >= self.nodes.len() {
+                return Err(pc_err("VoxelOccupancy: node index out of range (corrupt octree)"));
+            }
+            let word = self.nodes[index];
+            if word == SOLID_NODE {
+                return Ok(BLOCK_SOLID);
+            }
+            let child_mask = word >> 24;
+            if child_mask == 0 {
+                return Ok(word as i64);
+            }
+            if level == 0 {
+                return Err(pc_err("VoxelOccupancy: octree deeper than treeDepth"));
+            }
+            level -= 1;
+            let octant = ((bx >> level) & 1)
+                | (((by >> level) & 1) << 1)
+                | (((bz >> level) & 1) << 2);
+            let bit = 1u32 << octant;
+            if child_mask & bit == 0 {
+                return Ok(BLOCK_EMPTY);
+            }
+            index = (word & 0x00ff_ffff) as usize
+                + count_bits8(child_mask & (bit - 1)) as usize;
+        }
+    }
+
+    pub fn read_block(&self, bx: i64, by: i64, bz: i64) -> PcExtrasResult<[u32; 2]> {
+        let mut out = [0u32; 2];
+        if bx >= 0 && by >= 0 && bz >= 0
+            && (bx as u32) < self.blocks[0]
+            && (by as u32) < self.blocks[1]
+            && (bz as u32) < self.blocks[2]
+        {
+            let block = self.find_block(bx as u32, by as u32, bz as u32)?;
+            if block == BLOCK_SOLID {
+                out = [0xffff_ffff, 0xffff_ffff];
+            } else if block != BLOCK_EMPTY {
+                let i = block as usize * 2;
+                if i + 1 >= self.leaf_data.len() {
+                    return Err(pc_err("VoxelOccupancy: leaf index out of range"));
+                }
+                out = [self.leaf_data[i], self.leaf_data[i + 1]];
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn is_voxel_solid(&self, ix: i64, iy: i64, iz: i64) -> PcExtrasResult<bool> {
+        if ix < 0 || iy < 0 || iz < 0
+            || ix as u32 >= self.grid_size[0]
+            || iy as u32 >= self.grid_size[1]
+            || iz as u32 >= self.grid_size[2]
+        {
+            return Ok(false);
+        }
+        let block = self.find_block((ix >> 2) as u32, (iy >> 2) as u32, (iz >> 2) as u32)?;
+        if block == BLOCK_EMPTY {
+            return Ok(false);
+        }
+        if block == BLOCK_SOLID {
+            return Ok(true);
+        }
+        let bit = (ix & 3) | ((iy & 3) << 2) | ((iz & 3) << 4);
+        let i = block as usize * 2 + (bit >> 5) as usize;
+        if i >= self.leaf_data.len() {
+            return Err(pc_err("VoxelOccupancy: leaf index out of range"));
+        }
+        Ok(((self.leaf_data[i] >> (bit & 31)) & 1) == 1)
+    }
+
+    pub fn is_solid(&self, position: [f64; 3]) -> PcExtrasResult<bool> {
+        let size = self.voxel_size;
+        self.is_voxel_solid(
+            ((position[0] - self.min[0]) / size).floor() as i64,
+            ((position[1] - self.min[1]) / size).floor() as i64,
+            ((position[2] - self.min[2]) / size).floor() as i64,
+        )
+    }
+
+    /// DDA raycast, upstream slab entry + voxel stepping.
+    /// Returns (point, normal, t_world) on hit. Direction is
+    /// used as-is (upstream does not normalize).
+    pub fn raycast(
+        &self,
+        origin: [f64; 3],
+        direction: [f64; 3],
+        max_distance: f64,
+    ) -> PcExtrasResult<Option<([f64; 3], [f64; 3], f64)>> {
+        let size = self.voxel_size;
+        let n = [
+            self.grid_size[0] as f64,
+            self.grid_size[1] as f64,
+            self.grid_size[2] as f64,
+        ];
+        let o = [
+            (origin[0] - self.min[0]) / size,
+            (origin[1] - self.min[1]) / size,
+            (origin[2] - self.min[2]) / size,
+        ];
+        let d = direction;
+        let mut t_enter = 0.0f64;
+        let mut t_exit = max_distance / size;
+        let mut axis: i64 = -1;
+        for a in 0..3 {
+            if d[a] == 0.0 {
+                if o[a] < 0.0 || o[a] >= n[a] {
+                    return Ok(None);
+                }
+            } else {
+                let t0 = -o[a] / d[a];
+                let t1 = (n[a] - o[a]) / d[a];
+                if t0.min(t1) > t_enter {
+                    t_enter = t0.min(t1);
+                    axis = a as i64;
+                }
+                t_exit = t_exit.min(t0.max(t1));
+            }
+        }
+        if t_enter > t_exit {
+            return Ok(None);
+        }
+        let mut idx = [0i64; 3];
+        for a in 0..3 {
+            idx[a] = ((o[a] + d[a] * t_enter).floor() as i64)
+                .clamp(0, self.grid_size[a] as i64 - 1);
+        }
+        let step = [
+            d[0].signum() as i64,
+            d[1].signum() as i64,
+            d[2].signum() as i64,
+        ];
+        let delta = [(1.0 / d[0]).abs(), (1.0 / d[1]).abs(), (1.0 / d[2]).abs()];
+        let mut next = [f64::INFINITY; 3];
+        for a in 0..3 {
+            if d[a] > 0.0 {
+                next[a] = (idx[a] as f64 + 1.0 - o[a]) / d[a];
+            } else if d[a] < 0.0 {
+                next[a] = (idx[a] as f64 - o[a]) / d[a];
+            }
+        }
+        let mut t = t_enter;
+        let mut block_index: i64 = -1;
+        let mut block = [0u32; 2];
+        loop {
+            let index = (idx[0] >> 2)
+                + self.blocks[0] as i64
+                    * ((idx[1] >> 2) + self.blocks[1] as i64 * (idx[2] >> 2));
+            if index != block_index {
+                block_index = index;
+                block = self.read_block(idx[0] >> 2, idx[1] >> 2, idx[2] >> 2)?;
+            }
+            let bit = (idx[0] & 3) | ((idx[1] & 3) << 2) | ((idx[2] & 3) << 4);
+            if (block[(bit >> 5) as usize] >> (bit & 31)) & 1 == 1 {
+                let point = [
+                    origin[0] + d[0] * t * size,
+                    origin[1] + d[1] * t * size,
+                    origin[2] + d[2] * t * size,
+                ];
+                let normal = if axis >= 0 {
+                    let mut nm = [0.0; 3];
+                    nm[axis as usize] = -(step[axis as usize] as f64);
+                    nm
+                } else {
+                    [-d[0], -d[1], -d[2]]
+                };
+                return Ok(Some((point, normal, t * size)));
+            }
+            if next[0] < next[1] && next[0] < next[2] {
+                t = next[0];
+                next[0] += delta[0];
+                idx[0] += step[0];
+                axis = 0;
+            } else if next[1] < next[2] {
+                t = next[1];
+                next[1] += delta[1];
+                idx[1] += step[1];
+                axis = 1;
+            } else {
+                t = next[2];
+                next[2] += delta[2];
+                idx[2] += step[2];
+                axis = 2;
+            }
+            if t > t_exit
+                || idx[0] < 0 || idx[1] < 0 || idx[2] < 0
+                || idx[0] as u32 >= self.grid_size[0]
+                || idx[1] as u32 >= self.grid_size[1]
+                || idx[2] as u32 >= self.grid_size[2]
+            {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// _decodeBlocks CPU half: packed [lo,hi] per block,
+    /// index (bx + nbx*(by + nby*bz))*2, solid fills clipped
+    /// to grid. This is the buffer upstream uploads as an
+    /// RG32U volume texture (upload itself BLOCKED below).
+    pub fn decode_blocks(&self) -> PcExtrasResult<Vec<u32>> {
+        let (nbx, nby, nbz) = (
+            self.blocks[0] as usize,
+            self.blocks[1] as usize,
+            self.blocks[2] as usize,
+        );
+        let mut blocks = vec![0u32; nbx * nby * nbz * 2];
+        if self.nodes.is_empty() {
+            return Ok(blocks);
+        }
+        // stack of (node index, bx, by, bz, span)
+        let mut stack: Vec<(usize, usize, usize, usize, usize)> =
+            vec![(0, 0, 0, 0, self.root_span as usize)];
+        while let Some((index, bx, by, bz, span)) = stack.pop() {
+            if index >= self.nodes.len() {
+                return Err(pc_err("VoxelOccupancy: node index out of range (corrupt octree)"));
+            }
+            let word = self.nodes[index];
+            if word == SOLID_NODE {
+                for z in bz..(bz + span).min(nbz) {
+                    for y in by..(by + span).min(nby) {
+                        let row = (nbx * (y + nby * z)) * 2;
+                        for i in (row + bx * 2)..(row + (bx + span).min(nbx) * 2) {
+                            blocks[i] = 0xffff_ffff;
+                        }
+                    }
+                }
+            } else if word >> 24 == 0 {
+                if bx < nbx && by < nby && bz < nbz {
+                    let i = (bx + nbx * (by + nby * bz)) * 2;
+                    let li = word as usize * 2;
+                    if li + 1 >= self.leaf_data.len() {
+                        return Err(pc_err("VoxelOccupancy: leaf index out of range"));
+                    }
+                    blocks[i] = self.leaf_data[li];
+                    blocks[i + 1] = self.leaf_data[li + 1];
+                }
+            } else {
+                let child_mask = word >> 24;
+                let half = span >> 1;
+                if half == 0 {
+                    return Err(pc_err("VoxelOccupancy: octree deeper than treeDepth"));
+                }
+                let mut child = (word & 0x00ff_ffff) as usize;
+                for octant in 0..8usize {
+                    if child_mask & (1 << octant) != 0 {
+                        stack.push((
+                            child,
+                            bx + (octant & 1) * half,
+                            by + ((octant >> 1) & 1) * half,
+                            bz + ((octant >> 2) & 1) * half,
+                            half,
+                        ));
+                        child += 1;
+                    }
+                }
+            }
+        }
+        Ok(blocks)
+    }
+
+    /// getTexture plan: RG32U volume, nearest, clamp, no mips;
+    /// grid must fit maxVolumeSize. Creation/upload BLOCKED.
+    pub fn texture_plan(&self, max_volume_size: u32) -> PcExtrasResult<VoxelTexturePlan> {
+        if self.blocks[0].max(self.blocks[1]).max(self.blocks[2]) > max_volume_size {
+            return Err(pc_err("VoxelOccupancy: block grid exceeds volume texture size limit"));
+        }
+        Ok(VoxelTexturePlan {
+            name: "VoxelOccupancy",
+            width: self.blocks[0],
+            height: self.blocks[1],
+            depth: self.blocks[2],
+            format: "PIXELFORMAT_RG32U",
+            mipmaps: false,
+            filter: "FILTER_NEAREST",
+            address: "ADDRESS_CLAMP_TO_EDGE",
+        })
+    }
+
+    pub fn upload_texture(&self) -> PcExtrasResult<()> {
+        Err(blocked("VoxelOccupancy volume texture upload"))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VoxelTexturePlan {
+    pub name: &'static str,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub format: &'static str,
+    pub mipmaps: bool,
+    pub filter: &'static str,
+    pub address: &'static str,
+}

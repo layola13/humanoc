@@ -1,0 +1,625 @@
+// hb_gpu::spirv_lit_link — program link for one
+// assembled lit pair (line1, 2027-01-01): the stage
+// modules spirv_lit_gate lowered + gated separately
+// become one linkable program here, purely, before any
+// device call (spirv_lit_draw executes the plan).
+//
+// Why a linker step exists at all: lowering is
+// per-stage, so auto-assigned descriptor bindings are
+// per-stage allocations. Both stages' synthesized
+// loose-uniform blocks land on set 0 binding 0 with
+// different member layouts (vertex: matrix_model at
+// offset 0; fragment: view_position at offset 0) --
+// binding one buffer there would make the stages read
+// each other's uniforms. A real GLSL linker assigns
+// program bindings; this does the same, honestly:
+//   - explicit layout(binding=) is honored verbatim;
+//     two explicit descriptors on one (set, binding)
+//     merge only when kind and block layout / sampler
+//     type are identical (shared-buffer semantics the
+//     source declared), otherwise link fails loud
+//     naming both, never a silent renumber;
+//   - auto bindings (no layout(binding=) in source,
+//     counted by lowering) are assigned the smallest
+//     free binding in their set, vertex stage first,
+//     and the Binding decorations in the word stream
+//     are rewritten to match -- each rewrite verified
+//     to hit exactly one decoration, then the linked
+//     words re-enter the strict gate (plan + create
+//     version) before any driver sees them.
+// Varyings link by name: every statically used
+// fragment input must have a vertex output of the same
+// name, location and type (declared-but-unused
+// varyings own locations on both sides, so dropping
+// one from a stage interface does not shift the rest);
+// vertex outputs the fragment does not consume are
+// counted, not an error. Push-constant blocks have no
+// lit face yet and fail loud by name. bob traced
+// remains the sole acceptance truth; nothing here
+// enters preview, gallery, similarity ledger, or
+// verify, and Shader.executed stays a draw-face fact,
+// never claimed by linking.
+
+use hb_pc_spirv::glsl_lower::InterfaceVar;
+use hb_pc_spirv::{LoweredGlsl, UniformMemberLayout};
+
+use crate::spirv_consume::{
+    plan_spirv_module, require_create_version,
+};
+use crate::spirv_lit_gate::LitPair;
+use crate::sys::{VK_SHADER_STAGE_FRAGMENT, VK_SHADER_STAGE_VERTEX};
+
+// SPIR-V decoration codes (hb_pc_spirv opcodes manifest:
+// Location 30, Binding 33, DescriptorSet 34) and
+// OpDecorate (71), pinned here because the rewrite
+// walks raw words.
+const OP_DECORATE: u32 = 71;
+const DECORATION_BINDING: u32 = 33;
+const DECORATION_DESCRIPTOR_SET: u32 = 34;
+
+#[derive(Drop, Clone, Copy, Debug, PartialEq)]
+pub enum LinkedKind {
+    UniformBuffer,
+    CombinedSampler,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct LinkedDescriptor {
+    pub name: String,
+    pub set: u32,
+    pub binding: u32,
+    pub kind: LinkedKind,
+    /// Sampler type name ("sampler2D", "samplerCube",
+    /// ...); empty for uniform buffers.
+    pub type_name: String,
+    pub stage_flags: u32,
+    /// Uniform block byte size (0 for samplers).
+    pub block_size: u32,
+    /// std140 members for buffer filling (empty for
+    /// samplers).
+    pub members: Vec<UniformMemberLayout>,
+    /// True when program binding differs from the
+    /// per-stage auto binding lowering assigned.
+    pub remapped: bool,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct LitLinkPlan {
+    pub name: &'static str,
+    /// Linked words: gated stage words with Binding
+    /// decorations rewritten to program bindings,
+    /// re-gated after the rewrite.
+    pub vertex_words: Vec<u32>,
+    pub fragment_words: Vec<u32>,
+    pub descriptors: Vec<LinkedDescriptor>,
+    /// Statically used vertex inputs (attributes) in
+    /// declaration order: what the draw must feed.
+    pub vertex_inputs: Vec<InterfaceVar>,
+    pub matched_varyings: usize,
+    pub vertex_extra_outputs: usize,
+    pub fragment_unused_inputs: usize,
+    pub remapped_bindings: usize,
+}
+
+// One stage descriptor before program assignment.
+#[derive(Drop, Clone, Debug)]
+struct StageDescriptor {
+    stage_flag: u32,
+    name: String,
+    set: u32,
+    orig_binding: u32,
+    auto_binding: bool,
+    kind: LinkedKind,
+    type_name: String,
+    block_size: u32,
+    members: Vec<UniformMemberLayout>,
+}
+
+fn stage_descriptors(
+    pair_name: &str,
+    stage_flag: u32,
+    stage_name: &str,
+    lowered: &LoweredGlsl,
+    out: &mut Vec<StageDescriptor>,
+) -> Result<(), String> {
+    let mut i = 0usize;
+    while i < lowered.uniform_blocks.len() {
+        let block = &lowered.uniform_blocks[i];
+        if block.push_constant {
+            return Err(format!(
+                "{} lit-link: push-constant block '{}' in {} \
+                 stage has no link/draw face yet (blocked, \
+                 named, not dropped)",
+                pair_name, block.name, stage_name
+            ));
+        }
+        out.push(StageDescriptor {
+            stage_flag,
+            name: block.name.clone(),
+            set: block.set,
+            orig_binding: block.binding,
+            auto_binding: block.auto_binding,
+            kind: LinkedKind::UniformBuffer,
+            type_name: String::new(),
+            block_size: block.size,
+            members: block.members.clone(),
+        });
+        i += 1;
+    }
+    let mut i = 0usize;
+    while i < lowered.samplers.len() {
+        let sampler = &lowered.samplers[i];
+        out.push(StageDescriptor {
+            stage_flag,
+            name: sampler.name.clone(),
+            set: sampler.set,
+            orig_binding: sampler.binding,
+            auto_binding: sampler.auto_binding,
+            kind: LinkedKind::CombinedSampler,
+            type_name: sampler.type_name.clone(),
+            block_size: 0,
+            members: Vec::new(),
+        });
+        i += 1;
+    }
+    Ok(())
+}
+
+fn members_identical(
+    a: &[UniformMemberLayout],
+    b: &[UniformMemberLayout],
+) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < a.len() {
+        if a[i].name != b[i].name
+            || a[i].ty != b[i].ty
+            || a[i].offset != b[i].offset
+            || a[i].size != b[i].size
+            || a[i].array_stride != b[i].array_stride
+            || a[i].matrix_stride != b[i].matrix_stride
+            || a[i].row_major != b[i].row_major
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn compatible(a: &StageDescriptor, b: &StageDescriptor) -> bool {
+    if a.kind != b.kind {
+        return false;
+    }
+    match a.kind {
+        LinkedKind::UniformBuffer => {
+            a.block_size == b.block_size
+                && members_identical(&a.members[..], &b.members[..])
+        }
+        LinkedKind::CombinedSampler => {
+            a.type_name == b.type_name
+        }
+    }
+}
+
+// Rewrite Binding decorations: `map` is (set, old, new)
+// for one stage, old unique per set by lowering's
+// used-bindings registry. Every entry must rewrite
+// exactly one decoration; the stage's Binding
+// decoration count must equal its descriptor count, so
+// a decoration the reflection does not know is loud,
+// never silently left pointing at a program binding
+// another descriptor owns.
+fn rewrite_bindings(
+    pair_name: &str,
+    stage_name: &str,
+    words: &[u32],
+    map: &[(u32, u32, u32)],
+    descriptor_count: usize,
+) -> Result<Vec<u32>, String> {
+    // Pass 1: target id -> descriptor set.
+    let mut target_set: Vec<(u32, u32)> = Vec::new();
+    let mut at = 5usize;
+    while at < words.len() {
+        let wc = (words[at] >> 16) as usize;
+        if wc == 0 || at + wc > words.len() {
+            return Err(format!(
+                "{} lit-link: {} words truncated at {}",
+                pair_name, stage_name, at
+            ));
+        }
+        if words[at] & 0xffff == OP_DECORATE && wc >= 4 {
+            if words[at + 2] == DECORATION_DESCRIPTOR_SET {
+                target_set.push((words[at + 1], words[at + 3]));
+            }
+        }
+        at += wc;
+    }
+    let mut out: Vec<u32> = words.to_vec();
+    let mut hits: Vec<usize> = Vec::new();
+    let mut m = 0usize;
+    while m < map.len() {
+        hits.push(0);
+        m += 1;
+    }
+    let mut binding_decorations = 0usize;
+    let mut at = 5usize;
+    while at < out.len() {
+        let wc = (out[at] >> 16) as usize;
+        if out[at] & 0xffff == OP_DECORATE && wc >= 4 {
+            if out[at + 2] == DECORATION_BINDING {
+                binding_decorations += 1;
+                let target = out[at + 1];
+                let mut set = 0u32;
+                let mut s = 0usize;
+                while s < target_set.len() {
+                    if target_set[s].0 == target {
+                        set = target_set[s].1;
+                    }
+                    s += 1;
+                }
+                let old = out[at + 3];
+                let mut m = 0usize;
+                while m < map.len() {
+                    if map[m].0 == set && map[m].1 == old {
+                        out[at + 3] = map[m].2;
+                        hits[m] += 1;
+                    }
+                    m += 1;
+                }
+            }
+        }
+        at += wc;
+    }
+    if binding_decorations != descriptor_count {
+        return Err(format!(
+            "{} lit-link: {} stage has {} Binding \
+             decorations but {} reflected descriptors; \
+             refusing to link what reflection cannot see",
+            pair_name, stage_name, binding_decorations,
+            descriptor_count
+        ));
+    }
+    let mut m = 0usize;
+    while m < map.len() {
+        if hits[m] != 1 {
+            return Err(format!(
+                "{} lit-link: {} binding remap set {} {}->{} \
+                 hit {} decorations, want exactly 1",
+                pair_name, stage_name, map[m].0, map[m].1,
+                map[m].2, hits[m]
+            ));
+        }
+        m += 1;
+    }
+    Ok(out)
+}
+
+fn regate(
+    pair_name: &str,
+    stage_name: &str,
+    words: &[u32],
+    want_words: usize,
+) -> Result<(), String> {
+    if words.len() != want_words {
+        return Err(format!(
+            "{} lit-link: {} linked words {} != gated {}",
+            pair_name, stage_name, words.len(), want_words
+        ));
+    }
+    let label = format!("{} {} linked", pair_name, stage_name);
+    let plan = plan_spirv_module(words, label.as_str())?;
+    require_create_version(&plan, label.as_str())?;
+    Ok(())
+}
+
+pub fn link_lit_pair(
+    pair: &LitPair,
+) -> Result<LitLinkPlan, String> {
+    // Varyings: used fragment inputs link by name.
+    let mut matched = 0usize;
+    let mut fragment_unused = 0usize;
+    let mut consumed: Vec<bool> = Vec::new();
+    let mut v = 0usize;
+    while v < pair.vertex.interface_out.len() {
+        consumed.push(false);
+        v += 1;
+    }
+    let mut f = 0usize;
+    while f < pair.fragment.interface_in.len() {
+        let input = &pair.fragment.interface_in[f];
+        if !input.used {
+            fragment_unused += 1;
+            f += 1;
+            continue;
+        }
+        let mut found: Option<usize> = None;
+        let mut v = 0usize;
+        while v < pair.vertex.interface_out.len() {
+            if pair.vertex.interface_out[v].name == input.name {
+                found = Some(v);
+            }
+            v += 1;
+        }
+        let v = match found {
+            Some(v) => v,
+            None => {
+                return Err(format!(
+                    "{} lit-link: fragment input '{}' \
+                     (location {}) has no vertex output; \
+                     refusing to link a varying from nothing",
+                    pair.name, input.name, input.location
+                ));
+            }
+        };
+        let output = &pair.vertex.interface_out[v];
+        if output.location != input.location
+            || output.ty != input.ty
+        {
+            return Err(format!(
+                "{} lit-link: varying '{}' vertex location \
+                 {}/type {:?} != fragment location {}/type \
+                 {:?}; auto-location drift is a lowering \
+                 defect, named here, never papered over",
+                pair.name, input.name, output.location,
+                output.ty, input.location, input.ty
+            ));
+        }
+        consumed[v] = true;
+        matched += 1;
+        f += 1;
+    }
+    let mut extra = 0usize;
+    let mut v = 0usize;
+    while v < consumed.len() {
+        if !consumed[v] {
+            extra += 1;
+        }
+        v += 1;
+    }
+    // Fragment must write something; vertex inputs are
+    // the used attributes.
+    let mut frag_outputs = 0usize;
+    let mut f = 0usize;
+    while f < pair.fragment.interface_out.len() {
+        if pair.fragment.interface_out[f].used {
+            frag_outputs += 1;
+        }
+        f += 1;
+    }
+    if frag_outputs == 0 {
+        return Err(format!(
+            "{} lit-link: fragment stage writes no output",
+            pair.name
+        ));
+    }
+    let mut vertex_inputs: Vec<InterfaceVar> = Vec::new();
+    let mut v = 0usize;
+    while v < pair.vertex.interface_in.len() {
+        if pair.vertex.interface_in[v].used {
+            vertex_inputs
+                .push(pair.vertex.interface_in[v].clone());
+        }
+        v += 1;
+    }
+
+    // Descriptors: explicit reserve/merge first, then
+    // auto assignment vertex-then-fragment.
+    let mut stage: Vec<StageDescriptor> = Vec::new();
+    stage_descriptors(
+        pair.name,
+        VK_SHADER_STAGE_VERTEX,
+        "vertex",
+        &pair.vertex,
+        &mut stage,
+    )?;
+    let vertex_descriptor_count = stage.len();
+    stage_descriptors(
+        pair.name,
+        VK_SHADER_STAGE_FRAGMENT,
+        "fragment",
+        &pair.fragment,
+        &mut stage,
+    )?;
+    let fragment_descriptor_count =
+        stage.len() - vertex_descriptor_count;
+
+    let mut descriptors: Vec<LinkedDescriptor> = Vec::new();
+    // Assigned program binding per stage descriptor
+    // (index-parallel with `stage`).
+    let mut assigned: Vec<u32> = Vec::new();
+    let mut i = 0usize;
+    while i < stage.len() {
+        assigned.push(0);
+        i += 1;
+    }
+    // Explicit pass.
+    let mut i = 0usize;
+    while i < stage.len() {
+        if stage[i].auto_binding {
+            i += 1;
+            continue;
+        }
+        let mut merged = false;
+        let mut d = 0usize;
+        while d < descriptors.len() {
+            if descriptors[d].set == stage[i].set
+                && descriptors[d].binding == stage[i].orig_binding
+            {
+                let existing = StageDescriptor {
+                    stage_flag: descriptors[d].stage_flags,
+                    name: descriptors[d].name.clone(),
+                    set: descriptors[d].set,
+                    orig_binding: descriptors[d].binding,
+                    auto_binding: false,
+                    kind: descriptors[d].kind,
+                    type_name: descriptors[d].type_name.clone(),
+                    block_size: descriptors[d].block_size,
+                    members: descriptors[d].members.clone(),
+                };
+                if !compatible(&existing, &stage[i]) {
+                    return Err(format!(
+                        "{} lit-link: explicit descriptor set \
+                         {} binding {} claimed by '{}' and \
+                         '{}' with incompatible kind/layout; \
+                         explicit bindings are never \
+                         renumbered silently",
+                        pair.name, stage[i].set,
+                        stage[i].orig_binding, existing.name,
+                        stage[i].name
+                    ));
+                }
+                descriptors[d].stage_flags |= stage[i].stage_flag;
+                assigned[i] = stage[i].orig_binding;
+                merged = true;
+            }
+            d += 1;
+        }
+        if !merged {
+            descriptors.push(LinkedDescriptor {
+                name: stage[i].name.clone(),
+                set: stage[i].set,
+                binding: stage[i].orig_binding,
+                kind: stage[i].kind,
+                type_name: stage[i].type_name.clone(),
+                stage_flags: stage[i].stage_flag,
+                block_size: stage[i].block_size,
+                members: stage[i].members.clone(),
+                remapped: false,
+            });
+            assigned[i] = stage[i].orig_binding;
+        }
+        i += 1;
+    }
+    // Auto pass, stage order (vertex descriptors first
+    // in `stage`, so vertex keeps its numbers when free).
+    let mut remapped = 0usize;
+    let mut i = 0usize;
+    while i < stage.len() {
+        if !stage[i].auto_binding {
+            i += 1;
+            continue;
+        }
+        let mut binding = 0u32;
+        loop {
+            let mut taken = false;
+            let mut d = 0usize;
+            while d < descriptors.len() {
+                if descriptors[d].set == stage[i].set
+                    && descriptors[d].binding == binding
+                {
+                    taken = true;
+                }
+                d += 1;
+            }
+            if !taken {
+                break;
+            }
+            binding += 1;
+        }
+        let was_remapped = binding != stage[i].orig_binding;
+        if was_remapped {
+            remapped += 1;
+        }
+        descriptors.push(LinkedDescriptor {
+            name: stage[i].name.clone(),
+            set: stage[i].set,
+            binding,
+            kind: stage[i].kind,
+            type_name: stage[i].type_name.clone(),
+            stage_flags: stage[i].stage_flag,
+            block_size: stage[i].block_size,
+            members: stage[i].members.clone(),
+            remapped: was_remapped,
+        });
+        assigned[i] = binding;
+        i += 1;
+    }
+    // Deterministic descriptor order for the draw face:
+    // by (set, binding).
+    let mut a = 0usize;
+    while a < descriptors.len() {
+        let mut b = a + 1;
+        while b < descriptors.len() {
+            if (descriptors[b].set, descriptors[b].binding)
+                < (descriptors[a].set, descriptors[a].binding)
+            {
+                descriptors.swap(a, b);
+            }
+            b += 1;
+        }
+        a += 1;
+    }
+
+    // Rewrite each stage's Binding decorations.
+    let mut vertex_map: Vec<(u32, u32, u32)> = Vec::new();
+    let mut fragment_map: Vec<(u32, u32, u32)> = Vec::new();
+    let mut i = 0usize;
+    while i < stage.len() {
+        if assigned[i] != stage[i].orig_binding {
+            let entry =
+                (stage[i].set, stage[i].orig_binding, assigned[i]);
+            if stage[i].stage_flag == VK_SHADER_STAGE_VERTEX {
+                vertex_map.push(entry);
+            } else {
+                fragment_map.push(entry);
+            }
+        }
+        i += 1;
+    }
+    let vertex_words = rewrite_bindings(
+        pair.name,
+        "vertex",
+        &pair.vertex_words[..],
+        &vertex_map[..],
+        vertex_descriptor_count,
+    )?;
+    let fragment_words = rewrite_bindings(
+        pair.name,
+        "fragment",
+        &pair.fragment_words[..],
+        &fragment_map[..],
+        fragment_descriptor_count,
+    )?;
+    regate(
+        pair.name,
+        "vertex",
+        &vertex_words[..],
+        pair.vertex_words.len(),
+    )?;
+    regate(
+        pair.name,
+        "fragment",
+        &fragment_words[..],
+        pair.fragment_words.len(),
+    )?;
+
+    Ok(LitLinkPlan {
+        name: pair.name,
+        vertex_words,
+        fragment_words,
+        descriptors,
+        vertex_inputs,
+        matched_varyings: matched,
+        vertex_extra_outputs: extra,
+        fragment_unused_inputs: fragment_unused,
+        remapped_bindings: remapped,
+    })
+}
+
+/// Link every gated pair; a pair that fails to link is
+/// an Err naming it (the census pairs are registered,
+/// so a new link failure is a regression, not a skip).
+pub fn link_lit_pairs(
+    pairs: &[LitPair],
+) -> Result<Vec<LitLinkPlan>, String> {
+    let mut out: Vec<LitLinkPlan> = Vec::new();
+    let mut i = 0usize;
+    while i < pairs.len() {
+        out.push(link_lit_pair(&pairs[i])?);
+        i += 1;
+    }
+    Ok(out)
+}

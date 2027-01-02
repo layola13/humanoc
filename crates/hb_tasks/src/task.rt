@@ -1,0 +1,209 @@
+// Task<T>: handle to a spawned job (bevy async_task::Task
+// surface: poll / cancel / detach / drop-cancels). The state
+// is shared with the job wrapper; a Condvar wakes block_on
+// waiters on a threaded pool when the job finishes/cancels.
+
+use std::sync::{Arc, Condvar, Mutex};
+
+use crate::pool::TaskPool;
+use crate::{Poll, TaskError};
+
+#[derive(Drop)]
+pub(crate) enum TaskStatus<T> {
+    Pending,
+    Running,
+    Done(T),
+    Cancelled,
+    Taken,
+}
+
+#[derive(Drop)]
+pub(crate) struct TaskState<T> {
+    pub status: TaskStatus<T>,
+}
+
+impl<T: Drop> TaskState<T> {
+    pub fn new() -> TaskState<T> {
+        TaskState {
+            status: TaskStatus::Pending,
+        }
+    }
+}
+
+/// State + completion wakeup, shared between handle and job.
+#[derive(Drop)]
+pub(crate) struct TaskShared<T> {
+    state: Mutex<TaskState<T>>,
+    done: Condvar,
+}
+
+impl<T: Drop> TaskShared<T> {
+    fn new() -> Arc<TaskShared<T>> {
+        Arc::new(TaskShared {
+            state: Mutex::new(TaskState::new()),
+            done: Condvar::new(),
+        })
+    }
+
+    /// Job wrapper entry: claim the run, or report the
+    /// tombstone. Returns true when the body may run.
+    pub(crate) fn begin(&self) -> bool {
+        let mut state = self.state.lock();
+        match state.status {
+            TaskStatus::Pending => {
+                state.status = TaskStatus::Running;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn finish(&self, value: T) {
+        {
+            let mut state = self.state.lock();
+            state.status = TaskStatus::Done(value);
+        }
+        self.done.notify_all();
+    }
+
+    fn cancel_pending(&self) -> bool {
+        let cancelled = {
+            let mut state = self.state.lock();
+            match state.status {
+                TaskStatus::Pending => {
+                    state.status = TaskStatus::Cancelled;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if cancelled {
+            self.done.notify_all();
+        }
+        cancelled
+    }
+
+    /// Block until Done/Cancelled/Taken (threaded block_on).
+    fn wait_finished(&self) {
+        let mut state = self.state.lock();
+        while matches!(state.status, TaskStatus::Pending | TaskStatus::Running) {
+            state = self.done.wait(state);
+        }
+    }
+}
+
+/// A spawned task. Dropping it cancels the job if the body has
+/// not started (Bevy rule); detach() lets it run unobserved.
+pub struct Task<T> {
+    shared: Arc<TaskShared<T>>,
+    pub(crate) pool: TaskPool,
+    detached: bool,
+}
+
+impl<T: Drop> Task<T> {
+    pub(crate) fn new(pool: TaskPool) -> Task<T> {
+        Task {
+            shared: TaskShared::new(),
+            pool,
+            detached: false,
+        }
+    }
+
+    pub(crate) fn clone_state(&self) -> Arc<TaskShared<T>> {
+        self.shared.clone()
+    }
+
+    /// Take a finished result without driving the executor.
+    pub fn try_take(&mut self) -> Option<Result<T, TaskError>>
+    where
+        T: Drop,
+    {
+        let mut state = self.shared.state.lock();
+        match std::mem::replace(&mut state.status, TaskStatus::Taken) {
+            TaskStatus::Done(value) => Some(Ok(value)),
+            TaskStatus::Cancelled => Some(Err(TaskError::Cancelled)),
+            TaskStatus::Taken => {
+                state.status = TaskStatus::Taken;
+                Some(Err(TaskError::AlreadyPolled))
+            }
+            TaskStatus::Pending => {
+                state.status = TaskStatus::Pending;
+                None
+            }
+            TaskStatus::Running => {
+                state.status = TaskStatus::Running;
+                None
+            }
+        }
+    }
+
+    /// Poll once. Deterministic pool: drives exactly one
+    /// queued job FIFO, then reports. Threaded pool: workers
+    /// drive, poll only reports. Ready(Err) for cancelled /
+    /// already-polled, never a panic.
+    pub fn poll(&mut self) -> Poll<Result<T, TaskError>>
+    where
+        T: Drop,
+    {
+        if let Some(result) = self.try_take() {
+            return Poll::Ready(result);
+        }
+        if self.pool.is_threaded() {
+            return Poll::Pending;
+        }
+        self.pool.tick();
+        match self.try_take() {
+            Some(result) => Poll::Ready(result),
+            None => Poll::Pending,
+        }
+    }
+
+    /// Cancel before the body starts. True when this call
+    /// cancelled it (body will never run); false when already
+    /// running/finished/cancelled. A running synchronous body
+    /// has no await point to cancel at (registered difference);
+    /// on a threaded pool "before start" is a real race with
+    /// the workers, decided by the state lock.
+    pub fn cancel(&mut self) -> bool {
+        self.shared.cancel_pending()
+    }
+
+    pub fn is_finished(&self) -> bool {
+        let state = self.shared.state.lock();
+        matches!(
+            state.status,
+            TaskStatus::Done(_) | TaskStatus::Cancelled | TaskStatus::Taken
+        )
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        let state = self.shared.state.lock();
+        matches!(state.status, TaskStatus::Cancelled)
+    }
+
+    /// Let the job run without a handle (Bevy Task::detach).
+    /// The result is dropped when the job completes.
+    pub fn detach(mut self) {
+        self.detached = true;
+    }
+
+    pub(crate) fn pool_pending_count(&self) -> usize {
+        self.pool.pending_count()
+    }
+
+    pub(crate) fn pool_is_threaded(&self) -> bool {
+        self.pool.is_threaded()
+    }
+
+    pub(crate) fn wait_finished(&self) {
+        self.shared.wait_finished();
+    }
+}
+
+impl<T: Drop> Drop for Task<T> {
+    fn drop(&mut self) {
+        if !self.detached {
+            self.shared.cancel_pending();
+        }
+    }
+}

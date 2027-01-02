@@ -1,0 +1,290 @@
+// hb_gpu::fog_local_selftest — pure checks for the
+// per-light quad + shadow atlas probe (line2): quad
+// conservativeness, uniform/atlas byte layout, half
+// decode, SPIR-V pins, and verify_local_pixels positive
+// + negative probes on synthetic RGBA16F readbacks.
+// No Vulkan call; the device path is --fog-local.
+
+use crate::fog_local_scene::*;
+use crate::fog_local_spirv::{
+    FOG_LOCAL_FRAGMENT_SPIRV, FOG_LOCAL_VERTEX_SPIRV,
+};
+use crate::shader::validate_spirv;
+
+fn check(ok: bool, what: &str) -> Result<(), String> {
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("hb_gpu fog local selftest failed: {}", what))
+    }
+}
+
+fn near(a: f32, b: f32, eps: f32) -> bool {
+    abs_f32(a - b) < eps
+}
+
+fn f32_at(bytes: &[u8], off: usize) -> f32 {
+    let bits = (bytes[off] as u32)
+        | ((bytes[off + 1] as u32) << 8)
+        | ((bytes[off + 2] as u32) << 16)
+        | ((bytes[off + 3] as u32) << 24);
+    f32::from_bits(bits)
+}
+
+/// f32 -> IEEE half bits (synthetic readback builder;
+/// values used here are in normal range).
+fn f32_to_half(v: f32) -> u16 {
+    if v == 0.0 {
+        return 0;
+    }
+    let sign: u16 = if v < 0.0 { 0x8000 } else { 0 };
+    let a = abs_f32(v);
+    let mut e = 0i32;
+    let mut m = a;
+    while m >= 2.0 {
+        m /= 2.0;
+        e += 1;
+    }
+    while m < 1.0 {
+        m *= 2.0;
+        e -= 1;
+    }
+    let exp = (e + 15) as u16;
+    let frac = ((m - 1.0) * 1024.0 + 0.5) as u16;
+    sign | (exp << 10) | (frac & 0x3ff)
+}
+
+fn synth_frame(width: u32, height: u32, paint: &dyn Fn(u32, u32) -> [f32; 4]) -> Vec<u8> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut y = 0;
+    while y < height {
+        let mut x = 0;
+        while x < width {
+            let p = paint(x, y);
+            let mut c = 0;
+            while c < 4 {
+                let h = f32_to_half(p[c]);
+                buf.push((h & 0xff) as u8);
+                buf.push((h >> 8) as u8);
+                c += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    buf
+}
+
+fn in_region(x: u32, y: u32, width: u32, height: u32, r: [f32; 4]) -> bool {
+    let u = x as f32 / width as f32;
+    let v = y as f32 / height as f32;
+    u >= r[0] && u < r[2] && v >= r[1] && v < r[3]
+}
+
+pub fn run_all() -> Result<usize, String> {
+    let mut n = 0usize;
+    let aspect = 854.0f32 / 480.0f32;
+    let lights = probe_lights();
+
+    // SPIR-V structure + word-count pins (regeneration
+    // must re-pin here, fog_spirv discipline).
+    check(validate_spirv(FOG_LOCAL_VERTEX_SPIRV, "fog local vertex").is_ok(),
+        "local vertex spirv valid")?; n += 1;
+    check(validate_spirv(FOG_LOCAL_FRAGMENT_SPIRV, "fog local march").is_ok(),
+        "local fragment spirv valid")?; n += 1;
+    check(FOG_LOCAL_VERTEX_SPIRV.len() == 143, "local vertex word pin")?; n += 1;
+    check(FOG_LOCAL_FRAGMENT_SPIRV.len() == 12132,
+        "local fragment word pin")?; n += 1;
+    // Dref tap opcode present exactly once per unrolled
+    // step (24 taps, one per step, no extra atlas reads).
+    let mut dref_count = 0usize;
+    let mut i = 5; // skip SPIR-V header
+    while i < FOG_LOCAL_FRAGMENT_SPIRV.len() {
+        let word = FOG_LOCAL_FRAGMENT_SPIRV[i];
+        if word & 0xffff == 89 {
+            dref_count += 1;
+        }
+        i += (word >> 16) as usize;
+    }
+    check(dref_count == LOCAL_STEPS as usize,
+        "exactly one atlas tap per step")?; n += 1;
+
+    // Bounding quad: conservative over the range sphere.
+    // Sample sphere surface directions, project, require
+    // inside the quad (points behind camera skipped).
+    let mut li = 0;
+    while li < 2 {
+        let light = &lights[li];
+        let q = bounding_quad(light, aspect);
+        check(q[0] < q[2] && q[1] < q[3], "quad non-empty")?; n += 1;
+        check(q[0] >= -1.0 && q[2] <= 1.0 && q[1] >= -1.0 && q[3] <= 1.0,
+            "quad clamped to screen")?; n += 1;
+        let mut inside = true;
+        let mut ai = 0;
+        while ai < 36 {
+            let theta = ai as f32 * 0.1745329; // 10deg steps
+            let mut bi = 0;
+            while bi < 18 {
+                let phi = bi as f32 * 0.1745329;
+                let dir = [
+                    theta.cos() * phi.sin(),
+                    theta.sin() * phi.sin(),
+                    phi.cos(),
+                ];
+                let p = [
+                    light.pos[0] + dir[0] * light.range,
+                    light.pos[1] + dir[1] * light.range,
+                    light.pos[2] + dir[2] * light.range,
+                ];
+                if p[2] > 0.5 {
+                    let ndcx = (p[0] / p[2]) / (aspect * LOCAL_TAN_HALF_FOV);
+                    let ndcy = (p[1] / p[2]) / LOCAL_TAN_HALF_FOV;
+                    if ndcx >= -1.0 && ndcx <= 1.0
+                        && ndcy >= -1.0 && ndcy <= 1.0
+                        && (ndcx < q[0] || ndcx > q[2]
+                            || ndcy < q[1] || ndcy > q[3]) {
+                        inside = false;
+                    }
+                }
+                bi += 1;
+            }
+            ai += 1;
+        }
+        check(inside, "quad conservatively contains sphere")?; n += 1;
+        li += 1;
+    }
+    // Quad vertex bytes: 2 lights * 6 verts * 16B, uv from ndc.
+    let verts = quad_vertices(aspect);
+    check(verts.len() == 192, "quad vertices 192B")?; n += 1;
+    check(near(f32_at(&verts, 8), f32_at(&verts, 0) * 0.5 + 0.5, 1e-6),
+        "quad uv.x from ndc.x")?; n += 1;
+    check(near(f32_at(&verts, 12), 0.5 - f32_at(&verts, 4) * 0.5, 1e-6),
+        "quad uv.y from ndc.y")?; n += 1;
+
+    // Uniform layout pins against SPIR-V decorations.
+    let uniform = pack_local_uniform(&lights[0], aspect, 1.0);
+    check(uniform.len() == LOCAL_UNIFORM_BYTES, "uniform 240B")?; n += 1;
+    check(near(f32_at(&uniform, 0), LOCAL_SIGMA, 1e-7), "uniform sigma @0")?; n += 1;
+    check(near(f32_at(&uniform, 80), lights[0].pos[0], 1e-7),
+        "uniform light pos @80")?; n += 1;
+    check(near(f32_at(&uniform, 128 + 4), 1.0, 1e-7),
+        "uniform volumetric @132")?; n += 1;
+    check(near(f32_at(&uniform, 144), lights[0].shadow_vp[0], 1e-7),
+        "uniform shadow vp @144")?; n += 1;
+    check(near(f32_at(&uniform, 208 + 8), 0.5, 1e-7),
+        "uniform atlas slot scale @216")?; n += 1;
+    check(near(f32_at(&uniform, 224), ATLAS_WIDTH as f32, 1e-7),
+        "uniform atlas width @224")?; n += 1;
+    let uniform_off = pack_local_uniform(&lights[0], aspect, 0.0);
+    check(f32_at(&uniform_off, 132) == 0.0, "uniform off volumetric 0")?; n += 1;
+
+    // Atlas texels: clear all 1.0; occluded slot0 left
+    // quarter at occluder depth, slot1 untouched.
+    let clear = atlas_texels(false);
+    check(clear.len() == (ATLAS_WIDTH * ATLAS_HEIGHT * 4) as usize,
+        "atlas byte size")?; n += 1;
+    check(near(f32_at(&clear, 0), ATLAS_CLEAR_DEPTH, 1e-7)
+        && near(f32_at(&clear, clear.len() - 4), ATLAS_CLEAR_DEPTH, 1e-7),
+        "clear atlas all clear depth")?; n += 1;
+    let occ = atlas_texels(true);
+    check(near(f32_at(&occ, 0), ATLAS_OCCLUDER_DEPTH, 1e-7),
+        "occluded atlas slot0 left occluder")?; n += 1;
+    check(near(f32_at(&occ, 64 * 4), ATLAS_CLEAR_DEPTH, 1e-7),
+        "occluded atlas slot0 right clear")?; n += 1;
+    check(near(f32_at(&occ, 128 * 4), ATLAS_CLEAR_DEPTH, 1e-7),
+        "occluded atlas slot1 clear")?; n += 1;
+
+    // Spiral tap slot clamp (CPU mirror of shader
+    // arithmetic): offset radius 1 texel, clamped tap
+    // never leaves the slot even at slot edges.
+    let mut step = 0;
+    let mut clamp_ok = true;
+    while step < LOCAL_STEPS {
+        let angle = step as f32 * GOLDEN_ANGLE;
+        let off = [angle.cos() / ATLAS_WIDTH as f32,
+                   angle.sin() / ATLAS_HEIGHT as f32];
+        let slot = lights[1].slot; // right slot, edge case
+        let tap = [
+            clamp_f32(slot[0] + off[0], slot[0], slot[0] + slot[2]),
+            clamp_f32(slot[1] + off[1], slot[1], slot[1] + slot[3]),
+        ];
+        if tap[0] < slot[0] || tap[0] > slot[0] + slot[2]
+            || tap[1] < slot[1] || tap[1] > slot[1] + slot[3] {
+            clamp_ok = false;
+        }
+        step += 1;
+    }
+    check(clamp_ok, "spiral tap clamped inside slot")?; n += 1;
+    check(near(GOLDEN_ANGLE, 2.39996, 1e-6), "golden angle pin")?; n += 1;
+
+    // Half decode pins.
+    check(near(half_to_f32(0x3c00), 1.0, 1e-7), "half 1.0")?; n += 1;
+    check(near(half_to_f32(0x3800), 0.5, 1e-7), "half 0.5")?; n += 1;
+    check(near(half_to_f32(f32_to_half(LOCAL_BASE_T)), LOCAL_BASE_T, 0.001),
+        "half T0 roundtrip")?; n += 1;
+
+    // Synthetic scenario readbacks: positive judgement.
+    let w = 427u32;
+    let h = 240u32;
+    let base = [LOCAL_BASE_RGB[0], LOCAL_BASE_RGB[1],
+                LOCAL_BASE_RGB[2], LOCAL_BASE_T];
+    let off = synth_frame(w, h, &|_, _| base);
+    let single = synth_frame(w, h, &|x, y| {
+        let mut p = base;
+        if in_region(x, y, w, h, REGION_L1_SHAFT) { p[0] += 0.20; }
+        if in_region(x, y, w, h, REGION_L1_LIT) { p[0] += 0.04; }
+        p
+    });
+    let dual = synth_frame(w, h, &|x, y| {
+        let mut p = base;
+        if in_region(x, y, w, h, REGION_L1_SHAFT) { p[0] += 0.20; }
+        if in_region(x, y, w, h, REGION_L1_LIT) { p[0] += 0.04; }
+        if in_region(x, y, w, h, REGION_L2_SHAFT) { p[2] += 0.20; }
+        p
+    });
+    let occf = synth_frame(w, h, &|x, y| {
+        let mut p = base;
+        if in_region(x, y, w, h, REGION_L1_LIT) { p[0] += 0.04; }
+        p
+    });
+    let report = verify_local_pixels(&off, &single, &dual, &occf, w, h)
+        .map_err(|e| format!("synthetic local scenarios rejected: {}", e))?;
+    check(report.single_l1_gain_r > 0.15, "synthetic single gain")?; n += 1;
+    check(report.dual_l2_gain_b > 0.15, "synthetic dual gain")?; n += 1;
+    check(report.max_t_dev < 0.002, "synthetic T untouched")?; n += 1;
+
+    // Negative probes: each broken shape must fail.
+    // T moved (alpha written by the additive pass).
+    let bad_t = synth_frame(w, h, &|x, y| {
+        let mut p = base;
+        if in_region(x, y, w, h, REGION_L1_SHAFT) {
+            p[0] += 0.20;
+            p[3] = 0.10;
+        }
+        if in_region(x, y, w, h, REGION_L1_LIT) { p[0] += 0.04; }
+        p
+    });
+    check(verify_local_pixels(&off, &bad_t, &dual, &occf, w, h).is_err(),
+        "moved transmittance rejected")?; n += 1;
+    // Off scenario gained (volumetric flag ignored).
+    check(verify_local_pixels(&single, &single, &dual, &occf, w, h).is_err(),
+        "off gain rejected")?; n += 1;
+    // Atlas occlusion ignored (occ == single).
+    check(verify_local_pixels(&off, &single, &dual, &single, w, h).is_err(),
+        "ignored atlas occlusion rejected")?; n += 1;
+    // Dual missing second light (dual == single).
+    check(verify_local_pixels(&off, &single, &single, &occf, w, h).is_err(),
+        "missing second quad rejected")?; n += 1;
+    // Outside-quad leak (fullscreen instead of quad).
+    let leak = synth_frame(w, h, &|x, y| {
+        let mut p = base;
+        p[0] += 0.20;
+        if in_region(x, y, w, h, REGION_L1_LIT) { p[0] += 0.04; }
+        let _ = (x, y);
+        p
+    });
+    check(verify_local_pixels(&off, &leak, &dual, &occf, w, h).is_err(),
+        "outside-quad leak rejected")?; n += 1;
+
+    Ok(n)
+}

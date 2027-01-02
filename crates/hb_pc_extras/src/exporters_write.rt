@@ -1,0 +1,827 @@
+// hb_pc_extras exporters_write — PlayCanvas extras/exporters
+// write-side pure logic (line8 deepen, split from
+// exporters.rt for the 1000-line rule): collectResources
+// ordering, writeBufferView, writeCameras,
+// getExportedTexture/attachTexture, writeStandardMaterial +
+// writeMaterials scalar/extension omission rules, writeNodes
+// omission rules, createPrimitive strip decision + position
+// min/max, writeSkins joint resolution, writeTextures mime
+// choice, USDZ getFileIds/buildArray2/3/buildMat4 +
+// skinVertices CPU blend. Live entity traversal,
+// canvas/blob/FileReader and zip packaging stay BLOCKED
+// (exporters::exporter_build_entity). bob traced sole
+// acceptance; GLB remains the default export form.
+
+use crate::errors::{pc_err, PcExtrasResult};
+use crate::exporters::{gltf_texture_channel, ARRAY_BUFFER, ELEMENT_ARRAY_BUFFER};
+
+pub const BLEND_NORMAL: u32 = 2;
+pub const BLEND_NONE: u32 = 3;
+pub const CULLFACE_NONE: u32 = 0;
+pub const PROJECTION_PERSPECTIVE: u32 = 0;
+pub const PROJECTION_ORTHOGRAPHIC: u32 = 1;
+pub const DEG_TO_RAD: f64 = 0.017453292519943295; // PI/180
+
+/// collectResources buffer order: vertex buffers are
+/// unshifted (reverse first-encounter order), index buffers
+/// pushed, both deduped by identity (ids here). Input is
+/// (vertex_buffer_id, index_buffer_id) per mesh instance in
+/// traversal order; index id 0 = no index buffer (upstream
+/// mesh.indexBuffer[0] may still be pushed if undefined —
+/// here 0 is skipped loud-free, noted divergence).
+pub fn collect_buffer_order(meshes: &[(u32, u32)]) -> Vec<u32> {
+    let mut buffers: Vec<u32> = Vec::new();
+    for (vb, ib) in meshes {
+        if !buffers.contains(vb) {
+            buffers.insert(0, *vb);
+        }
+        if *ib != 0 && !buffers.contains(ib) {
+            buffers.push(*ib);
+        }
+    }
+    buffers
+}
+
+/// A texture is compressible (jpeg-eligible) unless it was
+/// collected via normalMap (upstream comment: normal maps
+/// do not compress well). First collection wins upstream:
+/// a texture already collected is not re-added, so a later
+/// normalMap reference does not remove compressibility.
+pub fn texture_compressible(first_semantic: &str) -> bool {
+    first_semantic != "normalMap"
+}
+
+/// writeTextures mime choice: png when transparent or not
+/// compressible, else jpeg.
+pub fn texture_mime_type(has_transparency: bool, compressible: bool) -> &'static str {
+    if has_transparency || !compressible {
+        "image/png"
+    } else {
+        "image/jpeg"
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportBufferKind {
+    VertexInterleaved,
+    VertexElements,
+    Index,
+    ArrayImage,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExportBufferDesc {
+    pub kind: ExportBufferKind,
+    pub byte_length: usize,
+    /// VertexInterleaved: format.size (stride).
+    /// VertexElements: vertex count.
+    pub format_size_or_count: usize,
+}
+
+/// One vertex element for the non-interleaved path:
+/// (element.size, element.offset).
+pub type VertexElementDesc = (usize, usize);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BufferViewPlan {
+    pub buffer: u32,
+    pub byte_length: usize,
+    pub byte_offset: usize,
+    /// Some only for ARRAY/ELEMENT_ARRAY targets upstream.
+    pub target: Option<u32>,
+    pub byte_stride: Option<usize>,
+}
+
+/// writeBufferViews over caller-described buffers: before
+/// each buffer the running byteLength is roundUp(.,4) and
+/// that is the view offset; afterwards it grows by the raw
+/// byteLength (alignment padding is only inserted before
+/// the next buffer, quirk pinned). Returns (views grouped
+/// per input buffer in order, final buffers[0].byteLength).
+pub fn write_buffer_views(
+    buffers: &[(ExportBufferDesc, &[VertexElementDesc])],
+) -> (Vec<Vec<BufferViewPlan>>, usize) {
+    let mut byte_length = 0usize;
+    let mut groups: Vec<Vec<BufferViewPlan>> = Vec::new();
+    for (desc, elements) in buffers {
+        byte_length = (byte_length + 3) & !3;
+        let offset = byte_length;
+        let mut views: Vec<BufferViewPlan> = Vec::new();
+        match desc.kind {
+            ExportBufferKind::VertexInterleaved => views.push(BufferViewPlan {
+                buffer: 0,
+                byte_length: desc.byte_length,
+                byte_offset: offset,
+                target: Some(ARRAY_BUFFER),
+                byte_stride: Some(desc.format_size_or_count),
+            }),
+            ExportBufferKind::VertexElements => {
+                for (size, elem_offset) in *elements {
+                    views.push(BufferViewPlan {
+                        buffer: 0,
+                        byte_length: size * desc.format_size_or_count,
+                        byte_offset: offset + elem_offset,
+                        target: Some(ARRAY_BUFFER),
+                        byte_stride: Some(*size),
+                    });
+                }
+            }
+            ExportBufferKind::Index => views.push(BufferViewPlan {
+                buffer: 0,
+                byte_length: desc.byte_length,
+                byte_offset: offset,
+                target: Some(ELEMENT_ARRAY_BUFFER),
+                byte_stride: None,
+            }),
+            ExportBufferKind::ArrayImage => views.push(BufferViewPlan {
+                buffer: 0,
+                byte_length: desc.byte_length,
+                byte_offset: offset,
+                target: None,
+                byte_stride: None,
+            }),
+        }
+        groups.push(views);
+        byte_length += desc.byte_length;
+    }
+    (groups, byte_length)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraPlan {
+    pub orthographic: bool,
+    /// Orthographic xmag/ymag are hardcoded 1 upstream.
+    pub xmag: f64,
+    pub ymag: f64,
+    /// Perspective yfov = fov(deg) * DEG_TO_RAD.
+    pub yfov: f64,
+    pub znear: f64,
+    pub zfar: f64,
+}
+
+/// writeCameras: anything not PROJECTION_ORTHOGRAPHIC is
+/// exported as perspective (upstream else-branch, pinned).
+pub fn write_camera(projection: u32, fov_deg: f64, near: f64, far: f64) -> CameraPlan {
+    if projection == PROJECTION_ORTHOGRAPHIC {
+        CameraPlan { orthographic: true, xmag: 1.0, ymag: 1.0, yfov: 0.0, znear: near, zfar: far }
+    } else {
+        CameraPlan {
+            orthographic: false,
+            xmag: 0.0,
+            ymag: 0.0,
+            yfov: fov_deg * DEG_TO_RAD,
+            znear: near,
+            zfar: far,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportedTexture {
+    None,
+    Original,
+    /// ChannelCopy: move source channel into target channel.
+    ChannelCopy { source: u8, target: u8 },
+}
+
+/// getExportedTexture decision: copy only when the semantic
+/// has a fixed glTF channel, the material reads a different
+/// first channel, and a texture exists. Channels are
+/// b'r'/b'g'/b'b'/b'a'; source 0 = unset.
+pub fn exported_texture_kind(
+    has_texture: bool,
+    semantic: &str,
+    source_channel: u8,
+) -> ExportedTexture {
+    if !has_texture {
+        return ExportedTexture::None;
+    }
+    match gltf_texture_channel(semantic) {
+        Some(target) => {
+            let target = target.as_bytes()[0];
+            if source_channel == 0 || source_channel == target {
+                ExportedTexture::Original
+            } else {
+                ExportedTexture::ChannelCopy { source: source_channel, target }
+            }
+        }
+        None => ExportedTexture::Original,
+    }
+}
+
+/// channelCopyToCanvas CPU half: copy one RGBA channel into
+/// another in place (canvas/readback BLOCKED elsewhere).
+pub fn channel_copy_pixels(
+    pixels: &mut [u8],
+    source: u8,
+    target: u8,
+) -> PcExtrasResult<()> {
+    let from = match source {
+        b'r' => 0,
+        b'g' => 1,
+        b'b' => 2,
+        b'a' => 3,
+        _ => return Err(pc_err("channelCopy: source channel must be r/g/b/a")),
+    };
+    let to = match target {
+        b'r' => 0,
+        b'g' => 1,
+        b'b' => 2,
+        b'a' => 3,
+        _ => return Err(pc_err("channelCopy: target channel must be r/g/b/a")),
+    };
+    if pixels.len() % 4 != 0 {
+        return Err(pc_err("channelCopy: pixel bytes must be RGBA quads"));
+    }
+    let mut i = 0;
+    while i < pixels.len() {
+        pixels[i + to] = pixels[i + from];
+        i += 4;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextureTransformPlan {
+    pub scale: Option<[f64; 2]>,
+    /// offset.y - 1 + scale.y upstream (V-flip compensation).
+    pub offset: Option<[f64; 2]>,
+    pub rotation_rad: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AttachTexturePlan {
+    pub index: i64,
+    /// Emitted only when uv != 0 (glTF default).
+    pub tex_coord: Option<u32>,
+    pub transform: Option<TextureTransformPlan>,
+    /// KHR_texture_transform goes into BOTH extensionsUsed
+    /// and extensionsRequired when a transform is emitted.
+    pub transform_extension_required: bool,
+}
+
+/// attachTexture decision over caller-resolved values.
+/// texture_index < 0 = not collected (upstream warns and
+/// still emits the negative index, pinned). Offset without
+/// tiling dereferences scale.y upstream; loud here instead.
+pub fn attach_texture_plan(
+    texture_index: i64,
+    uv: u32,
+    tiling: Option<[f64; 2]>,
+    offset: Option<[f64; 2]>,
+    rotation_deg: f64,
+) -> PcExtrasResult<AttachTexturePlan> {
+    let scale_set = match tiling {
+        Some(s) => s != [1.0, 1.0],
+        None => false,
+    };
+    let offset_set = match offset {
+        Some(o) => o != [0.0, 0.0],
+        None => false,
+    };
+    let mut transform = None;
+    if scale_set || offset_set || rotation_deg != 0.0 {
+        let mut plan = TextureTransformPlan { scale: None, offset: None, rotation_rad: None };
+        if scale_set {
+            plan.scale = tiling;
+        }
+        if offset_set {
+            let o = offset.unwrap();
+            let scale_y = match tiling {
+                Some(s) => s[1],
+                None => {
+                    return Err(pc_err(
+                        "attachTexture: offset without tiling (upstream derefs scale.y)",
+                    ))
+                }
+            };
+            plan.offset = Some([o[0], o[1] - 1.0 + scale_y]);
+        }
+        if rotation_deg != 0.0 {
+            plan.rotation_rad = Some(rotation_deg * DEG_TO_RAD);
+        }
+        transform = Some(plan);
+    }
+    Ok(AttachTexturePlan {
+        index: texture_index,
+        tex_coord: if uv != 0 { Some(uv) } else { None },
+        transform_extension_required: transform.is_some(),
+        transform,
+    })
+}
+
+/// attachRoughnessTexture warning decision: attached gloss
+/// map without invert is exported as roughness unconverted.
+pub fn roughness_attach_warns(attached: bool, gloss_invert: bool) -> bool {
+    attached && !gloss_invert
+}
+
+/// addExtension: extensionsUsed dedupe (push once).
+/// Returns true when newly added.
+pub fn extension_registry_add(used: &mut Vec<&'static str>, name: &'static str) -> bool {
+    if used.contains(&name) {
+        false
+    } else {
+        used.push(name);
+        true
+    }
+}
+
+/// Color.linear() channel: exact sRGB EOTF (core/math).
+pub fn srgb_to_linear(c: f64) -> f64 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear3(c: [f64; 3]) -> [f64; 3] {
+    [srgb_to_linear(c[0]), srgb_to_linear(c[1]), srgb_to_linear(c[2])]
+}
+
+/// writeStandardMaterial + writeMaterials inputs (scalar
+/// face; texture attachment via attach_texture_plan).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StandardMaterialExport {
+    pub use_lighting: bool,
+    pub diffuse: [f64; 3],
+    pub emissive: [f64; 3],
+    pub opacity: f64,
+    pub use_metalness: bool,
+    pub metalness: f64,
+    pub gloss: f64,
+    pub gloss_invert: bool,
+    pub blend_type: u32,
+    pub alpha_test: f64,
+    pub cull: u32,
+    pub enable_ggx_specular: bool,
+    pub anisotropy_intensity: f64,
+    pub anisotropy_rotation_deg: f64,
+    pub has_anisotropy_map: bool,
+    pub clear_coat: f64,
+    pub clear_coat_gloss: f64,
+    pub clear_coat_gloss_invert: bool,
+    pub diffuse_transmission: f64,
+    pub diffuse_transmission_color: [f64; 3],
+    pub dispersion: f64,
+    pub emissive_intensity: f64,
+    pub refraction_index: f64,
+    pub use_iridescence: bool,
+    pub iridescence: f64,
+    pub iridescence_refraction_index: f64,
+    pub iridescence_thickness_min: f64,
+    pub iridescence_thickness_max: f64,
+    pub use_sheen: bool,
+    pub sheen: [f64; 3],
+    pub sheen_gloss: f64,
+    pub sheen_gloss_invert: bool,
+    pub use_metalness_specular_color: bool,
+    pub specular: [f64; 3],
+    pub specularity_factor: f64,
+    pub use_dynamic_refraction: bool,
+    pub refraction: f64,
+    pub has_refraction_map: bool,
+    pub thickness: f64,
+    pub attenuation_distance: f64,
+    pub attenuation: [f64; 3],
+    pub has_thickness_map: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StandardMaterialPlan {
+    pub base_color_factor: Option<[f64; 4]>,
+    pub metallic_factor: Option<f64>,
+    pub roughness_factor: Option<f64>,
+    pub emissive_factor: Option<[f64; 3]>,
+    /// "BLEND" / "MASK" / None (OPAQUE omitted upstream).
+    pub alpha_mode: Option<&'static str>,
+    pub alpha_cutoff: Option<f64>,
+    pub double_sided: bool,
+    pub anisotropy: Option<(Option<f64>, Option<f64>)>,
+    /// (factor = min(clearCoat*4, 1), roughness if != 0)
+    pub clearcoat: Option<(f64, Option<f64>)>,
+    pub diffuse_transmission: Option<(f64, Option<[f64; 3]>)>,
+    pub dispersion: Option<f64>,
+    pub emissive_strength: Option<f64>,
+    pub ior: Option<f64>,
+    /// (factor, ior, thickness min, thickness max) omissions
+    /// vs glTF defaults 0 / 1.3 / 100 / 400; whole extension
+    /// omitted when all default and no maps (maps caller-side,
+    /// has_iridescence_maps input folds into presence).
+    pub iridescence: Option<(Option<f64>, Option<f64>, Option<f64>, Option<f64>)>,
+    pub sheen: Option<([f64; 3], Option<f64>)>,
+    pub specular: Option<(Option<[f64; 3]>, Option<f64>)>,
+    pub transmission_factor: Option<f64>,
+    pub unlit: bool,
+    pub volume: Option<(Option<f64>, Option<f64>, Option<[f64; 3]>)>,
+}
+
+/// Scalar/extension omission rules exactly as upstream:
+/// factors equal to the glTF default are not emitted.
+pub fn standard_material_plan(
+    m: &StandardMaterialExport,
+    has_iridescence_maps: bool,
+    has_specular_maps: bool,
+    has_volume_map: bool,
+) -> StandardMaterialPlan {
+    let base = if m.use_lighting { m.diffuse } else { m.emissive };
+    let base_color_factor = if base != [1.0, 1.0, 1.0] || m.opacity != 1.0 {
+        let l = linear3(base);
+        Some([l[0], l[1], l[2], m.opacity])
+    } else {
+        None
+    };
+    let metallic_factor = if m.use_metalness {
+        if m.metalness != 1.0 { Some(m.metalness) } else { None }
+    } else {
+        Some(0.0)
+    };
+    let roughness = if m.gloss_invert { m.gloss } else { 1.0 - m.gloss };
+    let roughness_factor = if roughness != 1.0 { Some(roughness) } else { None };
+    let emissive_factor = if m.use_lighting && m.emissive != [0.0, 0.0, 0.0] {
+        Some(linear3(m.emissive))
+    } else {
+        None
+    };
+    let (alpha_mode, alpha_cutoff) = if m.blend_type == BLEND_NORMAL {
+        (Some("BLEND"), None)
+    } else if m.blend_type == BLEND_NONE && m.alpha_test != 0.0 {
+        (Some("MASK"), Some(m.alpha_test))
+    } else {
+        (None, None)
+    };
+    let anisotropy = if m.enable_ggx_specular
+        && (m.anisotropy_intensity != 0.0
+            || m.anisotropy_rotation_deg != 0.0
+            || m.has_anisotropy_map)
+    {
+        Some((
+            if m.anisotropy_intensity != 0.0 { Some(m.anisotropy_intensity) } else { None },
+            if m.anisotropy_rotation_deg != 0.0 {
+                Some(m.anisotropy_rotation_deg * DEG_TO_RAD)
+            } else {
+                None
+            },
+        ))
+    } else {
+        None
+    };
+    let clearcoat = if m.clear_coat > 0.0 {
+        let r = if m.clear_coat_gloss_invert {
+            m.clear_coat_gloss
+        } else {
+            1.0 - m.clear_coat_gloss
+        };
+        Some(((m.clear_coat * 4.0).min(1.0), if r != 0.0 { Some(r) } else { None }))
+    } else {
+        None
+    };
+    let diffuse_transmission = if m.diffuse_transmission > 0.0 {
+        Some((
+            m.diffuse_transmission,
+            if m.diffuse_transmission_color != [1.0, 1.0, 1.0] {
+                Some(linear3(m.diffuse_transmission_color))
+            } else {
+                None
+            },
+        ))
+    } else {
+        None
+    };
+    let default_refraction_index = 1.0 / 1.5;
+    let ior = if m.refraction_index != default_refraction_index && m.refraction_index > 0.0 {
+        Some(1.0 / m.refraction_index)
+    } else {
+        None
+    };
+    let iridescence = if m.use_iridescence {
+        let parts = (
+            if m.iridescence != 0.0 { Some(m.iridescence) } else { None },
+            if m.iridescence_refraction_index != 1.3 {
+                Some(m.iridescence_refraction_index)
+            } else {
+                None
+            },
+            if m.iridescence_thickness_min != 100.0 {
+                Some(m.iridescence_thickness_min)
+            } else {
+                None
+            },
+            if m.iridescence_thickness_max != 400.0 {
+                Some(m.iridescence_thickness_max)
+            } else {
+                None
+            },
+        );
+        if parts.0.is_some() || parts.1.is_some() || parts.2.is_some()
+            || parts.3.is_some() || has_iridescence_maps
+        {
+            Some(parts)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let sheen = if m.use_sheen && m.sheen != [0.0, 0.0, 0.0] {
+        let r = if m.sheen_gloss_invert { m.sheen_gloss } else { 1.0 - m.sheen_gloss };
+        Some((linear3(m.sheen), if r != 0.0 { Some(r) } else { None }))
+    } else {
+        None
+    };
+    let specular = if m.use_metalness_specular_color || !m.use_metalness {
+        let parts = (
+            if m.specular != [1.0, 1.0, 1.0] { Some(linear3(m.specular)) } else { None },
+            if m.specularity_factor != 1.0 { Some(m.specularity_factor) } else { None },
+        );
+        if parts.0.is_some() || parts.1.is_some() || has_specular_maps {
+            Some(parts)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let volume = if m.use_dynamic_refraction
+        && (m.thickness != 0.0
+            || m.attenuation_distance != 0.0
+            || m.attenuation != [1.0, 1.0, 1.0]
+            || has_volume_map)
+    {
+        Some((
+            if m.thickness != 0.0 { Some(m.thickness) } else { None },
+            if m.attenuation_distance != 0.0 { Some(m.attenuation_distance) } else { None },
+            if m.attenuation != [1.0, 1.0, 1.0] { Some(linear3(m.attenuation)) } else { None },
+        ))
+    } else {
+        None
+    };
+    StandardMaterialPlan {
+        base_color_factor,
+        metallic_factor,
+        roughness_factor,
+        emissive_factor,
+        alpha_mode,
+        alpha_cutoff,
+        double_sided: m.cull == CULLFACE_NONE,
+        anisotropy,
+        clearcoat,
+        diffuse_transmission,
+        dispersion: if m.dispersion != 0.0 { Some(m.dispersion) } else { None },
+        emissive_strength: if m.use_lighting && m.emissive_intensity != 1.0 {
+            Some(m.emissive_intensity)
+        } else {
+            None
+        },
+        ior,
+        iridescence,
+        sheen,
+        specular,
+        transmission_factor: if m.use_dynamic_refraction
+            && (m.refraction != 0.0 || m.has_refraction_map)
+            && m.refraction != 0.0
+        {
+            Some(m.refraction)
+        } else {
+            None
+        },
+        unlit: !m.use_lighting,
+        volume,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NodePlan {
+    pub has_name: bool,
+    pub translation: Option<[f64; 3]>,
+    pub rotation: Option<[f64; 4]>,
+    pub scale: Option<[f64; 3]>,
+    pub camera: Option<i64>,
+    pub mesh: Option<i64>,
+    pub skin: Option<i64>,
+    pub has_children: bool,
+}
+
+/// writeNodes omission rules: identity TRS and empty name
+/// omitted; camera only when present AND enabled (index may
+/// be -1 upstream if uncollected, pinned); skin only from
+/// the first mesh instance of the node.
+pub fn write_node_plan(
+    name: &str,
+    translation: [f64; 3],
+    rotation_xyzw: [f64; 4],
+    scale: [f64; 3],
+    camera: Option<(i64, bool)>,
+    mesh: Option<i64>,
+    first_instance_skin: Option<i64>,
+    child_count: usize,
+) -> NodePlan {
+    NodePlan {
+        has_name: !name.is_empty(),
+        translation: if translation != [0.0, 0.0, 0.0] { Some(translation) } else { None },
+        rotation: if rotation_xyzw != [0.0, 0.0, 0.0, 1.0] {
+            Some(rotation_xyzw)
+        } else {
+            None
+        },
+        scale: if scale != [1.0, 1.0, 1.0] { Some(scale) } else { None },
+        camera: match camera {
+            Some((index, true)) => Some(index),
+            _ => None,
+        },
+        mesh,
+        skin: if mesh.is_some() { first_instance_skin } else { None },
+        has_children: child_count > 0,
+    }
+}
+
+/// createPrimitive stripUnusedAttributes keep decision.
+/// TEXCOORD_n kept iff some material texture slot uses uv n
+/// (used_uvs = uv indices referenced by collected slots);
+/// COLOR_0 iff any vertexColors; TANGENT iff any normalMap;
+/// JOINTS_0/WEIGHTS_0 iff any skinned mesh instance; every
+/// other semantic always kept.
+pub fn primitive_attribute_kept(
+    gltf_semantic_name: &str,
+    strip_unused: bool,
+    used_uvs: &[u32],
+    any_vertex_colors: bool,
+    any_normal_map: bool,
+    any_skin: bool,
+) -> bool {
+    if !strip_unused {
+        return true;
+    }
+    if let Some(rest) = gltf_semantic_name.strip_prefix("TEXCOORD_") {
+        return match rest.parse::<u32>() {
+            Ok(n) => used_uvs.contains(&n),
+            Err(_) => true,
+        };
+    }
+    match gltf_semantic_name {
+        "COLOR_0" => any_vertex_colors,
+        "TANGENT" => any_normal_map,
+        "JOINTS_0" | "WEIGHTS_0" => any_skin,
+        _ => true,
+    }
+}
+
+/// POSITION accessor min/max (BoundingBox.computeMinMax
+/// over the position stream). Empty stream loud here
+/// (upstream would emit infinities).
+pub fn position_min_max(positions: &[[f64; 3]]) -> PcExtrasResult<([f64; 3], [f64; 3])> {
+    if positions.is_empty() {
+        return Err(pc_err("createPrimitive: POSITION min/max of empty stream"));
+    }
+    let mut min = positions[0];
+    let mut max = positions[0];
+    for p in positions {
+        for a in 0..3 {
+            if p[a] < min[a] {
+                min[a] = p[a];
+            }
+            if p[a] > max[a] {
+                max[a] = p[a];
+            }
+        }
+    }
+    Ok((min, max))
+}
+
+/// writeSkins joint resolution by bone name against entity
+/// names; a missing bone yields -1 (upstream indexOf of
+/// undefined, pinned, not silently dropped).
+pub fn skin_joint_indices(bone_names: &[&str], entity_names: &[&str]) -> Vec<i64> {
+    let mut out: Vec<i64> = Vec::new();
+    for bone in bone_names {
+        let mut found = -1i64;
+        for (i, name) in entity_names.iter().enumerate() {
+            if name == bone {
+                found = i as i64;
+                break;
+            }
+        }
+        out.push(found);
+    }
+    out
+}
+
+/// USDZ getFileIds corrected form: fileName is
+/// [category/]name.extension (empty category = no prefix),
+/// refName is @./fileName@</ref>. The earlier
+/// usdz_file_id shape was wrong vs upstream; kept below
+/// only as the fileName half via this pair.
+pub fn usdz_file_ids(
+    category: &str,
+    name: &str,
+    reference: &str,
+    extension: &str,
+) -> (String, String) {
+    let file_name = if category.is_empty() {
+        format!("{}.{}", name, extension)
+    } else {
+        format!("{}/{}.{}", category, name, extension)
+    };
+    let ref_name = format!("@./{}@</{}>", file_name, reference);
+    (file_name, ref_name)
+}
+
+/// USDZ buildArray2: "(u, 1-v)" pairs joined ", ".
+/// Odd length loud (upstream reads undefined -> NaN text).
+pub fn usdz_build_array2(array: &[f64]) -> PcExtrasResult<String> {
+    if array.len() % 2 != 0 {
+        return Err(pc_err("UsdzExporter.buildArray2: length must be even"));
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < array.len() {
+        parts.push(format!("({}, {})", array[i], 1.0 - array[i + 1]));
+        i += 2;
+    }
+    Ok(parts.join(", "))
+}
+
+/// USDZ buildArray3: "(x, y, z)" triples joined ", ".
+pub fn usdz_build_array3(array: &[f64]) -> PcExtrasResult<String> {
+    if array.len() % 3 != 0 {
+        return Err(pc_err("UsdzExporter.buildArray3: length must be a multiple of 3"));
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < array.len() {
+        parts.push(format!("({}, {}, {})", array[i], array[i + 1], array[i + 2]));
+        i += 3;
+    }
+    Ok(parts.join(", "))
+}
+
+/// USDZ buildMat4: "( (row), (row), (row), (row) )" over
+/// column-major Mat4.data in storage order (pinned).
+pub fn usdz_build_mat4(data: &[f64; 16]) -> String {
+    let mut rows: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < 16 {
+        rows.push(format!(
+            "({}, {}, {}, {})",
+            data[i],
+            data[i + 1],
+            data[i + 2],
+            data[i + 3]
+        ));
+        i += 4;
+    }
+    format!("( {} )", rows.join(", "))
+}
+
+/// USDZ skinVertices CPU blend: per-vertex weighted sum of
+/// bone matrices (weight > 0 only), renormalized by total
+/// weight when > 0 (normalized-int weights read back
+/// unnormalized upstream); zero total weight leaves the
+/// zero matrix (position collapses to origin, pinned).
+/// Matrices are column-major [f64;16]; positions transformed
+/// as points. Normal inverse-transpose is caller math.
+pub fn usdz_skin_positions(
+    positions: &[[f64; 3]],
+    bone_indices: &[u32],
+    bone_weights: &[f64],
+    influences_per_vertex: usize,
+    bone_matrices: &[[f64; 16]],
+) -> PcExtrasResult<Vec<[f64; 3]>> {
+    if influences_per_vertex == 0
+        || bone_indices.len() != positions.len() * influences_per_vertex
+        || bone_weights.len() != bone_indices.len()
+    {
+        return Err(pc_err("skinVertices: influence streams must match vertex count"));
+    }
+    let mut out: Vec<[f64; 3]> = Vec::new();
+    for (v, pos) in positions.iter().enumerate() {
+        let mut m = [0.0f64; 16];
+        let mut total = 0.0;
+        for j in 0..influences_per_vertex {
+            let k = v * influences_per_vertex + j;
+            let weight = bone_weights[k];
+            if weight > 0.0 {
+                let bone = bone_indices[k] as usize;
+                if bone >= bone_matrices.len() {
+                    return Err(pc_err("skinVertices: bone index out of range"));
+                }
+                for e in 0..16 {
+                    m[e] += weight * bone_matrices[bone][e];
+                }
+                total += weight;
+            }
+        }
+        if total > 0.0 {
+            for e in 0..16 {
+                m[e] /= total;
+            }
+        }
+        out.push([
+            m[0] * pos[0] + m[4] * pos[1] + m[8] * pos[2] + m[12],
+            m[1] * pos[0] + m[5] * pos[1] + m[9] * pos[2] + m[13],
+            m[2] * pos[0] + m[6] * pos[1] + m[10] * pos[2] + m[14],
+        ]);
+    }
+    Ok(out)
+}

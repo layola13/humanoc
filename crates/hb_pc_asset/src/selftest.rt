@@ -1,0 +1,692 @@
+// Selftests and negative probes for hb_pc_asset.
+
+use crate::asset::{
+    is_absolute_url, url_basename, Asset, AssetFile, AssetState, AssetType,
+    ASSET_TYPE_COUNT,
+};
+use crate::error::{str_of, PcAssetError, PcAssetResult};
+use crate::gltf::{
+    classify_extensions, classify_gltf_url, default_container_url,
+    extension_info, gltf_load_plan, model_mapping_url, ContainerInventory,
+    ExtensionDisposition, GltfForm, PcAlphaMode, PcCullMode, PcGltfCamera,
+    PcGltfLight, PcGltfMaterial, PcLightKind, GLTF_EXTENSIONS,
+};
+use crate::loader::{HandlerDescriptor, RequestOutcome, ResourceLoader};
+use crate::registry::{
+    AssetRegistry, EventKind, LoadFromUrlOutcome, LoadOutcome,
+};
+
+fn check(ok: bool, what: &str) -> PcAssetResult<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(PcAssetError::named("selftest failed", what))
+    }
+}
+
+fn expect_err<T: Drop>(result: PcAssetResult<T>, what: &str) -> PcAssetResult<()> {
+    match result {
+        Ok(_) => Err(PcAssetError::named("selftest expected failure", what)),
+        Err(_) => Ok(()),
+    }
+}
+
+fn near(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-9
+}
+
+fn file_asset(
+    registry: &mut AssetRegistry,
+    name: &str,
+    kind: AssetType,
+    url: &str,
+) -> PcAssetResult<i64> {
+    let mut asset = registry.create(name, kind);
+    asset.file = Some(AssetFile::new(url)?);
+    registry.add(asset)
+}
+
+fn started_token(outcome: LoadOutcome) -> PcAssetResult<u64> {
+    match outcome {
+        LoadOutcome::Started { token } => Ok(token),
+        _ => Err(PcAssetError::new("selftest expected Started outcome")),
+    }
+}
+
+pub fn run_all() -> PcAssetResult<usize> {
+    let mut n = 0usize;
+
+    // ---- asset types (list macro surface) ----
+    check(ASSET_TYPE_COUNT == 28, "28 built-in asset types")?; n += 1;
+    check(
+        AssetType::parse_builtin("container")? == AssetType::Container,
+        "parse container",
+    )?; n += 1;
+    expect_err(AssetType::parse_builtin("contaner"), "typo type loud")?; n += 1;
+    check(AssetType::Container.reports_progress(), "container progress")?; n += 1;
+    check(!AssetType::Material.reports_progress(), "material no progress")?; n += 1;
+    check(!AssetType::Image.has_builtin_handler(), "image deprecated no handler")?; n += 1;
+    check(AssetType::Texture.has_builtin_handler(), "texture handler")?; n += 1;
+    let custom = AssetType::parse_custom("csv")?;
+    check(custom.is_custom() && custom.name() == "csv", "custom type")?; n += 1;
+    expect_err(AssetType::parse_custom("texture"), "custom shadows builtin")?; n += 1;
+    expect_err(AssetType::parse_custom("CSV"), "custom uppercase loud")?; n += 1;
+
+    // ---- url helpers ----
+    check(is_absolute_url("https://example.com/a.glb"), "absolute https")?; n += 1;
+    check(is_absolute_url("//cdn.example.com/a.glb"), "protocol relative")?; n += 1;
+    check(is_absolute_url("data:model/gltf-binary;base64,AA=="), "data url")?; n += 1;
+    check(is_absolute_url("blob:https://example.com/id"), "blob url")?; n += 1;
+    check(!is_absolute_url("models/car.glb"), "relative url")?; n += 1;
+    check(!is_absolute_url("models/car:concept.glb"), "colon in path not scheme")?; n += 1;
+    check(url_basename("models/car.glb?v=2") == "car.glb", "basename strips query")?; n += 1;
+    check(url_basename("car.glb") == "car.glb", "basename bare")?; n += 1;
+
+    // ---- file url: prefix + hash, script exception ----
+    let mut tex = Asset::new(7, "brick", AssetType::Texture);
+    let mut tex_file = AssetFile::new("textures/brick.png")?;
+    tex_file.hash = Some(str_of("abc123"));
+    tex.file = Some(tex_file);
+    check(
+        tex.file_url(Some("assets/")) == Some(str_of("assets/textures/brick.png?t=abc123")),
+        "prefix and hash url",
+    )?; n += 1;
+    let mut script = Asset::new(8, "main", AssetType::Script);
+    let mut script_file = AssetFile::new("scripts/main.js")?;
+    script_file.hash = Some(str_of("abc123"));
+    script.file = Some(script_file);
+    check(
+        script.file_url(None) == Some(str_of("scripts/main.js")),
+        "script hash not appended",
+    )?; n += 1;
+    let mut abs = Asset::new(9, "car", AssetType::Container);
+    abs.file = Some(AssetFile::new("https://example.com/car.glb?x=1")?);
+    check(
+        abs.file_url(Some("assets/")) == Some(str_of("https://example.com/car.glb?x=1")),
+        "absolute url ignores prefix",
+    )?; n += 1;
+    expect_err(AssetFile::new(""), "empty file url loud")?; n += 1;
+
+    // ---- tags + localized ----
+    let mut tagged = Asset::new(10, "level", AssetType::Scene);
+    check(tagged.add_tag("level-1")?, "tag added")?; n += 1;
+    check(!tagged.add_tag("level-1")?, "tag dedup")?; n += 1;
+    check(tagged.has_tag("level-1"), "has tag")?; n += 1;
+    check(tagged.remove_tag("level-1") && !tagged.has_tag("level-1"), "tag removed")?; n += 1;
+    expect_err(tagged.add_tag(""), "empty tag loud")?; n += 1;
+    tagged.add_localized("zh-CN", 42)?;
+    check(tagged.localized_id("zh-CN") == Some(42), "localized id")?; n += 1;
+    expect_err(tagged.add_localized("zh-CN", 43), "localized dup loud")?; n += 1;
+    expect_err(tagged.add_localized("en", 10), "localized self loud")?; n += 1;
+    check(tagged.remove_localized("zh-CN"), "localized removed")?; n += 1;
+
+    // ---- loader: handlers, dedup, cache ----
+    let mut loader = ResourceLoader::with_builtin_handlers();
+    check(loader.has_handler("container"), "builtin container handler")?; n += 1;
+    check(!loader.has_handler("image"), "no image handler")?; n += 1;
+    check(loader.max_concurrent_requests == 128, "default concurrency 128")?; n += 1;
+    check(loader.max_retries == 5, "default retries 5")?; n += 1;
+    expect_err(
+        loader.add_handler(HandlerDescriptor::new("texture")),
+        "duplicate handler loud",
+    )?; n += 1;
+    let mut bad_handler = HandlerDescriptor::new("csv");
+    bad_handler.can_open = false;
+    expect_err(loader.add_handler(bad_handler), "handler without open loud")?; n += 1;
+    loader.add_handler(HandlerDescriptor::new("csv"))?;
+    check(loader.has_handler("csv"), "custom handler added")?; n += 1;
+    expect_err(loader.request("a.xyz", "xyz"), "request no handler loud")?; n += 1;
+    check(
+        loader.request("models/car.glb", "container")? == RequestOutcome::Started,
+        "first request starts",
+    )?; n += 1;
+    check(
+        loader.request("models/car.glb", "container")? == RequestOutcome::Joined(2),
+        "second request joins",
+    )?; n += 1;
+    check(
+        loader.complete_request("models/car.glb", "container", Some(99))? == 2,
+        "complete releases both waiters",
+    )?; n += 1;
+    check(
+        loader.request("models/car.glb", "container")? == RequestOutcome::Cached(99),
+        "cache hit after complete",
+    )?; n += 1;
+    check(loader.clear_cache("models/car.glb", "container"), "clear cache")?; n += 1;
+    check(
+        loader.get_from_cache("models/car.glb", "container").is_none(),
+        "cache empty after clear",
+    )?; n += 1;
+    loader.request("models/room.glb", "container")?;
+    check(loader.fail_request("models/room.glb", "container")? == 1, "fail releases waiter")?; n += 1;
+    check(
+        loader.get_from_cache("models/room.glb", "container").is_none(),
+        "failure not cached",
+    )?; n += 1;
+    expect_err(
+        loader.complete_request("models/room.glb", "container", Some(1)),
+        "complete without request loud",
+    )?; n += 1;
+    loader.request("models/null.glb", "container")?;
+    loader.complete_request("models/null.glb", "container", None)?;
+    check(
+        loader.get_from_cache("models/null.glb", "container").is_none(),
+        "null result not cached",
+    )?; n += 1;
+    loader.disable_retry();
+    check(loader.max_retries == 0, "retry disabled")?; n += 1;
+    loader.enable_retry(3);
+    check(loader.max_retries == 3, "retry enabled 3")?; n += 1;
+
+    // ---- registry: ids, add/find/list/tags ----
+    let mut registry = AssetRegistry::new();
+    let car_id = file_asset(&mut registry, "car", AssetType::Container, "models/car.glb")?;
+    check(car_id == -1, "first auto id -1")?; n += 1;
+    let room_id = file_asset(&mut registry, "room", AssetType::Container, "models/room.glb")?;
+    check(room_id == -2, "second auto id -2")?; n += 1;
+    let dup = Asset::new(car_id, "dup", AssetType::Container);
+    expect_err(registry.add(dup), "duplicate id loud")?; n += 1;
+    let mut dup_url = registry.create("car2", AssetType::Container);
+    dup_url.file = Some(AssetFile::new("models/car.glb")?);
+    expect_err(registry.add(dup_url), "duplicate url loud")?; n += 1;
+    check(registry.get(car_id).is_some(), "get by id")?; n += 1;
+    check(registry.get(12345).is_none(), "get unknown id none")?; n += 1;
+    check(
+        registry.get_by_url("models/room.glb").map(|a| a.id) == Some(room_id),
+        "get by url",
+    )?; n += 1;
+    check(
+        registry.find("car", Some("container")).map(|a| a.id) == Some(car_id),
+        "find name+type",
+    )?; n += 1;
+    check(registry.find("car", Some("texture")).is_none(), "find wrong type none")?; n += 1;
+    check(registry.find_all("car", None).len() == 1, "find all")?; n += 1;
+    check(registry.list(None).len() == 2, "list all")?; n += 1;
+    check(registry.list(Some(true)).is_empty(), "list preload none")?; n += 1;
+    let events = registry.take_events();
+    check(events.len() == 2 && events[0].kind == EventKind::Add, "add events queued")?; n += 1;
+    let keys = events[0].keys();
+    check(
+        keys.len() == 3 && keys[0] == "add" && keys[1] == "add:-1"
+            && keys[2] == "add:url:models/car.glb",
+        "add event key forms",
+    )?; n += 1;
+    check(registry.take_events().is_empty(), "events drained")?; n += 1;
+
+    // tags through the registry index
+    let mut level = registry.create("level1", AssetType::Scene);
+    level.add_tag("level-1")?;
+    level.add_tag("monster")?;
+    let level_id = registry.add(level)?;
+    let mut boss = registry.create("boss", AssetType::Scene);
+    boss.add_tag("monster")?;
+    registry.add(boss)?;
+    let both = registry.find_by_tag(&vec![vec![str_of("level-1"), str_of("monster")]])?;
+    check(both.len() == 1 && both[0] == level_id, "findByTag AND group")?; n += 1;
+    let either = registry.find_by_tag(&vec![vec![str_of("level-1")], vec![str_of("monster")]])?;
+    check(either.len() == 2, "findByTag OR groups")?; n += 1;
+    expect_err(registry.find_by_tag(&Vec::new()), "findByTag empty loud")?; n += 1;
+    registry.take_events();
+
+    // ---- load state machine: start/progress/complete ----
+    let token = started_token(registry.load(car_id, false)?)?;
+    check(
+        registry.get(car_id).map(|a| a.state()) == Some(AssetState::Loading),
+        "loading state",
+    )?; n += 1;
+    check(
+        registry.load(car_id, false)? == LoadOutcome::AlreadyLoading,
+        "load while loading no-op",
+    )?; n += 1;
+    registry.progress(car_id, token, 50, Some(100))?;
+    check(
+        registry.get(car_id).map(|a| a.progress_received) == Some(50),
+        "progress recorded",
+    )?; n += 1;
+    expect_err(registry.progress(car_id, token, 40, Some(100)), "progress backwards loud")?; n += 1;
+    expect_err(registry.progress(car_id, token, 101, Some(100)), "progress over total loud")?; n += 1;
+    expect_err(registry.complete_load(car_id, token + 99, 1, 1), "stale token loud")?; n += 1;
+    expect_err(registry.complete_load(car_id, token, 1, 0), "zero resources loud")?; n += 1;
+    registry.complete_load(car_id, token, 500, 1)?;
+    check(
+        registry.get(car_id).map(|a| a.is_usable()) == Some(true),
+        "loaded usable",
+    )?; n += 1;
+    check(
+        registry.get(car_id).map(|a| a.progress_received) == Some(100),
+        "progress completes to total",
+    )?; n += 1;
+    check(
+        registry.load(car_id, false)? == LoadOutcome::AlreadyLoaded,
+        "load while loaded no-op",
+    )?; n += 1;
+    let load_events = registry.take_events();
+    check(
+        load_events.iter().any(|e| e.kind == EventKind::LoadStart)
+            && load_events.iter().any(|e| e.kind == EventKind::Load),
+        "load:start and load events",
+    )?; n += 1;
+
+    // cache: a fresh asset for the same url cannot exist
+    // (duplicate url), but unload clears the loader cache.
+    check(registry.unload(car_id)?, "unload loaded asset")?; n += 1;
+    check(
+        registry.get(car_id).map(|a| a.state()) == Some(AssetState::Idle),
+        "idle after unload",
+    )?; n += 1;
+    check(!registry.unload(car_id)?, "unload idle no-op")?; n += 1;
+    check(
+        registry.loader.get_from_cache("models/car.glb", "container").is_none(),
+        "unload clears loader cache",
+    )?; n += 1;
+    registry.take_events();
+
+    // ---- failure: loaded=true upstream quirk ----
+    let room_token = started_token(registry.load(room_id, false)?)?;
+    registry.fail_load(room_id, room_token, "network 404")?;
+    let room = registry.get(room_id).unwrap();
+    check(room.state() == AssetState::Failed, "failed state")?; n += 1;
+    check(room.loaded && !room.loading, "failed still loaded=true")?; n += 1;
+    check(room.ready_immediate() && !room.is_usable(), "ready quirk vs usable")?; n += 1;
+    expect_err(registry.fail_load(room_id, room_token, ""), "empty error loud")?; n += 1;
+    registry.take_events();
+
+    // ---- reload + stale completion after unload ----
+    let reload_token = started_token(registry.reload(room_id)?)?;
+    check(reload_token != room_token, "reload fresh token")?; n += 1;
+    check(registry.unload(room_id)?, "unload while loading")?; n += 1;
+    expect_err(
+        registry.complete_load(room_id, reload_token, 7, 1),
+        "stale completion after unload loud",
+    )?; n += 1;
+    check(
+        registry.reload(room_id)? == LoadOutcome::NotLoaded,
+        "reload idle no-op",
+    )?; n += 1;
+    registry.take_events();
+
+    // ---- file-less direct open + data patch ----
+    let mut material = registry.create("paint", AssetType::Material);
+    material.data = Some(str_of("{\"diffuse\":[1,0,0]}"));
+    let material_id = registry.add(material)?;
+    match registry.load(material_id, false)? {
+        LoadOutcome::OpenedDirectly { .. } => {}
+        _ => return Err(PcAssetError::new("selftest expected direct open")),
+    }
+    n += 1;
+    check(
+        registry.get(material_id).map(|a| a.is_usable()) == Some(true),
+        "data asset usable after open",
+    )?; n += 1;
+    expect_err(
+        registry.progress(material_id, 0, 1, Some(2)),
+        "progress on material loud",
+    )?; n += 1;
+    registry.take_events();
+
+    // ---- no handler: image type fails loudly into Failed ----
+    let image_id = file_asset(&mut registry, "old", AssetType::Image, "old.png")?;
+    check(
+        registry.load(image_id, false)? == LoadOutcome::FailedNoHandler,
+        "image load no handler",
+    )?; n += 1;
+    check(
+        registry.get(image_id).map(|a| a.state()) == Some(AssetState::Failed),
+        "image failed state",
+    )?; n += 1;
+    registry.take_events();
+
+    // ---- preload on add + set_preload ----
+    let mut pre = registry.create("pre", AssetType::Texture);
+    pre.file = Some(AssetFile::new("textures/pre.png")?);
+    pre.preload = true;
+    let pre_id = registry.add(pre)?;
+    check(
+        registry.get(pre_id).map(|a| a.loading) == Some(true),
+        "preload loads on add",
+    )?; n += 1;
+    let pre_token = registry.get(pre_id).unwrap().generation;
+    registry.complete_load(pre_id, pre_token, 600, 1)?;
+    check(registry.list(Some(true)).len() == 1, "list preload filter")?; n += 1;
+    registry.take_events();
+
+    // ---- set_file reloads, set_data patches ----
+    check(
+        registry.set_file(pre_id, Some(AssetFile::new("textures/pre2.png")?))?,
+        "set_file changed",
+    )?; n += 1;
+    check(
+        registry.get(pre_id).map(|a| a.loading) == Some(true),
+        "set_file reloads loaded asset",
+    )?; n += 1;
+    let pre2_token = registry.get(pre_id).unwrap().generation;
+    registry.complete_load(pre_id, pre2_token, 601, 1)?;
+    check(
+        !registry.set_file(pre_id, Some(AssetFile::new("textures/pre2.png")?))?,
+        "set_file same no change",
+    )?; n += 1;
+    registry.take_events();
+
+    // ---- load_from_url: create, reuse, type mismatch ----
+    match registry.load_from_url("models/welcome.glb", None, AssetType::Container)? {
+        LoadFromUrlOutcome::Started { id, token } => {
+            check(
+                registry.get(id).map(|a| a.name.clone()) == Some(str_of("welcome.glb")),
+                "loadFromUrl basename name",
+            )?; n += 1;
+            registry.complete_load(id, token, 700, 1)?;
+            match registry.load_from_url("models/welcome.glb", None, AssetType::Container)? {
+                LoadFromUrlOutcome::Loaded { resource_id, .. } => {
+                    check(resource_id == 700, "loadFromUrl reuse loaded")?; n += 1;
+                }
+                _ => return Err(PcAssetError::new("selftest expected Loaded reuse")),
+            }
+            expect_err(
+                registry.load_from_url("models/welcome.glb", None, AssetType::Texture),
+                "loadFromUrl type mismatch loud",
+            )?; n += 1;
+        }
+        _ => return Err(PcAssetError::new("selftest expected Started loadFromUrl")),
+    }
+    registry.take_events();
+
+    // ---- container-backed render waits, then completes ----
+    let container_id = file_asset(
+        &mut registry,
+        "statue",
+        AssetType::Container,
+        "models/statue.glb",
+    )?;
+    let mut render = registry.create("statue-render", AssetType::Render);
+    render.container_asset = Some(container_id);
+    let render_id = registry.add(render)?;
+    match registry.load(render_id, false)? {
+        LoadOutcome::WaitingContainer { container_id: waited } => {
+            check(waited == container_id, "render waits for container")?; n += 1;
+        }
+        _ => return Err(PcAssetError::new("selftest expected WaitingContainer")),
+    }
+    let container_token = started_token(registry.load(container_id, false)?)?;
+    registry.complete_load(container_id, container_token, 800, 1)?;
+    check(
+        registry.get(render_id).map(|a| a.is_usable()) == Some(true),
+        "render completes with container",
+    )?; n += 1;
+    registry.take_events();
+
+    // container failure fails the waiter (anti-hang)
+    let bad_container = file_asset(
+        &mut registry,
+        "broken",
+        AssetType::Container,
+        "models/broken.glb",
+    )?;
+    let mut render2 = registry.create("broken-render", AssetType::Render);
+    render2.container_asset = Some(bad_container);
+    let render2_id = registry.add(render2)?;
+    registry.load(render2_id, false)?;
+    let bad_token = started_token(registry.load(bad_container, false)?)?;
+    registry.fail_load(bad_container, bad_token, "bad glb")?;
+    check(
+        registry.get(render2_id).map(|a| a.state()) == Some(AssetState::Failed),
+        "render fails with container",
+    )?; n += 1;
+    registry.take_events();
+
+    // ---- list loader: waiting id, progress, failure list ----
+    let list_a = file_asset(&mut registry, "la", AssetType::Texture, "textures/la.png")?;
+    let tracker = registry.start_list_load(vec![list_a, 4242])?;
+    check(!registry.list_loaders[tracker].done, "list not done while waiting")?; n += 1;
+    check(registry.list_loaders[tracker].waiting.len() == 1, "list waiting unknown id")?; n += 1;
+    let la_token = registry.get(list_a).unwrap().generation;
+    registry.complete_load(list_a, la_token, 900, 1)?;
+    check(registry.list_loaders[tracker].progress_done() == 1, "list progress 1")?; n += 1;
+    let mut late = Asset::new(4242, "late", AssetType::Texture);
+    late.file = Some(AssetFile::new("textures/late.png")?);
+    registry.add(late)?;
+    check(
+        registry.get(4242).map(|a| a.loading) == Some(true),
+        "list starts late-registered asset",
+    )?; n += 1;
+    let late_token = registry.get(4242).unwrap().generation;
+    registry.fail_load(4242, late_token, "gone")?;
+    check(registry.list_loaders[tracker].done, "list done after failure")?; n += 1;
+    check(
+        registry.list_loaders[tracker].failed.len() == 1
+            && !registry.list_loaders[tracker].succeeded(),
+        "list failed list recorded",
+    )?; n += 1;
+    registry.take_events();
+
+    // remove: no unload, unknown false
+    check(!registry.remove(98765), "remove unknown false")?; n += 1;
+    check(registry.remove(list_a), "remove known true")?; n += 1;
+    check(registry.get(list_a).is_none(), "removed asset gone")?; n += 1;
+    registry.take_events();
+
+    // rename updates find
+    check(registry.rename(car_id, "car-renamed")?, "rename changed")?; n += 1;
+    check(registry.find("car-renamed", None).is_some(), "find renamed")?; n += 1;
+    check(!registry.rename(car_id, "car-renamed")?, "rename same no change")?; n += 1;
+    registry.take_events();
+
+    // destroy releases without unloading first
+    let released = registry.destroy();
+    check(released > 0 && registry.assets.is_empty(), "destroy releases registry")?; n += 1;
+
+    // ---- glTF forms / GLB default ----
+    check(
+        classify_gltf_url("models/car.glb", &AssetType::Container, false)? == GltfForm::Glb,
+        "container glb form",
+    )?; n += 1;
+    check(
+        classify_gltf_url("models/car.gltf", &AssetType::Container, false)? == GltfForm::GltfText,
+        "container gltf form",
+    )?; n += 1;
+    check(
+        classify_gltf_url("models/car", &AssetType::Container, true)? == GltfForm::Glb,
+        "glb magic sniffed",
+    )?; n += 1;
+    check(
+        classify_gltf_url("models/car.json", &AssetType::Model, false)? == GltfForm::ModelJson,
+        "model json form",
+    )?; n += 1;
+    expect_err(
+        classify_gltf_url("models/car.obj", &AssetType::Container, false),
+        "obj container loud",
+    )?; n += 1;
+    expect_err(
+        classify_gltf_url("models/car.png", &AssetType::Container, false),
+        "png container loud",
+    )?; n += 1;
+    expect_err(
+        classify_gltf_url("models/car.glb", &AssetType::Texture, false),
+        "glb form on texture loud",
+    )?; n += 1;
+    check(default_container_url("car")? == "car.glb", "default glb url")?; n += 1;
+    check(default_container_url("car.glb")? == "car.glb", "glb url kept")?; n += 1;
+    expect_err(default_container_url("car.obj"), "default obj loud")?; n += 1;
+    check(
+        model_mapping_url("models/car.json")? == "models/car.mapping.json",
+        "mapping url json",
+    )?; n += 1;
+    check(
+        model_mapping_url("models/car.glb")? == "models/car.mapping.json",
+        "mapping url glb",
+    )?; n += 1;
+
+    // ---- extensions ----
+    check(GLTF_EXTENSIONS.len() == 23, "23 registered extensions")?; n += 1;
+    check(
+        extension_info("KHR_materials_clearcoat").map(|e| e.material) == Some(true),
+        "clearcoat material extension",
+    )?; n += 1;
+    check(
+        extension_info("KHR_draco_mesh_compression").map(|e| e.disposition)
+            == Some(ExtensionDisposition::BobBlocked),
+        "draco bob blocked",
+    )?; n += 1;
+    let report = classify_extensions(
+        &vec![
+            str_of("KHR_materials_clearcoat"),
+            str_of("EXT_texture_webp"),
+            str_of("VENDOR_magic"),
+        ],
+        &vec![str_of("KHR_materials_clearcoat")],
+    )?;
+    check(report.supported.len() == 1, "extension supported list")?; n += 1;
+    check(report.bob_blocked_used.len() == 1, "extension bob-blocked used")?; n += 1;
+    check(report.unsupported_used.len() == 1, "extension unsupported used")?; n += 1;
+    expect_err(
+        classify_extensions(
+            &vec![str_of("KHR_draco_mesh_compression")],
+            &vec![str_of("KHR_draco_mesh_compression")],
+        ),
+        "required draco loud",
+    )?; n += 1;
+    expect_err(
+        classify_extensions(&Vec::new(), &vec![str_of("VENDOR_magic")]),
+        "required unknown loud",
+    )?; n += 1;
+
+    // ---- material surface ----
+    let material = PcGltfMaterial::default_material();
+    material.validate(0)?;
+    n += 1;
+    check(near(material.metalness, 1.0) && near(material.roughness, 1.0), "material defaults")?; n += 1;
+    check(material.cull_mode() == PcCullMode::Back, "material cull back")?; n += 1;
+    check(material.depth_write(), "opaque depth write")?; n += 1;
+    let mut blend = PcGltfMaterial::default_material();
+    blend.alpha_mode = PcGltfMaterial::parse_alpha_mode("BLEND", None)?;
+    check(!blend.depth_write(), "blend depth write off")?; n += 1;
+    match PcGltfMaterial::parse_alpha_mode("MASK", None)? {
+        PcAlphaMode::Mask { cutoff } => {
+            check(near(cutoff, 0.5), "mask default cutoff")?; n += 1;
+        }
+        _ => return Err(PcAssetError::new("selftest expected Mask")),
+    }
+    expect_err(PcGltfMaterial::parse_alpha_mode("GHOST", None), "alpha mode loud")?; n += 1;
+    let mut sided = PcGltfMaterial::default_material();
+    sided.double_sided = true;
+    check(sided.cull_mode() == PcCullMode::None, "double sided no cull")?; n += 1;
+    check(sided.two_sided_lighting(), "double sided lighting")?; n += 1;
+    let mut bad_tex = PcGltfMaterial::default_material();
+    bad_tex.diffuse_map = Some(3);
+    expect_err(bad_tex.validate(2), "texture index loud")?; n += 1;
+    let mut bad_ext = PcGltfMaterial::default_material();
+    bad_ext.extensions.push(str_of("KHR_lights_punctual"));
+    expect_err(bad_ext.validate(0), "non-material extension loud")?; n += 1;
+    let mut rough = PcGltfMaterial::default_material();
+    rough.roughness = 1.5;
+    expect_err(rough.validate(0), "roughness range loud")?; n += 1;
+
+    // ---- light surface ----
+    check(
+        PcLightKind::parse("point")? == PcLightKind::Omni,
+        "point maps to omni",
+    )?; n += 1;
+    expect_err(PcLightKind::parse("area"), "area light type loud")?; n += 1;
+    let spot = PcGltfLight::from_gltf(
+        PcLightKind::Spot,
+        None,
+        Some(3.5),
+        None,
+        None,
+        None,
+    )?;
+    check(near(spot.range, 9999.0), "light default range")?; n += 1;
+    check(near(spot.outer_cone_deg, 45.0), "spot default outer cone")?; n += 1;
+    check(near(spot.clamped_intensity(), 2.0), "intensity clamped 0..2")?; n += 1;
+    check(!spot.enabled, "light starts disabled")?; n += 1;
+    expect_err(
+        PcGltfLight::from_gltf(
+            PcLightKind::Spot,
+            None,
+            None,
+            None,
+            Some(1.0),
+            Some(0.5),
+        ),
+        "inner cone over outer loud",
+    )?; n += 1;
+    expect_err(
+        PcGltfLight::from_gltf(PcLightKind::Omni, None, Some(-1.0), None, None, None),
+        "negative intensity loud",
+    )?; n += 1;
+
+    // ---- camera surface ----
+    let camera = PcGltfCamera::perspective(
+        0.1,
+        Some(100.0),
+        core::f64::consts::PI / 3.0,
+        None,
+    )?;
+    check(
+        camera.fov_deg().map(|v| near(v, 60.0)) == Some(true),
+        "yfov to fov degrees",
+    )?; n += 1;
+    check(camera.manual_aspect().is_none(), "aspect auto default")?; n += 1;
+    check(!camera.enabled, "camera starts disabled")?; n += 1;
+    let ortho = PcGltfCamera::orthographic(0.1, None, 4.0, 2.0)?;
+    check(ortho.ortho_height() == Some(2.0), "ortho height ymag")?; n += 1;
+    check(
+        ortho.manual_aspect().map(|v| near(v, 2.0)) == Some(true),
+        "ortho manual aspect xmag/ymag",
+    )?; n += 1;
+    expect_err(
+        PcGltfCamera::perspective(0.0, None, 1.0, None),
+        "znear zero loud",
+    )?; n += 1;
+    expect_err(
+        PcGltfCamera::perspective(1.0, Some(0.5), 1.0, None),
+        "zfar below znear loud",
+    )?; n += 1;
+    expect_err(
+        PcGltfCamera::orthographic(0.1, None, 4.0, 0.0),
+        "ymag zero loud",
+    )?; n += 1;
+
+    // ---- container inventory + load plan ----
+    let inventory = ContainerInventory {
+        renders: 3,
+        materials: 2,
+        textures: 4,
+        animations: 1,
+        gsplats: 0,
+        scenes: 1,
+        nodes: 10,
+        lights: 2,
+        cameras: 1,
+    };
+    inventory.validate()?;
+    n += 1;
+    check(inventory.spawned_assets() == 10, "spawned sub-assets")?; n += 1;
+    let mut bad_inventory = ContainerInventory::empty();
+    bad_inventory.scenes = 1;
+    expect_err(bad_inventory.validate(), "scenes without nodes loud")?; n += 1;
+    let plan = gltf_load_plan("models/car.glb", &AssetType::Container, false)?;
+    check(plan[0] == "fetch-arraybuffer:models/car.glb", "plan fetch first")?; n += 1;
+    check(
+        plan[plan.len() - 1]
+            == "open-container:spawn-render-material-texture-animation-assets",
+        "plan container last",
+    )?; n += 1;
+    let inline = gltf_load_plan("models/car.glb", &AssetType::Container, true)?;
+    check(inline[0] == "contents:inline", "plan inline contents skip fetch")?; n += 1;
+    let legacy = gltf_load_plan("models/car.json", &AssetType::Model, false)?;
+    check(
+        legacy[0] == "fetch-mapping:models/car.mapping.json",
+        "plan legacy mapping first",
+    )?; n += 1;
+    expect_err(
+        gltf_load_plan("models/car.obj", &AssetType::Model, false),
+        "plan obj loud",
+    )?; n += 1;
+
+    // ---- accessor/primitive/skin/animation decode ----
+    n += crate::selftest_decode::run_decode()?;
+    n += crate::selftest_draco::run_draco()?;
+    n += crate::selftest_gltf_json::run_gltf_json()?;
+
+    Ok(n)
+}

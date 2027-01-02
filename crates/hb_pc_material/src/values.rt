@@ -1,0 +1,995 @@
+// StandardMaterial typed value face (line 4, PC_DEMOS G2):
+// the demo-used parameter subset as stored values with
+// upstream setter semantics, on top of the params.rt
+// registry. Semantics from refs/playcanvas (MIT):
+// scene/materials/standard-material.js (typed accessors,
+// _defineFlag/_defineTex2D/_defineObject dirty rules,
+// update() specular-black check), material.js (blend/cull/
+// depth render state), constants.js (CUBEPROJ_*).
+//
+// Clamp semantics, upstream-faithful: scalar/color setters
+// do NOT clamp (gloss/metalness/clearCoat/opacity documented
+// 0..1, emissiveIntensity/reflectivity unbounded, colors
+// documented 0..1 -- all stored as given, e.g. clearCoat
+// -0.5 and emissiveIntensity 12 are real demo values).
+// This face refuses only non-finite numbers and out-of-set
+// enums, loudly, and never silently clamps -- same stance
+// as options::validate_number. The one stricter rule is
+// cubeMapProjectionBox half-extents >= 0 (a negative box is
+// a caller bug; upstream stores it unchecked).
+//
+// Dirty semantics: a setter reports whether the value
+// changed and whether the shader must rebuild, and ORs the
+// latter into the material's dirty flag (initially true,
+// upstream _dirtyShader). Uniform-only setters (diffuse,
+// gloss, metalness, opacity, emissive, reflectivity,
+// clearCoatGloss, depth/cull/blend state, box values)
+// never dirty; _defineFlag booleans dirty on any change;
+// clearCoat/alphaTest/iridescence/diffuseTransmission/
+// anisotropy/specularityFactor/refraction/dispersion use
+// the zero/positivity-crossing rules (options.rt where
+// already derived); specular dirties when blackness flips
+// (upstream checks that in update(), conservatively);
+// env/map presence flips dirty, same-encoding env swap
+// does not (env.rt). update() consumes the flag.
+// scene.skyboxIntensity is NOT a field here: it is scene
+// state (env.rt), and set_by_name refuses it via the
+// registry. Material-side env intensity is `reflectivity`.
+// Nothing here drives bob; bob traced is sole acceptance.
+
+use crate::env::{env_texture_dirties_shader, MaterialEnv};
+use crate::error::{PcMaterialError, PcMaterialResult};
+use crate::options::{
+    anisotropy_dirties_shader, clear_coat_dirties_shader,
+    diffuse_transmission_dirties_shader,
+    iridescence_dirties_shader, validate_enum, validate_number,
+    MaterialState, BLEND_NONE, CULLFACE_BACK, FUNC_LESSEQUAL,
+    SPECOCC_AO,
+};
+use crate::params::{param_by_name, ParamKind};
+
+pub const CUBEPROJ_NONE: i32 = 0;
+pub const CUBEPROJ_BOX: i32 = 1;
+
+/// Outcome of one setter call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SetOutcome {
+    pub changed: bool,
+    pub dirty_shader: bool,
+}
+
+/// cubeMapProjectionBox value (center + half extents,
+/// world space; only used when projection is CUBEPROJ_BOX).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EnvBox {
+    pub center: [f32; 3],
+    pub half_extents: [f32; 3],
+}
+
+/// Presence + encoding of an env texture slot. The texture
+/// itself is not stored (asset face owns it); presence and
+/// encoding are what dirty/env resolution consume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EnvTex {
+    pub present: bool,
+    pub encoding: i32,
+}
+
+impl EnvTex {
+    pub fn absent() -> EnvTex {
+        EnvTex { present: false, encoding: 0 }
+    }
+}
+
+/// Typed values for the welcome/car demo surface plus the
+/// options.rt derivation inputs. Fields are private: the
+/// setters are the validated write path (direct field
+/// writes would bypass finite/enum checks and dirty rules).
+#[derive(Clone, Copy, Debug)]
+pub struct StandardMaterialValues {
+    diffuse: [f32; 3],
+    diffuse_vertex_color: bool,
+    ambient: [f32; 3],
+    specular: [f32; 3],
+    use_metalness: bool,
+    use_metalness_specular_color: bool,
+    metalness: f32,
+    gloss: f32,
+    gloss_invert: bool,
+    enable_ggx_specular: bool,
+    specularity_factor: f32,
+    clear_coat: f32,
+    clear_coat_gloss: f32,
+    clear_coat_gloss_invert: bool,
+    emissive: [f32; 3],
+    emissive_intensity: f32,
+    opacity: f32,
+    opacity_fades_specular: bool,
+    alpha_test: f32,
+    alpha_to_coverage: bool,
+    blend_type: i32,
+    cull: i32,
+    depth_test: bool,
+    depth_write: bool,
+    depth_func: i32,
+    occlude_specular: i32,
+    use_lighting: bool,
+    use_skybox: bool,
+    use_fog: bool,
+    use_tonemap: bool,
+    reflectivity: f32,
+    env_atlas: EnvTex,
+    cube_map: EnvTex,
+    sphere_map: EnvTex,
+    planar_reflection_map: EnvTex,
+    cube_map_projection: i32,
+    cube_map_projection_box: Option<EnvBox>,
+    // map presence (type/format change also dirties
+    // upstream; presence is the modelled part, see docs)
+    diffuse_map: bool,
+    specular_map: bool,
+    metalness_map: bool,
+    gloss_map: bool,
+    emissive_map: bool,
+    opacity_map: bool,
+    clear_coat_map: bool,
+    clear_coat_gloss_map: bool,
+    clear_coat_normal_map: bool,
+    specularity_factor_map: bool,
+    anisotropy_map: bool,
+    refraction_map: bool,
+    // advanced layers feeding options.rt derivation
+    use_sheen: bool,
+    use_iridescence: bool,
+    iridescence: f32,
+    refraction: f32,
+    use_dynamic_refraction: bool,
+    diffuse_transmission: f32,
+    dispersion: f32,
+    anisotropy_intensity: f32,
+    shadow_catcher: bool,
+    dirty_shader: bool,
+}
+
+impl StandardMaterialValues {
+    /// Upstream defaults (registerProp/_defineFlag/material
+    /// base). dirty_shader starts true: a fresh material
+    /// has no compiled variant yet.
+    pub fn defaults() -> StandardMaterialValues {
+        StandardMaterialValues {
+            diffuse: [1.0, 1.0, 1.0],
+            diffuse_vertex_color: false,
+            ambient: [1.0, 1.0, 1.0],
+            specular: [0.0, 0.0, 0.0],
+            use_metalness: false,
+            use_metalness_specular_color: false,
+            metalness: 1.0,
+            gloss: 0.25,
+            gloss_invert: false,
+            enable_ggx_specular: false,
+            specularity_factor: 1.0,
+            clear_coat: 0.0,
+            clear_coat_gloss: 1.0,
+            clear_coat_gloss_invert: false,
+            emissive: [0.0, 0.0, 0.0],
+            emissive_intensity: 1.0,
+            opacity: 1.0,
+            opacity_fades_specular: true,
+            alpha_test: 0.0,
+            alpha_to_coverage: false,
+            blend_type: BLEND_NONE,
+            cull: CULLFACE_BACK,
+            depth_test: true,
+            depth_write: true,
+            depth_func: FUNC_LESSEQUAL,
+            occlude_specular: SPECOCC_AO,
+            use_lighting: true,
+            use_skybox: true,
+            use_fog: true,
+            use_tonemap: true,
+            reflectivity: 1.0,
+            env_atlas: EnvTex::absent(),
+            cube_map: EnvTex::absent(),
+            sphere_map: EnvTex::absent(),
+            planar_reflection_map: EnvTex::absent(),
+            cube_map_projection: CUBEPROJ_NONE,
+            cube_map_projection_box: None,
+            diffuse_map: false,
+            specular_map: false,
+            metalness_map: false,
+            gloss_map: false,
+            emissive_map: false,
+            opacity_map: false,
+            clear_coat_map: false,
+            clear_coat_gloss_map: false,
+            clear_coat_normal_map: false,
+            specularity_factor_map: false,
+            anisotropy_map: false,
+            refraction_map: false,
+            use_sheen: false,
+            use_iridescence: false,
+            iridescence: 0.0,
+            refraction: 0.0,
+            use_dynamic_refraction: false,
+            diffuse_transmission: 0.0,
+            dispersion: 0.0,
+            anisotropy_intensity: 0.0,
+            shadow_catcher: false,
+            dirty_shader: true,
+        }
+    }
+
+    fn apply(&mut self, changed: bool, dirty: bool) -> SetOutcome {
+        let dirty = changed && dirty;
+        if dirty {
+            self.dirty_shader = true;
+        }
+        SetOutcome { changed, dirty_shader: dirty }
+    }
+
+    pub fn dirty_shader(&self) -> bool { self.dirty_shader }
+
+    /// Material#update: consume the dirty flag (variants
+    /// would rebuild on demand upstream; here it only
+    /// reports that a rebuild is owed).
+    pub fn update(&mut self) -> bool {
+        let was = self.dirty_shader;
+        self.dirty_shader = false;
+        was
+    }
+
+    // ---- getters (chunk_plan / host read path) ----
+    pub fn diffuse(&self) -> [f32; 3] { self.diffuse }
+    pub fn diffuse_vertex_color(&self) -> bool { self.diffuse_vertex_color }
+    pub fn ambient(&self) -> [f32; 3] { self.ambient }
+    pub fn specular(&self) -> [f32; 3] { self.specular }
+    pub fn use_metalness(&self) -> bool { self.use_metalness }
+    pub fn metalness(&self) -> f32 { self.metalness }
+    pub fn gloss(&self) -> f32 { self.gloss }
+    pub fn gloss_invert(&self) -> bool { self.gloss_invert }
+    /// gloss<->roughness: glossInvert (glTF import) stores
+    /// roughness in gloss; otherwise roughness = 1 - gloss.
+    pub fn roughness(&self) -> f32 {
+        if self.gloss_invert { self.gloss } else { 1.0 - self.gloss }
+    }
+    pub fn enable_ggx_specular(&self) -> bool { self.enable_ggx_specular }
+    pub fn clear_coat(&self) -> f32 { self.clear_coat }
+    pub fn clear_coat_gloss(&self) -> f32 { self.clear_coat_gloss }
+    pub fn emissive(&self) -> [f32; 3] { self.emissive }
+    pub fn emissive_intensity(&self) -> f32 { self.emissive_intensity }
+    pub fn opacity(&self) -> f32 { self.opacity }
+    pub fn opacity_fades_specular(&self) -> bool { self.opacity_fades_specular }
+    pub fn alpha_test(&self) -> f32 { self.alpha_test }
+    pub fn alpha_to_coverage(&self) -> bool { self.alpha_to_coverage }
+    pub fn blend_type(&self) -> i32 { self.blend_type }
+    pub fn cull(&self) -> i32 { self.cull }
+    pub fn depth_test(&self) -> bool { self.depth_test }
+    pub fn depth_write(&self) -> bool { self.depth_write }
+    pub fn depth_func(&self) -> i32 { self.depth_func }
+    pub fn use_lighting(&self) -> bool { self.use_lighting }
+    pub fn use_skybox(&self) -> bool { self.use_skybox }
+    pub fn reflectivity(&self) -> f32 { self.reflectivity }
+    /// Material-side env intensity alias (upstream name is
+    /// reflectivity; scene skyboxIntensity is separate).
+    pub fn env_intensity(&self) -> f32 { self.reflectivity }
+    pub fn env_atlas(&self) -> EnvTex { self.env_atlas }
+    pub fn cube_map(&self) -> EnvTex { self.cube_map }
+    pub fn sphere_map(&self) -> EnvTex { self.sphere_map }
+    pub fn planar_reflection_map(&self) -> EnvTex { self.planar_reflection_map }
+    pub fn cube_map_projection(&self) -> i32 {
+        self.cube_map_projection
+    }
+    pub fn cube_map_projection_box(&self) -> Option<EnvBox> { self.cube_map_projection_box }
+    pub fn diffuse_map(&self) -> bool { self.diffuse_map }
+    pub fn emissive_map(&self) -> bool { self.emissive_map }
+    pub fn opacity_map(&self) -> bool { self.opacity_map }
+    pub fn clear_coat_normal_map(&self) -> bool { self.clear_coat_normal_map }
+    // bob_lower audit getters (line 5): every stored field
+    // must be readable, or a set map/flag could drop silently
+    pub fn use_fog(&self) -> bool { self.use_fog }
+    pub fn use_tonemap(&self) -> bool { self.use_tonemap }
+    pub fn occlude_specular(&self) -> i32 { self.occlude_specular }
+    pub fn metalness_map(&self) -> bool { self.metalness_map }
+    pub fn gloss_map(&self) -> bool { self.gloss_map }
+    pub fn clear_coat_map(&self) -> bool { self.clear_coat_map }
+    pub fn clear_coat_gloss_map(&self) -> bool { self.clear_coat_gloss_map }
+
+    // ---- color setters: finite-only, unclamped, uniform
+    // (specular also dirties on blackness flip, see header)
+    fn set_color(
+        &mut self,
+        name: &str,
+        slot: usize,
+        value: [f32; 3],
+    ) -> PcMaterialResult<SetOutcome> {
+        let mut i = 0usize;
+        while i < 3 {
+            validate_number(name, value[i])?;
+            i += 1;
+        }
+        let old = match slot {
+            0 => self.diffuse,
+            1 => self.ambient,
+            2 => self.specular,
+            _ => self.emissive,
+        };
+        let changed = old != value;
+        let black_flip = slot == 2
+            && (old == [0.0, 0.0, 0.0]) != (value == [0.0, 0.0, 0.0]);
+        match slot {
+            0 => self.diffuse = value,
+            1 => self.ambient = value,
+            2 => self.specular = value,
+            _ => self.emissive = value,
+        }
+        Ok(self.apply(changed, black_flip))
+    }
+    pub fn set_diffuse(&mut self, v: [f32; 3]) -> PcMaterialResult<SetOutcome> { self.set_color("diffuse", 0, v) }
+    pub fn set_ambient(&mut self, v: [f32; 3]) -> PcMaterialResult<SetOutcome> { self.set_color("ambient", 1, v) }
+    pub fn set_specular(&mut self, v: [f32; 3]) -> PcMaterialResult<SetOutcome> { self.set_color("specular", 2, v) }
+    pub fn set_emissive(&mut self, v: [f32; 3]) -> PcMaterialResult<SetOutcome> { self.set_color("emissive", 3, v) }
+
+    // ---- uniform-only scalars: finite, unclamped ----
+    fn set_uniform_scalar(
+        &mut self,
+        name: &str,
+        slot: usize,
+        value: f32,
+    ) -> PcMaterialResult<SetOutcome> {
+        validate_number(name, value)?;
+        let old = match slot {
+            0 => self.gloss,
+            1 => self.metalness,
+            2 => self.clear_coat_gloss,
+            3 => self.emissive_intensity,
+            4 => self.opacity,
+            _ => self.reflectivity,
+        };
+        match slot {
+            0 => self.gloss = value,
+            1 => self.metalness = value,
+            2 => self.clear_coat_gloss = value,
+            3 => self.emissive_intensity = value,
+            4 => self.opacity = value,
+            _ => self.reflectivity = value,
+        }
+        Ok(self.apply(old != value, false))
+    }
+    pub fn set_gloss(&mut self, v: f32) -> PcMaterialResult<SetOutcome> {
+        self.set_uniform_scalar("gloss", 0, v)
+    }
+    /// Deprecated shininess alias: gloss = value * 0.01.
+    pub fn set_shininess(
+        &mut self, v: f32,
+    ) -> PcMaterialResult<SetOutcome> {
+        validate_number("shininess", v)?;
+        self.set_gloss(v * 0.01)
+    }
+    pub fn shininess(&self) -> f32 { self.gloss * 100.0 }
+    pub fn set_metalness(&mut self, v: f32) -> PcMaterialResult<SetOutcome> { self.set_uniform_scalar("metalness", 1, v) }
+    pub fn set_clear_coat_gloss(&mut self, v: f32) -> PcMaterialResult<SetOutcome> { self.set_uniform_scalar("clearCoatGloss", 2, v) }
+    pub fn set_emissive_intensity(&mut self, v: f32) -> PcMaterialResult<SetOutcome> { self.set_uniform_scalar("emissiveIntensity", 3, v) }
+    pub fn set_opacity(&mut self, v: f32) -> PcMaterialResult<SetOutcome> { self.set_uniform_scalar("opacity", 4, v) }
+    pub fn set_reflectivity(&mut self, v: f32) -> PcMaterialResult<SetOutcome> { self.set_uniform_scalar("reflectivity", 5, v) }
+
+    // ---- crossing-rule scalars (dirty via options.rt) ----
+    pub fn set_clear_coat(
+        &mut self, v: f32,
+    ) -> PcMaterialResult<SetOutcome> {
+        validate_number("clearCoat", v)?;
+        let dirty = clear_coat_dirties_shader(self.clear_coat, v);
+        let changed = self.clear_coat != v;
+        self.clear_coat = v;
+        Ok(self.apply(changed, dirty))
+    }
+    pub fn set_alpha_test(
+        &mut self, v: f32,
+    ) -> PcMaterialResult<SetOutcome> {
+        validate_number("alphaTest", v)?;
+        // upstream: positivity flip OR zero-ness flip
+        // (negative -> 0 dirties, -0.5 -> -0.2 does not)
+        let dirty = (self.alpha_test > 0.0) != (v > 0.0)
+            || (self.alpha_test == 0.0) != (v == 0.0);
+        let changed = self.alpha_test != v;
+        self.alpha_test = v;
+        Ok(self.apply(changed, dirty))
+    }
+    pub fn set_iridescence(
+        &mut self, v: f32,
+    ) -> PcMaterialResult<SetOutcome> {
+        validate_number("iridescence", v)?;
+        let dirty = iridescence_dirties_shader(
+            self.use_iridescence, self.iridescence, v,
+        );
+        let changed = self.iridescence != v;
+        self.iridescence = v;
+        Ok(self.apply(changed, dirty))
+    }
+    pub fn set_diffuse_transmission(
+        &mut self, v: f32,
+    ) -> PcMaterialResult<SetOutcome> {
+        validate_number("diffuseTransmission", v)?;
+        let dirty =
+            diffuse_transmission_dirties_shader(
+                self.diffuse_transmission, v,
+            );
+        let changed = self.diffuse_transmission != v;
+        self.diffuse_transmission = v;
+        Ok(self.apply(changed, dirty))
+    }
+    pub fn set_anisotropy_intensity(
+        &mut self, v: f32,
+    ) -> PcMaterialResult<SetOutcome> {
+        validate_number("anisotropyIntensity", v)?;
+        let dirty = anisotropy_dirties_shader(
+            self.enable_ggx_specular, self.anisotropy_map,
+            self.anisotropy_intensity, v,
+        );
+        let changed = self.anisotropy_intensity != v;
+        self.anisotropy_intensity = v;
+        Ok(self.apply(changed, dirty))
+    }
+    pub fn set_specularity_factor(
+        &mut self, v: f32,
+    ) -> PcMaterialResult<SetOutcome> {
+        validate_number("specularityFactor", v)?;
+        let dirty = (self.specularity_factor > 0.0) != (v > 0.0);
+        let changed = self.specularity_factor != v;
+        self.specularity_factor = v;
+        Ok(self.apply(changed, dirty))
+    }
+    pub fn set_refraction(
+        &mut self, v: f32,
+    ) -> PcMaterialResult<SetOutcome> {
+        validate_number("refraction", v)?;
+        let dirty = (self.refraction != 0.0) != (v != 0.0);
+        let changed = self.refraction != v;
+        self.refraction = v;
+        Ok(self.apply(changed, dirty))
+    }
+    pub fn set_dispersion(
+        &mut self, v: f32,
+    ) -> PcMaterialResult<SetOutcome> {
+        validate_number("dispersion", v)?;
+        let dirty = (self.dispersion > 0.0) != (v > 0.0);
+        let changed = self.dispersion != v;
+        self.dispersion = v;
+        Ok(self.apply(changed, dirty))
+    }
+
+    // ---- _defineFlag booleans: any change dirties ----
+    fn set_flag(
+        &mut self, slot: usize, value: bool,
+    ) -> SetOutcome {
+        let old = match slot {
+            0 => self.use_metalness,
+            1 => self.use_metalness_specular_color,
+            2 => self.gloss_invert,
+            3 => self.enable_ggx_specular,
+            4 => self.clear_coat_gloss_invert,
+            5 => self.opacity_fades_specular,
+            6 => self.use_lighting,
+            7 => self.use_skybox,
+            8 => self.use_fog,
+            9 => self.use_tonemap,
+            10 => self.diffuse_vertex_color,
+            11 => self.use_sheen,
+            12 => self.use_iridescence,
+            13 => self.use_dynamic_refraction,
+            14 => self.shadow_catcher,
+            _ => self.alpha_to_coverage,
+        };
+        match slot {
+            0 => self.use_metalness = value,
+            1 => self.use_metalness_specular_color = value,
+            2 => self.gloss_invert = value,
+            3 => self.enable_ggx_specular = value,
+            4 => self.clear_coat_gloss_invert = value,
+            5 => self.opacity_fades_specular = value,
+            6 => self.use_lighting = value,
+            7 => self.use_skybox = value,
+            8 => self.use_fog = value,
+            9 => self.use_tonemap = value,
+            10 => self.diffuse_vertex_color = value,
+            11 => self.use_sheen = value,
+            12 => self.use_iridescence = value,
+            13 => self.use_dynamic_refraction = value,
+            14 => self.shadow_catcher = value,
+            _ => self.alpha_to_coverage = value,
+        }
+        self.apply(old != value, true)
+    }
+    pub fn set_use_metalness(&mut self, v: bool) -> SetOutcome { self.set_flag(0, v) }
+    pub fn set_use_metalness_specular_color(&mut self, v: bool) -> SetOutcome { self.set_flag(1, v) }
+    pub fn set_gloss_invert(&mut self, v: bool) -> SetOutcome { self.set_flag(2, v) }
+    pub fn set_enable_ggx_specular(&mut self, v: bool) -> SetOutcome { self.set_flag(3, v) }
+    pub fn set_clear_coat_gloss_invert(&mut self, v: bool) -> SetOutcome { self.set_flag(4, v) }
+    pub fn set_opacity_fades_specular(&mut self, v: bool) -> SetOutcome { self.set_flag(5, v) }
+    pub fn set_use_lighting(&mut self, v: bool) -> SetOutcome { self.set_flag(6, v) }
+    pub fn set_use_skybox(&mut self, v: bool) -> SetOutcome { self.set_flag(7, v) }
+    pub fn set_use_fog(&mut self, v: bool) -> SetOutcome { self.set_flag(8, v) }
+    pub fn set_use_tonemap(&mut self, v: bool) -> SetOutcome { self.set_flag(9, v) }
+    pub fn set_diffuse_vertex_color(&mut self, v: bool) -> SetOutcome { self.set_flag(10, v) }
+    pub fn set_use_sheen(&mut self, v: bool) -> SetOutcome { self.set_flag(11, v) }
+    pub fn set_use_iridescence(&mut self, v: bool) -> SetOutcome { self.set_flag(12, v) }
+    pub fn set_use_dynamic_refraction(&mut self, v: bool) -> SetOutcome { self.set_flag(13, v) }
+    pub fn set_shadow_catcher(&mut self, v: bool) -> SetOutcome { self.set_flag(14, v) }
+    pub fn set_alpha_to_coverage(&mut self, v: bool) -> SetOutcome { self.set_flag(15, v) }
+
+    // ---- render state: validated, never shader-dirty
+    // (blend dual-source variant clear upstream is a
+    // variant-cache effect, registered in docs, not here)
+    pub fn set_blend_type(
+        &mut self, v: i32,
+    ) -> PcMaterialResult<SetOutcome> {
+        validate_enum("blendType", v)?;
+        let changed = self.blend_type != v;
+        self.blend_type = v;
+        Ok(self.apply(changed, false))
+    }
+    pub fn set_cull(
+        &mut self, v: i32,
+    ) -> PcMaterialResult<SetOutcome> {
+        validate_enum("cull", v)?;
+        let changed = self.cull != v;
+        self.cull = v;
+        Ok(self.apply(changed, false))
+    }
+    pub fn set_depth_func(
+        &mut self, v: i32,
+    ) -> PcMaterialResult<SetOutcome> {
+        validate_enum("depthFunc", v)?;
+        let changed = self.depth_func != v;
+        self.depth_func = v;
+        Ok(self.apply(changed, false))
+    }
+    pub fn set_occlude_specular(
+        &mut self, v: i32,
+    ) -> PcMaterialResult<SetOutcome> {
+        validate_enum("occludeSpecular", v)?;
+        // _defineFlag upstream: change dirties
+        let changed = self.occlude_specular != v;
+        self.occlude_specular = v;
+        Ok(self.apply(changed, true))
+    }
+    pub fn set_depth_write(&mut self, v: bool) -> SetOutcome {
+        let changed = self.depth_write != v;
+        self.depth_write = v;
+        self.apply(changed, false)
+    }
+    pub fn set_depth_test(&mut self, v: bool) -> SetOutcome {
+        let changed = self.depth_test != v;
+        self.depth_test = v;
+        self.apply(changed, false)
+    }
+    pub fn set_cube_map_projection(
+        &mut self, v: i32,
+    ) -> PcMaterialResult<SetOutcome> {
+        if v != CUBEPROJ_NONE && v != CUBEPROJ_BOX {
+            return Err(PcMaterialError::named(
+                "cubeMapProjection outside CUBEPROJ set",
+                "cubeMapProjection",
+            ));
+        }
+        // _defineFlag upstream: change dirties
+        let changed = self.cube_map_projection != v;
+        self.cube_map_projection = v;
+        Ok(self.apply(changed, true))
+    }
+    /// Box values are uniforms (envBoxMin/Max): change
+    /// never dirties; equal box is not even a change.
+    pub fn set_cube_map_projection_box(
+        &mut self, v: Option<EnvBox>,
+    ) -> PcMaterialResult<SetOutcome> {
+        if let Some(b) = v {
+            let mut i = 0usize;
+            while i < 3 {
+                validate_number("cubeMapProjectionBox", b.center[i])?;
+                validate_number(
+                    "cubeMapProjectionBox", b.half_extents[i],
+                )?;
+                if b.half_extents[i] < 0.0 {
+                    return Err(PcMaterialError::new(
+                        "cubeMapProjectionBox half extents must be >= 0",
+                    ));
+                }
+                i += 1;
+            }
+        }
+        let changed = self.cube_map_projection_box != v;
+        self.cube_map_projection_box = v;
+        Ok(self.apply(changed, false))
+    }
+
+    // ---- env textures + map presence ----
+    fn set_env_tex(
+        &mut self, slot: usize, v: EnvTex,
+    ) -> SetOutcome {
+        let old = match slot {
+            0 => self.env_atlas,
+            1 => self.cube_map,
+            2 => self.sphere_map,
+            _ => self.planar_reflection_map,
+        };
+        let dirty = env_texture_dirties_shader(
+            old.present, v.present, old.encoding, v.encoding,
+        );
+        match slot {
+            0 => self.env_atlas = v,
+            1 => self.cube_map = v,
+            2 => self.sphere_map = v,
+            _ => self.planar_reflection_map = v,
+        }
+        self.apply(old != v, dirty)
+    }
+    pub fn set_env_atlas(&mut self, v: EnvTex) -> SetOutcome {
+        self.set_env_tex(0, v)
+    }
+    pub fn set_cube_map(&mut self, v: EnvTex) -> SetOutcome {
+        self.set_env_tex(1, v)
+    }
+    pub fn set_sphere_map(&mut self, v: EnvTex) -> SetOutcome {
+        self.set_env_tex(2, v)
+    }
+    pub fn set_planar_reflection_map(
+        &mut self, v: EnvTex,
+    ) -> SetOutcome {
+        self.set_env_tex(3, v)
+    }
+    fn set_map(&mut self, slot: usize, v: bool) -> SetOutcome {
+        let old = match slot {
+            0 => self.diffuse_map,
+            1 => self.specular_map,
+            2 => self.metalness_map,
+            3 => self.gloss_map,
+            4 => self.emissive_map,
+            5 => self.opacity_map,
+            6 => self.clear_coat_map,
+            7 => self.clear_coat_gloss_map,
+            8 => self.clear_coat_normal_map,
+            9 => self.specularity_factor_map,
+            10 => self.anisotropy_map,
+            _ => self.refraction_map,
+        };
+        match slot {
+            0 => self.diffuse_map = v,
+            1 => self.specular_map = v,
+            2 => self.metalness_map = v,
+            3 => self.gloss_map = v,
+            4 => self.emissive_map = v,
+            5 => self.opacity_map = v,
+            6 => self.clear_coat_map = v,
+            7 => self.clear_coat_gloss_map = v,
+            8 => self.clear_coat_normal_map = v,
+            9 => self.specularity_factor_map = v,
+            10 => self.anisotropy_map = v,
+            _ => self.refraction_map = v,
+        }
+        // presence flip selects different shader code
+        self.apply(old != v, true)
+    }
+    pub fn set_diffuse_map(&mut self, v: bool) -> SetOutcome { self.set_map(0, v) }
+    pub fn set_specular_map(&mut self, v: bool) -> SetOutcome { self.set_map(1, v) }
+    pub fn set_metalness_map(&mut self, v: bool) -> SetOutcome { self.set_map(2, v) }
+    pub fn set_gloss_map(&mut self, v: bool) -> SetOutcome { self.set_map(3, v) }
+    pub fn set_emissive_map(&mut self, v: bool) -> SetOutcome { self.set_map(4, v) }
+    pub fn set_opacity_map(&mut self, v: bool) -> SetOutcome { self.set_map(5, v) }
+    pub fn set_clear_coat_map(&mut self, v: bool) -> SetOutcome { self.set_map(6, v) }
+    pub fn set_clear_coat_gloss_map(&mut self, v: bool) -> SetOutcome { self.set_map(7, v) }
+    pub fn set_clear_coat_normal_map(&mut self, v: bool) -> SetOutcome { self.set_map(8, v) }
+    pub fn set_specularity_factor_map(&mut self, v: bool) -> SetOutcome { self.set_map(9, v) }
+    pub fn set_anisotropy_map(&mut self, v: bool) -> SetOutcome { self.set_map(10, v) }
+    pub fn set_refraction_map(&mut self, v: bool) -> SetOutcome { self.set_map(11, v) }
+
+    // ---- derivation inputs for options.rt / env.rt ----
+    pub fn to_material_state(&self) -> MaterialState {
+        MaterialState {
+            use_metalness: self.use_metalness,
+            use_metalness_specular_color:
+                self.use_metalness_specular_color,
+            specular_map: self.specular_map,
+            sphere_map: self.sphere_map.present,
+            cube_map: self.cube_map.present,
+            planar_reflection_map: self.planar_reflection_map.present,
+            specular: self.specular,
+            specularity_factor: self.specularity_factor,
+            specularity_factor_map: self.specularity_factor_map,
+            enable_ggx_specular: self.enable_ggx_specular,
+            clear_coat: self.clear_coat,
+            clear_coat_normal_map: self.clear_coat_normal_map,
+            clear_coat_gloss_invert: self.clear_coat_gloss_invert,
+            use_sheen: self.use_sheen,
+            use_iridescence: self.use_iridescence,
+            iridescence: self.iridescence,
+            refraction: self.refraction,
+            refraction_map: self.refraction_map,
+            use_dynamic_refraction: self.use_dynamic_refraction,
+            diffuse_transmission: self.diffuse_transmission,
+            dispersion: self.dispersion,
+            anisotropy_intensity: self.anisotropy_intensity,
+            anisotropy_map: self.anisotropy_map,
+            alpha_test: self.alpha_test,
+            blend_type: self.blend_type,
+            alpha_to_coverage: self.alpha_to_coverage,
+            opacity_dither_none: true,
+            shadow_catcher: self.shadow_catcher,
+        }
+    }
+    pub fn to_material_env(&self) -> MaterialEnv {
+        MaterialEnv {
+            use_skybox: self.use_skybox,
+            env_atlas: self.env_atlas.present,
+            cube_map: self.cube_map.present,
+            sphere_map: self.sphere_map.present,
+            planar_reflection_map: self.planar_reflection_map.present,
+            ambient_sh: false,
+        }
+    }
+
+    // ---- registry-checked string-key writes (G2: demo
+    // override keys go through params.rt, so a typo or a
+    // removed/scene-level name fails loudly instead of
+    // drifting; a registered parameter with no typed slot
+    // yet also fails loudly, never silently dropped) ----
+    fn no_slot(name: &str) -> PcMaterialError {
+        PcMaterialError::named(
+            "registered parameter has no typed value slot yet",
+            name,
+        )
+    }
+    fn kind_check(
+        name: &str, want: ParamKind,
+    ) -> PcMaterialResult<()> {
+        let desc = param_by_name(name)?.desc();
+        // enum-typed params are written via set_enum_by_name;
+        // cubeMapProjection is registered Number upstream
+        if desc.kind != want {
+            return Err(PcMaterialError::named(
+                "parameter kind mismatch for typed setter", name,
+            ));
+        }
+        Ok(())
+    }
+    pub fn set_number_by_name(
+        &mut self, name: &str, v: f32,
+    ) -> PcMaterialResult<SetOutcome> {
+        Self::kind_check(name, ParamKind::Number)?;
+        match name {
+            "gloss" => self.set_gloss(v),
+            "shininess" => self.set_shininess(v),
+            "metalness" => self.set_metalness(v),
+            "clearCoat" => self.set_clear_coat(v),
+            "clearCoatGloss" => self.set_clear_coat_gloss(v),
+            "emissiveIntensity" => self.set_emissive_intensity(v),
+            "opacity" => self.set_opacity(v),
+            "reflectivity" => self.set_reflectivity(v),
+            "alphaTest" => self.set_alpha_test(v),
+            "iridescence" => self.set_iridescence(v),
+            "diffuseTransmission" => self.set_diffuse_transmission(v),
+            "anisotropyIntensity" => {
+                self.set_anisotropy_intensity(v)
+            }
+            "specularityFactor" => self.set_specularity_factor(v),
+            "refraction" => self.set_refraction(v),
+            "dispersion" => self.set_dispersion(v),
+            "cubeMapProjection" => {
+                if v != v || v.fract() != 0.0 {
+                    return Err(PcMaterialError::named(
+                        "cubeMapProjection must be an integer enum",
+                        name,
+                    ));
+                }
+                self.set_cube_map_projection(v as i32)
+            }
+            _ => Err(Self::no_slot(name)),
+        }
+    }
+    pub fn set_bool_by_name(
+        &mut self, name: &str, v: bool,
+    ) -> PcMaterialResult<SetOutcome> {
+        Self::kind_check(name, ParamKind::Boolean)?;
+        Ok(match name {
+            "useMetalness" => self.set_use_metalness(v),
+            "useMetalnessSpecularColor" => {
+                self.set_use_metalness_specular_color(v)
+            }
+            "glossInvert" => self.set_gloss_invert(v),
+            "enableGGXSpecular" => self.set_enable_ggx_specular(v),
+            "clearCoatGlossInvert" => {
+                self.set_clear_coat_gloss_invert(v)
+            }
+            "opacityFadesSpecular" => {
+                self.set_opacity_fades_specular(v)
+            }
+            "useLighting" => self.set_use_lighting(v),
+            "useSkybox" => self.set_use_skybox(v),
+            "useFog" => self.set_use_fog(v),
+            "useTonemap" => self.set_use_tonemap(v),
+            "diffuseVertexColor" => self.set_diffuse_vertex_color(v),
+            "useSheen" => self.set_use_sheen(v),
+            "useIridescence" => self.set_use_iridescence(v),
+            "useDynamicRefraction" => {
+                self.set_use_dynamic_refraction(v)
+            }
+            "shadowCatcher" => self.set_shadow_catcher(v),
+            "alphaToCoverage" => self.set_alpha_to_coverage(v),
+            "depthWrite" => self.set_depth_write(v),
+            "depthTest" => self.set_depth_test(v),
+            _ => return Err(Self::no_slot(name)),
+        })
+    }
+    pub fn set_rgb_by_name(
+        &mut self, name: &str, v: [f32; 3],
+    ) -> PcMaterialResult<SetOutcome> {
+        Self::kind_check(name, ParamKind::Rgb)?;
+        match name {
+            "diffuse" => self.set_diffuse(v),
+            "ambient" => self.set_ambient(v),
+            "specular" => self.set_specular(v),
+            "emissive" => self.set_emissive(v),
+            _ => Err(Self::no_slot(name)),
+        }
+    }
+    pub fn set_enum_by_name(
+        &mut self, name: &str, v: i32,
+    ) -> PcMaterialResult<SetOutcome> {
+        Self::kind_check(name, ParamKind::Enum)?;
+        match name {
+            "blendType" => self.set_blend_type(v),
+            "cull" => self.set_cull(v),
+            "depthFunc" => self.set_depth_func(v),
+            "occludeSpecular" => self.set_occlude_specular(v),
+            _ => Err(Self::no_slot(name)),
+        }
+    }
+}
+
+fn expect(cond: bool, what: &str) -> PcMaterialResult<()> {
+    if cond {
+        Ok(())
+    } else {
+        Err(PcMaterialError::named("selftest: values", what))
+    }
+}
+
+pub fn selftest() -> PcMaterialResult<usize> {
+    let mut passed = 0usize;
+    // defaults + fresh-material dirty, update consumes
+    let mut m = StandardMaterialValues::defaults();
+    expect(m.diffuse() == [1.0, 1.0, 1.0] && m.gloss() == 0.25
+        && m.metalness() == 1.0 && !m.use_metalness()
+        && m.clear_coat() == 0.0 && m.clear_coat_gloss() == 1.0
+        && m.emissive_intensity() == 1.0 && m.opacity() == 1.0
+        && m.blend_type() == BLEND_NONE && m.cull() == CULLFACE_BACK
+        && m.depth_write() && m.use_skybox() && m.use_lighting()
+        && m.reflectivity() == 1.0 && m.env_intensity() == 1.0
+        && m.cube_map_projection() == CUBEPROJ_NONE
+        && m.cube_map_projection_box().is_none()
+        && m.roughness() == 0.75, "defaults")?;
+    expect(m.dirty_shader() && m.update() && !m.dirty_shader()
+        && !m.update(), "fresh dirty / update consumes")?;
+    passed += 1;
+    // unclamped storage (upstream): out-of-doc-range values
+    // are kept, uniform-only setters never dirty
+    let o = m.set_gloss(1.5)?;
+    expect(o.changed && !o.dirty_shader && m.gloss() == 1.5
+        && m.roughness() == -0.5, "gloss unclamped")?;
+    m.set_gloss_invert(true);
+    expect(m.roughness() == 1.5, "glossInvert roughness")?;
+    m.set_gloss_invert(false);
+    expect(m.set_emissive_intensity(12.0)?.changed
+        && m.emissive_intensity() == 12.0, "emissiveIntensity 12")?;
+    expect(m.set_opacity(0.35)?.changed
+        && !m.set_opacity(0.35)?.changed, "opacity + same-value")?;
+    expect(m.set_metalness(-0.25)?.changed
+        && m.metalness() == -0.25, "metalness unclamped")?;
+    expect(m.set_diffuse([2.0, -1.0, 0.5])?.changed
+        && m.diffuse() == [2.0, -1.0, 0.5], "diffuse unclamped")?;
+    passed += 1;
+    // negative probes: non-finite + enum sets + box
+    expect(m.set_gloss(f32::NAN).is_err()
+        && m.set_clear_coat(f32::INFINITY).is_err()
+        && m.set_diffuse([0.0, f32::NAN, 0.0]).is_err()
+        && m.gloss() == 1.5, "non-finite refused, value kept")?;
+    expect(m.set_blend_type(11).is_err()
+        && m.set_cull(4).is_err()
+        && m.set_depth_func(8).is_err()
+        && m.set_cube_map_projection(2).is_err(),
+        "enum sets refused")?;
+    let bad_box = EnvBox {
+        center: [0.0, 2.5, 0.0],
+        half_extents: [9.0, -2.5, 11.0],
+    };
+    expect(m.set_cube_map_projection_box(Some(bad_box)).is_err(),
+        "negative half extents refused")?;
+    passed += 1;
+    // dirty transitions: clearCoat crossing vs in-range,
+    // flag flip, specular blackness, alphaTest asymmetry
+    let mut m = StandardMaterialValues::defaults();
+    m.update();
+    let o = m.set_clear_coat(0.6)?;
+    expect(o.dirty_shader && m.dirty_shader(), "clearCoat 0->0.6")?;
+    m.update();
+    expect(!m.set_clear_coat(0.8)?.dirty_shader
+        && !m.dirty_shader(), "clearCoat in-range uniform")?;
+    expect(m.set_clear_coat(-0.5)?.dirty_shader,
+        "clearCoat positivity flip")?;
+    m.update();
+    expect(m.set_use_metalness(true).dirty_shader
+        && !m.set_use_metalness(true).changed, "flag dirty/same")?;
+    m.update();
+    expect(!m.set_specular([0.0, 0.0, 0.0])?.changed
+        && m.set_specular([0.1, 0.0, 0.0])?.dirty_shader,
+        "specular black flip")?;
+    m.update();
+    expect(!m.set_specular([0.2, 0.0, 0.0])?.dirty_shader
+        && m.set_specular([0.0, 0.0, 0.0])?.dirty_shader,
+        "specular non-black uniform, back-to-black dirty")?;
+    m.update();
+    expect(m.set_alpha_test(0.5)?.dirty_shader, "alphaTest on")?;
+    m.update();
+    expect(!m.set_alpha_test(0.8)?.dirty_shader, "alphaTest range")?;
+    expect(m.set_alpha_test(-0.5)?.dirty_shader
+        && !m.set_alpha_test(-0.2)?.dirty_shader,
+        "alphaTest negative asymmetry")?;
+    passed += 1;
+    // env/map presence dirty; same-encoding swap uniform;
+    // box uniform; projection flag dirty
+    let mut m = StandardMaterialValues::defaults();
+    m.update();
+    let atlas = EnvTex { present: true, encoding: 1 };
+    expect(m.set_env_atlas(atlas).dirty_shader, "envAtlas on")?;
+    m.update();
+    expect(!m.set_env_atlas(EnvTex { present: true, encoding: 1 })
+        .changed, "envAtlas same")?;
+    expect(m.set_env_atlas(EnvTex { present: true, encoding: 2 })
+        .dirty_shader, "envAtlas encoding flip")?;
+    m.update();
+    expect(m.set_diffuse_map(true).dirty_shader
+        && !m.set_diffuse_map(true).changed, "map presence")?;
+    m.update();
+    let room = EnvBox {
+        center: [0.0, 2.5, 0.0],
+        half_extents: [9.0, 2.5, 11.0],
+    };
+    expect(m.set_cube_map_projection_box(Some(room))?.changed
+        && !m.dirty_shader(), "box uniform-only")?;
+    expect(m.set_cube_map_projection(CUBEPROJ_BOX)?.dirty_shader
+        && m.cube_map_projection_box() == Some(room),
+        "projection flag dirty, box kept")?;
+    passed += 1;
+    // registry-checked string keys (G2): demo keys land,
+    // typo / scene-level / removed / kind mismatch /
+    // registered-but-unslotted all refuse loudly
+    let mut m = StandardMaterialValues::defaults();
+    m.set_number_by_name("clearCoat", 0.6)?;
+    m.set_number_by_name("opacity", 0.35)?;
+    m.set_rgb_by_name("emissive", [1.0, 0.95, 0.9])?;
+    m.set_bool_by_name("depthWrite", false)?;
+    m.set_enum_by_name("blendType", 2)?;
+    expect(m.clear_coat() == 0.6 && m.opacity() == 0.35
+        && !m.depth_write() && m.blend_type() == 2,
+        "by-name demo keys")?;
+    expect(m.set_number_by_name("clearcoat", 0.5).is_err()
+        && m.set_number_by_name("skyboxIntensity", 2.6).is_err()
+        && m.set_number_by_name("gloss", f32::NAN).is_err()
+        && m.set_bool_by_name("gloss", true).is_err()
+        && m.set_number_by_name("aoIntensity", 1.0).is_err()
+        && m.set_rgb_by_name("attenuation", [1.0, 1.0, 1.0])
+            .is_err(),
+        "by-name negative probes")?;
+    passed += 1;
+    // derivation inputs agree with stored values
+    let mut m = StandardMaterialValues::defaults();
+    m.set_use_metalness(true);
+    m.set_clear_coat(0.6)?;
+    m.set_env_atlas(EnvTex { present: true, encoding: 0 });
+    let s = m.to_material_state();
+    let e = m.to_material_env();
+    expect(s.use_metalness && s.clear_coat == 0.6
+        && e.env_atlas && e.use_skybox, "state/env projection")?;
+    expect(m.set_shininess(75.0)?.changed && m.gloss() == 0.75
+        && m.shininess() == 75.0, "shininess alias")?;
+    passed += 1;
+    Ok(passed)
+}

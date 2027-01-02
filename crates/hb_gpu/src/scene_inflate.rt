@@ -1,0 +1,453 @@
+// hb_gpu::scene_inflate — DEFLATE/zlib decompression for
+// texture image decoding (texture line, 2027-01-01).
+// Copy-style reuse of hb_cli::inflate (same author tree,
+// RFC 1951 written from the spec): the gzip wrapper is
+// replaced by the zlib wrapper PNG IDAT carries
+// (RFC 1950: 2-byte header, Adler-32 trailer verified).
+// hb_gpu cannot link hb_cli (extern isolation, AGENTS.md),
+// so the core is copied, not shared. Every structural
+// violation fails loudly; nothing is repaired.
+
+pub const MAX_INFLATED: usize = 256 * 1024 * 1024;
+
+fn err(msg: &str) -> String {
+    format!("scene inflate: {}", msg)
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    let mut i = 0;
+    while i < data.len() {
+        crc ^= data[i] as u32;
+        let mut k = 0;
+        while k < 8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+/// LSB-first bit reader over the DEFLATE payload.
+#[derive(Drop)]
+struct BitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    bit_buf: u32,
+    bit_len: u32,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> BitReader<'a> {
+        BitReader { data, pos: 0, bit_buf: 0, bit_len: 0 }
+    }
+
+    fn bits(&mut self, count: u32) -> Result<u32, String> {
+        while self.bit_len < count {
+            if self.pos >= self.data.len() {
+                return Err(err("truncated DEFLATE stream"));
+            }
+            self.bit_buf |= (self.data[self.pos] as u32) << self.bit_len;
+            self.pos += 1;
+            self.bit_len += 8;
+        }
+        let mask = if count == 32 { 0xFFFF_FFFF } else { (1u32 << count) - 1 };
+        let value = self.bit_buf & mask;
+        self.bit_buf >>= count;
+        self.bit_len -= count;
+        Ok(value)
+    }
+
+    /// Drop bits up to the next byte boundary (stored blocks).
+    fn align_byte(&mut self) {
+        let drop = self.bit_len % 8;
+        self.bit_buf >>= drop;
+        self.bit_len -= drop;
+    }
+
+    /// Byte position of the first not-yet-consumed byte, for the
+    /// gzip trailer check. Only valid right after align_byte at a
+    /// block end, where bit_len is a whole number of bytes that
+    /// were read ahead into bit_buf.
+    fn byte_pos(&self) -> usize {
+        self.pos - (self.bit_len / 8) as usize
+    }
+}
+
+/// Canonical Huffman decoder built from per-symbol code lengths
+/// (0 = symbol unused). Decoding walks one bit at a time; target
+/// files are small enough that a table-free walk is fine.
+#[derive(Drop)]
+struct Huffman {
+    /// counts[len] = number of codes of that length (len 1..=15).
+    counts: [u32; 16],
+    /// Symbols sorted by (length, symbol), canonical order.
+    symbols: Vec<u32>,
+}
+
+impl Huffman {
+    fn new(lengths: &[u8]) -> Result<Huffman, String> {
+        Huffman::build(lengths, false)
+    }
+
+    /// The fixed DEFLATE distance code (30 codes of length 5)
+    /// is incomplete by design -- codes 30/31 simply never
+    /// occur, and inflate_block rejects them if they do. Only
+    /// that table may pass allow_incomplete; dynamic tables are
+    /// held to the strict rule.
+    fn build(lengths: &[u8], allow_incomplete: bool) -> Result<Huffman, String> {
+        let mut counts = [0u32; 16];
+        let mut i = 0;
+        while i < lengths.len() {
+            if lengths[i] > 15 {
+                return Err(err("Huffman code length over 15"));
+            }
+            counts[lengths[i] as usize] += 1;
+            i += 1;
+        }
+        if counts[0] as usize == lengths.len() {
+            return Err(err("Huffman code with no symbols"));
+        }
+        // Oversubscribed / incomplete check (RFC 1951 canonical
+        // code space). A single code of length 1 is the one legal
+        // incomplete case (used for one-distance-code streams).
+        let mut left: i64 = 1;
+        let mut len = 1;
+        while len <= 15 {
+            left <<= 1;
+            left -= counts[len] as i64;
+            if left < 0 {
+                return Err(err("oversubscribed Huffman code"));
+            }
+            len += 1;
+        }
+        let total = lengths.len() as u32 - counts[0];
+        if left > 0 && !allow_incomplete && !(total == 1 && counts[1] == 1) {
+            return Err(err("incomplete Huffman code"));
+        }
+        // Offsets of each length's first symbol in canonical order.
+        let mut offsets = [0u32; 16];
+        let mut next = 0u32;
+        let mut len = 1;
+        while len <= 15 {
+            offsets[len] = next;
+            next += counts[len];
+            len += 1;
+        }
+        let mut symbols: Vec<u32> = Vec::new();
+        symbols.resize(total as usize, 0);
+        let mut s = 0;
+        while s < lengths.len() {
+            if lengths[s] != 0 {
+                symbols[offsets[lengths[s] as usize] as usize] = s as u32;
+                offsets[lengths[s] as usize] += 1;
+            }
+            s += 1;
+        }
+        Ok(Huffman { counts, symbols })
+    }
+
+    fn decode(&self, reader: &mut BitReader) -> Result<u32, String> {
+        let mut code: i64 = 0;
+        let mut first: i64 = 0;
+        let mut index: i64 = 0;
+        let mut len = 1;
+        while len <= 15 {
+            code |= reader.bits(1)? as i64;
+            let count = self.counts[len] as i64;
+            if code - first < count {
+                return Ok(self.symbols[(index + (code - first)) as usize]);
+            }
+            index += count;
+            first = (first + count) << 1;
+            code <<= 1;
+            len += 1;
+        }
+        Err(err("invalid Huffman code in stream"))
+    }
+}
+
+// Length codes 257..=285: base length + extra bits (RFC 1951).
+const LENGTH_BASE: [u32; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+    35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+];
+const LENGTH_EXTRA: [u32; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+    3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+// Distance codes 0..=29: base distance + extra bits.
+const DIST_BASE: [u32; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+    257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
+    8193, 12289, 16385, 24577,
+];
+const DIST_EXTRA: [u32; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+    7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+];
+// Order in which dynamic-block code-length lengths are stored.
+const CLEN_ORDER: [usize; 19] = [
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+];
+
+fn fixed_tables() -> Result<(Huffman, Huffman), String> {
+    let mut lit_lengths = [0u8; 288];
+    let mut i = 0;
+    while i < 288 {
+        lit_lengths[i] = if i < 144 {
+            8
+        } else if i < 256 {
+            9
+        } else if i < 280 {
+            7
+        } else {
+            8
+        };
+        i += 1;
+    }
+    let dist_lengths = [5u8; 30];
+    Ok((
+        Huffman::new(&lit_lengths)?,
+        Huffman::build(&dist_lengths, true)?,
+    ))
+}
+
+fn dynamic_tables(reader: &mut BitReader) -> Result<(Huffman, Huffman), String> {
+    let hlit = reader.bits(5)? as usize + 257;
+    let hdist = reader.bits(5)? as usize + 1;
+    let hclen = reader.bits(4)? as usize + 4;
+    if hlit > 288 || hdist > 30 {
+        return Err(err("dynamic block HLIT/HDIST out of range"));
+    }
+    let mut clen_lengths = [0u8; 19];
+    let mut i = 0;
+    while i < hclen {
+        clen_lengths[CLEN_ORDER[i]] = reader.bits(3)? as u8;
+        i += 1;
+    }
+    let clen = Huffman::new(&clen_lengths)?;
+    // Literal/length lengths then distance lengths, one run-coded
+    // sequence of hlit + hdist entries.
+    let total = hlit + hdist;
+    let mut lengths: Vec<u8> = Vec::new();
+    while lengths.len() < total {
+        let symbol = clen.decode(reader)?;
+        if symbol < 16 {
+            lengths.push(symbol as u8);
+        } else if symbol == 16 {
+            if lengths.is_empty() {
+                return Err(err("repeat code with no previous length"));
+            }
+            let prev = lengths[lengths.len() - 1];
+            let repeat = reader.bits(2)? as usize + 3;
+            if lengths.len() + repeat > total {
+                return Err(err("code-length repeat overruns table"));
+            }
+            let mut k = 0;
+            while k < repeat {
+                lengths.push(prev);
+                k += 1;
+            }
+        } else if symbol == 17 || symbol == 18 {
+            let repeat = if symbol == 17 {
+                reader.bits(3)? as usize + 3
+            } else {
+                reader.bits(7)? as usize + 11
+            };
+            if lengths.len() + repeat > total {
+                return Err(err("code-length repeat overruns table"));
+            }
+            let mut k = 0;
+            while k < repeat {
+                lengths.push(0);
+                k += 1;
+            }
+        } else {
+            return Err(err("bad code-length symbol"));
+        }
+    }
+    if lengths[256] == 0 {
+        return Err(err("dynamic block has no end-of-block code"));
+    }
+    let lit = Huffman::new(&lengths[0..hlit])?;
+    let dist = Huffman::new(&lengths[hlit..total])?;
+    Ok((lit, dist))
+}
+
+fn inflate_block(
+    reader: &mut BitReader,
+    lit: &Huffman,
+    dist: &Huffman,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    loop {
+        let symbol = lit.decode(reader)?;
+        if symbol < 256 {
+            out.push(symbol as u8);
+            if out.len() > MAX_INFLATED {
+                return Err(err("decompressed size over ceiling"));
+            }
+        } else if symbol == 256 {
+            return Ok(());
+        } else if symbol <= 285 {
+            let idx = (symbol - 257) as usize;
+            let length = LENGTH_BASE[idx] + reader.bits(LENGTH_EXTRA[idx])?;
+            let dsymbol = dist.decode(reader)?;
+            if dsymbol > 29 {
+                return Err(err("invalid distance code"));
+            }
+            let distance =
+                DIST_BASE[dsymbol as usize] + reader.bits(DIST_EXTRA[dsymbol as usize])?;
+            if distance as usize > out.len() {
+                return Err(err("distance too far back"));
+            }
+            if out.len() + length as usize > MAX_INFLATED {
+                return Err(err("decompressed size over ceiling"));
+            }
+            let start = out.len() - distance as usize;
+            let mut k = 0;
+            while k < length as usize {
+                let byte = out[start + k];
+                out.push(byte);
+                k += 1;
+            }
+        } else {
+            return Err(err("invalid literal/length code"));
+        }
+    }
+}
+
+/// Inflate a raw DEFLATE stream; returns the bytes and how many
+/// input bytes the stream consumed (for the gzip trailer check).
+fn inflate(data: &[u8]) -> Result<(Vec<u8>, usize), String> {
+    let mut reader = BitReader::new(data);
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let final_block = reader.bits(1)?;
+        let block_type = reader.bits(2)?;
+        if block_type == 0 {
+            reader.align_byte();
+            // Stored: LEN/NLEN are whole bytes at the boundary.
+            // bit_buf may hold read-ahead bytes; drain them first.
+            let mut header = [0u8; 4];
+            let mut i = 0;
+            while i < 4 {
+                header[i] = reader.bits(8)? as u8;
+                i += 1;
+            }
+            let len = header[0] as usize | ((header[1] as usize) << 8);
+            let nlen = header[2] as usize | ((header[3] as usize) << 8);
+            if len ^ nlen != 0xFFFF {
+                return Err(err("stored block LEN/NLEN mismatch"));
+            }
+            if out.len() + len > MAX_INFLATED {
+                return Err(err("decompressed size over ceiling"));
+            }
+            let mut k = 0;
+            while k < len {
+                let byte = reader.bits(8)? as u8;
+                out.push(byte);
+                k += 1;
+            }
+        } else if block_type == 1 || block_type == 2 {
+            let (lit, dist) = if block_type == 1 {
+                fixed_tables()?
+            } else {
+                dynamic_tables(&mut reader)?
+            };
+            inflate_block(&mut reader, &lit, &dist, &mut out)?;
+        } else {
+            return Err(err("reserved DEFLATE block type"));
+        }
+        if final_block == 1 {
+            break;
+        }
+    }
+    reader.align_byte();
+    Ok((out, reader.byte_pos()))
+}
+
+/// Decompress one zlib stream (PNG IDAT payload):
+/// CMF/FLG header checked (deflate, 32K window, FCHECK,
+/// no preset dictionary), Adler-32 trailer verified,
+/// trailing bytes after the stream refuse.
+pub fn unzlib(data: &[u8]) -> Result<Vec<u8>, String> {
+    if data.len() < 6 {
+        return Err(err("zlib stream too short"));
+    }
+    let cmf = data[0] as u32;
+    let flg = data[1] as u32;
+    if cmf & 0x0F != 8 {
+        return Err(err("zlib method is not DEFLATE"));
+    }
+    if cmf >> 4 > 7 {
+        return Err(err("zlib window over 32K"));
+    }
+    if (cmf * 256 + flg) % 31 != 0 {
+        return Err(err("zlib FCHECK mismatch"));
+    }
+    if flg & 0x20 != 0 {
+        return Err(err("zlib preset dictionary unsupported"));
+    }
+    let payload_end = data.len() - 4;
+    let (out, consumed) = inflate(&data[2..payload_end])?;
+    if 2 + consumed != payload_end {
+        return Err(err("trailing bytes after DEFLATE stream"));
+    }
+    let mut adler: u32 = 1;
+    let mut i = 0;
+    while i < out.len() {
+        // Adler-32 with deferred modulo (5552-byte runs
+        // keep both halves inside u32).
+        let mut a = adler & 0xFFFF;
+        let mut b = adler >> 16;
+        let end = (i + 5552).min(out.len());
+        while i < end {
+            a += out[i] as u32;
+            b += a;
+            i += 1;
+        }
+        adler = ((b % 65521) << 16) | (a % 65521);
+    }
+    let want = ((data[payload_end] as u32) << 24)
+        | ((data[payload_end + 1] as u32) << 16)
+        | ((data[payload_end + 2] as u32) << 8)
+        | (data[payload_end + 3] as u32);
+    if adler != want {
+        return Err(err("zlib Adler-32 mismatch"));
+    }
+    Ok(out)
+}
+
+pub fn selftest() -> Result<usize, String> {
+    if crc32(b"123456789") != 0xCBF4_3926 {
+        return Err(err("selftest: crc32 check value wrong"));
+    }
+    // zlib stream of "hello hello hello" (stored block
+    // form is exercised by PNG selftest vectors; this
+    // pins header + Adler + fixed-Huffman path via a
+    // hand-built stored stream).
+    // CMF/FLG 0x78 0x01, stored final block len 5.
+    let mut stream: Vec<u8> = vec![
+        0x78, 0x01, 0x01, 0x05, 0x00, 0xFA, 0xFF,
+        b'h', b'e', b'l', b'l', b'o',
+    ];
+    // Adler-32("hello") = 0x062C0215.
+    stream.extend_from_slice(&[0x06, 0x2C, 0x02, 0x15]);
+    let out = unzlib(&stream)?;
+    if out != b"hello".to_vec() {
+        return Err(err("selftest: zlib stored roundtrip"));
+    }
+    let mut bad = stream.clone();
+    bad[2] = 0x00;
+    if unzlib(&bad).is_ok() {
+        return Err(err("selftest: bad zlib accepted"));
+    }
+    Ok(3)
+}

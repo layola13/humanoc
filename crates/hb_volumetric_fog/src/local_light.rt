@@ -1,0 +1,708 @@
+// Per-light bounding-quad raymarch for local (point/spot)
+// fog lights (line 5, 2026-12-31; design
+// docs/FOG_CHANNEL.md section 5, method after PlayCanvas
+// volumetric fog as analysed in
+// docs/PLAYCANVAS_FOG_ANALYSIS.md sections 3.4/3.5 --
+// method learned, no upstream code copied).
+//
+// Why local lights march separately: their radiance varies
+// fast along the view ray (1/d^2, cone falloff), so the
+// shared main march would need very many steps; instead
+// each omni/spot gets one screen-space bounding quad (its
+// bounding sphere projected, cost scales with quad area,
+// not fullscreen), the view ray is clipped to the light
+// volume (sphere, then spot cone quadratic + axial slab),
+// and every local step lands inside lit volume.
+//
+// Additive only: the local pass adds inscatter into the
+// fog buffer and never touches transmittance (the main
+// pass owns T). The result type has no transmittance field
+// on purpose, and add_to_fog_texel proves alpha unchanged.
+// Because local samples are not a continuous march from
+// the camera, camera->sample attenuation cannot recurse:
+// each segment is weighted by the ANALYTIC transmittance
+// of the height fog over [0, segment start] (closed-form
+// optical depth below), exactly the PlayCanvas form.
+//
+// Shadow: one atlas tap per step with the golden-angle
+// spiral offset (shadow_atlas.rt), or the analytic AABB
+// occluders of the CPU reference, or none -- the caller
+// picks one source, never both, so visibility has a single
+// provenance. No normal offset (fog has no normal).
+//
+// bob stays the surface/reflection acceptance truth; this
+// is preview inscatter only, never ledger evidence.
+
+use crate::params::{fog_err, hg_phase, FogResult, VolumetricFogParams};
+use crate::raymarch::{shadow_factor, v_add, v_dot, v_len, v_norm, v_scale, Aabb, Vec3};
+use crate::shadow_atlas::{
+    omni_face_uv, omni_ref_depth, project_view_proj, AtlasSlot, ShadowAtlas,
+};
+use crate::upsample::FogTexel;
+
+/// PlayCanvas localSteps accepted range 2..=64, engine
+/// default 12; shafts runs 32 so the march averages shadow
+/// texel squeeze along the beam (analysis section 3.5).
+pub const LOCAL_STEPS_MIN: u32 = 2;
+pub const LOCAL_STEPS_MAX: u32 = 64;
+pub const LOCAL_STEPS_DEFAULT: u32 = 12;
+
+/// Distance falloff shape, shared with surface lighting:
+/// inverse-square (bob shape) or linear to range
+/// (PlayCanvas shafts spots use linear).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LocalFalloff {
+    InverseSquare,
+    Linear,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LocalLightKind {
+    Point,
+    Spot {
+        /// Direction the spot shines (unit).
+        direction: Vec3,
+        cos_inner: f32,
+        cos_outer: f32,
+    },
+}
+
+/// One local light for the bounding-quad pass.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LocalLight {
+    pub kind: LocalLightKind,
+    pub position: Vec3,
+    /// Colour pre-multiplied by intensity by the caller
+    /// (shared calibration, no coefficient invented here).
+    pub color_times_intensity: Vec3,
+    /// Bounding-sphere radius and hard range cutoff.
+    pub range: f32,
+    /// Per-light volumetric scattering multiplier
+    /// (PlayCanvas volumetricScattering; shafts centre
+    /// omni 0.2 because omni spreads energy over 4pi).
+    pub volumetric_scattering: f32,
+    pub falloff: LocalFalloff,
+    pub local_steps: u32,
+    /// Default true for every light (bob scatters all);
+    /// opt-out is a debug/semantic switch, registered.
+    pub volumetric: bool,
+}
+
+impl LocalLight {
+    pub fn validate(&self) -> FogResult<()> {
+        let mut i = 0usize;
+        while i < 3 {
+            if !self.position[i].is_finite()
+                || !self.color_times_intensity[i].is_finite()
+                || self.color_times_intensity[i] < 0.0
+            {
+                return Err(fog_err("local fog light vectors must be finite, colour >= 0"));
+            }
+            i += 1;
+        }
+        if !self.range.is_finite() || self.range <= 0.0 {
+            return Err(fog_err("local fog light range must be > 0"));
+        }
+        if !self.volumetric_scattering.is_finite()
+            || self.volumetric_scattering < 0.0
+        {
+            return Err(fog_err("local fog volumetric_scattering must be >= 0"));
+        }
+        if self.local_steps < LOCAL_STEPS_MIN
+            || self.local_steps > LOCAL_STEPS_MAX
+        {
+            return Err(fog_err("local fog steps must be in 2..=64"));
+        }
+        if let LocalLightKind::Spot { direction, cos_inner, cos_outer } = self.kind {
+            if !(v_len(direction) > 0.0)
+                || !direction[0].is_finite()
+                || !direction[1].is_finite()
+                || !direction[2].is_finite()
+            {
+                return Err(fog_err("local fog spot direction must be finite non-zero"));
+            }
+            // cos_inner == cos_outer divides by zero in the
+            // cone smoothstep; refuse loudly.
+            if !(cos_outer >= -1.0 && cos_inner <= 1.0 && cos_inner > cos_outer) {
+                return Err(fog_err("local fog spot needs -1 <= cos_outer < cos_inner <= 1"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Screen-space bounding quad in NDC [-1,1]^2. The draw is
+/// this quad (not fullscreen); visible=false means skip
+/// the light entirely this frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BoundingQuad {
+    pub min_ndc: [f32; 2],
+    pub max_ndc: [f32; 2],
+    pub visible: bool,
+    /// Camera inside the bounding sphere (or sphere crosses
+    /// the near plane): quad is the whole screen.
+    pub covers_screen: bool,
+}
+
+impl BoundingQuad {
+    /// Fraction of the fog buffer the quad covers, the
+    /// local pass cost driver (samples = area * steps).
+    pub fn area_fraction(&self) -> f32 {
+        if !self.visible {
+            return 0.0;
+        }
+        let w = (self.max_ndc[0] - self.min_ndc[0]) * 0.5;
+        let h = (self.max_ndc[1] - self.min_ndc[1]) * 0.5;
+        w * h
+    }
+}
+
+/// Project the light's bounding sphere to a conservative
+/// NDC rect. Camera basis must be unit (right/up/forward,
+/// z-up world, same convention as the march uniform).
+/// Per axis the sphere projects to a disc in the
+/// (axis, forward) plane; the ratio extremes are the two
+/// tangent lines from the camera origin to that disc,
+/// t = (c z +/- r sqrt(c^2 + z^2 - r^2)) / (z^2 - r^2),
+/// so the quad never clips lit fog and over-covers only
+/// by the rect-vs-ellipse gap (steps, never correctness;
+/// the ray interval clip below is exact).
+pub fn bounding_quad(
+    light: &LocalLight,
+    camera_pos: Vec3,
+    right: Vec3,
+    up: Vec3,
+    forward: Vec3,
+    tan_half_fov: f32,
+    aspect: f32,
+) -> FogResult<BoundingQuad> {
+    light.validate()?;
+    if !(tan_half_fov > 0.0 && tan_half_fov.is_finite())
+        || !(aspect > 0.0 && aspect.is_finite())
+    {
+        return Err(fog_err("local fog quad camera fov/aspect must be > 0"));
+    }
+    let rel = [
+        light.position[0] - camera_pos[0],
+        light.position[1] - camera_pos[1],
+        light.position[2] - camera_pos[2],
+    ];
+    let x = v_dot(rel, right);
+    let y = v_dot(rel, up);
+    let z = v_dot(rel, forward);
+    let r = light.range;
+    let full = BoundingQuad {
+        min_ndc: [-1.0, -1.0],
+        max_ndc: [1.0, 1.0],
+        visible: true,
+        covers_screen: true,
+    };
+    if z + r <= 0.0 {
+        return Ok(BoundingQuad {
+            min_ndc: [0.0, 0.0],
+            max_ndc: [0.0, 0.0],
+            visible: false,
+            covers_screen: false,
+        });
+    }
+    if z - r <= 0.0 {
+        return Ok(full);
+    }
+    let kx = aspect * tan_half_fov;
+    let ky = tan_half_fov;
+    let (lo_x, hi_x) = axis_bounds(x, z, r, kx);
+    let (lo_y, hi_y) = axis_bounds(y, z, r, ky);
+    let quad = BoundingQuad {
+        min_ndc: [clamp_ndc(lo_x), clamp_ndc(lo_y)],
+        max_ndc: [clamp_ndc(hi_x), clamp_ndc(hi_y)],
+        visible: true,
+        covers_screen: false,
+    };
+    if quad.max_ndc[0] <= -1.0 || quad.min_ndc[0] >= 1.0
+        || quad.max_ndc[1] <= -1.0 || quad.min_ndc[1] >= 1.0
+    {
+        return Ok(BoundingQuad {
+            visible: false,
+            covers_screen: false,
+            ..quad
+        });
+    }
+    Ok(quad)
+}
+
+/// Tangent-line ratio bounds for one axis (see
+/// bounding_quad). Requires z > r (caller full-screens
+/// otherwise), so the denominator is positive.
+fn axis_bounds(c: f32, z: f32, r: f32, k: f32) -> (f32, f32) {
+    let denom = z * z - r * r;
+    let disc = (c * c + z * z - r * r).sqrt();
+    (
+        (c * z - r * disc) / (denom * k),
+        (c * z + r * disc) / (denom * k),
+    )
+}
+
+fn clamp_ndc(v: f32) -> f32 {
+    if v < -1.0 {
+        -1.0
+    } else if v > 1.0 {
+        1.0
+    } else {
+        v
+    }
+}
+
+/// Ray interval inside the light volume, clipped to
+/// [0, min(scene_distance, max_distance)]: sphere
+/// quadratic first, spot cone quadratic + axial slab
+/// second, so every local step lands in lit volume.
+/// None = the ray never enters (quad over-cover case).
+pub fn ray_light_interval(
+    light: &LocalLight,
+    origin: Vec3,
+    dir: Vec3,
+    scene_distance: f32,
+    max_distance: f32,
+) -> Option<(f32, f32)> {
+    let far = if scene_distance < max_distance {
+        scene_distance
+    } else {
+        max_distance
+    };
+    if !(far > 0.0) {
+        return None;
+    }
+    // Sphere: |o + s d - c|^2 = r^2, d unit.
+    let oc = [
+        origin[0] - light.position[0],
+        origin[1] - light.position[1],
+        origin[2] - light.position[2],
+    ];
+    let b = v_dot(oc, dir);
+    let c = v_dot(oc, oc) - light.range * light.range;
+    let disc = b * b - c;
+    if disc < 0.0 {
+        return None;
+    }
+    let root = disc.sqrt();
+    let mut lo = -b - root;
+    let mut hi = -b + root;
+    if lo < 0.0 {
+        lo = 0.0;
+    }
+    if hi > far {
+        hi = far;
+    }
+    if hi <= lo {
+        return None;
+    }
+    if let LocalLightKind::Spot { direction, cos_outer, .. } = light.kind {
+        let axis = v_norm(direction);
+        // Axial slab: 0 <= (o + s d - c).axis <= range.
+        let w_axis = v_dot(oc, axis);
+        let d_axis = v_dot(dir, axis);
+        match slab_interval(lo, hi, w_axis, d_axis, 0.0, light.range) {
+            Some((l, h)) => {
+                lo = l;
+                hi = h;
+            }
+            None => return None,
+        }
+        // Cone quadratic f(s) = (v.axis)^2 - cos^2 (v.v) >= 0
+        // with v = oc + s dir. The opposite nappe also
+        // satisfies f >= 0 but the axial slab removed it.
+        let cos2 = cos_outer * cos_outer;
+        let qa = d_axis * d_axis - cos2;
+        let qb = 2.0 * (w_axis * d_axis - cos2 * b);
+        let qc = w_axis * w_axis - cos2 * v_dot(oc, oc);
+        match quadratic_ge_zero(lo, hi, qa, qb, qc) {
+            Some((l, h)) => {
+                lo = l;
+                hi = h;
+            }
+            None => return None,
+        }
+    }
+    if hi <= lo {
+        None
+    } else {
+        Some((lo, hi))
+    }
+}
+
+/// Intersect [lo,hi] with { s | a <= w + s d <= b }.
+fn slab_interval(
+    lo: f32,
+    hi: f32,
+    w: f32,
+    d: f32,
+    a: f32,
+    b: f32,
+) -> Option<(f32, f32)> {
+    if d == 0.0 {
+        if w < a || w > b {
+            return None;
+        }
+        return Some((lo, hi));
+    }
+    let mut s0 = (a - w) / d;
+    let mut s1 = (b - w) / d;
+    if s0 > s1 {
+        let t = s0;
+        s0 = s1;
+        s1 = t;
+    }
+    let l = if lo > s0 { lo } else { s0 };
+    let h = if hi < s1 { hi } else { s1 };
+    if h <= l {
+        None
+    } else {
+        Some((l, h))
+    }
+}
+
+/// Intersect [lo,hi] with { s | qa s^2 + qb s + qc >= 0 }.
+/// Cone intersected with the axial slab and sphere is
+/// convex, so at most one piece survives; if numeric edge
+/// cases leave two, their hull is returned and the
+/// per-sample cone factor (exactly 0 outside cos_outer)
+/// keeps the over-included gap dark -- steps wasted,
+/// inscatter never invented.
+fn quadratic_ge_zero(
+    lo: f32,
+    hi: f32,
+    qa: f32,
+    qb: f32,
+    qc: f32,
+) -> Option<(f32, f32)> {
+    if qa.abs() < 1e-12 {
+        if qb.abs() < 1e-12 {
+            return if qc >= 0.0 { Some((lo, hi)) } else { None };
+        }
+        let s = -qc / qb;
+        return if qb > 0.0 {
+            slab_interval(lo, hi, 0.0, 1.0, s, f32::INFINITY)
+        } else {
+            slab_interval(lo, hi, 0.0, 1.0, f32::NEG_INFINITY, s)
+        };
+    }
+    let disc = qb * qb - 4.0 * qa * qc;
+    if disc < 0.0 {
+        // No roots: sign is qa's sign everywhere.
+        return if qa > 0.0 { Some((lo, hi)) } else { None };
+    }
+    let root = disc.sqrt();
+    let mut r0 = (-qb - root) / (2.0 * qa);
+    let mut r1 = (-qb + root) / (2.0 * qa);
+    if r0 > r1 {
+        let t = r0;
+        r0 = r1;
+        r1 = t;
+    }
+    if qa < 0.0 {
+        // Between the roots.
+        slab_interval(lo, hi, 0.0, 1.0, r0, r1)
+    } else {
+        // Outside the roots: two candidate pieces.
+        let left = slab_interval(lo, hi, 0.0, 1.0, f32::NEG_INFINITY, r0);
+        let right = slab_interval(lo, hi, 0.0, 1.0, r1, f32::INFINITY);
+        match (left, right) {
+            (Some(l), Some(r)) => Some((l.0, r.1)),
+            (Some(l), None) => Some(l),
+            (None, Some(r)) => Some(r),
+            (None, None) => None,
+        }
+    }
+}
+
+/// Closed-form optical depth of the height fog along
+/// origin + s dir, s in [0, dist]: integral of
+/// density_at(z(s)) ds. Uniform, bob base=0 and
+/// PlayCanvas base>0 (clamped below base) forms all exact;
+/// this is what lets local samples weight by analytic
+/// camera transmittance instead of a recursive march.
+pub fn analytic_optical_depth(
+    p: &VolumetricFogParams,
+    origin: Vec3,
+    dir: Vec3,
+    dist: f32,
+) -> f32 {
+    if dist <= 0.0 || p.sigma == 0.0 {
+        return 0.0;
+    }
+    if p.height_falloff == 0.0 {
+        return p.sigma * dist;
+    }
+    if p.height_base <= 0.0 {
+        return tau_above(p, origin[2], dir[2], dist, 0.0);
+    }
+    // PlayCanvas form: density sigma below base, decaying
+    // above. Split at the base crossing if there is one.
+    let z0 = origin[2];
+    let dz = dir[2];
+    if dz == 0.0 {
+        return if z0 <= p.height_base {
+            p.sigma * dist
+        } else {
+            tau_above(p, z0, 0.0, dist, p.height_base)
+        };
+    }
+    let s_cross = (p.height_base - z0) / dz;
+    if s_cross <= 0.0 || s_cross >= dist {
+        return if z0 <= p.height_base && z0 + dz * dist <= p.height_base {
+            p.sigma * dist
+        } else {
+            tau_above(p, z0, dz, dist, p.height_base)
+        };
+    }
+    let z_cross = z0 + dz * s_cross;
+    if dz > 0.0 {
+        // Below then above.
+        p.sigma * s_cross
+            + tau_above(p, z_cross, dz, dist - s_cross, p.height_base)
+    } else {
+        // Above then below.
+        tau_above(p, z0, dz, s_cross, p.height_base)
+            + p.sigma * (dist - s_cross)
+    }
+}
+
+/// Integral of sigma*exp(-falloff*(z(s)-base)) ds over
+/// [0, dist], z(s) = z0 + dz s. Caller guarantees the
+/// segment is in the decaying region (or base = 0 bob
+/// form, where the formula holds for all z).
+fn tau_above(p: &VolumetricFogParams, z0: f32, dz: f32, dist: f32, base: f32) -> f32 {
+    let head = p.sigma * (-(p.height_falloff * (z0 - base))).exp();
+    let x = p.height_falloff * dz * dist;
+    if x.abs() < 1e-4 {
+        // (1 - exp(-x)) / (falloff*dz) = dist * series(x).
+        return head * dist * (1.0 - x * 0.5 + x * x / 6.0);
+    }
+    head * (1.0 - (-x).exp()) / (p.height_falloff * dz)
+}
+
+/// Analytic camera->distance transmittance for local
+/// samples: exp(-tau), tau closed form above.
+pub fn analytic_transmittance(
+    p: &VolumetricFogParams,
+    origin: Vec3,
+    dir: Vec3,
+    dist: f32,
+) -> f32 {
+    (-analytic_optical_depth(p, origin, dir, dist)).exp()
+}
+
+/// Shadow visibility source for the local march: exactly
+/// one provenance per draw.
+#[derive(Clone, Copy)]
+pub enum LocalShadow<'a> {
+    /// No shadow map bound: fully lit (registered form,
+    /// e.g. probe frames before an atlas producer exists).
+    None,
+    /// CPU analytic occluders (exact 0/1).
+    Analytic(&'a [Aabb]),
+    /// Spot/cascade atlas slot through a view-projection.
+    AtlasProjected {
+        atlas: &'a ShadowAtlas,
+        depths: &'a [f32],
+        slot: AtlasSlot,
+        view_proj: [f32; 16],
+    },
+    /// Omni cube-face atlas slots (face order pinned in
+    /// shadow_atlas::omni_face_uv), depth = dist/range.
+    AtlasOmni {
+        atlas: &'a ShadowAtlas,
+        depths: &'a [f32],
+        slots: [AtlasSlot; 6],
+    },
+}
+
+fn shadow_visibility(
+    shadow: &LocalShadow,
+    light: &LocalLight,
+    point: Vec3,
+    step: u32,
+) -> FogResult<f32> {
+    match shadow {
+        LocalShadow::None => Ok(1.0),
+        LocalShadow::Analytic(occluders) => {
+            let to_light = [
+                light.position[0] - point[0],
+                light.position[1] - point[1],
+                light.position[2] - point[2],
+            ];
+            let d = v_len(to_light);
+            if d <= 0.0 {
+                return Ok(1.0);
+            }
+            Ok(shadow_factor(point, v_scale(to_light, 1.0 / d), d, occluders))
+        }
+        LocalShadow::AtlasProjected { atlas, depths, slot, view_proj } => {
+            match project_view_proj(view_proj, point) {
+                Some((uv, depth)) => {
+                    atlas.sample_single_tap(depths, slot, uv, depth, step)
+                }
+                None => Ok(1.0),
+            }
+        }
+        LocalShadow::AtlasOmni { atlas, depths, slots } => {
+            let from_light = [
+                point[0] - light.position[0],
+                point[1] - light.position[1],
+                point[2] - light.position[2],
+            ];
+            let d = v_len(from_light);
+            if d <= 0.0 {
+                return Ok(1.0);
+            }
+            let (face, uv) = omni_face_uv(from_light)?;
+            let ref_depth = omni_ref_depth(d, light.range)?;
+            atlas.sample_single_tap(
+                depths,
+                &slots[face as usize],
+                uv,
+                ref_depth,
+                step,
+            )
+        }
+    }
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = (x - edge0) / (edge1 - edge0);
+    let c = if t < 0.0 {
+        0.0
+    } else if t > 1.0 {
+        1.0
+    } else {
+        t
+    };
+    c * c * (3.0 - 2.0 * c)
+}
+
+/// Additive local inscatter result. No transmittance
+/// field: the local pass cannot touch T, by type.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LocalMarchResult {
+    pub inscatter: Vec3,
+    /// Clipped ray interval actually marched.
+    pub interval: Option<(f32, f32)>,
+    pub steps_taken: u32,
+}
+
+/// March one local light along one view ray. `dir` unit,
+/// `scene_distance` the depth-buffer distance (large for
+/// sky), `jitter01` in [0,1) the in-segment sample offset
+/// (0.5 = centre rule). `local_intensity` is the pass
+/// multiplier (PlayCanvas localIntensity), folded with
+/// the light's volumetric_scattering. Segment weight is
+/// T_analytic(segment start) * (1 - exp(-sigma_i ds)),
+/// the main march's segment integral with the recursive T
+/// replaced by the closed form -- for uniform density and
+/// constant source the two telescope identically.
+pub fn march_local_light(
+    p: &VolumetricFogParams,
+    light: &LocalLight,
+    local_intensity: f32,
+    origin: Vec3,
+    dir: Vec3,
+    scene_distance: f32,
+    jitter01: f32,
+    shadow: &LocalShadow,
+) -> FogResult<LocalMarchResult> {
+    p.validate()?;
+    light.validate()?;
+    if !local_intensity.is_finite() || local_intensity < 0.0 {
+        return Err(fog_err("local fog intensity must be finite >= 0"));
+    }
+    if !(jitter01 >= 0.0 && jitter01 < 1.0) {
+        return Err(fog_err("local fog jitter must be in [0, 1)"));
+    }
+    let zero = LocalMarchResult {
+        inscatter: [0.0, 0.0, 0.0],
+        interval: None,
+        steps_taken: 0,
+    };
+    if !light.volumetric || p.sigma == 0.0 || local_intensity == 0.0
+        || light.volumetric_scattering == 0.0
+    {
+        return Ok(zero);
+    }
+    let interval = match ray_light_interval(
+        light,
+        origin,
+        dir,
+        scene_distance,
+        p.max_distance,
+    ) {
+        Some(iv) => iv,
+        None => return Ok(zero),
+    };
+    let (lo, hi) = interval;
+    let steps = light.local_steps;
+    let ds = (hi - lo) / (steps as f32);
+    let mut inscatter: Vec3 = [0.0, 0.0, 0.0];
+    let mut i = 0u32;
+    while i < steps {
+        let s_start = lo + (i as f32) * ds;
+        let s = s_start + jitter01 * ds;
+        let point = v_add(origin, v_scale(dir, s));
+        let to_light = [
+            light.position[0] - point[0],
+            light.position[1] - point[1],
+            light.position[2] - point[2],
+        ];
+        let d = v_len(to_light);
+        if d > 0.0 && d <= light.range {
+            let l = v_scale(to_light, 1.0 / d);
+            let mut cone = 1.0f32;
+            if let LocalLightKind::Spot { direction, cos_inner, cos_outer } =
+                light.kind
+            {
+                let cos_cone = v_dot(v_norm(direction), v_scale(l, -1.0));
+                cone = if cos_cone <= cos_outer {
+                    0.0
+                } else {
+                    smoothstep(cos_outer, cos_inner, cos_cone)
+                };
+            }
+            if cone > 0.0 {
+                let atten = match light.falloff {
+                    LocalFalloff::InverseSquare => 1.0 / (d * d),
+                    LocalFalloff::Linear => 1.0 - d / light.range,
+                };
+                let phase = hg_phase(v_dot(dir, l), p.anisotropy_g);
+                let vis = shadow_visibility(shadow, light, point, i)?;
+                let sigma_i = p.density_at(point[2]);
+                let t_cam = analytic_transmittance(p, origin, dir, s_start);
+                let k = t_cam
+                    * p.albedo
+                    * local_intensity
+                    * light.volumetric_scattering
+                    * (1.0 - (-(sigma_i * ds)).exp())
+                    * phase
+                    * atten
+                    * cone
+                    * vis;
+                inscatter[0] += k * p.tint[0] * light.color_times_intensity[0];
+                inscatter[1] += k * p.tint[1] * light.color_times_intensity[1];
+                inscatter[2] += k * p.tint[2] * light.color_times_intensity[2];
+            }
+        }
+        i += 1;
+    }
+    Ok(LocalMarchResult {
+        inscatter,
+        interval: Some(interval),
+        steps_taken: steps,
+    })
+}
+
+/// Additive blend into a fog-buffer texel: inscatter adds,
+/// transmittance and depth are untouched (GPU form: blend
+/// ONE, ONE with alpha written 0 by the local shader).
+pub fn add_to_fog_texel(texel: &mut FogTexel, local: &LocalMarchResult) {
+    texel.inscatter[0] += local.inscatter[0];
+    texel.inscatter[1] += local.inscatter[1];
+    texel.inscatter[2] += local.inscatter[2];
+}

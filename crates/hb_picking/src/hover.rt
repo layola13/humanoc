@@ -1,0 +1,227 @@
+// Hover computation (bevy_picking hover.rs semantics): coalesce all
+// backends' PointerHits per pointer, sort groups by order desc then
+// picks by depth asc, walk until a blocking entity (inclusive).
+// HoverMap/PreviousHoverMap become plain Vec records; diffing yields
+// Over/Out target lists. Pointer capture forces a single hovered
+// entity (bevy PointerCaptureMap).
+
+use hb_ecs::Entity;
+
+use crate::backend::{HitData, Pickable, PointerHits};
+use crate::pointer::PointerId;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PickingInteraction {
+    None,
+    Hovered,
+    Pressed,
+}
+
+impl PickingInteraction {
+    /// Bevy precedence: Pressed > Hovered > None.
+    pub fn max(self, other: PickingInteraction) -> PickingInteraction {
+        let rank = |v: PickingInteraction| match v {
+            PickingInteraction::None => 0,
+            PickingInteraction::Hovered => 1,
+            PickingInteraction::Pressed => 2,
+        };
+        if rank(other) > rank(self) { other } else { self }
+    }
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct HoverEntry {
+    pub pointer: PointerId,
+    pub entity: Entity,
+    pub hit: HitData,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct HoverMap {
+    pub entries: Vec<HoverEntry>,
+}
+
+impl HoverMap {
+    pub fn new() -> HoverMap {
+        HoverMap { entries: Vec::new() }
+    }
+    pub fn is_hovered(&self, pointer: PointerId, entity: Entity) -> bool {
+        let mut i = 0usize;
+        while i < self.entries.len() {
+            if self.entries[i].pointer == pointer && self.entries[i].entity == entity {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+    pub fn hovered_entities(&self, pointer: PointerId) -> Vec<Entity> {
+        let mut out: Vec<Entity> = Vec::new();
+        let mut i = 0usize;
+        while i < self.entries.len() {
+            if self.entries[i].pointer == pointer {
+                out.push(self.entries[i].entity);
+            }
+            i += 1;
+        }
+        out
+    }
+}
+
+/// Pickable table supplied by the caller (component query in bevy).
+/// Entity absent from the table = no Pickable component = default
+/// blocking hoverable. A plain slice, no dyn dispatch.
+pub fn compute_hover(
+    hits: &mut [PointerHits],
+    pickables: &[(Entity, Pickable)],
+    capture: Option<(PointerId, Entity, HitData)>,
+) -> HoverMap {
+    let mut map = HoverMap::new();
+    if let Some((pointer, entity, hit)) = capture {
+        if hit.validate() && !entity.is_placeholder() {
+            map.entries.push(HoverEntry { pointer, entity, hit });
+            return map;
+        }
+    }
+    // Groups: order desc; stable for equal order (input order kept).
+    sort_groups_by_order(hits);
+    let mut g = 0usize;
+    while g < hits.len() {
+        hits[g].sort_by_depth();
+        let pointer = hits[g].pointer;
+        // Blocking is per pointer across groups: once a pointer is
+        // blocked in a higher-order group, lower groups add nothing.
+        if map_has_blocked(&map, pointer) {
+            g += 1;
+            continue;
+        }
+        let mut i = 0usize;
+        let mut blocked = false;
+        while i < hits[g].picks.len() && !blocked {
+            let (entity, hit) = hits[g].picks[i];
+            match lookup_pickable(pickables, entity) {
+                Some(p) => {
+                    if p.is_hoverable {
+                        push_unique(&mut map, pointer, entity, hit);
+                    }
+                    if p.should_block_lower {
+                        blocked = true;
+                    }
+                }
+                None => {
+                    push_unique(&mut map, pointer, entity, hit);
+                    blocked = true;
+                }
+            }
+            i += 1;
+        }
+        if blocked {
+            mark_blocked(&mut map, pointer);
+        }
+        g += 1;
+    }
+    strip_blocked_markers(&mut map);
+    map
+}
+
+fn sort_groups_by_order(hits: &mut [PointerHits]) {
+    // Stable insertion sort by order descending.
+    let mut i = 1usize;
+    while i < hits.len() {
+        let mut j = i;
+        while j > 0 && hits[j].order > hits[j - 1].order {
+            hits.swap(j, j - 1);
+            j -= 1;
+        }
+        i += 1;
+    }
+}
+
+fn lookup_pickable(pickables: &[(Entity, Pickable)], entity: Entity) -> Option<Pickable> {
+    let mut i = 0usize;
+    while i < pickables.len() {
+        if pickables[i].0 == entity {
+            return Some(pickables[i].1);
+        }
+        i += 1;
+    }
+    None
+}
+
+// Blocked-pointer bookkeeping uses placeholder-entity marker entries
+// internal to compute_hover; they never escape (stripped above).
+fn map_has_blocked(map: &HoverMap, pointer: PointerId) -> bool {
+    let mut i = 0usize;
+    while i < map.entries.len() {
+        if map.entries[i].pointer == pointer && map.entries[i].entity.is_placeholder() {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn mark_blocked(map: &mut HoverMap, pointer: PointerId) {
+    map.entries.push(HoverEntry {
+        pointer,
+        entity: Entity::PLACEHOLDER,
+        hit: HitData {
+            camera: Entity::PLACEHOLDER,
+            depth: 0.0,
+            position: None,
+            normal: None,
+            extra: crate::backend::HitExtra::None,
+        },
+    });
+}
+
+fn strip_blocked_markers(map: &mut HoverMap) {
+    let mut kept: Vec<HoverEntry> = Vec::new();
+    let mut i = 0usize;
+    while i < map.entries.len() {
+        if !map.entries[i].entity.is_placeholder() {
+            kept.push(HoverEntry {
+                pointer: map.entries[i].pointer,
+                entity: map.entries[i].entity,
+                hit: map.entries[i].hit,
+            });
+        }
+        i += 1;
+    }
+    map.entries = kept;
+}
+
+fn push_unique(map: &mut HoverMap, pointer: PointerId, entity: Entity, hit: HitData) {
+    if !map.is_hovered(pointer, entity) {
+        map.entries.push(HoverEntry { pointer, entity, hit });
+    }
+}
+
+/// Diff previous vs current hover: (entered, left) entity lists for
+/// one pointer — the Over/Out event targets (bevy generate_hover_events
+/// core, without bubbling).
+pub fn hover_diff(
+    previous: &HoverMap,
+    current: &HoverMap,
+    pointer: PointerId,
+) -> (Vec<Entity>, Vec<Entity>) {
+    let mut entered: Vec<Entity> = Vec::new();
+    let mut left: Vec<Entity> = Vec::new();
+    let cur = current.hovered_entities(pointer);
+    let prev = previous.hovered_entities(pointer);
+    let mut i = 0usize;
+    while i < cur.len() {
+        if !previous.is_hovered(pointer, cur[i]) {
+            entered.push(cur[i]);
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < prev.len() {
+        if !current.is_hovered(pointer, prev[i]) {
+            left.push(prev[i]);
+        }
+        i += 1;
+    }
+    (entered, left)
+}

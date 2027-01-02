@@ -1,0 +1,871 @@
+// PlayCanvas glTF surface registration (framework/parsers/
+// glb-parser.js + glb-container-parser.js + glb-model.js +
+// glb/extensions/*, MIT; reference read-only).
+//
+// This module registers the parse surface the asset line
+// owns: which form a container/model asset takes, the
+// material/light/camera parameter mapping createMaterial /
+// createLights / createCamera perform, the extension
+// registry, and the deterministic load plan. Geometry
+// decoding itself is bob load("*.glb") via hb_gltf (GLB
+// default, AGENTS.md); nothing here parses vertices.
+//
+// GLB default: container assets are GLB (the container
+// parser also accepts .gltf text), model assets are .glb
+// or legacy PlayCanvas model .json (with .mapping.json
+// material mapping). .obj is NOT a built-in form upstream
+// (separate scripts/esm parser) and is refused loudly here
+// per the GLB-default rule.
+
+use crate::asset::AssetType;
+use crate::error::{str_of, PcAssetError, PcAssetResult};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum GltfForm {
+    /// Binary glTF container (.glb, or glTF magic sniffed).
+    Glb,
+    /// Text glTF (.gltf) accepted by the container parser.
+    GltfText,
+    /// Legacy PlayCanvas model JSON + .mapping.json.
+    ModelJson,
+}
+
+impl GltfForm {
+    pub fn name(&self) -> &str {
+        match self {
+            GltfForm::Glb => "glb",
+            GltfForm::GltfText => "gltf",
+            GltfForm::ModelJson => "model-json",
+        }
+    }
+}
+
+fn lower_ascii(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c >= b'A' && c <= b'Z' {
+            out.push((c + 32) as char);
+        } else {
+            out.push(c as char);
+        }
+        i += 1;
+    }
+    out
+}
+
+fn strip_query(url: &str) -> &str {
+    let b = url.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'?' || b[i] == b'#' {
+            return &url[..i];
+        }
+        i += 1;
+    }
+    url
+}
+
+/// Classify a container/model/animation asset url.
+/// `has_glb_magic` mirrors parseChunk's header sniffing:
+/// a .glb name or the 'glTF' magic means binary form.
+pub fn classify_gltf_url(
+    url: &str,
+    kind: &AssetType,
+    has_glb_magic: bool,
+) -> PcAssetResult<GltfForm> {
+    let path = lower_ascii(strip_query(url));
+    if path.ends_with(".obj") {
+        return Err(PcAssetError::named(
+            "obj is not a built-in PlayCanvas container form; GLB is the default",
+            url,
+        ));
+    }
+    match kind {
+        AssetType::Container | AssetType::Animation => {
+            if path.ends_with(".glb") || has_glb_magic {
+                Ok(GltfForm::Glb)
+            } else if path.ends_with(".gltf") {
+                Ok(GltfForm::GltfText)
+            } else {
+                Err(PcAssetError::named(
+                    "container asset must be .glb (default) or .gltf",
+                    url,
+                ))
+            }
+        }
+        AssetType::Model => {
+            if path.ends_with(".glb") || has_glb_magic {
+                Ok(GltfForm::Glb)
+            } else if path.ends_with(".json") {
+                Ok(GltfForm::ModelJson)
+            } else {
+                Err(PcAssetError::named(
+                    "model asset must be .glb (default) or legacy .json",
+                    url,
+                ))
+            }
+        }
+        _ => Err(PcAssetError::named(
+            "glTF form only applies to container/model/animation assets",
+            kind.name(),
+        )),
+    }
+}
+
+/// Default container url for a bare asset name: GLB.
+pub fn default_container_url(name: &str) -> PcAssetResult<String> {
+    if name.is_empty() {
+        return Err(PcAssetError::new("container asset name is empty"));
+    }
+    let lower = lower_ascii(name);
+    if lower.ends_with(".obj") {
+        return Err(PcAssetError::named(
+            "obj refused; GLB is the default container form",
+            name,
+        ));
+    }
+    if lower.ends_with(".glb") || lower.ends_with(".gltf") {
+        return Ok(str_of(name));
+    }
+    let mut out = str_of(name);
+    out.push_str(".glb");
+    Ok(out)
+}
+
+/// Legacy model material-mapping url (.mapping.json beside
+/// the model file, asset-registry _loadModel).
+pub fn model_mapping_url(url: &str) -> PcAssetResult<String> {
+    let path = strip_query(url);
+    let lower = lower_ascii(path);
+    if lower.ends_with(".json") {
+        let mut out = str_of(&path[..path.len() - 5]);
+        out.push_str(".mapping.json");
+        return Ok(out);
+    }
+    if lower.ends_with(".glb") {
+        let mut out = str_of(&path[..path.len() - 4]);
+        out.push_str(".mapping.json");
+        return Ok(out);
+    }
+    Err(PcAssetError::named(
+        "model mapping url needs a .json or .glb model",
+        url,
+    ))
+}
+
+/// Extension registry (X-macro single data source).
+/// Disposition: how the extension fares on the bob path.
+/// PlayCanvas supports all rows below; bob refuses Draco
+/// and WebP textures (docs/PLAYCANVAS_EVAL.md probes), so
+/// those are blocked when required, reported when used.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ExtensionDisposition {
+    Supported,
+    /// PlayCanvas parses it; bob load() cannot consume it.
+    BobBlocked,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct GltfExtension {
+    pub name: &'static str,
+    pub disposition: ExtensionDisposition,
+    /// Material extension (glb/extensions/index.js registry).
+    pub material: bool,
+}
+
+macro_rules! pc_gltf_extensions {
+    ($($name:literal $disp:ident $material:literal);* $(;)?) => {
+        pub const GLTF_EXTENSIONS: &[GltfExtension] = &[
+            $(GltfExtension {
+                name: $name,
+                disposition: ExtensionDisposition::$disp,
+                material: $material,
+            }),*
+        ];
+    };
+}
+
+pc_gltf_extensions! {
+    "KHR_materials_anisotropy" Supported true;
+    "KHR_materials_clearcoat" Supported true;
+    "KHR_materials_diffuse_transmission" Supported true;
+    "KHR_materials_dispersion" Supported true;
+    "KHR_materials_emissive_strength" Supported true;
+    "KHR_materials_ior" Supported true;
+    "KHR_materials_iridescence" Supported true;
+    "KHR_materials_pbrSpecularGlossiness" Supported true;
+    "KHR_materials_sheen" Supported true;
+    "KHR_materials_specular" Supported true;
+    "KHR_materials_transmission" Supported true;
+    "KHR_materials_unlit" Supported true;
+    "KHR_materials_volume" Supported true;
+    "KHR_lights_punctual" Supported false;
+    "KHR_materials_variants" Supported false;
+    "KHR_texture_transform" Supported false;
+    "EXT_mesh_gpu_instancing" Supported false;
+    "KHR_gaussian_splatting" Supported false;
+    "KHR_draco_mesh_compression" BobBlocked false;
+    "EXT_meshopt_compression" BobBlocked false;
+    "KHR_meshopt_compression" BobBlocked false;
+    "EXT_texture_webp" BobBlocked false;
+    "KHR_texture_basisu" BobBlocked false
+}
+
+pub fn extension_info(name: &str) -> Option<GltfExtension> {
+    let mut i = 0;
+    while i < GLTF_EXTENSIONS.len() {
+        if GLTF_EXTENSIONS[i].name == name {
+            return Some(GLTF_EXTENSIONS[i]);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[derive(Drop, Clone, PartialEq, Debug)]
+pub struct ExtensionReport {
+    pub supported: Vec<String>,
+    /// Used but unknown to PlayCanvas: reported, not fatal
+    /// (upstream silently ignores unknown material
+    /// extensions; here they are named).
+    pub unsupported_used: Vec<String>,
+    /// Used and PlayCanvas-supported but bob-blocked.
+    pub bob_blocked_used: Vec<String>,
+}
+
+/// Classify extensionsUsed/extensionsRequired. A required
+/// extension that is unknown or bob-blocked fails loudly
+/// (glTF spec: required means the loader must implement it;
+/// bob is the geometry truth on this path).
+pub fn classify_extensions(
+    used: &Vec<String>,
+    required: &Vec<String>,
+) -> PcAssetResult<ExtensionReport> {
+    let mut report = ExtensionReport {
+        supported: Vec::new(),
+        unsupported_used: Vec::new(),
+        bob_blocked_used: Vec::new(),
+    };
+    let mut i = 0;
+    while i < used.len() {
+        match extension_info(used[i].as_str()) {
+            Some(info) => match info.disposition {
+                ExtensionDisposition::Supported => {
+                    report.supported.push(used[i].clone())
+                }
+                ExtensionDisposition::BobBlocked => {
+                    report.bob_blocked_used.push(used[i].clone())
+                }
+            },
+            None => report.unsupported_used.push(used[i].clone()),
+        }
+        i += 1;
+    }
+    let mut j = 0;
+    while j < required.len() {
+        match extension_info(required[j].as_str()) {
+            Some(info) => {
+                if info.disposition == ExtensionDisposition::BobBlocked {
+                    return Err(PcAssetError::named(
+                        "required glTF extension is blocked on the bob path",
+                        required[j].as_str(),
+                    ));
+                }
+            }
+            None => {
+                return Err(PcAssetError::named(
+                    "required glTF extension is not supported",
+                    required[j].as_str(),
+                ));
+            }
+        }
+        j += 1;
+    }
+    Ok(report)
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PcAlphaMode {
+    Opaque,
+    Mask { cutoff: f64 },
+    Blend,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PcCullMode {
+    Back,
+    None,
+}
+
+/// createMaterial parameter surface (glb-parser.js):
+/// StandardMaterial fields the glTF material maps onto.
+/// Texture slots are glTF texture indexes; channel mapping
+/// is fixed upstream (metallicRoughness B=metalness,
+/// G=gloss with glossInvert; occlusion R; baseColor RGB+A).
+#[derive(Drop, Clone, Debug)]
+pub struct PcGltfMaterial {
+    pub name: String,
+    pub diffuse: (f64, f64, f64),
+    pub opacity: f64,
+    pub diffuse_map: Option<usize>,
+    pub metalness: f64,
+    /// roughnessFactor stored as gloss with glossInvert=true.
+    pub roughness: f64,
+    pub metallic_roughness_map: Option<usize>,
+    pub normal_map: Option<usize>,
+    pub normal_scale: f64,
+    pub ao_map: Option<usize>,
+    pub ao_intensity: f64,
+    pub emissive: (f64, f64, f64),
+    pub emissive_map: Option<usize>,
+    pub alpha_mode: PcAlphaMode,
+    pub double_sided: bool,
+    /// Material extension names present, in source order
+    /// (upstream applies them in JSON order).
+    pub extensions: Vec<String>,
+}
+
+pub const METALLIC_ROUGHNESS_METALNESS_CHANNEL: &str = "b";
+pub const METALLIC_ROUGHNESS_GLOSS_CHANNEL: &str = "g";
+pub const OCCLUSION_CHANNEL: &str = "r";
+pub const BASE_COLOR_CHANNEL: &str = "rgb";
+pub const BASE_COLOR_ALPHA_CHANNEL: &str = "a";
+
+impl PcGltfMaterial {
+    /// glTF spec defaults as createMaterial sets them:
+    /// specular white, gloss 1 inverted, metalness workflow,
+    /// vertex colors on, AO specular occlusion.
+    pub fn default_material() -> PcGltfMaterial {
+        PcGltfMaterial {
+            name: str_of("defaultGlbMaterial"),
+            diffuse: (1.0, 1.0, 1.0),
+            opacity: 1.0,
+            diffuse_map: None,
+            metalness: 1.0,
+            roughness: 1.0,
+            metallic_roughness_map: None,
+            normal_map: None,
+            normal_scale: 1.0,
+            ao_map: None,
+            ao_intensity: 1.0,
+            emissive: (0.0, 0.0, 0.0),
+            emissive_map: None,
+            alpha_mode: PcAlphaMode::Opaque,
+            double_sided: false,
+            extensions: Vec::new(),
+        }
+    }
+
+    /// alphaMode string mapping: MASK defaults cutoff 0.5,
+    /// BLEND disables depth write upstream.
+    pub fn parse_alpha_mode(
+        mode: &str,
+        cutoff: Option<f64>,
+    ) -> PcAssetResult<PcAlphaMode> {
+        match mode {
+            "OPAQUE" => Ok(PcAlphaMode::Opaque),
+            "MASK" => Ok(PcAlphaMode::Mask {
+                cutoff: match cutoff {
+                    Some(c) => c,
+                    None => 0.5,
+                },
+            }),
+            "BLEND" => Ok(PcAlphaMode::Blend),
+            _ => Err(PcAssetError::named("unknown glTF alphaMode", mode)),
+        }
+    }
+
+    pub fn depth_write(&self) -> bool {
+        match self.alpha_mode {
+            PcAlphaMode::Blend => false,
+            _ => true,
+        }
+    }
+
+    pub fn cull_mode(&self) -> PcCullMode {
+        if self.double_sided {
+            PcCullMode::None
+        } else {
+            PcCullMode::Back
+        }
+    }
+
+    pub fn two_sided_lighting(&self) -> bool {
+        self.double_sided
+    }
+
+    pub fn validate(&self, texture_count: usize) -> PcAssetResult<()> {
+        fn unit(what: &str, v: f64) -> PcAssetResult<()> {
+            if v.is_finite() && v >= 0.0 && v <= 1.0 {
+                Ok(())
+            } else {
+                Err(PcAssetError::named(
+                    "glTF material value out of [0,1]",
+                    what,
+                ))
+            }
+        }
+        unit("diffuse.r", self.diffuse.0)?;
+        unit("diffuse.g", self.diffuse.1)?;
+        unit("diffuse.b", self.diffuse.2)?;
+        unit("opacity", self.opacity)?;
+        unit("metalness", self.metalness)?;
+        unit("roughness", self.roughness)?;
+        if !self.normal_scale.is_finite() || self.normal_scale < 0.0 {
+            return Err(PcAssetError::new(
+                "glTF normal scale must be finite and non-negative",
+            ));
+        }
+        unit("ao_intensity", self.ao_intensity)?;
+        let mut e = 0;
+        let emissive = [self.emissive.0, self.emissive.1, self.emissive.2];
+        while e < 3 {
+            if !emissive[e].is_finite() || emissive[e] < 0.0 {
+                return Err(PcAssetError::new(
+                    "glTF emissive factor must be finite and non-negative",
+                ));
+            }
+            e += 1;
+        }
+        if let PcAlphaMode::Mask { cutoff } = self.alpha_mode {
+            unit("alpha_cutoff", cutoff)?;
+        }
+        let slots = [
+            self.diffuse_map,
+            self.metallic_roughness_map,
+            self.normal_map,
+            self.ao_map,
+            self.emissive_map,
+        ];
+        let mut s = 0;
+        while s < slots.len() {
+            if let Some(index) = slots[s] {
+                if index >= texture_count {
+                    return Err(PcAssetError::named(
+                        "glTF material texture index out of range",
+                        self.name.as_str(),
+                    ));
+                }
+            }
+            s += 1;
+        }
+        let mut x = 0;
+        while x < self.extensions.len() {
+            match extension_info(self.extensions[x].as_str()) {
+                Some(info) => {
+                    if !info.material {
+                        return Err(PcAssetError::named(
+                            "non-material extension on glTF material",
+                            self.extensions[x].as_str(),
+                        ));
+                    }
+                }
+                None => {
+                    return Err(PcAssetError::named(
+                        "unknown glTF material extension",
+                        self.extensions[x].as_str(),
+                    ));
+                }
+            }
+            x += 1;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PcLightKind {
+    Directional,
+    /// glTF "point" maps to PlayCanvas "omni".
+    Omni,
+    Spot,
+}
+
+impl PcLightKind {
+    pub fn parse(gltf_type: &str) -> PcAssetResult<PcLightKind> {
+        match gltf_type {
+            "directional" => Ok(PcLightKind::Directional),
+            "point" => Ok(PcLightKind::Omni),
+            "spot" => Ok(PcLightKind::Spot),
+            _ => Err(PcAssetError::named(
+                "unknown KHR_lights_punctual light type",
+                gltf_type,
+            )),
+        }
+    }
+
+    pub fn playcanvas_name(&self) -> &str {
+        match self {
+            PcLightKind::Directional => "directional",
+            PcLightKind::Omni => "omni",
+            PcLightKind::Spot => "spot",
+        }
+    }
+}
+
+/// createLight surface (khr-lights-punctual.js): component
+/// starts disabled, inverse-squared falloff, range defaults
+/// to 9999 (not infinity, bounds math), intensity clamped
+/// 0..2 upstream (physical units conversion is separate),
+/// spot cones radians -> degrees with 0/45 defaults, and
+/// the light entity is rotated +90 degrees about X.
+#[derive(Clone, Copy, Debug)]
+pub struct PcGltfLight {
+    pub kind: PcLightKind,
+    pub color: (f64, f64, f64),
+    pub intensity: f64,
+    pub range: f64,
+    pub inner_cone_deg: f64,
+    pub outer_cone_deg: f64,
+    pub enabled: bool,
+}
+
+pub const LIGHT_DEFAULT_RANGE: f64 = 9999.0;
+pub const LIGHT_ROTATE_LOCAL_X_DEG: f64 = 90.0;
+
+impl PcGltfLight {
+    pub fn from_gltf(
+        kind: PcLightKind,
+        color: Option<(f64, f64, f64)>,
+        intensity: Option<f64>,
+        range: Option<f64>,
+        inner_cone_rad: Option<f64>,
+        outer_cone_rad: Option<f64>,
+    ) -> PcAssetResult<PcGltfLight> {
+        let rad_to_deg = 180.0 / core::f64::consts::PI;
+        let light = PcGltfLight {
+            kind,
+            color: match color {
+                Some(c) => c,
+                None => (1.0, 1.0, 1.0),
+            },
+            intensity: match intensity {
+                Some(v) => v,
+                None => 1.0,
+            },
+            range: match range {
+                Some(v) => v,
+                None => LIGHT_DEFAULT_RANGE,
+            },
+            inner_cone_deg: match inner_cone_rad {
+                Some(v) => v * rad_to_deg,
+                None => 0.0,
+            },
+            outer_cone_deg: match outer_cone_rad {
+                Some(v) => v * rad_to_deg,
+                None => 45.0,
+            },
+            enabled: false,
+        };
+        light.validate()?;
+        Ok(light)
+    }
+
+    /// Upstream clamp of the component intensity to 0..2;
+    /// the raw glTF value stays in `intensity`.
+    pub fn clamped_intensity(&self) -> f64 {
+        if self.intensity < 0.0 {
+            0.0
+        } else if self.intensity > 2.0 {
+            2.0
+        } else {
+            self.intensity
+        }
+    }
+
+    pub fn validate(&self) -> PcAssetResult<()> {
+        let color = [self.color.0, self.color.1, self.color.2];
+        let mut i = 0;
+        while i < 3 {
+            if !color[i].is_finite() || color[i] < 0.0 {
+                return Err(PcAssetError::new(
+                    "glTF light color must be finite and non-negative",
+                ));
+            }
+            i += 1;
+        }
+        if !self.intensity.is_finite() || self.intensity < 0.0 {
+            return Err(PcAssetError::new(
+                "glTF light intensity must be finite and non-negative",
+            ));
+        }
+        if !self.range.is_finite() || self.range <= 0.0 {
+            return Err(PcAssetError::new(
+                "glTF light range must be finite and positive",
+            ));
+        }
+        if self.kind == PcLightKind::Spot {
+            if !self.inner_cone_deg.is_finite()
+                || !self.outer_cone_deg.is_finite()
+                || self.inner_cone_deg < 0.0
+                || self.inner_cone_deg > self.outer_cone_deg
+                || self.outer_cone_deg > 90.0
+            {
+                return Err(PcAssetError::new(
+                    "glTF spot cones must satisfy 0 <= inner <= outer <= 90 degrees",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PcProjection {
+    Perspective,
+    Orthographic,
+}
+
+/// createCamera surface (glb-parser.js): component starts
+/// disabled, aspect auto unless the glTF camera states one
+/// (perspective aspectRatio, or orthographic xmag/ymag),
+/// fov is yfov in degrees, orthoHeight is ymag.
+#[derive(Clone, Copy, Debug)]
+pub struct PcGltfCamera {
+    pub projection: PcProjection,
+    pub znear: f64,
+    pub zfar: Option<f64>,
+    pub yfov_rad: Option<f64>,
+    pub aspect_ratio: Option<f64>,
+    pub xmag: Option<f64>,
+    pub ymag: Option<f64>,
+    pub enabled: bool,
+}
+
+impl PcGltfCamera {
+    pub fn perspective(
+        znear: f64,
+        zfar: Option<f64>,
+        yfov_rad: f64,
+        aspect_ratio: Option<f64>,
+    ) -> PcAssetResult<PcGltfCamera> {
+        let camera = PcGltfCamera {
+            projection: PcProjection::Perspective,
+            znear,
+            zfar,
+            yfov_rad: Some(yfov_rad),
+            aspect_ratio,
+            xmag: None,
+            ymag: None,
+            enabled: false,
+        };
+        camera.validate()?;
+        Ok(camera)
+    }
+
+    pub fn orthographic(
+        znear: f64,
+        zfar: Option<f64>,
+        xmag: f64,
+        ymag: f64,
+    ) -> PcAssetResult<PcGltfCamera> {
+        let camera = PcGltfCamera {
+            projection: PcProjection::Orthographic,
+            znear,
+            zfar,
+            yfov_rad: None,
+            aspect_ratio: None,
+            xmag: Some(xmag),
+            ymag: Some(ymag),
+            enabled: false,
+        };
+        camera.validate()?;
+        Ok(camera)
+    }
+
+    pub fn fov_deg(&self) -> Option<f64> {
+        match self.yfov_rad {
+            Some(v) => Some(v * 180.0 / core::f64::consts::PI),
+            None => None,
+        }
+    }
+
+    pub fn ortho_height(&self) -> Option<f64> {
+        self.ymag
+    }
+
+    /// Manual aspect when stated, else None (ASPECT_AUTO).
+    pub fn manual_aspect(&self) -> Option<f64> {
+        match self.projection {
+            PcProjection::Perspective => self.aspect_ratio,
+            PcProjection::Orthographic => match (self.xmag, self.ymag) {
+                (Some(x), Some(y)) => {
+                    if y != 0.0 {
+                        Some(x / y)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
+        }
+    }
+
+    pub fn validate(&self) -> PcAssetResult<()> {
+        if !self.znear.is_finite() || self.znear <= 0.0 {
+            return Err(PcAssetError::new(
+                "glTF camera znear must be finite and positive",
+            ));
+        }
+        if let Some(zfar) = self.zfar {
+            if !zfar.is_finite() || zfar <= self.znear {
+                return Err(PcAssetError::new(
+                    "glTF camera zfar must exceed znear",
+                ));
+            }
+        }
+        match self.projection {
+            PcProjection::Perspective => match self.yfov_rad {
+                Some(yfov) => {
+                    if !yfov.is_finite()
+                        || yfov <= 0.0
+                        || yfov >= core::f64::consts::PI
+                    {
+                        return Err(PcAssetError::new(
+                            "glTF camera yfov must be in (0, pi)",
+                        ));
+                    }
+                }
+                None => {
+                    return Err(PcAssetError::new(
+                        "perspective glTF camera needs yfov",
+                    ));
+                }
+            },
+            PcProjection::Orthographic => match (self.xmag, self.ymag) {
+                (Some(x), Some(y)) => {
+                    if !x.is_finite() || !y.is_finite() || x <= 0.0 || y <= 0.0 {
+                        return Err(PcAssetError::new(
+                            "glTF camera xmag/ymag must be finite and positive",
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(PcAssetError::new(
+                        "orthographic glTF camera needs xmag and ymag",
+                    ));
+                }
+            },
+        }
+        if let Some(aspect) = self.aspect_ratio {
+            if !aspect.is_finite() || aspect <= 0.0 {
+                return Err(PcAssetError::new(
+                    "glTF camera aspectRatio must be finite and positive",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// GlbContainerResource inventory: sub-assets a loaded
+/// container spawns (renders/materials/textures/animations/
+/// gsplats) plus scene-graph counts (nodes/scenes/lights/
+/// cameras from createResources).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct ContainerInventory {
+    pub renders: usize,
+    pub materials: usize,
+    pub textures: usize,
+    pub animations: usize,
+    pub gsplats: usize,
+    pub scenes: usize,
+    pub nodes: usize,
+    pub lights: usize,
+    pub cameras: usize,
+}
+
+impl ContainerInventory {
+    pub fn empty() -> ContainerInventory {
+        ContainerInventory {
+            renders: 0,
+            materials: 0,
+            textures: 0,
+            animations: 0,
+            gsplats: 0,
+            scenes: 0,
+            nodes: 0,
+            lights: 0,
+            cameras: 0,
+        }
+    }
+
+    /// Assets registered into the registry on container load.
+    pub fn spawned_assets(&self) -> usize {
+        self.renders + self.materials + self.textures + self.animations
+            + self.gsplats
+    }
+
+    pub fn validate(&self) -> PcAssetResult<()> {
+        if self.scenes > 0 && self.nodes == 0 {
+            return Err(PcAssetError::new(
+                "glTF container has scenes but no nodes",
+            ));
+        }
+        if self.lights > self.nodes || self.cameras > self.nodes {
+            return Err(PcAssetError::new(
+                "glTF lights/cameras attach to nodes and cannot exceed them",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Deterministic load plan for a container/model asset,
+/// mirroring GlbParser.parse order: fetch, chunk, buffers,
+/// images/textures, nodes/scenes/lights/cameras, meshes,
+/// animations, materials, skins, container resource.
+/// Inline contents skip the fetch (Asset.fetchArrayBuffer).
+pub fn gltf_load_plan(
+    url: &str,
+    kind: &AssetType,
+    has_contents: bool,
+) -> PcAssetResult<Vec<String>> {
+    let form = classify_gltf_url(url, kind, false)?;
+    let mut steps = Vec::new();
+    if form == GltfForm::ModelJson {
+        let mut mapping = str_of("fetch-mapping:");
+        mapping.push_str(model_mapping_url(url)?.as_str());
+        steps.push(mapping);
+        steps.push(str_of("fetch-model-json"));
+        steps.push(str_of("load-mapped-materials"));
+        steps.push(str_of("load-mapped-textures"));
+        steps.push(str_of("open-model"));
+        return Ok(steps);
+    }
+    if has_contents {
+        steps.push(str_of("contents:inline"));
+    } else {
+        let mut fetch = str_of("fetch-arraybuffer:");
+        fetch.push_str(url);
+        steps.push(fetch);
+    }
+    steps.push(match form {
+        GltfForm::Glb => str_of("parse-glb-chunks"),
+        _ => str_of("parse-gltf-json"),
+    });
+    steps.push(str_of("check-gltf-version>=2.0"));
+    steps.push(str_of("classify-extensions"));
+    steps.push(str_of("load-buffers"));
+    steps.push(str_of("create-buffer-views"));
+    steps.push(str_of("create-images"));
+    steps.push(str_of("create-textures:srgb-base-emissive"));
+    steps.push(str_of("create-nodes"));
+    steps.push(str_of("create-scenes"));
+    steps.push(str_of("create-lights:KHR_lights_punctual"));
+    steps.push(str_of("create-cameras"));
+    steps.push(str_of("create-meshes"));
+    steps.push(str_of("create-animations"));
+    steps.push(str_of("create-materials"));
+    steps.push(str_of("create-skins"));
+    steps.push(str_of("link-skins"));
+    steps.push(match kind {
+        AssetType::Model => str_of("open-model"),
+        AssetType::Animation => str_of("open-animation"),
+        _ => str_of("open-container:spawn-render-material-texture-animation-assets"),
+    });
+    Ok(steps)
+}

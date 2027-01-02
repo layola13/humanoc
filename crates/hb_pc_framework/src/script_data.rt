@@ -1,0 +1,706 @@
+// Script component data: script types, instances and
+// attributes (playcanvas/engine MIT, src/framework/
+// components/script/{component,system}.js + src/framework/
+// script.js ScriptType surface, semantic reimplementation).
+//
+// Upstream model copied: a ScriptComponent holds ordered
+// script instances; the ScriptComponentSystem keeps every
+// component in an ever-increasing execution order and
+// dispatches initialize / postInitialize / update /
+// postUpdate to enabled components in that order. Instance
+// lifecycle: initialize once (when first enabled after
+// preloading ends), postInitialize once after initialize
+// (onPostStateChange), update/postUpdate per frame while
+// enabled. Attributes are schema-declared with defaults;
+// create() attributes override by name.
+//
+// Deviations, loud instead of silent/deferred: creating a
+// script whose type was never registered fails (upstream
+// awaits registration), duplicate instance on one entity
+// fails (upstream warns and returns the existing one),
+// unknown attribute / wrong attribute type fails
+// (upstream warns and drops). Script hooks are plain fn
+// pointers receiving &mut HumanApp, entity, script name
+// and dt — no closures, no reflection.
+//
+// Instance enabled state (Script.enabled getter upstream)
+// is effective: instance self flag && script component
+// enabled && entity enabled-in-hierarchy. Effective flips
+// driven by entity/component enable waves are delivered
+// from entity_ops through notify_script_state below, in
+// the upstream setter order per instance: 'enable' event
+// (on_enable hook), then initialize once, with
+// postInitialize deferred to the post-state-change wave
+// (ScriptComponent.onEnable/_beingEnabled upstream), so
+// every instance in the wave initializes before any
+// postInitializes. Before start (preloading) the enable
+// event still fires on a flip but initialize waits for
+// the systems initialize dispatch, as upstream preloading
+// defers it. Attribute values are typed against the
+// schema default kind on create and on
+// set_script_attribute; entity attributes remap on clone
+// (resolveDuplicatedEntityReferenceProperties slice).
+
+use hb_app::HumanApp;
+use hb_ecs::Entity;
+
+use crate::app::PcApp;
+use crate::component_kind::PcComponentKind;
+use crate::error::{PcError, PcResult};
+
+/// One script lifecycle method (initialize / postInitialize
+/// / update / postUpdate / onEnable / onDisable / destroy).
+/// dt is 0 outside update/postUpdate.
+pub type PcScriptHook =
+    fn(&mut HumanApp, Entity, &str, f32) -> PcResult<()>;
+
+#[derive(Clone, Copy)]
+pub struct PcScriptHooks {
+    pub initialize: Option<PcScriptHook>,
+    pub post_initialize: Option<PcScriptHook>,
+    pub update: Option<PcScriptHook>,
+    pub post_update: Option<PcScriptHook>,
+    pub on_enable: Option<PcScriptHook>,
+    pub on_disable: Option<PcScriptHook>,
+    pub destroy: Option<PcScriptHook>,
+}
+
+impl PcScriptHooks {
+    pub fn none() -> PcScriptHooks {
+        PcScriptHooks {
+            initialize: None,
+            post_initialize: None,
+            update: None,
+            post_update: None,
+            on_enable: None,
+            on_disable: None,
+            destroy: None,
+        }
+    }
+}
+
+/// Attribute value kinds (script attribute schema types
+/// reduced to the value shapes this layer can carry;
+/// entity/asset references are opaque ids / Entity).
+#[derive(Drop, Clone, PartialEq, Debug)]
+pub enum PcScriptAttributeValue {
+    Boolean(bool),
+    Number(f32),
+    String(String),
+    Vec2([f32; 2]),
+    Vec3([f32; 3]),
+    Vec4([f32; 4]),
+    Color([f32; 4]),
+    Entity(Option<Entity>),
+    Asset(Option<u64>),
+}
+
+impl PcScriptAttributeValue {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            PcScriptAttributeValue::Boolean(_) => "boolean",
+            PcScriptAttributeValue::Number(_) => "number",
+            PcScriptAttributeValue::String(_) => "string",
+            PcScriptAttributeValue::Vec2(_) => "vec2",
+            PcScriptAttributeValue::Vec3(_) => "vec3",
+            PcScriptAttributeValue::Vec4(_) => "vec4",
+            PcScriptAttributeValue::Color(_) => "rgb",
+            PcScriptAttributeValue::Entity(_) => "entity",
+            PcScriptAttributeValue::Asset(_) => "asset",
+        }
+    }
+
+    pub fn validate(&self, script: &str, attr: &str) -> PcResult<()> {
+        let bad = |reason: &str| {
+            PcError::invalid_data(
+                "script",
+                attr,
+                format!("{}: {}", script, reason).as_str(),
+            )
+        };
+        match self {
+            PcScriptAttributeValue::Number(v) => {
+                if v.is_finite() {
+                    Ok(())
+                } else {
+                    Err(bad("number not finite"))
+                }
+            }
+            PcScriptAttributeValue::Vec2(v) => {
+                if v[0].is_finite() && v[1].is_finite() {
+                    Ok(())
+                } else {
+                    Err(bad("vec2 not finite"))
+                }
+            }
+            PcScriptAttributeValue::Vec3(v) => {
+                if v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
+                {
+                    Ok(())
+                } else {
+                    Err(bad("vec3 not finite"))
+                }
+            }
+            PcScriptAttributeValue::Vec4(v)
+            | PcScriptAttributeValue::Color(v) => {
+                if v[0].is_finite()
+                    && v[1].is_finite()
+                    && v[2].is_finite()
+                    && v[3].is_finite()
+                {
+                    Ok(())
+                } else {
+                    Err(bad("vec4/color not finite"))
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// One schema attribute: name + default value. The default
+/// also fixes the accepted kind for create() overrides.
+#[derive(Drop, Clone)]
+pub struct PcScriptAttributeDef {
+    pub name: String,
+    pub default: PcScriptAttributeValue,
+}
+
+/// A registered script type (ScriptRegistry entry).
+#[derive(Drop, Clone)]
+pub struct PcScriptType {
+    pub name: String,
+    pub hooks: PcScriptHooks,
+    pub attributes: Vec<PcScriptAttributeDef>,
+}
+
+impl PcScriptType {
+    pub fn new(name: &str, hooks: PcScriptHooks) -> PcScriptType {
+        PcScriptType {
+            name: String::from(name),
+            hooks,
+            attributes: Vec::new(),
+        }
+    }
+
+    pub fn validate(&self) -> PcResult<()> {
+        if self.name.is_empty() {
+            return Err(PcError::InvalidName(String::new()));
+        }
+        let mut i = 0usize;
+        while i < self.attributes.len() {
+            if self.attributes[i].name.is_empty() {
+                return Err(PcError::invalid_data(
+                    "script",
+                    "attributes",
+                    "empty attribute name",
+                ));
+            }
+            self.attributes[i]
+                .default
+                .validate(self.name.as_str(), self.attributes[i].name.as_str())?;
+            let mut j = i + 1;
+            while j < self.attributes.len() {
+                if self.attributes[i].name == self.attributes[j].name {
+                    return Err(PcError::invalid_data(
+                        "script",
+                        "attributes",
+                        "duplicate attribute name",
+                    ));
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    fn attribute_def(&self, name: &str) -> Option<&PcScriptAttributeDef> {
+        let mut i = 0usize;
+        while i < self.attributes.len() {
+            if self.attributes[i].name.as_str() == name {
+                return Some(&self.attributes[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// initializeAttributes: defaults filled, create()
+    /// overrides applied by name; unknown name or kind
+    /// mismatch is loud and nothing is half-applied
+    /// (validated before the instance is built).
+    pub fn build_attributes(
+        &self,
+        overrides: &Vec<(String, PcScriptAttributeValue)>,
+    ) -> PcResult<Vec<(String, PcScriptAttributeValue)>> {
+        let mut out: Vec<(String, PcScriptAttributeValue)> = Vec::new();
+        let mut i = 0usize;
+        while i < self.attributes.len() {
+            out.push((
+                self.attributes[i].name.clone(),
+                self.attributes[i].default.clone(),
+            ));
+            i += 1;
+        }
+        let mut o = 0usize;
+        while o < overrides.len() {
+            let (name, value) = &overrides[o];
+            match self.attribute_def(name.as_str()) {
+                None => {
+                    return Err(PcError::invalid_data(
+                        "script",
+                        name.as_str(),
+                        "unknown attribute",
+                    ))
+                }
+                Some(def) => {
+                    if def.default.kind_name() != value.kind_name() {
+                        return Err(PcError::invalid_data(
+                            "script",
+                            name.as_str(),
+                            "attribute kind mismatch",
+                        ));
+                    }
+                    value.validate(self.name.as_str(), name.as_str())?;
+                    let mut s = 0usize;
+                    while s < out.len() {
+                        if out[s].0.as_str() == name.as_str() {
+                            out[s].1 = value.clone();
+                            break;
+                        }
+                        s += 1;
+                    }
+                }
+            }
+            o += 1;
+        }
+        Ok(out)
+    }
+}
+
+/// One live script instance on an entity.
+#[derive(Drop, Clone)]
+pub struct PcScriptInstance {
+    pub name: String,
+    pub enabled: bool,
+    pub attributes: Vec<(String, PcScriptAttributeValue)>,
+    pub initialized: bool,
+    pub post_initialized: bool,
+}
+
+impl PcScriptInstance {
+    pub fn attribute(
+        &self,
+        name: &str,
+    ) -> Option<&PcScriptAttributeValue> {
+        let mut i = 0usize;
+        while i < self.attributes.len() {
+            if self.attributes[i].0.as_str() == name {
+                return Some(&self.attributes[i].1);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Clone slice of resolveDuplicatedEntityReference-
+    /// Properties for script attributes: an entity
+    /// attribute pointing inside the duplicated subtree
+    /// (present in `map`, original -> clone) is repointed
+    /// at the clone; references outside the subtree, null
+    /// references and non-entity values are kept verbatim.
+    /// Returns how many attributes were remapped.
+    pub fn remap_entity_attributes(
+        &mut self,
+        map: &Vec<(Entity, Entity)>,
+    ) -> usize {
+        let mut remapped = 0usize;
+        let mut i = 0usize;
+        while i < self.attributes.len() {
+            if let PcScriptAttributeValue::Entity(Some(target)) =
+                self.attributes[i].1
+            {
+                let mut m = 0usize;
+                while m < map.len() {
+                    if map[m].0 == target {
+                        self.attributes[i].1 =
+                            PcScriptAttributeValue::Entity(Some(map[m].1));
+                        remapped += 1;
+                        break;
+                    }
+                    m += 1;
+                }
+            }
+            i += 1;
+        }
+        remapped
+    }
+}
+
+/// ScriptComponent data row: instances in creation order
+/// plus the system execution order assigned at
+/// addComponent (ever-increasing, never reused).
+#[derive(Drop, Clone)]
+pub struct PcScriptData {
+    pub execution_order: u64,
+    pub instances: Vec<PcScriptInstance>,
+}
+
+impl PcScriptData {
+    pub fn new(execution_order: u64) -> PcScriptData {
+        PcScriptData {
+            execution_order,
+            instances: Vec::new(),
+        }
+    }
+
+    pub fn find(&self, name: &str) -> Option<usize> {
+        let mut i = 0usize;
+        while i < self.instances.len() {
+            if self.instances[i].name.as_str() == name {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.find(name).is_some()
+    }
+
+    /// ScriptComponent.move(name, index): reorder instances
+    /// (execution order within the component). Out-of-range
+    /// index is loud (upstream clamps silently).
+    pub fn move_instance(
+        &mut self,
+        entity_bits: u64,
+        name: &str,
+        index: usize,
+    ) -> PcResult<()> {
+        let from = match self.find(name) {
+            Some(i) => i,
+            None => {
+                return Err(PcError::MissingScript {
+                    entity_bits,
+                    name: String::from(name),
+                })
+            }
+        };
+        if index >= self.instances.len() {
+            return Err(PcError::invalid_data(
+                "script",
+                "move",
+                "index out of range",
+            ));
+        }
+        let instance = self.instances.remove(from);
+        self.instances.insert(index, instance);
+        Ok(())
+    }
+
+    /// Every instance's entity attributes remapped through
+    /// a clone map (see PcScriptInstance slice). Returns
+    /// the total remapped count.
+    pub fn remap_entity_attributes(
+        &mut self,
+        map: &Vec<(Entity, Entity)>,
+    ) -> usize {
+        let mut remapped = 0usize;
+        let mut i = 0usize;
+        while i < self.instances.len() {
+            remapped += self.instances[i].remap_entity_attributes(map);
+            i += 1;
+        }
+        remapped
+    }
+}
+
+impl PcApp {
+    fn script_row_index(&self, entity: Entity) -> Option<usize> {
+        let mut i = 0usize;
+        while i < self.data.scripts.len() {
+            if self.data.scripts[i].0 == entity {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn script_instance_at(
+        &self,
+        entity: Entity,
+        name: &str,
+    ) -> PcResult<(usize, usize)> {
+        if !self.has_component(entity, PcComponentKind::Script) {
+            return Err(PcError::MissingComponent {
+                entity_bits: entity.to_bits(),
+                kind: String::from("script"),
+            });
+        }
+        let row = match self.script_row_index(entity) {
+            Some(i) => i,
+            None => {
+                return Err(PcError::MissingComponent {
+                    entity_bits: entity.to_bits(),
+                    kind: String::from("script"),
+                })
+            }
+        };
+        match self.data.scripts[row].1.find(name) {
+            Some(at) => Ok((row, at)),
+            None => Err(PcError::MissingScript {
+                entity_bits: entity.to_bits(),
+                name: String::from(name),
+            }),
+        }
+    }
+
+    /// Script.enabled getter: instance self flag &&
+    /// script component enabled && entity effectively
+    /// enabled. Missing component/instance is loud.
+    pub fn script_effectively_enabled(
+        &self,
+        entity: Entity,
+        name: &str,
+    ) -> PcResult<bool> {
+        let (row, at) = self.script_instance_at(entity, name)?;
+        if !self.data.scripts[row].1.instances[at].enabled {
+            return Ok(false);
+        }
+        match self.component_enabled(entity, PcComponentKind::Script) {
+            Ok(true) => Ok(self.is_enabled(entity)),
+            _ => Ok(false),
+        }
+    }
+
+    /// Typed attribute read: the instance's current value,
+    /// cloned. Unknown script or attribute name is loud
+    /// (upstream reads undefined silently).
+    pub fn script_attribute(
+        &self,
+        entity: Entity,
+        script: &str,
+        attribute: &str,
+    ) -> PcResult<PcScriptAttributeValue> {
+        let (row, at) = self.script_instance_at(entity, script)?;
+        match self.data.scripts[row].1.instances[at].attribute(attribute) {
+            Some(value) => Ok(value.clone()),
+            None => Err(PcError::invalid_data(
+                "script",
+                attribute,
+                "unknown attribute",
+            )),
+        }
+    }
+
+    /// Typed attribute write against the schema: the value
+    /// kind must match the attribute default kind, numbers
+    /// must be finite, and an entity reference must name a
+    /// live entity of this app (upstream resolves the guid
+    /// and silently nulls a miss). Validation runs before
+    /// the write, so a rejected value leaves the old one
+    /// in place — never half-applied.
+    pub fn set_script_attribute(
+        &mut self,
+        entity: Entity,
+        script: &str,
+        attribute: &str,
+        value: PcScriptAttributeValue,
+    ) -> PcResult<()> {
+        self.require_live("set script attribute")?;
+        let (row, at) = self.script_instance_at(entity, script)?;
+        let script_type = match self.script_type(script) {
+            Some(t) => t,
+            None => {
+                return Err(PcError::UnknownScriptType(String::from(script)))
+            }
+        };
+        let def = match script_type.attribute_def(attribute) {
+            Some(def) => def.clone(),
+            None => {
+                return Err(PcError::invalid_data(
+                    "script",
+                    attribute,
+                    "unknown attribute",
+                ))
+            }
+        };
+        if def.default.kind_name() != value.kind_name() {
+            return Err(PcError::invalid_data(
+                "script",
+                attribute,
+                "attribute kind mismatch",
+            ));
+        }
+        value.validate(script, attribute)?;
+        if let PcScriptAttributeValue::Entity(Some(target)) = value {
+            if self.record(target).is_none() {
+                return Err(PcError::invalid_data(
+                    "script",
+                    attribute,
+                    "entity attribute reference is not a live entity",
+                ));
+            }
+        }
+        let instance = &mut self.data.scripts[row].1.instances[at];
+        let mut i = 0usize;
+        while i < instance.attributes.len() {
+            if instance.attributes[i].0.as_str() == attribute {
+                instance.attributes[i].1 = value;
+                return Ok(());
+            }
+            i += 1;
+        }
+        // Schema-known but absent from the instance cannot
+        // happen through create(); fail loud rather than
+        // silently growing the attribute list.
+        Err(PcError::invalid_data(
+            "script",
+            attribute,
+            "attribute missing on instance",
+        ))
+    }
+
+    /// Effective-state flip delivery for one entity's
+    /// script instances, called from entity_ops when the
+    /// entity or the script component flips and the other
+    /// half of the effective state already holds
+    /// (ScriptComponent._checkState upstream). Per
+    /// self-enabled instance, in instance order: on_enable
+    /// then initialize-once when enabling (initialize only
+    /// after start; preloading defers it to the systems
+    /// initialize dispatch), on_disable when disabling.
+    /// postInitialize is not fired here: it belongs to the
+    /// post-state-change wave (post_initialize_scripts),
+    /// so a whole wave initializes before any instance
+    /// postInitializes. Self-disabled instances never
+    /// flip and receive nothing.
+    pub(crate) fn notify_script_state(
+        &mut self,
+        entity: Entity,
+        now_enabled: bool,
+    ) -> PcResult<()> {
+        let row = match self.script_row_index(entity) {
+            Some(i) => i,
+            None => return Ok(()),
+        };
+        let mut names: Vec<String> = Vec::new();
+        let mut i = 0usize;
+        while i < self.data.scripts[row].1.instances.len() {
+            let instance = &self.data.scripts[row].1.instances[i];
+            if instance.enabled {
+                names.push(instance.name.clone());
+            }
+            i += 1;
+        }
+        let mut n = 0usize;
+        while n < names.len() {
+            let name = names[n].clone();
+            let hooks = match self.script_type(name.as_str()) {
+                Some(t) => t.hooks,
+                None => PcScriptHooks::none(),
+            };
+            if now_enabled {
+                if let Some(hook) = hooks.on_enable {
+                    hook(&mut self.app, entity, name.as_str(), 0.0)?;
+                }
+                if self.started {
+                    // _initialized set before the call,
+                    // upstream order.
+                    let mut fire = false;
+                    if let Some(row) = self.script_row_index(entity) {
+                        if let Some(at) =
+                            self.data.scripts[row].1.find(name.as_str())
+                        {
+                            let instance =
+                                &mut self.data.scripts[row].1.instances[at];
+                            if instance.enabled && !instance.initialized {
+                                instance.initialized = true;
+                                fire = true;
+                            }
+                        }
+                    }
+                    if fire {
+                        if let Some(hook) = hooks.initialize {
+                            hook(&mut self.app, entity, name.as_str(), 0.0)?;
+                        }
+                    }
+                }
+            } else if let Some(hook) = hooks.on_disable {
+                hook(&mut self.app, entity, name.as_str(), 0.0)?;
+            }
+            n += 1;
+        }
+        Ok(())
+    }
+
+    /// ScriptComponent.onPostStateChange slice: every
+    /// initialized, not-yet-post-initialized, effectively
+    /// enabled instance postInitializes once, in instance
+    /// order. Called from the enable wave's post phase
+    /// and from component enable outside an entity wave.
+    pub(crate) fn post_initialize_scripts(
+        &mut self,
+        entity: Entity,
+    ) -> PcResult<()> {
+        if !self.started {
+            return Ok(());
+        }
+        match self.component_enabled(entity, PcComponentKind::Script) {
+            Ok(true) => {}
+            _ => return Ok(()),
+        }
+        if !self.is_enabled(entity) {
+            return Ok(());
+        }
+        let row = match self.script_row_index(entity) {
+            Some(i) => i,
+            None => return Ok(()),
+        };
+        let mut names: Vec<String> = Vec::new();
+        let mut i = 0usize;
+        while i < self.data.scripts[row].1.instances.len() {
+            let instance = &self.data.scripts[row].1.instances[i];
+            if instance.enabled
+                && instance.initialized
+                && !instance.post_initialized
+            {
+                names.push(instance.name.clone());
+            }
+            i += 1;
+        }
+        let mut n = 0usize;
+        while n < names.len() {
+            let name = names[n].clone();
+            let mut fire = false;
+            if let Some(row) = self.script_row_index(entity) {
+                if let Some(at) = self.data.scripts[row].1.find(name.as_str())
+                {
+                    let instance =
+                        &mut self.data.scripts[row].1.instances[at];
+                    if instance.enabled
+                        && instance.initialized
+                        && !instance.post_initialized
+                    {
+                        instance.post_initialized = true;
+                        fire = true;
+                    }
+                }
+            }
+            if fire {
+                let hook = match self.script_type(name.as_str()) {
+                    Some(t) => t.hooks.post_initialize,
+                    None => None,
+                };
+                if let Some(hook) = hook {
+                    hook(&mut self.app, entity, name.as_str(), 0.0)?;
+                }
+            }
+            n += 1;
+        }
+        Ok(())
+    }
+}

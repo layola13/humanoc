@@ -1,0 +1,511 @@
+// hb_gpu::env_atlas — true PlayCanvas envAtlas sampling
+// (line3, 2027-01-01): the real prefiltered RGBP atlas
+// asset (examples/assets/cubemaps/*-env-atlas.png,
+// TEXTURETYPE_RGBP, mipmaps=false) sampled exactly as
+// the upstream lit chunks do, replacing the procedural
+// studio stand-in (env_ibl.rt) wherever atlas bytes are
+// present. Transcribed from refs/playcanvas (MIT):
+//   common/frag/envAtlas.js   atlasSize/seam/mapUv/
+//                             mapRoughnessUv/mapShinyUv
+//   common/frag/spherical.js  toSphericalUv
+//   common/frag/decode.js     decodeRGBP
+//   lit/frag/reflectionEnv.js calcReflection (non-HQ:
+//                             scene envAtlas without a
+//                             skybox cubemap — welcome/car)
+//   lit/frag/ambient.js       ENVALATLAS ambient rect
+//   lit/frag/cubeMapProject.js BOX projection
+//   scene.js envAtlas setter  clamp-to-edge, FILTER_
+//                             LINEAR both, mipmaps=false
+// Texture flipY defaults false upstream, so PNG row 0
+// is v=0 (no vertical flip anywhere in this module;
+// a Vulkan upload of the same rows matches, since
+// SPIR-V v=0 also reads the first row).
+//
+// Atlas layout (512-fixed shader constants even when
+// the asset is 1024, e.g. car-showroom: rects are
+// normalized, only the 1/512 seam is absolute):
+//   roughness levels 0..5: rect (0, 1-t, t, t/2),
+//     t = 1/2^level, top-left stacked equirects
+//   shiny levels: rect (1-t, 1-t, t, t/2), top-right
+//   ambient: rect (128, 384, 64, 32)/512
+// level = saturate(1-gloss)*5; ilevel=floor(level).
+// ilevel 0 reads the shiny rect at the derivative mip
+// level (shinyMipLevel needs dFdx/dFdy: CPU callers
+// pass it explicitly, GPU shader computes it), blended
+// toward roughness level 1; ilevel>0 blends roughness
+// ilevel -> ilevel+1 by the fractional part. That is
+// the whole mip/roughness selection — there is no
+// texture mip chain (mipmaps=false), levels are atlas
+// rects, bilinear within the rect only.
+//
+// Semantics gates (hb_pc_material::env is the registry
+// face; this is the sampling face):
+//   useSkybox=false (and no material env) -> no env
+//     term at all, exactly zero, never a fallback.
+//   skyboxIntensity scales scene-env samples only
+//     (processEnvironment); welcome 0.25, car 2.6.
+//   box projection (car roomBox centre [0,2.5,0] half
+//     [9,2.5,11]) reprojects the reflection ray exit
+//     from the box centre before the x-flip/spherical
+//     map; welcome has none.
+// cubeMapRotation is identity here (neither example
+// rotates); a stated rotation is a registered residual,
+// not silently applied. bob traced remains the sole
+// acceptance truth; atlas samples shape fast/fastpl
+// and pc-render frames only, never preview/ledger.
+
+/// Shader-fixed atlas size (envAtlas chunk), px.
+pub const ATLAS_SIZE: f32 = 512.0;
+/// 1px seam in normalized UV (envAtlas chunk).
+pub const SEAM: f32 = 1.0 / ATLAS_SIZE;
+/// Roughness levels packed in the atlas (0..=5).
+pub const ATLAS_LEVELS: f32 = 5.0;
+
+fn clampf(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+fn mixf(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        mixf(a[0], b[0], t),
+        mixf(a[1], b[1], t),
+        mixf(a[2], b[2], t),
+    ]
+}
+
+fn scale3(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn normalize(v: [f32; 3]) -> [f32; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let inv = 1.0 / if len > 0.000001 { len } else { 0.000001 };
+    scale3(v, inv)
+}
+
+/// decodeRGBP (decode chunk): raw is the normalized
+/// RGBA texel; alpha is the shared exponent face.
+pub fn decode_rgbp(raw: [f32; 4]) -> [f32; 3] {
+    let s = 8.0 - 7.0 * raw[3];
+    [
+        (raw[0] * s) * (raw[0] * s),
+        (raw[1] * s) * (raw[1] * s),
+        (raw[2] * s) * (raw[2] * s),
+    ]
+}
+
+/// mapUv (envAtlas chunk): equirect uv into rect
+/// [x, y, w, h] with the 1px seam inset.
+pub fn map_uv(uv: [f32; 2], rect: [f32; 4]) -> [f32; 2] {
+    [
+        mixf(rect[0] + SEAM, rect[0] + rect[2] - SEAM, uv[0]),
+        mixf(rect[1] + SEAM, rect[1] + rect[3] - SEAM, uv[1]),
+    ]
+}
+
+/// mapRoughnessUv (envAtlas chunk).
+pub fn map_roughness_uv(uv: [f32; 2], level: f32) -> [f32; 2] {
+    let t = 1.0 / level.exp2();
+    map_uv(uv, [0.0, 1.0 - t, t, t * 0.5])
+}
+
+/// mapShinyUv (envAtlas chunk).
+pub fn map_shiny_uv(uv: [f32; 2], level: f32) -> [f32; 2] {
+    let t = 1.0 / level.exp2();
+    map_uv(uv, [1.0 - t, 1.0 - t, t, t * 0.5])
+}
+
+/// toSphericalUv (spherical chunk). Caller applies the
+/// vec3(-1,1,1) x-flip first (reflection/ambient do).
+pub fn to_spherical_uv(dir: [f32; 3]) -> [f32; 2] {
+    const PI: f32 = 3.141592653589793;
+    let az = if dir[0] == 0.0 && dir[2] == 0.0 {
+        0.0
+    } else {
+        dir[0].atan2(dir[2])
+    };
+    let el = clampf(dir[1], -1.0, 1.0).asin();
+    let u = az / (PI * 2.0) + 0.5;
+    let v = el / PI + 0.5;
+    [u, 1.0 - v]
+}
+
+/// cubeMapProject BOX (cubeMapProject chunk), verbatim:
+/// ray/AABB exit reprojected from the box centre.
+/// env_ibl::box_project is the package-uniform variant
+/// (centre/half + epsilon); this is the upstream
+/// min/max form the lit shader runs.
+pub fn box_project(
+    dir: [f32; 3],
+    world: [f32; 3],
+    box_min: [f32; 3],
+    box_max: [f32; 3],
+) -> [f32; 3] {
+    let mut rb = [0.0f32; 3];
+    let mut c = 0;
+    while c < 3 {
+        // Exact-axis guard: upstream GLSL divides by the
+        // zero component and NaNs there (measure-zero in
+        // shader); the CPU face treats it unconstrained.
+        rb[c] = if dir[c] == 0.0 {
+            f32::INFINITY
+        } else if dir[c] > 0.0 {
+            (box_max[c] - world[c]) / dir[c]
+        } else {
+            (box_min[c] - world[c]) / dir[c]
+        };
+        c += 1;
+    }
+    let fa = rb[0].min(rb[1]).min(rb[2]);
+    let mut pos = [0.0f32; 3];
+    let mut c = 0;
+    while c < 3 {
+        let centre = (box_min[c] + box_max[c]) * 0.5;
+        pos[c] = world[c] + dir[c] * fa - centre;
+        c += 1;
+    }
+    normalize(pos)
+}
+
+/// Decoded atlas texels: RGBA8 rows, row 0 = v 0
+/// (flipY=false, header). Square, power-of-two side
+/// (512 studio / 1024 car-showroom measured).
+#[derive(Drop)]
+pub struct EnvAtlas {
+    pub size: usize,
+    pub rgba: Vec<u8>,
+}
+
+impl EnvAtlas {
+    pub fn new(size: usize, rgba: Vec<u8>) -> Result<EnvAtlas, String> {
+        if size < 64 || (size & (size - 1)) != 0 {
+            return Err(format!(
+                "env atlas size {} not a power of two >= 64",
+                size
+            ));
+        }
+        if rgba.len() != size * size * 4 {
+            return Err(format!(
+                "env atlas {}x{} needs {} RGBA bytes, got {}",
+                size,
+                size,
+                size * size * 4,
+                rgba.len()
+            ));
+        }
+        Ok(EnvAtlas { size, rgba })
+    }
+
+    fn texel(&self, x: usize, y: usize) -> [f32; 4] {
+        let i = (y * self.size + x) * 4;
+        [
+            self.rgba[i] as f32 / 255.0,
+            self.rgba[i + 1] as f32 / 255.0,
+            self.rgba[i + 2] as f32 / 255.0,
+            self.rgba[i + 3] as f32 / 255.0,
+        ]
+    }
+
+    /// Bilinear, clamp-to-edge (scene.js setter pins
+    /// ADDRESS_CLAMP_TO_EDGE + FILTER_LINEAR). Raw
+    /// texel space: RGBP decode happens after the
+    /// filter, exactly as texture2D + decodeRGBP.
+    pub fn sample_raw(&self, uv: [f32; 2]) -> [f32; 4] {
+        let s = self.size as f32;
+        let fx = clampf(uv[0] * s - 0.5, 0.0, s - 1.0);
+        let fy = clampf(uv[1] * s - 0.5, 0.0, s - 1.0);
+        let x0 = fx.floor() as usize;
+        let y0 = fy.floor() as usize;
+        let x1 = if x0 + 1 < self.size { x0 + 1 } else { x0 };
+        let y1 = if y0 + 1 < self.size { y0 + 1 } else { y0 };
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+        let a = self.texel(x0, y0);
+        let b = self.texel(x1, y0);
+        let c = self.texel(x0, y1);
+        let d = self.texel(x1, y1);
+        let mut out = [0.0f32; 4];
+        let mut i = 0;
+        while i < 4 {
+            out[i] = mixf(
+                mixf(a[i], b[i], tx),
+                mixf(c[i], d[i], tx),
+                ty,
+            );
+            i += 1;
+        }
+        out
+    }
+
+    pub fn sample_rgbp(&self, uv: [f32; 2]) -> [f32; 3] {
+        decode_rgbp(self.sample_raw(uv))
+    }
+
+    /// calcReflection (reflectionEnv chunk, non-HQ).
+    /// `gloss` is material glossiness 0..1 (level =
+    /// saturate(1-gloss)*5). `shiny_level` is the
+    /// derivative mip level shinyMipLevel computes in
+    /// shader (clamped 0..5 there); CPU callers state
+    /// it (0 = sharpest shiny rect). `box` is
+    /// (world, min, max) when cubeMapProjection=BOX.
+    /// Returns the unscaled env colour: skyboxIntensity
+    /// / useSkybox gating is process_environment below.
+    pub fn reflection(
+        &self,
+        refl_dir: [f32; 3],
+        gloss: f32,
+        shiny_level: f32,
+        box_proj: Option<([f32; 3], [f32; 3], [f32; 3])>,
+    ) -> [f32; 3] {
+        let projected = match box_proj {
+            Some((world, bmin, bmax)) => {
+                box_project(refl_dir, world, bmin, bmax)
+            }
+            None => refl_dir,
+        };
+        let dir = [-projected[0], projected[1], projected[2]];
+        let uv = to_spherical_uv(normalize(dir));
+        let level = clampf(1.0 - gloss, 0.0, 1.0) * ATLAS_LEVELS;
+        let ilevel = level.floor();
+        let (uv0, uv1, weight) = if ilevel == 0.0 {
+            let l2 = clampf(shiny_level, 0.0, ATLAS_LEVELS);
+            let il2 = l2.floor();
+            (
+                map_shiny_uv(uv, il2),
+                map_shiny_uv(uv, il2 + 1.0),
+                l2 - il2,
+            )
+        } else {
+            let u = map_roughness_uv(uv, ilevel);
+            (u, u, 0.0)
+        };
+        let linear0 = mix3(
+            self.sample_rgbp(uv0),
+            self.sample_rgbp(uv1),
+            weight,
+        );
+        let linear1 =
+            self.sample_rgbp(map_roughness_uv(uv, ilevel + 1.0));
+        mix3(linear0, linear1, level - ilevel)
+    }
+
+    /// addAmbient ENVALATLAS face (ambient chunk):
+    /// fixed rect (128, 384, 64, 32)/512 by normal.
+    pub fn ambient(&self, world_normal: [f32; 3]) -> [f32; 3] {
+        let n = normalize(world_normal);
+        let dir = normalize([-n[0], n[1], n[2]]);
+        let uv = map_uv(
+            to_spherical_uv(dir),
+            [
+                128.0 / ATLAS_SIZE,
+                384.0 / ATLAS_SIZE,
+                64.0 / ATLAS_SIZE,
+                32.0 / ATLAS_SIZE,
+            ],
+        );
+        self.sample_rgbp(uv)
+    }
+}
+
+/// processEnvironment + useSkybox gate for a scene-env
+/// sample (header): useSkybox=false is exactly zero
+/// (no env source resolved), otherwise the sample
+/// scales by skyboxIntensity. Negative/NaN intensity
+/// refuses loudly, never a silent clamp.
+pub fn process_environment(
+    color: [f32; 3],
+    use_skybox: bool,
+    skybox_intensity: f32,
+) -> Result<[f32; 3], String> {
+    if skybox_intensity != skybox_intensity
+        || skybox_intensity < 0.0
+    {
+        return Err(format!(
+            "skyboxIntensity {} must be finite and >= 0",
+            skybox_intensity
+        ));
+    }
+    if !use_skybox {
+        return Ok([0.0, 0.0, 0.0]);
+    }
+    Ok(scale3(color, skybox_intensity))
+}
+
+fn check(ok: bool, what: &str) -> Result<(), String> {
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("hb_gpu env atlas selftest failed: {}", what))
+    }
+}
+
+fn near(a: f32, b: f32, eps: f32) -> bool {
+    (a - b).abs() < eps
+}
+
+/// Synthetic 512 atlas: every texel encodes its rect
+/// level by brightness so level selection is readable.
+/// Roughness rect L (t=1/2^L) filled raw grey g with
+/// alpha 255 (decode scale 1, colour g^2); shiny rect
+/// filled brighter; ambient rect distinct.
+fn synthetic_atlas() -> EnvAtlas {
+    let size = 512usize;
+    let mut rgba = vec![0u8; size * size * 4];
+    let mut fill = |x0: usize, y0: usize, w: usize, h: usize,
+                    grey: u8| {
+        let mut y = y0;
+        while y < y0 + h {
+            let mut x = x0;
+            while x < x0 + w {
+                let i = (y * size + x) * 4;
+                rgba[i] = grey;
+                rgba[i + 1] = grey;
+                rgba[i + 2] = grey;
+                rgba[i + 3] = 255;
+                x += 1;
+            }
+            y += 1;
+        }
+    };
+    // Roughness level L: rect (0, 512-512/2^L, ..) in px
+    // (v down = row down, flipY=false). Grey 220-30L (dimmer with level).
+    let mut level = 0usize;
+    while level <= 6 {
+        let t = 512usize >> level.min(9);
+        if t >= 2 {
+            fill(0, 512 - t, t, t / 2, (220 - 30 * level) as u8);
+        }
+        level += 1;
+    }
+    // Shiny level 0: rect (0..512, 256..512) px is
+    // x 0..512? mapShinyUv L0 rect (0,0,1,0.5) in uv,
+    // rows 0..256. Fill last so it wins its overlap.
+    fill(0, 0, 512, 256, 250);
+    // Ambient rect px (128, 384, 64, 32).
+    fill(128, 384, 64, 32, 200);
+    EnvAtlas::new(size, rgba).expect("synthetic atlas")
+}
+
+pub fn selftest() -> Result<usize, String> {
+    let mut n = 0usize;
+
+    // RGBP decode pins: alpha 1 -> scale 1 (colour
+    // squared); alpha 0 -> scale 8 (64x headroom, the
+    // skybox chunk's >=64 highlight face).
+    let a1 = decode_rgbp([0.5, 0.25, 1.0, 1.0]);
+    let a0 = decode_rgbp([0.5, 0.5, 0.5, 0.0]);
+    check(
+        near(a1[0], 0.25, 1e-6)
+            && near(a1[1], 0.0625, 1e-6)
+            && near(a1[2], 1.0, 1e-6)
+            && near(a0[0], 16.0, 1e-5),
+        "decodeRGBP alpha scale",
+    )?;
+    n += 1;
+
+    // Rect mapping pins (seam inset included).
+    let r0 = map_roughness_uv([0.0, 0.0], 0.0);
+    let r1 = map_roughness_uv([1.0, 1.0], 1.0);
+    let s0 = map_shiny_uv([0.5, 0.5], 0.0);
+    check(
+        near(r0[0], SEAM, 1e-7)
+            && near(r0[1], SEAM, 1e-7)
+            && near(r1[0], 0.5 - SEAM, 1e-7)
+            && near(r1[1], 0.75 - SEAM, 1e-7)
+            && near(s0[0], 0.5, 1e-6)
+            && near(s0[1], 0.25, 1e-6),
+        "mapRoughnessUv/mapShinyUv rects",
+    )?;
+    n += 1;
+
+    // Spherical map: +Z is uv centre, +Y top (v 0),
+    // +X (after caller x-flip, dir -X) is u 0.25.
+    let cz = to_spherical_uv([0.0, 0.0, 1.0]);
+    let up = to_spherical_uv([0.0, 1.0, 0.0]);
+    let nx = to_spherical_uv([-1.0, 0.0, 0.0]);
+    check(
+        near(cz[0], 0.5, 1e-6)
+            && near(cz[1], 0.5, 1e-6)
+            && near(up[1], 0.0, 1e-6)
+            && near(nx[0], 0.25, 1e-6),
+        "toSphericalUv axes",
+    )?;
+    n += 1;
+
+    let atlas = synthetic_atlas();
+    let dir = normalize([0.3, 0.5, 0.8]);
+
+    // Gloss 1 (level 0) reads the shiny rect (grey 250
+    // -> (250/255)^2 ~ 0.961), gloss 0 (level 5) reads
+    // roughness rect 5/6 blend, far dimmer; mid gloss
+    // sits between (level selection is monotone here).
+    let sharp = atlas.reflection(dir, 1.0, 0.0, None)[0];
+    let mid = atlas.reflection(dir, 0.5, 0.0, None)[0];
+    let rough = atlas.reflection(dir, 0.0, 0.0, None)[0];
+    check(
+        near(sharp, 0.961, 0.01)
+            && rough < mid && mid < sharp
+            && rough > 0.0,
+        "gloss selects shiny/roughness levels",
+    )?;
+    n += 1;
+
+    // Ambient rect is its own sample (grey 200 ->
+    // 0.615), independent of reflection gloss.
+    let amb = atlas.ambient([0.0, 1.0, 0.0])[0];
+    check(near(amb, 0.615, 0.01), "ambient rect sample")?;
+    n += 1;
+
+    // Box projection: car roomBox, off-centre point
+    // bends the direction, centre point does not.
+    let bmin = [-9.0, 0.0, -11.0];
+    let bmax = [9.0, 5.0, 11.0];
+    let bent = box_project(dir, [6.0, 1.0, 0.0], bmin, bmax);
+    let centred = box_project(dir, [0.0, 2.5, 0.0], bmin, bmax);
+    check(
+        (bent[0] - dir[0]).abs() > 0.03
+            && near(centred[0], dir[0], 1e-5)
+            && near(centred[1], dir[1], 1e-5),
+        "box projection bend/centre",
+    )?;
+    n += 1;
+
+    // useSkybox/intensity semantics: off is exact zero,
+    // welcome 0.25 and car 2.6 scale linearly, negative
+    // refuses loudly.
+    let col = [0.8, 0.4, 0.2];
+    let off = process_environment(col, false, 2.6)?;
+    let welcome = process_environment(col, true, 0.25)?;
+    let car = process_environment(col, true, 2.6)?;
+    check(
+        off == [0.0, 0.0, 0.0]
+            && near(welcome[0], 0.2, 1e-6)
+            && near(car[0], 2.08, 1e-5)
+            && process_environment(col, true, -1.0).is_err(),
+        "useSkybox gate + skyboxIntensity scale",
+    )?;
+    n += 1;
+
+    // Atlas shape validation refuses loudly.
+    check(
+        EnvAtlas::new(512, vec![0u8; 16]).is_err()
+            && EnvAtlas::new(500, vec![0u8; 500 * 500 * 4])
+                .is_err()
+            && EnvAtlas::new(1024, vec![0u8; 1024 * 1024 * 4])
+                .is_ok(),
+        "atlas size/byte validation",
+    )?;
+    n += 1;
+
+    Ok(n)
+}

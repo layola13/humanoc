@@ -1,0 +1,558 @@
+# humanoc effect rendering on GitHub Actions (user directive
+# 2026-12-30: rendering moves to Actions; local machines only do
+# the equivalent compile + Extract check, see AGENTS.md
+# "效果渲染走 GitHub Action" and docs/RENDER_CI.md).
+#
+# Pipeline per shard: OCaml 4.14.1 driver compiles hb_cli and bob
+# (bob/ submodule, read-only checkout) with the pinned Rattle
+# prebuilt 3237c1496 (--unproved, proof verification prohibited),
+# then every examples/<name>/main.rt in the shard slice goes
+# through examples_rattle/build_example.ml --render (compile
+# main.rt -> Extract equivalence -> gen.ml GLB -> bob eval
+# 854x480/150 frames/30fps gif -> verify) plus one 854x480
+# preview still from the same Extract project. A failing example
+# is registered in the shard results TSV and never aborts the
+# batch; the summary job aggregates all shards and fails the run
+# if any example failed, after uploading the report.
+# No Python anywhere in this workflow: shell + OCaml only.
+name: render-examples
+
+on:
+  push:
+    branches: [main]
+    # Docs/gallery-only pushes render identical output; skipping
+    # them also stops preview回仓 commits from retriggering a
+    # full render. A push mixing code with docs still runs.
+    paths-ignore:
+      - "docs/**"
+      - "preview/**"
+      - "**/*.md"
+  workflow_dispatch:
+    inputs:
+      only_examples:
+        description: "Comma-separated example names (empty = all examples with main.rt)"
+        required: false
+        default: ""
+        type: string
+
+# Do NOT cancel in progress: with 8 lines pushing every minute,
+# cancel-in-progress starved the render completely (runs 1-3 and
+# 5-10 all cancelled, none ever finished; setup-ocaml alone
+# takes ~4 min). With cancel-in-progress: false the running
+# render completes, at most one newer run stays pending, and a
+# still newer push replaces that pending run instead of piling
+# up a queue.
+concurrency:
+  # v2: run 25 shard 2 hung in the apt step from 10:48 UTC
+  # (36+ min, pre-timeout workflow, job timeout 330 min) and
+  # with cancel-in-progress: false it blocks every later run
+  # in the old group. Renaming the group escapes the zombie
+  # run; the apt step timeout above prevents a recurrence.
+  # If a zombie ever recurs, bump the version again.
+  group: render-examples-v2-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # Pinned Rattle toolchain (repo record: PLAN.md / BUILD-INFO of
+  # the local install). Prebuilt compiler from
+  # Abreto/rattle-prebuilt release build-3237c1496, stdlib source
+  # from anthropics/rattle at the same commit; the extracted
+  # compiler binary must match this SHA-256 or the job fails.
+  RATTLE_RELEASE_TAG: build-3237c1496
+  RATTLE_COMMIT: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+  RATTLE_SHA256: f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0
+  # Pinned mpfb2 CC0 data (src/mpfb/data only; GPL code never
+  # fetched into the render path, AGENTS.md license red line).
+  # Pin = HEAD of the local reference clone ~/workspace/refs/mpfb2
+  # the human examples were calibrated against. Their gen.ml read
+  # $MPFB_DATA and otherwise fall back to
+  # ~/workspace/refs/mpfb2/src/mpfb/data, which does not exist on
+  # a runner (run 24: clothing/human/human_full/human_rig/
+  # human_skin/human_white all failed that way; run 38:
+  # human_expression, added after the hardcoded name list).
+  # Which examples get $MPFB_DATA is derived from gen.ml itself
+  # in the render step, never a hardcoded registry.
+  MPFB2_COMMIT: 74b8ef2fde85032d874160f626a8ea36b0980753
+  SHARD_COUNT: "16"
+  ONLY_EXAMPLES: ${{ inputs.only_examples }}
+
+jobs:
+  render:
+    name: render shard ${{ matrix.shard }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    env:
+      RATTLE: ${{ github.workspace }}/.ci/rattle/rattle
+      RATTLE_SRC: ${{ github.workspace }}/.ci/rattle-src/rattle
+    steps:
+      - name: Checkout (bob submodule, read-only)
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+          fetch-depth: 1
+
+      # ubuntu-24.04 apt ocaml is exactly 4.14.1-1ubuntu1.
+      # ocaml/setup-ocaml@v3 left `ocaml` off PATH on this repo
+      # (run 17 diag: rattle sha/HEAD correct, ocaml command
+      # not found, exit 127), so install from apt and assert.
+      # Step timeout + apt acquire timeouts: run 25 shard 2 hung
+      # in this step from 10:48 UTC for 24+ min (other 15 shards
+      # done), and with cancel-in-progress: false a hung shard
+      # blocks the whole concurrency queue behind it (job timeout
+      # is 330 min). Fail this shard fast instead; the summary
+      # registers it red and the next run can start.
+      - name: OCaml 4.14.1 (driver/glue language, apt)
+        timeout-minutes: 10
+        run: |
+          set -eu
+          apt_opts="-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o DPkg::Lock::Timeout=60"
+          # Retry: a runner-side dpkg lock (unattended-upgrades)
+          # makes apt-get wait silently; bounded lock timeout +
+          # retries ride it out inside the 10 min step budget
+          # instead of hanging (run 25 shard 2) or failing the
+          # whole shard on first contention.
+          ok=0
+          for attempt in 1 2 3 4 5 6; do
+            if sudo apt-get ${apt_opts} update -qq \
+               && sudo apt-get ${apt_opts} install -y -qq ocaml-nox; then
+              ok=1; break
+            fi
+            echo "apt attempt ${attempt} failed, retrying"
+            sleep 20
+          done
+          [ "${ok}" = 1 ]
+          ocaml -version
+          ocaml -version 2>&1 | grep -q "4\.14\.1"
+
+      - name: Cache Rattle toolchain
+        id: rattle-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            .ci/rattle
+            .ci/rattle-src
+            # Precompiled std (tools/rattle_std.ml): stamp is a
+            # content fingerprint of compiler + std sources, so
+            # a stale cache re-precompiles instead of being used.
+            build/rattle-std
+          # v2: pre-cd8ff56 fetches cloned the moving stdlib HEAD;
+          # never reuse a toolchain cached from that era.
+          # v3: cache also carries build/rattle-std (precompiled
+          # .rti std, user 2026-12-31); v2 entries lack it and
+          # actions/cache never updates an existing key.
+          key: rattle-3237c1496-${{ env.RATTLE_SHA256 }}-v3
+
+      - name: Fetch pinned Rattle prebuilt + stdlib source
+        if: steps.rattle-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          mkdir -p .ci/rattle .ci/rattle-dist
+          asset_url="$(curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/Abreto/rattle-prebuilt/releases/tags/${RATTLE_RELEASE_TAG}" \
+            | jq -r '[.assets[] | select(.name | endswith(".tar.gz"))][0].browser_download_url')"
+          test -n "${asset_url}" && test "${asset_url}" != "null"
+          echo "rattle asset: ${asset_url}"
+          curl -fsSL -o .ci/rattle.tar.gz "${asset_url}"
+          tar -xzf .ci/rattle.tar.gz -C .ci/rattle-dist
+          found="$(find .ci/rattle-dist -type f -name rattle -printf '%d %p\n' | sort -n | head -n 1 | cut -d' ' -f2-)"
+          test -n "${found}"
+          cp "${found}" .ci/rattle/rattle
+          chmod +x .ci/rattle/rattle
+          notices="$(find .ci/rattle-dist -type d -name notices | head -n 1)"
+          if [ -n "${notices}" ]; then cp -R "${notices}" .ci/rattle/notices; fi
+          rm -rf .ci/rattle-dist .ci/rattle.tar.gz
+          # stdlib source only: sparse checkout of rattle/library
+          # (the only part tools/build.ml specs reference), pinned
+          # to the exact commit. Clone --no-checkout so the moving
+          # default branch is never checked out (run 4: clone HEAD
+          # != pin, verify failed every shard; cd8ff56 fetch +
+          # FETCH_HEAD checkout still failed verify on run 11, so
+          # check out the pinned SHA directly and assert here).
+          git clone --depth 1 --filter=blob:none --sparse --no-checkout \
+            https://github.com/anthropics/rattle.git .ci/rattle-src
+          git -C .ci/rattle-src sparse-checkout set rattle/library
+          git -C .ci/rattle-src fetch --depth 1 origin "${RATTLE_COMMIT}"
+          git -C .ci/rattle-src checkout --detach "${RATTLE_COMMIT}"
+          echo "rattle-src HEAD: $(git -C .ci/rattle-src rev-parse HEAD)"
+          ls .ci/rattle-src/rattle/library | head
+          echo "::warning title=fetch diag::rattle=$(ls -la .ci/rattle/rattle 2>&1) sha=$(sha256sum .ci/rattle/rattle 2>&1 | cut -d' ' -f1) head=$(git -C .ci/rattle-src rev-parse HEAD 2>&1) ocaml=$(ocaml -version 2>&1 || echo OCAML_FAILED)"
+
+      # Report every mismatch as an ::error annotation (visible
+      # via the public annotations API; job logs need admin
+      # rights, which the deploy key does not have).
+      - name: Verify Rattle pin (compiler hash + stdlib commit)
+        run: |
+          set -u
+          fail=0
+          echo "::warning title=verify diag::pwd=$(pwd) RATTLE=${RATTLE} ls=$(ls -la .ci/rattle 2>&1 | tr '\n' ';') ocaml=$(ocaml -version 2>&1 || echo OCAML_FAILED)"
+          actual_sha="$(sha256sum "${RATTLE}" 2>/dev/null | cut -d' ' -f1 || true)"
+          echo "rattle sha256: ${actual_sha} (pin ${RATTLE_SHA256})"
+          if [ "${actual_sha}" != "${RATTLE_SHA256}" ]; then
+            echo "::error title=rattle sha256 mismatch::actual=${actual_sha} pin=${RATTLE_SHA256} path=${RATTLE}"
+            fail=1
+          fi
+          head_commit="$(git -C .ci/rattle-src rev-parse HEAD 2>/dev/null || echo none)"
+          echo "rattle-src HEAD: ${head_commit} (pin ${RATTLE_COMMIT})"
+          if [ "${head_commit}" != "${RATTLE_COMMIT}" ]; then
+            echo "::error title=rattle-src HEAD mismatch::actual=${head_commit} pin=${RATTLE_COMMIT}"
+            fail=1
+          fi
+          if [ ! -x "${RATTLE}" ]; then
+            echo "::error title=rattle not executable::${RATTLE}"
+            fail=1
+          fi
+          if [ ! -d "${RATTLE_SRC}/library" ]; then
+            echo "::error title=rattle stdlib library missing::${RATTLE_SRC}/library"
+            fail=1
+          fi
+          ocaml_out="$(ocaml -version 2>&1 || echo OCAML_FAILED)"
+          echo "ocaml: ${ocaml_out}"
+          if [ "${ocaml_out}" = "OCAML_FAILED" ]; then
+            echo "::error title=ocaml -version failed::setup-ocaml PATH/switch broken"
+            fail=1
+          fi
+          exit "${fail}"
+
+      # Precompiled std (.rti) reuse: restored with the toolchain
+      # cache above; this step verifies the fingerprint stamp
+      # (re-precompiles only on compiler/std change) and makes
+      # sure the artifacts exist for the cache save. Every later
+      # build (hb_cli/bob/examples) calls the .rti roots as-is.
+      - name: Precompile Rattle std (.rti, shared cache)
+        run: |
+          set -eu
+          ocaml tools/build.ml std
+          test -f build/rattle-std/std.rti
+          test -f build/rattle-std/std.rts
+          ls build/rattle-std/
+
+      # ccache equivalent for Rattle: exact-key binary cache of
+      # hb_cli+bob. No restore-keys fallback on purpose: a stale
+      # binary must never render new sources.
+      - name: Cache hb_cli + bob binaries
+        id: binary-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/hb_cli
+            build/bob
+          key: hb-bob-rattle3237c1496-${{ hashFiles('crates/**/*.rt', 'tools/build.ml', 'tools/rattle_std.ml', 'bob/src/**/*.rt', 'bob/kernel/**/*.rt', 'bob/heap/**/*.rt') }}
+
+      - name: Compile hb_cli + bob (Rattle --unproved via OCaml driver)
+        if: steps.binary-cache.outputs.cache-hit != 'true'
+        run: |
+          set -eu
+          ocaml tools/build.ml all
+          test -x build/hb_cli
+          test -x build/bob
+
+      # CC0 data only, sparse + shallow at the pinned commit:
+      # clone --no-checkout so the moving default branch is never
+      # checked out (same pattern as the Rattle stdlib fetch).
+      - name: Cache mpfb2 CC0 data
+        id: mpfb2-cache
+        uses: actions/cache@v4
+        with:
+          path: .ci/mpfb2
+          key: mpfb2-cc0-data-${{ env.MPFB2_COMMIT }}-v1
+
+      - name: Fetch pinned mpfb2 CC0 data (sparse, shallow)
+        if: steps.mpfb2-cache.outputs.cache-hit != 'true'
+        run: |
+          set -eu
+          git clone --depth 1 --filter=blob:none --sparse --no-checkout \
+            https://github.com/makehumancommunity/mpfb2.git .ci/mpfb2
+          # --no-cone with an anchored pattern: cone mode would
+          # also materialise src/mpfb/*.py (GPL code); this lands
+          # only the CC0 data tree, zero .py in the workspace.
+          git -C .ci/mpfb2 sparse-checkout set --no-cone '/src/mpfb/data/'
+          git -C .ci/mpfb2 fetch --depth 1 origin "${MPFB2_COMMIT}"
+          git -C .ci/mpfb2 checkout --detach "${MPFB2_COMMIT}"
+          echo "mpfb2 HEAD: $(git -C .ci/mpfb2 rev-parse HEAD)"
+          ls .ci/mpfb2/src/mpfb/data | head
+
+      # Verify on every run, cache hit or not: a stale or partial
+      # cache must fail loudly here, not as per-example failures.
+      - name: Verify mpfb2 pin (commit + CC0 data sentinels)
+        run: |
+          set -u
+          fail=0
+          head_commit="$(git -C .ci/mpfb2 rev-parse HEAD 2>/dev/null || echo none)"
+          echo "mpfb2 HEAD: ${head_commit} (pin ${MPFB2_COMMIT})"
+          if [ "${head_commit}" != "${MPFB2_COMMIT}" ]; then
+            echo "::error title=mpfb2 HEAD mismatch::actual=${head_commit} pin=${MPFB2_COMMIT}"
+            fail=1
+          fi
+          for sentinel in \
+            .ci/mpfb2/src/mpfb/data/3dobjs/base.obj \
+            .ci/mpfb2/src/mpfb/data/rigs/standard/rig.default.json; do
+            if [ ! -f "${sentinel}" ]; then
+              echo "::error title=mpfb2 CC0 data missing::${sentinel}"
+              fail=1
+            fi
+          done
+          exit "${fail}"
+
+      - name: Render shard slice (video + preview, failures registered)
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          # set +e is load-bearing: the runner shell is bash -e,
+          # so a failing example would kill the whole shard
+          # before rc=$? could register it (run 21 shard 3).
+          set +e
+          set -u
+          mkdir -p artifact/preview artifact/video artifact/logs
+          results="artifact/results-shard-${SHARD}.tsv"
+          : > "${results}"
+          if [ -n "${ONLY_EXAMPLES}" ]; then
+            names="$(printf '%s' "${ONLY_EXAMPLES}" | tr ',' '\n' | sed 's/^ *//; s/ *$//' | grep -v '^$' | sort -u)"
+          else
+            names="$(for f in examples/*/main.rt; do basename "$(dirname "${f}")"; done | sort -u)"
+          fi
+          total="$(printf '%s\n' "${names}" | grep -c . || true)"
+          echo "shard ${SHARD}/${SHARD_COUNT}: ${total} candidate examples"
+          index=0
+          ok=0
+          failed=0
+          for name in ${names}; do
+            slice=$((index % SHARD_COUNT))
+            index=$((index + 1))
+            if [ "${slice}" -ne "${SHARD}" ]; then continue; fi
+            log="artifact/logs/${name}.log"
+            start="$(date +%s)"
+            echo "=== ${name} ===" | tee "${log}"
+            # Per-example render registry (docs/RENDER_CI.md):
+            # motion_blur / depth_of_field / volumetric_fog /
+            # ssao / ssr / spherical_area_lights / fog /
+            # fog_volumes are
+            # registered traced --spp 2 for video AND preview;
+            # scrolling_fog video --fast / preview traced
+            # spp2 (timeout governance, below);
+            # pan_orbit_camera_cad /
+            # pan_orbit_camera_custom_input_plugin traced
+            # --spp 8 (--fast denoise white squares on blades);
+            # pan_orbit_camera_ortho --fast with a 3600s video
+            # timeout and scrolling_fog --fast video with
+            # 2700s (line6 timeout governance, below).
+            # Registry mirrors tools/preview/traced_examples.txt
+            # and each .humanoc header --
+            # --fast draws no lens blur (depth_of_field), no fog
+            # beams (volumetric_fog, docs/FOG_CALIBRATION.md:
+            # traced beam/background 4.5x vs --fast 0.42x, no
+            # beam) and verify fail-closes. Everything else
+            # stays --fast. build_example.ml: --spp implies
+            # traced, --no-fast passed explicitly for the log;
+            # humanoc.ml render is traced by default and rejects
+            # --fast with --spp, so the traced preview drops
+            # --fast and keeps --spp 2.
+            video_timeout=1800
+            case "${name}" in
+              motion_blur|depth_of_field|volumetric_fog|ssao|ssr|spherical_area_lights|fog|fog_volumes|skybox|pccm|rotate_environment_map|light_textures|shadow_caster_receiver|sheen_subsurface)
+                video_args="--no-fast --spp 2"
+                preview_args="--spp 2"
+                ;;
+              scrolling_fog)
+                # Timeout governance (line4, run 241 rc=124;
+                # line6 re-measured 2026-12-31): traced spp2
+                # ~72-104s/frame locally (spp1 36s/frame),
+                # 150f >> any single-example timeout; video
+                # --fast (fog extinction only, registered
+                # quality residual), preview stays traced
+                # spp2 (similarity frame, 600s timeout).
+                # --fast trace is dominated by the 5 alpha
+                # density slices (removing them: 2f trace
+                # ~14-23s -> ~6s wall locally; spp/bounces
+                # probed no effect in drawn mode), measured
+                # 6-11s/frame trace on the shared-CPU local
+                # box after the slices landed, vs 5.4s/frame
+                # at governance time: video timeout 2700s
+                # registered margin, scene/preview unchanged.
+                video_args=""
+                preview_args="--spp 2"
+                video_timeout=2700
+                ;;
+              pan_orbit_camera_ortho)
+                # Timeout governance (line6, run 274 rc=124
+                # after run 256 ok, same --fast registry):
+                # 27 true PlaneEngine x 46 primitives =
+                # 1243 parts / 7,491,918 tris; local 2f
+                # --fast trace 43.3s (21.6s/frame, shared
+                # CPU), bvh 17.1s, load/verify residual
+                # ~94s per eval; --spp 4 and 1-of-3 area
+                # lights probed no trace gain (drawn mode),
+                # traced would be far slower. Scene and
+                # --fast preview unchanged (preview quality
+                # preserved); registered video timeout
+                # 3600s instead of cutting the true-asset
+                # grid. Part-merge/decimation registered
+                # residual in docs/RENDER_CI.md, not faked.
+                video_args=""
+                preview_args="--fast"
+                video_timeout=3600
+                ;;
+              reflection_probes|solari_reflections)
+                video_args="--no-fast --spp 4"
+                preview_args="--spp 4"
+                ;;
+              pan_orbit_camera_cad|pan_orbit_camera_custom_input_plugin|pan_orbit_camera_minimal)
+                video_args="--no-fast --spp 8"
+                preview_args="--spp 8"
+                ;;
+              *)
+                video_args=""
+                preview_args="--fast"
+                ;;
+            esac
+            # MPFB_DATA only for examples whose gen.ml reads the
+            # mpfb2 CC0 data; unset for the rest so no other
+            # example silently picks the data up. Derived from
+            # gen.ml (single source of truth), not a hardcoded
+            # name registry: human_expression (run 38 rc=1) was
+            # added after the old list and fell back to the
+            # runner-nonexistent ~/workspace/refs path. A new
+            # human example now gets the data automatically.
+            if grep -q 'MPFB_DATA' "examples/${name}/gen.ml" 2>/dev/null; then
+              export MPFB_DATA="${GITHUB_WORKSPACE}/.ci/mpfb2/src/mpfb/data"
+            else
+              unset MPFB_DATA
+            fi
+            echo "render args: video=[${video_args}] preview=[${preview_args}] video_timeout=${video_timeout} MPFB_DATA=${MPFB_DATA:-<unset>}" >> "${log}"
+            # shellcheck disable=SC2086 # video_args is a fixed registry string, word-split intended
+            timeout "${video_timeout}" ocaml examples_rattle/build_example.ml "${name}" \
+              --render --size 854x480 --frames 150 --fps 30 ${video_args} \
+              --bob "${GITHUB_WORKSPACE}/build/bob" \
+              --hb-cli "${GITHUB_WORKSPACE}/build/hb_cli" \
+              --out "${GITHUB_WORKSPACE}/artifact/video/${name}" \
+              >> "${log}" 2>&1
+            rc=$?
+            if [ "${rc}" -eq 0 ]; then
+              # shellcheck disable=SC2086 # preview_args: registry string above
+              timeout 600 ocaml tools/humanoc.ml render \
+                --project "build/examples_rattle/${name}/${name}.humanoc" \
+                --out artifact/preview ${preview_args} --size 854x480 \
+                --frames 1 --render "${name}.png" \
+                --bob "${GITHUB_WORKSPACE}/build/bob" \
+                --hb-cli "${GITHUB_WORKSPACE}/build/hb_cli" \
+                >> "${log}" 2>&1
+              rc=$?
+            fi
+            if [ -f "artifact/video/${name}/${name}.gif" ]; then
+              mv "artifact/video/${name}/${name}.gif" "artifact/video/${name}.gif"
+            fi
+            rmdir "artifact/video/${name}" 2>/dev/null || true
+            seconds=$(( $(date +%s) - start ))
+            if [ "${rc}" -eq 0 ] && [ -f "artifact/video/${name}.gif" ] \
+               && [ -f "artifact/preview/${name}.png" ]; then
+              status=ok
+              ok=$((ok + 1))
+            else
+              status=fail
+              if [ "${rc}" -eq 0 ]; then rc=1; fi
+              failed=$((failed + 1))
+              # Log tail in the annotation: annotations are
+              # readable via the public API, job logs and
+              # artifacts are not (deploy key has no admin
+              # rights), so rc alone cannot root-cause a
+              # failure (runs 87/88 mesh_shader_intro rc=1).
+              tail_msg="$(tail -n 3 "${log}" 2>/dev/null | tr '\n%' ';;' | cut -c1-400)"
+              echo "::warning title=example failed::${name} rc=${rc} tail: ${tail_msg} (see artifact/logs/${name}.log)"
+            fi
+            printf '%s\t%s\t%s\t%s\n' "${name}" "${status}" "${rc}" "${seconds}" >> "${results}"
+            echo "${name}: ${status} rc=${rc} ${seconds}s"
+          done
+          echo "shard ${SHARD} done: ok=${ok} fail=${failed}"
+          echo "::warning title=shard ${SHARD} done::ok=${ok} fail=${failed}"
+          cat "${results}"
+
+      - name: Upload shard artifact (preview png + video gif + logs)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: render-shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
+          path: artifact/
+          retention-days: 14
+          if-no-files-found: warn
+
+  summary:
+    name: verify summary
+    needs: render
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Download shard artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: render-shard-*-attempt-${{ github.run_attempt }}
+          path: merged
+          merge-multiple: true
+
+      - name: Aggregate verify report
+        env:
+          RENDER_RESULT: ${{ needs.render.result }}
+        run: |
+          set +e
+          set -u
+          mkdir -p summary
+          cat merged/results-shard-*.tsv > summary/results.tsv 2>/dev/null || : > summary/results.tsv
+          sort -o summary/results.tsv summary/results.tsv
+          total="$(grep -c . summary/results.tsv || true)"
+          ok="$(awk -F '\t' '$2 == "ok"' summary/results.tsv | grep -c . || true)"
+          failed="$(awk -F '\t' '$2 == "fail"' summary/results.tsv | grep -c . || true)"
+          {
+            echo "# render-examples verify summary"
+            echo
+            echo "- commit: ${GITHUB_SHA}"
+            echo "- run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID} (attempt ${GITHUB_RUN_ATTEMPT})"
+            echo "- spec: bob eval 854x480, 150 frames, 30 fps gif + 854x480 preview png, per-example verify in logs"
+            echo "- render jobs: ${RENDER_RESULT} (cancelled = superseded before finishing, not a verify failure)"
+            echo "- total: ${total}  ok: ${ok}  fail: ${failed}"
+            echo
+            echo "## failures (registered, batch not aborted)"
+            echo
+            awk -F '\t' '$2 == "fail" { printf "- %s (rc=%s, %ss, logs/%s.log)\n", $1, $3, $4, $1 }' summary/results.tsv
+            echo
+            echo "## all examples"
+            echo
+            echo "| example | status | rc | seconds |"
+            echo "|---|---|---|---|"
+            awk -F '\t' '{ printf "| %s | %s | %s | %s |\n", $1, $2, $3, $4 }' summary/results.tsv
+          } > summary/summary.md
+          cat summary/summary.md >> "${GITHUB_STEP_SUMMARY}"
+          cat summary/summary.md
+          echo "FAILED_COUNT=${failed}" >> "${GITHUB_ENV}"
+          echo "TOTAL_COUNT=${total}" >> "${GITHUB_ENV}"
+
+      - name: Upload summary artifact (report + results + logs)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: render-summary-attempt-${{ github.run_attempt }}
+          path: |
+            summary/
+            merged/logs/
+          retention-days: 30
+          if-no-files-found: warn
+
+      # A cancelled render (superseded pending run) must not turn
+      # red through the summary: runs 5-10 showed exactly that
+      # misleading failure. Real shard failures still fail here
+      # via zero/failed examples.
+      - name: Fail run if any example failed or none ran
+        if: needs.render.result != 'cancelled'
+        run: |
+          set -eu
+          test "${TOTAL_COUNT}" -gt 0
+          test "${FAILED_COUNT}" -eq 0

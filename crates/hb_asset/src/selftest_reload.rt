@@ -1,0 +1,327 @@
+// Hot-reload selftests and negative probes (server_reload.rt).
+// Split from selftest.rt for the 1000-line file cap (AGENTS.md);
+// run_all there calls run() with its already-loaded servers and
+// adds the returned check count. Probes are never deleted.
+
+use crate::error::AssetError;
+use crate::handle::{AssetPath, Handle, UntypedAssetId};
+use crate::loader::{BaseMesh, RigData};
+use crate::metadata::{AssetDependency, Checksum};
+use crate::selftest::{
+    check, expect_err, payload_is, reload_tag, sample_metadata,
+};
+use crate::server::{AssetServer, UntypedAssetEvent};
+use crate::util;
+
+pub fn run(
+    server: &AssetServer,
+    base_id: UntypedAssetId,
+    morph_id: UntypedAssetId,
+    bytes: &[u8],
+    labeled_server: &AssetServer,
+    container_handle: &Handle<BaseMesh>,
+    inner: &Handle<RigData>,
+) -> Result<usize, AssetError> {
+    let mut n = 0usize;
+
+    // Hot reload state machine (server_reload.rt): queue target +
+    // dependents, old payload live until pump lands the new one,
+    // Modified not Added, generation bumps only on success.
+    server.register_catalog_entry(
+        "meshes/dormant.packed",
+        "base-mesh",
+        sample_metadata(bytes, Vec::new()),
+    )?;
+    expect_err(
+        server.reload("meshes/dormant.packed"),
+        "reload of not-loaded asset",
+    )?;
+    n = n + 1;
+
+    // Dependency direction: base depends on morph, so reloading
+    // morph queues morph + its dependent base; cancel both, then
+    // reloading base queues base alone.
+    let queued_dep = server.reload("morphs/set.packed")?;
+    check(
+        queued_dep.len() == 2,
+        "reload queues target and dependent",
+    )?;
+    server.cancel_reload("morphs/set.packed")?;
+    server.cancel_reload("meshes/base.packed")?;
+    check(
+        server.pending_reloads().is_empty(),
+        "dependent queue cancelled clean",
+    )?;
+    n = n + 2;
+    let queued = server.reload("meshes/base.packed")?;
+    check(queued.len() == 1, "reload queues target alone")?;
+    match queued.get(0) {
+        Some(p) => check(
+            p.to_text().as_str() == "meshes/base.packed",
+            "reload queue target first",
+        )?,
+        None => check(false, "reload queue target first")?,
+    }
+    check(server.pending_reloads().len() == 1, "pending reload list")?;
+    check(
+        reload_tag(&server, base_id) == "awaiting-bytes",
+        "reload awaiting bytes",
+    )?;
+    check(
+        payload_is(&server, base_id, "packed-base"),
+        "old payload live while awaiting reload bytes",
+    )?;
+    check(
+        server.load_state(base_id).is_loaded(),
+        "still loaded while awaiting reload bytes",
+    )?;
+    n = n + 6;
+
+    let coalesced = server.reload("meshes/base.packed")?;
+    check(
+        coalesced.len() == 1 && server.pending_reloads().len() == 1,
+        "repeat reload coalesces while awaiting bytes",
+    )?;
+    n = n + 1;
+
+    let new_bytes = util::bytes_of("packed-base-v2");
+    expect_err(
+        server.provide_reload_bytes(
+            "meshes/base.packed",
+            new_bytes.clone(),
+            None,
+        ),
+        "changed bytes with stale metadata checksum",
+    )?;
+    check(
+        reload_tag(&server, base_id) == "awaiting-bytes",
+        "stale-metadata refusal stays awaiting bytes",
+    )?;
+    n = n + 2;
+    expect_err(
+        server.provide_bytes("meshes/base.packed", new_bytes.clone()),
+        "ordinary provide_bytes refused for loaded asset",
+    )?;
+    n = n + 1;
+
+    server.provide_reload_bytes(
+        "meshes/base.packed",
+        new_bytes.clone(),
+        Some(sample_metadata(
+            new_bytes.as_slice(),
+            {
+                let mut deps: Vec<AssetDependency> = Vec::new();
+                deps.push(AssetDependency {
+                    path: AssetPath::parse("morphs/set.packed")?,
+                    type_name: util::text("morph-target-set"),
+                });
+                deps
+            },
+        )),
+    )?;
+    check(
+        reload_tag(&server, base_id) == "reloading",
+        "reload bytes supplied",
+    )?;
+    n = n + 1;
+    expect_err(
+        server.provide_reload_bytes(
+            "meshes/base.packed",
+            new_bytes.clone(),
+            None,
+        ),
+        "second reload bytes while reloading",
+    )?;
+    n = n + 1;
+    expect_err(
+        server.reload("meshes/base.packed"),
+        "reload while reload in flight",
+    )?;
+    n = n + 1;
+
+    check(
+        server.pending_reloads().is_empty(),
+        "no reload awaiting bytes once supplied",
+    )?;
+    expect_err(
+        server.cancel_reload("morphs/set.packed"),
+        "cancel with no reload pending",
+    )?;
+    n = n + 2;
+
+    let _ = server.drain_events();
+    let reloaded = server.pump()?;
+    check(reloaded == 1, "pump lands one reload")?;
+    check(
+        payload_is(&server, base_id, "packed-base-v2"),
+        "reloaded payload swapped in",
+    )?;
+    check(
+        server.reload_generation(base_id) == Some(1),
+        "generation bumps on successful reload",
+    )?;
+    check(
+        server.reload_generation(morph_id) == Some(0)
+            && payload_is(&server, morph_id, "packed-morphs"),
+        "cancelled dependent untouched",
+    )?;
+    let mut modified_base = false;
+    let mut added_base = false;
+    for event in server.drain_events().iter() {
+        match event {
+            UntypedAssetEvent::Modified { id } => {
+                if *id == base_id {
+                    modified_base = true;
+                }
+            }
+            UntypedAssetEvent::Added { id } => {
+                if *id == base_id {
+                    added_base = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    check(
+        modified_base && !added_base,
+        "reload fires Modified, not Added",
+    )?;
+    check(
+        reload_tag(&server, base_id) == "idle",
+        "reload back to idle after success",
+    )?;
+    n = n + 6;
+    expect_err(
+        server.provide_reload_bytes(
+            "meshes/base.packed",
+            new_bytes.clone(),
+            None,
+        ),
+        "reload bytes without reload request",
+    )?;
+    n = n + 1;
+    match server.metadata(base_id) {
+        Some(meta) => check(
+            meta.checksum == Checksum::of_bytes(new_bytes.as_slice()),
+            "replacement metadata swapped in on success",
+        )?,
+        None => check(false, "replacement metadata swapped in on success")?,
+    }
+    n = n + 1;
+
+    // Labeled container reload: label path queues the container
+    // only; loader failure and a vanished label both retain every
+    // old payload; success updates container and sub-asset together.
+    let container_id = container_handle.untyped_id();
+    let inner_id = inner.untyped_id();
+    let queued_label = labeled_server.reload("packs/all.container#inner")?;
+    check(
+        queued_label.len() == 1,
+        "labeled reload queues container only",
+    )?;
+    labeled_server.cancel_reload("packs/all.container")?;
+    check(
+        labeled_server.pending_reloads().is_empty(),
+        "container reload cancelled",
+    )?;
+    n = n + 2;
+
+    labeled_server.reload("packs/all.container")?;
+    labeled_server.provide_reload_bytes(
+        "packs/all.container",
+        util::bytes_of("bad"),
+        None,
+    )?;
+    expect_err(labeled_server.pump(), "reload loader failure is loud")?;
+    check(
+        payload_is(&labeled_server, container_id, "packed-base"),
+        "failed reload retains container payload",
+    )?;
+    check(
+        payload_is(&labeled_server, inner_id, "rig:packed-base"),
+        "failed reload retains labeled payload",
+    )?;
+    check(
+        reload_tag(&labeled_server, container_id) == "reload-failed"
+            && labeled_server.load_state(container_id).is_loaded(),
+        "failed reload recorded, asset stays loaded",
+    )?;
+    check(
+        labeled_server.reload_generation(container_id) == Some(0),
+        "failed reload does not bump generation",
+    )?;
+    n = n + 5;
+
+    labeled_server.reload("packs/all.container")?;
+    labeled_server.provide_reload_bytes(
+        "packs/all.container",
+        util::bytes_of("no-inner"),
+        None,
+    )?;
+    expect_err(
+        labeled_server.pump(),
+        "vanished labeled sub-asset fails reload",
+    )?;
+    check(
+        payload_is(&labeled_server, container_id, "packed-base")
+            && payload_is(&labeled_server, inner_id, "rig:packed-base"),
+        "vanished label retains both old payloads",
+    )?;
+    check(
+        labeled_server.reload_generation(container_id) == Some(0)
+            && labeled_server.reload_generation(inner_id) == Some(0),
+        "vanished label bumps no generation",
+    )?;
+    n = n + 3;
+
+    let _ = labeled_server.drain_events();
+    labeled_server.reload("packs/all.container")?;
+    labeled_server.provide_reload_bytes(
+        "packs/all.container",
+        util::bytes_of("packed-base-v2"),
+        None,
+    )?;
+    labeled_server.pump()?;
+    check(
+        payload_is(&labeled_server, container_id, "packed-base-v2"),
+        "container payload reloaded",
+    )?;
+    check(
+        payload_is(&labeled_server, inner_id, "rig:packed-base-v2"),
+        "labeled payload reloaded with container",
+    )?;
+    check(
+        labeled_server.reload_generation(container_id) == Some(1)
+            && labeled_server.reload_generation(inner_id) == Some(1),
+        "container and labeled generations bump together",
+    )?;
+    let mut modified_count = 0usize;
+    let mut added_count = 0usize;
+    for event in labeled_server.drain_events().iter() {
+        match event {
+            UntypedAssetEvent::Modified { .. } => {
+                modified_count = modified_count + 1;
+            }
+            UntypedAssetEvent::Added { .. } => {
+                added_count = added_count + 1;
+            }
+            _ => {}
+        }
+    }
+    check(
+        modified_count == 2 && added_count == 0,
+        "container reload fires Modified for container and label",
+    )?;
+    n = n + 4;
+
+    let notified =
+        labeled_server.notify_source_modified("packs/all.container")?;
+    check(
+        notified.len() == 1,
+        "watcher notification queues reload",
+    )?;
+    labeled_server.cancel_reload("packs/all.container")?;
+    n = n + 1;
+
+    Ok(n)
+}

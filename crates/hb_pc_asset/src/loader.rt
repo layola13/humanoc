@@ -1,0 +1,311 @@
+// PlayCanvas ResourceLoader (framework/handlers/loader.js +
+// handler.js, MIT; reference read-only, reimplemented).
+//
+// Carried semantics:
+//   - one handler per asset type; a handler must support at
+//     least load() and open(), patch() and openBinary() are
+//     optional (handler.js contract);
+//   - requests are cached and de-duplicated by key
+//     `${url}-${type}`: a second request for an in-flight key
+//     joins it, a request for a cached key completes at once;
+//   - a null result is not cached (cache entry deleted);
+//     a failure is not cached and every waiter gets the error;
+//   - open(type, data) for file-less assets goes straight to
+//     the handler; patch(asset, assets) only when the handler
+//     implements it;
+//   - enableRetry defaults to 5, maxConcurrentRequests
+//     defaults to 128 (0 = unlimited), withCredentials false.
+//     Upstream these tune a process-global HTTP layer; here
+//     they are per-loader values (no global state, AGENTS.md
+//     determinism) and the fetch layer reads them.
+//
+// Divergence: registering a handler for a type that already
+// has one, or loading a type with no handler, fails loudly
+// (upstream overwrites / console-errors and calls back).
+
+use crate::asset::AssetType;
+use crate::error::{str_of, PcAssetError, PcAssetResult};
+
+#[derive(Drop, Clone, PartialEq, Debug)]
+pub struct HandlerDescriptor {
+    pub type_name: String,
+    pub can_load: bool,
+    pub can_open: bool,
+    pub can_patch: bool,
+    pub can_open_binary: bool,
+}
+
+impl HandlerDescriptor {
+    pub fn new(type_name: &str) -> HandlerDescriptor {
+        HandlerDescriptor {
+            type_name: str_of(type_name),
+            can_load: true,
+            can_open: true,
+            can_patch: false,
+            can_open_binary: false,
+        }
+    }
+
+    pub fn validate(&self) -> PcAssetResult<()> {
+        if self.type_name.is_empty() {
+            return Err(PcAssetError::new("handler type name is empty"));
+        }
+        if !self.can_load || !self.can_open {
+            return Err(PcAssetError::named(
+                "handler must support load and open",
+                self.type_name.as_str(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Drop, Clone, PartialEq, Debug)]
+pub struct CacheEntry {
+    pub key: String,
+    pub url: String,
+    pub type_name: String,
+    pub resource_id: u64,
+}
+
+#[derive(Drop, Clone, PartialEq, Debug)]
+pub struct PendingRequest {
+    pub key: String,
+    pub url: String,
+    pub type_name: String,
+    /// Callbacks waiting on this key (upstream _requests[key]).
+    pub waiters: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum RequestOutcome {
+    /// Cache hit: completes immediately with this resource.
+    Cached(u64),
+    /// Joined an in-flight request; value = waiters now.
+    Joined(usize),
+    /// New request started; caller performs the fetch.
+    Started,
+}
+
+pub fn request_key(url: &str, type_name: &str) -> String {
+    let mut key = str_of(url);
+    key.push_str("-");
+    key.push_str(type_name);
+    key
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct ResourceLoader {
+    pub handlers: Vec<HandlerDescriptor>,
+    pub cache: Vec<CacheEntry>,
+    pub requests: Vec<PendingRequest>,
+    pub max_concurrent_requests: usize,
+    pub with_credentials: bool,
+    pub max_retries: usize,
+}
+
+impl ResourceLoader {
+    /// Loader with the built-in handlers registered (every
+    /// AssetType row flagged has_builtin_handler). The
+    /// deprecated `image` type deliberately gets none.
+    pub fn with_builtin_handlers() -> ResourceLoader {
+        let mut loader = ResourceLoader {
+            handlers: Vec::new(),
+            cache: Vec::new(),
+            requests: Vec::new(),
+            max_concurrent_requests: 128,
+            with_credentials: false,
+            max_retries: 5,
+        };
+        let mut i = 0;
+        while i < crate::asset::ASSET_TYPE_NAMES.len() {
+            let name = crate::asset::ASSET_TYPE_NAMES[i];
+            if let Ok(kind) = AssetType::parse_builtin(name) {
+                if kind.has_builtin_handler() {
+                    // Fresh loader: duplicates impossible.
+                    let _ = loader.add_handler(HandlerDescriptor::new(name));
+                }
+            }
+            i += 1;
+        }
+        loader
+    }
+
+    pub fn empty() -> ResourceLoader {
+        ResourceLoader {
+            handlers: Vec::new(),
+            cache: Vec::new(),
+            requests: Vec::new(),
+            max_concurrent_requests: 128,
+            with_credentials: false,
+            max_retries: 5,
+        }
+    }
+
+    pub fn add_handler(&mut self, handler: HandlerDescriptor) -> PcAssetResult<()> {
+        handler.validate()?;
+        if self.get_handler(handler.type_name.as_str()).is_some() {
+            return Err(PcAssetError::named(
+                "handler already registered for type",
+                handler.type_name.as_str(),
+            ));
+        }
+        self.handlers.push(handler);
+        Ok(())
+    }
+
+    pub fn remove_handler(&mut self, type_name: &str) -> bool {
+        let mut i = 0;
+        while i < self.handlers.len() {
+            if self.handlers[i].type_name == type_name {
+                self.handlers.remove(i);
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    pub fn get_handler(&self, type_name: &str) -> Option<&HandlerDescriptor> {
+        let mut i = 0;
+        while i < self.handlers.len() {
+            if self.handlers[i].type_name == type_name {
+                return Some(&self.handlers[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn has_handler(&self, type_name: &str) -> bool {
+        self.get_handler(type_name).is_some()
+    }
+
+    /// Handler patch support for a type (loader.patch).
+    pub fn can_patch(&self, type_name: &str) -> bool {
+        match self.get_handler(type_name) {
+            Some(h) => h.can_patch,
+            None => false,
+        }
+    }
+
+    /// Start or join a load request for (url, type).
+    /// No handler -> loud error, no request recorded.
+    pub fn request(&mut self, url: &str, type_name: &str) -> PcAssetResult<RequestOutcome> {
+        if !self.has_handler(type_name) {
+            return Err(PcAssetError::named(
+                "no resource handler for asset type",
+                type_name,
+            ));
+        }
+        let key = request_key(url, type_name);
+        if let Some(resource_id) = self.get_from_cache(url, type_name) {
+            return Ok(RequestOutcome::Cached(resource_id));
+        }
+        let mut i = 0;
+        while i < self.requests.len() {
+            if self.requests[i].key == key {
+                self.requests[i].waiters += 1;
+                return Ok(RequestOutcome::Joined(self.requests[i].waiters));
+            }
+            i += 1;
+        }
+        self.requests.push(PendingRequest {
+            key,
+            url: str_of(url),
+            type_name: str_of(type_name),
+            waiters: 1,
+        });
+        Ok(RequestOutcome::Started)
+    }
+
+    /// Complete a request. Some(resource) is cached; None
+    /// (upstream null result) clears any cache entry and is
+    /// not cached. Returns the waiter count released.
+    pub fn complete_request(
+        &mut self,
+        url: &str,
+        type_name: &str,
+        resource_id: Option<u64>,
+    ) -> PcAssetResult<usize> {
+        let key = request_key(url, type_name);
+        let waiters = self.take_request(key.as_str())?;
+        match resource_id {
+            Some(id) => {
+                self.clear_cache(url, type_name);
+                self.cache.push(CacheEntry {
+                    key,
+                    url: str_of(url),
+                    type_name: str_of(type_name),
+                    resource_id: id,
+                });
+            }
+            None => {
+                self.clear_cache(url, type_name);
+            }
+        }
+        Ok(waiters)
+    }
+
+    /// Fail a request: waiters released with the error,
+    /// nothing cached, a later request starts fresh.
+    pub fn fail_request(&mut self, url: &str, type_name: &str) -> PcAssetResult<usize> {
+        let key = request_key(url, type_name);
+        self.take_request(key.as_str())
+    }
+
+    fn take_request(&mut self, key: &str) -> PcAssetResult<usize> {
+        let mut i = 0;
+        while i < self.requests.len() {
+            if self.requests[i].key == key {
+                let waiters = self.requests[i].waiters;
+                self.requests.remove(i);
+                return Ok(waiters);
+            }
+            i += 1;
+        }
+        Err(PcAssetError::named("no pending request for key", key))
+    }
+
+    pub fn get_from_cache(&self, url: &str, type_name: &str) -> Option<u64> {
+        let key = request_key(url, type_name);
+        let mut i = 0;
+        while i < self.cache.len() {
+            if self.cache[i].key == key {
+                return Some(self.cache[i].resource_id);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn clear_cache(&mut self, url: &str, type_name: &str) -> bool {
+        let key = request_key(url, type_name);
+        let mut i = 0;
+        while i < self.cache.len() {
+            if self.cache[i].key == key {
+                self.cache.remove(i);
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    pub fn enable_retry(&mut self, max_retries: usize) {
+        self.max_retries = max_retries;
+    }
+
+    pub fn disable_retry(&mut self) {
+        self.max_retries = 0;
+    }
+
+    /// 0 disables throttling (upstream semantics).
+    pub fn set_max_concurrent_requests(&mut self, value: usize) {
+        self.max_concurrent_requests = value;
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.requests.len()
+    }
+}

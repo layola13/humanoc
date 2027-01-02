@@ -1,0 +1,583 @@
+// hb_plugins_hair: strand groom for HumanBuild (line 7).
+//
+// P1 scope: guides -> locks -> strands data model with schema ranges,
+// deterministic strand generation and budgets (groom.rt), verlet
+// chain dynamics for strands/hems (dynamics.rt). Cards/optics/render
+// shaders, contact solving and browser workers are deferred in the
+// track ledger (docs/tracks/line7-hair-clothing.md), not faked.
+//
+// Strand geometry bake (strand_mesh.rt) is the landed drive path:
+// generated strands -> closed tube mesh in scene metres -> GLB part
+// -> load() through the existing pipe form, verified end to end by
+// examples/hair. bob's fur() primitive exists but the project/pipe
+// form cannot emit it yet (blocked on line 8, see bob_drive.rt).
+//
+// Geometry here is f64 scalp-relative millimetres (authoring space);
+// strand_mesh.rt converts to scene metres at bake time.
+
+pub mod bob_drive;
+pub mod dynamics;
+pub mod groom;
+pub mod groom_params;
+pub mod morph_fit;
+pub mod strand_mesh;
+
+pub use dynamics::{
+    drag_factor, dyn_param, hold_weight, lock_drag_factor, shake_force, stiffness_force,
+    wind_accel, xpbd_compliance, Chain, DynError, GUIDE_DT, LOCK_DT, SOURCE_GRAVITY,
+    XPBD_PASSES, XPBD_SPANS,
+};
+pub use groom::{
+    first_fiber, generate_strands, generate_strands_budget, retired_cut, same_scale,
+    span_budget, strand_scale, surface_count, valid_name, valid_title, validate_groom,
+    validate_settings, Curl, Family, Fringe, Groom, GroomError, GroomSettings, Guide,
+    Lock, Region, RenderMode, Strand, Tuck, ZoneOverride,
+};
+pub use groom_params::{GroomBobGroup, GroomParam, GroomParamDesc, GROOM_PARAMS, GROOM_PARAM_COUNT};
+pub use strand_mesh::{
+    bake_strand_mesh, cap_counts, cap_outer_triangles, expected_counts,
+    groom_mm_to_scene_m, ring_count, BakeParams, StrandMesh, StrandMeshError,
+};
+pub use morph_fit::{refit_guide, root_error_mm, scalp_distance_m, scalp_root, ScalpFit};
+pub use hb_math::scalar::{rl, v3, vf, Real, V3};
+
+fn near(v: Real, expected: f64) -> bool {
+    (v.0 - expected).abs() <= 1e-9
+}
+
+fn test_chain() -> Result<Chain, DynError> {
+    Chain::new(
+        vec![vf(0.0, 1.0, 0.0), vf(0.0, 0.9, 0.0), vf(0.0, 0.8, 0.0)],
+        vec![true, false, false],
+    )
+}
+
+/// Self-checks + negative probes. Returns number of checks passed.
+/// Run by the P3 harness; not executed during transcription.
+pub fn selftest() -> Result<usize, &'static str> {
+    let mut passed = 0usize;
+
+    let guide = Guide {
+        name: "front-left".to_string(),
+        points_mm: vec![vf(30.0, 80.0, 40.0), vf(35.0, 0.0, 55.0), vf(38.0, -120.0, 40.0)],
+        width_mm: rl(24.0),
+        depth_mm: rl(10.0),
+        weight: rl(1.0),
+        root_length_mm: rl(30.0),
+        stagger_mm: rl(4.0),
+        tint: rl(0.2),
+        pin: rl(0.8),
+        variation: rl(0.0),
+        curled: false,
+    };
+    let groom = Groom {
+        family: Family::Waves,
+        seed: 42,
+        fringe: Fringe::Curtain,
+        tuck: Tuck::None,
+        settings: GroomSettings::waves_default(),
+        guides: vec![guide],
+        locks: vec![Lock {
+            guide: 0,
+            name: "front-left".to_string(),
+            points_mm: vec![vf(30.0, 80.0, 40.0), vf(35.0, 0.0, 55.0), vf(38.0, -120.0, 40.0)],
+            width_mm: rl(24.0),
+            depth_mm: rl(10.0),
+            curl: Some(Curl::neutral()),
+        }],
+    };
+    if validate_groom(&groom).is_err() {
+        return Err("valid groom rejected");
+    }
+    passed += 1;
+
+    // Deterministic generation: same seed, same strands.
+    let a = generate_strands(&groom, 8).map_err(|_| "strand generation failed")?;
+    let b = generate_strands(&groom, 8).map_err(|_| "strand generation failed")?;
+    if a.len() != 8 || a.first().map(|s| s.phase) != b.first().map(|s| s.phase) {
+        return Err("strand generation not deterministic");
+    }
+    passed += 1;
+
+    // Negative: reference family without locks.
+    let mut reference = groom.clone();
+    reference.family = Family::Reference;
+    reference.locks.clear();
+    if validate_groom(&reference) != Err(GroomError::ReferenceNeedsLocks) {
+        return Err("reference without locks accepted");
+    }
+    passed += 1;
+
+    // Negative: out-of-range width and bad name.
+    let mut bad = groom.clone();
+    if let Some(g) = bad.guides.first_mut() {
+        g.width_mm = rl(500.0);
+    }
+    if validate_groom(&bad) != Err(GroomError::WidthOutOfRange) {
+        return Err("oversize width accepted");
+    }
+    passed += 1;
+
+    // Negative: budget exceeded is loud, not truncated.
+    if !matches!(
+        generate_strands(&groom, groom::MOVING_STRAND_BUDGET + 1),
+        Err(GroomError::StrandBudgetExceeded)
+    ) {
+        return Err("budget overflow accepted");
+    }
+    passed += 1;
+
+    // Negative: settings out of source range, empty lock, dup names.
+    let mut bad_settings = groom.clone();
+    bad_settings.settings.density = 20_001;
+    if validate_groom(&bad_settings) != Err(GroomError::SettingsOutOfRange) {
+        return Err("oversize density accepted");
+    }
+    let mut empty_lock = groom.clone();
+    if let Some(l) = empty_lock.locks.first_mut() {
+        l.points_mm.clear();
+    }
+    if validate_groom(&empty_lock) != Err(GroomError::BadPointCount) {
+        return Err("empty lock accepted");
+    }
+    let mut dup = groom.clone();
+    if let Some(l) = dup.locks.first().cloned() {
+        dup.locks.push(l);
+    }
+    if validate_groom(&dup) != Err(GroomError::DuplicateName) {
+        return Err("duplicate lock name accepted");
+    }
+    if generate_strands_budget(&groom, 8, groom::PORTRAIT_STRAND_BUDGET).is_err() {
+        return Err("portrait budget rejected small groom");
+    }
+    passed += 4;
+
+    // P2 round 2: budget scalars, cut defaults, title vs group name,
+    // authored defaults, zone override merge + range rejection.
+    if surface_count(480) != 312
+        || first_fiber(1) != 97
+        || span_budget(rl(1.0), false) != Ok(groom::PORTRAIT_STRAND_BUDGET)
+        || span_budget(rl(4.0), false) != Ok(groom::MOVING_STRAND_BUDGET)
+        || strand_scale(rl(1750.0)) != Ok(rl(1.0))
+        || strand_scale(rl(f64::NAN)).is_ok()
+        || !same_scale(rl(1.0), rl(1.18))
+        || same_scale(rl(1.0), rl(1.19))
+    {
+        return Err("strand budget scalars wrong");
+    }
+    passed += 1;
+    match GroomSettings::for_cut("cascade") {
+        Some(s) if s.density == 8_000 && s.hold.0 == 41.0 => {}
+        _ => return Err("cascade defaults wrong"),
+    }
+    match GroomSettings::for_cut("buzz") {
+        Some(s) if s.density == 20_000 && s.render_mode == RenderMode::Strands => {}
+        _ => return Err("buzz defaults wrong"),
+    }
+    if GroomSettings::for_cut("nope").is_some() || !retired_cut("Hair_M_BobStraight") {
+        return Err("unknown/retired cut handling wrong");
+    }
+    passed += 1;
+    if !valid_title(" front") || valid_name(" front") || valid_title("a\u{7}") {
+        return Err("title/group name rules conflated");
+    }
+    let authored = Guide::authored("x".to_string(), vec![vf(0.0, 80.0, 40.0), vf(0.0, 0.0, 50.0)]);
+    if authored.width_mm.0 != 18.0 || authored.weight.0 != 18.0 || authored.stagger_mm.0 != 8.0 {
+        return Err("authored guide defaults wrong");
+    }
+    passed += 1;
+    let mut zoned = GroomSettings::waves_default();
+    zoned.zones[0] = Some(ZoneOverride {
+        length: Some(rl(50.0)),
+        curl: None,
+        part: None,
+        volume: None,
+        hold: Some(rl(99.0)),
+    });
+    if validate_settings(&zoned).is_ok() {
+        return Err("zone hold 99 accepted");
+    }
+    if let Some(z) = zoned.zones[0].as_mut() {
+        z.hold = Some(rl(90.0));
+    }
+    if validate_settings(&zoned).is_err()
+        || zoned.for_region(Region::Fringe).length.0 != 50.0
+        || zoned.for_region(Region::Back).length.0 != 100.0
+    {
+        return Err("zone override merge wrong");
+    }
+    passed += 1;
+    if !matches!(generate_strands(&groom, 0), Err(GroomError::NoLocks)) {
+        return Err("zero strands per lock accepted");
+    }
+    passed += 1;
+
+    // Dynamics: pinned root stays, free tip falls.
+    let mut chain = Chain::new(
+        vec![vf(0.0, 1.0, 0.0), vf(0.0, 0.9, 0.0), vf(0.0, 0.8, 0.0)],
+        vec![true, false, false],
+    )
+    .map_err(|_| "chain build failed")?;
+    chain
+        .step(rl(1.0 / 60.0), rl(9.81), rl(16.0), rl(100.0), vf(0.0, 0.0, 0.0), 3)
+        .map_err(|_| "chain step failed")?;
+    let root_ok = chain.points.first().map(|p| p.y.0) == Some(1.0);
+    let tip_fell = chain.points.get(2).map(|p| p.y.0 < 0.8).unwrap_or(false);
+    if !root_ok || !tip_fell {
+        return Err("verlet step wrong");
+    }
+    passed += 1;
+
+    // Negative: bad dt.
+    if chain.step(rl(0.0), rl(9.81), rl(16.0), rl(100.0), vf(0.0, 0.0, 0.0), 1)
+        != Err(DynError::BadDt)
+    {
+        return Err("zero dt accepted");
+    }
+    passed += 1;
+
+    // Source dynamics parameters (dynamics.js / locks/motion.js):
+    // gravity -5, dt 1/120 guide / 1/60 lock, drag, rest stiffness,
+    // hold ramp, XPBD span compliance, wind and shake formulas.
+    let wind_full = wind_accel(rl(100.0), rl(0.0), rl(0.0), 0)
+        .map_err(|_| "wind_accel rejected source input")?;
+    if GUIDE_DT * 120.0 != 1.0
+        || LOCK_DT * 60.0 != 1.0
+        || SOURCE_GRAVITY != 5.0
+        || XPBD_PASSES != 4
+        || XPBD_SPANS != [1, 2, 4]
+        || dyn_param("gravity").map(|p| p.default) != Some(5.0)
+        || dyn_param("iterations").map(|p| p.default) != Some(4.0)
+        || !drag_factor(rl(16.0), false).map(|v| near(v, 0.904)).unwrap_or(false)
+        || !drag_factor(rl(16.0), true).map(|v| near(v, 0.944)).unwrap_or(false)
+        || !lock_drag_factor(rl(16.0)).map(|v| near(v, 0.8464)).unwrap_or(false)
+        || !stiffness_force(rl(53.0), rl(1.0), false)
+            .map(|v| near(v, 0.0177304))
+            .unwrap_or(false)
+        || !stiffness_force(rl(53.0), rl(0.0), true)
+            .map(|v| near(v, 0.0123753))
+            .unwrap_or(false)
+        || hold_weight(rl(20.0), rl(0.2)) != Ok(rl(0.0))
+        || !hold_weight(rl(20.0), rl(0.2 + 1.0 / 12.0))
+            .map(|v| near(v, 0.5))
+            .unwrap_or(false)
+        || hold_weight(rl(20.0), rl(1.0)) != Ok(rl(1.0))
+        || xpbd_compliance(1, rl(53.0)) != Ok(rl(0.0002))
+        || !xpbd_compliance(2, rl(53.0)).map(|v| near(v, 0.0866)).unwrap_or(false)
+        || xpbd_compliance(4, rl(100.0)) != Ok(rl(0.002))
+        || !near(wind_full.x, 13.0)
+        || wind_full.y.0 != 0.0
+        || wind_full.z.0 != 0.0
+        || wind_accel(rl(0.0), rl(3.0), rl(1.5), 7) != Ok(vf(0.0, 0.0, 0.0))
+        || shake_force(rl(0.0)) != Ok(rl(0.0))
+        || shake_force(rl(1.65)) != Ok(rl(0.0))
+        || !shake_force(rl(0.1375)).map(|v| v.0 > 1.0).unwrap_or(false)
+    {
+        return Err("source dynamics parameters wrong");
+    }
+    passed += 1;
+
+    // Negative: source parameter formulas reject out-of-table input
+    // instead of clamping (damping below table min 1 included).
+    if drag_factor(rl(0.0), false).is_ok()
+        || drag_factor(rl(101.0), false).is_ok()
+        || drag_factor(rl(f64::NAN), false).is_ok()
+        || lock_drag_factor(rl(0.5)).is_ok()
+        || stiffness_force(rl(101.0), rl(0.5), false).is_ok()
+        || stiffness_force(rl(53.0), rl(-0.1), false).is_ok()
+        || stiffness_force(rl(53.0), rl(1.1), false).is_ok()
+        || hold_weight(rl(99.0), rl(0.5)).is_ok()
+        || hold_weight(rl(20.0), rl(f64::NAN)).is_ok()
+        || xpbd_compliance(0, rl(53.0)).is_ok()
+        || xpbd_compliance(3, rl(53.0)).is_ok()
+        || wind_accel(rl(101.0), rl(0.0), rl(0.0), 0).is_ok()
+        || wind_accel(rl(10.0), rl(-1.0), rl(0.0), 0).is_ok()
+        || wind_accel(rl(10.0), rl(0.0), rl(f64::NAN), 0).is_ok()
+        || shake_force(rl(-1.0)).is_ok()
+        || shake_force(rl(f64::INFINITY)).is_ok()
+    {
+        return Err("out-of-range dynamics parameter accepted");
+    }
+    passed += 1;
+
+    // Negative: chain construction (zero rest length was silently
+    // skipped by the constraint loop before).
+    if !matches!(
+        Chain::new(vec![vf(0.0, 1.0, 0.0), vf(0.0, 1.0, 0.0)], vec![true, false]),
+        Err(DynError::ZeroRestLength)
+    ) || !matches!(
+        Chain::new(vec![vf(0.0, 1.0, 0.0)], vec![true]),
+        Err(DynError::TooFewPoints)
+    ) || !matches!(
+        Chain::new(vec![vf(0.0, 1.0, 0.0), vf(0.0, 0.9, 0.0)], vec![true]),
+        Err(DynError::LengthMismatch)
+    ) || !matches!(
+        Chain::new(
+            vec![vf(0.0, 1.0, 0.0), vf(f64::NAN, 0.9, 0.0)],
+            vec![true, false]
+        ),
+        Err(DynError::NonFinitePoint)
+    ) {
+        return Err("degenerate chain accepted");
+    }
+    passed += 1;
+
+    // Negative: step parameters against the table (gravity range and
+    // damping lower bound were unchecked/mismatched before); a
+    // rejected step must not mutate the chain.
+    let tip_before = chain.points.get(2).map(|p| p.y.0);
+    if chain.step(rl(GUIDE_DT), rl(-1.0), rl(16.0), rl(53.0), vf(0.0, 0.0, 0.0), 4)
+        != Err(DynError::BadParam)
+        || chain.step(rl(GUIDE_DT), rl(31.0), rl(16.0), rl(53.0), vf(0.0, 0.0, 0.0), 4)
+            != Err(DynError::BadParam)
+        || chain
+            .step(rl(GUIDE_DT), rl(f64::NAN), rl(16.0), rl(53.0), vf(0.0, 0.0, 0.0), 4)
+            != Err(DynError::BadParam)
+        || chain.step(rl(GUIDE_DT), rl(5.0), rl(0.0), rl(53.0), vf(0.0, 0.0, 0.0), 4)
+            != Err(DynError::BadParam)
+        || chain.step(rl(GUIDE_DT), rl(5.0), rl(101.0), rl(53.0), vf(0.0, 0.0, 0.0), 4)
+            != Err(DynError::BadParam)
+        || chain.step(rl(GUIDE_DT), rl(5.0), rl(16.0), rl(-1.0), vf(0.0, 0.0, 0.0), 4)
+            != Err(DynError::BadParam)
+        || chain
+            .step(rl(GUIDE_DT), rl(5.0), rl(16.0), rl(53.0), vf(f64::NAN, 0.0, 0.0), 4)
+            != Err(DynError::BadParam)
+        || chain.step(rl(GUIDE_DT), rl(5.0), rl(16.0), rl(53.0), vf(0.0, 0.0, 0.0), 0)
+            != Err(DynError::BadParam)
+        || chain.step(rl(GUIDE_DT), rl(5.0), rl(16.0), rl(53.0), vf(0.0, 0.0, 0.0), 17)
+            != Err(DynError::BadParam)
+        || chain.points.get(2).map(|p| p.y.0) != tip_before
+    {
+        return Err("bad step parameter accepted or mutated chain");
+    }
+    passed += 1;
+
+    // Negative: public state mutated after construction is
+    // revalidated at step time.
+    let mut zero_rest = test_chain().map_err(|_| "chain build failed")?;
+    if let Some(r) = zero_rest.rest_lengths.first_mut() {
+        *r = rl(0.0);
+    }
+    let mut nan_point = test_chain().map_err(|_| "chain build failed")?;
+    if let Some(p) = nan_point.points.get_mut(1) {
+        *p = vf(f64::NAN, 0.9, 0.0);
+    }
+    let mut inf_prev = test_chain().map_err(|_| "chain build failed")?;
+    if let Some(p) = inf_prev.prev.get_mut(1) {
+        *p = vf(0.0, f64::INFINITY, 0.0);
+    }
+    let mut short_rest = test_chain().map_err(|_| "chain build failed")?;
+    short_rest.rest_lengths.pop();
+    if zero_rest.step(rl(GUIDE_DT), rl(5.0), rl(16.0), rl(53.0), vf(0.0, 0.0, 0.0), 4)
+        != Err(DynError::ZeroRestLength)
+        || nan_point.step(rl(GUIDE_DT), rl(5.0), rl(16.0), rl(53.0), vf(0.0, 0.0, 0.0), 4)
+            != Err(DynError::NonFinitePoint)
+        || inf_prev.step(rl(GUIDE_DT), rl(5.0), rl(16.0), rl(53.0), vf(0.0, 0.0, 0.0), 4)
+            != Err(DynError::NonFinitePoint)
+        || short_rest.step(rl(GUIDE_DT), rl(5.0), rl(16.0), rl(53.0), vf(0.0, 0.0, 0.0), 4)
+            != Err(DynError::LengthMismatch)
+    {
+        return Err("corrupted chain state accepted");
+    }
+    passed += 1;
+
+    // Step consumes the source drag factor (0.904 at damping 16),
+    // not the old 1 - damping/100 retention (0.84).
+    let mut dragged = Chain::new(
+        vec![vf(0.0, 1.0, 0.0), vf(0.0, 0.9, 0.0)],
+        vec![true, false],
+    )
+    .map_err(|_| "chain build failed")?;
+    if let Some(p) = dragged.prev.get_mut(1) {
+        *p = vf(-0.01, 0.9, 0.0);
+    }
+    dragged
+        .step(rl(GUIDE_DT), rl(0.0), rl(16.0), rl(0.0), vf(0.0, 0.0, 0.0), 1)
+        .map_err(|_| "drag step failed")?;
+    if !dragged.points.get(1).map(|p| near(p.x, 0.00904)).unwrap_or(false) {
+        return Err("step does not use source drag factor");
+    }
+    passed += 1;
+
+    // Groom param registry (groom_params.rt): 23 params, defaults
+    // pin to waves_default(), every registry boundary agrees with
+    // validate_settings (min/max in, just-outside out), so the
+    // table and the hand validator cannot drift.
+    {
+        use groom_params::{GroomParam, GROOM_PARAMS, GROOM_PARAM_COUNT};
+        if GROOM_PARAM_COUNT != 23 || GROOM_PARAMS.len() != 23 {
+            return Err("groom param count is not 23");
+        }
+        passed += 1;
+        let waves = GroomSettings::waves_default();
+        for d in GROOM_PARAMS.iter() {
+            let p = match GroomParam::from_key(d.key) {
+                Ok(p) => p,
+                Err(_) => return Err("groom param key does not resolve"),
+            };
+            if p.get(&waves).0 != d.default || p.validate(rl(d.default)).is_err() {
+                return Err("groom registry default drifted from waves_default");
+            }
+            for edge in [d.min, d.max] {
+                let mut s = GroomSettings::waves_default();
+                if p.set(&mut s, rl(edge)).is_err() || validate_settings(&s).is_err() {
+                    return Err("groom registry edge rejected by validate_settings");
+                }
+            }
+            for outside in [d.min - 1.0, d.max + 1.0] {
+                if p.validate(rl(outside)).is_ok() {
+                    return Err("groom registry accepted out-of-range");
+                }
+            }
+        }
+        passed += 1;
+        // Negative: unknown key, NaN, fractional density; rejected
+        // set leaves settings untouched.
+        let mut s = GroomSettings::waves_default();
+        if GroomParam::from_key("hair.nope").is_ok()
+            || GroomParam::Gloss.validate(rl(f64::NAN)).is_ok()
+            || GroomParam::Density.validate(rl(100.5)).is_ok()
+            || GroomParam::Density.set(&mut s, rl(0.0)).is_ok()
+            || s.density != 12_000
+        {
+            return Err("groom param negative probe failed");
+        }
+        passed += 1;
+    }
+
+    // Bob drive ledger: counted total is the 23 groom params,
+    // geometry partial (density/width/length bake to strand tubes
+    // through load(); fur() pipe emission blocked on line 8),
+    // dynamics blocked, solver table registered uncounted.
+    {
+        use bob_drive::{counts_match_registries, params_by_status, total_params, BobSurface, DriveStatus, Group, GROUPS};
+        if !counts_match_registries()
+            || total_params() != groom_params::GROOM_PARAM_COUNT
+            || params_by_status(DriveStatus::Blocked) != 5
+            || params_by_status(DriveStatus::Partial) != 7
+            || params_by_status(DriveStatus::Unwired) != 11
+            || Group::from_id("nope").is_some()
+            || Group::SolverTable.desc().counted
+        {
+            return Err("hair bob drive ledger mismatch");
+        }
+        for g in GROUPS.iter() {
+            if g.note.is_empty()
+                || ((g.status == DriveStatus::Blocked) != (g.surface == BobSurface::NoSurface))
+                || Group::from_id(g.id).map(|v| v.desc().id) != Some(g.id)
+            {
+                return Err("hair bob drive group malformed");
+            }
+        }
+        passed += 1;
+    }
+
+    // Strand mesh bake (strand_mesh.rt): exact counts, outward
+    // winding (positive signed volume), frame map, length setting
+    // really moves tips, determinism, loud negatives.
+    {
+        use strand_mesh::{bake_strand_mesh, expected_counts, groom_mm_to_scene_m, ring_count, BakeParams, StrandMeshError};
+        // Cap shell 3458 verts / 6912 tris, 8 strands face-glued
+        // into cap triangles: +25 verts, +50 tris each.
+        if ring_count(24) != 9 || ring_count(0) != 0 || expected_counts(8) != (3658, 7312) {
+            return Err("strand mesh count formula wrong");
+        }
+        // (x right, y up, z front)mm -> scene (x, -z, y)m + origin.
+        let mapped = groom_mm_to_scene_m(vf(30.0, 80.0, 40.0), vf(1.0, 2.0, 3.0));
+        if !near(mapped.x, 1.03) || !near(mapped.y, 1.96) || !near(mapped.z, 3.08) {
+            return Err("groom-to-scene frame map wrong");
+        }
+        let params = BakeParams {
+            strands_per_lock: 8,
+            radius_mm: rl(0.65),
+            origin_m: vf(0.0, 0.0, 1.45),
+            scalp_radii_mm: vf(85.0, 115.0, 95.0),
+        };
+        let mesh = bake_strand_mesh(&groom, &params)
+            .map_err(|_| "strand mesh bake failed")?;
+        if mesh.strand_count != 8
+            || (mesh.vertices.len(), mesh.triangles.len()) != expected_counts(8)
+        {
+            return Err("strand mesh bake counts wrong");
+        }
+        // Signed volume over all triangles: outward winding is
+        // positive; an inside-out tube would flip the sign.
+        let mut volume = 0.0f64;
+        for &(a, b, c) in mesh.triangles.iter() {
+            let pa = mesh.vertices[a].0;
+            let pb = mesh.vertices[b].0;
+            let pc = mesh.vertices[c].0;
+            volume += pa.dot(pb.cross(pc)).0 / 6.0;
+        }
+        if !(volume > 0.0) {
+            return Err("strand tube winding is inside-out");
+        }
+        // Deterministic: same groom + params, identical first vertex.
+        let again = bake_strand_mesh(&groom, &params)
+            .map_err(|_| "strand mesh rebake failed")?;
+        if again.vertices.first().map(|v| v.0.x.0)
+            != mesh.vertices.first().map(|v| v.0.x.0)
+        {
+            return Err("strand mesh bake not deterministic");
+        }
+        passed += 1;
+        // Length setting is consumed: 150% tips hang lower (scene
+        // z) than 55% tips for the same groom.
+        let tip_z = |length: f64| -> Result<f64, &'static str> {
+            let mut g = groom.clone();
+            g.settings.length = rl(length);
+            let m = bake_strand_mesh(&g, &params)
+                .map_err(|_| "length bake failed")?;
+            let mut lowest = f64::INFINITY;
+            for (p, _) in m.vertices.iter() {
+                if p.z.0 < lowest {
+                    lowest = p.z.0;
+                }
+            }
+            Ok(lowest)
+        };
+        if !(tip_z(150.0)? < tip_z(55.0)? - 0.05) {
+            return Err("groom length setting does not move strand tips");
+        }
+        passed += 1;
+        // Negatives: radius outside the authored range, NaN
+        // origin, zero strands per lock -- all loud, none clamped.
+        let mut bad = params;
+        bad.radius_mm = rl(0.0);
+        if !matches!(bake_strand_mesh(&groom, &bad), Err(StrandMeshError::BadRadius)) {
+            return Err("zero strand radius accepted");
+        }
+        bad.radius_mm = rl(3.5);
+        if !matches!(bake_strand_mesh(&groom, &bad), Err(StrandMeshError::BadRadius)) {
+            return Err("oversize strand radius accepted");
+        }
+        bad = params;
+        bad.origin_m = vf(f64::NAN, 0.0, 0.0);
+        if !matches!(bake_strand_mesh(&groom, &bad), Err(StrandMeshError::BadOrigin)) {
+            return Err("NaN bake origin accepted");
+        }
+        bad = params;
+        bad.scalp_radii_mm = vf(85.0, 0.0, 95.0);
+        if !matches!(bake_strand_mesh(&groom, &bad), Err(StrandMeshError::BadScalp)) {
+            return Err("degenerate scalp ellipsoid accepted");
+        }
+        bad = params;
+        bad.strands_per_lock = 0;
+        if !matches!(
+            bake_strand_mesh(&groom, &bad),
+            Err(StrandMeshError::Groom(GroomError::NoLocks))
+        ) {
+            return Err("zero strands per lock accepted by bake");
+        }
+        passed += 1;
+    }
+
+    // Morph-linked scalp fit (morph_fit.rt): guide roots glue
+    // to the morphed cranium offset surface, tips keep shape.
+    if morph_fit::selftest() != 0 {
+        return Err("morph_fit scalp selftest failed");
+    }
+    passed += 1;
+
+    Ok(passed)
+}

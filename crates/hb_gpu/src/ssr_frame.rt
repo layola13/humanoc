@@ -1,0 +1,602 @@
+// hb_gpu::ssr_frame — fast SSR deterministic screen-
+// space raymarch running on the GPU (line3, 2026-12-31;
+// docs/FAST_PIPELINE.md section 4): floor/wall probe
+// G-buffer (scene/depth/normal CPU-uploaded probe input,
+// registered: producer is the probe scene, the march
+// semantics are the real ones — a scene-package depth/
+// normal producer chaining into this pass is residual),
+// three cases (wall-hit / sky-env / thin-reject) plus a
+// wall rerun for byte determinism, read back and judged
+// against the ssr_pass CPU mirror plus floor-red case
+// separation. No ray tracing, no Monte Carlo, no RNG.
+//
+// Same degradation contract as fog_frame: no ICD / no
+// device / no graphics queue is Blocked (exit 3 in
+// probe_main), never a fake frame, never a bob fallback.
+// Known duplication: instance/device bring-up repeats
+// fog_upsample_frame's shape (helpers private); shared
+// device context stays registered residual. bob traced
+// remains the sole acceptance truth; this frame enters
+// no preview/ledger/verify and the PPM is a spike
+// artefact.
+
+use crate::fog_depth::{
+    create_color_render_pass, create_fog_image, create_framebuffer,
+    create_nearest_sampler, create_pass_pipeline,
+    create_pipeline_layout, submit_pass, FogImage, PassDescriptor,
+    PassSubmit,
+};
+use crate::fog_pipeline::rewrite_uniform;
+use crate::fog_spirv::FOG_VERTEX_SPIRV;
+use crate::fog_upsample_pipeline::upload_upsample_image;
+use crate::geometry::{upload_host_buffer, GeometryOutcome, HostBuffer};
+use crate::pipeline::err_at;
+use crate::probe::{
+    device_type_name, version_parts, ClearFrame, ProbeOutcome,
+};
+use crate::resources::create_shader_module;
+use crate::shader::validate_spirv;
+use crate::ssr_pass::{
+    cpu_ssr_bytes, depth_bytes, metrics_of, normal_bytes,
+    pack_ssr_uniform, scene_bytes, ssr_scene, verify_ssr_cases,
+    SsrMetrics, SsrScene, SSR_CASES,
+};
+use crate::ssr_pipeline::{create_ssr_descriptor, SsrViews};
+use crate::ssr_spirv::SSR_FRAGMENT_SPIRV;
+use crate::sys::*;
+
+fn blocked_at(step: &str, r: VkResult) -> ProbeOutcome {
+    ProbeOutcome::Blocked(format!(
+        "{}: {} ({}) — no usable Vulkan ICD/device on this machine; \
+         registered degradation, no frame produced, bob remains the \
+         acceptance path",
+        step,
+        result_name(r),
+        r
+    ))
+}
+
+fn map_geometry<T>(r: Result<T, GeometryOutcome>) -> Result<T, ProbeOutcome> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(GeometryOutcome::Blocked(reason)) => {
+            Err(ProbeOutcome::Blocked(reason))
+        }
+        Err(GeometryOutcome::Err(reason)) => Err(ProbeOutcome::Err(reason)),
+        Err(GeometryOutcome::Ok(_)) => Err(ProbeOutcome::Err(String::from(
+            "ssr: geometry outcome misuse",
+        ))),
+    }
+}
+
+unsafe fn read_u32(buf: &[u8], off: usize) -> u32 {
+    let p = buf.as_ptr().add(off) as *const u32;
+    *p
+}
+
+fn device_name(buf: &[u8]) -> String {
+    let mut s = String::new();
+    let mut i = 0;
+    while i < PROP_DEVICE_NAME_LEN {
+        let b = buf[PROP_DEVICE_NAME_OFF + i];
+        if b == 0 {
+            break;
+        }
+        if b >= 0x20 && b < 0x7f {
+            s.push(b as char);
+        } else {
+            s.push('?');
+        }
+        i += 1;
+    }
+    if s.is_empty() {
+        s.push_str("(unnamed device)");
+    }
+    s
+}
+
+/// Run the SSR probe at full view size. SPIR-V structure
+/// and the probe scene are checked before any Vulkan
+/// call, so a malformed module or size fails even with
+/// no ICD.
+pub fn run_ssr_frame(width: u32, height: u32) -> ProbeOutcome {
+    if let Err(e) = validate_spirv(FOG_VERTEX_SPIRV, "fog vertex") {
+        return ProbeOutcome::Err(e);
+    }
+    if let Err(e) = validate_spirv(SSR_FRAGMENT_SPIRV, "ssr") {
+        return ProbeOutcome::Err(e);
+    }
+    let scene = match ssr_scene(width, height) {
+        Ok(s) => s,
+        Err(e) => return ProbeOutcome::Err(e),
+    };
+    unsafe { run_unsafe(&scene) }
+}
+
+unsafe fn run_unsafe(scene: &SsrScene) -> ProbeOutcome {
+    let mut loader_version: u32 = 0;
+    let r = vkEnumerateInstanceVersion(&mut loader_version);
+    if r != VK_SUCCESS {
+        return err_at("vkEnumerateInstanceVersion", r);
+    }
+    let (maj, min, pat) = version_parts(loader_version);
+    println!("gpu: loader libvulkan {}.{}.{}", maj, min, pat);
+    let app_name = b"humanoc-gpu-ssr\0";
+    let engine_name = b"humanoc\0";
+    let app = ApplicationInfo {
+        s_type: ST_APPLICATION_INFO,
+        p_next: std::ptr::null(),
+        p_application_name: app_name.as_ptr(),
+        application_version: 1,
+        p_engine_name: engine_name.as_ptr(),
+        engine_version: 1,
+        api_version: VK_API_VERSION_1_0,
+    };
+    let instance_info = InstanceCreateInfo {
+        s_type: ST_INSTANCE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        p_application_info: &app,
+        enabled_layer_count: 0,
+        pp_enabled_layer_names: std::ptr::null(),
+        enabled_extension_count: 0,
+        pp_enabled_extension_names: std::ptr::null(),
+    };
+    let mut instance: VkHandle = 0;
+    let r = vkCreateInstance(
+        &instance_info, std::ptr::null(), &mut instance,
+    );
+    if r == VK_ERROR_INCOMPATIBLE_DRIVER
+        || r == VK_ERROR_INITIALIZATION_FAILED
+    {
+        return blocked_at("vkCreateInstance", r);
+    }
+    if r != VK_SUCCESS {
+        return err_at("vkCreateInstance", r);
+    }
+    let outcome = with_instance(instance, scene);
+    vkDestroyInstance(instance, std::ptr::null());
+    outcome
+}
+
+unsafe fn with_instance(
+    instance: VkHandle,
+    scene: &SsrScene,
+) -> ProbeOutcome {
+    let mut count: u32 = 0;
+    let r = vkEnumeratePhysicalDevices(
+        instance, &mut count, std::ptr::null_mut(),
+    );
+    if r != VK_SUCCESS {
+        return err_at("vkEnumeratePhysicalDevices(count)", r);
+    }
+    if count == 0 {
+        return ProbeOutcome::Blocked(String::from(
+            "vkEnumeratePhysicalDevices: 0 devices — loader present but no \
+             ICD/device on this machine; registered degradation, no frame \
+             produced, bob remains the acceptance path",
+        ));
+    }
+    let mut devices: Vec<VkHandle> = vec![0; count as usize];
+    let r = vkEnumeratePhysicalDevices(
+        instance, &mut count, devices.as_mut_ptr(),
+    );
+    if r != VK_SUCCESS {
+        return err_at("vkEnumeratePhysicalDevices(list)", r);
+    }
+    println!("gpu: physical devices {}", count);
+    let physical = devices[0];
+    let mut props: Vec<u8> = vec![0; PROP_BUFFER_BYTES];
+    vkGetPhysicalDeviceProperties(physical, props.as_mut_ptr());
+    let api_version = read_u32(&props, PROP_API_VERSION_OFF);
+    let device_type = read_u32(&props, PROP_DEVICE_TYPE_OFF);
+    let name = device_name(&props);
+    let (maj, min, pat) = version_parts(api_version);
+    println!(
+        "gpu: device[0] {} type={} api={}.{}.{}",
+        name,
+        device_type_name(device_type),
+        maj,
+        min,
+        pat
+    );
+    let mut family_count: u32 = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(
+        physical, &mut family_count, std::ptr::null_mut(),
+    );
+    let mut families: Vec<QueueFamilyProperties> = Vec::new();
+    let mut i = 0;
+    while i < family_count {
+        families.push(QueueFamilyProperties {
+            queue_flags: 0,
+            queue_count: 0,
+            timestamp_valid_bits: 0,
+            min_image_transfer_granularity: [0; 3],
+        });
+        i += 1;
+    }
+    if family_count > 0 {
+        vkGetPhysicalDeviceQueueFamilyProperties(
+            physical, &mut family_count, families.as_mut_ptr(),
+        );
+    }
+    let mut family: Option<u32> = None;
+    let mut i = 0;
+    while i < families.len() {
+        if families[i].queue_flags & VK_QUEUE_GRAPHICS != 0 {
+            family = Some(i as u32);
+            break;
+        }
+        i += 1;
+    }
+    let family = match family {
+        Some(f) => f,
+        None => {
+            return ProbeOutcome::Blocked(String::from(
+                "no graphics queue family on device[0]; an SSR \
+                 frame cannot run here, registered degradation",
+            ));
+        }
+    };
+    println!(
+        "gpu: queue family {} flags=0x{:x}",
+        family, families[family as usize].queue_flags
+    );
+    let priority: f32 = 1.0;
+    let queue_info = DeviceQueueCreateInfo {
+        s_type: ST_DEVICE_QUEUE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        queue_family_index: family,
+        queue_count: 1,
+        p_queue_priorities: &priority,
+    };
+    let device_info = DeviceCreateInfo {
+        s_type: ST_DEVICE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        queue_create_info_count: 1,
+        p_queue_create_infos: &queue_info,
+        enabled_layer_count: 0,
+        pp_enabled_layer_names: std::ptr::null(),
+        enabled_extension_count: 0,
+        pp_enabled_extension_names: std::ptr::null(),
+        p_enabled_features: std::ptr::null(),
+    };
+    let mut device: VkHandle = 0;
+    let r = vkCreateDevice(
+        physical, &device_info, std::ptr::null(), &mut device,
+    );
+    if r != VK_SUCCESS {
+        return err_at("vkCreateDevice", r);
+    }
+    let mut queue: VkHandle = 0;
+    vkGetDeviceQueue(device, family, 0, &mut queue);
+    let mut memprops: Vec<u8> = vec![0; MEMPROP_BUFFER_BYTES];
+    vkGetPhysicalDeviceMemoryProperties(physical, memprops.as_mut_ptr());
+    let type_count = read_u32(&memprops, MEMPROP_TYPE_COUNT_OFF) as usize;
+    let mut type_flags: Vec<u32> = Vec::new();
+    let mut i = 0;
+    while i < type_count && i < VK_MAX_MEMORY_TYPES {
+        type_flags.push(read_u32(&memprops, MEMPROP_TYPES_OFF + i * 8));
+        i += 1;
+    }
+    println!("gpu: memory types {}", type_count);
+    let outcome = render_cases(
+        device, queue, family, &type_flags, scene, name,
+        device_type, api_version,
+    );
+    let _ = vkDeviceWaitIdle(device);
+    vkDestroyDevice(device, std::ptr::null());
+    outcome
+}
+
+/// Every handle the SSR chain creates; zero = not
+/// created yet, destroy() runs on every path.
+#[derive(Drop)]
+struct SsrChain {
+    scene_img: FogImage,
+    depth_img: FogImage,
+    normal_img: FogImage,
+    color_img: FogImage,
+    sampler: VkHandle,
+    descriptor: PassDescriptor,
+    layout: VkHandle,
+    vertex_module: VkHandle,
+    fragment_module: VkHandle,
+    render_pass: VkHandle,
+    framebuffer: VkHandle,
+    pipeline: VkHandle,
+    readback_buffer: VkHandle,
+    readback_memory: VkHandle,
+}
+
+fn empty_image() -> FogImage {
+    FogImage { image: 0, memory: 0, view: 0 }
+}
+
+impl SsrChain {
+    fn new() -> SsrChain {
+        SsrChain {
+            scene_img: empty_image(),
+            depth_img: empty_image(),
+            normal_img: empty_image(),
+            color_img: empty_image(),
+            sampler: 0,
+            descriptor: PassDescriptor { layout: 0, pool: 0, set: 0 },
+            layout: 0,
+            vertex_module: 0,
+            fragment_module: 0,
+            render_pass: 0,
+            framebuffer: 0,
+            pipeline: 0,
+            readback_buffer: 0,
+            readback_memory: 0,
+        }
+    }
+
+    unsafe fn destroy(&self, device: VkHandle) {
+        if self.pipeline != 0 {
+            vkDestroyPipeline(device, self.pipeline, std::ptr::null());
+        }
+        if self.framebuffer != 0 {
+            vkDestroyFramebuffer(
+                device, self.framebuffer, std::ptr::null(),
+            );
+        }
+        if self.render_pass != 0 {
+            vkDestroyRenderPass(
+                device, self.render_pass, std::ptr::null(),
+            );
+        }
+        if self.layout != 0 {
+            vkDestroyPipelineLayout(device, self.layout, std::ptr::null());
+        }
+        if self.fragment_module != 0 {
+            vkDestroyShaderModule(
+                device, self.fragment_module, std::ptr::null(),
+            );
+        }
+        if self.vertex_module != 0 {
+            vkDestroyShaderModule(
+                device, self.vertex_module, std::ptr::null(),
+            );
+        }
+        self.descriptor.destroy(device);
+        if self.sampler != 0 {
+            vkDestroySampler(device, self.sampler, std::ptr::null());
+        }
+        if self.readback_buffer != 0 {
+            vkDestroyBuffer(
+                device, self.readback_buffer, std::ptr::null(),
+            );
+        }
+        if self.readback_memory != 0 {
+            vkFreeMemory(device, self.readback_memory, std::ptr::null());
+        }
+        self.scene_img.destroy(device);
+        self.depth_img.destroy(device);
+        self.normal_img.destroy(device);
+        self.color_img.destroy(device);
+    }
+}
+
+unsafe fn render_cases(
+    device: VkHandle,
+    queue: VkHandle,
+    family: u32,
+    type_flags: &[u32],
+    scene: &SsrScene,
+    name: String,
+    device_type: u32,
+    api_version: u32,
+) -> ProbeOutcome {
+    let uniform = match map_geometry(upload_host_buffer(
+        device, type_flags, VK_BUFFER_USAGE_UNIFORM_BUFFER,
+        &pack_ssr_uniform(), "ssr uniform",
+    )) {
+        Ok(u) => u,
+        Err(outcome) => return outcome,
+    };
+    let staging = match map_geometry(upload_host_buffer(
+        device, type_flags, VK_BUFFER_USAGE_TRANSFER_SRC,
+        &normal_bytes(scene), "ssr staging",
+    )) {
+        Ok(u) => u,
+        Err(outcome) => {
+            uniform.destroy(device);
+            return outcome;
+        }
+    };
+    let mut chain = SsrChain::new();
+    let outcome = render_cases_inner(
+        device, queue, family, type_flags, &mut chain, &uniform,
+        &staging, scene,
+    );
+    chain.destroy(device);
+    staging.destroy(device);
+    uniform.destroy(device);
+    match outcome {
+        Ok(pixels) => ProbeOutcome::Ok(ClearFrame {
+            width: scene.width,
+            height: scene.height,
+            device_name: name,
+            device_type,
+            api_version,
+            queue_family: family,
+            pixels,
+        }),
+        Err(outcome) => outcome,
+    }
+}
+
+unsafe fn render_cases_inner(
+    device: VkHandle,
+    queue: VkHandle,
+    family: u32,
+    type_flags: &[u32],
+    chain: &mut SsrChain,
+    uniform: &HostBuffer,
+    staging: &HostBuffer,
+    scene: &SsrScene,
+) -> Result<Vec<u8>, ProbeOutcome> {
+    let sampled = VK_IMAGE_USAGE_SAMPLED | VK_IMAGE_USAGE_TRANSFER_DST;
+    chain.scene_img = create_fog_image(
+        device, type_flags, VK_FORMAT_R8G8B8A8_UNORM, sampled,
+        VK_IMAGE_ASPECT_COLOR, scene.width, scene.height,
+        "ssr scene",
+    )?;
+    chain.depth_img = create_fog_image(
+        device, type_flags, VK_FORMAT_R32_SFLOAT, sampled,
+        VK_IMAGE_ASPECT_COLOR, scene.width, scene.height,
+        "ssr depth",
+    )?;
+    chain.normal_img = create_fog_image(
+        device, type_flags, VK_FORMAT_R8G8B8A8_UNORM, sampled,
+        VK_IMAGE_ASPECT_COLOR, scene.width, scene.height,
+        "ssr normal",
+    )?;
+    chain.color_img = create_fog_image(
+        device, type_flags, VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT | VK_IMAGE_USAGE_TRANSFER_SRC,
+        VK_IMAGE_ASPECT_COLOR, scene.width, scene.height,
+        "ssr colour out",
+    )?;
+    // Normal buffer is case-independent; upload once.
+    upload_upsample_image(
+        device, queue, family, staging, &chain.normal_img,
+        scene.width, scene.height, VK_IMAGE_LAYOUT_UNDEFINED,
+    )?;
+    let readback_len = (scene.width * scene.height * 4) as usize;
+    let readback = map_geometry(upload_host_buffer(
+        device, type_flags, VK_BUFFER_USAGE_TRANSFER_DST,
+        &vec![0u8; readback_len], "ssr readback buffer",
+    ))?;
+    chain.readback_buffer = readback.buffer;
+    chain.readback_memory = readback.memory;
+    chain.sampler = create_nearest_sampler(device)?;
+    let views = SsrViews {
+        scene: chain.scene_img.view,
+        depth: chain.depth_img.view,
+        normal: chain.normal_img.view,
+    };
+    chain.descriptor =
+        create_ssr_descriptor(device, uniform, chain.sampler, &views)?;
+    chain.layout = create_pipeline_layout(device, chain.descriptor.layout)?;
+    chain.vertex_module = create_shader_module(
+        device, FOG_VERTEX_SPIRV, "vkCreateShaderModule(ssr fullscreen)",
+    )?;
+    chain.fragment_module = create_shader_module(
+        device, SSR_FRAGMENT_SPIRV, "vkCreateShaderModule(ssr march)",
+    )?;
+    chain.render_pass = create_color_render_pass(
+        device,
+        VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    )?;
+    chain.framebuffer = create_framebuffer(
+        device,
+        chain.render_pass,
+        &[chain.color_img.view],
+        scene.width,
+        scene.height,
+    )?;
+    chain.pipeline = create_pass_pipeline(
+        device, chain.vertex_module, chain.fragment_module,
+        chain.layout, chain.render_pass, scene.width, scene.height,
+        1, false, false,
+    )?;
+    // Three cases, scene/depth re-uploaded per case, then
+    // a wall rerun that must be byte-identical
+    // (determinism: no RNG, no temporal state).
+    let mut metrics: [SsrMetrics; 3] = [SsrMetrics {
+        mean_err_bytes: 0.0,
+        max_err_bytes: 0.0,
+        bad_pixels: 0,
+        floor_red: 0.0,
+    }; 3];
+    let mut wall_pixels: Vec<u8> = Vec::new();
+    let mut uploaded = false;
+    let mut run = 0usize;
+    while run < 4 {
+        let ci = if run < 3 { run } else { 0 };
+        let case = &SSR_CASES[ci];
+        let old_layout = if uploaded {
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        } else {
+            VK_IMAGE_LAYOUT_UNDEFINED
+        };
+        rewrite_uniform(device, staging, &scene_bytes(scene, case))?;
+        upload_upsample_image(
+            device, queue, family, staging, &chain.scene_img,
+            scene.width, scene.height, old_layout,
+        )?;
+        rewrite_uniform(device, staging, &depth_bytes(scene, case))?;
+        upload_upsample_image(
+            device, queue, family, staging, &chain.depth_img,
+            scene.width, scene.height, old_layout,
+        )?;
+        uploaded = true;
+        let submit = PassSubmit {
+            render_pass: chain.render_pass,
+            framebuffer: chain.framebuffer,
+            pipeline: chain.pipeline,
+            layout: chain.layout,
+            set: chain.descriptor.set,
+            vertex_buffer: 0,
+            vertex_count: 3,
+            clear: [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+                    0.0, 0.0, 0.0, 0.0],
+            clear_count: 1,
+            copy_image: chain.color_img.image,
+        };
+        let pixels = match submit_pass(
+            device, queue, family, &submit, scene.width,
+            scene.height, chain.readback_buffer,
+            chain.readback_memory,
+        )? {
+            Some(p) => p,
+            None => {
+                return Err(ProbeOutcome::Err(String::from(
+                    "ssr pass produced no readback pixels (bug)",
+                )));
+            }
+        };
+        if run == 3 {
+            if pixels != wall_pixels {
+                return Err(ProbeOutcome::Err(String::from(
+                    "ssr wall rerun not byte-identical (nondeterminism)",
+                )));
+            }
+            println!("gpu: ssr wall rerun byte-identical (deterministic)");
+        } else {
+            let mirror = cpu_ssr_bytes(scene, case);
+            let m = match metrics_of(scene, &pixels, &mirror) {
+                Ok(m) => m,
+                Err(e) => return Err(ProbeOutcome::Err(e)),
+            };
+            println!(
+                "gpu: ssr case {} floor_red {:.4} mirror err mean \
+                 {:.3}B max {:.0}B bad_px {}",
+                case.name, m.floor_red, m.mean_err_bytes,
+                m.max_err_bytes, m.bad_pixels
+            );
+            metrics[ci] = m;
+            if ci == 0 {
+                wall_pixels = pixels;
+            }
+        }
+        run += 1;
+    }
+    match verify_ssr_cases(scene, &metrics) {
+        Ok(report) => {
+            println!(
+                "gpu: ssr frame {}x{} ok: {}; bob remains \
+                 acceptance truth",
+                scene.width, scene.height, report
+            );
+            Ok(wall_pixels)
+        }
+        Err(e) => Err(ProbeOutcome::Err(e)),
+    }
+}

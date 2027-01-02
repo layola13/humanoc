@@ -1,0 +1,767 @@
+// hb_math: ECS-side math for humanoc (line 4).
+// Source semantics: bevy_math + bevy_transform (MIT/Apache-2.0, attribution
+// in docs/tracks/line4-math-anim.md). Bob's geometry math (f64 V3/Mat/Quat/
+// Rig in bob/src/{math,rig}.rt) is NOT recopied; this crate is the f32
+// component-facing layer bob does not provide, plus scalar.rt: the
+// canonical f64 Real/V3 kit merged from the four plugin-local copies.
+// No reflection, no IO.
+
+pub mod quat;
+pub mod scalar;
+pub mod transform;
+pub mod vec3;
+
+pub use crate::quat::Quat;
+pub use crate::scalar::{
+    bell, clamp, hypot2, lerp, rl, sat, smooth, v3, vf, Invalid, Real, Rng, V3, PI, TAU,
+};
+pub use crate::transform::{
+    mark_dirty_subtree, propagate, validate_hierarchy, GlobalTransform, Transform,
+    TransformError, TransformNode,
+};
+pub use crate::vec3::{clamp_f32, lerp_f32, vec3, Vec3};
+
+/// Self-checks + negative probes. Returns number of checks passed.
+/// Run by the P3 harness; not executed during transcription (no compile).
+pub fn selftest() -> Result<usize, &'static str> {
+    let mut passed = 0usize;
+    let eps = 1e-5;
+
+    // Identity compose / point.
+    let p = Transform::IDENTITY.transform_point(vec3(1.0, 2.0, 3.0));
+    if !p.approx_eq(vec3(1.0, 2.0, 3.0), eps) {
+        return Err("identity point");
+    }
+    passed += 1;
+
+    // Parent translation+scale, child offset: (10,0,0) + 2*(1,0,0) = (12,0,0).
+    let parent = Transform::from_xyz(10.0, 0.0, 0.0).with_scale(Vec3::splat(2.0));
+    let child = Transform::from_xyz(1.0, 0.0, 0.0);
+    let g = parent.mul_transform(child);
+    if !g.translation.approx_eq(vec3(12.0, 0.0, 0.0), eps) {
+        return Err("compose translation");
+    }
+    passed += 1;
+
+    // Rotation about Y by +90deg maps +X to -Z (right-handed, bevy/glam).
+    let q = Quat::from_rotation_y(1.5707963);
+    if !q.mul_vec3(Vec3::X).approx_eq(Vec3::NEG_Z, 1e-4) {
+        return Err("rotation y");
+    }
+    passed += 1;
+
+    // Inverse round-trip (uniform scale: non-uniform inverse is
+    // not a TRS and is refused, probed below).
+    let t = Transform::from_xyz(3.0, -2.0, 5.0)
+        .with_rotation(Quat::from_euler_xyz(0.3, -0.5, 0.9))
+        .with_scale(Vec3::splat(2.0));
+    let inv = match t.try_inverse() {
+        Ok(v) => v,
+        Err(_) => return Err("inverse"),
+    };
+    let back = inv.transform_point(t.transform_point(vec3(1.0, 1.0, 1.0)));
+    if !back.approx_eq(vec3(1.0, 1.0, 1.0), 1e-4) {
+        return Err("inverse round trip");
+    }
+    passed += 1;
+
+    // Negative probe: non-uniform scale inverse refused loudly
+    // (it needs shear; a TRS answer would be silently wrong).
+    let non_uniform = Transform::from_xyz(1.0, 0.0, 0.0)
+        .with_rotation(Quat::from_euler_xyz(0.3, -0.5, 0.9))
+        .with_scale(vec3(2.0, 0.5, 1.5));
+    if non_uniform.try_inverse().is_ok() {
+        return Err("non-uniform inverse accepted");
+    }
+    passed += 1;
+
+    // Euler XYZ pin: qx(90deg) * qy(90deg) maps +X to +Y
+    // (qy: X->-Z, then qx: -Z->+Y).
+    let euler = Quat::from_euler_xyz(1.5707963, 1.5707963, 0.0);
+    if !euler.mul_vec3(Vec3::X).approx_eq(Vec3::Y, 1e-4) {
+        return Err("euler xyz order");
+    }
+    passed += 1;
+
+    // Scalar canonical kit: sat/clamp/smooth/bell, LCG replay,
+    // V3 zero-norm convention.
+    if sat(rl(2.0)) != Real::ONE || sat(rl(-1.0)) != Real::ZERO {
+        return Err("scalar sat");
+    }
+    if (smooth(rl(0.0), rl(1.0), rl(0.5)) - rl(0.5)).abs() > rl(1e-12) {
+        return Err("scalar smooth");
+    }
+    if (bell(Real::ZERO) - Real::ONE).abs() > rl(1e-12) {
+        return Err("scalar bell");
+    }
+    let mut rng_a = Rng::new(7);
+    let mut rng_b = Rng::new(7);
+    if rng_a.next_unit() != rng_b.next_unit() {
+        return Err("scalar rng replay");
+    }
+    if V3::zero().norm() != vf(0.0, 0.0, 1.0) {
+        return Err("scalar v3 norm zero");
+    }
+    passed += 1;
+
+    // Negative probe: zero scale must fail loudly.
+    if Transform::from_scale(vec3(1.0, 0.0, 1.0)).validate().is_ok() {
+        return Err("zero scale accepted");
+    }
+    passed += 1;
+
+    // Negative probe: non-unit axis rejected.
+    if Quat::try_from_axis_angle(vec3(2.0, 0.0, 0.0), 1.0).is_some() {
+        return Err("non-unit axis accepted");
+    }
+    passed += 1;
+
+    // Hierarchy: root -> child -> grandchild, out-of-order slice indices
+    // (child listed before parent) must still propagate parent-first.
+    let mut nodes: Vec<TransformNode> = Vec::new();
+    nodes.push(TransformNode::child(1, Transform::from_xyz(1.0, 0.0, 0.0))); // grandchild
+    nodes.push(TransformNode::child(2, Transform::from_xyz(1.0, 0.0, 0.0))); // child
+    nodes.push(TransformNode::root(Transform::from_xyz(10.0, 0.0, 0.0))); // root
+    match propagate(&mut nodes) {
+        Ok(3) => {}
+        _ => return Err("propagate count"),
+    }
+    if !nodes[0].global.translation.approx_eq(vec3(12.0, 0.0, 0.0), eps) {
+        return Err("propagate grandchild");
+    }
+    passed += 1;
+
+    // Second propagate with nothing dirty recomputes nothing.
+    match propagate(&mut nodes) {
+        Ok(0) => {}
+        _ => return Err("propagate clean"),
+    }
+    passed += 1;
+
+    // Dirty root marks whole subtree.
+    if mark_dirty_subtree(&mut nodes, 2) != 3 {
+        return Err("mark dirty subtree");
+    }
+    passed += 1;
+
+    // Negative probe: cycle must fail loudly, not hang.
+    let mut cyclic: Vec<TransformNode> = Vec::new();
+    cyclic.push(TransformNode::child(1, Transform::IDENTITY));
+    cyclic.push(TransformNode::child(0, Transform::IDENTITY));
+    if propagate(&mut cyclic).is_ok() {
+        return Err("cycle accepted");
+    }
+    passed += 1;
+
+    // Negative probe: parent out of range.
+    let mut orphan: Vec<TransformNode> = Vec::new();
+    orphan.push(TransformNode::child(7, Transform::IDENTITY));
+    if propagate(&mut orphan).is_ok() {
+        return Err("orphan accepted");
+    }
+    passed += 1;
+
+    // Reparent round-trip.
+    let world = Transform::from_xyz(5.0, 0.0, 0.0).to_global();
+    let new_parent = Transform::from_xyz(2.0, 0.0, 0.0).to_global();
+    let local = match world.reparented_to(new_parent) {
+        Ok(v) => v,
+        Err(_) => return Err("reparent"),
+    };
+    if !local.translation.approx_eq(vec3(3.0, 0.0, 0.0), eps) {
+        return Err("reparent value");
+    }
+    passed += 1;
+
+    // Slerp halfway to 3.0 rad about Y is 1.5 rad about Y:
+    // X -> (cos 1.5, 0, -sin 1.5). (Exactly pi is direction-ambiguous
+    // under shortest-path slerp, so the probe stays off pi.)
+    let half = Quat::IDENTITY.slerp(Quat::from_rotation_y(3.0), 0.5);
+    if !half
+        .mul_vec3(Vec3::X)
+        .approx_eq(vec3(0.0707372, 0.0, -0.997495), 1e-4)
+    {
+        return Err("slerp half");
+    }
+    passed += 1;
+
+    // P2 round 2 negative probes: NaN must not slip through
+    // comparisons that are false for NaN, nor be clamped away.
+    if Quat::try_from_axis_angle(vec3(f32::NAN, 0.0, 0.0), 1.0).is_some() {
+        return Err("nan axis accepted");
+    }
+    if Quat::from_xyzw(f32::NAN, 0.0, 0.0, 1.0).try_inverse().is_some() {
+        return Err("nan quat inverse accepted");
+    }
+    if clamp_f32(f32::NAN, 0.0, 1.0) == clamp_f32(f32::NAN, 0.0, 1.0) {
+        return Err("clamp_f32 masked nan");
+    }
+    if sat(rl(f64::NAN)) == sat(rl(f64::NAN)) {
+        return Err("sat masked nan");
+    }
+    if V3::zero().norm() != vf(0.0, 0.0, 1.0)
+        || vf(f64::NAN, 0.0, 0.0).norm().is_finite()
+    {
+        return Err("v3 norm nan masking");
+    }
+    passed += 1;
+
+    // P2 round 2 numeric boundaries: huge/tiny finite vectors
+    // normalize; tanh saturates instead of NaN; hypot2 scales.
+    match vec3(1e30, 0.0, 0.0).try_normalize() {
+        Some(v) => {
+            if !v.approx_eq(Vec3::X, eps) {
+                return Err("huge vec3 normalize");
+            }
+        }
+        None => return Err("huge vec3 normalize none"),
+    }
+    match vec3(0.0, 1e-30, 0.0).try_normalize() {
+        Some(v) => {
+            if !v.approx_eq(Vec3::Y, eps) {
+                return Err("tiny vec3 normalize");
+            }
+        }
+        None => return Err("tiny vec3 normalize none"),
+    }
+    if rl(100.0).tanh() != Real::ONE || rl(-100.0).tanh() != rl(-1.0) {
+        return Err("tanh saturation");
+    }
+    if !hypot2(rl(1e200), rl(1e200)).is_finite() {
+        return Err("hypot2 overflow");
+    }
+    if !vf(1e200, 0.0, 0.0).norm().is_finite() {
+        return Err("v3 norm huge");
+    }
+    passed += 1;
+
+    // P2 round 2: shear in propagation is refused whole (no
+    // half-propagated globals), and a poisoned clean global fails.
+    let mut shear: Vec<TransformNode> = Vec::new();
+    shear.push(
+        TransformNode::root(
+            Transform::from_scale(vec3(2.0, 1.0, 1.0)),
+        ),
+    );
+    shear.push(TransformNode::child(
+        0,
+        Transform::from_rotation(Quat::from_rotation_z(0.5)),
+    ));
+    if propagate(&mut shear).is_ok() {
+        return Err("shear propagation accepted");
+    }
+    if !shear[0].dirty || !shear[1].dirty {
+        return Err("shear half-propagated");
+    }
+    let mut poisoned: Vec<TransformNode> = Vec::new();
+    let mut poison_root = TransformNode::root(Transform::IDENTITY);
+    poison_root.global = GlobalTransform::from_xyz(f32::NAN, 0.0, 0.0);
+    poison_root.dirty = false;
+    poisoned.push(poison_root);
+    poisoned.push(TransformNode::child(0, Transform::from_xyz(1.0, 0.0, 0.0)));
+    if propagate(&mut poisoned).is_ok() {
+        return Err("poisoned clean global accepted");
+    }
+    passed += 1;
+
+    // P2 round 2 axes/orbit completeness (bevy left/down/back,
+    // translate_around/rotate_around).
+    if !Transform::IDENTITY.left().approx_eq(vec3(-1.0, 0.0, 0.0), eps)
+        || !Transform::IDENTITY.down().approx_eq(vec3(0.0, -1.0, 0.0), eps)
+        || !Transform::IDENTITY.back().approx_eq(Vec3::Z, eps)
+    {
+        return Err("axes left down back");
+    }
+    let mut orbiter = Transform::from_xyz(1.0, 0.0, 0.0);
+    orbiter.rotate_around(Vec3::ZERO, Quat::from_rotation_y(1.5707963));
+    if !orbiter.translation.approx_eq(Vec3::NEG_Z, 1e-4)
+        || !orbiter.forward().approx_eq(vec3(-1.0, 0.0, 0.0), 1e-4)
+    {
+        return Err("rotate around");
+    }
+    passed += 1;
+
+    // from_rotation_arc: quarter arc, same-direction identity,
+    // magnitudes ignored.
+    let arc = match Quat::try_from_rotation_arc(vec3(2.0, 0.0, 0.0), vec3(0.0, 3.0, 0.0)) {
+        Some(q) => q,
+        None => return Err("arc quarter none"),
+    };
+    if !arc.mul_vec3(Vec3::X).approx_eq(Vec3::Y, 1e-5)
+        || !arc.mul_vec3(Vec3::Y).approx_eq(vec3(-1.0, 0.0, 0.0), 1e-5)
+    {
+        return Err("arc quarter");
+    }
+    match Quat::try_from_rotation_arc(vec3(2.0, 0.0, 0.0), vec3(5.0, 0.0, 0.0)) {
+        Some(q) => {
+            if !q.approx_eq(Quat::IDENTITY, eps) {
+                return Err("arc same not identity");
+            }
+        }
+        None => return Err("arc same none"),
+    }
+    passed += 1;
+
+    // from_rotation_arc opposite directions: explicit deterministic
+    // half-turn fallback pinned (+X->-X about +Z, +Z->-Z about +Y),
+    // near-opposite stays accurate, zero/NaN refused.
+    match Quat::try_from_rotation_arc(Vec3::X, vec3(-1.0, 0.0, 0.0)) {
+        Some(q) => {
+            if !q.approx_eq(Quat::from_xyzw(0.0, 0.0, 1.0, 0.0), eps)
+                || !q.mul_vec3(Vec3::X).approx_eq(vec3(-1.0, 0.0, 0.0), eps)
+            {
+                return Err("arc opposite x fallback");
+            }
+        }
+        None => return Err("arc opposite x none"),
+    }
+    match Quat::try_from_rotation_arc(Vec3::Z, vec3(0.0, 0.0, -1.0)) {
+        Some(q) => {
+            if !q.approx_eq(Quat::from_xyzw(0.0, 1.0, 0.0, 0.0), eps) {
+                return Err("arc opposite z fallback");
+            }
+        }
+        None => return Err("arc opposite z none"),
+    }
+    match Quat::try_from_rotation_arc(Vec3::X, vec3(-1.0, 0.001, 0.0)) {
+        Some(q) => {
+            if !q
+                .mul_vec3(Vec3::X)
+                .approx_eq(vec3(-0.9999995, 0.001, 0.0), 1e-4)
+            {
+                return Err("arc near opposite");
+            }
+        }
+        None => return Err("arc near opposite none"),
+    }
+    if Quat::try_from_rotation_arc(Vec3::ZERO, Vec3::X).is_some()
+        || Quat::try_from_rotation_arc(Vec3::X, vec3(f32::NAN, 0.0, 0.0)).is_some()
+    {
+        return Err("arc degenerate accepted");
+    }
+    passed += 1;
+
+    // try_from_basis: identity and cyclic bases map axes as given;
+    // reflection and scaled basis refused, not projected.
+    match Quat::try_from_basis(Vec3::X, Vec3::Y, Vec3::Z) {
+        Some(q) => {
+            if !q.approx_eq(Quat::IDENTITY, eps) {
+                return Err("basis identity");
+            }
+        }
+        None => return Err("basis identity none"),
+    }
+    match Quat::try_from_basis(Vec3::Y, Vec3::Z, Vec3::X) {
+        Some(q) => {
+            if !q.mul_vec3(Vec3::X).approx_eq(Vec3::Y, eps)
+                || !q.mul_vec3(Vec3::Y).approx_eq(Vec3::Z, eps)
+                || !q.mul_vec3(Vec3::Z).approx_eq(Vec3::X, eps)
+            {
+                return Err("basis cyclic");
+            }
+        }
+        None => return Err("basis cyclic none"),
+    }
+    if Quat::try_from_basis(Vec3::X, Vec3::Y, vec3(0.0, 0.0, -1.0)).is_some()
+        || Quat::try_from_basis(vec3(2.0, 0.0, 0.0), Vec3::Y, Vec3::Z).is_some()
+    {
+        return Err("basis reflection/scaled accepted");
+    }
+    passed += 1;
+
+    // look_at/look_to: forward/up/right pinned, translation and
+    // scale preserved; diagonal direction splits forward/up at 45deg.
+    let looker = Transform::from_xyz(1.0, 2.0, 3.0).with_scale(Vec3::splat(2.0));
+    let looked = match looker.try_looking_at(vec3(2.0, 2.0, 3.0), Vec3::Y) {
+        Ok(t) => t,
+        Err(_) => return Err("look_at x err"),
+    };
+    if !looked.forward().approx_eq(Vec3::X, 1e-5)
+        || !looked.up().approx_eq(Vec3::Y, 1e-5)
+        || !looked.right().approx_eq(Vec3::Z, 1e-5)
+        || !looked.translation.approx_eq(vec3(1.0, 2.0, 3.0), eps)
+        || !looked.scale.approx_eq(Vec3::splat(2.0), eps)
+    {
+        return Err("look_at x");
+    }
+    let diagonal = match Transform::IDENTITY.try_looking_to(vec3(1.0, 1.0, 0.0), Vec3::Y) {
+        Ok(t) => t,
+        Err(_) => return Err("look_to diagonal err"),
+    };
+    if !diagonal
+        .forward()
+        .approx_eq(vec3(0.7071068, 0.7071068, 0.0), 1e-5)
+        || !diagonal.up().approx_eq(vec3(-0.7071068, 0.7071068, 0.0), 1e-5)
+        || !diagonal.right().approx_eq(Vec3::Z, 1e-5)
+    {
+        return Err("look_to diagonal");
+    }
+    match Transform::IDENTITY.try_looking_to(Vec3::NEG_Z, Vec3::Y) {
+        Ok(t) => {
+            if !t.rotation.approx_eq(Quat::IDENTITY, eps) {
+                return Err("look_to identity");
+            }
+        }
+        Err(_) => return Err("look_to identity err"),
+    }
+    passed += 1;
+
+    // align: cyclic main/secondary, non-orthogonal secondary
+    // (main exact, secondary image in the direction half-plane),
+    // and align(NEG_Z, dir, Y, up) == looking_to(dir, up).
+    let aligned = match Transform::IDENTITY.try_aligned(Vec3::X, Vec3::Y, Vec3::Y, Vec3::Z) {
+        Ok(t) => t,
+        Err(_) => return Err("align cyclic err"),
+    };
+    if !aligned.rotation.mul_vec3(Vec3::X).approx_eq(Vec3::Y, eps)
+        || !aligned.rotation.mul_vec3(Vec3::Y).approx_eq(Vec3::Z, eps)
+        || !aligned.rotation.mul_vec3(Vec3::Z).approx_eq(Vec3::X, eps)
+    {
+        return Err("align cyclic");
+    }
+    let skewed = match Transform::IDENTITY.try_aligned(
+        Vec3::X,
+        Vec3::X,
+        vec3(1.0, 1.0, 0.0),
+        vec3(0.0, 1.0, 1.0),
+    ) {
+        Ok(t) => t,
+        Err(_) => return Err("align skewed err"),
+    };
+    // Secondary axis (1,1,0)/sqrt2 maps to (0.7071, 0.5, 0.5):
+    // main component kept, remainder toward (0,1,1)/sqrt2.
+    let secondary_image = skewed
+        .rotation
+        .mul_vec3(vec3(0.7071068, 0.7071068, 0.0));
+    if !skewed.rotation.mul_vec3(Vec3::X).approx_eq(Vec3::X, eps)
+        || !secondary_image.approx_eq(vec3(0.7071068, 0.5, 0.5), 1e-5)
+    {
+        return Err("align skewed");
+    }
+    let via_align = match Transform::IDENTITY
+        .try_aligned(Vec3::NEG_Z, vec3(1.0, 1.0, 0.0), Vec3::Y, Vec3::Y)
+    {
+        Ok(t) => t,
+        Err(_) => return Err("align look_to err"),
+    };
+    if !via_align.rotation.approx_eq(diagonal.rotation, 1e-5) {
+        return Err("align != look_to");
+    }
+    passed += 1;
+
+    // Degenerate look/align inputs fail loudly (bevy would silently
+    // substitute axes) and the in-place form leaves self unchanged.
+    if Transform::from_xyz(1.0, 0.0, 0.0)
+        .try_looking_at(vec3(1.0, 0.0, 0.0), Vec3::Y)
+        .is_ok()
+        || Transform::IDENTITY.try_looking_to(Vec3::ZERO, Vec3::Y).is_ok()
+        || Transform::IDENTITY.try_looking_to(Vec3::X, Vec3::ZERO).is_ok()
+        || Transform::IDENTITY.try_looking_to(Vec3::Y, Vec3::Y).is_ok()
+        || Transform::IDENTITY
+            .try_looking_to(vec3(0.0, -1.0, 0.0), Vec3::Y)
+            .is_ok()
+        || Transform::IDENTITY
+            .try_looking_at(vec3(f32::NAN, 0.0, 0.0), Vec3::Y)
+            .is_ok()
+        || Transform::IDENTITY
+            .try_aligned(Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Y)
+            .is_ok()
+        || Transform::IDENTITY
+            .try_aligned(Vec3::X, Vec3::X, vec3(-1.0, 0.0, 0.0), Vec3::Y)
+            .is_ok()
+        || Transform::IDENTITY
+            .try_aligned(Vec3::X, Vec3::Y, Vec3::Y, vec3(0.0, -2.0, 0.0))
+            .is_ok()
+    {
+        return Err("degenerate look/align accepted");
+    }
+    let mut untouched = Transform::from_rotation(Quat::from_rotation_y(0.5));
+    if untouched.try_look_at(Vec3::ZERO, Vec3::Y).is_ok()
+        || !untouched
+            .rotation
+            .approx_eq(Quat::from_rotation_y(0.5), eps)
+    {
+        return Err("failed look_at mutated self");
+    }
+    passed += 1;
+
+    // Vec3 angle_between: quarter/same/opposite/45deg, magnitude
+    // ignored (incl. huge/tiny), small angle stays accurate.
+    match Vec3::X.try_angle_between(Vec3::Y) {
+        Some(a) => {
+            if (a - 1.5707963).abs() > eps {
+                return Err("vec3 angle quarter");
+            }
+        }
+        None => return Err("vec3 angle quarter none"),
+    }
+    match Vec3::X.try_angle_between(Vec3::X) {
+        Some(a) => {
+            if a != 0.0 {
+                return Err("vec3 angle same");
+            }
+        }
+        None => return Err("vec3 angle same none"),
+    }
+    match vec3(2.0, 0.0, 0.0).try_angle_between(vec3(-1.0, 0.0, 0.0)) {
+        Some(a) => {
+            if (a - 3.1415927).abs() > eps {
+                return Err("vec3 angle opposite");
+            }
+        }
+        None => return Err("vec3 angle opposite none"),
+    }
+    match vec3(2.0, 0.0, 0.0).try_angle_between(vec3(1.0, 1.0, 0.0)) {
+        Some(a) => {
+            if (a - 0.7853982).abs() > eps {
+                return Err("vec3 angle 45");
+            }
+        }
+        None => return Err("vec3 angle 45 none"),
+    }
+    match Vec3::X.try_angle_between(vec3(1.0, 0.001, 0.0)) {
+        Some(a) => {
+            if (a - 0.001).abs() > 1e-6 {
+                return Err("vec3 angle small");
+            }
+        }
+        None => return Err("vec3 angle small none"),
+    }
+    match vec3(1e30, 0.0, 0.0).try_angle_between(vec3(0.0, 1e-30, 0.0)) {
+        Some(a) => {
+            if (a - 1.5707963).abs() > eps {
+                return Err("vec3 angle huge tiny");
+            }
+        }
+        None => return Err("vec3 angle huge tiny none"),
+    }
+    passed += 1;
+
+    // Vec3 rotate_towards: partial step lands at 45deg with pi/4
+    // remaining, overshoot reaches target exactly, zero step and
+    // magnitudes normalize away.
+    let partial = match Vec3::X.try_rotate_towards(Vec3::Y, 0.7853982) {
+        Some(v) => v,
+        None => return Err("vec3 rotate partial none"),
+    };
+    if !partial.approx_eq(vec3(0.7071068, 0.7071068, 0.0), eps) {
+        return Err("vec3 rotate partial");
+    }
+    match partial.try_angle_between(Vec3::Y) {
+        Some(a) => {
+            if (a - 0.7853982).abs() > eps {
+                return Err("vec3 rotate remaining");
+            }
+        }
+        None => return Err("vec3 rotate remaining none"),
+    }
+    match Vec3::X.try_rotate_towards(Vec3::Y, 3.0) {
+        Some(v) => {
+            if !v.approx_eq(Vec3::Y, eps) {
+                return Err("vec3 rotate reach");
+            }
+        }
+        None => return Err("vec3 rotate reach none"),
+    }
+    match vec3(2.0, 0.0, 0.0).try_rotate_towards(vec3(0.0, 3.0, 0.0), 0.0) {
+        Some(v) => {
+            if !v.approx_eq(Vec3::X, eps) {
+                return Err("vec3 rotate zero step");
+            }
+        }
+        None => return Err("vec3 rotate zero step none"),
+    }
+    passed += 1;
+
+    // Vec3 rotate_towards opposite: deterministic fallback pinned
+    // (+X toward -X passes +Y, +Z toward -Z passes +X, matching
+    // the arc half-turn axes), full step reaches -X, near-opposite
+    // still travels the true short way.
+    match Vec3::X.try_rotate_towards(vec3(-1.0, 0.0, 0.0), 1.5707963) {
+        Some(v) => {
+            if !v.approx_eq(Vec3::Y, eps) {
+                return Err("vec3 rotate opposite x");
+            }
+        }
+        None => return Err("vec3 rotate opposite x none"),
+    }
+    match Vec3::Z.try_rotate_towards(vec3(0.0, 0.0, -1.0), 1.5707963) {
+        Some(v) => {
+            if !v.approx_eq(Vec3::X, eps) {
+                return Err("vec3 rotate opposite z");
+            }
+        }
+        None => return Err("vec3 rotate opposite z none"),
+    }
+    match Vec3::X.try_rotate_towards(vec3(-1.0, 0.0, 0.0), 3.1415927) {
+        Some(v) => {
+            if !v.approx_eq(vec3(-1.0, 0.0, 0.0), eps) {
+                return Err("vec3 rotate opposite reach");
+            }
+        }
+        None => return Err("vec3 rotate opposite reach none"),
+    }
+    match Vec3::X.try_rotate_towards(vec3(-1.0, 0.001, 0.0), 1.5707963) {
+        Some(v) => {
+            if !v.approx_eq(Vec3::Y, 1e-3) {
+                return Err("vec3 rotate near opposite");
+            }
+        }
+        None => return Err("vec3 rotate near opposite none"),
+    }
+    passed += 1;
+
+    // Quat angle_between: quarter/half turn, q vs -q is zero,
+    // small angle accurate, magnitude ignored, symmetric.
+    match Quat::IDENTITY.try_angle_between(Quat::from_rotation_y(1.5707963)) {
+        Some(a) => {
+            if (a - 1.5707963).abs() > eps {
+                return Err("quat angle quarter");
+            }
+        }
+        None => return Err("quat angle quarter none"),
+    }
+    match Quat::IDENTITY.try_angle_between(Quat::from_rotation_y(3.1415927)) {
+        Some(a) => {
+            if (a - 3.1415927).abs() > eps {
+                return Err("quat angle half");
+            }
+        }
+        None => return Err("quat angle half none"),
+    }
+    let q1 = Quat::from_rotation_y(1.0);
+    match q1.try_angle_between(Quat::from_xyzw(-q1.x, -q1.y, -q1.z, -q1.w)) {
+        Some(a) => {
+            if a != 0.0 {
+                return Err("quat angle sign flip");
+            }
+        }
+        None => return Err("quat angle sign flip none"),
+    }
+    match Quat::IDENTITY.try_angle_between(Quat::from_rotation_z(0.002)) {
+        Some(a) => {
+            if (a - 0.002).abs() > 1e-6 {
+                return Err("quat angle small");
+            }
+        }
+        None => return Err("quat angle small none"),
+    }
+    match Quat::IDENTITY
+        .try_angle_between(Quat::from_xyzw(0.0, 1.4142135, 0.0, 1.4142135))
+    {
+        Some(a) => {
+            if (a - 1.5707963).abs() > eps {
+                return Err("quat angle scaled");
+            }
+        }
+        None => return Err("quat angle scaled none"),
+    }
+    let qa = Quat::from_rotation_x(0.3);
+    let qb = Quat::from_rotation_y(-0.7);
+    let ab = match qa.try_angle_between(qb) {
+        Some(v) => v,
+        None => return Err("quat angle symmetry none"),
+    };
+    let ba = match qb.try_angle_between(qa) {
+        Some(v) => v,
+        None => return Err("quat angle symmetry none"),
+    };
+    if (ab - ba).abs() > 1e-6 {
+        return Err("quat angle symmetry");
+    }
+    passed += 1;
+
+    // Quat rotate_towards: partial step is exactly the step angle
+    // with the rest remaining, overshoot reaches target, zero
+    // step stays, -target travels the same short way, and the
+    // half-turn target follows its sign (identity toward
+    // rotY(pi) passes rotY(pi/2): +X -> -Z).
+    let stepped = match Quat::IDENTITY.try_rotate_towards(q1, 0.25) {
+        Some(q) => q,
+        None => return Err("quat rotate partial none"),
+    };
+    if !stepped
+        .mul_vec3(Vec3::X)
+        .approx_eq(vec3(0.9689124, 0.0, -0.2474040), eps)
+    {
+        return Err("quat rotate partial");
+    }
+    match stepped.try_angle_between(q1) {
+        Some(a) => {
+            if (a - 0.75).abs() > eps {
+                return Err("quat rotate remaining");
+            }
+        }
+        None => return Err("quat rotate remaining none"),
+    }
+    match Quat::IDENTITY.try_rotate_towards(q1, 2.0) {
+        Some(q) => {
+            if !q.approx_eq(q1, eps) {
+                return Err("quat rotate reach");
+            }
+        }
+        None => return Err("quat rotate reach none"),
+    }
+    match Quat::IDENTITY.try_rotate_towards(q1, 0.0) {
+        Some(q) => {
+            if !q.approx_eq(Quat::IDENTITY, eps) {
+                return Err("quat rotate zero step");
+            }
+        }
+        None => return Err("quat rotate zero step none"),
+    }
+    match Quat::IDENTITY
+        .try_rotate_towards(Quat::from_xyzw(-q1.x, -q1.y, -q1.z, -q1.w), 0.25)
+    {
+        Some(q) => {
+            if !q.approx_eq(stepped, eps) {
+                return Err("quat rotate sign flip");
+            }
+        }
+        None => return Err("quat rotate sign flip none"),
+    }
+    match Quat::IDENTITY.try_rotate_towards(Quat::from_rotation_y(3.1415927), 1.5707963) {
+        Some(q) => {
+            if !q.mul_vec3(Vec3::X).approx_eq(Vec3::Z, 1e-4) {
+                return Err("quat rotate half turn");
+            }
+        }
+        None => return Err("quat rotate half turn none"),
+    }
+    passed += 1;
+
+    // Degenerate angle/rotate inputs fail loudly: zero, NaN or
+    // infinite directions/quaternions, negative/NaN/infinite
+    // max angle (glam would NaN or rotate backwards).
+    if Vec3::ZERO.try_angle_between(Vec3::X).is_some()
+        || Vec3::X.try_angle_between(vec3(f32::NAN, 0.0, 0.0)).is_some()
+        || vec3(f32::INFINITY, 0.0, 0.0)
+            .try_angle_between(Vec3::X)
+            .is_some()
+        || Vec3::ZERO.try_rotate_towards(Vec3::X, 0.5).is_some()
+        || Vec3::X.try_rotate_towards(Vec3::ZERO, 0.5).is_some()
+        || Vec3::X.try_rotate_towards(Vec3::Y, -0.1).is_some()
+        || Vec3::X.try_rotate_towards(Vec3::Y, f32::NAN).is_some()
+        || Vec3::X.try_rotate_towards(Vec3::Y, f32::INFINITY).is_some()
+        || Quat::from_xyzw(0.0, 0.0, 0.0, 0.0)
+            .try_angle_between(Quat::IDENTITY)
+            .is_some()
+        || Quat::from_xyzw(f32::NAN, 0.0, 0.0, 1.0)
+            .try_angle_between(Quat::IDENTITY)
+            .is_some()
+        || Quat::IDENTITY
+            .try_rotate_towards(Quat::from_xyzw(0.0, 0.0, 0.0, 0.0), 0.5)
+            .is_some()
+        || Quat::from_xyzw(0.0, 0.0, 0.0, 0.0)
+            .try_rotate_towards(Quat::IDENTITY, 0.5)
+            .is_some()
+        || Quat::IDENTITY.try_rotate_towards(q1, -1.0).is_some()
+        || Quat::IDENTITY.try_rotate_towards(q1, f32::NAN).is_some()
+        || Quat::IDENTITY.try_rotate_towards(q1, f32::INFINITY).is_some()
+    {
+        return Err("degenerate angle/rotate accepted");
+    }
+    passed += 1;
+
+    Ok(passed)
+}

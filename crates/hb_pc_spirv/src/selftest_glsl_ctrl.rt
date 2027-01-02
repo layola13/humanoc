@@ -1,0 +1,541 @@
+// Selftests for GLSL control flow + user functions
+// (glsl_ctrl.rt / glsl_func.rt): structured emission
+// pinned through disassembly, every misuse loud (error
+// or blocked naming the construct + line), never
+// approximated. SwiftShader load evidence for a
+// control-flow/function pair is probe.ml's job; here the
+// structural validator + disassembly pin the shape.
+
+use crate::blocked::ShaderStage;
+use crate::disasm::disassemble;
+use crate::error::SpirvResult;
+use crate::glsl_lower::{compile_glsl_to_spirv, lower_glsl_subset};
+use crate::selftest::{check, expect_blocked, expect_err};
+use crate::validate::validate_module;
+
+fn contains(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + n.len() <= h.len() {
+        let mut j = 0usize;
+        let mut same = true;
+        while j < n.len() {
+            if h[i + j] != n[j] {
+                same = false;
+            }
+            j += 1;
+        }
+        if same {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn lowers(
+    source: &str,
+    stage: ShaderStage,
+    what: &str,
+) -> SpirvResult<String> {
+    let lowered = lower_glsl_subset(source, stage)?;
+    validate_module(&lowered.words[..])?;
+    let _ = what;
+    disassemble(&lowered.words[..])
+}
+
+pub fn run_glsl_ctrl() -> SpirvResult<usize> {
+    let mut n = 0usize;
+    let frag = ShaderStage::Fragment;
+    let vert = ShaderStage::Vertex;
+
+    // if/else merge through a local variable.
+    {
+        let dis = lowers(
+            "layout(location = 0) in float vX;\n\
+             layout(location = 0) out vec4 pcFragColor0;\n\
+             void main() {\n\
+                 float a = 0.25;\n\
+                 if (vX > 0.5) { a = 1.0; } else { a = 0.5; }\n\
+                 if (vX < 0.0) a = 0.0;\n\
+                 pcFragColor0 = vec4(a);\n\
+             }",
+            frag,
+            "if else",
+        )?;
+        check(contains(dis.as_str(), "OpSelectionMerge"), "if selection merge")?;
+        n += 1;
+        check(contains(dis.as_str(), "OpBranchConditional"), "if branch")?;
+        n += 1;
+        check(contains(dis.as_str(), "OpVariable"), "local variable")?;
+        n += 1;
+    }
+
+    // for + while + do-while, break/continue, ++/--,
+    // nested loops, comma update.
+    {
+        let dis = lowers(
+            "layout(location = 0) out vec4 pcFragColor0;\n\
+             void main() {\n\
+                 float acc = 0.0;\n\
+                 for (int i = 0; i < 4; i++) {\n\
+                     if (i == 2) continue;\n\
+                     acc += float(i);\n\
+                 }\n\
+                 int j = 0;\n\
+                 while (j < 10) {\n\
+                     j++;\n\
+                     if (j >= 3) break;\n\
+                 }\n\
+                 int k = 0;\n\
+                 do { k++; } while (k < 2);\n\
+                 for (int a = 0, b = 3; a < b; a++, b--) {\n\
+                     acc += 1.0;\n\
+                 }\n\
+                 for (;;) { break; }\n\
+                 pcFragColor0 = vec4(acc + float(j + k));\n\
+             }",
+            frag,
+            "loops",
+        )?;
+        check(contains(dis.as_str(), "OpLoopMerge"), "loop merge")?;
+        n += 1;
+    }
+
+    // User functions: definition, prototype + definition
+    // after main, overloads, out/inout, nested calls,
+    // early return, void function writing a global.
+    {
+        let dis = lowers(
+            "layout(location = 0) out vec4 pcFragColor0;\n\
+             float scale(float x) { return x * 2.0; }\n\
+             int scale(int x) { return x * 2; }\n\
+             void bump(inout float v, float d) { v += d; }\n\
+             void setOut(out vec3 c) { c = vec3(0.5); }\n\
+             float later(float x);\n\
+             void main() {\n\
+                 float a = scale(0.25) + later(0.125);\n\
+                 int i = scale(3);\n\
+                 bump(a, float(i));\n\
+                 vec3 c;\n\
+                 setOut(c);\n\
+                 pcFragColor0 = vec4(c * a, 1.0);\n\
+             }\n\
+             float later(float x) {\n\
+                 if (x > 0.0) { return x; }\n\
+                 return -x;\n\
+             }",
+            frag,
+            "functions",
+        )?;
+        check(contains(dis.as_str(), "OpFunctionCall"), "function call")?;
+        n += 1;
+        check(contains(dis.as_str(), "OpReturnValue"), "return value")?;
+        n += 1;
+        check(contains(dis.as_str(), "OpFunctionParameter"), "parameters")?;
+        n += 1;
+    }
+
+    // Both arms return: merge is OpUnreachable, module
+    // still validates. Discard inside if.
+    {
+        let dis = lowers(
+            "float pick(bool c) {\n\
+                 if (c) { return 1.0; } else { return 0.0; }\n\
+             }\n\
+             layout(location = 0) in float vX;\n\
+             void main() {\n\
+                 if (vX < 0.0) { discard; }\n\
+                 gl_FragColor = vec4(pick(vX > 0.5));\n\
+             }",
+            frag,
+            "both return",
+        )?;
+        check(contains(dis.as_str(), "OpUnreachable"), "unreachable merge")?;
+        n += 1;
+        check(contains(dis.as_str(), "OpKill"), "discard in if")?;
+        n += 1;
+    }
+
+    // Short-circuit: side-effecting RHS/arm branches,
+    // pure operands stay eager; void ternary statement.
+    {
+        let dis = lowers(
+            "layout(location = 0) out vec4 pcFragColor0;\n\
+             float side(inout float v) { v += 1.0; return v; }\n\
+             void main() {\n\
+                 float a = 0.0;\n\
+                 bool ok = a == 0.0 && side(a) > 0.0;\n\
+                 float b = ok ? side(a) : side(a);\n\
+                 bool pure = b > 0.0 && a > 0.0;\n\
+                 pcFragColor0 = vec4(pure ? b : a);\n\
+             }",
+            frag,
+            "short circuit",
+        )?;
+        check(contains(dis.as_str(), "OpSelectionMerge"), "short-circuit branch")?;
+        n += 1;
+        check(contains(dis.as_str(), "OpLogicalAnd"), "pure logical eager")?;
+        n += 1;
+        check(contains(dis.as_str(), "OpSelect"), "pure ternary select")?;
+        n += 1;
+    }
+
+    // Lit-shaped: helper + loop accumulation + branch,
+    // const global shared by helper and main.
+    {
+        let dis = lowers(
+            "const float kAmbient = 0.125;\n\
+             layout(location = 0) in vec3 vNormal;\n\
+             layout(location = 0) out vec4 pcFragColor0;\n\
+             vec3 shade(vec3 n, float strength) {\n\
+                 vec3 acc = vec3(kAmbient);\n\
+                 for (int i = 0; i < 3; i++) {\n\
+                     float w = strength * float(i + 1);\n\
+                     if (w > 0.5) { acc += n * w; }\n\
+                     else { acc += vec3(w); }\n\
+                 }\n\
+                 return acc;\n\
+             }\n\
+             void main() {\n\
+                 pcFragColor0 = vec4(shade(vNormal, 0.25), 1.0);\n\
+             }",
+            frag,
+            "lit shaped",
+        )?;
+        check(contains(dis.as_str(), "OpLoopMerge"), "lit loop")?;
+        n += 1;
+        check(contains(dis.as_str(), "OpFunctionCall"), "lit call")?;
+        n += 1;
+    }
+
+    // Vertex stage: function + loop + builtin output.
+    {
+        let dis = lowers(
+            "vec2 corner(int id) {\n\
+                 vec2 p = vec2(-1.0);\n\
+                 for (int i = 0; i < id; i++) { p += vec2(2.0, 0.0); }\n\
+                 return p;\n\
+             }\n\
+             void main() {\n\
+                 gl_Position = vec4(corner(gl_VertexID), 0.0, 1.0);\n\
+             }",
+            vert,
+            "vertex function",
+        )?;
+        check(contains(dis.as_str(), "BuiltIn Position"), "vertex builtin")?;
+        n += 1;
+    }
+
+    // ++/-- values, assignment + comma expressions,
+    // const logical/ternary stay constant, unused
+    // prototype emits nothing, swizzle out-arg copy-back.
+    {
+        let dis = lowers(
+            "const bool kFlag = true && false;\n\
+             const float kPick = kFlag ? 1.0 : 0.5;\n\
+             float unused(float x);\n\
+             void fill(out vec2 v) { v = vec2(0.25, 0.75); }\n\
+             layout(location = 0) out vec4 pcFragColor0;\n\
+             void main() {\n\
+                 int i = 1;\n\
+                 int a = i++;\n\
+                 int b = ++i;\n\
+                 float x = 0.0;\n\
+                 float y = (x = kPick, x + 1.0);\n\
+                 vec4 c = vec4(0.0);\n\
+                 fill(c.rg);\n\
+                 pcFragColor0 = c + vec4(y + float(a + b));\n\
+             }",
+            frag,
+            "misc",
+        )?;
+        check(contains(dis.as_str(), "OpFunctionCall"), "swizzle out call")?;
+        n += 1;
+    }
+
+    // Branching loop conditions (conditional-break
+    // desugar), void ternary, ternary arm promotion,
+    // unreachable continue block.
+    {
+        let dis = lowers(
+            "float side(inout float v) { v += 1.0; return v; }\n\
+             void act(inout float v) { v += 2.0; }\n\
+             layout(location = 0) out vec4 pcFragColor0;\n\
+             void main() {\n\
+                 float a = 0.0;\n\
+                 while (a < 3.0 && side(a) > 0.0) {}\n\
+                 for (int i = 0; i < 2 || side(a) > 0.0; i++) {}\n\
+                 do { a += 1.0; } while (a < 5.0 && side(a) > 0.0);\n\
+                 while (true) { break; }\n\
+                 a > 0.0 ? act(a) : act(a);\n\
+                 float promoted = a > 0.0 ? side(a) : 1;\n\
+                 pcFragColor0 = vec4(a + promoted);\n\
+             }",
+            frag,
+            "branching conds",
+        )?;
+        check(contains(dis.as_str(), "OpLoopMerge"), "desugar loop merge")?;
+        n += 1;
+        check(contains(dis.as_str(), "OpConvertSToF"), "ternary promotion")?;
+        n += 1;
+    }
+
+    // Determinism with control flow + functions.
+    {
+        let src = "float f(float x) { if (x > 0.0) return x; return -x; }\n\
+                   void main() { gl_FragColor = vec4(f(-0.5)); }";
+        let a = compile_glsl_to_spirv(src, frag)?;
+        let b = compile_glsl_to_spirv(src, frag)?;
+        check(a == b, "ctrl lowering deterministic")?;
+        n += 1;
+    }
+
+    // Negative probes: loud, never accepted.
+    expect_err(
+        compile_glsl_to_spirv("void main() { break; }", frag),
+        "break outside loop loud",
+    )?; n += 1;
+    expect_err(
+        compile_glsl_to_spirv("void main() { continue; }", frag),
+        "continue outside loop loud",
+    )?; n += 1;
+    expect_err(
+        compile_glsl_to_spirv(
+            "void f() { return 1.0; }\nvoid main() { f(); }", frag,
+        ),
+        "return value from void loud",
+    )?; n += 1;
+    expect_err(
+        compile_glsl_to_spirv(
+            "float f() { return; }\nvoid main() { gl_FragColor = vec4(f()); }",
+            frag,
+        ),
+        "return without value loud",
+    )?; n += 1;
+    expect_err(
+        compile_glsl_to_spirv(
+            "float f(float x) { return f(x); }\n\
+             void main() { gl_FragColor = vec4(f(1.0)); }",
+            frag,
+        ),
+        "direct recursion loud",
+    )?; n += 1;
+    expect_err(
+        compile_glsl_to_spirv(
+            "float a(float x);\n\
+             float b(float x) { return a(x); }\n\
+             float a(float x) { return b(x); }\n\
+             void main() { gl_FragColor = vec4(a(1.0)); }",
+            frag,
+        ),
+        "mutual recursion loud",
+    )?; n += 1;
+    expect_err(
+        compile_glsl_to_spirv(
+            "float ghost(float x);\n\
+             void main() { gl_FragColor = vec4(ghost(1.0)); }",
+            frag,
+        ),
+        "called undefined prototype loud",
+    )?; n += 1;
+    expect_err(
+        compile_glsl_to_spirv(
+            "float f(float x) { return x; }\n\
+             void main() { gl_FragColor = vec4(f(1.0, 2.0)); }",
+            frag,
+        ),
+        "no overload loud",
+    )?; n += 1;
+    expect_err(
+        compile_glsl_to_spirv(
+            "float f(int a, float b) { return b; }\n\
+             float f(float a, int b) { return a; }\n\
+             void main() { gl_FragColor = vec4(f(1, 1)); }",
+            frag,
+        ),
+        "ambiguous overload loud",
+    )?; n += 1;
+    expect_err(
+        compile_glsl_to_spirv(
+            "void g(out float v) { v = 1.0; }\n\
+             void main() { g(1.0); }",
+            frag,
+        ),
+        "out arg non-lvalue loud",
+    )?; n += 1;
+    expect_err(
+        compile_glsl_to_spirv(
+            "layout(location = 0) in float vX;\n\
+             void g(out float v) { v = 1.0; }\n\
+             void main() { g(vX); }",
+            frag,
+        ),
+        "out arg read-only loud",
+    )?; n += 1;
+    expect_err(
+        compile_glsl_to_spirv(
+            "void g(inout float v) { v += 1.0; }\n\
+             void main() { int i = 0; g(i); }",
+            frag,
+        ),
+        "inout type mismatch loud",
+    )?; n += 1;
+    expect_err(
+        compile_glsl_to_spirv(
+            "void main() { if (1.0) { gl_FragColor = vec4(1.0); } }",
+            frag,
+        ),
+        "if condition non-bool loud",
+    )?; n += 1;
+    expect_err(
+        compile_glsl_to_spirv(
+            "void main() { while (1) { break; } }", frag,
+        ),
+        "while condition non-bool loud",
+    )?; n += 1;
+    // Dead code after return lowers into an unreachable
+    // block since the lit-feed round (addFog shape;
+    // selftest_private.rt pins counting + type-checking).
+    {
+        let words = compile_glsl_to_spirv(
+            "float f() { return 1.0; gl_FragColor = vec4(0.0); }\n\
+             void main() { gl_FragColor = vec4(f()); }",
+            frag,
+        )?;
+        crate::validate::validate_module(&words[..])?; n += 1;
+    }
+    expect_err(
+        compile_glsl_to_spirv(
+            "float f() { return 1.0; }\n\
+             float f() { return 2.0; }\n\
+             void main() {}",
+            frag,
+        ),
+        "duplicate definition loud",
+    )?; n += 1;
+    expect_err(
+        compile_glsl_to_spirv(
+            "layout(location = 0) out vec4 f;\n\
+             float f() { return 1.0; }\n\
+             void main() { f = vec4(1.0); }",
+            frag,
+        ),
+        "function/global collision loud",
+    )?; n += 1;
+    expect_err(
+        compile_glsl_to_spirv(
+            "void main() { bool b = true; b++; }", frag,
+        ),
+        "increment bool loud",
+    )?; n += 1;
+    expect_err(
+        compile_glsl_to_spirv(
+            "float f() { return 1.0; }\nvoid main() { f()++; }",
+            frag,
+        ),
+        "increment call result loud",
+    )?; n += 1;
+    expect_err(
+        compile_glsl_to_spirv(
+            "void main() { else { gl_FragColor = vec4(1.0); } }",
+            frag,
+        ),
+        "else without if loud",
+    )?; n += 1;
+    expect_err(
+        compile_glsl_to_spirv(
+            "void main() {\n\
+                 for (int i = 0; i < 3; i++) {}\n\
+                 gl_FragColor = vec4(float(i));\n\
+             }",
+            frag,
+        ),
+        "for scope leak loud",
+    )?; n += 1;
+    expect_err(
+        compile_glsl_to_spirv(
+            "void main(float x) {}", frag,
+        ),
+        "main parameters loud",
+    )?; n += 1;
+    // Sized array parameters lower now
+    // (selftest_array.rt); unsized stays loud blocked.
+    expect_blocked(
+        compile_glsl_to_spirv(
+            "float f(float x[]) { return x[0]; }\nvoid main() {}",
+            frag,
+        ),
+        "unsized array parameter blocked",
+    )?; n += 1;
+    // Sampler parameters lower (selftest_sampler); the
+    // out/inout form stays loud blocked (opaque in-only).
+    expect_blocked(
+        compile_glsl_to_spirv(
+            "float f(out sampler2D s) { return 1.0; }\nvoid main() {}",
+            frag,
+        ),
+        "out sampler parameter blocked",
+    )?; n += 1;
+    // Matrix parameters/locals + loose uniform read inside
+    // a helper (finalize before first definition).
+    {
+        let dis = lowers(
+            "uniform mat4 matrix_model;\n\
+             uniform vec3 mesh_color;\n\
+             vec3 xform(mat4 m, vec3 v) {\n\
+                 vec4 p = m * vec4(v, 1.0);\n\
+                 for (int i = 0; i < 2; i++) { p.xyz += mesh_color; }\n\
+                 return p.xyz;\n\
+             }\n\
+             layout(location = 0) in vec3 vPos;\n\
+             layout(location = 0) out vec4 pcFragColor0;\n\
+             void main() {\n\
+                 pcFragColor0 = vec4(xform(matrix_model, vPos), 1.0);\n\
+             }",
+            frag,
+            "matrix uniform helper",
+        )?;
+        check(contains(dis.as_str(), "OpMatrixTimesVector"), "mat vec mul")?;
+        n += 1;
+        check(contains(dis.as_str(), "OpAccessChain"), "uniform access")?;
+        n += 1;
+    }
+    // Texture call inside a helper + loop (sampler global
+    // read across functions); reserved builtin name loud.
+    {
+        let dis = lowers(
+            "uniform sampler2D tex;\n\
+             layout(location = 0) in vec2 vUv;\n\
+             layout(location = 0) out vec4 pcFragColor0;\n\
+             vec4 tap(vec2 uv) {\n\
+                 vec4 acc = vec4(0.0);\n\
+                 for (int i = 0; i < 2; i++) {\n\
+                     acc += texture2D(tex, uv);\n\
+                 }\n\
+                 return acc;\n\
+             }\n\
+             void main() { pcFragColor0 = tap(vUv); }",
+            frag,
+            "texture in helper loop",
+        )?;
+        check(
+            contains(dis.as_str(), "OpImageSampleImplicitLod"),
+            "texture sample in loop",
+        )?;
+        n += 1;
+    }
+    expect_err(
+        compile_glsl_to_spirv(
+            "float texture2D(float x) { return x; }\nvoid main() {}",
+            frag,
+        ),
+        "reserved texture builtin name",
+    )?; n += 1;
+
+    Ok(n)
+}

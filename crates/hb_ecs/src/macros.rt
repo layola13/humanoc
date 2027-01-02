@@ -1,0 +1,977 @@
+//清单 macros: the single source of registration truth, replacing every
+// form of reflection (PLAN iron rule 2, PLAN 3.3/3.4).
+//
+// Bevy gets component identity from derive macros + TypeId and stores
+// values in type-erased columns. Here a清单 is written once, by hand,
+// and one macro expansion produces everything that must agree:
+//   1. the component structs (pure data, fields + defaults from清单);
+//   2. `impl Component` (stable id, name, storage class);
+//   3. a closed `ComponentValue` enum + `ComponentColumns` storage,
+//      indexed by component id then entity index;
+//   4. typed column access (`TypedComponentColumn<T>`), so callers read
+//      values with their real types and no downcasting exists anywhere;
+//   5. `register_components`, writing descriptor rows (including field
+//      descriptors) into the kernel Registry for Inspector / MCP spec /
+//      save migration.
+// A component not in the清单 cannot be registered, stored or queried:
+// there is no runtime discovery to fall back on.
+//
+//清单 syntax (one entry per component, fields separated by `;`):
+//
+//   hb_ecs::components! {
+//       100 Label "Label" hb_ecs::component::StorageType::Table {
+//           "text_id" text_id: u32 = 0, "u32", true, false
+//       }
+//       101 Selected "Selected" hb_ecs::component::StorageType::SparseSet {
+//       }
+//   }
+//
+// Entry: stable id, type name, name literal, storage class, fields.
+// Field: name literal, field name, type, default, type-name literal,
+// saved flag, dirties flag. Name/type-name are explicit literals because
+// `stringify!` has no precedent in the bob reference sources; guessing
+// it would violate the no-fake-syntax rule. Ids must be >= 16 (kernel
+// builtins below that), dense-ish (columns are indexed by id), never
+// reordered or renamed once published; append new components at the end
+// with fresh ids, keep deprecated ids as placeholders for one version.
+//
+// Cross-crate (gap G1 closed): the three清单 macros are
+// #[macro_export] and every kernel path in the expansion is
+// $crate-qualified, so any crate declaring a dependency on hb_ecs
+// can invoke hb_ecs::components! / resources! / messages! in its
+// own module and register the rows into the one shared World
+// (register_components into a Registry, or component_infos() rows
+// into HumanApp's dual registration, hb_app world_host/params).
+// The storage-class path is written by the caller, so cross-crate
+//清单 spell it hb_ecs::component::StorageType::Table (in-crate
+// fixture.rt spells it crate::...). The invoking module needs no
+// imports for the expansion itself; generated code names only
+// $crate paths plus std/core prelude types (Vec, Option, Result).
+//
+// Known limits, registered in docs/tracks/line1-ecs.md: one
+// components!/resources!/messages!清单 per module (generated type
+// names ComponentValue/ComponentColumns/... are fixed, so a second
+//清单 goes in a sibling module); component structs get no
+// Clone/Copy derive because清单 field types may not support them.
+
+use crate::entity::Entity;
+use crate::error::EcsResult;
+use crate::world::World;
+
+/// Typed access to macro-generated component columns.
+pub trait TypedComponentColumn<T> {
+    fn get_typed(&self, entity: Entity) -> Option<&T>;
+    fn get_typed_mut(&mut self, entity: Entity) -> Option<&mut T>;
+    /// Insert a value and its World presence together. Returns true if
+    /// the component was already present (value replaced).
+    fn insert_typed(
+        &mut self,
+        world: &mut World,
+        entity: Entity,
+        value: T,
+    ) -> EcsResult<bool>;
+    /// Sync only the column value into presence that already exists
+    /// (e.g. Commands Insert already applied: observers fired, ticks
+    /// set). Takes `&World`, so presence/observers/ticks cannot move.
+    /// Loud error if presence is absent — never creates a value
+    /// without presence. True if a column value was replaced.
+    fn set_typed(&mut self, world: &World, entity: Entity, value: T) -> EcsResult<bool>;
+    /// Remove presence and value together, returning the value.
+    fn remove_typed(
+        &mut self,
+        world: &mut World,
+        entity: Entity,
+    ) -> EcsResult<Option<T>>;
+    /// Mutable value with Bevy `Mut` change marking: if present,
+    /// the World tick records the component changed, so `Changed`
+    /// queries over the window observe the write. Plain
+    /// `get_typed_mut` is the unmarked escape hatch.
+    fn get_mut_changed(
+        &mut self,
+        world: &mut World,
+        entity: Entity,
+    ) -> EcsResult<Option<&mut T>>;
+}
+
+/// Disjoint mutable access surface for simultaneous multi-`&mut`
+/// fetch (`Query<(&mut A, &mut B)>`, typed_query `*_mut_all`).
+///
+/// Two `&mut` borrows out of one columns object cannot be proven
+/// disjoint through `TypedComponentColumn` alone, and this kernel
+/// has no unsafe split surface. The safe split is take/restore:
+/// the query takes every fetched value out of its column (owned
+/// locals are trivially disjoint, so the visitor can hold
+/// `&mut A` beside `&mut B` and cross-mutate), then restores
+/// each value into the slot it came from. Presence, observers
+/// and ticks are untouched by both halves — tick marking is the
+/// query's job, done explicitly before the visit — so a take
+/// that is never restored reads as presence/value desync
+/// (`ColumnValueMissing`, loud) on the next query, never as a
+/// silent absence. Only the query layer should call these;
+/// `insert_typed`/`set_typed`/`remove_typed` remain the
+/// presence-syncing entry points for everyone else.
+///
+/// Separate trait, not new required methods on
+/// `TypedComponentColumn`, so hand-written columns (hb_anim,
+/// hb_render) keep compiling for read/per-slot-mut queries;
+/// they gain multi-`&mut` only when they implement this
+/// (delegation to their inner columns), never by silent default.
+pub trait TypedComponentColumnTake<T>: TypedComponentColumn<T> {
+    /// Take the column value out, generation-checked, without
+    /// touching World presence or ticks. `None` if no live value.
+    fn take_typed(&mut self, entity: Entity) -> Option<T>;
+    /// Store a value back into the column slot for this entity
+    /// generation, without touching World presence or ticks.
+    /// The caller (the query layer) guarantees presence exists
+    /// and the value is the one `take_typed` removed, possibly
+    /// mutated; this is not a presence-creating insert.
+    fn restore_typed(&mut self, entity: Entity, value: T);
+}
+
+/// Typed access to macro-generated resource columns.
+pub trait TypedResourceColumn<T> {
+    fn get_typed(&self) -> Option<&T>;
+    fn get_typed_mut(&mut self) -> Option<&mut T>;
+    fn insert_typed(&mut self, world: &mut World, value: T) -> EcsResult<bool>;
+    /// Column-only sync into existing presence; see component form.
+    fn set_typed(&mut self, world: &World, value: T) -> EcsResult<bool>;
+    fn remove_typed(&mut self, world: &mut World) -> EcsResult<Option<T>>;
+}
+
+#[macro_export]
+macro_rules! components {
+    ($(
+        $id:literal $Name:ident $name:literal $storage:path {
+            $(
+                $fname:literal $field:ident : $ty:ty = $default:expr,
+                $tname:literal, $saved:ident, $dirties:ident
+            );* $(;)?
+        }
+    )*) => {
+        $(
+            #[derive(Drop)]
+            pub struct $Name {
+                $(pub $field: $ty,)*
+            }
+
+            impl Default for $Name {
+                fn default() -> $Name {
+                    $Name { $($field: $default,)* }
+                }
+            }
+
+            impl $crate::component::Component for $Name {
+                fn component_id() -> u32 {
+                    $id
+                }
+                fn component_name() -> &'static str {
+                    $name
+                }
+                fn storage_type() -> $crate::component::StorageType {
+                    $storage
+                }
+            }
+        )*
+
+        /// Closed value enum: every component in the清单, nothing else.
+        #[derive(Drop)]
+        pub enum ComponentValue {
+            $($Name($Name),)*
+        }
+
+        impl ComponentValue {
+            pub fn component_id(&self) -> u32 {
+                match self {
+                    $(ComponentValue::$Name(_) => $id,)*
+                }
+            }
+        }
+
+        impl $crate::bundle::BundleValue for ComponentValue {
+            fn bundle_component_id(&self) -> u32 {
+                self.component_id()
+            }
+        }
+
+        /// Value columns indexed [component id][entity index]. Presence
+        /// and ticks live in the World; this layer only holds values and
+        /// keeps them in sync through the insert/remove calls below.
+        /// Each slot also records the entity generation it was written
+        /// for (P2 scan): without it, a value left behind by a despawned
+        /// entity would be readable as the new entity that reused the
+        /// index. Generation mismatch reads as absent.
+        #[derive(Drop)]
+        pub struct ComponentColumns {
+            columns: Vec<Vec<Option<ComponentValue>>>,
+            generations: Vec<Vec<u32>>,
+        }
+
+        impl ComponentColumns {
+            pub fn new() -> ComponentColumns {
+                ComponentColumns {
+                    columns: Vec::new(),
+                    generations: Vec::new(),
+                }
+            }
+
+            fn ensure(&mut self, component: u32, entity: $crate::entity::Entity) {
+                while self.columns.len() <= (component as usize) {
+                    self.columns.push(Vec::new());
+                    self.generations.push(Vec::new());
+                }
+                if let Some(column) = self.columns.get_mut(component as usize) {
+                    while column.len() <= (entity.index() as usize) {
+                        column.push(None);
+                    }
+                }
+                if let Some(column) = self.generations.get_mut(component as usize) {
+                    while column.len() <= (entity.index() as usize) {
+                        column.push(0);
+                    }
+                }
+            }
+
+            fn generation_matches(&self, entity: $crate::entity::Entity, component: u32) -> bool {
+                match self.generations.get(component as usize) {
+                    Some(column) => {
+                        column.get(entity.index() as usize)
+                            == Some(&entity.generation())
+                    }
+                    None => false,
+                }
+            }
+
+            pub fn get_value(
+                &self,
+                entity: $crate::entity::Entity,
+                component: u32,
+            ) -> Option<&ComponentValue> {
+                if !self.generation_matches(entity, component) {
+                    return None;
+                }
+                match self.columns.get(component as usize) {
+                    Some(column) => match column.get(entity.index() as usize) {
+                        Some(Some(value)) => Some(value),
+                        _ => None,
+                    },
+                    None => None,
+                }
+            }
+
+            pub fn contains_value(&self, entity: $crate::entity::Entity, component: u32) -> bool {
+                self.get_value(entity, component).is_some()
+            }
+
+            /// Entities carrying a live value in this column, index
+            /// order: column slot filled, generation current, World
+            /// presence present. Stale values left by despawn or
+            /// bypassed presence removal never appear here.
+            pub fn entities_with(
+                &self,
+                world: &$crate::world::World,
+                component: u32,
+            ) -> Vec<$crate::entity::Entity> {
+                let mut out = Vec::new();
+                if let Some(column) = self.columns.get(component as usize) {
+                    let mut index = 0usize;
+                    while index < column.len() {
+                        if let Some(Some(_)) = column.get(index) {
+                            if index <= (u32::MAX as usize) {
+                                if let Some(generations) =
+                                    self.generations.get(component as usize)
+                                {
+                                    if let Some(generation) =
+                                        generations.get(index)
+                                    {
+                                        let entity = $crate::entity::Entity::new(
+                                            index as u32,
+                                            *generation,
+                                        );
+                                        if world.is_alive(entity)
+                                            && world.has_component(
+                                                entity, component,
+                                            )
+                                        {
+                                            out.push(entity);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        index = index.saturating_add(1);
+                    }
+                }
+                out
+            }
+
+            fn store_value(&mut self, entity: $crate::entity::Entity, value: ComponentValue) {
+                let component = value.component_id();
+                self.ensure(component, entity);
+                if let Some(column) = self.columns.get_mut(component as usize) {
+                    if let Some(place) = column.get_mut(entity.index() as usize) {
+                        *place = Some(value);
+                    }
+                }
+                if let Some(column) = self.generations.get_mut(component as usize) {
+                    if let Some(place) = column.get_mut(entity.index() as usize) {
+                        *place = entity.generation();
+                    }
+                }
+            }
+
+            /// Insert presence (World) and value (column) together.
+            pub fn insert_value(
+                &mut self,
+                world: &mut $crate::world::World,
+                entity: $crate::entity::Entity,
+                value: ComponentValue,
+            ) -> $crate::error::EcsResult<bool> {
+                let component = value.component_id();
+                let was_present = world.insert_component(entity, component)?;
+                self.store_value(entity, value);
+                Ok(was_present)
+            }
+
+            /// Sync only the column value into presence that already
+            /// exists — the Commands Insert apply path, where apply has
+            /// already inserted presence and fired observers, so going
+            /// through `insert_value` again would re-fire Discard/Insert
+            /// and move the changed tick (ledger §7 candidate 6).
+            /// `&World` makes that structural: this cannot touch
+            /// presence, observers or ticks. Absent presence (or dead
+            /// entity / unknown / builtin id) is a loud error and
+            /// stores nothing, never a value without presence. True if
+            /// a same-generation column value was replaced; a stale
+            /// previous-generation value is overwritten, not counted.
+            pub fn set_value(
+                &mut self,
+                world: &$crate::world::World,
+                entity: $crate::entity::Entity,
+                value: ComponentValue,
+            ) -> $crate::error::EcsResult<bool> {
+                let component = value.component_id();
+                if component < $crate::component::FIRST_USER_COMPONENT_ID {
+                    return Err($crate::error::EcsError::ReservedComponentId(
+                        component,
+                    ));
+                }
+                if !world.registry().has_component(component) {
+                    return Err($crate::error::EcsError::UnknownComponentId(
+                        component,
+                    ));
+                }
+                if !world.is_alive(entity) {
+                    return Err($crate::error::EcsError::EntityNotAlive {
+                        index: entity.index(),
+                        generation: entity.generation(),
+                    });
+                }
+                if !world.has_component(entity, component) {
+                    return Err($crate::error::EcsError::ComponentNotPresent {
+                        entity_index: entity.index(),
+                        component,
+                    });
+                }
+                let replaced = self.contains_value(entity, component);
+                self.store_value(entity, value);
+                Ok(replaced)
+            }
+
+            /// Remove presence and value together, returning the value
+            /// only if presence was actually removed. If presence was
+            /// already gone (direct World remove / Commands Remove
+            /// bypassed this layer), any stale column value is dropped
+            /// and `None` returned — handing it back would present a
+            /// desync leftover as a live removal (candidate 6).
+            pub fn remove_by_id(
+                &mut self,
+                world: &mut $crate::world::World,
+                entity: $crate::entity::Entity,
+                component: u32,
+            ) -> $crate::error::EcsResult<Option<ComponentValue>> {
+                let was_present = world.remove_component(entity, component)?;
+                let value = self.take_value(entity, component);
+                if was_present {
+                    Ok(value)
+                } else {
+                    Ok(None)
+                }
+            }
+
+            /// Take a column value without touching World presence. Used
+            /// after despawn, when presence is already gone; the caller
+            /// passes the removed-component list from the despawn report.
+            pub fn take_value(
+                &mut self,
+                entity: $crate::entity::Entity,
+                component: u32,
+            ) -> Option<ComponentValue> {
+                if !self.generation_matches(entity, component) {
+                    // Stale value from a previous generation at this
+                    // index: drop it, never hand it to the new entity.
+                    if let Some(column) = self.columns.get_mut(component as usize) {
+                        if let Some(place) =
+                            column.get_mut(entity.index() as usize)
+                        {
+                            *place = None;
+                        }
+                    }
+                    return None;
+                }
+                match self.columns.get_mut(component as usize) {
+                    Some(column) => match column.get_mut(entity.index() as usize) {
+                        Some(place) => std::mem::replace(place, None),
+                        None => None,
+                    },
+                    None => None,
+                }
+            }
+
+            /// Drop every column value for an entity (despawn sync when
+            /// the removed list is unavailable). Returns dropped ids.
+            pub fn clear_entity(&mut self, entity: $crate::entity::Entity) -> Vec<u32> {
+                let mut dropped = Vec::new();
+                let mut component = 0usize;
+                while component < self.columns.len() {
+                    if component <= (u32::MAX as usize) {
+                        if self.take_value(entity, component as u32).is_some() {
+                            dropped.push(component as u32);
+                        }
+                    }
+                    component = component.saturating_add(1);
+                }
+                dropped
+            }
+        }
+
+        impl $crate::bundle::ComponentStore for ComponentColumns {
+            type Value = ComponentValue;
+
+            fn store_insert(
+                &mut self,
+                world: &mut $crate::world::World,
+                entity: $crate::entity::Entity,
+                value: ComponentValue,
+            ) -> $crate::error::EcsResult<bool> {
+                self.insert_value(world, entity, value)
+            }
+
+            fn store_set(
+                &mut self,
+                world: &$crate::world::World,
+                entity: $crate::entity::Entity,
+                value: ComponentValue,
+            ) -> $crate::error::EcsResult<bool> {
+                self.set_value(world, entity, value)
+            }
+
+            fn store_take(
+                &mut self,
+                entity: $crate::entity::Entity,
+                component: u32,
+            ) -> Option<ComponentValue> {
+                self.take_value(entity, component)
+            }
+
+            fn store_clear_entity(&mut self, entity: $crate::entity::Entity) -> Vec<u32> {
+                self.clear_entity(entity)
+            }
+
+            fn store_contains(&self, entity: $crate::entity::Entity, component: u32) -> bool {
+                self.contains_value(entity, component)
+            }
+        }
+
+        $(
+            impl $crate::macros::TypedComponentColumn<$Name> for ComponentColumns {
+                fn get_typed(&self, entity: $crate::entity::Entity) -> Option<&$Name> {
+                    match self.get_value(entity, $id) {
+                        Some(ComponentValue::$Name(value)) => Some(value),
+                        Some(_) => panic!(
+                            "hb_ecs: component column holds the wrong variant (desync)"
+                        ),
+                        None => None,
+                    }
+                }
+
+                fn get_typed_mut(&mut self, entity: $crate::entity::Entity) -> Option<&mut $Name> {
+                    if !self.generation_matches(entity, $id) {
+                        return None;
+                    }
+                    let place = match self.columns.get_mut($id as usize) {
+                        Some(column) => column.get_mut(entity.index() as usize),
+                        None => None,
+                    };
+                    match place {
+                        Some(Some(ComponentValue::$Name(value))) => Some(value),
+                        Some(Some(_)) => panic!(
+                            "hb_ecs: component column holds the wrong variant (desync)"
+                        ),
+                        _ => None,
+                    }
+                }
+
+                fn insert_typed(
+                    &mut self,
+                    world: &mut $crate::world::World,
+                    entity: $crate::entity::Entity,
+                    value: $Name,
+                ) -> $crate::error::EcsResult<bool> {
+                    self.insert_value(world, entity, ComponentValue::$Name(value))
+                }
+
+                fn set_typed(
+                    &mut self,
+                    world: &$crate::world::World,
+                    entity: $crate::entity::Entity,
+                    value: $Name,
+                ) -> $crate::error::EcsResult<bool> {
+                    self.set_value(world, entity, ComponentValue::$Name(value))
+                }
+
+                fn remove_typed(
+                    &mut self,
+                    world: &mut $crate::world::World,
+                    entity: $crate::entity::Entity,
+                ) -> $crate::error::EcsResult<Option<$Name>> {
+                    match self.remove_by_id(world, entity, $id)? {
+                        Some(ComponentValue::$Name(value)) => Ok(Some(value)),
+                        Some(_) => panic!(
+                            "hb_ecs: component column holds the wrong variant (desync)"
+                        ),
+                        None => Ok(None),
+                    }
+                }
+
+                fn get_mut_changed(
+                    &mut self,
+                    world: &mut $crate::world::World,
+                    entity: $crate::entity::Entity,
+                ) -> $crate::error::EcsResult<Option<&mut $Name>> {
+                    if !world.has_component(entity, $id) {
+                        return Ok(None);
+                    }
+                    world.mark_component_changed(entity, $id)?;
+                    Ok(self.get_typed_mut(entity))
+                }
+            }
+
+            impl $crate::macros::TypedComponentColumnTake<$Name> for ComponentColumns {
+                fn take_typed(
+                    &mut self,
+                    entity: $crate::entity::Entity,
+                ) -> Option<$Name> {
+                    match self.take_value(entity, $id) {
+                        Some(ComponentValue::$Name(value)) => Some(value),
+                        Some(_) => panic!(
+                            "hb_ecs: component column holds the wrong variant (desync)"
+                        ),
+                        None => None,
+                    }
+                }
+
+                fn restore_typed(
+                    &mut self,
+                    entity: $crate::entity::Entity,
+                    value: $Name,
+                ) {
+                    self.store_value(entity, ComponentValue::$Name(value));
+                }
+            }
+        )*
+
+        /// Write every清单 descriptor into the kernel registry. Duplicate
+        /// id/name against earlier registrations fails loudly.
+        pub fn register_components(
+            registry: &mut $crate::component::Registry,
+        ) -> $crate::error::EcsResult<()> {
+            $(
+                registry.register_component($crate::component::ComponentInfo {
+                    id: $id,
+                    name: $name,
+                    storage: $storage,
+                    fields: &[
+                        $($crate::component::FieldInfo {
+                            name: $fname,
+                            type_name: $tname,
+                            saved: $saved,
+                            dirties: $dirties,
+                        },)*
+                    ],
+                })?;
+            )*
+            Ok(())
+        }
+
+        pub fn component_ids() -> Vec<u32> {
+            let mut out = Vec::new();
+            $(out.push($id);)*
+            out
+        }
+
+        /// The清单 descriptor rows as values, for hosts that register
+        /// into more than the kernel Registry (HumanApp dual
+        /// registration: host conflict registry + World registry,
+        /// hb_app params register_component_infos). Same rows
+        /// register_components writes; one清单, no second table.
+        pub fn component_infos() -> Vec<$crate::component::ComponentInfo> {
+            let mut out = Vec::new();
+            $(
+                out.push($crate::component::ComponentInfo {
+                    id: $id,
+                    name: $name,
+                    storage: $storage,
+                    fields: &[
+                        $($crate::component::FieldInfo {
+                            name: $fname,
+                            type_name: $tname,
+                            saved: $saved,
+                            dirties: $dirties,
+                        },)*
+                    ],
+                });
+            )*
+            out
+        }
+    };
+}
+
+#[macro_export]
+macro_rules! resources {
+    ($(
+        $id:literal $Name:ident $name:literal {
+            $(
+                $fname:literal $field:ident : $ty:ty = $default:expr,
+                $tname:literal, $saved:ident, $dirties:ident
+            );* $(;)?
+        }
+    )*) => {
+        $(
+            #[derive(Drop)]
+            pub struct $Name {
+                $(pub $field: $ty,)*
+            }
+
+            impl Default for $Name {
+                fn default() -> $Name {
+                    $Name { $($field: $default,)* }
+                }
+            }
+
+            impl $crate::component::Resource for $Name {
+                fn resource_id() -> u32 {
+                    $id
+                }
+                fn resource_name() -> &'static str {
+                    $name
+                }
+            }
+        )*
+
+        #[derive(Drop)]
+        pub enum ResourceValue {
+            $($Name($Name),)*
+        }
+
+        impl ResourceValue {
+            pub fn resource_id(&self) -> u32 {
+                match self {
+                    $(ResourceValue::$Name(_) => $id,)*
+                }
+            }
+        }
+
+        /// Singleton values indexed by resource id; presence and ticks
+        /// live in the World.
+        #[derive(Drop)]
+        pub struct ResourceColumns {
+            slots: Vec<Option<ResourceValue>>,
+        }
+
+        impl ResourceColumns {
+            pub fn new() -> ResourceColumns {
+                ResourceColumns { slots: Vec::new() }
+            }
+
+            fn ensure(&mut self, resource: u32) {
+                while self.slots.len() <= (resource as usize) {
+                    self.slots.push(None);
+                }
+            }
+
+            pub fn get_value(&self, resource: u32) -> Option<&ResourceValue> {
+                match self.slots.get(resource as usize) {
+                    Some(Some(value)) => Some(value),
+                    _ => None,
+                }
+            }
+
+            fn store_value(&mut self, value: ResourceValue) {
+                let resource = value.resource_id();
+                self.ensure(resource);
+                if let Some(place) = self.slots.get_mut(resource as usize) {
+                    *place = Some(value);
+                }
+            }
+
+            pub fn insert_value(
+                &mut self,
+                world: &mut $crate::world::World,
+                value: ResourceValue,
+            ) -> $crate::error::EcsResult<bool> {
+                let resource = value.resource_id();
+                let replaced = world.insert_resource(resource)?;
+                self.store_value(value);
+                Ok(replaced)
+            }
+
+            /// Sync only the column value into presence that already
+            /// exists (Commands InsertResource apply path); `&World`,
+            /// so presence/ticks cannot move. Absent presence or
+            /// unknown id is a loud error and stores nothing. True if
+            /// a column value was replaced.
+            pub fn set_value(
+                &mut self,
+                world: &$crate::world::World,
+                value: ResourceValue,
+            ) -> $crate::error::EcsResult<bool> {
+                let resource = value.resource_id();
+                if !world.registry().has_resource(resource) {
+                    return Err($crate::error::EcsError::UnknownResourceId(
+                        resource,
+                    ));
+                }
+                if !world.has_resource(resource) {
+                    return Err($crate::error::EcsError::ResourceNotPresent(
+                        resource,
+                    ));
+                }
+                let replaced = self.get_value(resource).is_some();
+                self.store_value(value);
+                Ok(replaced)
+            }
+
+            /// Remove presence and value together, returning the value
+            /// only if presence was actually removed; a stale column
+            /// value behind already-gone presence is dropped, `None`
+            /// returned (same rule as the component column).
+            pub fn remove_by_id(
+                &mut self,
+                world: &mut $crate::world::World,
+                resource: u32,
+            ) -> $crate::error::EcsResult<Option<ResourceValue>> {
+                let was_present = world.remove_resource(resource)?;
+                let value = match self.slots.get_mut(resource as usize) {
+                    Some(place) => std::mem::replace(place, None),
+                    None => None,
+                };
+                if was_present {
+                    Ok(value)
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+
+        $(
+            impl $crate::macros::TypedResourceColumn<$Name> for ResourceColumns {
+                fn get_typed(&self) -> Option<&$Name> {
+                    match self.get_value($id) {
+                        Some(ResourceValue::$Name(value)) => Some(value),
+                        Some(_) => panic!(
+                            "hb_ecs: resource column holds the wrong variant (desync)"
+                        ),
+                        None => None,
+                    }
+                }
+
+                fn get_typed_mut(&mut self) -> Option<&mut $Name> {
+                    match self.slots.get_mut($id as usize) {
+                        Some(Some(ResourceValue::$Name(value))) => Some(value),
+                        Some(Some(_)) => panic!(
+                            "hb_ecs: resource column holds the wrong variant (desync)"
+                        ),
+                        _ => None,
+                    }
+                }
+
+                fn insert_typed(
+                    &mut self,
+                    world: &mut $crate::world::World,
+                    value: $Name,
+                ) -> $crate::error::EcsResult<bool> {
+                    self.insert_value(world, ResourceValue::$Name(value))
+                }
+
+                fn set_typed(
+                    &mut self,
+                    world: &$crate::world::World,
+                    value: $Name,
+                ) -> $crate::error::EcsResult<bool> {
+                    self.set_value(world, ResourceValue::$Name(value))
+                }
+
+                fn remove_typed(
+                    &mut self,
+                    world: &mut $crate::world::World,
+                ) -> $crate::error::EcsResult<Option<$Name>> {
+                    match self.remove_by_id(world, $id)? {
+                        Some(ResourceValue::$Name(value)) => Ok(Some(value)),
+                        Some(_) => panic!(
+                            "hb_ecs: resource column holds the wrong variant (desync)"
+                        ),
+                        None => Ok(None),
+                    }
+                }
+            }
+        )*
+
+        pub fn register_resources(
+            registry: &mut $crate::component::Registry,
+        ) -> $crate::error::EcsResult<()> {
+            $(
+                registry.register_resource($crate::component::ResourceInfo {
+                    id: $id,
+                    name: $name,
+                })?;
+            )*
+            Ok(())
+        }
+
+        pub fn resource_ids() -> Vec<u32> {
+            let mut out = Vec::new();
+            $(out.push($id);)*
+            out
+        }
+
+        /// Descriptor rows as values; see component_infos.
+        pub fn resource_infos() -> Vec<$crate::component::ResourceInfo> {
+            let mut out = Vec::new();
+            $(
+                out.push($crate::component::ResourceInfo {
+                    id: $id,
+                    name: $name,
+                });
+            )*
+            out
+        }
+    };
+}
+
+#[macro_export]
+macro_rules! messages {
+    ($(
+        $id:literal $Name:ident $name:literal {
+            $(
+                $fname:literal $field:ident : $ty:ty = $default:expr,
+                $tname:literal, $saved:ident, $dirties:ident
+            );* $(;)?
+        }
+    )*) => {
+        $(
+            #[derive(Drop)]
+            pub struct $Name {
+                $(pub $field: $ty,)*
+            }
+
+            impl Default for $Name {
+                fn default() -> $Name {
+                    $Name { $($field: $default,)* }
+                }
+            }
+
+            impl $crate::component::Message for $Name {
+                fn message_id() -> u32 {
+                    $id
+                }
+                fn message_name() -> &'static str {
+                    $name
+                }
+            }
+        )*
+
+        #[derive(Drop)]
+        pub enum MessageValue {
+            $($Name($Name),)*
+        }
+
+        impl MessageValue {
+            pub fn message_id(&self) -> u32 {
+                match self {
+                    $(MessageValue::$Name(_) => $id,)*
+                }
+            }
+        }
+
+        /// Staged message payloads. `push` returns the slot carried by
+        /// World::send_message / Command::SendMessage; readers resolve
+        /// slots back through `get`. The host clears staging only after
+        /// every reader cursor has passed the records (two buffer
+        /// rotations), which the schedule layer owns.
+        #[derive(Drop)]
+        pub struct MessageStaging {
+            values: Vec<MessageValue>,
+        }
+
+        impl MessageStaging {
+            pub fn new() -> MessageStaging {
+                MessageStaging { values: Vec::new() }
+            }
+
+            pub fn len(&self) -> usize {
+                self.values.len()
+            }
+
+            pub fn is_empty(&self) -> bool {
+                self.values.is_empty()
+            }
+
+            pub fn push(&mut self, value: MessageValue) -> u32 {
+                let slot = self.values.len();
+                if slot > (u32::MAX as usize) {
+                    panic!("hb_ecs: message staging slot space exhausted");
+                }
+                self.values.push(value);
+                slot as u32
+            }
+
+            pub fn get(&self, slot: u32) -> Option<&MessageValue> {
+                self.values.get(slot as usize)
+            }
+
+            pub fn clear(&mut self) {
+                self.values.clear();
+            }
+        }
+
+        pub fn register_messages(
+            registry: &mut $crate::component::Registry,
+        ) -> $crate::error::EcsResult<()> {
+            $(
+                registry.register_message($crate::component::MessageInfo {
+                    id: $id,
+                    name: $name,
+                })?;
+            )*
+            Ok(())
+        }
+
+        pub fn message_ids() -> Vec<u32> {
+            let mut out = Vec::new();
+            $(out.push($id);)*
+            out
+        }
+
+        /// Descriptor rows as values; see component_infos.
+        pub fn message_infos() -> Vec<$crate::component::MessageInfo> {
+            let mut out = Vec::new();
+            $(
+                out.push($crate::component::MessageInfo {
+                    id: $id,
+                    name: $name,
+                });
+            )*
+            out
+        }
+    };
+}

@@ -1,0 +1,678 @@
+// scene/particle-system (4 files / 1822 lines upstream):
+// ParticleEmitter, ParticleCPUUpdater, ParticleGPUUpdater,
+// ParticleMaterial. Semantic reimplementation (MIT
+// reference): option defaults, CPU/GPU mode decision, spawn
+// position math, local-bounds estimation, graph packing /
+// normalization, CPU life/sample/blend factors, sort keys,
+// anim/face/material parameter derivation are real logic.
+// Residual: GPU simulation shaders/textures, vertex buffer
+// upload and material shader variants are execution
+// (blocked); randomness is caller-supplied for determinism.
+
+use crate::common::{pc_ext_err, PcExtResult};
+
+pub const PARTICLESORT_NONE: i64 = 0;
+pub const PARTICLESORT_DISTANCE: i64 = 1;
+pub const PARTICLESORT_NEWER_FIRST: i64 = 2;
+pub const PARTICLESORT_OLDER_FIRST: i64 = 3;
+pub const PARTICLEMODE_GPU: i64 = 0;
+pub const PARTICLEMODE_CPU: i64 = 1;
+pub const EMITTERSHAPE_BOX: i64 = 0;
+pub const EMITTERSHAPE_SPHERE: i64 = 1;
+pub const PARTICLEORIENTATION_SCREEN: i64 = 0;
+pub const PARTICLEORIENTATION_WORLD: i64 = 1;
+pub const PARTICLEORIENTATION_EMITTER: i64 = 2;
+pub const PARTICLE_PRECISION: usize = 32;
+pub const PARTICLE_TEX_CHANNELS: usize = 4;
+pub const PARTICLE_VERTS: [[f64; 2]; 4] =
+    [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+
+pub fn saturate(x: f64) -> f64 {
+    x.min(1.0).max(0.0)
+}
+
+pub fn next_power_of_two(n: usize) -> usize {
+    let mut p = 1usize;
+    while p < n {
+        p *= 2;
+    }
+    p
+}
+
+/// Emitter options with upstream setProperty defaults.
+/// Graph defaults: color/scale/alpha are constant-1 curves,
+/// velocity/localVelocity/rotationSpeed/radialSpeed constant
+/// 0; each *2 graph defaults to its primary.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EmitterOptions {
+    pub num_particles: usize,
+    pub rate: f64,
+    pub rate2: f64,
+    pub lifetime: f64,
+    pub emitter_extents: [f64; 3],
+    pub emitter_extents_inner: [f64; 3],
+    pub emitter_radius: f64,
+    pub emitter_radius_inner: f64,
+    pub emitter_shape: i64,
+    pub initial_velocity: f64,
+    pub wrap: bool,
+    pub local_space: bool,
+    pub screen_space: bool,
+    pub has_wrap_bounds: bool,
+    pub has_normal_map: bool,
+    pub loop_: bool,
+    pub pre_warm: bool,
+    pub sort: i64,
+    pub mode: i64,
+    pub lighting: bool,
+    pub half_lambert: bool,
+    pub intensity: f64,
+    pub stretch: f64,
+    pub align_to_motion: bool,
+    pub depth_softening: f64,
+    pub has_mesh: bool,
+    pub particle_normal: [f64; 3],
+    pub orientation: i64,
+    pub depth_write: bool,
+    pub use_fog: bool,
+    pub use_tonemap: bool,
+    pub blend_type: i64, // BLEND_NORMAL = 2 upstream scene const
+    pub start_angle: f64,
+    pub start_angle2: f64,
+    pub anim_tiles_x: f64,
+    pub anim_tiles_y: f64,
+    pub anim_start_frame: f64,
+    pub anim_num_frames: f64,
+    pub anim_num_animations: f64,
+    pub anim_index: f64,
+    pub randomize_anim_index: bool,
+    pub anim_speed: f64,
+    pub anim_loop: bool,
+}
+
+impl EmitterOptions {
+    pub fn defaults() -> EmitterOptions {
+        EmitterOptions {
+            num_particles: 1,
+            rate: 1.0,
+            rate2: 1.0, // defaults to rate
+            lifetime: 50.0,
+            emitter_extents: [0.0; 3],
+            emitter_extents_inner: [0.0; 3],
+            emitter_radius: 0.0,
+            emitter_radius_inner: 0.0,
+            emitter_shape: EMITTERSHAPE_BOX,
+            initial_velocity: 1.0,
+            wrap: false,
+            local_space: false,
+            screen_space: false,
+            has_wrap_bounds: false,
+            has_normal_map: false,
+            loop_: true,
+            pre_warm: false,
+            sort: PARTICLESORT_NONE,
+            mode: PARTICLEMODE_GPU,
+            lighting: false,
+            half_lambert: false,
+            intensity: 1.0,
+            stretch: 0.0,
+            align_to_motion: false,
+            depth_softening: 0.0,
+            has_mesh: false,
+            particle_normal: [0.0, 1.0, 0.0],
+            orientation: PARTICLEORIENTATION_SCREEN,
+            depth_write: false,
+            use_fog: true,
+            use_tonemap: true,
+            blend_type: 2,
+            start_angle: 0.0,
+            start_angle2: 0.0, // defaults to startAngle
+            anim_tiles_x: 1.0,
+            anim_tiles_y: 1.0,
+            anim_start_frame: 0.0,
+            anim_num_frames: 1.0,
+            anim_num_animations: 1.0,
+            anim_index: 0.0,
+            randomize_anim_index: false,
+            anim_speed: 1.0,
+            anim_loop: true,
+        }
+    }
+
+    /// numParticles clamps to maxTextureSize with a warning.
+    pub fn clamp_num_particles(&mut self, max_texture_size: usize) -> bool {
+        if self.num_particles > max_texture_size {
+            self.num_particles = max_texture_size;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// useCpu: no GPU particle support, sorting enabled, or
+    /// device forceCpuParticles. (mode option alone does not
+    /// force CPU upstream rebuild path, pinned.)
+    pub fn use_cpu(
+        &self,
+        supports_gpu_particles: bool,
+        force_cpu_particles: bool,
+    ) -> bool {
+        !supports_gpu_particles
+            || self.sort > PARTICLESORT_NONE
+            || force_cpu_particles
+    }
+
+    pub fn particle_tex_height(&self, use_cpu: bool) -> usize {
+        if use_cpu {
+            4
+        } else {
+            2
+        }
+    }
+
+    pub fn num_particles_pot(&self) -> usize {
+        next_power_of_two(self.num_particles)
+    }
+
+    /// calcSpawnDuration: max(rate, rate2) * num + lifetime.
+    pub fn spawn_duration(&self) -> f64 {
+        self.rate.max(self.rate2) * self.num_particles as f64
+            + self.lifetime
+    }
+
+    /// prewarm plan: iterations = min(floor(frac*precision),
+    /// precision), step = time/iterations. Zero iterations
+    /// (time 0) fails loud instead of upstream NaN step.
+    pub fn prewarm_plan(&self, time: f64) -> PcExtResult<(usize, f64)> {
+        if self.lifetime <= 0.0 {
+            return Err(pc_ext_err(
+                "hb_pc_scene_ext particles: lifetime must be positive",
+            ));
+        }
+        let frac = time / self.lifetime;
+        let iterations = ((frac * PARTICLE_PRECISION as f64).floor()
+            as usize)
+            .min(PARTICLE_PRECISION);
+        if iterations == 0 {
+            return Err(pc_ext_err(
+                "hb_pc_scene_ext particles: prewarm zero iterations",
+            ));
+        }
+        Ok((iterations, time / iterations as f64))
+    }
+
+    /// _isAnimated: animNumFrames >= 1, tiles beyond 1 on an
+    /// axis, and a real colorMap (not the default) or normalMap.
+    pub fn is_animated(&self, has_real_color_map: bool) -> bool {
+        self.anim_num_frames >= 1.0
+            && (self.anim_tiles_x > 1.0 || self.anim_tiles_y > 1.0)
+            && (has_real_color_map || self.has_normal_map)
+    }
+
+    /// addTime anim parameter blocks (tiles/params/index).
+    pub fn anim_params(&self) -> ([f64; 2], [f64; 4], [f64; 2]) {
+        (
+            [1.0 / self.anim_tiles_x, 1.0 / self.anim_tiles_y],
+            [
+                self.anim_start_frame,
+                self.anim_num_frames * self.anim_speed,
+                self.anim_num_frames - 1.0,
+                self.anim_num_animations - 1.0,
+            ],
+            [
+                self.anim_index,
+                if self.randomize_anim_index { 1.0 } else { 0.0 },
+            ],
+        )
+    }
+
+    /// resetMaterial softening remap, only when > 0.
+    pub fn softening_param(&self) -> Option<f64> {
+        if self.depth_softening > 0.0 {
+            Some(
+                1.0 / (self.depth_softening * self.depth_softening * 100.0),
+            )
+        } else {
+            None
+        }
+    }
+
+    /// extentsInnerRatio uniform: inner/extents per axis, 0
+    /// when the extent is 0.
+    pub fn extents_inner_ratio(&self) -> [f64; 3] {
+        let mut out = [0.0; 3];
+        for i in 0..3 {
+            out[i] = if self.emitter_extents[i] != 0.0 {
+                self.emitter_extents_inner[i] / self.emitter_extents[i]
+            } else {
+                0.0
+            };
+        }
+        out
+    }
+}
+
+/// pack3NFloats: ((a*255)<<16 | (b*255)<<8 | c*255) / 2^24,
+/// with JS truncation toward zero on the shifts.
+pub fn pack_3n_floats(a: f64, b: f64, c: f64) -> f64 {
+    let packed = (((a * 255.0) as i64) << 16)
+        | (((b * 255.0) as i64) << 8)
+        | ((c * 255.0) as i64);
+    packed as f64 / (1 << 24) as f64
+}
+
+pub fn pack_texture_xyz_nxyz(q: &[f64], q2: &[f64]) -> Vec<f64> {
+    let num = q.len() / 3;
+    let mut colors = vec![0.0; num * 4];
+    for i in 0..num {
+        colors[i * 4] = q[i * 3];
+        colors[i * 4 + 1] = q[i * 3 + 1];
+        colors[i * 4 + 2] = q[i * 3 + 2];
+        colors[i * 4 + 3] =
+            pack_3n_floats(q2[i * 3], q2[i * 3 + 1], q2[i * 3 + 2]);
+    }
+    colors
+}
+
+pub fn pack_texture_rgba(q_rgb: &[f64], q_a: &[f64]) -> Vec<f64> {
+    let mut colors = vec![0.0; q_a.len() * 4];
+    for i in 0..q_a.len() {
+        colors[i * 4] = q_rgb[i * 3];
+        colors[i * 4 + 1] = q_rgb[i * 3 + 1];
+        colors[i * 4 + 2] = q_rgb[i * 3 + 2];
+        colors[i * 4 + 3] = q_a[i];
+    }
+    colors
+}
+
+pub fn pack_texture_5_floats(
+    a: &[f64],
+    b: &[f64],
+    c: &[f64],
+    d: &[f64],
+    e: &[f64],
+) -> Vec<f64> {
+    let mut colors = vec![0.0; a.len() * 4];
+    for i in 0..a.len() {
+        colors[i * 4] = a[i];
+        colors[i * 4 + 1] = b[i];
+        colors[i * 4 + 2] = 0.0;
+        colors[i * 4 + 3] = pack_3n_floats(c[i], d[i], e[i]);
+    }
+    colors
+}
+
+pub fn pack_texture_2_floats(a: &[f64], b: &[f64]) -> Vec<f64> {
+    let mut colors = vec![0.0; a.len() * 4];
+    for i in 0..a.len() {
+        colors[i * 4] = a[i];
+        colors[i * 4 + 1] = b[i];
+    }
+    colors
+}
+
+/// divGraphFrom2Curves: sub = B - A, per-channel unsigned max
+/// into u_max, normalize to [0,1] around 0.5 (uMax 0 -> /1).
+pub fn div_graph_from_2_curves(
+    a: &[f64],
+    b: &[f64],
+    u_max: &mut [f64],
+) -> Vec<f64> {
+    let chans = u_max.len();
+    let mut sub: Vec<f64> =
+        a.iter().zip(b.iter()).map(|(x, y)| y - x).collect();
+    let values = sub.len() / chans;
+    for i in 0..values {
+        for j in 0..chans {
+            let v = sub[i * chans + j].abs();
+            if v > u_max[j] {
+                u_max[j] = v;
+            }
+        }
+    }
+    for i in 0..values {
+        for j in 0..chans {
+            let d = if u_max[j] == 0.0 { 1.0 } else { u_max[j] };
+            sub[i * chans + j] = sub[i * chans + j] / d * 0.5 + 0.5;
+        }
+    }
+    sub
+}
+
+/// Default param texture alpha at (x, y) of the 16x16 radial
+/// gradient (RGB all 1 upstream).
+pub fn default_param_alpha(x: usize, y: usize) -> f64 {
+    let resolution = 16.0f64;
+    let center = resolution * 0.5 + 0.5;
+    let xgrad = (x as f64 + 1.0) - center;
+    let ygrad = (y as f64 + 1.0) - center;
+    saturate(
+        (1.0
+            - saturate(
+                (xgrad * xgrad + ygrad * ygrad).sqrt() / resolution,
+            ))
+            - 0.5,
+    )
+}
+
+/// Quantized graphs feeding calculateLocalBounds.
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct BoundsGraphs {
+    pub velocity: Vec<f64>,
+    pub velocity2: Vec<f64>,
+    pub local_velocity: Vec<f64>,
+    pub local_velocity2: Vec<f64>,
+    pub radial_speed: Vec<f64>,
+    pub radial_speed2: Vec<f64>,
+    pub scale: Vec<f64>,
+    pub scale2: Vec<f64>,
+}
+
+/// calculateLocalBounds: integrate local velocity extremes,
+/// world velocity path length, radial travel and max |scale|
+/// over precision+1 steps, expand by spawn half-size.
+pub fn calculate_local_bounds(
+    opts: &EmitterOptions,
+    g: &BoundsGraphs,
+) -> PcExtResult<([f64; 3], [f64; 3])> {
+    let precision = PARTICLE_PRECISION;
+    if g.scale.len() < precision || g.radial_speed.len() < precision {
+        return Err(pc_ext_err(
+            "hb_pc_scene_ext particles: quantized graph too short",
+        ));
+    }
+    let step_weight = opts.lifetime / precision as f64;
+    let l_vels = [&g.local_velocity, &g.local_velocity2];
+    let w_vels = [&g.velocity, &g.velocity2];
+    let mut min = [f64::MAX; 3];
+    let mut max = [-f64::MAX; 3];
+    let mut accum = [[0.0f64; 3]; 2];
+    let mut accum_w = [0.0f64; 2];
+    let mut accum_r = [0.0f64; 2];
+    let mut max_r = 0.0f64;
+    let mut max_scale = 0.0f64;
+    for i in 0..precision + 1 {
+        let index = i.min(precision - 1);
+        for j in 0..2 {
+            for axis in 0..3 {
+                accum[j][axis] +=
+                    l_vels[j][index * 3 + axis] * step_weight;
+                if accum[j][axis] < min[axis] {
+                    min[axis] = accum[j][axis];
+                }
+                if accum[j][axis] > max[axis] {
+                    max[axis] = accum[j][axis];
+                }
+            }
+            let (vx, vy, vz) = (
+                w_vels[j][index * 3],
+                w_vels[j][index * 3 + 1],
+                w_vels[j][index * 3 + 2],
+            );
+            accum_w[j] +=
+                step_weight * (vx * vx + vy * vy + vz * vz).sqrt();
+        }
+        accum_r[0] += g.radial_speed[index] * step_weight;
+        accum_r[1] += g.radial_speed2[index] * step_weight;
+        max_r = max_r.max(accum_r[0].abs().max(accum_r[1].abs()));
+        max_scale =
+            max_scale.max(g.scale[index].abs().max(g.scale2[index].abs()));
+    }
+    let half = if opts.emitter_shape == EMITTERSHAPE_BOX {
+        [
+            opts.emitter_extents[0] * 0.5,
+            opts.emitter_extents[1] * 0.5,
+            opts.emitter_extents[2] * 0.5,
+        ]
+    } else {
+        [opts.emitter_radius; 3]
+    };
+    let w = accum_w[0].max(accum_w[1]);
+    let mut bmin = [0.0; 3];
+    let mut bmax = [0.0; 3];
+    for axis in 0..3 {
+        bmin[axis] = min[axis] - max_scale - half[axis] - max_r - w;
+        bmax[axis] = max[axis] + max_scale + half[axis] + max_r + w;
+    }
+    Ok((bmin, bmax))
+}
+
+/// calcSpawnPosition with caller randoms [rX, rY, rZ, rW]:
+/// returns (position, start_angle_rad, start_spawn_time).
+/// Box: contour-surface remap by inner ratio, then spawn
+/// matrix (column-major, scale/rotation) + emitter offset
+/// unless localSpace. Sphere: normalized direction, radius
+/// lerped inner..outer by rW.
+pub fn calc_spawn_position(
+    opts: &EmitterOptions,
+    rnd: [f64; 4],
+    spawn_matrix: [f64; 16],
+    emitter_pos: [f64; 3],
+    index: usize,
+) -> ([f64; 3], f64, f64) {
+    let (rx, ry, rz, rw) = (rnd[0], rnd[1], rnd[2], rnd[3]);
+    let mut random_pos = [rx - 0.5, ry - 0.5, rz - 0.5];
+    let pos;
+    if opts.emitter_shape == EMITTERSHAPE_BOX {
+        let ratio = opts.extents_inner_ratio();
+        let max = random_pos[0]
+            .abs()
+            .max(random_pos[1].abs().max(random_pos[2].abs()));
+        for axis in 0..3 {
+            let edge = max + (0.5 - max) * ratio[axis];
+            random_pos[axis] = edge
+                * if max == random_pos[axis].abs() {
+                    random_pos[axis].signum()
+                } else {
+                    2.0 * random_pos[axis]
+                };
+        }
+        let t = crate::batching::transform_position(
+            spawn_matrix,
+            random_pos,
+        );
+        pos = if opts.local_space {
+            t
+        } else {
+            [
+                emitter_pos[0] + t[0],
+                emitter_pos[1] + t[1],
+                emitter_pos[2] + t[2],
+            ]
+        };
+    } else {
+        let len = (random_pos[0] * random_pos[0]
+            + random_pos[1] * random_pos[1]
+            + random_pos[2] * random_pos[2])
+            .sqrt();
+        let dir = if len > 0.0 {
+            [
+                random_pos[0] / len,
+                random_pos[1] / len,
+                random_pos[2] / len,
+            ]
+        } else {
+            [0.0; 3]
+        };
+        let inner_ratio = if opts.emitter_radius == 0.0 {
+            0.0
+        } else {
+            opts.emitter_radius_inner / opts.emitter_radius
+        };
+        let r = rw * (1.0 - inner_ratio) + inner_ratio;
+        let scaled = [
+            dir[0] * r * opts.emitter_radius,
+            dir[1] * r * opts.emitter_radius,
+            dir[2] * r * opts.emitter_radius,
+        ];
+        pos = if opts.local_space {
+            scaled
+        } else {
+            [
+                emitter_pos[0] + scaled[0],
+                emitter_pos[1] + scaled[1],
+                emitter_pos[2] + scaled[2],
+            ]
+        };
+    }
+    let particle_rate = opts.rate + (opts.rate2 - opts.rate) * rx;
+    let start_spawn_time = -particle_rate * index as f64;
+    let deg = std::f64::consts::PI / 180.0;
+    let angle = opts.start_angle * deg
+        + (opts.start_angle2 * deg - opts.start_angle * deg) * rx;
+    (pos, angle, start_spawn_time)
+}
+
+/// CPU updater per-particle life step: life advances by delta,
+/// respawn when crossing 0 or reaching lifetime, enabled
+/// strictly inside (0, lifetime), nlife saturated.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LifeStep {
+    pub life: f64,
+    pub nlife: f64,
+    pub respawn: bool,
+    pub enabled: bool,
+}
+
+pub fn life_step(life_before: f64, delta: f64, lifetime: f64) -> LifeStep {
+    let life = life_before + delta;
+    LifeStep {
+        life,
+        nlife: saturate(life / lifetime),
+        respawn: life_before <= 0.0 || life >= lifetime,
+        enabled: life > 0.0 && life < lifetime,
+    }
+}
+
+/// tex1D quantized graph sample: linear between floor/ceil
+/// samples at nlife * (precision-1).
+pub fn sample_graph(graph: &[f64], nlife: f64) -> f64 {
+    let precision1 = (PARTICLE_PRECISION - 1) as f64;
+    let c = nlife * precision1;
+    let cf = c.floor() as usize;
+    let cc = c.ceil() as usize;
+    let frac = c % 1.0;
+    graph[cf] + (graph[cc] - graph[cf]) * frac
+}
+
+/// Blend factors between graph and graph2 in CPU update:
+/// radial (rnd*100)%1, scale (rnd*10000)%1, alpha (rnd*1000)%1.
+pub fn blend_factors(rnd: f64) -> (f64, f64, f64) {
+    (
+        (rnd * 100.0) % 1.0,
+        (rnd * 10000.0) % 1.0,
+        (rnd * 1000.0) % 1.0,
+    )
+}
+
+/// Sort key per mode (ascending sort upstream): distance is
+/// negative squared distance (far first), newer-first is
+/// life, older-first is -life.
+pub fn sort_key(
+    mode: i64,
+    life: f64,
+    particle_pos: [f64; 3],
+    camera_pos: [f64; 3],
+) -> f64 {
+    match mode {
+        PARTICLESORT_DISTANCE => {
+            let d = [
+                particle_pos[0] - camera_pos[0],
+                particle_pos[1] - camera_pos[1],
+                particle_pos[2] - camera_pos[2],
+            ];
+            -(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
+        }
+        PARTICLESORT_NEWER_FIRST => life,
+        PARTICLESORT_OLDER_FIRST => -life,
+        _ => 0.0,
+    }
+}
+
+/// _compParticleFaceParams: screen orientation fixed axes;
+/// world/emitter build tangent/binormal around the normal
+/// (emitter rotation applied by caller into `normal`).
+pub fn face_params(
+    orientation: i64,
+    normal: [f64; 3],
+) -> PcExtResult<([f64; 3], [f64; 3])> {
+    if orientation == PARTICLEORIENTATION_SCREEN {
+        return Ok(([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]));
+    }
+    let len =
+        (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2])
+            .sqrt();
+    if len == 0.0 {
+        return Err(pc_ext_err(
+            "hb_pc_scene_ext particles: zero particle normal",
+        ));
+    }
+    let n = [normal[0] / len, normal[1] / len, normal[2] / len];
+    let mut t = [1.0, 0.0, 0.0];
+    if (t[0] * n[0] + t[1] * n[1] + t[2] * n[2]).abs() == 1.0 {
+        t = [0.0, 0.0, 1.0];
+    }
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let norm = |v: [f64; 3]| {
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        [v[0] / l, v[1] / l, v[2] / l]
+    };
+    let b = norm(cross(n, t));
+    let t2 = norm(cross(b, n));
+    Ok((t2, b))
+}
+
+/// ParticleMaterial shader-variant option derivation:
+/// normal 0/1/2 (off / lighting / lighting+normalMap),
+/// fog/tonemap opt-out defines, customFace, wrap gate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ParticleMaterialOptions {
+    pub normal_mode: i64,
+    pub fog_none: bool,
+    pub tonemap_none: bool,
+    pub custom_face: bool,
+    pub wrap: bool,
+    pub scene_textures_write: bool,
+}
+
+pub fn material_options(opts: &EmitterOptions) -> ParticleMaterialOptions {
+    ParticleMaterialOptions {
+        normal_mode: if opts.lighting {
+            if opts.has_normal_map {
+                2
+            } else {
+                1
+            }
+        } else {
+            0
+        },
+        fog_none: !opts.use_fog,
+        tonemap_none: !opts.use_tonemap,
+        custom_face: opts.orientation != PARTICLEORIENTATION_SCREEN,
+        wrap: opts.wrap && opts.has_wrap_bounds,
+        scene_textures_write: false,
+    }
+}
+
+/// Quad index buffer for num_particles (6 per particle).
+pub fn quad_indices(num_particles: usize) -> Vec<u32> {
+    let mut out = Vec::with_capacity(num_particles * 6);
+    for i in 0..num_particles {
+        let base = (i * 4) as u32;
+        out.extend_from_slice(&[
+            base,
+            base + 1,
+            base + 2,
+            base,
+            base + 2,
+            base + 3,
+        ]);
+    }
+    out
+}

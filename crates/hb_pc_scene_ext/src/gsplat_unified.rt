@@ -1,0 +1,498 @@
+// scene/gsplat-unified (34 files / 14925 lines upstream):
+// params, budget balancer, sort bin weights, interval data,
+// LOD colors/tree, octree, placement, work buffer, director/
+// manager/world, renderers/projector/shadow, unified sorter.
+// Semantic reimplementation (MIT reference) of the CPU
+// decision surface: parameter defaults, renderer resolution,
+// work-buffer format streams, LOD debug colors, interval
+// packing, octree node bounds, budget-balancer tree cut
+// (heap refinement order), sort bin weighting and alloc ids
+// are real logic. Residual: GPU work-buffer/projector/
+// renderer execution, octree streaming/loading and shader
+// generation are execution (blocked); bob traced sole
+// acceptance, nothing here renders.
+
+use crate::common::{pc_ext_err, PcExtResult};
+use crate::gsplat::{StreamDesc, GSPLAT_STREAM_RESOURCE};
+
+pub const ALPHA_VISIBILITY_THRESHOLD: f64 = 1.0 / 255.0;
+pub const SPLAT_BUDGET_DEFAULT: usize = 1_000_000;
+pub const CACHE_STRIDE: usize = 8;
+pub const INTERVAL_STRIDE: usize = 4;
+pub const GSPLAT_RENDERER_AUTO: i64 = 0;
+pub const GSPLAT_RENDERER_RASTER_CPU_SORT: i64 = 1;
+pub const GSPLAT_RENDERER_RASTER_GPU_SORT: i64 = 2;
+pub const GSPLAT_RENDERER_COMPUTE: i64 = 3;
+pub const GSPLAT_DEBUG_NONE: i64 = 0;
+pub const GSPLAT_DEBUG_LOD: i64 = 1;
+pub const GSPLAT_DEBUG_SH_UPDATE: i64 = 2;
+pub const GSPLAT_DEBUG_HEATMAP: i64 = 3;
+pub const GSPLAT_DEBUG_AABBS: i64 = 4;
+pub const GSPLAT_DEBUG_NODE_AABBS: i64 = 5;
+pub const PIXELFORMAT_R32U: i64 = 37;
+pub const PIXELFORMAT_RG32U: i64 = 43;
+pub const PIXELFORMAT_RGBA16U: i64 = 47;
+pub const PIXELFORMAT_RGBA32U: i64 = 49;
+
+/// GSplatParams defaults.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GsplatParams {
+    pub radial_sorting: bool,
+    pub stochastic: bool,
+    pub dither: &'static str, // DITHER_BLUENOISE
+    pub renderer: i64,
+    pub debug: i64,
+    pub enable_ids: bool,
+    pub lod_update_distance: f64,
+    pub lod_update_angle: f64,
+    pub lod_behind_penalty: f64,
+    pub lod_underfill_limit: f64,
+    pub splat_budget: usize,
+    pub splat_budget_mode: &'static str, // GSPLAT_BUDGET_TARGET
+    pub color_ramp_intensity: f64,
+    pub use_fog: bool,
+    pub use_tonemap: bool,
+    pub color_update_angle: f64,
+    pub fisheye: f64,
+    pub cooldown_ticks: usize,
+    pub scene_depth_write: bool,
+    // material parameters set in constructor
+    pub alpha_clip: f64,
+    pub alpha_clip_forward: f64,
+    pub min_pixel_size: f64,
+    pub min_contribution: f64,
+    pub foveation_strength: f64,
+    pub foveation_center: f64,
+    pub anti_alias_filter_size: f64,
+}
+
+impl GsplatParams {
+    pub fn defaults() -> GsplatParams {
+        GsplatParams {
+            radial_sorting: false,
+            stochastic: false,
+            dither: "bluenoise",
+            renderer: GSPLAT_RENDERER_AUTO,
+            debug: GSPLAT_DEBUG_NONE,
+            enable_ids: false,
+            lod_update_distance: 1.0,
+            lod_update_angle: 90.0,
+            lod_behind_penalty: 1.5,
+            lod_underfill_limit: 0.0,
+            splat_budget: SPLAT_BUDGET_DEFAULT,
+            splat_budget_mode: "target",
+            color_ramp_intensity: 1.0,
+            use_fog: true,
+            use_tonemap: true,
+            color_update_angle: 10.0,
+            fisheye: 0.0,
+            cooldown_ticks: 100,
+            scene_depth_write: false,
+            alpha_clip: 0.3,
+            alpha_clip_forward: 1.0 / 255.0,
+            min_pixel_size: 2.0,
+            min_contribution: 2.0,
+            foveation_strength: 0.0,
+            foveation_center: 0.3,
+            anti_alias_filter_size: 0.1,
+        }
+    }
+}
+
+/// _resolveRenderer: AUTO -> GPU sort on WebGPU else CPU;
+/// GPU sort falls back to CPU on WebGL; others pass through.
+pub fn resolve_renderer(value: i64, is_webgpu: bool) -> i64 {
+    if value == GSPLAT_RENDERER_AUTO {
+        return if is_webgpu {
+            GSPLAT_RENDERER_RASTER_GPU_SORT
+        } else {
+            GSPLAT_RENDERER_RASTER_CPU_SORT
+        };
+    }
+    if value == GSPLAT_RENDERER_RASTER_GPU_SORT && !is_webgpu {
+        return GSPLAT_RENDERER_RASTER_CPU_SORT;
+    }
+    value
+}
+
+/// Work-buffer format streams: compact 20 B/splat, large
+/// 32 B/splat (color format RGBA16F or RGBA16U fallback).
+pub fn work_buffer_streams(
+    compact: bool,
+    hdr_color_format: Option<i64>,
+) -> (Vec<StreamDesc>, usize) {
+    if compact {
+        (
+            vec![
+                StreamDesc { name: "dataColor", format: PIXELFORMAT_R32U, storage: GSPLAT_STREAM_RESOURCE },
+                StreamDesc { name: "dataTransformA", format: PIXELFORMAT_RGBA32U, storage: GSPLAT_STREAM_RESOURCE },
+                StreamDesc { name: "dataTransformB", format: PIXELFORMAT_R32U, storage: GSPLAT_STREAM_RESOURCE },
+            ],
+            20,
+        )
+    } else {
+        (
+            vec![
+                StreamDesc {
+                    name: "dataColor",
+                    format: hdr_color_format.unwrap_or(PIXELFORMAT_RGBA16U),
+                    storage: GSPLAT_STREAM_RESOURCE,
+                },
+                StreamDesc { name: "dataTransformA", format: PIXELFORMAT_RGBA32U, storage: GSPLAT_STREAM_RESOURCE },
+                StreamDesc { name: "dataTransformB", format: PIXELFORMAT_RG32U, storage: GSPLAT_STREAM_RESOURCE },
+            ],
+            32,
+        )
+    }
+}
+
+/// Placement LOD defaults.
+pub const LOD_BASE_DISTANCE_DEFAULT: f64 = 5.0;
+pub const LOD_MULTIPLIER_DEFAULT: f64 = 3.0;
+
+/// LOD debug colors (15 levels, coarser share the last).
+pub const LOD_DEBUG_COLORS: [[f64; 3]; 15] = [
+    [1.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0],
+    [0.0, 0.0, 1.0],
+    [1.0, 0.5, 0.0],
+    [0.0, 1.0, 0.5],
+    [0.5, 0.0, 1.0],
+    [1.0, 1.0, 0.0],
+    [0.0, 1.0, 1.0],
+    [1.0, 0.0, 1.0],
+    [0.5, 1.0, 0.0],
+    [0.0, 0.5, 1.0],
+    [1.0, 0.0, 0.5],
+    [1.0, 1.0, 1.0],
+    [0.6, 0.6, 0.6],
+    [0.3, 0.3, 0.3],
+];
+
+pub fn lod_debug_color(lod_index: usize) -> [f64; 3] {
+    LOD_DEBUG_COLORS[lod_index.min(LOD_DEBUG_COLORS.len() - 1)]
+}
+
+/// One splat's intervals for buildGSplatIntervalData.
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct IntervalSplat {
+    /// Flat [start, end, start, end...]; empty = non-octree.
+    pub intervals: Vec<u32>,
+    pub interval_offsets: Vec<u32>,
+    pub interval_node_indices: Vec<u32>,
+    pub bounds_base_index: u32,
+    pub active_splats: u32,
+}
+
+/// buildGSplatIntervalData: 4 u32 per interval
+/// {workBufferBase, splatCount, boundsIndex, pad}.
+pub fn build_interval_data(splats: &[IntervalSplat]) -> Vec<u32> {
+    let mut data = Vec::new();
+    for splat in splats {
+        if !splat.intervals.is_empty() {
+            for i in (0..splat.intervals.len()).step_by(2) {
+                let count = splat.intervals[i + 1] - splat.intervals[i];
+                data.push(splat.interval_offsets[i / 2]);
+                data.push(count);
+                data.push(
+                    splat.bounds_base_index
+                        + if splat.interval_node_indices.is_empty() {
+                            0
+                        } else {
+                            splat.interval_node_indices[i / 2]
+                        },
+                );
+                data.push(0);
+            }
+        } else {
+            data.push(splat.interval_offsets[0]);
+            data.push(splat.active_splats);
+            data.push(splat.bounds_base_index);
+            data.push(0);
+        }
+    }
+    data
+}
+
+/// Octree node bounding sphere from AABB (center, radius =
+/// half-extents length).
+pub fn octree_node_sphere(
+    min: [f64; 3],
+    max: [f64; 3],
+) -> ([f64; 3], f64) {
+    let center = [
+        (min[0] + max[0]) * 0.5,
+        (min[1] + max[1]) * 0.5,
+        (min[2] + max[2]) * 0.5,
+    ];
+    let he = [
+        (max[0] - min[0]) * 0.5,
+        (max[1] - min[1]) * 0.5,
+        (max[2] - min[2]) * 0.5,
+    ];
+    (
+        center,
+        (he[0] * he[0] + he[1] * he[1] + he[2] * he[2]).sqrt(),
+    )
+}
+
+/// NumericIds allocator (GsplatAllocId): monotonic counter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AllocId {
+    pub counter: u64,
+}
+
+impl AllocId {
+    pub fn new() -> AllocId {
+        AllocId { counter: 0 }
+    }
+    pub fn get(&mut self) -> u64 {
+        let id = self.counter;
+        self.counter += 1;
+        id
+    }
+}
+
+/// Sort bin weights: 32 bins, tiers by distance from camera
+/// bin (40/20/8/3/1), normalized dividers min 1, last bin
+/// adjusted down on overflow. Returns interleaved base/div.
+pub fn sort_bin_weights(camera_bin: usize, bucket_count: usize) -> Vec<f64> {
+    const NUM_BINS: usize = 32;
+    let tiers: [(usize, f64); 5] = [
+        (0, 40.0),
+        (2, 20.0),
+        (5, 8.0),
+        (10, 3.0),
+        (usize::MAX, 1.0),
+    ];
+    let weight_by_distance: Vec<f64> = (0..NUM_BINS)
+        .map(|dist| {
+            tiers
+                .iter()
+                .find(|(max, _)| dist <= *max)
+                .map(|(_, w)| *w)
+                .unwrap_or(1.0)
+        })
+        .collect();
+    let bits: Vec<f64> = (0..NUM_BINS)
+        .map(|i| weight_by_distance[i.abs_diff(camera_bin)])
+        .collect();
+    let total: f64 = bits.iter().sum();
+    let mut out = vec![0.0; NUM_BINS * 2];
+    let mut accumulated = 0.0f64;
+    for i in 0..NUM_BINS {
+        let divider =
+            ((bits[i] / total) * bucket_count as f64).floor().max(1.0);
+        out[i * 2] = accumulated;
+        out[i * 2 + 1] = divider;
+        accumulated += divider;
+    }
+    if accumulated > bucket_count as f64 {
+        let excess = accumulated - bucket_count as f64;
+        let last = (NUM_BINS - 1) * 2 + 1;
+        out[last] = (out[last] - excess).max(1.0);
+    }
+    out
+}
+
+/// computeCameraBin: clamped floor of camera offset in range.
+pub fn compute_camera_bin(min_dist: f64, range: f64) -> usize {
+    let camera_bin_float = (-min_dist / range) * 32.0;
+    (camera_bin_float.floor() as i64).clamp(0, 31) as usize
+}
+
+/// One octree instance for the budget balancer.
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct BudgetInstance {
+    pub parent_index: Vec<i64>,
+    pub node_splats: Vec<usize>,
+    pub children_splats: Vec<usize>,
+    pub child_start: Vec<usize>,
+    pub child_count: Vec<usize>,
+    pub node_level: Vec<i64>,
+    pub range_min: i64,
+    pub range_max: i64,
+    pub lod_multiplier: f64,
+    pub lod_base_distance: f64,
+    /// measureTreeNode squared distances per node.
+    pub node_dist_sq: Vec<f64>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct BudgetResult {
+    pub refined: Vec<Vec<bool>>,
+    pub total: usize,
+    pub stop: f64,
+}
+
+const MIN_DISTANCE_SQ: f64 = 1e-12;
+
+struct Balancer<'a> {
+    instances: &'a [BudgetInstance],
+    steps: Vec<f64>,
+    offsets: Vec<f64>,
+    positions: Vec<Vec<f64>>,
+    refined: Vec<Vec<bool>>,
+    heap: Vec<(f64, usize, usize)>, // key, instance, node (min-heap by key)
+}
+
+impl<'a> Balancer<'a> {
+    fn heap_push(&mut self, key: f64, inst: usize, node: usize) {
+        self.heap.push((key, inst, node));
+        let mut i = self.heap.len() - 1;
+        while i > 0 {
+            let parent = (i - 1) / 2;
+            if self.heap[parent].0 <= self.heap[i].0 {
+                break;
+            }
+            self.heap.swap(parent, i);
+            i = parent;
+        }
+    }
+
+    fn heap_pop(&mut self) -> Option<(f64, usize, usize)> {
+        if self.heap.is_empty() {
+            return None;
+        }
+        let top = self.heap[0];
+        let last = self.heap.pop().unwrap();
+        if !self.heap.is_empty() {
+            self.heap[0] = last;
+            let mut i = 0;
+            loop {
+                let mut child = 2 * i + 1;
+                if child >= self.heap.len() {
+                    break;
+                }
+                if child + 1 < self.heap.len()
+                    && self.heap[child + 1].0 < self.heap[child].0
+                {
+                    child += 1;
+                }
+                if self.heap[child].0 >= self.heap[i].0 {
+                    break;
+                }
+                self.heap.swap(child, i);
+                i = child;
+            }
+        }
+        Some(top)
+    }
+
+    fn visit(&mut self, inst: usize, node: usize) {
+        let d_sq = self.instances[inst].node_dist_sq[node];
+        self.positions[inst][node] = 0.5
+            * (if d_sq > MIN_DISTANCE_SQ {
+                d_sq
+            } else {
+                MIN_DISTANCE_SQ
+            })
+            .ln()
+            + self.offsets[inst];
+    }
+
+    fn schedule(&mut self, inst: usize, node: usize) -> usize {
+        let octree = &self.instances[inst];
+        if octree.child_count[node] == 0 {
+            return 0;
+        }
+        let band = octree.node_level[node] - octree.range_min;
+        if band <= 0 {
+            return 0;
+        }
+        if band > octree.range_max - octree.range_min {
+            let delta =
+                octree.children_splats[node] - octree.node_splats[node];
+            return delta + self.refine(inst, node);
+        }
+        let key = self.positions[inst][node] - band as f64 * self.steps[inst];
+        self.heap_push(key, inst, node);
+        0
+    }
+
+    fn refine(&mut self, inst: usize, node: usize) -> usize {
+        self.refined[inst][node] = true;
+        let start = self.instances[inst].child_start[node];
+        let count = self.instances[inst].child_count[node];
+        let mut delta = 0;
+        for c in start..start + count {
+            self.visit(inst, c);
+            delta += self.schedule(inst, c);
+        }
+        delta
+    }
+}
+
+/// GSplatBudgetBalancer.balance: refine tree cut in switch-
+/// point order while the budget fits; limit mode never
+/// refines past scale 1 (key >= 0) and clamps stop to 0.
+pub fn balance_budget(
+    instances: &[BudgetInstance],
+    budget: usize,
+    limit: bool,
+) -> PcExtResult<BudgetResult> {
+    for inst in instances {
+        if inst.lod_multiplier <= 0.0 || inst.lod_base_distance <= 0.0 {
+            return Err(pc_ext_err(
+                "hb_pc_scene_ext gsplat-unified: lod params must be positive",
+            ));
+        }
+    }
+    let mut balancer = Balancer {
+        instances,
+        steps: instances
+            .iter()
+            .map(|i| i.lod_multiplier.ln())
+            .collect(),
+        offsets: instances
+            .iter()
+            .map(|i| {
+                -i.lod_base_distance.ln()
+                    - (i.range_min - 1) as f64 * i.lod_multiplier.ln()
+            })
+            .collect(),
+        positions: instances
+            .iter()
+            .map(|i| vec![0.0; i.parent_index.len()])
+            .collect(),
+        refined: instances
+            .iter()
+            .map(|i| vec![false; i.parent_index.len()])
+            .collect(),
+        heap: Vec::new(),
+    };
+    let mut total = 0usize;
+    for inst in 0..instances.len() {
+        let mut n = 0;
+        while n < instances[inst].parent_index.len()
+            && instances[inst].parent_index[n] < 0
+        {
+            balancer.visit(inst, n);
+            total += instances[inst].node_splats[n]
+                + balancer.schedule(inst, n);
+            n += 1;
+        }
+    }
+    let mut stop = f64::INFINITY;
+    while let Some(&(key, inst, node)) = balancer.heap.first() {
+        if limit && key >= 0.0 {
+            break;
+        }
+        let delta = instances[inst].children_splats[node]
+            - instances[inst].node_splats[node];
+        if total + delta > budget {
+            stop = key;
+            break;
+        }
+        balancer.heap_pop();
+        total += delta + balancer.refine(inst, node);
+    }
+    if limit && stop > 0.0 {
+        stop = 0.0;
+    }
+    Ok(BudgetResult {
+        refined: balancer.refined,
+        total,
+        stop,
+    })
+}

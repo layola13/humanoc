@@ -1,0 +1,304 @@
+// Line 2 P0: HumanApp truly owns the ECS World (bevy_app App).
+//
+// Source mapping: bevy_app app.rs — App { world: World, .. },
+// App::world()/world_mut(), add_plugins (plugin build registers
+// components/resources/messages and adds systems), add_systems,
+// insert_resource/init_resource, App::update running the Main
+// schedule with ApplyDeferred sync points between schedules
+// (main_schedule.rs), World::increment_change_tick cadence and
+// clear_trackers at the frame boundary (bevy_ecs world/mod.rs).
+//
+// Adaptations (iron rules: no reflection, serial, loud failure):
+// - One World, owned by HumanApp for its whole lifetime; no SubApp
+//   (COPYPLAN line 2 discard). Systems are plain fn pointers taking
+//   &mut HumanApp (schedule.rt SystemFn), so a system reaches the
+//   World through app.world()/world_mut(), queries through
+//   app.query(&spec), and defers structural change through
+//   app.spawn_command()/app.commands() — the Commands/Query system
+//   parameters of Bevy, spelled as host accessors because there is
+//   no parameter-injection machinery (and no reflection to build
+//   one with). Typed component *values* stay in the macro columns
+//   of the crate that declared the清单 (hb_ecs macros.rt); the
+//   World here is the structure authority: presence, ticks,
+//   hierarchy, Dirty, messages, observers.
+// - Registration is explicit descriptor rows, not derive/TypeId:
+//   plugin build() calls register_component_info /
+//   register_resource_info / register_message_info with the rows
+//   its清单 macro produced. Each row lands in BOTH registries —
+//   hb_app's name/owner conflict registry and hb_ecs World's
+//   registry — or in neither: both sides are pre-checked, so a
+//   duplicate id or name fails loudly with no half-registration.
+//   The older name-only register_component/register_resource/
+//   register_message (app.rt) remain as conflict-check-only
+//   declarations for names whose descriptor rows live elsewhere;
+//   they do not create World entries and are documented as such.
+// - insert_resource takes a resource id and inserts presence +
+//   change ticks in the World (Bevy insert_resource, presence
+//   half). The true-value form is params.rt
+//   insert_resource_typed: presence and the declaring crate's
+//   typed column move together (hb_app cannot hold the value
+//   itself without type erasure, which the iron rules forbid;
+//   the column stays with its清单 owner and Res/ResMut params
+//   validate agreement loudly).
+// - Deferred commands apply at the end of every schedule run
+//   (Bevy ApplyDeferred between Main-schedule layers): a Startup
+//   system's spawns are alive for PreUpdate, an Update system's
+//   inserts are visible to PostUpdate, never mid-schedule. If a
+//   system errors, the queue is NOT applied and NOT dropped: it
+//   stays pending (pending_commands) for Doctor/inspection.
+
+use hb_ecs::{
+    Commands, ComponentInfo, EcsError, Entity, MessageInfo, ObserverDescriptor, QuerySpec,
+    ResourceInfo, World,
+};
+
+use crate::app::{AppPhase, HumanApp};
+use crate::error::{validate_name, AppError, Namespace};
+
+/// Wrap an hb_ecs failure as an AppError with the host-side context
+/// that raised it. The EcsError machine name is kept verbatim so
+/// Doctor/MCP output can match on it.
+pub fn ecs_app_error(context: &str, error: EcsError) -> AppError {
+    let mut detail = String::from(context);
+    detail.push_str(": ");
+    detail.push_str(error.name());
+    AppError::Ecs { detail }
+}
+
+/// Registration phase + name shape, checked before either registry
+/// is touched so a refused row leaves no half-registration behind.
+fn check_registerable(
+    app: &HumanApp,
+    namespace: Namespace,
+    name: &str,
+) -> Result<(), AppError> {
+    let phase = app.phase();
+    if phase != AppPhase::Building && phase != AppPhase::Finishing {
+        return Err(AppError::LifecycleViolation {
+            phase: String::from(phase.name()),
+            action: String::from("register"),
+        });
+    }
+    validate_name(namespace, name)
+}
+
+fn name_registered(app: &HumanApp, namespace: Namespace, name: &str) -> bool {
+    let names = app.registered_names(namespace);
+    let mut i = 0;
+    while i < names.len() {
+        if names[i].as_str() == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+impl HumanApp {
+    /// Bevy App::world. The one World this app owns.
+    pub fn world(&self) -> &World {
+        &self.world
+    }
+
+    /// Bevy App::world_mut. Direct structural mutation outside a
+    /// schedule (plugin build/finish, host setup); systems should
+    /// prefer Commands so same-schedule readers see a stable World.
+    pub fn world_mut(&mut self) -> &mut World {
+        &mut self.world
+    }
+
+    /// Bevy App::add_observer: register a callback observer
+    /// (hb_ecs observers!清单 descriptor) on the owned World.
+    /// Unknown component ids, dead entity targets and duplicate
+    /// registration fail loudly as AppError::Ecs.
+    pub fn add_observer(
+        &mut self,
+        descriptor: ObserverDescriptor,
+    ) -> Result<u32, AppError> {
+        self.world
+            .register_observer(descriptor)
+            .map_err(|error| ecs_app_error("add_observer", error))
+    }
+
+    /// Unregister an observer by id; unknown id fails loudly.
+    pub fn unregister_observer(&mut self, id: u32) -> Result<(), AppError> {
+        self.world
+            .unregister_observer(id)
+            .map_err(|error| ecs_app_error("unregister_observer", error))
+    }
+
+    /// The deferred command queue (Bevy Commands system parameter).
+    /// Enqueue insert/remove/despawn/resource/message commands
+    /// here; they apply at the next schedule sync point.
+    pub fn commands(&mut self) -> &mut Commands {
+        &mut self.commands
+    }
+
+    /// Commands queued but not yet applied. Non-zero after a run
+    /// means a system errored before the sync point (queue kept,
+    /// never silently dropped) or commands were queued outside a
+    /// schedule and no schedule has run since.
+    pub fn pending_commands(&self) -> usize {
+        self.commands.len()
+    }
+
+    /// Bevy Commands::spawn: reserve a handle now, alive at the
+    /// sync point. Later commands in the same queue may already
+    /// insert components on the returned handle.
+    pub fn spawn_command(&mut self) -> Entity {
+        self.commands.spawn(&mut self.world)
+    }
+
+    /// Run a structural query against the owned World (Bevy Query
+    /// system parameter, filter half; typed values are read from
+    /// the declaring crate's columns for the returned entities).
+    /// An unknown filter component id is a loud AppError::Ecs.
+    pub fn query(&self, spec: &QuerySpec) -> Result<Vec<Entity>, AppError> {
+        match spec.run(&self.world) {
+            Ok(entities) => Ok(entities),
+            Err(e) => Err(ecs_app_error("query", e)),
+        }
+    }
+
+    /// Apply the deferred queue now (Bevy apply_deferred). The
+    /// executor calls this at every schedule sync point; systems
+    /// may call it explicitly when a later system in the same
+    /// schedule must see the change. Returns how many commands
+    /// applied. On failure the failing command and its tail stay
+    /// queued (hb_ecs ApplyReport semantics) and the error names
+    /// the context; already-applied commands stay applied and are
+    /// counted in diagnostics before the error returns.
+    pub fn apply_commands(&mut self) -> Result<usize, AppError> {
+        let report = self.commands.apply(&mut self.world);
+        let applied = report.applied.len();
+        self.diagnostics.commands_applied = self
+            .diagnostics
+            .commands_applied
+            .saturating_add(applied as u64);
+        self.diagnostics.command_sync_points =
+            self.diagnostics.command_sync_points.saturating_add(1);
+        match report.error {
+            None => Ok(applied),
+            Some(e) => Err(ecs_app_error("apply deferred commands", e)),
+        }
+    }
+
+    /// Register one component descriptor row into the owned World
+    /// (plugin build; Bevy registers on first use via TypeId, here
+    /// the清单 row is explicit). Also registers the name/owner in
+    /// the host conflict registry. Duplicate id, duplicate name, or
+    /// a reserved-range id fails loudly and registers nothing.
+    /// Registration phase rules match register_component (Building
+    /// or Finishing only).
+    pub fn register_component_info(
+        &mut self,
+        info: ComponentInfo,
+        owner: &str,
+    ) -> Result<(), AppError> {
+        check_registerable(self, Namespace::Component, info.name)?;
+        if name_registered(self, Namespace::Component, info.name) {
+            let first_owner = match self.registration_owner(Namespace::Component, info.name) {
+                Some(owner) => owner,
+                None => String::from("host"),
+            };
+            return Err(AppError::DuplicateRegistration {
+                namespace: Namespace::Component,
+                name: String::from(info.name),
+                first_owner,
+                second_owner: String::from(owner),
+            });
+        }
+        if let Err(e) = self.world.registry_mut().register_component(info) {
+            return Err(ecs_app_error("register component", e));
+        }
+        // World accepted the row; the host registry was pre-checked
+        // above, so this cannot fail on a duplicate. Phase and name
+        // shape are still enforced here (register_named).
+        self.register_component(info.name, owner)
+    }
+
+    /// Resource form of register_component_info.
+    pub fn register_resource_info(
+        &mut self,
+        info: ResourceInfo,
+        owner: &str,
+    ) -> Result<(), AppError> {
+        check_registerable(self, Namespace::Resource, info.name)?;
+        if name_registered(self, Namespace::Resource, info.name) {
+            let first_owner = match self.registration_owner(Namespace::Resource, info.name) {
+                Some(owner) => owner,
+                None => String::from("host"),
+            };
+            return Err(AppError::DuplicateRegistration {
+                namespace: Namespace::Resource,
+                name: String::from(info.name),
+                first_owner,
+                second_owner: String::from(owner),
+            });
+        }
+        if let Err(e) = self.world.registry_mut().register_resource(info) {
+            return Err(ecs_app_error("register resource", e));
+        }
+        self.register_resource(info.name, owner)
+    }
+
+    /// Message form of register_component_info (Bevy add_message).
+    pub fn register_message_info(
+        &mut self,
+        info: MessageInfo,
+        owner: &str,
+    ) -> Result<(), AppError> {
+        check_registerable(self, Namespace::Message, info.name)?;
+        if name_registered(self, Namespace::Message, info.name) {
+            let first_owner = match self.registration_owner(Namespace::Message, info.name) {
+                Some(owner) => owner,
+                None => String::from("host"),
+            };
+            return Err(AppError::DuplicateRegistration {
+                namespace: Namespace::Message,
+                name: String::from(info.name),
+                first_owner,
+                second_owner: String::from(owner),
+            });
+        }
+        if let Err(e) = self.world.registry_mut().register_message(info) {
+            return Err(ecs_app_error("register message", e));
+        }
+        self.register_message(info.name, owner)
+    }
+
+    /// Bevy App::insert_resource, presence half: insert/replace the
+    /// resource in the owned World, returning true if it replaced
+    /// an existing one. Unknown resource id fails loudly. The
+    /// typed value is synced by the declaring crate's columns.
+    pub fn insert_resource(&mut self, resource: u32) -> Result<bool, AppError> {
+        match self.world.insert_resource(resource) {
+            Ok(replaced) => Ok(replaced),
+            Err(e) => Err(ecs_app_error("insert resource", e)),
+        }
+    }
+
+    /// Bevy App::init_resource, presence half: insert only if
+    /// absent; true if this call inserted it.
+    pub fn init_resource(&mut self, resource: u32) -> Result<bool, AppError> {
+        if self.world.has_resource(resource) {
+            return Ok(false);
+        }
+        match self.insert_resource(resource) {
+            Ok(_) => Ok(true),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn has_resource(&self, resource: u32) -> bool {
+        self.world.has_resource(resource)
+    }
+
+    /// Bevy World::remove_resource via the app. True if present.
+    pub fn remove_resource(&mut self, resource: u32) -> Result<bool, AppError> {
+        match self.world.remove_resource(resource) {
+            Ok(removed) => Ok(removed),
+            Err(e) => Err(ecs_app_error("remove resource", e)),
+        }
+    }
+}

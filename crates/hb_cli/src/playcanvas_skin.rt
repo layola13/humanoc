@@ -1,0 +1,670 @@
+// Linear blend skinning for multi-bone bound parts, the counterpart of
+// bob's bind() with heat weights (bob/src/rig.rt: weights are the steady
+// state of heat spread along the surface, Baran and Popovic 2007; a
+// vertex bends by its four largest shares).
+//
+// This module reads a GLB's POSITION accessor, gives each vertex the
+// four nearest bones by inverse-squared distance to the bone segment
+// (bob's "nearest bone starts it" step, without the surface heat
+// diffusion), normalizes the shares, and appends JOINTS_0/WEIGHTS_0
+// plus the inverseBindMatrices accessor to the glTF JSON and buffer, so
+// PlayCanvas's glTF parser builds a real SkinnedMesh.
+//
+// Registered difference from bob: bob spreads the heat along the mesh
+// surface (never across air between limbs); this uses straight-line
+// distance, so a vertex can blend across a gap. The joint hierarchy,
+// rest pose and weights are still real skinning, not a static copy.
+
+use hb_plugins_bob::snapshot::{MountError, MountResult};
+
+fn err(msg: &str) -> MountError {
+    MountError::named("playcanvas skin", msg)
+}
+
+/// One bone of the skin: name plus rest joint (head) and tail, scene
+/// frame metres (Z up), the same values the project's rig declares.
+#[derive(Drop, Clone, Debug)]
+pub struct SkinBone {
+    pub name: String,
+    pub head: (f64, f64, f64),
+    pub tail: (f64, f64, f64),
+}
+
+/// Four bone slots per vertex, as glTF JOINTS_0/WEIGHTS_0 hold them.
+#[derive(Clone, Copy, Debug)]
+pub struct VertexSkin {
+    pub joints: [u16; 4],
+    pub weights: [f32; 4],
+}
+
+fn dist2_to_segment(p: (f64, f64, f64), a: (f64, f64, f64), b: (f64, f64, f64)) -> f64 {
+    let ab = (b.0 - a.0, b.1 - a.1, b.2 - a.2);
+    let ap = (p.0 - a.0, p.1 - a.1, p.2 - a.2);
+    let len2 = ab.0 * ab.0 + ab.1 * ab.1 + ab.2 * ab.2;
+    let t = if len2 > 0.0 {
+        ((ap.0 * ab.0 + ap.1 * ab.1 + ap.2 * ab.2) / len2).max(0.0).min(1.0)
+    } else {
+        0.0
+    };
+    let q = (a.0 + ab.0 * t, a.1 + ab.1 * t, a.2 + ab.2 * t);
+    let d = (p.0 - q.0, p.1 - q.1, p.2 - q.2);
+    d.0 * d.0 + d.1 * d.1 + d.2 * d.2
+}
+
+/// The four nearest bones of `p` with inverse-squared-distance shares,
+/// normalized to sum 1 (a vertex exactly on a bone gets that bone alone).
+pub fn weights_for(p: (f64, f64, f64), bones: &[SkinBone]) -> VertexSkin {
+    let mut best: [(f64, u16); 4] = [(f64::INFINITY, 0); 4];
+    let mut i = 0;
+    while i < bones.len() {
+        let d = dist2_to_segment(p, bones[i].head, bones[i].tail);
+        let mut worst = 0;
+        let mut j = 1;
+        while j < 4 {
+            if best[j].0 > best[worst].0 {
+                worst = j;
+            }
+            j += 1;
+        }
+        if d < best[worst].0 {
+            best[worst] = (d, i as u16);
+        }
+        i += 1;
+    }
+    let mut sum = 0.0;
+    let mut raw = [0.0_f64; 4];
+    let mut k = 0;
+    while k < 4 {
+        let (d, _) = best[k];
+        raw[k] = if d.is_finite() { 1.0 / (d + 1.0e-12) } else { 0.0 };
+        sum += raw[k];
+        k += 1;
+    }
+    // Largest first: glTF does not care, deterministic output does.
+    let mut order = [0usize, 1, 2, 3];
+    let mut a = 0;
+    while a < 4 {
+        let mut b = a + 1;
+        while b < 4 {
+            if raw[order[b]] > raw[order[a]] {
+                let t = order[a];
+                order[a] = order[b];
+                order[b] = t;
+            }
+            b += 1;
+        }
+        a += 1;
+    }
+    let mut out = VertexSkin { joints: [0; 4], weights: [0.0; 4] };
+    let mut o = 0;
+    while o < 4 {
+        let s = order[o];
+        out.joints[o] = best[s].1;
+        out.weights[o] = if sum > 0.0 {
+            (raw[s] / sum) as f32
+        } else if o == 0 {
+            1.0
+        } else {
+            0.0
+        };
+        o += 1;
+    }
+    out
+}
+
+fn read_u32(bytes: &[u8], off: usize) -> u32 {
+    bytes[off] as u32
+        | ((bytes[off + 1] as u32) << 8)
+        | ((bytes[off + 2] as u32) << 16)
+        | ((bytes[off + 3] as u32) << 24)
+}
+
+fn push_u32(out: &mut Vec<u8>, value: u32) {
+    let mut i = 0;
+    while i < 4 {
+        out.push((value >> (8 * i)) as u8);
+        i += 1;
+    }
+}
+
+fn push_f32(out: &mut Vec<u8>, value: f32) {
+    push_u32(out, value.to_bits());
+}
+
+fn pad4(out: &mut Vec<u8>, byte: u8) {
+    while out.len() % 4 != 0 {
+        out.push(byte);
+    }
+}
+
+/// Index just past the `{...}` that starts at `open`.
+fn matching_brace(text: &str, open: usize) -> Option<usize> {
+    let b = text.as_bytes();
+    let mut depth = 0;
+    let mut i = open;
+    while i < b.len() {
+        if b[i] == b'{' {
+            depth += 1;
+        } else if b[i] == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The text inside the `[...]` of the first `"key": [...]` in `json`.
+fn array_after<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let at = json.find(key)?;
+    let rest = &json[at + key.len()..];
+    let open = rest.find('[')?;
+    let b = rest.as_bytes();
+    let mut depth = 0;
+    let mut i = open;
+    while i < b.len() {
+        if b[i] == b'[' {
+            depth += 1;
+        } else if b[i] == b']' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(&rest[open + 1..i]);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_usize(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() && (b[i] < b'0' || b[i] > b'9') {
+        i += 1;
+    }
+    if i == b.len() {
+        return None;
+    }
+    let mut v = 0usize;
+    while i < b.len() && b[i] >= b'0' && b[i] <= b'9' {
+        v = v * 10 + (b[i] - b'0') as usize;
+        i += 1;
+    }
+    Some(v)
+}
+
+/// The n-th `{...}` element of a JSON array body, as its object text.
+fn nth_object(items: &str, n: usize) -> Option<String> {
+    let mut idx = 0;
+    let mut i = 0;
+    while i < items.len() {
+        if items.as_bytes()[i] == b'{' {
+            let end = matching_brace(items, i)?;
+            if idx == n {
+                let mut o = String::new();
+                o.push_str(&items[i..=end]);
+                return Some(o);
+            }
+            idx += 1;
+            i = end + 1;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// A numeric field `"key": N` of an object.
+fn int_field(obj: &str, key: &str) -> Option<usize> {
+    let at = obj.find(key)?;
+    parse_usize(&obj[at + key.len()..])
+}
+
+/// Replace the text inside the first `"key": [...]` of `json`.
+fn replace_array(json: &str, key: &str, extra: &str) -> Result<String, MountError> {
+    // Only the key that runs straight into its own array ("nodes":[)
+    // is this array: "nodes":[0] inside scenes is a node index list.
+    let mut at = None;
+    let mut from = 0;
+    while from < json.len() {
+        match json[from..].find(key) {
+            Some(rel) => {
+                let pos = from + rel;
+                // Pretty-printed JSON may put spaces around the colon.
+                if json[pos + key.len()..].trim_start().starts_with("[") {
+                    at = Some(pos);
+                    break;
+                }
+                from = pos + key.len();
+            }
+            None => break,
+        }
+    }
+    let at = match at {
+        Some(v) => v,
+        None => {
+            let mut msg = String::new();
+            msg.push_str("missing array ");
+            msg.push_str(key);
+            msg.push_str(" in ");
+            msg.push_str(&json[..json.len().min(80)]);
+            return Err(err(msg.as_str()));
+        }
+    };
+    let rest = &json[at..];
+    let open = match rest.find('[') {
+        Some(v) => v,
+        None => return Err(err("array unterminated")),
+    };
+    let body = &rest[open + 1..];
+    // The top-level array body: elements are objects, so the first
+    // closing bracket at depth 1 ends it (scenes also hold nested node
+    // index arrays, but they are inside objects, after this point).
+    let mut depth = 1;
+    let mut i = 0;
+    let b = body.as_bytes();
+    while i < b.len() {
+        if b[i] == b'[' {
+            depth += 1;
+        } else if b[i] == b']' {
+            depth -= 1;
+            if depth == 0 {
+                let mut out = String::new();
+                out.push_str(&json[..at + open + 1]);
+                out.push_str(&body[..i]);
+                out.push_str(extra);
+                out.push_str(&body[i..]);
+                return Ok(out);
+            }
+        }
+        i += 1;
+    }
+    Err(err("array unterminated"))
+}
+
+/// Set `"key": value` inside the first `{...}` object of `json` (the part
+/// node), adding the field before its closing brace.
+fn set_node_field(json: &str, key: &str, value: &str) -> Result<String, MountError> {
+    // The top-level nodes array: the first "nodes":[ whose body holds a
+    // node object (scenes' "nodes":[0] index list comes earlier).
+    let mut nodes_at = None;
+    let mut scan = 0;
+    while scan < json.len() {
+        match json[scan..].find("\"nodes\":") {
+            Some(rel) => {
+                let pos = scan + rel;
+                let after = json[pos + "\"nodes\":".len()..].trim_start();
+                if after.starts_with("[") && after[1..].trim_start().starts_with("{") {
+                    nodes_at = Some(pos);
+                    break;
+                }
+                scan = pos + 1;
+            }
+            None => break,
+        }
+    }
+    let nodes_at = match nodes_at {
+        Some(v) => v,
+        None => return Err(err("no nodes array")),
+    };
+    let brace_rel = match json[nodes_at..].find('{') {
+        Some(v) => v,
+        None => return Err(err("no node object")),
+    };
+    let open = nodes_at + brace_rel;
+    let close = match matching_brace(json, open) {
+        Some(v) => v,
+        None => return Err(err("node unterminated")),
+    };
+    let mut out = String::new();
+    out.push_str(&json[..close]);
+    out.push_str(",\"");
+    out.push_str(key);
+    out.push_str("\":");
+    out.push_str(value);
+    out.push_str(&json[close..]);
+    Ok(out)
+}
+
+/// Skins a GLB: every primitive reading POSITION gets JOINTS_0 and
+/// WEIGHTS_0, the part node gets `skin`, and the skin names the bone
+/// nodes appended after the existing ones with inverse bind matrices.
+/// Returns the new GLB bytes and the per-vertex skins in file order.
+pub fn skin_glb(
+    bytes: &[u8],
+    bones: &[SkinBone],
+    root_node: usize,
+) -> Result<(Vec<u8>, Vec<VertexSkin>), MountError> {
+    let container = hb_gltf::loader::parse_glb(bytes)
+        .map_err(|e| err(format!("glb parse: {:?}", e).as_str()))?;
+    let json = container.json.as_str();
+    let bin_start = 20 + container.json.len() + 8;
+    let mut bin: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < container.bin_len {
+        bin.push(bytes[bin_start + i]);
+        i += 1;
+    }
+    let accessors_text = match array_after(json, "\"accessors\"") {
+        Some(t) => t,
+        None => return Err(err("glb has no accessors")),
+    };
+    let views_text = match array_after(json, "\"bufferViews\"") {
+        Some(t) => t,
+        None => return Err(err("glb has no bufferViews")),
+    };
+    let meshes_text = match array_after(json, "\"meshes\"") {
+        Some(t) => t,
+        None => return Err(err("glb has no meshes")),
+    };
+    let mesh0 = match nth_object(meshes_text, 0) {
+        Some(o) => o,
+        None => return Err(err("glb mesh 0 missing")),
+    };
+    let attrs_at = match mesh0.find("\"attributes\"") {
+        Some(v) => v,
+        None => return Err(err("glb mesh has no attributes")),
+    };
+    let rest = &mesh0[attrs_at..];
+    let open = match rest.find('{') {
+        Some(v) => v,
+        None => return Err(err("glb attributes unterminated")),
+    };
+    let close = match matching_brace(rest, open) {
+        Some(v) => open + v,
+        None => return Err(err("glb attributes unterminated")),
+    };
+    let attrs = &rest[open + 1..close];
+    let pos_acc = match attrs.find("POSITION") {
+        Some(at) => match parse_usize(&attrs[at + "POSITION".len()..]) {
+            Some(v) => v,
+            None => return Err(err("POSITION accessor index missing")),
+        },
+        None => return Err(err("glb primitive has no POSITION")),
+    };
+    let pos_obj = match nth_object(accessors_text, pos_acc) {
+        Some(o) => o,
+        None => return Err(err("POSITION accessor missing")),
+    };
+    let count = match int_field(&pos_obj, "\"count\"") {
+        Some(c) => c,
+        None => return Err(err("POSITION accessor has no count")),
+    };
+    let pos_view = match int_field(&pos_obj, "\"bufferView\"") {
+        Some(v) => v,
+        None => return Err(err("POSITION accessor has no bufferView")),
+    };
+    let pos_view_obj = match nth_object(views_text, pos_view) {
+        Some(o) => o,
+        None => return Err(err("POSITION bufferView missing")),
+    };
+    let pos_off = int_field(&pos_view_obj, "\"byteOffset\"").unwrap_or(0)
+        + int_field(&pos_obj, "\"byteOffset\"").unwrap_or(0);
+    // Read POSITION (VEC3 f32, glTF Y-up) and weight each vertex.
+    let mut verts: Vec<VertexSkin> = Vec::new();
+    let mut v = 0;
+    while v < count {
+        let o = pos_off + v * 12;
+        let x = f32::from_bits(read_u32(&bin[..], o)) as f64;
+        let y = f32::from_bits(read_u32(&bin[..], o + 4)) as f64;
+        let z = f32::from_bits(read_u32(&bin[..], o + 8)) as f64;
+        // glTF Y-up -> scene Z-up: (x, y, z) -> (x, -z, y).
+        verts.push(weights_for((x, -z, y), bones));
+        v += 1;
+    }
+    // JOINTS_0 (u16 x4), WEIGHTS_0 (f32 x4), inverse bind matrices.
+    let joints_off = bin.len();
+    let mut vi = 0;
+    while vi < verts.len() {
+        let mut k = 0;
+        while k < 4 {
+            bin.push(verts[vi].joints[k] as u8);
+            bin.push((verts[vi].joints[k] >> 8) as u8);
+            k += 1;
+        }
+        vi += 1;
+    }
+    let joints_len = bin.len() - joints_off;
+    let weights_off = bin.len();
+    let mut vi2 = 0;
+    while vi2 < verts.len() {
+        let mut k = 0;
+        while k < 4 {
+            push_f32(&mut bin, verts[vi2].weights[k]);
+            k += 1;
+        }
+        vi2 += 1;
+    }
+    let weights_len = bin.len() - weights_off;
+    let ibm_off = bin.len();
+    let mut bi = 0;
+    while bi < bones.len() {
+        // glTF frame: (x, z, -y) of the scene head; rest rotation is
+        // identity, so the inverse bind matrix is its translation inverted.
+        let g = (bones[bi].head.0, bones[bi].head.2, -bones[bi].head.1);
+        let m = [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+                 -g.0 as f32, -g.1 as f32, -g.2 as f32, 1.0];
+        let mut k = 0;
+        while k < 16 {
+            push_f32(&mut bin, m[k]);
+            k += 1;
+        }
+        bi += 1;
+    }
+    let ibm_len = bin.len() - ibm_off;
+    pad4(&mut bin, 0);
+    let bin_len = bin.len();
+
+    // Count what the lists already hold (one accessor/bufferView per
+    // "bufferView"/"buffer" field).
+    let acc_count = accessors_text.matches("\"bufferView\"").count();
+    let view_count = views_text.matches("\"buffer\"").count();
+    // The top-level nodes array holds node objects; scenes also has a
+    // "nodes" index list, so pick the occurrence whose body starts with
+    // '{' or is empty.
+    let mut top_nodes: Option<&str> = None;
+    let mut scan = 0;
+    while scan < json.len() {
+        match json[scan..].find("\"nodes\":") {
+            Some(rel) => {
+                let pos = scan + rel;
+                let after = json[pos + "\"nodes\":".len()..].trim_start();
+                if after.starts_with("[") {
+                    let body = &after[1..];
+                    if body.trim_start().starts_with("{") || body.trim_start().starts_with("]") {
+                        let end = body.find(']').unwrap_or(0);
+                        top_nodes = Some(&body[..end]);
+                        break;
+                    }
+                }
+                scan = pos + 1;
+            }
+            None => break,
+        }
+    }
+    let nodes_text = top_nodes.unwrap_or("");
+    let node_count = nodes_text.matches("\"mesh\"").count().max(1);
+    let mut new_acc = String::new();
+    new_acc.push_str(&format!(",{{\"bufferView\":{},\"componentType\":5123,\"count\":{},\"type\":\"VEC4\"}}", view_count, count));
+    new_acc.push_str(&format!(",{{\"bufferView\":{},\"componentType\":5126,\"count\":{},\"type\":\"VEC4\"}}", view_count + 1, count));
+    new_acc.push_str(&format!(",{{\"bufferView\":{},\"componentType\":5126,\"count\":{},\"type\":\"MAT4\"}}", view_count + 2, bones.len()));
+    let mut new_views = String::new();
+    new_views.push_str(&format!(",{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{}}}", joints_off, joints_len));
+    new_views.push_str(&format!(",{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{}}}", weights_off, weights_len));
+    new_views.push_str(&format!(",{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{}}}", ibm_off, ibm_len));
+    let mut new_nodes = String::new();
+    let mut b = 0;
+    while b < bones.len() {
+        new_nodes.push_str(&format!(",{{\"name\":\"{}\"}}", bones[b].name.as_str()));
+        b += 1;
+    }
+
+    // One pass over the document text: extend accessors, bufferViews and
+    // nodes, write the skin, skin the part node, add the vertex attributes
+    // and fix the buffer byteLength.
+    let mut out = json.to_string();
+    out = replace_array(out.as_str(), "\"accessors\":", new_acc.as_str())?;
+    out = replace_array(out.as_str(), "\"bufferViews\":", new_views.as_str())?;
+    if nodes_text.is_empty() {
+        out.push_str(",\"nodes\":[{\"name\":\"part\",\"mesh\":0}");
+        out.push_str(new_nodes.as_str());
+        out.push_str("]");
+    } else {
+        // Append after the last node object of the top-level array: the
+        // first "nodes":[" whose body holds objects.
+        let mut at = None;
+        let mut scan = 0;
+        while scan < out.len() {
+            match out[scan..].find("\"nodes\":") {
+                Some(rel) => {
+                    let pos = scan + rel;
+                    let after = out[pos + "\"nodes\":".len()..].trim_start();
+                    if after.starts_with("[") && after[1..].trim_start().starts_with("{") {
+                        at = Some(pos);
+                        break;
+                    }
+                    scan = pos + 1;
+                }
+                None => break,
+            }
+        }
+        let at = match at {
+            Some(v) => v,
+            None => return Err(err("no top-level nodes array")),
+        };
+        let open = match out[at..].find('[') {
+            Some(v) => at + v,
+            None => return Err(err("nodes array unterminated")),
+        };
+        // its matching ']'
+        let mut depth = 1;
+        let mut k = open + 1;
+        let b = out.as_bytes();
+        while k < b.len() {
+            if b[k] == b'[' {
+                depth += 1;
+            } else if b[k] == b']' {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            k += 1;
+        }
+        let mut rebuilt = String::new();
+        rebuilt.push_str(&out[..k]);
+        rebuilt.push_str(new_nodes.as_str());
+        rebuilt.push_str(&out[k..]);
+        out = rebuilt;
+    }
+    // Skin object right after "scene":N (before "scenes").
+    let skin_at = match out.find("\"scenes\"") {
+        Some(v) => v,
+        None => return Err(err("no scenes")),
+    };
+    let mut skin = String::new();
+    skin.push_str("\"skins\":[{\"inverseBindMatrices\":");
+    skin.push_str((acc_count + 2).to_string().as_str());
+    skin.push_str(",\"skeleton\":");
+    skin.push_str(root_node.to_string().as_str());
+    skin.push_str(",\"joints\":[");
+    let mut j = 0;
+    while j < bones.len() {
+        if j > 0 {
+            skin.push(',');
+        }
+        skin.push_str((node_count + j).to_string().as_str());
+        j += 1;
+    }
+    skin.push_str("]}],");
+    let mut out2 = String::new();
+    out2.push_str(&out[..skin_at]);
+    out2.push_str(skin.as_str());
+    out2.push_str(&out[skin_at..]);
+    let mut out3 = set_node_field(out2.as_str(), "skin", "0")?;
+    // Primitive attributes.
+    let attrs_at2 = match out3.find("\"attributes\":{") {
+        Some(v) => v,
+        None => return Err(err("no attributes")),
+    };
+    let attrs_close = attrs_at2 + match out3[attrs_at2..].find('}') {
+        Some(v) => v,
+        None => return Err(err("attributes unterminated")),
+    };
+    let mut out4 = String::new();
+    out4.push_str(&out3[..attrs_close]);
+    out4.push_str(&format!(",\"JOINTS_0\":{},\"WEIGHTS_0\":{}", acc_count, acc_count + 1));
+    out4.push_str(&out3[attrs_close..]);
+    // Buffer byteLength (the buffers array's last entry).
+    let bufs_at = match out4.rfind("\"buffers\":[") {
+        Some(v) => v,
+        None => return Err(err("no buffers array")),
+    };
+    let bufs = &out4[bufs_at..];
+    let bl_at = match bufs.rfind("\"byteLength\":") {
+        Some(v) => v,
+        None => return Err(err("no buffer byteLength")),
+    };
+    let after_len = &bufs[bl_at + "\"byteLength\":".len()..];
+    let digits = after_len.bytes().take_while(|c| c.is_ascii_digit()).count();
+    let mut out5 = String::new();
+    out5.push_str(&out4[..bufs_at]);
+    out5.push_str(&bufs[..bl_at]);
+    out5.push_str("\"byteLength\":");
+    out5.push_str(bin_len.to_string().as_str());
+    out5.push_str(&after_len[digits..]);
+    // Serialize: header, padded JSON, BIN chunk.
+    let mut json_bytes: Vec<u8> = Vec::new();
+    json_bytes.extend_from_slice(out5.as_bytes());
+    pad4(&mut json_bytes, b' ');
+    let total = 12 + 8 + json_bytes.len() + 8 + bin_len;
+    let mut final_bytes: Vec<u8> = Vec::new();
+    final_bytes.extend_from_slice(b"glTF");
+    push_u32(&mut final_bytes, 2);
+    push_u32(&mut final_bytes, total as u32);
+    push_u32(&mut final_bytes, json_bytes.len() as u32);
+    final_bytes.extend_from_slice(b"JSON");
+    final_bytes.extend_from_slice(&json_bytes);
+    push_u32(&mut final_bytes, bin_len as u32);
+    final_bytes.extend_from_slice(b"BIN\0");
+    final_bytes.extend_from_slice(&bin);
+    Ok((final_bytes, verts))
+}
+
+pub fn selftest() -> MountResult<()> {
+    let mut bones = Vec::new();
+    bones.push(SkinBone { name: String::from("a"), head: (0.0, 0.0, 0.0), tail: (0.0, 0.0, 1.0) });
+    bones.push(SkinBone { name: String::from("b"), head: (0.0, 0.0, 1.0), tail: (0.0, 0.0, 2.0) });
+    let near_a = weights_for((0.05, 0.0, 0.1), &bones);
+    if near_a.joints[0] != 0 || near_a.weights[0] < 0.9 {
+        return Err(err("nearest bone must dominate"));
+    }
+    let mid = weights_for((0.0, 0.0, 1.0), &bones);
+    let sum = mid.weights[0] + mid.weights[1] + mid.weights[2] + mid.weights[3];
+    if (sum - 1.0).abs() > 1.0e-5 {
+        return Err(err("weights must sum to 1"));
+    }
+    if matching_brace("{\"a\":{\"b\":1}}", 0) != Some(12) {
+        return Err(err("brace match"));
+    }
+    if array_after("{\"x\":[1,2,[3]]}", "\"x\"") != Some("1,2,[3]") {
+        return Err(err("array_after"));
+    }
+    let replaced = match replace_array("{\"x\":[1],\"y\":2}", "\"x\":", ",9") {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    if replaced != "{\"x\":[1,9],\"y\":2}" {
+        return Err(err("replace_array"));
+    }
+    let node = match set_node_field("{\"nodes\":[{\"name\":\"p\",\"mesh\":0}]}", "skin", "0") {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    if node != "{\"nodes\":[{\"name\":\"p\",\"mesh\":0,\"skin\":0}]}" {
+        return Err(err("set_node_field"));
+    }
+    Ok(())
+}

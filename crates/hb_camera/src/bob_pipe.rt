@@ -1,0 +1,360 @@
+// bob .pipe fragment emission for cameras.
+//
+// bob surface (bob/src/spec.txt @scene, read-only):
+//   camera(at, look, fov=40, aperture=, focus=, ortho=false)
+// Fragment text only: hb_plugins_bob pipe_writer remains the sole
+// whole-script .pipe writer; splice via its
+// render_pipe_with_camera_light (SceneFragment, field-identical
+// shape; camera after fog, before render). Never writes files.
+//
+// Honesty contract: fields bob cannot express are never silently
+// dropped. PipeFragment.dropped names every non-default field that
+// did not reach the text; notes names mappings whose scale is not
+// yet calibrated against bob. Out-of-range values fail before any
+// text is produced.
+
+use crate::camera::{
+    validate_camera_set, Camera, CameraOutputMode, ClearColorConfig, MsaaWriteback,
+};
+use crate::error::{str_of, CameraError, CameraResult};
+use crate::projection::Projection;
+
+#[derive(Drop, Clone, Debug)]
+pub struct PipeFragment {
+    pub text: String,
+    /// Non-default fields with no bob equivalent (not in text).
+    pub dropped: Vec<&'static str>,
+    /// Emitted mappings pending calibration against real bob.
+    pub notes: Vec<&'static str>,
+}
+
+impl PipeFragment {
+    fn new(text: String) -> PipeFragment {
+        PipeFragment {
+            text,
+            dropped: Vec::new(),
+            notes: Vec::new(),
+        }
+    }
+}
+
+/// Fixed 6-decimal formatting, trailing zeros trimmed, -0 -> 0.
+/// Same algorithm as hb_plugins_bob pipe_writer::fmt_num so fragment
+/// numbers match whole-script numbers byte for byte; duplicated
+/// because this crate is dependency-free until the coordinator
+/// wires build.ml (dedupe then, counts unchanged).
+pub fn fmt_num(v: f64) -> CameraResult<String> {
+    if !v.is_finite() || v > 1.0e12 || v < -1.0e12 {
+        return Err(CameraError::new("non-finite or oversize number for .pipe"));
+    }
+    let mut out = String::new();
+    let neg = v < 0.0;
+    let a = if neg { -v } else { v };
+    let scaled = (a * 1000000.0 + 0.5) as u64;
+    if scaled == 0 {
+        out.push_str("0");
+        return Ok(out);
+    }
+    if neg {
+        out.push_str("-");
+    }
+    let int_part = scaled / 1000000;
+    let frac_part = scaled % 1000000;
+    push_u64(&mut out, int_part);
+    if frac_part != 0 {
+        out.push_str(".");
+        let mut digits = [0u8; 6];
+        let mut f = frac_part;
+        let mut i = 6;
+        while i > 0 {
+            i -= 1;
+            digits[i] = b'0' + (f % 10) as u8;
+            f /= 10;
+        }
+        let mut last = 6;
+        while last > 0 && digits[last - 1] == b'0' {
+            last -= 1;
+        }
+        let mut k = 0;
+        while k < last {
+            out.push(digits[k] as char);
+            k += 1;
+        }
+    }
+    Ok(out)
+}
+
+fn push_u64(out: &mut String, mut v: u64) {
+    if v == 0 {
+        out.push_str("0");
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut n = 0;
+    while v > 0 {
+        buf[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        out.push(buf[n] as char);
+    }
+}
+
+fn triple(v: (f64, f64, f64)) -> CameraResult<String> {
+    let mut out = String::new();
+    out.push_str("(");
+    out.push_str(fmt_num(v.0)?.as_str());
+    out.push_str(", ");
+    out.push_str(fmt_num(v.1)?.as_str());
+    out.push_str(", ");
+    out.push_str(fmt_num(v.2)?.as_str());
+    out.push_str(")");
+    Ok(out)
+}
+
+/// Emit one camera. Inactive / Skip cameras emit an explicit
+/// comment (accounted for, never a silent omission, never del()).
+pub fn camera_fragment(cam: &Camera) -> CameraResult<PipeFragment> {
+    cam.validate()?;
+    if !cam.is_active || cam.output_mode == CameraOutputMode::Skip {
+        let mut text = str_of("# omitted (inactive/skip camera): ");
+        text.push_str(cam.name.as_str());
+        text.push_str("\n");
+        return Ok(PipeFragment::new(text));
+    }
+    let mut text = str_of("# camera ");
+    text.push_str(cam.name.as_str());
+    text.push_str("\ncamera(");
+    text.push_str(triple(cam.placement.at)?.as_str());
+    text.push_str(", ");
+    text.push_str(triple(cam.placement.look)?.as_str());
+    let mut frag_dropped: Vec<&'static str> = Vec::new();
+    let mut frag_notes: Vec<&'static str> = Vec::new();
+    match &cam.projection {
+        Projection::Perspective(p) => {
+            text.push_str(", fov=");
+            text.push_str(fmt_num(p.fov_deg())?.as_str());
+            // bob camera() has no near/far/aspect: aspect is owned
+            // by render(size=), near/far by bob's ray tracer.
+            if p.near != 0.1 {
+                frag_dropped.push("perspective.near");
+            }
+            if p.far != 1000.0 {
+                frag_dropped.push("perspective.far");
+            }
+            if p.aspect_ratio != 1.0 {
+                // bob fov= is vertical degrees (probed 2026-12-30:
+                // 128x64, fov=45, 1m box at 4m -> 22px tall, the
+                // vertical prediction; horizontal would be 44px),
+                // matching bevy. Aspect is owned by render(size=);
+                // the splicer must keep it equal to aspect_ratio.
+                frag_notes.push("perspective aspect owned by render(size=)");
+            }
+        }
+        Projection::Orthographic(o) => {
+            text.push_str(", ortho=true");
+            // bob ortho framing derives from at/look distance; the
+            // bevy area/scale surface has no bob parameter. Always
+            // reported: an ortho camera is never a silent approx.
+            frag_dropped.push("orthographic.area");
+            frag_dropped.push("orthographic.scaling_mode");
+            if o.near != 0.0 {
+                frag_dropped.push("orthographic.near");
+            }
+            if o.far != 1000.0 {
+                frag_dropped.push("orthographic.far");
+            }
+            if o.scale != 1.0 {
+                frag_dropped.push("orthographic.scale");
+            }
+            if o.viewport_origin != (0.5, 0.5) {
+                frag_dropped.push("orthographic.viewport_origin");
+            }
+            // Probed 2026-12-30 (bob 1.3.3): ortho=true auto-fits
+            // the scene bbox -- same visible bbox at distance 4
+            // and 8, for a 1m and a 2m box, and spread parts both
+            // fit. Bevy area/scale framing has no bob parameter.
+            frag_notes.push("bob ortho auto-fits scene bbox; area unmapped");
+        }
+        Projection::Custom(name) => {
+            return Err(CameraError::named(
+                "custom projection has no bob camera() equivalent",
+                name.as_str(),
+            ));
+        }
+    }
+    text.push_str(")\n");
+    if !cam.camera3d.is_default() {
+        frag_dropped.push("camera3d.depth_load_op/depth_texture_usages");
+    }
+    if cam.msaa_writeback != MsaaWriteback::Auto {
+        frag_dropped.push("msaa_writeback");
+    }
+    if cam.viewport.is_some() {
+        frag_dropped.push("viewport");
+    }
+    if cam.order != 0 {
+        frag_dropped.push("order");
+    }
+    if cam.invert_culling {
+        frag_dropped.push("invert_culling");
+    }
+    match cam.clear_color {
+        ClearColorConfig::Default => {}
+        // Clear colour belongs to world()/render() on the bob side;
+        // hb_light world fragment owns it, not camera().
+        ClearColorConfig::Custom(_) => frag_dropped.push("clear_color"),
+        ClearColorConfig::None => frag_dropped.push("clear_color.none"),
+    }
+    if cam.exposure.is_some() {
+        frag_dropped.push("exposure.ev100");
+    }
+    if cam.physical.is_some() {
+        // bob aperture=/focus= exist but their units are unverified
+        // against f-stops/metres; do not guess a mapping.
+        frag_dropped.push("physical_camera_parameters");
+    }
+    let mut frag = PipeFragment::new(text);
+    frag.dropped = frag_dropped;
+    frag.notes = frag_notes;
+    Ok(frag)
+}
+
+/// Emit a whole camera set: at most one active Write camera (bob
+/// camera() is singular), the rest accounted as comments.
+pub fn camera_set_fragment(cameras: &[Camera]) -> CameraResult<PipeFragment> {
+    validate_camera_set(cameras)?;
+    let mut text = String::new();
+    let mut dropped: Vec<&'static str> = Vec::new();
+    let mut notes: Vec<&'static str> = Vec::new();
+    let mut i = 0;
+    while i < cameras.len() {
+        let frag = camera_fragment(&cameras[i])?;
+        text.push_str(frag.text.as_str());
+        let mut d = 0;
+        while d < frag.dropped.len() {
+            dropped.push(frag.dropped[d]);
+            d += 1;
+        }
+        let mut n = 0;
+        while n < frag.notes.len() {
+            notes.push(frag.notes[n]);
+            n += 1;
+        }
+        i += 1;
+    }
+    let mut out = PipeFragment::new(text);
+    out.dropped = dropped;
+    out.notes = notes;
+    Ok(out)
+}
+
+fn contains(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i + n.len() <= h.len() {
+        let mut j = 0;
+        let mut same = true;
+        while j < n.len() {
+            if h[i + j] != n[j] {
+                same = false;
+            }
+            j += 1;
+        }
+        if same {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub fn selftest() -> CameraResult<usize> {
+    let mut passed = 0usize;
+    if fmt_num(0.5)?.as_str() != "0.5" || fmt_num(-0.0)?.as_str() != "0"
+        || fmt_num(45.0)?.as_str() != "45"
+    {
+        return Err(CameraError::new("selftest: fmt_num wrong"));
+    }
+    passed += 1;
+    let cam = Camera::new("hero", (0.6, -2.2, 1.5), (0.0, 0.0, 0.9));
+    let frag = camera_fragment(&cam)?;
+    if !contains(frag.text.as_str(), "camera((0.6, -2.2, 1.5), (0, 0, 0.9), fov=45)")
+        || !frag.dropped.is_empty()
+    {
+        return Err(CameraError::new("selftest: default camera fragment wrong"));
+    }
+    passed += 1;
+    // Non-default near is reported dropped, never silently lost.
+    let mut near_cam = Camera::new("near_cam", (0.0, -3.0, 1.5), (0.0, 0.0, 0.9));
+    near_cam.projection = Projection::Perspective(
+        crate::projection::PerspectiveProjection {
+            fov: crate::projection::PI / 4.0,
+            aspect_ratio: 1.0,
+            near: 0.5,
+            far: 1000.0,
+        },
+    );
+    let frag2 = camera_fragment(&near_cam)?;
+    if frag2.dropped.len() != 1 || frag2.dropped[0] != "perspective.near" {
+        return Err(CameraError::new("selftest: dropped near not reported"));
+    }
+    passed += 1;
+    // Orthographic emits ortho=true and reports its area surface.
+    let mut ortho_cam = Camera::new("front", (0.0, -5.0, 0.9), (0.0, 0.0, 0.9));
+    ortho_cam.projection = Projection::Orthographic(
+        crate::projection::OrthographicProjection::default_3d(),
+    );
+    let frag3 = camera_fragment(&ortho_cam)?;
+    if !contains(frag3.text.as_str(), "ortho=true") || frag3.dropped.is_empty()
+        || frag3.notes.is_empty()
+    {
+        return Err(CameraError::new("selftest: ortho fragment dishonest"));
+    }
+    passed += 1;
+    // Inactive camera is a comment, not a camera() call.
+    let mut idle = Camera::new("idle", (0.0, -3.0, 1.5), (0.0, 0.0, 0.9));
+    idle.is_active = false;
+    let frag4 = camera_fragment(&idle)?;
+    if contains(frag4.text.as_str(), "camera((")
+        || !contains(frag4.text.as_str(), "# omitted")
+    {
+        return Err(CameraError::new("selftest: inactive camera emitted"));
+    }
+    passed += 1;
+    // Non-default Camera3d / MsaaWriteback are reported dropped,
+    // never silently lost (bob camera() has neither surface).
+    let mut depth_cam = Camera::new("depth_cam", (0.0, -3.0, 1.5), (0.0, 0.0, 0.9));
+    depth_cam.camera3d.depth_load_op = crate::camera::Camera3dDepthLoadOp::Load;
+    depth_cam.msaa_writeback = MsaaWriteback::Off;
+    let frag5 = camera_fragment(&depth_cam)?;
+    if frag5.dropped.len() != 2 {
+        return Err(CameraError::new("selftest: camera3d/msaa dropped missing"));
+    }
+    passed += 1;
+    // Negative probes: custom projection and bad fov fail loudly.
+    let mut custom = Camera::new("fish", (0.0, -3.0, 1.5), (0.0, 0.0, 0.9));
+    custom.projection = Projection::Custom(str_of("fisheye"));
+    let mut bad = Camera::new("bad", (0.0, -3.0, 1.5), (0.0, 0.0, 0.9));
+    bad.projection = Projection::Perspective(
+        crate::projection::PerspectiveProjection {
+            fov: 0.0,
+            aspect_ratio: 1.0,
+            near: 0.1,
+            far: 1000.0,
+        },
+    );
+    if camera_fragment(&custom).is_ok() || camera_fragment(&bad).is_ok()
+        || fmt_num(f64::NAN).is_ok()
+    {
+        return Err(CameraError::new("selftest: unemittable camera accepted"));
+    }
+    passed += 1;
+    Ok(passed)
+}

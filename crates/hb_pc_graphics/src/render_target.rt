@@ -1,0 +1,260 @@
+// RenderTarget (render-target.js): attachment descriptor +
+// lifecycle state. Attachments are texture snapshots (id, size,
+// format, samples) so the device registry owns the textures; no
+// framebuffer object exists yet (backend.rt blocked registry).
+// Defaults transcribed: samples clamped to device max (WebGPU
+// style 1-or-max), depth=true/stencil=false unless a depth buffer
+// dictates them, autoResolve=true, depthResolveMode=MIN.
+
+use crate::constants::{DepthResolveMode, RenderTargetOrigin};
+use crate::error::{str_of, GraphicsError, GraphicsResult};
+use crate::pixel_format::{level_dimension, PixelFormat};
+use crate::texture::Texture;
+
+#[derive(Drop, Clone, Copy, Debug, PartialEq)]
+pub struct AttachmentInfo {
+    pub texture_id: u64,
+    pub width: usize,
+    pub height: usize,
+    pub format: PixelFormat,
+    pub samples: usize,
+}
+
+impl AttachmentInfo {
+    pub fn of(texture: &Texture) -> AttachmentInfo {
+        AttachmentInfo {
+            texture_id: texture.id,
+            width: texture.width,
+            height: texture.height,
+            format: texture.format,
+            samples: texture.samples,
+        }
+    }
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct RenderTargetOptions {
+    pub name: String,
+    pub color_buffers: Vec<AttachmentInfo>,
+    pub depth_buffer: Option<AttachmentInfo>,
+    pub samples: usize,
+    // None = derive from depth buffer / defaults (upstream
+    // options.depth / options.stencil undefined).
+    pub depth: Option<bool>,
+    pub stencil: Option<bool>,
+    pub auto_resolve: bool,
+    pub depth_resolve_mode: DepthResolveMode,
+    pub origin: Option<RenderTargetOrigin>,
+    pub mip_level: usize,
+    pub layer: usize,
+}
+
+impl RenderTargetOptions {
+    pub fn new() -> RenderTargetOptions {
+        RenderTargetOptions {
+            name: String::new(),
+            color_buffers: Vec::new(),
+            depth_buffer: None,
+            samples: 1,
+            depth: None,
+            stencil: None,
+            auto_resolve: true,
+            depth_resolve_mode: DepthResolveMode::Min,
+            origin: None,
+            mip_level: 0,
+            layer: 0,
+        }
+    }
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct RenderTarget {
+    pub id: u64,
+    pub name: String,
+    pub color_buffers: Vec<AttachmentInfo>,
+    pub depth_buffer: Option<AttachmentInfo>,
+    pub samples: usize,
+    pub depth: bool,
+    pub stencil: bool,
+    pub auto_resolve: bool,
+    pub depth_resolve_mode: DepthResolveMode,
+    pub origin: RenderTargetOrigin,
+    pub mip_level: usize,
+    pub layer: usize,
+    pub width: usize,
+    pub height: usize,
+    pub initialized: bool,
+    pub destroyed: bool,
+    pub context_lost: bool,
+}
+
+impl RenderTarget {
+    // is_webgpu selects origin/flipY defaults upstream: WebGPU
+    // origin bottom, WebGL origin top, explicit origin wins.
+    pub fn new(
+        id: u64,
+        options: &RenderTargetOptions,
+        max_samples: usize,
+        is_webgpu: bool,
+    ) -> GraphicsResult<RenderTarget> {
+        if options.color_buffers.is_empty() && options.depth_buffer.is_none() {
+            return Err(GraphicsError::new(
+                "RenderTarget needs a color or depth buffer",
+            ));
+        }
+        // All attachments must agree on size (upstream FBO rule).
+        let mut width = 0usize;
+        let mut height = 0usize;
+        let mut i = 0;
+        while i < options.color_buffers.len() {
+            let buffer = options.color_buffers[i];
+            if buffer.format.is_depth() {
+                return Err(GraphicsError::named(
+                    "depth format used as color buffer",
+                    buffer.format.name(),
+                ));
+            }
+            if i == 0 {
+                width = buffer.width;
+                height = buffer.height;
+            } else if buffer.width != width || buffer.height != height {
+                return Err(GraphicsError::new(
+                    "RenderTarget color buffers must share dimensions",
+                ));
+            }
+            i += 1;
+        }
+        match options.depth_buffer {
+            Some(buffer) => {
+                if !buffer.format.is_depth() {
+                    return Err(GraphicsError::named(
+                        "depth buffer format is not a depth format",
+                        buffer.format.name(),
+                    ));
+                }
+                if width == 0 {
+                    width = buffer.width;
+                    height = buffer.height;
+                } else if buffer.width != width || buffer.height != height {
+                    return Err(GraphicsError::new(
+                        "RenderTarget depth buffer dimensions must match color",
+                    ));
+                }
+            }
+            None => {}
+        }
+        if width == 0 || height == 0 {
+            return Err(GraphicsError::new(
+                "RenderTarget dimensions must be > 0",
+            ));
+        }
+        // Samples: explicit MSAA attachment wins; otherwise clamp
+        // requested samples to the device maximum (1-or-max).
+        let mut samples = 1usize;
+        if !options.color_buffers.is_empty()
+            && options.color_buffers[0].samples > 1
+        {
+            samples = options.color_buffers[0].samples;
+        } else if options.samples > 1 {
+            samples = if max_samples > 1 { max_samples } else { 1 };
+        }
+        // depth/stencil derivation from the depth buffer format.
+        let mut depth = true;
+        let mut stencil = false;
+        match options.depth_buffer {
+            Some(buffer) => {
+                depth = true;
+                stencil = buffer.format.has_stencil();
+            }
+            None => {
+                depth = match options.depth {
+                    Some(v) => v,
+                    None => true,
+                };
+                stencil = match options.stencil {
+                    Some(v) => v,
+                    None => false,
+                };
+            }
+        }
+        if stencil && !depth {
+            return Err(GraphicsError::new(
+                "RenderTarget stencil requires depth",
+            ));
+        }
+        let origin = match options.origin {
+            Some(o) => o,
+            None => {
+                if is_webgpu {
+                    RenderTargetOrigin::Bottom
+                } else {
+                    RenderTargetOrigin::Top
+                }
+            }
+        };
+        let name = if options.name.is_empty() {
+            str_of("Untitled")
+        } else {
+            options.name.clone()
+        };
+        Ok(RenderTarget {
+            id: id,
+            name: name,
+            color_buffers: options.color_buffers.clone(),
+            depth_buffer: options.depth_buffer,
+            samples: samples,
+            depth: depth,
+            stencil: stencil,
+            auto_resolve: options.auto_resolve,
+            depth_resolve_mode: options.depth_resolve_mode,
+            origin: origin,
+            mip_level: options.mip_level,
+            layer: options.layer,
+            width: level_dimension(width, options.mip_level),
+            height: level_dimension(height, options.mip_level),
+            initialized: false,
+            destroyed: false,
+            context_lost: false,
+        })
+    }
+
+    // initRenderTarget upstream: first use initializes; repeat
+    // init is a no-op. Real FBO creation stays blocked, so
+    // `initialized` means descriptor-validated, not GPU-ready.
+    pub fn init(&mut self) -> GraphicsResult<bool> {
+        if self.destroyed {
+            return Err(GraphicsError::new(
+                "RenderTarget used after destroy",
+            ));
+        }
+        if self.initialized {
+            return Ok(false);
+        }
+        self.initialized = true;
+        Ok(true)
+    }
+
+    pub fn flip_y(&self, is_webgpu: bool) -> bool {
+        match self.origin {
+            RenderTargetOrigin::Top => !is_webgpu,
+            RenderTargetOrigin::Bottom => is_webgpu,
+            RenderTargetOrigin::Native => false,
+        }
+    }
+
+    pub fn lose_context(&mut self) {
+        self.context_lost = true;
+        self.initialized = false;
+    }
+
+    pub fn restore_context(&mut self) {
+        self.context_lost = false;
+    }
+
+    pub fn destroy(&mut self) {
+        self.destroyed = true;
+        self.initialized = false;
+        self.color_buffers.clear();
+        self.depth_buffer = None;
+    }
+}

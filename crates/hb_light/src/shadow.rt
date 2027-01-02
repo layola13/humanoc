@@ -1,0 +1,322 @@
+// Shadow configuration surface: semantics copied from bevy_light
+// (MIT/Apache-2.0, attribution in docs/tracks/line10-camera-light.md):
+// per-light shadow fields (directional_light.rs / point_light.rs /
+// spot_light.rs), DirectionalLightShadowMap / PointLightShadowMap,
+// CascadeShadowConfig + CascadeShadowConfigBuilder (cascade.rs).
+// bob ray-traces shadows; there is no shadow-map parameter in
+// light(), so this whole surface is validated + carried and then
+// reported as dropped by bob_pipe when non-default. It is NOT
+// approximated into size=/radius= (those mean emitter size in bob).
+// Deviation: bevy auto-corrects non-power-of-two shadow map sizes
+// with a warning; AGENTS.md forbids silent correction, so we fail.
+
+use crate::error::{check_finite, check_positive, check_unit, LightError, LightResult};
+
+/// bevy ShadowFilteringMethod (lib.rs): PCF mode for shadow-map
+/// edges, Gaussian is the bevy default. Bob ray-traces shadows, so
+/// this is carried + reported dropped at emission when non-default;
+/// it is never approximated into a bob light() parameter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ShadowFilteringMethod {
+    Hardware2x2,
+    Gaussian,
+    Temporal,
+}
+
+impl ShadowFilteringMethod {
+    pub fn name(&self) -> &'static str {
+        match self {
+            ShadowFilteringMethod::Hardware2x2 => "hardware_2x2",
+            ShadowFilteringMethod::Gaussian => "gaussian",
+            ShadowFilteringMethod::Temporal => "temporal",
+        }
+    }
+
+    pub fn from_name(name: &str) -> LightResult<ShadowFilteringMethod> {
+        match name {
+            "hardware_2x2" => Ok(ShadowFilteringMethod::Hardware2x2),
+            "gaussian" => Ok(ShadowFilteringMethod::Gaussian),
+            "temporal" => Ok(ShadowFilteringMethod::Temporal),
+            _ => Err(LightError::named("unknown shadow filtering method", name)),
+        }
+    }
+}
+
+/// bevy shadow marker components. Bob has no per-part shadow
+/// toggle in the .pipe surface (shadows are physical), so these
+/// are ECS-side declarations their owner reports dropped at the
+/// bob boundary; they must not silently vanish.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NotShadowCaster;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NotShadowReceiver;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransmittedShadowReceiver;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowConfig {
+    pub shadow_maps_enabled: bool,
+    pub contact_shadows_enabled: bool,
+    pub soft_shadows_enabled: bool,
+    pub shadow_depth_bias: f64,
+    pub shadow_normal_bias: f64,
+    /// Point/spot only in bevy; None for directional.
+    pub shadow_map_near_z: Option<f64>,
+    /// Directional PCSS soft shadow size (bevy experimental_pbr_pcss).
+    pub soft_shadow_size: Option<f64>,
+}
+
+impl ShadowConfig {
+    /// bevy DirectionalLight defaults: depth bias 0.02, normal 1.8.
+    pub fn directional_default() -> ShadowConfig {
+        ShadowConfig {
+            shadow_maps_enabled: false,
+            contact_shadows_enabled: false,
+            soft_shadows_enabled: false,
+            shadow_depth_bias: 0.02,
+            shadow_normal_bias: 1.8,
+            shadow_map_near_z: None,
+            soft_shadow_size: None,
+        }
+    }
+
+    /// bevy PointLight/SpotLight defaults: depth 0.08, normal 0.6,
+    /// shadow_map_near_z 0.1.
+    pub fn point_default() -> ShadowConfig {
+        ShadowConfig {
+            shadow_maps_enabled: false,
+            contact_shadows_enabled: false,
+            soft_shadows_enabled: false,
+            shadow_depth_bias: 0.08,
+            shadow_normal_bias: 0.6,
+            shadow_map_near_z: Some(0.1),
+            soft_shadow_size: None,
+        }
+    }
+
+    pub fn validate(&self) -> LightResult<()> {
+        check_finite("shadow_depth_bias", self.shadow_depth_bias)?;
+        check_finite("shadow_normal_bias", self.shadow_normal_bias)?;
+        if self.shadow_depth_bias < 0.0 || self.shadow_normal_bias < 0.0 {
+            return Err(LightError::new("shadow bias must be non-negative"));
+        }
+        if let Some(z) = self.shadow_map_near_z {
+            check_positive("shadow_map_near_z", z)?;
+        }
+        if let Some(s) = self.soft_shadow_size {
+            check_positive("soft_shadow_size", s)?;
+        }
+        Ok(())
+    }
+
+    /// True when nothing differs from the given bevy default, i.e.
+    /// bob_pipe need not report the shadow surface as dropped.
+    pub fn is_default(&self, default: &ShadowConfig) -> bool {
+        self.shadow_maps_enabled == default.shadow_maps_enabled
+            && self.contact_shadows_enabled == default.contact_shadows_enabled
+            && self.soft_shadows_enabled == default.soft_shadows_enabled
+            && self.shadow_depth_bias == default.shadow_depth_bias
+            && self.shadow_normal_bias == default.shadow_normal_bias
+            && self.shadow_map_near_z == default.shadow_map_near_z
+            && self.soft_shadow_size == default.soft_shadow_size
+    }
+}
+
+/// bevy DirectionalLightShadowMap (default 2048) /
+/// PointLightShadowMap (default 1024): one type, named constructors.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowMapSize {
+    pub size: u32,
+}
+
+impl ShadowMapSize {
+    pub fn directional_default() -> ShadowMapSize {
+        ShadowMapSize { size: 2048 }
+    }
+
+    pub fn point_default() -> ShadowMapSize {
+        ShadowMapSize { size: 1024 }
+    }
+
+    pub fn validate(&self) -> LightResult<()> {
+        if self.size == 0 || (self.size & (self.size - 1)) != 0 {
+            return Err(LightError::new(
+                "shadow map size must be a power of two (bevy auto-corrects; we fail)",
+            ));
+        }
+        if self.size > 16384 {
+            return Err(LightError::new("shadow map size above 16384"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct CascadeShadowConfig {
+    /// Far boundary distance of each cascade, strictly increasing.
+    pub bounds: Vec<f64>,
+    pub overlap_proportion: f64,
+    pub minimum_distance: f64,
+}
+
+impl CascadeShadowConfig {
+    pub fn validate(&self) -> LightResult<()> {
+        if self.bounds.is_empty() {
+            return Err(LightError::new("cascade bounds empty"));
+        }
+        check_unit("cascade overlap_proportion", self.overlap_proportion)?;
+        check_positive("cascade minimum_distance", self.minimum_distance)?;
+        let mut i = 0;
+        while i < self.bounds.len() {
+            check_positive("cascade bound", self.bounds[i])?;
+            if i > 0 && self.bounds[i] <= self.bounds[i - 1] {
+                return Err(LightError::new("cascade bounds not strictly increasing"));
+            }
+            i += 1;
+        }
+        if self.bounds[0] <= self.minimum_distance {
+            return Err(LightError::new(
+                "first cascade bound must exceed minimum_distance",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// bevy CascadeShadowConfigBuilder; defaults copied from cascade.rs
+/// (4 cascades non-WebGL, min 0.1, max 150, first bound 10,
+/// overlap 0.2).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CascadeShadowConfigBuilder {
+    pub num_cascades: usize,
+    pub minimum_distance: f64,
+    pub maximum_distance: f64,
+    pub first_cascade_far_bound: f64,
+    pub overlap_proportion: f64,
+}
+
+impl CascadeShadowConfigBuilder {
+    pub fn default_builder() -> CascadeShadowConfigBuilder {
+        CascadeShadowConfigBuilder {
+            num_cascades: 4,
+            minimum_distance: 0.1,
+            maximum_distance: 150.0,
+            first_cascade_far_bound: 10.0,
+            overlap_proportion: 0.2,
+        }
+    }
+
+    pub fn validate(&self) -> LightResult<()> {
+        if self.num_cascades == 0 || self.num_cascades > 8 {
+            return Err(LightError::new("num_cascades out of [1, 8]"));
+        }
+        check_positive("cascade minimum_distance", self.minimum_distance)?;
+        check_positive("cascade maximum_distance", self.maximum_distance)?;
+        check_positive("cascade first_cascade_far_bound", self.first_cascade_far_bound)?;
+        check_unit("cascade overlap_proportion", self.overlap_proportion)?;
+        if self.maximum_distance <= self.minimum_distance {
+            return Err(LightError::new(
+                "cascade maximum_distance must exceed minimum_distance",
+            ));
+        }
+        if self.num_cascades > 1
+            && (self.first_cascade_far_bound <= self.minimum_distance
+                || self.first_cascade_far_bound >= self.maximum_distance)
+        {
+            return Err(LightError::new(
+                "first_cascade_far_bound outside (minimum, maximum)",
+            ));
+        }
+        Ok(())
+    }
+
+    /// bevy calculate_cascade_bounds: geometric spacing from
+    /// first_cascade_far_bound to maximum_distance.
+    pub fn build(&self) -> LightResult<CascadeShadowConfig> {
+        self.validate()?;
+        let mut bounds: Vec<f64> = Vec::new();
+        if self.num_cascades == 1 {
+            bounds.push(self.maximum_distance);
+        } else {
+            let base = (self.maximum_distance / self.first_cascade_far_bound)
+                .powf(1.0 / (self.num_cascades - 1) as f64);
+            let mut i = 0;
+            while i < self.num_cascades {
+                bounds.push(self.first_cascade_far_bound * base.powf(i as f64));
+                i += 1;
+            }
+        }
+        let config = CascadeShadowConfig {
+            bounds,
+            overlap_proportion: self.overlap_proportion,
+            minimum_distance: self.minimum_distance,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+}
+
+pub fn selftest() -> LightResult<usize> {
+    let mut passed = 0usize;
+    let config = CascadeShadowConfigBuilder::default_builder().build()?;
+    if config.bounds.len() != 4
+        || (config.bounds[0] - 10.0).abs() > 1e-9
+        || (config.bounds[3] - 150.0).abs() > 1e-6
+    {
+        return Err(LightError::new("selftest: cascade bounds wrong"));
+    }
+    passed += 1;
+    // Geometric spacing: ratios between consecutive bounds are equal.
+    let r1 = config.bounds[1] / config.bounds[0];
+    let r2 = config.bounds[2] / config.bounds[1];
+    if (r1 - r2).abs() > 1e-9 {
+        return Err(LightError::new("selftest: cascade spacing not geometric"));
+    }
+    passed += 1;
+    let mut single = CascadeShadowConfigBuilder::default_builder();
+    single.num_cascades = 1;
+    let single_config = single.build()?;
+    if single_config.bounds.len() != 1 || single_config.bounds[0] != 150.0 {
+        return Err(LightError::new("selftest: single cascade wrong"));
+    }
+    passed += 1;
+    ShadowMapSize::directional_default().validate()?;
+    ShadowMapSize::point_default().validate()?;
+    passed += 1;
+    // Negative probes: non-power-of-two fails (no bevy-style fix-up),
+    // bad builder geometry fails, negative bias fails.
+    let bad_size = ShadowMapSize { size: 1000 };
+    let mut bad_builder = CascadeShadowConfigBuilder::default_builder();
+    bad_builder.first_cascade_far_bound = 200.0;
+    let mut zero_cascades = CascadeShadowConfigBuilder::default_builder();
+    zero_cascades.num_cascades = 0;
+    let mut bad_shadow = ShadowConfig::point_default();
+    bad_shadow.shadow_depth_bias = -0.1;
+    let mut bad_overlap = CascadeShadowConfigBuilder::default_builder();
+    bad_overlap.overlap_proportion = 1.5;
+    if bad_size.validate().is_ok() || bad_builder.build().is_ok()
+        || zero_cascades.build().is_ok() || bad_shadow.validate().is_ok()
+        || bad_overlap.build().is_ok()
+    {
+        return Err(LightError::new("selftest: bad shadow config accepted"));
+    }
+    passed += 1;
+    if !ShadowConfig::directional_default()
+        .is_default(&ShadowConfig::directional_default())
+    {
+        return Err(LightError::new("selftest: shadow is_default wrong"));
+    }
+    passed += 1;
+    // ShadowFilteringMethod round-trip + unknown name refused.
+    if ShadowFilteringMethod::from_name("gaussian")?
+        != ShadowFilteringMethod::Gaussian
+        || ShadowFilteringMethod::Temporal.name() != "temporal"
+        || ShadowFilteringMethod::from_name("pcss").is_ok()
+    {
+        return Err(LightError::new("selftest: shadow filtering wrong"));
+    }
+    passed += 1;
+    Ok(passed)
+}

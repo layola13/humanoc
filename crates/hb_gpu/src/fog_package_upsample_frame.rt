@@ -1,0 +1,656 @@
+// hb_gpu::fog_package_upsample_frame — package bilateral
+// upsample + TAA stage orchestration (line6,
+// 2026-12-31; docs/FOG_CHANNEL.md section 19): after the
+// half-resolution package verification cases
+// (fog_package_frame), package geometry is drawn again
+// at full view size (linear HDR L_surf + depth_full),
+// the half-resolution march (depth_half truncation,
+// package shadow atlas binding2, IGN jitter rotating)
+// writes RGBA16F (L_ins, T) bound direct as the
+// bilateral composite's fog_half, and the registered
+// six-binding composite (fog_upsample_spirv) upsamples
+// depth-aware with EMA history ping-pong (RGBA16F
+// colour + history) to full-res linear HDR colour.
+// Captured frames then present through the HDR
+// composite-present fragment (hdr_present: exposure
+// exactly once -> ACES -> sRGB) fed the bilateral
+// colour as scene and a GPU-cleared constant fog
+// (0,0,0,T=1), so L = colour*1 + 0 presents unchanged
+// in form; output is 854x480 at the acceptance size.
+// Two 16-frame cases: scene lights-on (seed alpha = 1,
+// then alpha = 0.2) and a lights-off seed -> lights-on
+// transition (lag/recovery history proof). Criteria
+// are pure in fog_package_upsample.rt. No CPU
+// fog/scene/depth/history texels are uploaded (history
+// and constant fog GPU-cleared). The bilateral SPIR-V
+// declares Rgba8 sampled images; scene_full/history/
+// fog_half views are RGBA16F (SwiftShader decodes, the
+// section 18 fog_half precedent; true-GPU format
+// consistency registered residual). bob remains the
+// sole acceptance truth; this frame enters no
+// preview/ledger/verify.
+
+use crate::fog_depth::{
+    create_fog_image, create_framebuffer, create_pass_pipeline,
+    create_pipeline_layout, submit_pass, FogImage, PassDescriptor,
+    PassSubmit,
+};
+use crate::fog_package::PackageFog;
+use crate::fog_package_chain::{
+    copy_image_readback, create_geometry_pipeline, submit_geometry,
+    Chain,
+};
+use crate::fog_package_upsample::{
+    composite_uniform, march_uniform_jittered,
+    verify_package_upsample, PackageUpsampleReport, PKG_TAA_FRAMES,
+};
+use crate::fog_pipeline::{
+    create_composite_descriptor, rewrite_uniform,
+    submit_image_barriers,
+};
+use crate::fog_upsample_pipeline::{
+    clear_upsample_history, clear_upsample_image,
+    create_upsample_descriptor, create_upsample_render_pass_format,
+    rewrite_upsample_images, UpsampleViews,
+};
+use crate::fog_upsample_spirv::FOG_UPSAMPLE_FRAGMENT_SPIRV;
+use crate::geometry::{
+    upload_host_buffer, GeometryOutcome, HostBuffer, DEPTH_FORMAT,
+};
+use crate::hdr_present::exposure_factor;
+use crate::pipeline::err_at;
+use crate::probe::ProbeOutcome;
+use crate::resources::create_shader_module;
+use crate::scene_consume::ConsumedScene;
+use crate::sys::*;
+
+fn map_geometry<T>(
+    r: Result<T, GeometryOutcome>,
+) -> Result<T, ProbeOutcome> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(GeometryOutcome::Blocked(reason)) => {
+            Err(ProbeOutcome::Blocked(reason))
+        }
+        Err(GeometryOutcome::Err(reason)) => {
+            Err(ProbeOutcome::Err(reason))
+        }
+        Err(GeometryOutcome::Ok(_)) => Err(ProbeOutcome::Err(
+            String::from("package fog upsample: geometry outcome misuse"),
+        )),
+    }
+}
+
+fn zero_image() -> FogImage {
+    FogImage { image: 0, memory: 0, view: 0 }
+}
+
+/// Stage-owned handles; zero = not created yet, destroy
+/// runs on every path. Chain-owned handles (sampler,
+/// march pass, geometry modules/layout/descriptor,
+/// composite-present module/layout/render pass, fog_buf,
+/// depth_half) are borrowed, never destroyed here.
+#[derive(Drop)]
+struct Stage {
+    scene_full: FogImage,
+    depth_full: FogImage,
+    d32_full: FogImage,
+    color_hdr: FogImage,
+    hist: [FogImage; 2],
+    hist_src: usize,
+    fog_const: FogImage,
+    present_out: FogImage,
+    readback_buffer: VkHandle,
+    readback_memory: VkHandle,
+    comp_uniform: HostBuffer,
+    comp_desc: PassDescriptor,
+    comp_layout: VkHandle,
+    comp_module: VkHandle,
+    comp_rp: VkHandle,
+    comp_fb: [VkHandle; 2],
+    comp_pipeline: VkHandle,
+    present_desc: PassDescriptor,
+    present_fb: VkHandle,
+    present_pipeline: VkHandle,
+    geo_fb_full: VkHandle,
+    geo_pipeline_full: VkHandle,
+}
+
+impl Stage {
+    fn new() -> Stage {
+        Stage {
+            scene_full: zero_image(),
+            depth_full: zero_image(),
+            d32_full: zero_image(),
+            color_hdr: zero_image(),
+            hist: [zero_image(), zero_image()],
+            hist_src: 0,
+            fog_const: zero_image(),
+            present_out: zero_image(),
+            readback_buffer: 0,
+            readback_memory: 0,
+            comp_uniform: HostBuffer {
+                buffer: 0,
+                memory: 0,
+                size: 0,
+                memory_flags: 0,
+            },
+            comp_desc: PassDescriptor { layout: 0, pool: 0, set: 0 },
+            comp_layout: 0,
+            comp_module: 0,
+            comp_rp: 0,
+            comp_fb: [0, 0],
+            comp_pipeline: 0,
+            present_desc: PassDescriptor { layout: 0, pool: 0, set: 0 },
+            present_fb: 0,
+            present_pipeline: 0,
+            geo_fb_full: 0,
+            geo_pipeline_full: 0,
+        }
+    }
+
+    unsafe fn destroy(&self, device: VkHandle) {
+        let pipelines = [
+            self.comp_pipeline,
+            self.present_pipeline,
+            self.geo_pipeline_full,
+        ];
+        let framebuffers = [
+            self.comp_fb[0],
+            self.comp_fb[1],
+            self.present_fb,
+            self.geo_fb_full,
+        ];
+        let mut i = 0;
+        while i < pipelines.len() {
+            if pipelines[i] != 0 {
+                vkDestroyPipeline(device, pipelines[i], std::ptr::null());
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < framebuffers.len() {
+            if framebuffers[i] != 0 {
+                vkDestroyFramebuffer(
+                    device, framebuffers[i], std::ptr::null());
+            }
+            i += 1;
+        }
+        if self.comp_rp != 0 {
+            vkDestroyRenderPass(device, self.comp_rp, std::ptr::null());
+        }
+        if self.comp_layout != 0 {
+            vkDestroyPipelineLayout(
+                device, self.comp_layout, std::ptr::null());
+        }
+        if self.comp_module != 0 {
+            vkDestroyShaderModule(
+                device, self.comp_module, std::ptr::null());
+        }
+        self.comp_desc.destroy(device);
+        self.present_desc.destroy(device);
+        if self.comp_uniform.buffer != 0 {
+            self.comp_uniform.destroy(device);
+        }
+        if self.readback_buffer != 0 {
+            vkDestroyBuffer(device, self.readback_buffer, std::ptr::null());
+        }
+        if self.readback_memory != 0 {
+            vkFreeMemory(device, self.readback_memory, std::ptr::null());
+        }
+        self.present_out.destroy(device);
+        self.fog_const.destroy(device);
+        self.hist[0].destroy(device);
+        self.hist[1].destroy(device);
+        self.color_hdr.destroy(device);
+        self.d32_full.destroy(device);
+        self.depth_full.destroy(device);
+        self.scene_full.destroy(device);
+    }
+}
+
+pub struct PackageUpsampleOutcome {
+    pub pixels: Vec<u8>,
+    pub report: PackageUpsampleReport,
+}
+
+/// Run the upsample+TAA stage on the already-verified
+/// half-resolution chain; returns the presented
+/// full-res scene frame (frame 15, lights-on case).
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn run_package_upsample_stage(
+    device: VkHandle,
+    queue: VkHandle,
+    family: u32,
+    type_flags: &[u32],
+    chain: &Chain,
+    march_uniform: &HostBuffer,
+    vertex_buf: &HostBuffer,
+    index_buf: &HostBuffer,
+    consumed: &ConsumedScene,
+    fog: &PackageFog,
+    half_scene: &[u8],
+    cull_mode: u32,
+) -> Result<PackageUpsampleOutcome, ProbeOutcome> {
+    let mut stage = Stage::new();
+    let outcome = run_inner(
+        device, queue, family, type_flags, chain, &mut stage,
+        march_uniform, vertex_buf, index_buf, consumed, fog,
+        half_scene, cull_mode,
+    );
+    stage.destroy(device);
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_inner(
+    device: VkHandle,
+    queue: VkHandle,
+    family: u32,
+    type_flags: &[u32],
+    chain: &Chain,
+    stage: &mut Stage,
+    march_uniform: &HostBuffer,
+    vertex_buf: &HostBuffer,
+    index_buf: &HostBuffer,
+    consumed: &ConsumedScene,
+    fog: &PackageFog,
+    half_scene: &[u8],
+    cull_mode: u32,
+) -> Result<PackageUpsampleOutcome, ProbeOutcome> {
+    let (w, h) = (fog.plan_low.full_width, fog.plan_low.full_height);
+    let (fw, fh) = (fog.plan_low.fog_width, fog.plan_low.fog_height);
+    let attach_sampled =
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT | VK_IMAGE_USAGE_SAMPLED;
+    let hdr = VK_FORMAT_R16G16B16A16_SFLOAT;
+    stage.scene_full = create_fog_image(
+        device, type_flags, hdr,
+        attach_sampled, VK_IMAGE_ASPECT_COLOR, w, h,
+        "package fog upsample scene full HDR",
+    )?;
+    stage.depth_full = create_fog_image(
+        device, type_flags, VK_FORMAT_R32_SFLOAT,
+        attach_sampled, VK_IMAGE_ASPECT_COLOR, w, h,
+        "package fog upsample depth full",
+    )?;
+    stage.d32_full = create_fog_image(
+        device, type_flags, DEPTH_FORMAT,
+        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT,
+        VK_IMAGE_ASPECT_DEPTH, w, h,
+        "package fog upsample D32 full",
+    )?;
+    stage.color_hdr = create_fog_image(
+        device, type_flags, hdr,
+        attach_sampled, VK_IMAGE_ASPECT_COLOR, w, h,
+        "package fog upsample linear colour HDR",
+    )?;
+    let mut hi = 0usize;
+    while hi < 2 {
+        stage.hist[hi] = create_fog_image(
+            device, type_flags, hdr,
+            attach_sampled | VK_IMAGE_USAGE_TRANSFER_DST,
+            VK_IMAGE_ASPECT_COLOR, w, h,
+            "package fog upsample history ping-pong HDR",
+        )?;
+        hi += 1;
+    }
+    stage.fog_const = create_fog_image(
+        device, type_flags, hdr,
+        VK_IMAGE_USAGE_SAMPLED | VK_IMAGE_USAGE_TRANSFER_DST,
+        VK_IMAGE_ASPECT_COLOR, w, h,
+        "package fog upsample constant fog T=1",
+    )?;
+    stage.present_out = create_fog_image(
+        device, type_flags, VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT | VK_IMAGE_USAGE_TRANSFER_SRC,
+        VK_IMAGE_ASPECT_COLOR, w, h,
+        "package fog upsample presented out",
+    )?;
+    let readback_len = (w as usize) * (h as usize) * 4;
+    let readback = map_geometry(upload_host_buffer(
+        device, type_flags, VK_BUFFER_USAGE_TRANSFER_DST,
+        &vec![0u8; readback_len],
+        "package fog upsample readback buffer",
+    ))?;
+    stage.readback_buffer = readback.buffer;
+    stage.readback_memory = readback.memory;
+    let scene_plan = if fog.scene_is_high {
+        &fog.plan_high
+    } else {
+        &fog.plan_low
+    };
+    let comp_seed = composite_uniform(scene_plan, 0)
+        .map_err(ProbeOutcome::Err)?;
+    stage.comp_uniform = map_geometry(upload_host_buffer(
+        device, type_flags, VK_BUFFER_USAGE_UNIFORM_BUFFER,
+        &comp_seed, "package fog upsample composite uniform",
+    ))?;
+    // Geometry at full size: same package draws/modules
+    // and HDR geometry render pass, full-size pipeline +
+    // framebuffer.
+    stage.geo_fb_full = create_framebuffer(
+        device, chain.geo_rp,
+        &[stage.scene_full.view, stage.depth_full.view,
+          stage.d32_full.view],
+        w, h,
+    )?;
+    stage.geo_pipeline_full = create_geometry_pipeline(
+        device, chain.geo_vertex_module, chain.geo_fragment_module,
+        chain.geo_layout, chain.geo_rp, w, h, cull_mode,
+    )?;
+    submit_geometry(
+        device, queue, family, chain, stage.geo_fb_full,
+        stage.geo_pipeline_full, vertex_buf, index_buf, consumed,
+        fog, w, h,
+    )?;
+    submit_image_barriers(
+        device, queue, family,
+        &[stage.scene_full.image, stage.depth_full.image],
+    )?;
+    // Bilateral composite: march buffer direct as
+    // fog_half, depth_half is the chain linear depth.
+    let views = UpsampleViews {
+        scene: stage.scene_full.view,
+        fog_half: chain.fog_buf.view,
+        depth_full: stage.depth_full.view,
+        depth_half: chain.linear_depth.view,
+        history: stage.hist[0].view,
+    };
+    stage.comp_desc = create_upsample_descriptor(
+        device, &stage.comp_uniform, chain.sampler, &views)?;
+    stage.comp_layout =
+        create_pipeline_layout(device, stage.comp_desc.layout)?;
+    stage.comp_module = create_shader_module(
+        device, FOG_UPSAMPLE_FRAGMENT_SPIRV,
+        "vkCreateShaderModule(package fog upsample composite)",
+    )?;
+    stage.comp_rp =
+        create_upsample_render_pass_format(device, hdr)?;
+    hi = 0;
+    while hi < 2 {
+        stage.comp_fb[hi] = create_framebuffer(
+            device, stage.comp_rp,
+            &[stage.color_hdr.view, stage.hist[hi].view], w, h,
+        )?;
+        hi += 1;
+    }
+    stage.comp_pipeline = create_pass_pipeline(
+        device, chain.fullscreen_module, stage.comp_module,
+        stage.comp_layout, stage.comp_rp, w, h, 2, false, false,
+    )?;
+    // Present: HDR composite-present over the bilateral
+    // colour with constant fog (header).
+    stage.present_desc = create_composite_descriptor(
+        device, chain.sampler, stage.color_hdr.view,
+        stage.fog_const.view)?;
+    stage.present_fb = create_framebuffer(
+        device, chain.comp_rp, &[stage.present_out.view], w, h)?;
+    stage.present_pipeline = create_pass_pipeline(
+        device, chain.fullscreen_module, chain.composite_module,
+        chain.comp_layout, chain.comp_rp, w, h, 1, false, false,
+    )?;
+    clear_upsample_history(device, queue, family, &stage.hist[0])?;
+    clear_upsample_history(device, queue, family, &stage.hist[1])?;
+    clear_upsample_image(
+        device, queue, family, &stage.fog_const,
+        [0.0, 0.0, 0.0, 1.0])?;
+    // Scene case: lights on all 16 frames, capture
+    // seed / frame14 / final. Transition: lights-off
+    // seed, lights-on EMA, capture seed / lag / recovered.
+    let scene = run_case(
+        device, queue, family, chain, stage, march_uniform,
+        fog, true, &[0, PKG_TAA_FRAMES - 2, PKG_TAA_FRAMES - 1],
+        fw, fh, w, h,
+    )?;
+    let transition = run_case(
+        device, queue, family, chain, stage, march_uniform,
+        fog, false, &[0, 1, PKG_TAA_FRAMES - 1],
+        fw, fh, w, h,
+    )?;
+    let report = verify_package_upsample(
+        half_scene, &scene[0], &scene[1], &scene[2],
+        &transition[0], &transition[1], &transition[2],
+        w, h, fw, fh,
+    )
+    .map_err(ProbeOutcome::Err)?;
+    Ok(PackageUpsampleOutcome {
+        pixels: scene[2].clone(),
+        report,
+    })
+}
+
+/// One 16-frame case. `seed_lights_on` false is the
+/// transition form (off seed, on EMA frames). Returns
+/// presented readback pixels for `capture_at` frames.
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_case(
+    device: VkHandle,
+    queue: VkHandle,
+    family: u32,
+    chain: &Chain,
+    stage: &mut Stage,
+    march_uniform: &HostBuffer,
+    fog: &PackageFog,
+    seed_lights_on: bool,
+    capture_at: &[u32],
+    fw: u32,
+    fh: u32,
+    w: u32,
+    h: u32,
+) -> Result<Vec<Vec<u8>>, ProbeOutcome> {
+    let scene_plan = if fog.scene_is_high {
+        &fog.plan_high
+    } else {
+        &fog.plan_low
+    };
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut frame = 0u32;
+    while frame < PKG_TAA_FRAMES {
+        let lights_on = seed_lights_on || frame > 0;
+        let march_bytes = march_uniform_jittered(
+            fog, scene_plan, lights_on, frame)
+            .map_err(ProbeOutcome::Err)?;
+        rewrite_uniform(device, march_uniform, &march_bytes)?;
+        let march_submit = PassSubmit {
+            render_pass: chain.march_rp,
+            framebuffer: chain.march_fb,
+            pipeline: chain.march_pipeline,
+            layout: chain.march_layout,
+            set: chain.march_desc.set,
+            vertex_buffer: 0,
+            vertex_count: 3,
+            clear: [0.0, 0.0, 0.0, 1.0,
+                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            clear_count: 1,
+            copy_image: 0,
+        };
+        submit_pass(
+            device, queue, family, &march_submit, fw, fh,
+            stage.readback_buffer, stage.readback_memory,
+        )?;
+        submit_image_barriers(
+            device, queue, family, &[chain.fog_buf.image])?;
+        let comp_bytes = composite_uniform(scene_plan, frame)
+            .map_err(ProbeOutcome::Err)?;
+        rewrite_uniform(device, &stage.comp_uniform, &comp_bytes)?;
+        let src = stage.hist_src;
+        let dst = 1 - src;
+        rewrite_upsample_images(
+            device, &stage.comp_desc, chain.sampler,
+            chain.fog_buf.view, stage.hist[src].view,
+        );
+        let mut capture = false;
+        let mut i = 0;
+        while i < capture_at.len() {
+            if capture_at[i] == frame {
+                capture = true;
+            }
+            i += 1;
+        }
+        let comp_submit = PassSubmit {
+            render_pass: stage.comp_rp,
+            framebuffer: stage.comp_fb[dst],
+            pipeline: stage.comp_pipeline,
+            layout: stage.comp_layout,
+            set: stage.comp_desc.set,
+            vertex_buffer: 0,
+            vertex_count: 3,
+            clear: [0.0; 12],
+            clear_count: 2,
+            copy_image: 0,
+        };
+        submit_pass(
+            device, queue, family, &comp_submit, w, h,
+            stage.readback_buffer, stage.readback_memory,
+        )?;
+        stage.hist_src = dst;
+        if capture {
+            submit_image_barriers(
+                device, queue, family, &[stage.color_hdr.image])?;
+            out.push(submit_present(
+                device, queue, family, chain, stage,
+                exposure_factor(fog.exposure_stops), w, h)?);
+        }
+        frame += 1;
+    }
+    Ok(out)
+}
+
+/// Composite-present submission (push-constant exposure
+/// factor, form of fog_package_chain::march_composite's
+/// present half) + presented readback copy.
+unsafe fn submit_present(
+    device: VkHandle,
+    queue: VkHandle,
+    family: u32,
+    chain: &Chain,
+    stage: &Stage,
+    factor: f32,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, ProbeOutcome> {
+    let pool_info = CommandPoolCreateInfo {
+        s_type: ST_COMMAND_POOL_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        queue_family_index: family,
+    };
+    let mut pool: VkHandle = 0;
+    let r = vkCreateCommandPool(
+        device, &pool_info, std::ptr::null(), &mut pool);
+    if r != VK_SUCCESS {
+        return Err(err_at(
+            "vkCreateCommandPool(package fog upsample present)", r));
+    }
+    let result = submit_present_inner(
+        device, queue, family, pool, chain, stage, factor,
+        width, height);
+    vkDestroyCommandPool(device, pool, std::ptr::null());
+    result
+}
+
+unsafe fn submit_present_inner(
+    device: VkHandle,
+    queue: VkHandle,
+    family: u32,
+    pool: VkHandle,
+    chain: &Chain,
+    stage: &Stage,
+    factor: f32,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, ProbeOutcome> {
+    let alloc_info = CommandBufferAllocateInfo {
+        s_type: ST_COMMAND_BUFFER_ALLOCATE_INFO,
+        p_next: std::ptr::null(),
+        command_pool: pool,
+        level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        command_buffer_count: 1,
+    };
+    let mut cmd: VkHandle = 0;
+    let r = vkAllocateCommandBuffers(
+        device, &alloc_info, &mut cmd);
+    if r != VK_SUCCESS {
+        return Err(err_at(
+            "vkAllocateCommandBuffers(package fog upsample present)",
+            r));
+    }
+    let begin_info = CommandBufferBeginInfo {
+        s_type: ST_COMMAND_BUFFER_BEGIN_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        p_inheritance_info: std::ptr::null(),
+    };
+    let r = vkBeginCommandBuffer(cmd, &begin_info);
+    if r != VK_SUCCESS {
+        return Err(err_at(
+            "vkBeginCommandBuffer(package fog upsample present)", r));
+    }
+    let clear: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+    let rp_begin = RenderPassBeginInfo {
+        s_type: ST_RENDER_PASS_BEGIN_INFO,
+        p_next: std::ptr::null(),
+        render_pass: chain.comp_rp,
+        framebuffer: stage.present_fb,
+        render_area: Rect2D {
+            offset: Offset2D { x: 0, y: 0 },
+            extent: Extent2D { width, height },
+        },
+        clear_value_count: 1,
+        p_clear_values: clear.as_ptr(),
+    };
+    vkCmdBeginRenderPass(cmd, &rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(
+        cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, stage.present_pipeline);
+    vkCmdBindDescriptorSets(
+        cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, chain.comp_layout,
+        0, 1, &stage.present_desc.set, 0, std::ptr::null());
+    vkCmdPushConstants(
+        cmd, chain.comp_layout, VK_SHADER_STAGE_FRAGMENT, 0, 4,
+        &factor as *const f32 as *const u8);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkCmdEndRenderPass(cmd);
+    let r = vkEndCommandBuffer(cmd);
+    if r != VK_SUCCESS {
+        return Err(err_at(
+            "vkEndCommandBuffer(package fog upsample present)", r));
+    }
+    let fence_info = FenceCreateInfo {
+        s_type: ST_FENCE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+    };
+    let mut fence: VkHandle = 0;
+    let r = vkCreateFence(
+        device, &fence_info, std::ptr::null(), &mut fence);
+    if r != VK_SUCCESS {
+        return Err(err_at(
+            "vkCreateFence(package fog upsample present)", r));
+    }
+    let submit_info = SubmitInfo {
+        s_type: ST_SUBMIT_INFO,
+        p_next: std::ptr::null(),
+        wait_semaphore_count: 0,
+        p_wait_semaphores: std::ptr::null(),
+        p_wait_dst_stage_mask: std::ptr::null(),
+        command_buffer_count: 1,
+        p_command_buffers: &cmd,
+        signal_semaphore_count: 0,
+        p_signal_semaphores: std::ptr::null(),
+    };
+    let r = vkQueueSubmit(queue, 1, &submit_info, fence);
+    if r != VK_SUCCESS {
+        vkDestroyFence(device, fence, std::ptr::null());
+        return Err(err_at(
+            "vkQueueSubmit(package fog upsample present)", r));
+    }
+    let r = vkWaitForFences(device, 1, &fence, 1, 30_000_000_000);
+    vkDestroyFence(device, fence, std::ptr::null());
+    if r != VK_SUCCESS {
+        return Err(err_at(
+            "vkWaitForFences(package fog upsample present)", r));
+    }
+    copy_image_readback(
+        device, queue, family, stage.present_out.image,
+        width, height, stage.readback_buffer, stage.readback_memory)
+}

@@ -1,0 +1,519 @@
+// AudioPlugin + playback plan builder: the bevy_audio
+// audio_output.rs systems (play_queued_audio_system,
+// cleanup_finished_audio, update_emitter/listener_positions)
+// transcribed as data production, because the execution surface
+// does not exist here: bob has no audio, and no rodio/cpal
+// device layer is copied (platform surface, AGENTS.md). The
+// builder validates a queue of AudioPlayer+PlaybackSettings
+// against the source registry and emits a PlaybackPlan: one
+// entry per ready player with every resolved parameter a driver
+// would need, a deferred list for not-yet-loaded sources
+// (bevy waits for the asset), and an explicit blocked list
+// naming the execution steps nobody may claim happened.
+//
+// Deviations registered in the track doc: bevy warns and uses
+// zero/first for missing emitter transform / multiple
+// listeners; here both fail loudly (no silent degradation).
+// Entity is a u64 id until the coordinator wires hb_ecs.
+
+use crate::error::{check_finite3, str_of, AudioError, AudioResult};
+use crate::playback::{
+    DefaultSpatialScale, PlaybackMode, PlaybackSettings, SpatialListener, SpatialScale,
+};
+use crate::sink::{AudioSink, SinkState, SpatialAudioSink};
+use crate::source::{
+    effective_volume, AudioPlayer, AudioSourceRegistry, DecoderPlan, SourceKind,
+};
+use crate::volume::{GlobalVolume, Volume};
+
+/// bevy AudioPlugin configuration (global volume + default
+/// spatial scale resources it inserts).
+#[derive(Clone, Copy, Debug)]
+pub struct AudioPlugin {
+    pub global_volume: GlobalVolume,
+    pub default_spatial_scale: SpatialScale,
+}
+
+impl AudioPlugin {
+    pub fn default() -> AudioPlugin {
+        AudioPlugin {
+            global_volume: GlobalVolume::default(),
+            default_spatial_scale: DefaultSpatialScale::default().0,
+        }
+    }
+
+    pub fn validate(&self) -> AudioResult<()> {
+        self.global_volume.validate()?;
+        self.default_spatial_scale.validate()
+    }
+}
+
+/// Marker bevy inserts for Despawn-mode players so cleanup can
+/// despawn the entity when the sink drains.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlaybackDespawnMarker;
+
+/// Marker bevy inserts for Remove-mode players so cleanup can
+/// strip the audio components when the sink drains.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlaybackRemoveMarker;
+
+/// What cleanup must do when a sink drains (bevy
+/// cleanup_finished_audio): Loop/Once keep everything, Despawn
+/// removes entity+children, Remove strips audio components.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FinishAction {
+    Keep,
+    DespawnEntity,
+    RemoveAudioComponents,
+}
+
+pub fn finish_action(mode: PlaybackMode, sink_empty: bool) -> FinishAction {
+    if !sink_empty {
+        return FinishAction::Keep;
+    }
+    match mode {
+        PlaybackMode::Once => FinishAction::Keep,
+        PlaybackMode::Loop => FinishAction::Keep,
+        PlaybackMode::Despawn => FinishAction::DespawnEntity,
+        PlaybackMode::Remove => FinishAction::RemoveAudioComponents,
+    }
+}
+
+/// One queued player as the host presents it: entity id, player
+/// + settings components, emitter position (bevy reads
+/// GlobalTransform; required iff settings.spatial), and whether
+/// the source asset has finished loading (bevy defers start
+/// until it has).
+#[derive(Drop, Clone, Debug)]
+pub struct QueuedAudio {
+    pub entity: u64,
+    pub player: AudioPlayer,
+    pub settings: PlaybackSettings,
+    pub emitter_position: Option<(f64, f64, f64)>,
+    pub source_ready: bool,
+}
+
+/// The single spatial listener placement, if any. More than one
+/// is an error (see validate_listener_set).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ListenerPlacement {
+    pub listener: SpatialListener,
+    pub position: (f64, f64, f64),
+}
+
+pub fn validate_listener_set(listeners: &[ListenerPlacement]) -> AudioResult<()> {
+    if listeners.len() > 1 {
+        return Err(AudioError::new(
+            "multiple SpatialListeners (bevy warns and uses first; here it is an error)",
+        ));
+    }
+    if listeners.len() == 1 {
+        listeners[0].listener.validate()?;
+        check_finite3("listener position", listeners[0].position)?;
+    }
+    Ok(())
+}
+
+/// One resolved plan entry: everything a driver needs, nothing
+/// executed. Positions are spatial-scale multiplied, as bevy's
+/// play system hands them to the spatial player.
+#[derive(Drop, Clone, Debug)]
+pub struct PlanEntry {
+    pub entity: u64,
+    pub source: String,
+    pub decoder: DecoderPlan,
+    pub mode: PlaybackMode,
+    /// settings.volume * global volume, before muting.
+    pub effective_volume: Volume,
+    pub speed: f64,
+    pub paused: bool,
+    pub muted: bool,
+    pub spatial: bool,
+    pub emitter_position: Option<(f64, f64, f64)>,
+    pub left_ear_position: Option<(f64, f64, f64)>,
+    pub right_ear_position: Option<(f64, f64, f64)>,
+    pub start_position_micros: u64,
+    /// Per-pass play length if known (settings duration wins,
+    /// else probed source duration minus start).
+    pub pass_duration_micros: Option<u64>,
+    pub on_finish: FinishAction,
+}
+
+impl PlanEntry {
+    /// Materialise the plan-side sink for live control
+    /// (bevy inserts AudioSink / SpatialAudioSink on start).
+    pub fn make_sink(&self) -> AudioResult<AudioSink> {
+        if self.spatial {
+            return Err(AudioError::new(
+                "spatial plan entry needs make_spatial_sink",
+            ));
+        }
+        Ok(AudioSink::new(self.sink_state()?))
+    }
+
+    pub fn make_spatial_sink(&self) -> AudioResult<SpatialAudioSink> {
+        if !self.spatial {
+            return Err(AudioError::new(
+                "non-spatial plan entry needs make_sink",
+            ));
+        }
+        let emitter = match self.emitter_position {
+            Some(p) => p,
+            None => return Err(AudioError::new("spatial entry missing emitter")),
+        };
+        let left = match self.left_ear_position {
+            Some(p) => p,
+            None => return Err(AudioError::new("spatial entry missing left ear")),
+        };
+        let right = match self.right_ear_position {
+            Some(p) => p,
+            None => return Err(AudioError::new("spatial entry missing right ear")),
+        };
+        SpatialAudioSink::new(self.sink_state()?, emitter, left, right)
+    }
+
+    fn sink_state(&self) -> AudioResult<SinkState> {
+        SinkState::queued(
+            self.mode,
+            self.effective_volume,
+            self.speed,
+            self.paused,
+            self.muted,
+            self.start_position_micros,
+            self.pass_duration_micros,
+        )
+    }
+}
+
+/// The whole plan: ready entries, deferred entity ids (source
+/// not loaded yet, bevy retries next frame), and the blocked
+/// execution surface. `blocked` is never empty in this crate:
+/// producing a plan is not playing sound.
+#[derive(Drop, Clone, Debug)]
+pub struct PlaybackPlan {
+    pub entries: Vec<PlanEntry>,
+    pub deferred_entities: Vec<u64>,
+    pub blocked: Vec<&'static str>,
+    pub notes: Vec<&'static str>,
+}
+
+/// Execution steps this crate cannot perform, named so no
+/// consumer can mistake a plan for playback.
+pub fn blocked_execution() -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    out.push("audio_output_device (no rodio/cpal device layer; bob has no audio)");
+    out.push("decoder_execution (encoded bytes carried, never decoded)");
+    out.push("pitch_synthesis (sine generation is driver work)");
+    out.push("spatial_panning_execution (ear/emitter geometry planned, not rendered)");
+    out.push("sample_mixing (global volume applied arithmetically only)");
+    out
+}
+
+/// Build a playback plan from a queue. Validates everything
+/// before emitting anything: one bad entry fails the whole
+/// plan, no partial plan with silent drops.
+pub fn build_plan(
+    plugin: &AudioPlugin,
+    registry: &AudioSourceRegistry,
+    queue: &[QueuedAudio],
+    listeners: &[ListenerPlacement],
+) -> AudioResult<PlaybackPlan> {
+    plugin.validate()?;
+    validate_listener_set(listeners)?;
+    let mut entries: Vec<PlanEntry> = Vec::new();
+    let mut deferred: Vec<u64> = Vec::new();
+    let mut i = 0;
+    while i < queue.len() {
+        let item = &queue[i];
+        let mut j = 0;
+        while j < i {
+            if queue[j].entity == item.entity {
+                return Err(AudioError::new("duplicate entity in audio queue"));
+            }
+            j += 1;
+        }
+        item.player.validate()?;
+        item.settings.validate()?;
+        let source = registry.get(item.player.source.as_str())?;
+        if source.kind() != item.player.kind {
+            return Err(AudioError::named(
+                "audio player kind does not match registered source",
+                item.player.source.as_str(),
+            ));
+        }
+        if !item.source_ready {
+            deferred.push(item.entity);
+            i += 1;
+            continue;
+        }
+        entries.push(plan_entry(plugin, item, source.decoder_plan(), listeners)?);
+        i += 1;
+    }
+    let mut notes: Vec<&'static str> = Vec::new();
+    notes.push("plan only: no sound was produced");
+    if !deferred.is_empty() {
+        notes.push("deferred entries wait for source load, as in bevy");
+    }
+    Ok(PlaybackPlan {
+        entries,
+        deferred_entities: deferred,
+        blocked: blocked_execution(),
+        notes,
+    })
+}
+
+fn plan_entry(
+    plugin: &AudioPlugin,
+    item: &QueuedAudio,
+    decoder: DecoderPlan,
+    listeners: &[ListenerPlacement],
+) -> AudioResult<PlanEntry> {
+    let settings = &item.settings;
+    let start = match settings.start_position_micros {
+        Some(s) => s,
+        None => 0,
+    };
+    if let Some(source_duration) = decoder.duration_micros {
+        if start >= source_duration {
+            return Err(AudioError::named(
+                "playback start position at/past source end",
+                item.player.source.as_str(),
+            ));
+        }
+    }
+    let pass_duration = match settings.duration_micros {
+        Some(d) => Some(d),
+        None => match decoder.duration_micros {
+            Some(source_duration) => Some(source_duration - start),
+            None => None,
+        },
+    };
+    let volume = effective_volume(settings.volume, plugin.global_volume.volume);
+    volume.validate()?;
+    let mut emitter = None;
+    let mut left_ear = None;
+    let mut right_ear = None;
+    if settings.spatial {
+        let raw_emitter = match item.emitter_position {
+            Some(p) => p,
+            None => {
+                return Err(AudioError::named(
+                    "spatial player without emitter position (bevy warns and uses zero)",
+                    item.player.source.as_str(),
+                ))
+            }
+        };
+        check_finite3("emitter position", raw_emitter)?;
+        let scale = settings.resolved_spatial_scale(plugin.default_spatial_scale);
+        emitter = Some(scale.apply(raw_emitter));
+        // bevy falls back to a default listener at the origin
+        // when none exists; keep that, it is documented upstream
+        // behaviour, and name it in the entry geometry.
+        let placement = if listeners.len() == 1 {
+            listeners[0]
+        } else {
+            ListenerPlacement {
+                listener: SpatialListener::default(),
+                position: (0.0, 0.0, 0.0),
+            }
+        };
+        let ears = placement.listener.ear_positions(placement.position);
+        left_ear = Some(scale.apply(ears.0));
+        right_ear = Some(scale.apply(ears.1));
+    } else if item.emitter_position.is_some() {
+        return Err(AudioError::named(
+            "emitter position given but spatial is false (would be silently ignored)",
+            item.player.source.as_str(),
+        ));
+    }
+    Ok(PlanEntry {
+        entity: item.entity,
+        source: str_of(item.player.source.as_str()),
+        decoder,
+        mode: settings.mode,
+        effective_volume: volume,
+        speed: settings.speed,
+        paused: settings.paused,
+        muted: settings.muted,
+        spatial: settings.spatial,
+        emitter_position: emitter,
+        left_ear_position: left_ear,
+        right_ear_position: right_ear,
+        start_position_micros: start,
+        pass_duration_micros: pass_duration,
+        on_finish: finish_action(settings.mode, true),
+    })
+}
+
+/// Deterministic text rendering of a plan for driver handoff /
+/// diffing. Same plan, same bytes.
+pub fn plan_text(plan: &PlaybackPlan) -> String {
+    let mut out = String::new();
+    out.push_str("playback_plan entries=");
+    out.push_str(plan.entries.len().to_string().as_str());
+    out.push_str(" deferred=");
+    out.push_str(plan.deferred_entities.len().to_string().as_str());
+    out.push_str("\n");
+    let mut i = 0;
+    while i < plan.entries.len() {
+        let e = &plan.entries[i];
+        out.push_str("entry entity=");
+        out.push_str(e.entity.to_string().as_str());
+        out.push_str(" source=");
+        out.push_str(e.source.as_str());
+        out.push_str(" kind=");
+        out.push_str(match e.decoder.kind {
+            SourceKind::Encoded => "encoded",
+            SourceKind::Pitch => "pitch",
+        });
+        out.push_str(" mode=");
+        out.push_str(e.mode.name());
+        out.push_str(" spatial=");
+        out.push_str(if e.spatial { "true" } else { "false" });
+        out.push_str(" start_micros=");
+        out.push_str(e.start_position_micros.to_string().as_str());
+        out.push_str("\n");
+        i += 1;
+    }
+    let mut b = 0;
+    while b < plan.blocked.len() {
+        out.push_str("blocked ");
+        out.push_str(plan.blocked[b]);
+        out.push_str("\n");
+        b += 1;
+    }
+    out
+}
+
+pub fn selftest() -> AudioResult<usize> {
+    let mut passed = 0usize;
+    let mut registry = AudioSourceRegistry::new();
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes.push(1);
+    let mut bg = crate::source::AudioSource::new(
+        "bg_music",
+        crate::source::AudioFormat::Ogg,
+        bytes,
+    );
+    bg.duration_micros = Some(60_000_000);
+    registry.register(crate::source::RegisteredSource::Encoded(bg))?;
+    registry.register(crate::source::RegisteredSource::Pitch(
+        crate::source::Pitch::new("beep", 440.0, 250_000),
+    ))?;
+    let plugin = AudioPlugin {
+        global_volume: GlobalVolume::new(Volume::Linear(0.5)),
+        default_spatial_scale: SpatialScale::new(2.0),
+    };
+    let mut queue: Vec<QueuedAudio> = Vec::new();
+    queue.push(QueuedAudio {
+        entity: 1,
+        player: AudioPlayer::new("bg_music"),
+        settings: PlaybackSettings::LOOP.with_volume(Volume::Linear(0.8)),
+        emitter_position: None,
+        source_ready: true,
+    });
+    queue.push(QueuedAudio {
+        entity: 2,
+        player: AudioPlayer::pitch("beep"),
+        settings: PlaybackSettings::DESPAWN.with_spatial(true),
+        emitter_position: Some((1.0, 0.0, 1.0)),
+        source_ready: true,
+    });
+    queue.push(QueuedAudio {
+        entity: 3,
+        player: AudioPlayer::new("bg_music"),
+        settings: PlaybackSettings::ONCE,
+        emitter_position: None,
+        source_ready: false,
+    });
+    let mut listeners: Vec<ListenerPlacement> = Vec::new();
+    listeners.push(ListenerPlacement {
+        listener: SpatialListener::default(),
+        position: (0.0, 0.0, 1.6),
+    });
+    let plan = build_plan(&plugin, &registry, &queue, &listeners)?;
+    if plan.entries.len() != 2
+        || plan.deferred_entities.len() != 1
+        || plan.deferred_entities[0] != 3
+        || plan.blocked.len() != 5
+    {
+        return Err(AudioError::new("selftest: plan shape wrong"));
+    }
+    // Effective volume = settings * global = 0.8 * 0.5.
+    if (plan.entries[0].effective_volume.to_linear() - 0.4).abs() > 1e-12
+        || plan.entries[0].pass_duration_micros != Some(60_000_000)
+        || plan.entries[1].on_finish != FinishAction::DespawnEntity
+        || plan.entries[1].emitter_position != Some((2.0, 0.0, 2.0))
+        || plan.entries[1].left_ear_position != Some((-4.0, 0.0, 3.2))
+    {
+        return Err(AudioError::new("selftest: plan entry resolution wrong"));
+    }
+    passed += 1;
+    let sink = plan.entries[0].make_sink()?;
+    if sink.state.mode != PlaybackMode::Loop || plan.entries[0].make_spatial_sink().is_ok()
+        || plan.entries[1].make_sink().is_ok()
+        || plan.entries[1].make_spatial_sink().is_err()
+    {
+        return Err(AudioError::new("selftest: plan sink materialisation wrong"));
+    }
+    passed += 1;
+    let text = plan_text(&plan);
+    if text != plan_text(&plan) {
+        return Err(AudioError::new("selftest: plan text not deterministic"));
+    }
+    passed += 1;
+    // Negative probes: duplicate entity, unknown source, kind
+    // mismatch, spatial without emitter, emitter without
+    // spatial, two listeners, start past end.
+    let mut bad: Vec<QueuedAudio> = Vec::new();
+    bad.push(QueuedAudio {
+        entity: 1,
+        player: AudioPlayer::new("bg_music"),
+        settings: PlaybackSettings::ONCE,
+        emitter_position: None,
+        source_ready: true,
+    });
+    bad.push(QueuedAudio {
+        entity: 1,
+        player: AudioPlayer::new("bg_music"),
+        settings: PlaybackSettings::ONCE,
+        emitter_position: None,
+        source_ready: true,
+    });
+    if build_plan(&plugin, &registry, &bad, &listeners).is_ok() {
+        return Err(AudioError::new("selftest: duplicate entity accepted"));
+    }
+    bad[1].entity = 9;
+    bad[1].player = AudioPlayer::pitch("bg_music");
+    if build_plan(&plugin, &registry, &bad, &listeners).is_ok() {
+        return Err(AudioError::new("selftest: kind mismatch accepted"));
+    }
+    bad[1].player = AudioPlayer::new("missing");
+    if build_plan(&plugin, &registry, &bad, &listeners).is_ok() {
+        return Err(AudioError::new("selftest: unknown source accepted"));
+    }
+    bad[1].player = AudioPlayer::new("bg_music");
+    bad[1].settings = PlaybackSettings::ONCE.with_spatial(true);
+    if build_plan(&plugin, &registry, &bad, &listeners).is_ok() {
+        return Err(AudioError::new("selftest: spatial without emitter accepted"));
+    }
+    bad[1].settings = PlaybackSettings::ONCE;
+    bad[1].emitter_position = Some((0.0, 0.0, 0.0));
+    if build_plan(&plugin, &registry, &bad, &listeners).is_ok() {
+        return Err(AudioError::new("selftest: stray emitter accepted"));
+    }
+    bad[1].emitter_position = None;
+    bad[1].settings = PlaybackSettings::ONCE.with_start_position_micros(60_000_000);
+    if build_plan(&plugin, &registry, &bad, &listeners).is_ok() {
+        return Err(AudioError::new("selftest: start past end accepted"));
+    }
+    let mut two_listeners: Vec<ListenerPlacement> = Vec::new();
+    two_listeners.push(listeners[0]);
+    two_listeners.push(listeners[0]);
+    if build_plan(&plugin, &registry, &queue, &two_listeners).is_ok() {
+        return Err(AudioError::new("selftest: two listeners accepted"));
+    }
+    passed += 1;
+    Ok(passed)
+}

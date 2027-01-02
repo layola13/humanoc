@@ -1,0 +1,262 @@
+// hb_gpu::fog_device — shared Vulkan instance/device
+// bring-up for fog probe frames (line1, 2026-12-31).
+// fog_frame / fog_upsample_frame / fog_reflection_frame
+// each duplicate this shape (helpers private, registered
+// residual); the chain frame (fog_chain_frame.rt) is the
+// first consumer of the shared form, the older frames
+// keep their copies until a line migrates them. Same
+// degradation contract everywhere: no ICD / no device /
+// no graphics queue is Blocked (exit 3 in probe_main),
+// never a fake frame, never a bob fallback. Device[0]
+// only, single graphics queue, Vulkan 1.0. bob remains
+// the sole acceptance truth; GPU frames enter no
+// preview/ledger/verify.
+
+use crate::pipeline::err_at;
+use crate::probe::{device_type_name, version_parts, ProbeOutcome};
+use crate::sys::*;
+
+#[derive(Drop)]
+pub struct FogDevice {
+    pub instance: VkHandle,
+    pub device: VkHandle,
+    pub queue: VkHandle,
+    pub family: u32,
+    pub type_flags: Vec<u32>,
+    pub name: String,
+    pub device_type: u32,
+    pub api_version: u32,
+}
+
+fn blocked_at(step: &str, r: VkResult) -> ProbeOutcome {
+    ProbeOutcome::Blocked(format!(
+        "{}: {} ({}) — no usable Vulkan ICD/device on this machine; \
+         registered degradation, no frame produced, bob remains the \
+         acceptance path",
+        step,
+        result_name(r),
+        r
+    ))
+}
+
+unsafe fn read_u32(buf: &[u8], off: usize) -> u32 {
+    let p = buf.as_ptr().add(off) as *const u32;
+    *p
+}
+
+fn device_name(buf: &[u8]) -> String {
+    let mut s = String::new();
+    let mut i = 0;
+    while i < PROP_DEVICE_NAME_LEN {
+        let b = buf[PROP_DEVICE_NAME_OFF + i];
+        if b == 0 {
+            break;
+        }
+        if b >= 0x20 && b < 0x7f {
+            s.push(b as char);
+        } else {
+            s.push('?');
+        }
+        i += 1;
+    }
+    if s.is_empty() {
+        s.push_str("(unnamed device)");
+    }
+    s
+}
+
+/// Bring up loader/instance/device[0]/graphics queue.
+/// `app_name` is a NUL-terminated application name for
+/// the instance create info.
+pub unsafe fn bring_up_fog_device(
+    app_name: &[u8],
+) -> Result<FogDevice, ProbeOutcome> {
+    let mut loader_version: u32 = 0;
+    let r = vkEnumerateInstanceVersion(&mut loader_version);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkEnumerateInstanceVersion", r));
+    }
+    let (maj, min, pat) = version_parts(loader_version);
+    println!("gpu: loader libvulkan {}.{}.{}", maj, min, pat);
+    let engine_name = b"humanoc\0";
+    let app = ApplicationInfo {
+        s_type: ST_APPLICATION_INFO,
+        p_next: std::ptr::null(),
+        p_application_name: app_name.as_ptr(),
+        application_version: 1,
+        p_engine_name: engine_name.as_ptr(),
+        engine_version: 1,
+        api_version: VK_API_VERSION_1_0,
+    };
+    let instance_info = InstanceCreateInfo {
+        s_type: ST_INSTANCE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        p_application_info: &app,
+        enabled_layer_count: 0,
+        pp_enabled_layer_names: std::ptr::null(),
+        enabled_extension_count: 0,
+        pp_enabled_extension_names: std::ptr::null(),
+    };
+    let mut instance: VkHandle = 0;
+    let r = vkCreateInstance(
+        &instance_info, std::ptr::null(), &mut instance,
+    );
+    if r == VK_ERROR_INCOMPATIBLE_DRIVER
+        || r == VK_ERROR_INITIALIZATION_FAILED
+    {
+        return Err(blocked_at("vkCreateInstance", r));
+    }
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateInstance", r));
+    }
+    match with_instance(instance) {
+        Ok(dev) => Ok(dev),
+        Err(outcome) => {
+            vkDestroyInstance(instance, std::ptr::null());
+            Err(outcome)
+        }
+    }
+}
+
+unsafe fn with_instance(
+    instance: VkHandle,
+) -> Result<FogDevice, ProbeOutcome> {
+    let mut count: u32 = 0;
+    let r = vkEnumeratePhysicalDevices(
+        instance, &mut count, std::ptr::null_mut(),
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkEnumeratePhysicalDevices(count)", r));
+    }
+    if count == 0 {
+        return Err(ProbeOutcome::Blocked(String::from(
+            "vkEnumeratePhysicalDevices: 0 devices — loader present but no \
+             ICD/device on this machine; registered degradation, no frame \
+             produced, bob remains the acceptance path",
+        )));
+    }
+    let mut devices: Vec<VkHandle> = vec![0; count as usize];
+    let r = vkEnumeratePhysicalDevices(
+        instance, &mut count, devices.as_mut_ptr(),
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkEnumeratePhysicalDevices(list)", r));
+    }
+    println!("gpu: physical devices {}", count);
+    let physical = devices[0];
+    let mut props: Vec<u8> = vec![0; PROP_BUFFER_BYTES];
+    vkGetPhysicalDeviceProperties(physical, props.as_mut_ptr());
+    let api_version = read_u32(&props, PROP_API_VERSION_OFF);
+    let device_type = read_u32(&props, PROP_DEVICE_TYPE_OFF);
+    let name = device_name(&props);
+    let (maj, min, pat) = version_parts(api_version);
+    println!(
+        "gpu: device[0] {} type={} api={}.{}.{}",
+        name,
+        device_type_name(device_type),
+        maj,
+        min,
+        pat
+    );
+    let mut family_count: u32 = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(
+        physical, &mut family_count, std::ptr::null_mut(),
+    );
+    let mut families: Vec<QueueFamilyProperties> = Vec::new();
+    let mut i = 0;
+    while i < family_count {
+        families.push(QueueFamilyProperties {
+            queue_flags: 0,
+            queue_count: 0,
+            timestamp_valid_bits: 0,
+            min_image_transfer_granularity: [0; 3],
+        });
+        i += 1;
+    }
+    if family_count > 0 {
+        vkGetPhysicalDeviceQueueFamilyProperties(
+            physical, &mut family_count, families.as_mut_ptr(),
+        );
+    }
+    let mut family: Option<u32> = None;
+    let mut i = 0;
+    while i < families.len() {
+        if families[i].queue_flags & VK_QUEUE_GRAPHICS != 0 {
+            family = Some(i as u32);
+            break;
+        }
+        i += 1;
+    }
+    let family = match family {
+        Some(f) => f,
+        None => {
+            return Err(ProbeOutcome::Blocked(String::from(
+                "no graphics queue family on device[0]; a fog frame \
+                 cannot run here, registered degradation",
+            )));
+        }
+    };
+    println!(
+        "gpu: queue family {} flags=0x{:x}",
+        family, families[family as usize].queue_flags
+    );
+    let priority: f32 = 1.0;
+    let queue_info = DeviceQueueCreateInfo {
+        s_type: ST_DEVICE_QUEUE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        queue_family_index: family,
+        queue_count: 1,
+        p_queue_priorities: &priority,
+    };
+    let device_info = DeviceCreateInfo {
+        s_type: ST_DEVICE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        queue_create_info_count: 1,
+        p_queue_create_infos: &queue_info,
+        enabled_layer_count: 0,
+        pp_enabled_layer_names: std::ptr::null(),
+        enabled_extension_count: 0,
+        pp_enabled_extension_names: std::ptr::null(),
+        p_enabled_features: std::ptr::null(),
+    };
+    let mut device: VkHandle = 0;
+    let r = vkCreateDevice(
+        physical, &device_info, std::ptr::null(), &mut device,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateDevice", r));
+    }
+    let mut queue: VkHandle = 0;
+    vkGetDeviceQueue(device, family, 0, &mut queue);
+    let mut memprops: Vec<u8> = vec![0; MEMPROP_BUFFER_BYTES];
+    vkGetPhysicalDeviceMemoryProperties(physical, memprops.as_mut_ptr());
+    let type_count = read_u32(&memprops, MEMPROP_TYPE_COUNT_OFF) as usize;
+    let mut type_flags: Vec<u32> = Vec::new();
+    let mut i = 0;
+    while i < type_count && i < VK_MAX_MEMORY_TYPES {
+        type_flags.push(read_u32(&memprops, MEMPROP_TYPES_OFF + i * 8));
+        i += 1;
+    }
+    println!("gpu: memory types {}", type_count);
+    Ok(FogDevice {
+        instance,
+        device,
+        queue,
+        family,
+        type_flags,
+        name,
+        device_type,
+        api_version,
+    })
+}
+
+/// Wait idle, destroy device then instance. Call after
+/// every resource created on the device is destroyed.
+pub unsafe fn teardown_fog_device(dev: &FogDevice) {
+    let _ = vkDeviceWaitIdle(dev.device);
+    vkDestroyDevice(dev.device, std::ptr::null());
+    vkDestroyInstance(dev.instance, std::ptr::null());
+}

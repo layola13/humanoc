@@ -1,0 +1,956 @@
+// Lit program plan + text assembly + validator face; see
+// lit_options.rt for the options half and the honesty
+// contract (assembly executed/validated always false;
+// compile_lit_program lowers through Shader.compile and
+// its ready is scoped to the exact assembled text;
+// external validation stays blocked; bob traced sole
+// acceptance).
+
+use crate::constants::ShaderLanguage;
+use crate::error::{str_of, GraphicsError, GraphicsResult};
+use crate::shader::{Shader, ShaderDefinition};
+use crate::lit_options::{LitAssemblyOptions, LitPass};
+use crate::preprocessor::PreprocessOptions;
+use crate::preprocessor_eval::{define, DefineList};
+use crate::runtime_chunks::{
+    install_lit_runtime_chunks, Varying,
+};
+use crate::shader_chunks::ShaderChunkCollection;
+
+// ---- plan ---------------------------------------------------
+
+#[derive(Drop, Clone, Debug)]
+pub struct LitProgramPlan {
+    pub language: ShaderLanguage,
+    pub pass: LitPass,
+    pub lighting: bool,
+    pub reflections: bool,
+    pub needs_normal: bool,
+    pub v_defines: DefineList,
+    pub f_defines: DefineList,
+    pub varyings: Vec<Varying>,
+    // (attribute name, semantic) in upstream insertion order
+    pub attributes: Vec<(String, String)>,
+    // static #include closure, first-appearance order
+    pub vertex_chunks: Vec<String>,
+    pub fragment_chunks: Vec<String>,
+    // feature collections merged under the scene
+    // collection, in merge order (see feature_collections)
+    pub feature_collections: Vec<String>,
+    // closure names with no body in the merged collection
+    pub missing_chunks: Vec<String>,
+    pub executed: bool,
+    pub compile_blocked: bool,
+}
+
+impl LitProgramPlan {
+    pub fn define_value<'a>(
+        defines: &'a DefineList,
+        name: &str,
+    ) -> Option<&'a str> {
+        let mut i = 0;
+        while i < defines.len() {
+            if defines[i].0.as_str() == name {
+                return Some(defines[i].1.as_str());
+            }
+            i += 1;
+        }
+        None
+    }
+    pub fn has_v_define(&self, name: &str) -> bool {
+        LitProgramPlan::define_value(&self.v_defines, name)
+            .is_some()
+    }
+    pub fn has_f_define(&self, name: &str) -> bool {
+        LitProgramPlan::define_value(&self.f_defines, name)
+            .is_some()
+    }
+    pub fn has_varying(&self, name: &str) -> bool {
+        let mut i = 0;
+        while i < self.varyings.len() {
+            if self.varyings[i].name.as_str() == name {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+}
+
+fn set_define(
+    defines: &mut DefineList,
+    condition: bool,
+    name: &str,
+    value: &str,
+) {
+    if !condition {
+        return;
+    }
+    let mut i = 0;
+    while i < defines.len() {
+        if defines[i].0.as_str() == name {
+            defines[i].1 = str_of(value);
+            return;
+        }
+        i += 1;
+    }
+    defines.push(define(name, value));
+}
+
+fn collection_name(language: ShaderLanguage) -> &'static str {
+    match language {
+        ShaderLanguage::Glsl => "shaderChunksGLSL",
+        ShaderLanguage::Wgsl => "shaderChunksWGSL",
+    }
+}
+
+// Lit feature collections merged under the scene
+// collection, X-macro single source. This is the
+// framework/app-base.js default installFeatures set
+// (shadows + directionalPcss + areaLights) in upstream
+// post-order per language: shadowsCore, then directional
+// and local (the shadows feature's requirements), then
+// directional-pcss, then area-light. Upstream add() is
+// Map.set over the scene chunks; no feature name collides
+// with a scene name, so merge_under (scene wins) is the
+// same result and a future collision stays loud-visible
+// in the closure instead of silently overwriting.
+// Particle/gsplat collections are not lit chunks and are
+// deliberately absent: including one loud-fails.
+macro_rules! lit_feature_collections {
+    ($(($language:ident,
+       [$($collection:literal),*])),* $(,)?) => {
+        pub const LIT_FEATURE_COLLECTIONS:
+            &[(ShaderLanguage, &[&str])] =
+            &[$((
+                ShaderLanguage::$language,
+                &[$($collection),*],
+            )),*];
+    };
+}
+
+lit_feature_collections!(
+    (Glsl, [
+        "shadowChunksGLSL",
+        "directionalShadowChunksGLSL",
+        "localShadowChunksGLSL",
+        "directionalPcssChunksGLSL",
+        "areaLightChunksGLSL"
+    ]),
+    (Wgsl, [
+        "shadowChunksWGSL",
+        "directionalShadowChunksWGSL",
+        "localShadowChunksWGSL",
+        "directionalPcssChunksWGSL",
+        "areaLightChunksWGSL"
+    ])
+);
+
+pub fn feature_collections(
+    language: ShaderLanguage,
+) -> &'static [&'static str] {
+    let mut i = 0;
+    while i < LIT_FEATURE_COLLECTIONS.len() {
+        if LIT_FEATURE_COLLECTIONS[i].0 == language {
+            return LIT_FEATURE_COLLECTIONS[i].1;
+        }
+        i += 1;
+    }
+    &[]
+}
+
+fn build_collection(
+    options: &LitAssemblyOptions,
+    varyings: &[Varying],
+) -> GraphicsResult<ShaderChunkCollection> {
+    let mut collection = ShaderChunkCollection::builtin(
+        collection_name(options.language),
+    )?;
+    // feature collections under the scene collection,
+    // before user overrides: upstream userChunks set over
+    // the engine chunk map that features were added to, so
+    // an override can replace a feature chunk body
+    let features = feature_collections(options.language);
+    let mut f = 0;
+    while f < features.len() {
+        collection.merge_under(
+            &ShaderChunkCollection::builtin(features[f])?,
+        )?;
+        f += 1;
+    }
+    let mut i = 0;
+    while i < options.chunk_overrides.len() {
+        collection.set_chunk(
+            options.chunk_overrides[i].0.as_str(),
+            options.chunk_overrides[i].1.as_str(),
+        )?;
+        i += 1;
+    }
+    install_lit_runtime_chunks(
+        &mut collection,
+        varyings,
+        options.frontend_decl.as_deref(),
+        options.frontend_code.as_deref(),
+    )?;
+    Ok(collection)
+}
+
+// Static include closure: parse `#include "name"` and the
+// count form `#include "name, COUNT"` lines, recurse into
+// bodies present in the collection, dedupe first-appearance.
+fn include_names(body: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let bytes = body.as_bytes();
+    let mut start = 0usize;
+    while start <= bytes.len() {
+        let mut end = start;
+        while end < bytes.len() && bytes[end] != b'\n' {
+            end += 1;
+        }
+        let line = &body[start..end];
+        let trimmed = line.trim();
+        if trimmed.starts_with("#include") {
+            let rest = &trimmed[8..];
+            let rest = rest.trim();
+            if rest.starts_with("\"") {
+                let inner = &rest[1..];
+                match inner.find('"') {
+                    Some(close) => {
+                        let raw = &inner[..close];
+                        let name = match raw.find(',') {
+                            Some(comma) => raw[..comma].trim(),
+                            None => raw.trim(),
+                        };
+                        if name != "" {
+                            names.push(str_of(name));
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        if end >= bytes.len() {
+            break;
+        }
+        start = end + 1;
+    }
+    names
+}
+
+fn closure_into(
+    collection: &ShaderChunkCollection,
+    name: &str,
+    ordered: &mut Vec<String>,
+    missing: &mut Vec<String>,
+) {
+    let mut i = 0;
+    while i < ordered.len() {
+        if ordered[i].as_str() == name {
+            return;
+        }
+        i += 1;
+    }
+    ordered.push(str_of(name));
+    match collection.get(name) {
+        Ok(body) => {
+            let body = str_of(body);
+            let includes = include_names(body.as_str());
+            let mut j = 0;
+            while j < includes.len() {
+                closure_into(
+                    collection,
+                    includes[j].as_str(),
+                    ordered,
+                    missing,
+                );
+                j += 1;
+            }
+        }
+        Err(_) => {
+            let mut k = 0;
+            let mut seen = false;
+            while k < missing.len() {
+                if missing[k].as_str() == name {
+                    seen = true;
+                }
+                k += 1;
+            }
+            if !seen {
+                missing.push(str_of(name));
+            }
+        }
+    }
+}
+
+// options -> plan (defines / varyings / attributes / ordered
+// chunk closure). No text assembly, nothing executed.
+pub fn plan_lit_program(
+    options: &LitAssemblyOptions,
+) -> GraphicsResult<LitProgramPlan> {
+    options.validate()?;
+    let shadow = options.pass.is_shadow();
+    let lighting = options.lights.len() > 0
+        || options.dir_light_map
+        || options.clustered_lighting;
+    let reflections = options.reflection_source != "NONE";
+    let mut needs_normal = lighting
+        || reflections
+        || options.use_refraction
+        || options.use_specular
+        || options.ambient_sh
+        || options.use_heights
+        || options.enable_ggx_specular
+        || (options.clustered_lighting && !shadow)
+        || options.use_clear_coat_normals;
+    needs_normal = needs_normal && !shadow;
+
+    let mut v_defines: DefineList = Vec::new();
+    let mut f_defines: DefineList = Vec::new();
+    let mut varyings: Vec<Varying> = Vec::new();
+    let mut attributes: Vec<(String, String)> = Vec::new();
+    attributes.push((
+        str_of("vertex_position"),
+        str_of("POSITION"),
+    ));
+    varyings.push(Varying::new("vPositionW", "vec3"));
+
+    // scene/device defines first (TONEMAP/GAMMA/...);
+    // program defines below overwrite on conflict
+    let mut sd = 0;
+    while sd < options.scene_defines.len() {
+        set_define(&mut v_defines, true,
+            options.scene_defines[sd].0.as_str(),
+            options.scene_defines[sd].1.as_str());
+        set_define(&mut f_defines, true,
+            options.scene_defines[sd].0.as_str(),
+            options.scene_defines[sd].1.as_str());
+        sd += 1;
+    }
+
+    // material frontend fragment defines (standard.js
+    // writes them into litShader.fDefines before
+    // generateFragmentShader; program defines below
+    // overwrite on conflict)
+    let mut fd = 0;
+    while fd < options.frontend_defines.len() {
+        set_define(&mut f_defines, true,
+            options.frontend_defines[fd].0.as_str(),
+            options.frontend_defines[fd].1.as_str());
+        fd += 1;
+    }
+
+    // pass define both stages (ShaderPassInfo defines are
+    // material defines, supplied to VS and PS)
+    set_define(&mut v_defines, true,
+        options.pass.pass_define(), "");
+    set_define(&mut f_defines, true,
+        options.pass.pass_define(), "");
+
+    // ---- vertex (generateVertexShader) ----
+    if options.nine_sliced_mode == "SLICED"
+        || options.nine_sliced_mode == "TILED"
+    {
+        set_define(&mut v_defines, true, "NINESLICED", "true");
+    }
+    if options.linear_depth {
+        set_define(&mut v_defines, true, "LINEAR_DEPTH", "true");
+        varyings.push(Varying::new("vLinearDepth", "float"));
+    }
+    if options.use_refraction
+        && options.use_dynamic_refraction
+        && options.pass.is_forward()
+    {
+        set_define(&mut v_defines, true,
+            "LIT_DYNAMIC_REFRACTION", "true");
+        varyings.push(Varying::new("vModelScale", "vec3"));
+    }
+    // generateVertexShader: dither mode is opacityDither on
+    // the forward pass, opacityShadowDither on every other
+    // pass; either one needs the per-mesh dither id varying
+    // (stdFrontEndPS opacityDither reads vDitherId)
+    let dither_mode = if options.pass.is_forward() {
+        options.opacity_dither.as_str()
+    } else {
+        options.opacity_shadow_dither.as_str()
+    };
+    if dither_mode != "NONE" {
+        set_define(&mut v_defines, true, "LIT_DITHER_ID", "true");
+        set_define(&mut f_defines, true, "LIT_DITHER_ID", "true");
+        varyings.push(Varying::new("vDitherId", "float"));
+    }
+    if needs_normal {
+        set_define(&mut v_defines, true, "NORMALS", "true");
+        attributes.push((
+            str_of("vertex_normal"), str_of("NORMAL"),
+        ));
+        varyings.push(Varying::new("vNormalW", "vec3"));
+        if options.has_tangents
+            && (options.use_heights
+                || options.use_normals
+                || options.use_clear_coat_normals
+                || options.enable_ggx_specular)
+        {
+            set_define(&mut v_defines, true, "TANGENTS", "true");
+            attributes.push((
+                str_of("vertex_tangent"), str_of("TANGENT"),
+            ));
+            varyings.push(Varying::new("vTangentW", "vec3"));
+            varyings.push(Varying::new("vBinormalW", "vec3"));
+        } else if options.enable_ggx_specular {
+            set_define(&mut v_defines, true,
+                "GGX_SPECULAR", "true");
+            varyings.push(Varying::new("vObjectSpaceUpW", "vec3"));
+        }
+    }
+    if options.use_instancing {
+        attributes.push((
+            str_of("instance_line1"), str_of("ATTR11"),
+        ));
+        attributes.push((
+            str_of("instance_line2"), str_of("ATTR12"),
+        ));
+        attributes.push((
+            str_of("instance_line3"), str_of("ATTR14"),
+        ));
+        attributes.push((
+            str_of("instance_line4"), str_of("ATTR15"),
+        ));
+    }
+    let mut num_uv_sets = 0usize;
+    let mut num_uv_varyings = 0usize;
+    let uv_len = if options.use_uv.len()
+        > options.use_unmodified_uv.len()
+    {
+        options.use_uv.len()
+    } else {
+        options.use_unmodified_uv.len()
+    };
+    let mut i = 0;
+    while i < uv_len {
+        let used = i < options.use_uv.len() && options.use_uv[i];
+        let unmodified = i < options.use_unmodified_uv.len()
+            && options.use_unmodified_uv[i];
+        if used {
+            set_define(&mut v_defines, true,
+                format!("UV{}", i).as_str(), "true");
+            attributes.push((
+                format!("vertex_texCoord{}", i),
+                format!("TEXCOORD{}", i),
+            ));
+            if i >= 2 {
+                set_define(&mut v_defines, true,
+                    format!("{{UV_SET_{}}}", num_uv_sets).as_str(),
+                    format!("{}", i).as_str());
+                num_uv_sets += 1;
+            }
+        }
+        if unmodified {
+            set_define(&mut v_defines, true,
+                format!("UV{}_UNMODIFIED", i).as_str(), "true");
+            varyings.push(Varying::new(
+                format!("vUv{}", i).as_str(), "vec2",
+            ));
+            if i >= 2 {
+                set_define(&mut v_defines, true,
+                    format!("{{UV_VARYING_SET_{}}}",
+                        num_uv_varyings).as_str(),
+                    format!("{}", i).as_str());
+                num_uv_varyings += 1;
+            }
+        }
+        i += 1;
+    }
+    set_define(&mut v_defines, true, "UV_SET_COUNT",
+        format!("{}", num_uv_sets).as_str());
+    set_define(&mut v_defines, true, "UV_VARYING_SET_COUNT",
+        format!("{}", num_uv_varyings).as_str());
+    set_define(&mut v_defines, true, "UV_TRANSFORMS_COUNT", "0");
+    if options.vertex_colors {
+        attributes.push((
+            str_of("vertex_color"), str_of("COLOR"),
+        ));
+        set_define(&mut v_defines, true, "VERTEX_COLOR", "true");
+        varyings.push(Varying::new("vVertexColor", "vec4"));
+        if options.use_vertex_color_gamma {
+            set_define(&mut v_defines, true,
+                "STD_VERTEX_COLOR_GAMMA", "");
+        }
+    }
+    if options.use_msdf && options.msdf_text_attribute {
+        attributes.push((
+            str_of("vertex_outlineParameters"),
+            str_of("ATTR8"),
+        ));
+        attributes.push((
+            str_of("vertex_shadowParameters"),
+            str_of("ATTR9"),
+        ));
+        set_define(&mut v_defines, true, "MSDF", "true");
+    }
+    if options.use_morph_position || options.use_morph_normal {
+        set_define(&mut v_defines, true, "MORPHING", "true");
+        set_define(&mut f_defines, true, "MORPHING", "true");
+        set_define(&mut v_defines,
+            options.use_morph_texture_based_int,
+            "MORPHING_INT", "true");
+        set_define(&mut f_defines,
+            options.use_morph_texture_based_int,
+            "MORPHING_INT", "true");
+        set_define(&mut v_defines, options.use_morph_position,
+            "MORPHING_POSITION", "true");
+        set_define(&mut f_defines, options.use_morph_position,
+            "MORPHING_POSITION", "true");
+        set_define(&mut v_defines, options.use_morph_normal,
+            "MORPHING_NORMAL", "true");
+        set_define(&mut f_defines, options.use_morph_normal,
+            "MORPHING_NORMAL", "true");
+        attributes.push((
+            str_of("morph_vertex_id"), str_of("ATTR15"),
+        ));
+    }
+    if options.skin {
+        attributes.push((
+            str_of("vertex_boneIndices"),
+            str_of("BLENDINDICES"),
+        ));
+        if options.batch {
+            set_define(&mut v_defines, true, "BATCH", "true");
+            set_define(&mut f_defines, true, "BATCH", "true");
+        } else {
+            attributes.push((
+                str_of("vertex_boneWeights"),
+                str_of("BLENDWEIGHT"),
+            ));
+            set_define(&mut v_defines, true, "SKIN", "true");
+            set_define(&mut f_defines, true, "SKIN", "true");
+        }
+    }
+    set_define(&mut v_defines, options.use_instancing,
+        "INSTANCING", "true");
+    set_define(&mut f_defines, options.use_instancing,
+        "INSTANCING", "true");
+    set_define(&mut v_defines, options.screen_space,
+        "SCREENSPACE", "true");
+    set_define(&mut f_defines, options.screen_space,
+        "SCREENSPACE", "true");
+    set_define(&mut v_defines, options.pixel_snap,
+        "PIXELSNAP", "true");
+
+    // ---- fragment ----
+    set_define(&mut f_defines, options.use_clip_planes,
+        "CLIP_PLANES", "");
+    set_define(&mut f_defines, options.use_clip_planes,
+        "CLIP_PLANES_MESH", "");
+    match options.pass {
+        LitPass::Pick => {}
+        LitPass::Prepass => {
+            set_define(&mut f_defines, options.alpha_test,
+                "LIT_ALPHA_TEST", "");
+            // preparePrepassPass: shadow dither mode
+            set_define(&mut f_defines, true,
+                "STD_OPACITY_DITHER",
+                options.opacity_shadow_dither.as_str());
+        }
+        LitPass::Shadow => {
+            set_define(&mut f_defines, options.alpha_test,
+                "LIT_ALPHA_TEST", "");
+        }
+        LitPass::Forward => {
+            forward_defines(
+                options, lighting, reflections, needs_normal,
+                &mut f_defines,
+            );
+        }
+    }
+
+    // ---- ordered chunk closure ----
+    let collection = build_collection(options, varyings.as_slice())?;
+    let mut vertex_chunks: Vec<String> = Vec::new();
+    let mut fragment_chunks: Vec<String> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
+    closure_into(&collection, "litMainVS",
+        &mut vertex_chunks, &mut missing);
+    closure_into(&collection, "litMainPS",
+        &mut fragment_chunks, &mut missing);
+    let mut merged_features: Vec<String> = Vec::new();
+    let features = feature_collections(options.language);
+    let mut fi = 0;
+    while fi < features.len() {
+        merged_features.push(str_of(features[fi]));
+        fi += 1;
+    }
+
+    Ok(LitProgramPlan {
+        language: options.language,
+        pass: options.pass,
+        lighting,
+        reflections,
+        needs_normal,
+        v_defines,
+        f_defines,
+        varyings,
+        attributes,
+        vertex_chunks,
+        fragment_chunks,
+        feature_collections: merged_features,
+        missing_chunks: missing,
+        executed: false,
+        compile_blocked: true,
+    })
+}
+
+fn forward_defines(
+    options: &LitAssemblyOptions,
+    lighting: bool,
+    reflections: bool,
+    needs_normal: bool,
+    f: &mut DefineList,
+) {
+    let has_tbn = needs_normal
+        && (options.use_normals
+            || options.use_clear_coat_normals
+            || options.use_heights
+            || options.enable_ggx_specular);
+    let add_ambient = !options.light_map
+        || options.light_map_without_ambient;
+    if options.use_specular {
+        set_define(f, true, "LIT_SPECULAR", "");
+        set_define(f, reflections, "LIT_REFLECTIONS", "");
+        set_define(f, options.use_clear_coat,
+            "LIT_CLEARCOAT", "");
+        set_define(f, options.fresnel_model != "NONE",
+            "LIT_SPECULAR_FRESNEL", "");
+        set_define(f, options.use_sheen, "LIT_SHEEN", "");
+        set_define(f, options.use_iridescence,
+            "LIT_IRIDESCENCE", "");
+    }
+    set_define(f, (lighting && options.use_specular)
+        || reflections, "LIT_SPECULAR_OR_REFLECTION", "");
+    set_define(f, options.use_dynamic_refraction,
+        "LIT_SCENE_COLOR", "");
+    set_define(f, options.use_dynamic_refraction,
+        "LIT_SCREEN_SIZE", "");
+    set_define(f, options.use_dynamic_refraction,
+        "LIT_TRANSFORMS", "");
+    set_define(f, needs_normal, "LIT_NEEDS_NORMAL", "");
+    set_define(f, lighting, "LIT_LIGHTING", "");
+    set_define(f, options.use_metalness, "LIT_METALNESS", "");
+    set_define(f, options.enable_ggx_specular,
+        "LIT_GGX_SPECULAR", "");
+    set_define(f, options.use_anisotropy, "LIT_ANISOTROPY", "");
+    set_define(f, options.use_specularity_factor,
+        "LIT_SPECULARITY_FACTOR", "");
+    set_define(f, options.use_cube_map_rotation,
+        "CUBEMAP_ROTATION", "");
+    set_define(f, options.occlude_specular_float,
+        "LIT_OCCLUDE_SPECULAR_FLOAT", "");
+    set_define(f, options.separate_ambient,
+        "LIT_SEPARATE_AMBIENT", "");
+    set_define(f, options.light_map, "LIT_LIGHTMAP", "");
+    set_define(f, options.dir_light_map, "LIT_DIR_LIGHTMAP", "");
+    set_define(f, options.skybox_intensity_positive,
+        "LIT_SKYBOX_INTENSITY", "");
+    // prepareForwardPass: set from the clustered options
+    // whether or not clustered lighting itself is on
+    set_define(f, options.clustered_shadows,
+        "LIT_CLUSTERED_SHADOWS", "");
+    set_define(f, options.clustered_area_lights,
+        "LIT_CLUSTERED_AREA_LIGHTS", "");
+    set_define(f, has_tbn, "LIT_TBN", "");
+    set_define(f, add_ambient, "LIT_ADD_AMBIENT", "");
+    set_define(f, options.has_tangents, "LIT_TANGENTS", "");
+    set_define(f, options.use_normals, "LIT_USE_NORMALS", "");
+    set_define(f, options.use_clear_coat_normals,
+        "LIT_USE_CLEARCOAT_NORMALS", "");
+    set_define(f, options.use_refraction, "LIT_REFRACTION", "");
+    set_define(f, options.use_dynamic_refraction,
+        "LIT_DYNAMIC_REFRACTION", "");
+    set_define(f, options.dispersion, "LIT_DISPERSION", "");
+    set_define(f, options.use_diffuse_transmission,
+        "LIT_DIFFUSE_TRANSMISSION", "");
+    set_define(f, options.use_heights, "LIT_HEIGHTS", "");
+    set_define(f, options.opacity_fades_specular,
+        "LIT_OPACITY_FADES_SPECULAR", "");
+    set_define(f, options.alpha_to_coverage,
+        "LIT_ALPHA_TO_COVERAGE", "");
+    set_define(f, options.alpha_test, "LIT_ALPHA_TEST", "");
+    set_define(f, options.use_msdf, "LIT_MSDF", "");
+    set_define(f, options.ssao, "LIT_SSAO", "");
+    set_define(f, options.use_ao, "LIT_AO", "");
+    set_define(f, options.msdf_text_attribute,
+        "LIT_MSDF_TEXT_ATTRIBUTE", "");
+    set_define(f, true, "LIT_FRESNEL_MODEL",
+        options.fresnel_model.as_str());
+    set_define(f, true, "LIT_NONE_SLICE_MODE",
+        options.nine_sliced_mode.as_str());
+    set_define(f, true, "LIT_BLEND_TYPE",
+        options.blend_type.as_str());
+    set_define(f, true, "LIT_CUBEMAP_PROJECTION",
+        options.cube_map_projection.as_str());
+    set_define(f, true, "LIT_OCCLUDE_SPECULAR",
+        options.occlude_specular.as_str());
+    set_define(f, true, "LIT_REFLECTION_SOURCE",
+        options.reflection_source.as_str());
+    set_define(f, true, "LIT_AMBIENT_SOURCE",
+        options.ambient_source.as_str());
+    set_define(f, true, "{lightingUv}",
+        options.lighting_uv.as_str());
+    set_define(f, true, "{reflectionDecode}",
+        options.reflection_decode.as_str());
+    set_define(f, true, "{reflectionCubemapDecode}",
+        options.reflection_cubemap_decode.as_str());
+    set_define(f, true, "{ambientDecode}",
+        options.ambient_decode.as_str());
+    set_define(f, true, "{LIT_ENV_ATLAS}",
+        if options.use_scene_env {
+            "scene_envAtlas"
+        } else {
+            "texture_envAtlas"
+        });
+    set_define(f, true, "{LIT_ENV_CUBEMAP}",
+        if options.use_scene_env {
+            "scene_skybox"
+        } else {
+            "texture_cubeMap"
+        });
+
+    // _setupLightingDefines: area lights are used when
+    // clustered area lights are enabled or any light has an
+    // area shape (prepareForwardPass hasAreaLights); the
+    // AREA_LIGHTS define pulls ltcPS from the merged
+    // area-light feature collection
+    let mut has_area_lights = options.clustered_lighting
+        && options.clustered_area_lights;
+    let mut a = 0;
+    while a < options.lights.len() {
+        if options.lights[a].shape != "PUNCTUAL" {
+            has_area_lights = true;
+        }
+        a += 1;
+    }
+    set_define(f, true, "LIGHT_COUNT",
+        format!("{}", options.lights.len()).as_str());
+    set_define(f, has_area_lights, "AREA_LIGHTS", "true");
+    if options.clustered_lighting && lighting {
+        set_define(f, true, "LIT_CLUSTERED_LIGHTS", "");
+        set_define(f, options.clustered_cookies,
+            "CLUSTER_COOKIES", "");
+        if options.clustered_area_lights {
+            set_define(f, true, "CLUSTER_AREALIGHTS", "");
+            // only the enabled shapes compile in
+            // (1 << LIGHTSHAPE_RECT/DISK/SPHERE = 2/4/8)
+            set_define(f,
+                options.clustered_area_shapes & (1 << 1) != 0,
+                "CLUSTER_AREALIGHT_RECT", "");
+            set_define(f,
+                options.clustered_area_shapes & (1 << 2) != 0,
+                "CLUSTER_AREALIGHT_DISK", "");
+            set_define(f,
+                options.clustered_area_shapes & (1 << 3) != 0,
+                "CLUSTER_AREALIGHT_SPHERE", "");
+        }
+        set_define(f, options.light_mask_dynamic,
+            "CLUSTER_MESH_DYNAMIC_LIGHTS", "");
+        if options.clustered_shadows && !options.no_shadow {
+            set_define(f, true, "CLUSTER_SHADOWS", "");
+            set_define(f, true,
+                format!("SHADOW_KIND_{}",
+                    options.clustered_shadow_kind).as_str(),
+                "");
+            set_define(f, true,
+                format!("CLUSTER_SHADOW_TYPE_{}",
+                    options.clustered_shadow_kind).as_str(),
+                "");
+        }
+    }
+    let mut i = 0;
+    while i < options.lights.len() {
+        let light = &options.lights[i];
+        if options.clustered_lighting
+            && light.light_type != "DIRECTIONAL"
+        {
+            i += 1;
+            continue;
+        }
+        let cast = light.cast_shadow && !options.no_shadow;
+        set_define(f, true,
+            format!("LIGHT{}", i).as_str(), "true");
+        set_define(f, true,
+            format!("LIGHT{}TYPE", i).as_str(),
+            light.light_type.as_str());
+        set_define(f, true,
+            format!("LIGHT{}SHADOWTYPE", i).as_str(),
+            light.shadow_type.as_str());
+        // upstream: shape only counts with area lights on,
+        // otherwise the light compiles as punctual
+        set_define(f, true,
+            format!("LIGHT{}SHAPE", i).as_str(),
+            if has_area_lights {
+                light.shape.as_str()
+            } else {
+                "PUNCTUAL"
+            });
+        set_define(f, true,
+            format!("LIGHT{}FALLOFF", i).as_str(),
+            light.falloff.as_str());
+        set_define(f, light.affect_specularity,
+            format!("LIGHT{}AFFECT_SPECULARITY", i).as_str(),
+            "true");
+        set_define(f, light.cookie,
+            format!("LIGHT{}COOKIE", i).as_str(), "true");
+        if light.cookie {
+            set_define(f, true,
+                format!("{{LIGHT{}COOKIE_CHANNEL}}", i).as_str(),
+                light.cookie_channel.as_str());
+        }
+        set_define(f, cast,
+            format!("LIGHT{}CASTSHADOW", i).as_str(), "true");
+        if cast {
+            set_define(f, true,
+                format!("SHADOW_KIND_{}", light.shadow_kind)
+                    .as_str(),
+                "true");
+            // PCF/PCSS sample a depth texture through a
+            // comparison sampler: LIGHT{i}SHADOW_PCF makes
+            // lightDeclarationPS declare light{i}_shadowMap
+            // sampler2DShadow/samplerCubeShadow (the
+            // SHADOWMAP_ACCEPT parameter type); VSM keeps
+            // the plain sampler2D/samplerCube declaration
+            // its TEXTURE_ACCEPT helpers take. Without this
+            // define a shadow-casting light assembled with
+            // a sampler2D shadow map feeding PCF helpers --
+            // text no GLSL compiler accepts.
+            set_define(f, light.shadow_kind != "VSM",
+                format!("LIGHT{}SHADOW_PCF", i).as_str(), "");
+            set_define(f, light.light_type == "DIRECTIONAL",
+                "SHADOW_DIRECTIONAL", "true");
+            // directional and local PCSS use different
+            // code, included separately (shadowSoftPS from
+            // directional-pcss vs shadowPCSSPS from local)
+            if light.shadow_kind == "PCSS" {
+                set_define(f, true,
+                    if light.light_type == "DIRECTIONAL" {
+                        "SHADOW_KIND_PCSS_DIRECTIONAL"
+                    } else {
+                        "SHADOW_KIND_PCSS_LOCAL"
+                    },
+                    "true");
+            }
+        }
+        i += 1;
+    }
+}
+
+// ---- assembly ------------------------------------------------
+
+#[derive(Drop, Clone, Debug)]
+pub struct LitProgram {
+    pub plan: LitProgramPlan,
+    pub vertex_source: String,
+    pub fragment_source: String,
+    pub executed: bool,
+    pub validated: bool,
+    pub compile_blocked: bool,
+}
+
+// Plan + complete VS/PS text through preprocessor.rt over the
+// real transcribed chunk bodies (scene + merged lit feature
+// collections + runtime chunks). Loud on chunks in no merged
+// collection and on any unresolved #include.
+pub fn assemble_lit_program(
+    options: &LitAssemblyOptions,
+) -> GraphicsResult<LitProgram> {
+    let plan = plan_lit_program(options)?;
+    let collection =
+        build_collection(options, plan.varyings.as_slice())?;
+    let mut pp = PreprocessOptions::new();
+    pp.strip_defines = true;
+    pp.source_name = str_of("litMainVS");
+    let vertex_source = collection.preprocess(
+        "#include \"litMainVS\"\n", &plan.v_defines, &pp,
+    )?;
+    pp.source_name = str_of("litMainPS");
+    let fragment_source = collection.preprocess(
+        "#include \"litMainPS\"\n", &plan.f_defines, &pp,
+    )?;
+    if vertex_source.contains("#include")
+        || fragment_source.contains("#include")
+    {
+        return Err(GraphicsError::new(
+            "lit assembly left an unresolved #include",
+        ));
+    }
+    Ok(LitProgram {
+        plan,
+        vertex_source,
+        fragment_source,
+        executed: false,
+        validated: false,
+        compile_blocked: true,
+    })
+}
+
+// ---- validator / compiler: loud blocked ----------------------
+
+// Candidate validators probed in this VM on 2026-12-31 with
+// `command -v`: naga, tint, wgpu, glslangValidator, glslang,
+// spirv-val, spirv-as, cargo, rustc all missing. No validator
+// is linked into this crate either, so validation is blocked
+// until one is vendored/wired with a negative probe; the
+// assembled text must never be reported as validated.
+pub const VALIDATOR_CANDIDATES: &[(&str, &str)] = &[
+    ("naga", "missing in VM (command -v, 2026-12-31)"),
+    ("tint", "missing in VM (command -v, 2026-12-31)"),
+    ("wgpu", "missing in VM (command -v, 2026-12-31)"),
+    ("glslangValidator",
+        "missing in VM (command -v, 2026-12-31)"),
+    ("spirv-val", "missing in VM (command -v, 2026-12-31)"),
+];
+
+pub fn validate_shader_text(
+    language: ShaderLanguage,
+    source: &str,
+) -> GraphicsResult<()> {
+    if source == "" {
+        return Err(GraphicsError::new(
+            "cannot validate empty shader source",
+        ));
+    }
+    Err(GraphicsError::blocked(
+        format!(
+            "{} shader validation: no naga/tint/wgpu/\
+             glslangValidator/spirv-val validator available \
+             or linked (probed missing 2026-12-31); assembled \
+             text is not validated",
+            language.value()
+        )
+        .as_str(),
+    ))
+}
+
+// Compile an assembled lit program through Shader.compile
+// (hb_pc_spirv subset lowering, contract door). Returns
+// the compiled Shader: ready=true scoped to this exact
+// assembled text, words via compiled_words(stage). A
+// variant outside the subset (rich shadow-cookie/ssao,
+// clustered, refraction device-header macro gaps)
+// propagates loud blocked naming
+// the construct and no Shader is returned -- callers who
+// need the partial/blocked flags build the Shader from
+// the program text themselves. WGSL programs stay blocked
+// (no frontend). Executed stays false: this compiles, it
+// does not run on a GPU.
+pub fn compile_lit_program(
+    program: &LitProgram,
+) -> GraphicsResult<Shader> {
+    let mut definition = ShaderDefinition::graphics(
+        "lit",
+        program.vertex_source.as_str(),
+        program.fragment_source.as_str(),
+    );
+    definition.language = program.plan.language;
+    definition.attributes = program.plan.attributes.clone();
+    let mut shader = Shader::new(0, &definition, false)?;
+    shader.compile()?;
+    Ok(shader)
+}

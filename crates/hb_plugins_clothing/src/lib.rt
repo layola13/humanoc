@@ -1,0 +1,423 @@
+// hb_plugins_clothing: garment fitting for HumanBuild (line 8).
+//
+// P1 scope: mhclo-style anchor fitting first (mhclo.rt), garment
+// template registry and body-dynamics profile parameters as X-macro
+// lists (garment.rt). Pattern drafting and cloth simulation are
+// registered as deferred in garment.rt, not implemented (PLAN P4).
+//
+// Wiring: bake.rt turns a fitted garment into GLB-ready geometry
+// (positions + garment tris + delete-masked body tris);
+// examples/clothing drives fit -> bake -> GLB -> bob load() ->
+// render end to end (gen.ml mirrors mhclo/bake until hb_cli grows
+// a clothing command). bob_drive.rt is the honest ledger: ease
+// wired through that example, template selection unwired,
+// dynamics/pattern/cloth blocked.
+//
+// Scalars come from hb_math::scalar (canonical merged kit); BodyMesh
+// is replaced by the domain body type when hb_domain lands.
+
+pub mod bake;
+pub mod bob_drive;
+pub mod garment;
+pub mod mhclo;
+
+pub use bake::{bake_garment, bind_distance_stats, BakedGarment};
+
+pub use garment::{
+    template_by_id, DynamicsParam, DynamicsParamId, DynamicsSwitch, Fabric, FitKind,
+    GarmentTemplate, Slot, Surface, DYNAMICS_PARAMS, DYNAMICS_SWITCHES, GARMENT_TEMPLATES,
+};
+pub use mhclo::{
+    apply_anchor, apply_garment, delete_mask, fit_garment, normalize_bary, validate_anchor,
+    Anchor, Bary, BodyMesh, FitError, FittedGarment, Tri,
+};
+pub use hb_math::scalar::{rl, v3, vf, Real, V3};
+
+/// Self-checks + negative probes. Returns number of checks passed.
+/// Run by the P3 harness; not executed during transcription.
+pub fn selftest() -> Result<usize, &'static str> {
+    let checks = [
+        probes::empty_body_rejected(),
+        probes::nan_vertex_rejected(),
+        probes::delete_vert_out_of_range_rejected(),
+        probes::unknown_dynamics_rejected(),
+        probes::bind_apply_round_trip(),
+        probes::ease_room_sideways_term(),
+        probes::duplicate_delete_vert_rejected(),
+        probes::bary_clamp_normalized(),
+        probes::bary_gross_rejected(),
+        probes::apply_uses_normalized_bary(),
+        probes::apply_empty_anchors_rejected(),
+        probes::apply_bad_ease_rejected(),
+        probes::apply_empty_body_rejected(),
+        probes::delete_mask_duplicate_rejected(),
+        probes::delete_mask_out_of_range_rejected(),
+        probes::delete_mask_marks_verts(),
+        probes::bake_round_trip_drops_deleted_body_tris(),
+        probes::bake_bad_garment_tri_rejected(),
+        probes::bake_empty_garment_tris_rejected(),
+        probes::bind_distance_stats_checked(),
+    ];
+    let mut passed = 0usize;
+    for ok in checks.iter() {
+        if !ok {
+            return Err("clothing probe failed");
+        }
+        passed += 1;
+    }
+    if garment::GARMENT_TEMPLATE_COUNT != 16 || garment::DYNAMICS_PARAM_COUNT != 16 {
+        return Err("registry count mismatch");
+    }
+    passed += 1;
+
+    // Dynamics registry enum/strict validation + switch registry:
+    // enum and table agree, defaults validate, strict validate
+    // rejects what clamp_dynamics would leniently clamp, unknown
+    // ids fail loudly in both.
+    {
+        use garment::{DynamicsParamId, DynamicsSwitch, DYNAMICS_PARAMS, DYNAMICS_SWITCH_COUNT};
+        if DYNAMICS_SWITCH_COUNT != 4 {
+            return Err("dynamics switch count mismatch");
+        }
+        for d in DYNAMICS_PARAMS.iter() {
+            match DynamicsParamId::from_id(d.id) {
+                Some(p) if p.def().id == d.id && p.validate(d.default).is_ok() => {}
+                _ => return Err("dynamics enum/table mismatch"),
+            }
+        }
+        if DynamicsParamId::Weight.validate(300.0).is_err()
+            || DynamicsParamId::Weight.validate(300.1).is_ok()
+            || DynamicsParamId::Lateral.validate(f64::NAN).is_ok()
+            || DynamicsParamId::from_id("nope").is_some()
+            || garment::clamp_dynamics("weight", 9999.0) != Ok(300.0)
+        {
+            return Err("dynamics strict/lenient split wrong");
+        }
+        if DynamicsSwitch::from_id("self") != Some(DynamicsSwitch::SelfCollision)
+            || !DynamicsSwitch::SelfCollision.default()
+            || DynamicsSwitch::Palm.default()
+            || DynamicsSwitch::CalfVolume.id() != "calfVolume"
+            || DynamicsSwitch::from_id("nope").is_some()
+        {
+            return Err("dynamics switch registry wrong");
+        }
+        passed += 1;
+    }
+
+    // Bob drive ledger: 1 ease wired (examples/clothing bake ->
+    // GLB -> load(), bob-verified), 2 fitted templates unwired
+    // (mechanism proven, template selection unconsumed), 14
+    // deferred templates + 16 dynamics + 4 switches blocked;
+    // split pinned to the template registry fit kinds.
+    {
+        use bob_drive::{counts_match_registries, params_by_status, total_params, BobSurface, DriveStatus, Group, GROUPS};
+        if !counts_match_registries()
+            || total_params() != 37
+            || params_by_status(DriveStatus::Wired) != 1
+            || params_by_status(DriveStatus::Unwired) != 2
+            || params_by_status(DriveStatus::Blocked) != 34
+            || Group::from_id("nope").is_some()
+        {
+            return Err("clothing bob drive ledger mismatch");
+        }
+        for g in GROUPS.iter() {
+            if g.note.is_empty()
+                || ((g.status == DriveStatus::Blocked) != (g.surface == BobSurface::NoSurface))
+                || Group::from_id(g.id).map(|v| v.desc().id) != Some(g.id)
+            {
+                return Err("clothing bob drive group malformed");
+            }
+        }
+        passed += 1;
+    }
+    Ok(passed)
+}
+
+/// Negative probes. Each returns true when the bad input is rejected.
+pub mod probes {
+    use crate::garment::clamp_dynamics;
+    use crate::mhclo::{
+        apply_garment, delete_mask, fit_anchor, fit_garment, normalize_bary, Anchor, Bary,
+        BodyMesh, FitError, FittedGarment, Tri,
+    };
+    use hb_math::scalar::{rl, vf};
+
+    fn one_tri_body() -> BodyMesh {
+        BodyMesh {
+            verts: vec![vf(0.0, 0.0, 0.0), vf(1.0, 0.0, 0.0), vf(0.0, 1.0, 0.0)],
+            tris: vec![Tri { a: 0, b: 1, c: 2 }],
+        }
+    }
+
+    pub fn empty_body_rejected() -> bool {
+        let body = BodyMesh { verts: Vec::new(), tris: Vec::new() };
+        matches!(fit_anchor(&body, vf(0.0, 0.0, 0.1)), Err(FitError::EmptyBody))
+    }
+
+    pub fn nan_vertex_rejected() -> bool {
+        matches!(fit_anchor(&one_tri_body(), vf(f64::NAN, 0.0, 0.0)), Err(FitError::NonFiniteVertex))
+    }
+
+    pub fn delete_vert_out_of_range_rejected() -> bool {
+        let verts = vec![vf(0.25, 0.25, 0.01)];
+        match fit_garment(&one_tri_body(), &verts, vec![99], rl(0.0)) {
+            Err(FitError::DeleteVertOutOfRange) => true,
+            _ => false,
+        }
+    }
+
+    pub fn unknown_dynamics_rejected() -> bool {
+        clamp_dynamics("nope", 50.0).is_err() && clamp_dynamics("weight", f64::NAN).is_err()
+    }
+
+    /// ease_room keeps the sideways term: gap 0.01 head-on gives
+    /// 0.0032; d2 larger by 0.001 adds 6*0.001 = 0.006.
+    pub fn ease_room_sideways_term() -> bool {
+        let head_on = crate::mhclo::ease_limit(rl(0.01));
+        let sideways = crate::mhclo::ease_room(rl(0.01), rl(0.0011));
+        (head_on.0 - 0.0032).abs() < 1e-12 && (sideways.0 - 0.0092).abs() < 1e-12
+    }
+
+    pub fn duplicate_delete_vert_rejected() -> bool {
+        let verts = vec![vf(0.25, 0.25, 0.01)];
+        match fit_garment(&one_tri_body(), &verts, vec![1, 1], rl(0.0)) {
+            Err(FitError::DuplicateDeleteVert) => true,
+            _ => false,
+        }
+    }
+
+    /// Round trip: bind above the triangle, re-apply on the same body,
+    /// land back on the authored point.
+    pub fn bind_apply_round_trip() -> bool {
+        let body = one_tri_body();
+        let p = vf(0.25, 0.25, 0.02);
+        match fit_anchor(&body, p) {
+            Ok(anchor) => match crate::mhclo::apply_anchor(&body, &anchor, rl(0.0)) {
+                Ok(q) => q.sub(p).len().0 < 1e-9,
+                Err(_) => false,
+            },
+            Err(_) => false,
+        }
+    }
+
+    fn garment_with(delete_verts: Vec<u32>, ease: f64) -> FittedGarment {
+        FittedGarment { anchors: Vec::new(), delete_verts, ease: rl(ease) }
+    }
+
+    /// enrichPick clamp + renormalise: epsilon-negative weight clamps
+    /// to 0 and the rest rescale to sum 1; epsilon overshoot past a
+    /// corner clamps to exactly that corner.
+    pub fn bary_clamp_normalized() -> bool {
+        let edge = normalize_bary(Bary { u: rl(-0.00005), v: rl(0.5), w: rl(0.50005) });
+        let corner = normalize_bary(Bary { u: rl(1.0002), v: rl(-0.0001), w: rl(-0.0001) });
+        match (edge, corner) {
+            (Ok(e), Ok(c)) => {
+                e.u.0 == 0.0
+                    && (e.v.0 + e.w.0 - 1.0).abs() < 1e-12
+                    && (e.v.0 - 0.49997500125).abs() < 1e-9
+                    && c.u.0 == 1.0
+                    && c.v.0 == 0.0
+                    && c.w.0 == 0.0
+            }
+            _ => false,
+        }
+    }
+
+    /// Gross barycentric corruption is rejected, not clamped away:
+    /// weight below -1e-4, sum far from 1, non-finite weight.
+    pub fn bary_gross_rejected() -> bool {
+        let bad = [
+            Bary { u: rl(-0.01), v: rl(0.5), w: rl(0.51) },
+            Bary { u: rl(0.2), v: rl(0.2), w: rl(0.2) },
+            Bary { u: rl(1.01), v: rl(0.0), w: rl(0.0) },
+            Bary { u: rl(f64::NAN), v: rl(0.5), w: rl(0.5) },
+            Bary { u: rl(f64::INFINITY), v: rl(0.0), w: rl(0.0) },
+        ];
+        bad.iter()
+            .all(|b| matches!(normalize_bary(*b), Err(FitError::BarycentricInvalid)))
+    }
+
+    /// apply lands on the clamped + renormalised point, not the raw
+    /// stored weights: raw would give (0.5, 0.50005), normalised
+    /// (0.5/1.00005, 0.50005/1.00005).
+    pub fn apply_uses_normalized_bary() -> bool {
+        let anchor = Anchor {
+            tri: 0,
+            bary: Bary { u: rl(-0.00005), v: rl(0.5), w: rl(0.50005) },
+            offset: vf(0.0, 0.0, 0.0),
+            bind_distance: rl(0.0),
+        };
+        match crate::mhclo::apply_anchor(&one_tri_body(), &anchor, rl(0.0)) {
+            Ok(q) => {
+                (q.x.0 - 0.49997500125).abs() < 1e-9
+                    && (q.y.0 - 0.50002499875).abs() < 1e-9
+                    && q.z.0.abs() < 1e-12
+            }
+            Err(_) => false,
+        }
+    }
+
+    pub fn apply_empty_anchors_rejected() -> bool {
+        matches!(
+            apply_garment(&one_tri_body(), &garment_with(Vec::new(), 0.0)),
+            Err(FitError::EmptyGarment)
+        )
+    }
+
+    /// Bad ease is rejected up front even though a hand-built garment
+    /// bypassed fit_garment; NaN and infinity both fail.
+    pub fn apply_bad_ease_rejected() -> bool {
+        let body = one_tri_body();
+        let anchor = match fit_anchor(&body, vf(0.25, 0.25, 0.02)) {
+            Ok(a) => a,
+            Err(_) => return false,
+        };
+        let nan = FittedGarment {
+            anchors: vec![anchor],
+            delete_verts: Vec::new(),
+            ease: rl(f64::NAN),
+        };
+        let inf = FittedGarment {
+            anchors: vec![anchor],
+            delete_verts: Vec::new(),
+            ease: rl(f64::INFINITY),
+        };
+        matches!(apply_garment(&body, &nan), Err(FitError::BadEase))
+            && matches!(apply_garment(&body, &inf), Err(FitError::BadEase))
+    }
+
+    pub fn apply_empty_body_rejected() -> bool {
+        let body = one_tri_body();
+        let anchor = match fit_anchor(&body, vf(0.25, 0.25, 0.02)) {
+            Ok(a) => a,
+            Err(_) => return false,
+        };
+        let garment = FittedGarment {
+            anchors: vec![anchor],
+            delete_verts: Vec::new(),
+            ease: rl(0.0),
+        };
+        let empty = BodyMesh { verts: Vec::new(), tris: Vec::new() };
+        matches!(apply_garment(&empty, &garment), Err(FitError::EmptyBody))
+    }
+
+    /// delete_mask validates like fit_garment: a duplicate index is
+    /// corruption, not an idempotent mask set.
+    pub fn delete_mask_duplicate_rejected() -> bool {
+        matches!(
+            delete_mask(&one_tri_body(), &garment_with(vec![1, 1], 0.0)),
+            Err(FitError::DuplicateDeleteVert)
+        )
+    }
+
+    pub fn delete_mask_out_of_range_rejected() -> bool {
+        matches!(
+            delete_mask(&one_tri_body(), &garment_with(vec![99], 0.0)),
+            Err(FitError::DeleteVertOutOfRange)
+        )
+    }
+
+    pub fn delete_mask_marks_verts() -> bool {
+        match delete_mask(&one_tri_body(), &garment_with(vec![0, 2], 0.0)) {
+            Ok(mask) => mask == vec![true, false, true],
+            Err(_) => false,
+        }
+    }
+
+    /// Bake round trip: fit a 3-vertex garment above the body tri,
+    /// bake with ease; positions land ease above the authored
+    /// points, garment tris pass through, and the sole body tri is
+    /// dropped because a corner is a delete-vert.
+    pub fn bake_round_trip_drops_deleted_body_tris() -> bool {
+        use crate::bake::bake_garment;
+        let body = one_tri_body();
+        let authored = vec![
+            vf(0.1, 0.1, 0.02),
+            vf(0.6, 0.1, 0.02),
+            vf(0.1, 0.6, 0.02),
+        ];
+        let garment = match fit_garment(&body, &authored, vec![0], rl(0.005)) {
+            Ok(g) => g,
+            Err(_) => return false,
+        };
+        match bake_garment(&body, &garment, &[Tri { a: 0, b: 1, c: 2 }]) {
+            Ok(baked) => {
+                baked.positions.len() == 3
+                    && baked.tris == vec![Tri { a: 0, b: 1, c: 2 }]
+                    && baked.kept_body_tris.is_empty()
+                    && baked.deleted_body_verts == 1
+                    && baked
+                        .positions
+                        .iter()
+                        .zip(authored.iter())
+                        .all(|(p, a)| (p.z.0 - a.z.0 - 0.005).abs() < 1e-9)
+            }
+            Err(_) => false,
+        }
+    }
+
+    pub fn bake_bad_garment_tri_rejected() -> bool {
+        use crate::bake::bake_garment;
+        let body = one_tri_body();
+        let garment = match fit_garment(&body, &[vf(0.25, 0.25, 0.02)], Vec::new(), rl(0.0)) {
+            Ok(g) => g,
+            Err(_) => return false,
+        };
+        matches!(
+            bake_garment(&body, &garment, &[Tri { a: 0, b: 1, c: 0 }]),
+            Err(FitError::AnchorOutOfRange)
+        )
+    }
+
+    pub fn bake_empty_garment_tris_rejected() -> bool {
+        use crate::bake::bake_garment;
+        let body = one_tri_body();
+        let garment = match fit_garment(&body, &[vf(0.25, 0.25, 0.02)], Vec::new(), rl(0.0)) {
+            Ok(g) => g,
+            Err(_) => return false,
+        };
+        matches!(bake_garment(&body, &garment, &[]), Err(FitError::EmptyGarment))
+    }
+
+    /// Bind-distance stats: mean/max over anchors; empty garment
+    /// and a corrupted (negative) stored distance fail loudly.
+    pub fn bind_distance_stats_checked() -> bool {
+        use crate::bake::bind_distance_stats;
+        use crate::mhclo::Anchor;
+        let body = one_tri_body();
+        let garment = match fit_garment(
+            &body,
+            &[vf(0.25, 0.25, 0.02), vf(0.25, 0.25, 0.06)],
+            Vec::new(),
+            rl(0.0),
+        ) {
+            Ok(g) => g,
+            Err(_) => return false,
+        };
+        let stats_ok = match bind_distance_stats(&garment) {
+            Ok((mean, max)) => {
+                (mean.0 - 0.04).abs() < 1e-9 && (max.0 - 0.06).abs() < 1e-9
+            }
+            Err(_) => false,
+        };
+        let corrupt = FittedGarment {
+            anchors: vec![Anchor {
+                tri: 0,
+                bary: Bary { u: rl(1.0), v: rl(0.0), w: rl(0.0) },
+                offset: vf(0.0, 0.0, 0.0),
+                bind_distance: rl(-0.01),
+            }],
+            delete_verts: Vec::new(),
+            ease: rl(0.0),
+        };
+        stats_ok
+            && matches!(
+                bind_distance_stats(&garment_with(Vec::new(), 0.0)),
+                Err(FitError::EmptyGarment)
+            )
+            && matches!(
+                bind_distance_stats(&corrupt),
+                Err(FitError::BarycentricInvalid)
+            )
+    }
+}

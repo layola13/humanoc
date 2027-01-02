@@ -1,0 +1,406 @@
+// hb_gpu::scene_glb_material — glTF primitive
+// material reading for scene_glb (texture line,
+// 2027-01-01; split for the 1000-line cap):
+// pbrMetallicRoughness baseColorFactor +
+// baseColorTexture (image decoded via
+// scene_image, sampler wrap/filter,
+// KHR_texture_transform), metallic/roughness
+// factors, emissiveFactor, alphaMode/cutoff,
+// doubleSided. Normal/metallic-roughness/
+// occlusion/emissive texture maps are named in
+// GlbMaterial::unconsumed, never silently
+// dropped. Factors are linear-sRGB verbatim
+// (glTF), carried unconverted.
+
+use crate::scene_glb::{
+    as_arr, as_count, as_num, err, err_at,
+    opt_count, read_buffer_view,
+};
+use crate::scene_image::{decode_image, RgbaImage};
+use crate::scene_package::Json;
+
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GlbAlphaMode {
+    Opaque,
+    Mask,
+    Blend,
+}
+
+/// One primitive's glTF material, factors verbatim
+/// (baseColorFactor/emissiveFactor are linear-sRGB in
+/// glTF, carried unconverted; the consumer owns the
+/// colour-space call).
+#[derive(Drop, Clone, Debug)]
+pub struct GlbMaterial {
+    pub name: String,
+    pub base_color: [f32; 4],
+    pub metallic: f32,
+    pub roughness: f32,
+    pub emissive: [f32; 3],
+    pub alpha_mode: GlbAlphaMode,
+    pub alpha_cutoff: f32,
+    pub double_sided: bool,
+    /// Decoded baseColorTexture image, when stated.
+    pub base_color_image: Option<RgbaImage>,
+    /// Sampler wrap (glTF enum: 33071 clamp, 33648
+    /// mirrored repeat, 10497 repeat; default repeat).
+    pub wrap_s: u32,
+    pub wrap_t: u32,
+    /// magFilter NEAREST (9728) stated.
+    pub filter_nearest: bool,
+    /// KHR_texture_transform (offset, scale, rotation
+    /// radians) on the base colour map, when stated.
+    pub uv_transform: Option<([f32; 2], [f32; 2], f32)>,
+    /// Material channels present but not consumed
+    /// (normalTexture etc.), named for the report.
+    pub unconsumed: Vec<String>,
+}
+
+fn opt_num(v: Option<&Json>, what: &str)
+    -> Result<Option<f64>, String>
+{
+    match v {
+        None => Ok(None),
+        Some(_) => Ok(Some(as_num(v, what)?)),
+    }
+}
+
+fn factor_arr(v: Option<&Json>, what: &str, n: usize)
+    -> Result<Option<Vec<f32>>, String>
+{
+    match v {
+        None => Ok(None),
+        Some(j) => {
+            let items = as_arr(Some(j), what)?;
+            if items.len() != n {
+                return Err(err_at(
+                    "material factor wrong length", what));
+            }
+            let mut out: Vec<f32> = Vec::new();
+            let mut i = 0;
+            while i < n {
+                let x = as_num(Some(&items[i]), what)?;
+                if !x.is_finite() {
+                    return Err(err_at(
+                        "material factor non-finite", what));
+                }
+                out.push(x as f32);
+                i += 1;
+            }
+            Ok(Some(out))
+        }
+    }
+}
+
+/// One GLB image: bufferView bytes + mimeType, or a
+/// data: URI. An external uri image in a GLB refuses
+/// (the .gltf normalizer embeds those; a GLB naming an
+/// external picture is not self-contained).
+fn read_image(
+    root: &Json,
+    bin: &[u8],
+    index: usize,
+    mat_name: &str,
+) -> Result<RgbaImage, String> {
+    let images = as_arr(root.get("images"), "images")?;
+    if index >= images.len() {
+        return Err(err_at("image index out of range",
+                          mat_name));
+    }
+    let img = &images[index];
+    let mime = match img.get("mimeType") {
+        Some(Json::Str(s)) => s.as_str(),
+        _ => "",
+    };
+    if let Some(bv) = img.get("bufferView") {
+        let view = read_buffer_view(
+            root, as_count(Some(bv), "image.bufferView")?)?;
+        let start = view.byte_offset;
+        let end = start + view.byte_length;
+        if end > bin.len() {
+            return Err(err_at(
+                "image bufferView overruns BIN", mat_name));
+        }
+        return decode_image(&bin[start..end], mime,
+                            mat_name);
+    }
+    if let Some(Json::Str(uri)) = img.get("uri") {
+        if let Some(rest) = uri.strip_prefix("data:") {
+            return decode_data_uri(rest, mat_name);
+        }
+        return Err(err_at(
+            "GLB image has external uri (not embedded)",
+            uri.as_str()));
+    }
+    Err(err_at("image has no bufferView or uri", mat_name))
+}
+
+fn decode_data_uri(
+    rest: &str,
+    mat_name: &str,
+) -> Result<RgbaImage, String> {
+    // data:[<mime>][;base64],<payload>
+    let comma = match rest.find(',') {
+        Some(c) => c,
+        None => return Err(err_at(
+            "data URI image malformed", mat_name)),
+    };
+    let head = &rest[..comma];
+    let payload = &rest[comma + 1..];
+    let (mime, b64) = match head.strip_suffix(";base64") {
+        Some(m) => (m, true),
+        None => (head, false),
+    };
+    if !b64 {
+        return Err(err_at(
+            "data URI image not base64", mat_name));
+    }
+    let bytes = base64_decode(payload).map_err(|e| {
+        err_at(e.as_str(), mat_name)
+    })?;
+    decode_image(&bytes, mime, mat_name)
+}
+
+fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
+    let val = |c: u8| -> Result<u32, String> {
+        match c {
+            b'A'..=b'Z' => Ok((c - b'A') as u32),
+            b'a'..=b'z' => Ok((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Ok((c - b'0' + 52) as u32),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(err("base64 character invalid")),
+        }
+    };
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut acc: u32 = 0;
+    let mut nbits = 0u32;
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        i += 1;
+        if c == b'=' {
+            break;
+        }
+        if c == b'\n' || c == b'\r' || c == b' ' {
+            continue;
+        }
+        acc = (acc << 6) | val(c)?;
+        nbits += 6;
+        if nbits >= 8 {
+            nbits -= 8;
+            out.push((acc >> nbits) as u8);
+        }
+    }
+    Ok(out)
+}
+
+/// Primitive material by index (see GlbMaterial).
+pub(crate) fn read_material(
+    root: &Json,
+    bin: &[u8],
+    index: usize,
+) -> Result<GlbMaterial, String> {
+    let materials = as_arr(root.get("materials"),
+                           "materials")?;
+    if index >= materials.len() {
+        return Err(err("material index out of range"));
+    }
+    let m = &materials[index];
+    let name = match m.get("name") {
+        Some(Json::Str(s)) => s.clone(),
+        _ => format!("material{}", index),
+    };
+    let mut unconsumed: Vec<String> = Vec::new();
+    let mut note = |unconsumed: &mut Vec<String>,
+                    channel: &str| {
+        let tag = format!("{}:{}", name, channel);
+        if !unconsumed.contains(&tag) {
+            unconsumed.push(tag);
+        }
+    };
+    let pbr = m.get("pbrMetallicRoughness");
+    let mut base_color = [1.0f32, 1.0, 1.0, 1.0];
+    let mut metallic = 1.0f32;
+    let mut roughness = 1.0f32;
+    let mut image: Option<RgbaImage> = None;
+    let mut wrap_s = 10497u32;
+    let mut wrap_t = 10497u32;
+    let mut filter_nearest = false;
+    let mut uv_transform = None;
+    if let Some(pbr) = pbr {
+        if let Some(f) = factor_arr(
+            pbr.get("baseColorFactor"),
+            "baseColorFactor", 4)? {
+            base_color = [f[0], f[1], f[2], f[3]];
+        }
+        if let Some(v) = opt_num(
+            pbr.get("metallicFactor"), "metallicFactor")? {
+            metallic = v as f32;
+        }
+        if let Some(v) = opt_num(
+            pbr.get("roughnessFactor"),
+            "roughnessFactor")? {
+            roughness = v as f32;
+        }
+        if pbr.get("metallicRoughnessTexture").is_some() {
+            note(&mut unconsumed,
+                 "metallicRoughnessTexture");
+        }
+        if let Some(tex) = pbr.get("baseColorTexture") {
+            let texcoord = opt_count(
+                tex.get("texCoord"),
+                "baseColorTexture.texCoord")?;
+            if texcoord != 0 {
+                return Err(err_at(
+                    "baseColorTexture texCoord != 0 \
+                     (only TEXCOORD_0 consumed)",
+                    name.as_str()));
+            }
+            if let Some(ext) = tex.get("extensions") {
+                if let Some(t) =
+                    ext.get("KHR_texture_transform") {
+                    let off = factor_arr(
+                        t.get("offset"),
+                        "KHR_texture_transform.offset",
+                        2)?;
+                    let scale = factor_arr(
+                        t.get("scale"),
+                        "KHR_texture_transform.scale",
+                        2)?;
+                    let rot = opt_num(
+                        t.get("rotation"),
+                        "KHR_texture_transform.rotation")?;
+                    uv_transform = Some((
+                        match off {
+                            Some(f) => [f[0], f[1]],
+                            None => [0.0, 0.0],
+                        },
+                        match scale {
+                            Some(f) => [f[0], f[1]],
+                            None => [1.0, 1.0],
+                        },
+                        rot.unwrap_or(0.0) as f32,
+                    ));
+                }
+            }
+            let tex_index = as_count(
+                tex.get("index"), "baseColorTexture.index")?;
+            let textures = as_arr(root.get("textures"),
+                                  "textures")?;
+            if tex_index >= textures.len() {
+                return Err(err_at(
+                    "texture index out of range",
+                    name.as_str()));
+            }
+            let texture = &textures[tex_index];
+            if let Some(s) = texture.get("sampler") {
+                let si = as_count(Some(s),
+                                  "texture.sampler")?;
+                let samplers = as_arr(
+                    root.get("samplers"), "samplers")?;
+                if si >= samplers.len() {
+                    return Err(err_at(
+                        "sampler index out of range",
+                        name.as_str()));
+                }
+                let sampler = &samplers[si];
+                wrap_s = match sampler.get("wrapS") {
+                    Some(v) => as_count(
+                        Some(v), "sampler.wrapS")? as u32,
+                    None => 10497,
+                };
+                wrap_t = match sampler.get("wrapT") {
+                    Some(v) => as_count(
+                        Some(v), "sampler.wrapT")? as u32,
+                    None => 10497,
+                };
+                if let Some(v) = sampler.get("magFilter") {
+                    filter_nearest = as_count(
+                        Some(v), "sampler.magFilter")?
+                        == 9728;
+                }
+            }
+            let source = match texture.get("source") {
+                Some(v) => as_count(
+                    Some(v), "texture.source")?,
+                None => {
+                    // KHR_texture_basisu etc.: named
+                    // unconsumed, no image sampled.
+                    note(&mut unconsumed,
+                         "baseColorTexture(no source)");
+                    usize::MAX
+                }
+            };
+            if source != usize::MAX {
+                image = Some(read_image(
+                    root, bin, source, name.as_str())?);
+            }
+        }
+    }
+    let channels = ["normalTexture", "occlusionTexture",
+                    "emissiveTexture"];
+    let mut ci = 0;
+    while ci < channels.len() {
+        if m.get(channels[ci]).is_some() {
+            note(&mut unconsumed, channels[ci]);
+        }
+        ci += 1;
+    }
+    if m.get("pbrSpecularGlossiness").is_some()
+        || match m.get("extensions") {
+            Some(e) => e.get(
+                "KHR_materials_pbrSpecularGlossiness")
+                .is_some(),
+            None => false,
+        }
+    {
+        note(&mut unconsumed, "pbrSpecularGlossiness");
+    }
+    let emissive = match factor_arr(
+        m.get("emissiveFactor"), "emissiveFactor", 3)? {
+        Some(f) => [f[0], f[1], f[2]],
+        None => [0.0, 0.0, 0.0],
+    };
+    let alpha_mode = match m.get("alphaMode") {
+        None => GlbAlphaMode::Opaque,
+        Some(Json::Str(s)) => match s.as_str() {
+            "OPAQUE" => GlbAlphaMode::Opaque,
+            "MASK" => GlbAlphaMode::Mask,
+            "BLEND" => GlbAlphaMode::Blend,
+            other => return Err(err_at(
+                "material alphaMode unknown", other)),
+        },
+        Some(_) => return Err(err_at(
+            "material alphaMode not a string",
+            name.as_str())),
+    };
+    let alpha_cutoff = opt_num(
+        m.get("alphaCutoff"), "alphaCutoff")?
+        .unwrap_or(0.5) as f32;
+    let double_sided = match m.get("doubleSided") {
+        Some(Json::Bool(b)) => *b,
+        Some(_) => return Err(err_at(
+            "material doubleSided not a boolean",
+            name.as_str())),
+        None => false,
+    };
+    Ok(GlbMaterial {
+        name,
+        base_color,
+        metallic,
+        roughness,
+        emissive,
+        alpha_mode,
+        alpha_cutoff,
+        double_sided,
+        base_color_image: image,
+        wrap_s,
+        wrap_t,
+        filter_nearest,
+        uv_transform,
+        unconsumed,
+    })
+}

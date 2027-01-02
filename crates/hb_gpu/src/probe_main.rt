@@ -1,0 +1,829 @@
+// hb_gpu_probe: spike binary entry (own crate root, built by
+// tools/gpu_build.ml, reached via `ocaml tools/humanoc.ml gpu`).
+//
+//   hb_gpu_probe [--size WxH] [--out FILE.ppm]
+//   hb_gpu_probe --triangle [--size WxH] [--out FILE.ppm]
+//   hb_gpu_probe --geometry [--size WxH]  (upload smoke, no frame)
+//   hb_gpu_probe --scene [--size WxH] [--out FILE.ppm]
+//   hb_gpu_probe --fog [--size WxH] [--out FILE.ppm]
+//                (deterministic raymarch fog, fog-buffer res,
+//                 two-sigma readback verified; docs/FOG_CHANNEL.md)
+//   hb_gpu_probe --fog-reflection [--size WxH] [--out FILE.ppm]
+//                (reflection-segment deterministic march probe
+//                 suite: analytic mirror/no-fog/truncation/
+//                 environment + CPU-mirror point/spot + glossy
+//                 blocked sentinel; no real ray tracing)
+//   hb_gpu_probe --fog-local [--size WxH] [--out FILE.ppm]
+//                (per-light bounding-quad march + shadow
+//                 atlas single tap, half res, off/single/
+//                 dual/occluded readback; FOG_CHANNEL s12)
+//   hb_gpu_probe --fog-upsample [--size WxH] [--out FILE.ppm]
+//                (half-res fog bilateral upsample to full +
+//                 IGN golden-ratio TAA history ping-pong,
+//                 bilinear/bilateral x single/taa16 leak +
+//                 stripe RMSE readback; FOG_CHANNEL s15)
+//   hb_gpu_probe --fog-chain [--size WxH] [--out FILE.ppm]
+//                (march->bilateral+TAA true chain: full+half
+//                 geometry, half-res march bound direct as
+//                 composite fog_half, dual-sigma/shadow/
+//                 edge/TAA lag-recovery readback, no CPU
+//                 fog/scene/depth upload; FOG_CHANNEL s18)
+//   hb_gpu_probe --ssao [--size WxH] [--out FILE.ppm]
+//                (half-res SSAO: 16-tap deterministic
+//                 hemisphere kernel + IGN rotation,
+//                 flat/occluder/off/repeat readback;
+//                 FAST_PIPELINE pass 5)
+//   hb_gpu_probe --ssr [--size WxH] [--out FILE.ppm]
+//                (fast SSR deterministic screen-space
+//                 raymarch: wall-hit/sky-env/thin-reject
+//                 + determinism rerun readback;
+//                 FAST_PIPELINE pass 4)
+//   hb_gpu_probe --scene-package scene.json [--view NAME]
+//                [--size WxH] [--out FILE.ppm]
+//                [--fog | --planar-floor | --planar-main]
+//                [--env-intensity X] [--env-box]
+//                (global env IBL, env_ibl: default
+//                 intensity 1 useSkybox-on; 0 is env
+//                 off, the A/B control; --env-box
+//                 enables box projection)
+//                (consume package + beside GLBs, draw it:
+//                 vertex input + depth + drawIndexed, fragment
+//                 consumes scene uniform; readback verified;
+//                 --fog: package draw writes linear depth,
+//                 fog march truncates at it, composite
+//                 L_surf*T+L_ins, dual-sigma/truncation proof;
+//                 planar reflection floor is part of the
+//                 default fast main frame whenever the
+//                 package has exactly one reflective floor
+//                 (welcome: mirrored camera renders the
+//                 World layer floor-excluded, HDR mip
+//                 planarReflectionMap + Matrix assigned
+//                 to the floor material gloss 0.93,
+//                 composite in-frame; --planar-floor is
+//                 an alias to the same chain);
+//                 --planar-main: mirrored-camera World
+//                 into one shared HDR+mip planar map
+//                 sampled in the main frame fragment by
+//                 both slab materials (line5 car);
+//                 FAST_PIPELINE pass 3)
+//   hb_gpu_probe --spirv-module [--size WxH]
+//                (strict SPIR-V gate + real
+//                 vkCreateShaderModule hand pair +
+//                 emitter modules + GLSL-subset lowered
+//                 lit-minimal pair, then the lowered
+//                 pair drawn one frame with every
+//                 readback pixel verified;
+//                 no ICD BLOCKED exit 3, no fallback)
+//   hb_gpu_probe --lit-draw [--size WxH] [--out FILE.ppm]
+//                (assembled lit pairs lowered + gated +
+//                 program-linked, then each pair drawn
+//                 through a real graphics pipeline built
+//                 from the link plan over grid geometry,
+//                 readback verified against analytic
+//                 centre colours; pc-render evidence
+//                 images written per pair beside --out
+//                 (default build/pc-render/lit-draw.ppm
+//                 stem) with a provenance sidecar --
+//                 PlayCanvas-render evidence registered
+//                 alongside bob, never into preview/;
+//                 no ICD BLOCKED exit 3, no fallback)
+//   hb_gpu_probe --selftest
+//
+// Default frame is the clear spike; --triangle runs the real
+// graphics pipeline (render pass + draw + per-pixel coverage
+// readback, pipeline.rt). Exit codes: 0 frame verified (or
+// selftest green);
+// 3 blocked — no ICD/device on this machine, registered loudly,
+// no frame written; 1 Vulkan/readback error; 2 bad arguments.
+// Unknown flags fail loudly; nothing degrades silently. The PPM
+// is a spike artefact, never acceptance evidence (bob is the
+// sole acceptance truth, docs/GPU_EVAL.md section 2).
+
+use hb_gpu::fog_frame::run_fog_frame;
+use hb_gpu::fog_reflection_frame::run_fog_reflection_frame;
+use hb_gpu::fog_local_frame::run_fog_local_frame;
+use hb_gpu::fog_upsample_frame::run_fog_upsample_frame;
+use hb_gpu::ssao_frame::run_ssao_frame;
+use hb_gpu::fog_chain_frame::run_fog_chain_frame;
+use hb_gpu::ssr_frame::run_ssr_frame;
+use hb_gpu::fog_package_frame::run_package_fog_frame;
+use hb_gpu::geometry::{run_upload_smoke, GeometryOutcome};
+use hb_gpu::env_ibl::set_env_in_uniform;
+use hb_gpu::package_frame::run_package_frame;
+use hb_gpu::planar_reflection::detect_reflective_floor;
+use hb_gpu::planar_main_frame::run_planar_main_frame;
+use hb_gpu::planar_reflection_frame::run_planar_reflection_frame;
+use hb_gpu::pipeline::run_triangle_frame;
+use hb_gpu::scene_consume::consume_scene;
+use hb_gpu::scene_frame::run_scene_frame;
+use hb_gpu::scene_package::parse_gpu_scene_json;
+use hb_gpu::probe::{ppm_bytes, run_clear_frame, ProbeOutcome};
+use hb_gpu::selftest;
+use hb_gpu::spirv_lit_draw::{
+    lit_pair_slug, lit_ppm_bytes, run_lit_draw_probe,
+    LitDrawOutcome,
+};
+use hb_gpu::spirv_module_frame::{
+    run_spirv_module_probe, SpirvModuleOutcome,
+};
+
+fn fail(code: u8, msg: &str) -> u8 {
+    eprintln!("hb_gpu_probe: {}", msg);
+    code
+}
+
+/// --scene-package: strict-parse scene.json, read part GLBs
+/// beside it, consume (mesh/material/light/camera/
+/// environment), draw through the package pipeline and
+/// verify readback (depth order + uniform mutations).
+fn run_scene_package(
+    path: &str,
+    view: Option<&str>,
+    width: u32,
+    height: u32,
+    out_path: &str,
+    fog: bool,
+    planar_floor: bool,
+    planar_main_flag: bool,
+    env_intensity: Option<f32>,
+    env_box: bool,
+) -> u8 {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => return fail(1, format!("reading {}: {}", path, e).as_str()),
+    };
+    let package = match parse_gpu_scene_json(text.as_str()) {
+        Ok(p) => p,
+        Err(e) => return fail(1, e.as_str()),
+    };
+    let dir = match path.rfind('/') {
+        Some(at) => String::from(&path[..at + 1]),
+        None => String::new(),
+    };
+    let mut consumed = match consume_scene(&package, view, |file| {
+        let full = format!("{}{}", dir, file);
+        std::fs::read(full.as_str())
+            .map_err(|e| format!("reading {}: {}", full, e))
+    }) {
+        Ok(c) => c,
+        Err(e) => return fail(1, e.as_str()),
+    };
+    // Global env IBL stated face (env_ibl): unstated
+    // packs mode 0 = intensity 1 default-on; the flags
+    // write stated intensity/box into the uniform copy.
+    if env_intensity.is_some() || env_box {
+        set_env_in_uniform(
+            &mut consumed.scene_uniform,
+            env_intensity.unwrap_or(1.0),
+            env_box,
+        );
+    }
+    println!(
+        "gpu: scene package frame {} view {} {}x{} draws {} \
+         ({} invisible skipped) verts {} idx {} lights {} \
+         materials {} fog {} sigma {} env_flag {} \
+         env_box_flag {}; bob remains acceptance truth",
+        consumed.frame_id, consumed.view_name, consumed.width,
+        consumed.height, consumed.draws.len(),
+        consumed.invisible_parts, consumed.mesh.vertices.len(),
+        consumed.mesh.indices.len(), consumed.light_count,
+        consumed.material_count,
+        if consumed.fog_plan.enabled { "on" } else { "off" },
+        consumed.fog_plan.sigma,
+        env_intensity.unwrap_or(1.0),
+        env_box
+    );
+    let mut i = 0;
+    while i < consumed.draws.len() {
+        let d = &consumed.draws[i];
+        println!(
+            "gpu: draw {} material {} range {}+{} shadow {} \
+             lod {} bounds_delta {:.6} node_instances {} \
+             node_trs {} unconsumed_attrs {}",
+            d.part_name, d.material_name, d.range.first_index,
+            d.range.index_count, d.cast_shadow, d.lod,
+            d.bounds_delta, d.node_instances,
+            d.node_transform_applied,
+            d.unconsumed_attributes.len()
+        );
+        i += 1;
+    }
+    // Planar reflection is part of the fast main frame,
+    // not a probe-only frame: a package with exactly one
+    // reflective floor (welcome) routes here by default;
+    // --planar-floor is an alias to the same chain and
+    // still fails loudly on a package with no such floor.
+    let planar_reflection_main = planar_floor
+        || (!fog && !planar_main_flag
+            && detect_reflective_floor(&consumed).is_ok());
+    if planar_reflection_main && !planar_floor {
+        println!(
+            "gpu: reflective floor detected; planar \
+             reflection composite is in the fast main frame"
+        );
+    }
+    let outcome = if planar_main_flag {
+        run_planar_main_frame(&consumed, width, height)
+    } else if planar_reflection_main {
+        run_planar_reflection_frame(&consumed, width, height)
+    } else if fog {
+        run_package_fog_frame(&package, &consumed, width, height)
+    } else {
+        run_package_frame(&consumed, width, height)
+    };
+    match outcome {
+        ProbeOutcome::Ok(frame) => {
+            let bytes = ppm_bytes(&frame);
+            match std::fs::write(out_path, &bytes[..]) {
+                Ok(()) => {
+                    println!(
+                        "gpu: scene-package{} frame ok {}x{} on {} \
+                         -> {} ({} bytes); spike artefact only, \
+                         bob remains acceptance truth",
+                        if planar_main_flag {
+                            " planar-main"
+                        } else if planar_reflection_main {
+                            " planar-reflection fast main frame"
+                        } else if fog {
+                            " fog"
+                        } else {
+                            ""
+                        },
+                        frame.width,
+                        frame.height,
+                        frame.device_name,
+                        out_path,
+                        bytes.len()
+                    );
+                    0
+                }
+                Err(e) => fail(
+                    1,
+                    format!("writing {} failed: {}", out_path, e)
+                        .as_str(),
+                ),
+            }
+        }
+        ProbeOutcome::Blocked(reason) => {
+            eprintln!("gpu: BLOCKED {}", reason);
+            3
+        }
+        ProbeOutcome::Err(reason) => fail(1, reason.as_str()),
+    }
+}
+
+fn parse_size(v: &str) -> Option<(u32, u32)> {
+    let mut parts = v.split('x');
+    let w = parts.next()?.parse::<u32>().ok()?;
+    let h = parts.next()?.parse::<u32>().ok()?;
+    if parts.next().is_some() || w == 0 || h == 0 || w > 8192 || h > 8192 {
+        return None;
+    }
+    Some((w, h))
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut argv: Vec<String> = Vec::new();
+    let mut first = true;
+    for a in std::env::args() {
+        if first {
+            first = false;
+        } else {
+            argv.push(a);
+        }
+    }
+    let mut width: u32 = 854;
+    let mut height: u32 = 480;
+    let mut out_path = String::from("build/gpu-clear.ppm");
+    let mut out_explicit = false;
+    let mut triangle = false;
+    let mut scene = false;
+    let mut fog = false;
+    let mut fog_reflection = false;
+    let mut fog_local = false;
+    let mut fog_upsample = false;
+    let mut ssao = false;
+    let mut fog_chain = false;
+    let mut ssr = false;
+    let mut planar_floor = false;
+    let mut planar_main_flag = false;
+    let mut env_intensity: Option<f32> = None;
+    let mut env_box = false;
+    let mut scene_package: Option<String> = None;
+    let mut view_name: Option<String> = None;
+    let mut geometry = false;
+    let mut spirv_module = false;
+    let mut lit_draw = false;
+    let mut selftest_only = false;
+    let mut i = 0;
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "--selftest" => {
+                selftest_only = true;
+                i += 1;
+            }
+            "--triangle" => {
+                triangle = true;
+                i += 1;
+            }
+            "--scene" => {
+                scene = true;
+                i += 1;
+            }
+            "--fog" => {
+                fog = true;
+                i += 1;
+            }
+            "--fog-reflection" => {
+                fog_reflection = true;
+                i += 1;
+            }
+            "--fog-local" => {
+                fog_local = true;
+                i += 1;
+            }
+            "--fog-upsample" => {
+                fog_upsample = true;
+                i += 1;
+            }
+            "--planar-floor" => {
+                planar_floor = true;
+                i += 1;
+            }
+            "--planar-main" => {
+                planar_main_flag = true;
+                i += 1;
+            }
+            "--env-box" => {
+                env_box = true;
+                i += 1;
+            }
+            "--env-intensity" => {
+                if i + 1 >= argv.len() {
+                    return fail(2,
+                        "--env-intensity needs a number");
+                }
+                match argv[i + 1].parse::<f32>() {
+                    Ok(v) if v >= 0.0 && v <= 16.0 => {
+                        env_intensity = Some(v);
+                    }
+                    _ => {
+                        return fail(2, format!(
+                            "--env-intensity must be a number \
+                             in 0..=16: {}", argv[i + 1])
+                            .as_str());
+                    }
+                }
+                i += 2;
+            }
+            "--fog-chain" => {
+                fog_chain = true;
+                i += 1;
+            }
+            "--ssao" => {
+                ssao = true;
+                i += 1;
+            }
+            "--ssr" => {
+                ssr = true;
+                i += 1;
+            }
+            "--geometry" => {
+                geometry = true;
+                i += 1;
+            }
+            "--spirv-module" => {
+                spirv_module = true;
+                i += 1;
+            }
+            "--lit-draw" => {
+                lit_draw = true;
+                i += 1;
+            }
+            "--scene-package" => {
+                if i + 1 >= argv.len() {
+                    return fail(2, "--scene-package needs scene.json path");
+                }
+                scene_package = Some(argv[i + 1].clone());
+                i += 2;
+            }
+            "--view" => {
+                if i + 1 >= argv.len() {
+                    return fail(2, "--view needs NAME");
+                }
+                view_name = Some(argv[i + 1].clone());
+                i += 2;
+            }
+            "--size" => {
+                if i + 1 >= argv.len() {
+                    return fail(2, "--size needs WxH");
+                }
+                match parse_size(argv[i + 1].as_str()) {
+                    Some((w, h)) => {
+                        width = w;
+                        height = h;
+                    }
+                    None => {
+                        return fail(
+                            2,
+                            format!("--size must be WxH within 1..=8192: {}", argv[i + 1])
+                                .as_str(),
+                        );
+                    }
+                }
+                i += 2;
+            }
+            "--out" => {
+                if i + 1 >= argv.len() {
+                    return fail(2, "--out needs a FILE.ppm path");
+                }
+                out_path = argv[i + 1].clone();
+                out_explicit = true;
+                i += 2;
+            }
+            other => {
+                return fail(
+                    2,
+                    format!(
+                        "unknown argument: {} (usage: hb_gpu_probe [--triangle|--geometry|--scene|--fog|--fog-local|--fog-reflection|--fog-upsample|--ssao|--ssr] \
+                         [--size WxH] [--out FILE.ppm] | --selftest)",
+                        other
+                    )
+                    .as_str(),
+                );
+            }
+        }
+    }
+
+    match selftest::run_all() {
+        Ok(n) => println!("gpu: selftest {} checks ok", n),
+        Err(e) => return fail(1, e.as_str()),
+    }
+    if selftest_only {
+        return 0;
+    }
+
+    if spirv_module
+        && (geometry || triangle || scene || fog || fog_local
+            || fog_reflection || fog_upsample || fog_chain
+            || ssao || ssr || scene_package.is_some()
+            || lit_draw || out_explicit)
+    {
+        return fail(2,
+            "--spirv-module is exclusive and takes no --out");
+    }
+    if lit_draw
+        && (geometry || triangle || scene || fog || fog_local
+            || fog_reflection || fog_upsample || fog_chain
+            || ssao || ssr || scene_package.is_some())
+    {
+        return fail(2, "--lit-draw is exclusive");
+    }
+    if lit_draw {
+        // pc-render evidence surface: per-pair PPMs
+        // beside the --out stem (default
+        // build/pc-render/lit-draw.ppm), provenance
+        // sidecar, never into preview/ (bob preview
+        // surface stays bob-only; pc-render is the
+        // parallel registered evidence, user
+        // 2027-01-01).
+        let stem_path = if out_explicit {
+            out_path.clone()
+        } else {
+            String::from("build/pc-render/lit-draw.ppm")
+        };
+        if stem_path.contains("preview/") {
+            return fail(2,
+                "--lit-draw --out must not land in \
+                 preview/ (pc-render evidence lives \
+                 under build/pc-render, beside bob, \
+                 never impersonating preview)");
+        }
+        return match run_lit_draw_probe(width, height) {
+            LitDrawOutcome::Ok(r) => {
+                let stem = stem_path
+                    .strip_suffix(".ppm")
+                    .unwrap_or(stem_path.as_str())
+                    .to_string();
+                if let Some(slash) = stem.rfind('/') {
+                    let dir = &stem[..slash];
+                    if let Err(e) =
+                        std::fs::create_dir_all(dir)
+                    {
+                        return fail(1, format!(
+                            "creating {} failed: {}",
+                            dir, e
+                        ).as_str());
+                    }
+                }
+                let mut sidecar = format!(
+                    "pc-render evidence (PlayCanvas lit \
+                     pipeline, lowered + linked + drawn)\n\
+                     device: {} type={} api=0x{:x}\n\
+                     note: SwiftShader is a CPU Vulkan \
+                     implementation, not a real GPU, \
+                     when the device name says so\n\
+                     caliber: registered alongside bob \
+                     traced evidence; not preview/, \
+                     not gallery, not similarity ledger\n",
+                    r.device_name, r.device_type,
+                    r.api_version
+                );
+                let mut i = 0usize;
+                while i < r.pairs.len() {
+                    let p = &r.pairs[i];
+                    let file = format!(
+                        "{}-{}.ppm",
+                        stem,
+                        lit_pair_slug(p.name)
+                    );
+                    let bytes = lit_ppm_bytes(
+                        &p.pixels[..],
+                        r.width,
+                        r.height,
+                    );
+                    if let Err(e) = std::fs::write(
+                        file.as_str(),
+                        &bytes[..],
+                    ) {
+                        return fail(1, format!(
+                            "writing {} failed: {}",
+                            file, e
+                        ).as_str());
+                    }
+                    sidecar.push_str(format!(
+                        "{}: {} {}x{} centre={:?} \
+                         corner={:?} mean={:?} \
+                         covered={}\n",
+                        p.name, file, r.width, r.height,
+                        p.center_rgba, p.corner_rgba,
+                        p.mean_rgb, p.covered_pixels
+                    ).as_str());
+                    println!(
+                        "gpu: lit-draw {} ok {}x{} \
+                         descriptors={} remapped={} \
+                         varyings={} attrs={} covered={} \
+                         centre={:?} corner={:?} \
+                         mean={:?} -> {} (pc-render \
+                         evidence, not preview/ledger)",
+                        p.name, r.width, r.height,
+                        p.descriptors, p.remapped_bindings,
+                        p.matched_varyings,
+                        p.vertex_attributes,
+                        p.covered_pixels, p.center_rgba,
+                        p.corner_rgba, p.mean_rgb, file
+                    );
+                    i += 1;
+                }
+                let sidecar_path =
+                    format!("{}.txt", stem);
+                if let Err(e) = std::fs::write(
+                    sidecar_path.as_str(),
+                    sidecar.as_bytes(),
+                ) {
+                    return fail(1, format!(
+                        "writing {} failed: {}",
+                        sidecar_path, e
+                    ).as_str());
+                }
+                println!(
+                    "gpu: lit-draw ok on {} type={} \
+                     api=0x{:x} {} pairs linked+drawn, \
+                     pc-render images + {} written; \
+                     bob traced + pc-render dual \
+                     evidence, preview stays bob-only",
+                    r.device_name, r.device_type,
+                    r.api_version, r.pairs.len(),
+                    sidecar_path
+                );
+                0
+            }
+            LitDrawOutcome::Blocked(reason) => {
+                eprintln!("gpu: BLOCKED {}", reason);
+                3
+            }
+            LitDrawOutcome::Err(reason) => {
+                fail(1, reason.as_str())
+            }
+        };
+    }
+    if spirv_module {
+        return match run_spirv_module_probe(width, height) {
+            SpirvModuleOutcome::Ok(r) => {
+                println!(
+                    "gpu: spirv-module ok on {} type={} \
+                     api=0x{:x} vertex {} words bound {} \
+                     fragment {} words bound {} \
+                     mutant_refused {}; emitter {} modules \
+                     created through gate (fullscreen {}w \
+                     bound {}, triangle {}w bound {}, solid \
+                     {}w bound {}) emitter_mutant_refused \
+                     {}; lowered {} modules created through \
+                     gate (lit-minimal vertex {}w bound {}, \
+                     fragment {}w bound {}) \
+                     lowered_mutant_refused {}; assembled \
+                     lit {} stages created through gate \
+                     ({} words total) lit_mutant_refused \
+                     {}; lowered \
+                     draw {}x{} readback {} pixels verified \
+                     (fullscreen colour, probe frame only, \
+                     not preview/ledger); bob remains \
+                     acceptance truth",
+                    r.device_name, r.device_type,
+                    r.api_version, r.vertex_words,
+                    r.vertex_bound, r.fragment_words,
+                    r.fragment_bound, r.mutant_refused,
+                    r.emitter_created,
+                    r.emitter_fullscreen_words,
+                    r.emitter_fullscreen_bound,
+                    r.emitter_vertex_words,
+                    r.emitter_vertex_bound,
+                    r.emitter_fragment_words,
+                    r.emitter_fragment_bound,
+                    r.emitter_mutant_refused,
+                    r.lowered_created,
+                    r.lowered_vertex_words,
+                    r.lowered_vertex_bound,
+                    r.lowered_fragment_words,
+                    r.lowered_fragment_bound,
+                    r.lowered_mutant_refused,
+                    r.lit_created, r.lit_total_words,
+                    r.lit_mutant_refused,
+                    r.draw_width, r.draw_height,
+                    r.draw_pixels_verified
+                );
+                0
+            }
+            SpirvModuleOutcome::Blocked(reason) => {
+                eprintln!("gpu: BLOCKED {}", reason);
+                3
+            }
+            SpirvModuleOutcome::Err(reason) => {
+                fail(1, reason.as_str())
+            }
+        };
+    }
+    if (geometry && triangle) || (geometry && scene) || (triangle && scene)
+        || (fog && (geometry || triangle || scene || fog_local))
+        || (fog_local && (geometry || triangle || scene))
+        || (fog_chain && (geometry || triangle || scene || fog || fog_local || fog_reflection || fog_upsample))
+        || (fog_reflection && (geometry || triangle || scene || fog || fog_local))
+        || (fog_upsample && (geometry || triangle || scene || fog || fog_local || fog_reflection))
+        || (ssao && (geometry || triangle || scene || fog || fog_local || fog_reflection || fog_upsample || fog_chain))
+        || (ssr && (geometry || triangle || scene || fog || fog_local || fog_reflection || fog_upsample || fog_chain || ssao)) {
+        return fail(2,
+            "--geometry/--triangle/--scene/--fog/--fog-local/--fog-reflection/--fog-upsample/--ssao/--ssr are exclusive (--fog-chain too)");
+    }
+    if let Some(path) = scene_package {
+        if geometry || triangle || scene || fog_local || fog_reflection || fog_upsample || fog_chain || ssao || ssr {
+            return fail(2,
+                "--scene-package is exclusive with other modes (except --fog/--planar-floor/--planar-main)");
+        }
+        if fog && (planar_floor || planar_main_flag) {
+            return fail(2,
+                "--fog and --planar-floor/--planar-main are exclusive (fog composite chain not yet joined)");
+        }
+        if planar_floor && planar_main_flag {
+            return fail(2,
+                "--planar-floor and --planar-main are exclusive (composite vs main-frame planar)");
+        }
+        if !out_explicit {
+            out_path = String::from(if planar_main_flag {
+                "build/gpu-package-planar-main.ppm"
+            } else if planar_floor {
+                "build/gpu-package-planar-floor.ppm"
+            } else if fog {
+                "build/gpu-package-fog.ppm"
+            } else {
+                "build/gpu-scene-package.ppm"
+            });
+        }
+        return run_scene_package(
+            path.as_str(),
+            view_name.as_ref().map(|v| v.as_str()),
+            width,
+            height,
+            out_path.as_str(),
+            fog,
+            planar_floor,
+            planar_main_flag,
+            env_intensity,
+            env_box,
+        );
+    }
+    if env_intensity.is_some() || env_box {
+        return fail(2,
+            "--env-intensity/--env-box only apply to \
+             --scene-package");
+    }
+    if view_name.is_some() {
+        return fail(2, "--view only applies to --scene-package");
+    }
+    if planar_floor {
+        return fail(2,
+            "--planar-floor only applies to --scene-package");
+    }
+    if planar_main_flag {
+        return fail(2,
+            "--planar-main only applies to --scene-package");
+    }
+    if geometry {
+        // Buffer/camera layer smoke: upload + descriptor + depth
+        // allocation, byte-verified. No pipeline draw, no frame
+        // claimed (integration residual, docs/GPU_SPIKE.md).
+        return match run_upload_smoke(width, height) {
+            GeometryOutcome::Ok(report) => {
+                println!(
+                    "gpu: geometry ok on {} ({} verts, depth {}x{}); \
+                     upload smoke only, bob remains acceptance truth",
+                    report.device_name, report.vertex_count,
+                    report.depth_width, report.depth_height
+                );
+                0
+            }
+            GeometryOutcome::Blocked(reason) => {
+                eprintln!("gpu: BLOCKED {}", reason);
+                3
+            }
+            GeometryOutcome::Err(reason) => fail(1, reason.as_str()),
+        };
+    }
+    if scene && !out_explicit {
+        out_path = String::from("build/gpu-scene.ppm");
+    }
+    if triangle && !out_explicit {
+        out_path = String::from("build/gpu-triangle.ppm");
+    }
+    if fog && !out_explicit {
+        out_path = String::from("build/gpu-fog.ppm");
+    }
+    if fog_local && !out_explicit {
+        out_path = String::from("build/gpu-fog-local.ppm");
+    }
+    if fog_upsample && !out_explicit {
+        out_path = String::from("build/gpu-fog-upsample.ppm");
+    }
+    if fog_reflection && !out_explicit {
+        out_path = String::from("build/gpu-fog-reflection.ppm");
+    }
+    if fog_chain && !out_explicit {
+        out_path = String::from("build/gpu-fog-chain.ppm");
+    }
+    if ssao && !out_explicit {
+        out_path = String::from("build/gpu-ssao.ppm");
+    }
+    if ssr && !out_explicit {
+        out_path = String::from("build/gpu-ssr.ppm");
+    }
+    let outcome = if ssr {
+        run_ssr_frame(width, height)
+    } else if ssao {
+        run_ssao_frame(width, height)
+    } else if fog_chain {
+        run_fog_chain_frame(width, height)
+    } else if fog_upsample {
+        run_fog_upsample_frame(width, height)
+    } else if fog_reflection {
+        run_fog_reflection_frame(width, height)
+    } else if fog_local {
+        run_fog_local_frame(width, height)
+    } else if fog {
+        run_fog_frame(width, height)
+    } else if scene {
+        run_scene_frame(width, height)
+    } else if triangle {
+        run_triangle_frame(width, height)
+    } else {
+        run_clear_frame(width, height)
+    };
+    match outcome {
+        ProbeOutcome::Ok(frame) => {
+            let bytes = ppm_bytes(&frame);
+            match std::fs::write(out_path.as_str(), &bytes[..]) {
+                Ok(()) => {
+                    println!(
+                        "gpu: {} frame ok {}x{} on {} -> {} ({} bytes); \
+                         spike artefact only, bob remains acceptance truth",
+                        if ssao { "ssao" } else if ssr { "ssr" } else if fog_chain { "fog-chain" } else if fog_upsample { "fog-upsample" } else if fog_reflection { "fog-reflection" } else if fog_local { "fog-local" } else if fog { "fog" } else if scene { "scene" } else if triangle { "triangle" } else { "clear" },
+                        frame.width,
+                        frame.height,
+                        frame.device_name,
+                        out_path,
+                        bytes.len()
+                    );
+                    0
+                }
+                Err(e) => fail(
+                    1,
+                    format!("writing {} failed: {}", out_path, e).as_str(),
+                ),
+            }
+        }
+        ProbeOutcome::Blocked(reason) => {
+            eprintln!("gpu: BLOCKED {}", reason);
+            3
+        }
+        ProbeOutcome::Err(reason) => fail(1, reason.as_str()),
+    }
+}

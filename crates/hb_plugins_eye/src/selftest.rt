@@ -1,0 +1,504 @@
+// Self-tests and negative probes for line 6. Pure functions returning
+// a failure count; the harness (line 2/3) decides how to report.
+// Probes: unknown keys, out-of-range and non-finite values must fail
+// loudly; bad fixed steps must fail; vergence must vanish at
+// infinity and grow as fixation nears; blink must reach contact.
+
+use crate::eye_motion::{lid_channels, vergence_channel, EyeMotion, GazeInput, LidBase};
+use crate::eye_params::{EyeLayerParam, EyeLayerValues, ProceduralEyeParam, EYE_PRESETS};
+use crate::face_params::{
+    limit_lip_profiles, lip_pad, tooth_weights, AnatomyParam, LipProfileParam,
+    LIP_PROFILE_PARAM_COUNT, TOOTH_PARAM_COUNT,
+};
+use crate::iris_procedural::{
+    globe_uv, iris_radius_layered, pupil_authored_layered, sclera_tint, stroma, StromaNoise,
+};
+use hb_math::scalar::{rl, Invalid, Real};
+
+fn near(a: Real, b: f64, eps: f64) -> bool {
+    (a - rl(b)).abs() < rl(eps)
+}
+
+pub fn run() -> u32 {
+    let mut failures = 0u32;
+    let mut check = |ok: bool| {
+        if !ok {
+            failures += 1;
+        }
+    };
+
+    // Registry: known keys resolve, unknown keys fail loudly.
+    check(EyeLayerParam::from_key("eye.iris.relief") == Ok(EyeLayerParam::IrisRelief));
+    check(EyeLayerParam::from_key("eye.iris.nope") == Err(Invalid::UnknownKey));
+    check(AnatomyParam::from_key("face.anatomy.rimDepth").is_ok());
+    check(ProceduralEyeParam::from_key("eye.procedural.seed").is_ok());
+
+    // Validation: range edges pass, outside / non-finite fail.
+    check(EyeLayerParam::IrisLimbalRingSize.validate(rl(0.6)).is_ok());
+    check(EyeLayerParam::IrisLimbalRingSize.validate(rl(0.59)) == Err(Invalid::OutOfRange));
+    check(EyeLayerParam::PupilDilation.validate(rl(f64::NAN)) == Err(Invalid::NotFinite));
+    check(EyeLayerParam::PupilDilation.validate(rl(f64::INFINITY)) == Err(Invalid::NotFinite));
+
+    // Reset + presets stay inside their own declared ranges.
+    let reset = EyeLayerValues::reset();
+    check(near(reset.get(EyeLayerParam::CorneaSize), 0.165, 1e-12));
+    for row in EYE_PRESETS {
+        let eye = EyeLayerValues::from_preset(row);
+        check(eye.get(EyeLayerParam::IrisGlobalSaturation).is_finite());
+        check(row.pattern >= 1 && row.pattern <= 9);
+    }
+    check(near(iris_radius_layered(rl(0.165)), 6.04, 1e-9));
+    check(near(pupil_authored_layered(rl(0.95)), 1.0 - 0.75 / 0.95, 1e-12));
+
+    // Stroma field is deterministic per seed and bounded.
+    let noise = StromaNoise::new(80997);
+    let a = stroma(&noise, rl(0.25), rl(0.5));
+    let b = stroma(&noise, rl(0.25), rl(0.5));
+    check(a.light == b.light && a.crypt == b.crypt);
+    check(a.amber >= rl(0.0) && a.amber <= rl(1.0));
+    check(a.crypt >= rl(0.0) && a.groove >= rl(0.0));
+    // P2: noise is periodic in turn (seamless), globe UV keeps the
+    // planar ratio inside the cap and maps the axis point to (1,.5).
+    check(noise.sample(rl(0.0), rl(22.0), rl(5.0)) == noise.sample(rl(1.0), rl(22.0), rl(5.0)));
+    let (u, v) = globe_uv(rl(2.618), rl(0.0), rl(13.09), true);
+    check(near(u, 0.6, 1e-12) && near(v, 0.5, 1e-12));
+    let (u, v) = globe_uv(rl(0.0), rl(0.0), rl(-13.09), true);
+    check(near(u, 1.0, 1e-12) && near(v, 0.5, 1e-12));
+    // Sclera tint = shade + 0.06*sat(channel), per channel.
+    let tint = sclera_tint([rl(1.0), rl(0.0), rl(0.0)]);
+    check(tint[0] > tint[1] && near(tint[0] - tint[1], 0.06, 1e-12));
+
+    // Vergence: zero-ish far away, grows near, bad input fails.
+    let far = vergence_channel(rl(63.0), rl(100.0)).unwrap_or(rl(-1.0));
+    let near_v = vergence_channel(rl(63.0), rl(0.4)).unwrap_or(rl(-1.0));
+    check(far >= rl(0.0) && far < rl(0.001));
+    check(near_v > rl(0.07) && near_v < rl(0.09));
+    check(vergence_channel(rl(63.0), rl(0.0)) == Err(Invalid::OutOfRange));
+    check(vergence_channel(rl(0.0), rl(1.0)) == Err(Invalid::OutOfRange));
+    check(vergence_channel(rl(f64::NAN), rl(1.0)) == Err(Invalid::NotFinite));
+
+    // Motion: bad steps fail; a 10 s autonomous run at 120 Hz blinks
+    // to near-contact, keeps gaze bounded, and is deterministic.
+    let mut motion = EyeMotion::new(1);
+    check(motion.step(rl(0.0), GazeInput::autonomous()) == Err(Invalid::BadStep));
+    check(motion.step(rl(-0.01), GazeInput::autonomous()) == Err(Invalid::BadStep));
+    let mut bad_input = GazeInput::autonomous();
+    bad_input.authored_convergence = rl(f64::NAN);
+    check(motion.step(rl(0.01), bad_input) == Err(Invalid::NotFinite));
+    let mut max_blink = rl(0.0);
+    let mut max_gaze = rl(0.0);
+    let mut i = 0;
+    while i < 1200 {
+        match motion.step(rl(1.0 / 120.0), GazeInput::autonomous()) {
+            Ok(frame) => {
+                if frame.left.blink > max_blink {
+                    max_blink = frame.left.blink;
+                }
+                if frame.left.x.abs() > max_gaze {
+                    max_gaze = frame.left.x.abs();
+                }
+                check(frame.left.blink >= rl(0.0) && frame.left.blink <= rl(1.0));
+            }
+            Err(_) => check(false),
+        }
+        i += 1;
+    }
+    check(max_blink > rl(0.9));
+    check(max_gaze < rl(0.45));
+
+    // Near fixation converges the pair symmetrically.
+    let mut motion = EyeMotion::new(7);
+    let input = GazeInput {
+        pointer: Some((rl(0.0), rl(0.0))),
+        fixation_distance_m: Some(rl(0.4)),
+        ipd_mm: rl(63.0),
+        authored_convergence: rl(0.0),
+    };
+    let mut frame = motion.step(rl(1.0 / 60.0), input).unwrap_or_else(|_| {
+        panic!("near fixation step must succeed")
+    });
+    let mut i = 0;
+    while i < 60 {
+        if let Ok(f) = motion.step(rl(1.0 / 60.0), input) {
+            frame = f;
+        }
+        i += 1;
+    }
+    check(frame.left.x > frame.right.x);
+    check(near(frame.left.vergence + frame.right.vergence, 0.0, 1e-12));
+
+    // Lid follow: full blink closes over authored widen/relax.
+    let mut base = LidBase::neutral();
+    base.widen = rl(0.8);
+    base.relax = rl(0.5);
+    let closed = lid_channels(base, crate::eye_motion::EyeFrame {
+        x: rl(0.2), y: rl(0.0), blink: rl(1.0), squeeze: rl(1.0),
+        pupil: rl(0.0), vergence: rl(0.0),
+    });
+    check(near(closed.blink, 1.0, 1e-12));
+    check(near(closed.widen, 0.0, 1e-12));
+    check(near(closed.relax, 0.0, 1e-12));
+
+    // Lid absence mask: 12 channels, name lookup per side, and the
+    // reference gating (steer pairs atomic, missing Blink = open).
+    {
+        use crate::eye_motion::{
+            lid_channels_masked, lid_pair_channels_masked, EyeFrame, EyePairFrame,
+            LidChannel, LidChannelMask, LID_CHANNEL_COUNT,
+        };
+        use crate::eye_params::EyeSide;
+        check(LID_CHANNEL_COUNT == 12);
+        check(LidChannel::Blink.stem() == "Blink");
+        check(LidChannel::from_stem("LowerLidDown") == Ok(LidChannel::LowerLidDown));
+        check(LidChannel::from_stem("blink") == Err(Invalid::UnknownKey));
+        check(LidChannelMask::all().present_count() == 12);
+        check(LidChannelMask::none().present_count() == 0);
+        let one = LidChannelMask::none().with(LidChannel::Blink);
+        check(one.with(LidChannel::Blink) == one);
+        check(one.without(LidChannel::Blink) == LidChannelMask::none());
+        check(one.without(LidChannel::Widen) == one);
+        // Rig names: exact eye<stem><L|R> only; other side, missing
+        // suffix, long side name and wrong case all count absent.
+        let names = [
+            "eyeBlinkL", "eyeLookLeftL", "eyeWidenL", "eyeLookRightR",
+            "eyeBlink", "eyeBlinkLeft", "eyeBlinkl", "BlinkL", "junk",
+            "eyeBlinkL",
+        ];
+        let left_mask = LidChannelMask::from_rig_names(&names, EyeSide::Left);
+        check(left_mask.present_count() == 3);
+        check(left_mask.contains(LidChannel::Blink));
+        check(!left_mask.contains(LidChannel::LookRight));
+        let right_mask = LidChannelMask::from_rig_names(&names, EyeSide::Right);
+        check(right_mask.present_count() == 1);
+        check(right_mask.contains(LidChannel::LookRight));
+
+        let frame = EyeFrame {
+            x: rl(0.2), y: rl(0.1), blink: rl(1.0), squeeze: rl(1.0),
+            pupil: rl(0.0), vergence: rl(0.0),
+        };
+        // all() is exactly the unmasked function; none() is identity
+        // even at full blink/squeeze (absent keeps authored base).
+        check(lid_channels_masked(base, frame, LidChannelMask::all())
+            == lid_channels(base, frame));
+        check(lid_channels_masked(base, frame, LidChannelMask::none()) == base);
+        // Steer pair atomic: one side missing freezes both sides.
+        let mut authored = LidBase::neutral();
+        authored.look_left = rl(0.3);
+        authored.look_down = rl(0.25);
+        let no_right = lid_channels_masked(
+            authored, frame,
+            LidChannelMask::all().without(LidChannel::LookRight),
+        );
+        check(near(no_right.look_left, 0.3, 1e-12));
+        check(near(no_right.look_right, 0.0, 1e-12));
+        let no_up = lid_channels_masked(
+            authored, frame,
+            LidChannelMask::all().without(LidChannel::LookUp),
+        );
+        check(near(no_up.look_down, 0.25, 1e-12));
+        check(near(no_up.look_up, 0.0, 1e-12));
+        // Missing Blink: openness is 1 (not 1 - base.blink), the
+        // Blink slot itself is unwritten, and present handoff
+        // channels still follow the frame blink.
+        let mut closed_base = LidBase::neutral();
+        closed_base.blink = rl(0.8);
+        closed_base.widen = rl(0.8);
+        let open_frame = EyeFrame {
+            x: rl(0.2), y: rl(0.0), blink: rl(0.0), squeeze: rl(1.0),
+            pupil: rl(0.0), vergence: rl(0.0),
+        };
+        let with_blink = lid_channels_masked(
+            closed_base, open_frame, LidChannelMask::all());
+        check(near(with_blink.look_right, 0.04, 1e-12));
+        check(near(with_blink.cheek_raise, 0.024, 1e-12));
+        let no_blink = lid_channels_masked(
+            closed_base, frame,
+            LidChannelMask::all().without(LidChannel::Blink),
+        );
+        check(near(no_blink.blink, 0.8, 1e-12));
+        check(near(no_blink.widen, 0.0, 1e-12));
+        let no_blink_open = lid_channels_masked(
+            closed_base, open_frame,
+            LidChannelMask::all().without(LidChannel::Blink),
+        );
+        check(near(no_blink_open.look_right, 0.2, 1e-12));
+        check(near(no_blink_open.cheek_raise, 0.12, 1e-12));
+        // Individual gating: absent cheek/widen/lower-lid stay
+        // authored while present neighbours still move.
+        let mut gated_base = LidBase::neutral();
+        gated_base.cheek_raise = rl(0.4);
+        gated_base.widen = rl(0.8);
+        gated_base.relax = rl(0.5);
+        gated_base.lower_lid_up = rl(0.3);
+        let gated = lid_channels_masked(
+            gated_base, frame,
+            LidChannelMask::all()
+                .without(LidChannel::CheekRaise)
+                .without(LidChannel::Widen)
+                .without(LidChannel::LowerLidUp),
+        );
+        check(near(gated.cheek_raise, 0.4, 1e-12));
+        check(near(gated.widen, 0.8, 1e-12));
+        check(near(gated.lower_lid_up, 0.3, 1e-12));
+        check(near(gated.relax, 0.0, 1e-12));
+        check(near(gated.squint_inner, 0.09, 1e-12));
+        // Per-side masks: left rig without channels stays authored,
+        // right rig closes, same pair frame.
+        let pair = EyePairFrame { left: frame, right: frame };
+        let (l, r) = lid_pair_channels_masked(
+            base, base, pair, LidChannelMask::none(), LidChannelMask::all(),
+        );
+        check(l == base);
+        check(near(r.blink, 1.0, 1e-12));
+    }
+
+    // Lip pads vanish at support edge; limiter bounds stacked sliders.
+    check(near(lip_pad(rl(1.0)), 0.0, 1e-12));
+    check(near(lip_pad(rl(0.0)), 1.0, 1e-12));
+    let mut lips = [rl(100.0); LIP_PROFILE_PARAM_COUNT];
+    limit_lip_profiles(&mut lips);
+    check(lips[LipProfileParam::UpperCentrePad as usize] < rl(100.0));
+    check(lips[LipProfileParam::LipCornerTaper as usize] == rl(100.0));
+
+    // Tooth weights: bipolar sign split, variation cross-fade sums.
+    let mut teeth = [rl(0.0); TOOTH_PARAM_COUNT];
+    teeth[crate::face_params::ToothParam::ToothLength as usize] = rl(-0.5);
+    teeth[crate::face_params::ToothParam::ToothVariation as usize] = rl(0.5);
+    let w = tooth_weights(&teeth);
+    check(near(w[0], 0.5, 1e-12) && near(w[1], 0.0, 1e-12));
+    let archetype_sum: Real = w[15] + w[16] + w[17] + w[18] + w[19];
+    check(archetype_sum <= rl(1.0));
+    // Explicit variant pins variation to one archetype slot.
+    let wv = crate::face_params::tooth_weights_with_variant(&teeth, rl(3.0));
+    check(near(wv[17], 0.5, 1e-12) && near(wv[18], 0.0, 1e-12));
+
+    // P2 round 2 probes: side overrides, seed/rotation, gates.
+    {
+        use crate::eye_params::{EyeSide, ProceduralEyePair, ProceduralEyeValues};
+        let mut pair = ProceduralEyePair::reset();
+        // Paint one side, then both: only the painted field's
+        // override clears, other asymmetry survives.
+        check(pair.paint_side(EyeSide::Right, ProceduralEyeParam::Veins, rl(90.0)).is_ok());
+        check(pair.paint_side(EyeSide::Right, ProceduralEyeParam::Fibres, rl(80.0)).is_ok());
+        check(pair.paint_both(ProceduralEyeParam::Veins, rl(10.0)).is_ok());
+        let right = pair.resolve(EyeSide::Right);
+        check(near(right.get(ProceduralEyeParam::Veins), 10.0, 1e-12));
+        check(near(right.get(ProceduralEyeParam::Fibres), 80.0, 1e-12));
+        check(near(pair.resolve(EyeSide::Left).get(ProceduralEyeParam::Fibres), 50.0, 1e-12));
+        // Range / colour / side-key failures are loud, no mutation.
+        check(pair.paint_side(EyeSide::Left, ProceduralEyeParam::Veins, rl(101.0)).is_err());
+        check(pair.paint_both_iris_colour(0x1_000000).is_err());
+        check(EyeSide::from_key("middle").is_err());
+        // Preset apply: left shared, right override only on diff.
+        let mut l = ProceduralEyeValues::reset();
+        let mut r = ProceduralEyeValues::reset();
+        let _ = l.set(ProceduralEyeParam::Veins, rl(20.0));
+        let _ = r.set(ProceduralEyeParam::Veins, rl(70.0));
+        check(pair.apply_preset(l, r).is_ok());
+        check(near(pair.resolve(EyeSide::Left).get(ProceduralEyeParam::Veins), 20.0, 1e-12));
+        check(near(pair.resolve(EyeSide::Right).get(ProceduralEyeParam::Veins), 70.0, 1e-12));
+        check(near(pair.resolve(EyeSide::Right).get(ProceduralEyeParam::Fibres), 50.0, 1e-12));
+    }
+    {
+        use crate::iris_procedural::{
+            atlas_circle, atlas_pupil_hole, chamber_depth_mm, dilation_for_opening,
+            fibre_pattern, palette_sample, radial_ratio, relief_alpha, rotation_column,
+            sclera_tint_gated, stroma_seed, vessel_alpha, FibreNoise, fibre_tissue,
+        };
+        use crate::eye_params::ProceduralEyeValues;
+        check(stroma_seed(80997, 0) == 80997);
+        check(stroma_seed(80997, 1) == 80997 + 7919);
+        check(rotation_column(rl(0.0)) == 0);
+        check(rotation_column(rl(0.1)) == 0);
+        check(rotation_column(rl(360.0)) == 0);
+        check(rotation_column(rl(180.0)) == 512);
+        check(near(radial_ratio(rl(0.4), rl(0.4)), 0.0, 1e-12));
+        check(near(radial_ratio(rl(1.0), rl(0.4)), 1.0, 1e-12));
+        // Relief slider actually moves the alpha encoding.
+        let shade = crate::iris_procedural::iris_shade(
+            stroma(&noise, rl(0.25), rl(0.5)),
+            &ProceduralEyeValues::reset(), rl(0.5), rl(0.7), rl(0.4),
+        );
+        let mut hi = ProceduralEyeValues::reset();
+        let _ = hi.set(ProceduralEyeParam::Relief, rl(100.0));
+        let mut lo = ProceduralEyeValues::reset();
+        let _ = lo.set(ProceduralEyeParam::Relief, rl(0.0));
+        check(near(relief_alpha(&lo, shade), 128.0, 1e-12));
+        check(relief_alpha(&hi, shade) != relief_alpha(&lo, shade)
+            || near(shade.relief, 0.5, 1e-12));
+        // Tint gates: custom wins, no-fidelity stays white.
+        check(sclera_tint_gated(Some([rl(0.1), rl(0.2), rl(0.3)]), None, false)[0] == rl(0.1));
+        check(sclera_tint_gated(None, Some([rl(1.0), rl(0.0), rl(0.0)]), false)
+            == [rl(1.0), rl(1.0), rl(1.0)]);
+        check(near(dilation_for_opening(rl(0.25)), 1.0, 1e-12));
+        check(near(atlas_circle(rl(0.0), rl(0.125), rl(0.02), rl(0.5)), 1.0, 1e-12));
+        check(atlas_pupil_hole(rl(0.0), rl(1.0), true) > rl(0.99));
+        check(near(chamber_depth_mm(rl(0.55), rl(1.0)), 0.0, 1e-12));
+        check(vessel_alpha(rl(174.0), rl(0.025), rl(0.0)) == rl(0.0));
+        let pal = palette_sample(rl(0.0), rl(0.0));
+        check(pal[2] > pal[0]);
+        check(fibre_pattern(0).is_err() && fibre_pattern(10).is_err());
+        check(fibre_pattern(9).is_ok());
+        // Fibre field deterministic and saturated.
+        let spec = fibre_pattern(1).unwrap_or_else(|_| panic!("pattern 1"));
+        let fnoise = FibreNoise::new(spec.seed);
+        let s1 = fibre_tissue(&fnoise, spec, rl(0.25), rl(0.5));
+        let s2 = fibre_tissue(&fnoise, spec, rl(1.25), rl(0.5));
+        check(s1[0] >= rl(0.0) && s1[0] <= rl(1.0));
+        check(near(s1[0] - s2[0], 0.0, 1e-9));
+    }
+    {
+        use crate::face_params::{
+            anatomy_control_value, brow_available, dental_tooth_rgb, AnatomyParam,
+            EXPRESSION_PRESETS, RETIRED_IDENTITY_PRESETS,
+        };
+        // Negative whiteness darkens; positive desaturates/brightens.
+        let base = dental_tooth_rgb([rl(0.8), rl(0.4), rl(0.2)], [rl(1.0); 3], rl(0.0));
+        let dark = dental_tooth_rgb([rl(0.8), rl(0.4), rl(0.2)], [rl(1.0); 3], rl(-1.0));
+        let white = dental_tooth_rgb([rl(0.8), rl(0.4), rl(0.2)], [rl(1.0); 3], rl(1.0));
+        check(dark[0] < base[0]);
+        check(white[0] > base[0]);
+        // Philtrum easing: -100 stays above -87, -65 untouched.
+        let eased = anatomy_control_value(AnatomyParam::PhiltrumSlope, rl(-100.0));
+        check(eased > rl(-87.0) && eased < rl(-65.0));
+        check(near(
+            anatomy_control_value(AnatomyParam::PhiltrumSlope, rl(-65.0)), -65.0, 1e-12));
+        check(near(
+            anatomy_control_value(AnatomyParam::RimDepth, rl(-100.0)), -100.0, 1e-12));
+        // Blink gates the orbital ring channels to zero.
+        let avail = brow_available(rl(0.0), rl(0.0), rl(0.0), rl(0.0), rl(1.0), rl(0.0), rl(1.0));
+        check(avail[4] == rl(0.0) && avail[5] == rl(0.0));
+        check(EXPRESSION_PRESETS.len() == 9);
+        check(RETIRED_IDENTITY_PRESETS.len() == 7);
+    }
+    // Age folds: groove profile, five crease centres, gates,
+    // guard, weight clamp and loud non-finite failure.
+    {
+        use crate::age_folds::{
+            age_fold_apply_z, age_fold_groove, age_fold_guard, age_fold_weight,
+            age_folds, AgeFoldComponent, AGE_FOLD_COMPONENT_COUNT,
+        };
+        check(AGE_FOLD_COMPONENT_COUNT == 5);
+        check(AgeFoldComponent::from_key("outerEye") == Ok(AgeFoldComponent::OuterEye));
+        check(AgeFoldComponent::from_key("ageFolds") == Err(Invalid::UnknownKey));
+        // Crease at d=0, paired crest at d=4, quiet far away.
+        check(near(age_fold_groove(rl(0.0)), -0.84549063, 1e-8));
+        check(near(age_fold_groove(rl(4.0)), 0.35782348, 1e-8));
+        check(age_fold_groove(rl(4.0)) > rl(0.0));
+        check(near(age_fold_groove(rl(40.0)), 0.0, 1e-12));
+        // Each family bites at its crease centre (mm, unit weight).
+        let fore = age_folds(rl(0.0), rl(39.8), rl(120.0));
+        check(near(fore.forehead, -0.68590896, 1e-8));
+        check(near(fore.total, -0.68590643, 1e-8));
+        let frown = age_folds(rl(4.21), rl(25.0), rl(111.0));
+        check(near(frown.frown, -0.65948270, 1e-8));
+        check(near(frown.total, -0.65907812, 1e-8));
+        let smile = age_folds(rl(25.092), rl(-46.0), rl(111.0));
+        check(near(smile.smile, -1.63179692, 1e-8));
+        check(near(smile.total, -1.63240944, 1e-8));
+        let corner = age_folds(rl(28.66), rl(-72.0), rl(111.0));
+        check(near(corner.corner, -1.27669086, 1e-8));
+        check(near(corner.total, -1.27690499, 1e-8));
+        let outer = age_folds(rl(56.0), rl(1.04), rl(100.0));
+        check(near(outer.outer_eye, -0.64260146, 1e-8));
+        check(near(outer.total, outer.outer_eye.0, 1e-12));
+        // Components sum to total and resolve through get().
+        let parts = smile.forehead + smile.frown + smile.smile
+            + smile.corner + smile.outer_eye;
+        check(near(parts - smile.total, 0.0, 1e-12));
+        check(smile.get(AgeFoldComponent::Smile) == smile.smile);
+        // Lateral sign folds: left and right creases match.
+        check(age_folds(rl(-25.092), rl(-46.0), rl(111.0)) == smile);
+        // Front gate: smile/frown/corner vanish behind z=95-16,
+        // forehead depth gate vanishes behind z=76.
+        check(near(
+            age_folds(rl(25.092), rl(-46.0), rl(79.0)).total, 0.0, 1e-12));
+        check(near(
+            age_folds(rl(0.0), rl(39.8), rl(76.0)).forehead, 0.0, 1e-12));
+        // Guard: socket centre excluded, open forehead passes,
+        // behind-plane and above-band points are zero.
+        check(near(age_fold_guard(rl(32.0), rl(8.0), rl(106.0)), 0.0, 1e-12));
+        check(near(age_fold_guard(rl(0.0), rl(39.8), rl(120.0)), 1.0, 1e-12));
+        check(age_fold_guard(rl(0.0), rl(40.0), rl(-1.0)) == rl(0.0));
+        check(age_fold_guard(rl(0.0), rl(131.0), rl(120.0)) == rl(0.0));
+        check(age_fold_guard(rl(-25.092), rl(-46.0), rl(111.0))
+            == age_fold_guard(rl(25.092), rl(-46.0), rl(111.0)));
+        // Weight clamps to the reference control range; zero
+        // weight is identity, negative weight inverts relief.
+        check(age_fold_weight(rl(150.0)) == rl(100.0));
+        check(age_fold_weight(rl(-150.0)) == rl(-100.0));
+        let applied = age_fold_apply_z(rl(100.0), rl(25.092), rl(-46.0), rl(111.0))
+            .unwrap_or(rl(0.0));
+        check(near(applied, -163.240944, 1e-6));
+        check(age_fold_apply_z(rl(0.0), rl(25.092), rl(-46.0), rl(111.0))
+            == Ok(rl(0.0)));
+        let inverted = age_fold_apply_z(rl(-100.0), rl(25.092), rl(-46.0), rl(111.0))
+            .unwrap_or(rl(0.0));
+        check(near(inverted + applied, 0.0, 1e-9));
+        // Over-range weight clamps instead of overshooting.
+        check(age_fold_apply_z(rl(500.0), rl(25.092), rl(-46.0), rl(111.0))
+            == age_fold_apply_z(rl(100.0), rl(25.092), rl(-46.0), rl(111.0)));
+        // Guarded socket point applies nothing at any weight.
+        check(age_fold_apply_z(rl(100.0), rl(32.0), rl(8.0), rl(106.0))
+            == Ok(rl(0.0)));
+        // Non-finite weight/coordinate fail loudly.
+        check(age_fold_apply_z(rl(f64::NAN), rl(0.0), rl(40.0), rl(120.0))
+            == Err(Invalid::NotFinite));
+        check(age_fold_apply_z(rl(50.0), rl(f64::INFINITY), rl(40.0), rl(120.0))
+            == Err(Invalid::NotFinite));
+        check(age_fold_apply_z(rl(50.0), rl(0.0), rl(f64::NAN), rl(120.0))
+            == Err(Invalid::NotFinite));
+    }
+    // Determinism: same seed, identical frame sequence.
+    {
+        let mut m1 = EyeMotion::new(42);
+        let mut m2 = EyeMotion::new(42);
+        let mut same = true;
+        let mut i = 0;
+        while i < 240 {
+            let f1 = m1.step(rl(1.0 / 60.0), GazeInput::autonomous());
+            let f2 = m2.step(rl(1.0 / 60.0), GazeInput::autonomous());
+            if f1 != f2 {
+                same = false;
+            }
+            i += 1;
+        }
+        check(same);
+    }
+
+    // Bob drive ledger: counted total pins to EYE_PLUGIN.param_count,
+    // blocked groups are exactly the no-surface ones, every group
+    // carries a note, unknown id resolves to None. Lid/age-fold
+    // channels are registered but not counted as parameters.
+    {
+        use crate::bob_drive::{params_by_status, total_params, BobSurface, DriveStatus, Group, GROUPS, GROUP_COUNT};
+        check(GROUP_COUNT == 14 && GROUPS.len() == 14);
+        check(total_params() == crate::EYE_PLUGIN.param_count);
+        check(params_by_status(DriveStatus::Blocked)
+            == crate::face_params::EXPRESSION_PARAM_COUNT
+                + crate::face_params::BROW_MUSCLE_PARAM_COUNT);
+        check(params_by_status(DriveStatus::Unwired)
+            + params_by_status(DriveStatus::Blocked) == total_params());
+        let mut ledger_ok = true;
+        for g in GROUPS.iter() {
+            ledger_ok = ledger_ok
+                && !g.note.is_empty()
+                && g.count > 0
+                && ((g.status == DriveStatus::Blocked)
+                    == (g.surface == BobSurface::NoSurface))
+                && Group::from_id(g.id).map(|v| v.desc().id) == Some(g.id);
+        }
+        check(ledger_ok);
+        check(Group::from_id("nope").is_none());
+        check(Group::LidChannels.desc().count == crate::eye_motion::LID_CHANNEL_COUNT
+            && !Group::LidChannels.desc().counted
+            && Group::AgeFolds.desc().count == crate::age_folds::AGE_FOLD_COMPONENT_COUNT
+            && !Group::AgeFolds.desc().counted);
+    }
+
+    // Morph-linked globe fit (morph_fit.rt): socket landmarks
+    // derive centre/IPD/vergence; lid is skin weights only.
+    check(crate::morph_fit::selftest() == 0);
+
+    failures
+}

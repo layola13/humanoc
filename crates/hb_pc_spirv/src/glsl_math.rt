@@ -1,0 +1,653 @@
+// GLSL subset lowering: math / geometric / common
+// builtin function calls (line 1 of the SPIR-V round;
+// split from glsl_expr.rt dispatch, same Lowerer).
+// Texture builtins live in glsl_texture.rt; this file is
+// the non-texture builtin face the lit program needs
+// (normalize/dot/mix/clamp/pow/...). Lowering goes
+// through the GLSL.std.450 extended instruction set
+// (OpExtInstImport "GLSL.std.450", imported lazily on
+// first use so modules without math builtins stay
+// byte-identical) plus core opcodes where SPIR-V has a
+// direct form (OpDot, OpFMod, OpTranspose,
+// OpOuterProduct, OpAny/OpAll, OpIsNan/OpIsInf,
+// OpBitcast, OpDPdx family, bit-field ops).
+// Extended-instruction numbers are the GLSL.std.450
+// spec numbers (Round=1 .. Refract=72, NMin=79..);
+// selftest_glsl_math.rt pins them in the word stream.
+//
+// Type rules follow GLSL ES 3.00 genType shapes with
+// implicit int/uint -> float conversion, plus one
+// documented superset: a scalar argument broadcasts to
+// the vector width of its siblings (GLSL only spells
+// that overload for min/max/clamp/mix/step/smoothstep/
+// mod; PlayCanvas chunks rely on the spelled forms, the
+// superset only accepts more, never changes meaning).
+// Component-count mismatch, bool/matrix/array operands
+// where genType is required, wrong arity and wrong
+// stage (derivatives outside fragment) are loud errors.
+// Known GLSL builtins outside this face (modf/frexp
+// out-parameter forms, interpolateAt*, atomics, ...)
+// stay loud blocked by name (BLOCKED_MATH_BUILTINS);
+// unknown names stay loud blocked in glsl_expr.rt.
+// Shader.ready is untouched: lowering more builtins
+// does not make the full lit program lower.
+
+use crate::error::SpirvResult;
+use crate::glsl_lower::{Base, GlslType, Lowerer, Value};
+use crate::opcodes::Opcode;
+
+// Single-source registry of the supported builtin face.
+pub const MATH_BUILTINS: &[&str] = &[
+    // Angle / trigonometry / exponential (genType float).
+    "radians", "degrees", "sin", "cos", "tan", "asin",
+    "acos", "atan", "sinh", "cosh", "tanh", "asinh",
+    "acosh", "atanh", "pow", "exp", "log", "exp2",
+    "log2", "sqrt", "inversesqrt",
+    // Common.
+    "abs", "sign", "floor", "trunc", "round",
+    "roundEven", "ceil", "fract", "mod",
+    "min", "max", "clamp", "mix", "step", "smoothstep",
+    "isnan", "isinf", "fma",
+    // Geometric.
+    "length", "distance", "dot", "cross", "normalize",
+    "faceforward", "reflect", "refract",
+    // Matrix.
+    "matrixCompMult", "outerProduct", "transpose",
+    "determinant", "inverse",
+    // Vector relational.
+    "lessThan", "lessThanEqual", "greaterThan",
+    "greaterThanEqual", "equal", "notEqual", "any",
+    "all", "not",
+    // Integer / bit.
+    "bitCount", "bitfieldReverse", "bitfieldExtract",
+    "bitfieldInsert", "findLSB", "findMSB",
+    // Pack / unpack.
+    "packSnorm4x8", "packUnorm4x8", "packSnorm2x16",
+    "packUnorm2x16", "packHalf2x16", "unpackSnorm4x8",
+    "unpackUnorm4x8", "unpackSnorm2x16",
+    "unpackUnorm2x16", "unpackHalf2x16",
+    // Float bit reinterpretation.
+    "floatBitsToInt", "floatBitsToUint",
+    "intBitsToFloat", "uintBitsToFloat",
+    // Derivatives (fragment only).
+    "dFdx", "dFdy", "fwidth", "dFdxFine", "dFdyFine",
+    "fwidthFine", "dFdxCoarse", "dFdyCoarse",
+    "fwidthCoarse",
+    // ldexp (frexp's out-parameter form stays blocked).
+    "ldexp",
+];
+
+// GLSL builtins that exist but stay loud blocked here:
+// out-parameter forms need pointer arguments the subset
+// does not pass, interpolation needs Input pointers +
+// InterpolationFunction, atomics/barriers/image ops are
+// outside the graphics subset face. Named, never
+// approximated, never silently dropped.
+pub const BLOCKED_MATH_BUILTINS: &[&str] = &[
+    "modf", "frexp", "uaddCarry", "usubBorrow",
+    "umulExtended",
+    "imulExtended", "interpolateAtCentroid",
+    "interpolateAtSample", "interpolateAtOffset",
+    "atomicAdd", "atomicMin", "atomicMax", "atomicAnd",
+    "atomicOr", "atomicXor", "atomicExchange",
+    "atomicCompSwap", "atomicCounter",
+    "atomicCounterIncrement", "atomicCounterDecrement",
+    "memoryBarrier", "memoryBarrierAtomicCounter",
+    "memoryBarrierBuffer", "memoryBarrierShared",
+    "memoryBarrierImage", "barrier", "groupMemoryBarrier",
+    "imageLoad", "imageStore", "imageSize",
+    "EmitVertex", "EndPrimitive", "EmitStreamVertex",
+    "EndStreamPrimitive",
+];
+
+pub fn is_math_builtin(name: &str) -> bool {
+    let mut i = 0usize;
+    while i < MATH_BUILTINS.len() {
+        if MATH_BUILTINS[i] == name {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub fn blocked_math_builtin(name: &str) -> bool {
+    let mut i = 0usize;
+    while i < BLOCKED_MATH_BUILTINS.len() {
+        if BLOCKED_MATH_BUILTINS[i] == name {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+impl Lowerer {
+    // Lazily import GLSL.std.450 once per module.
+    fn ext_set(&mut self) -> SpirvResult<crate::builder::Id> {
+        if self.glsl_ext_set == 0 {
+            self.glsl_ext_set =
+                self.b.ext_inst_import("GLSL.std.450")?;
+        }
+        Ok(self.glsl_ext_set)
+    }
+
+    pub(crate) fn ext_inst(
+        &mut self,
+        result_ty: GlslType,
+        instruction: u32,
+        operands: &[Value],
+    ) -> SpirvResult<Value> {
+        let set = self.ext_set()?;
+        let ty_id = self.type_id(result_ty)?;
+        let mut ids: Vec<crate::builder::Id> = Vec::new();
+        let mut is_const = true;
+        let mut i = 0usize;
+        while i < operands.len() {
+            ids.push(operands[i].id);
+            is_const = is_const && operands[i].is_const;
+            i += 1;
+        }
+        let id = self.b.ext_inst(ty_id, set, instruction, &ids[..])?;
+        Ok(Value { id, ty: result_ty, is_const })
+    }
+
+    pub(crate) fn core_inst(
+        &mut self,
+        op: Opcode,
+        result_ty: GlslType,
+        operands: &[Value],
+    ) -> SpirvResult<Value> {
+        let ty_id = self.type_id(result_ty)?;
+        let mut ids: Vec<crate::builder::Id> = Vec::new();
+        let mut is_const = true;
+        let mut i = 0usize;
+        while i < operands.len() {
+            ids.push(operands[i].id);
+            is_const = is_const && operands[i].is_const;
+            i += 1;
+        }
+        let id = self.b.emit(op, Some(ty_id), &ids[..])?;
+        Ok(Value { id, ty: result_ty, is_const })
+    }
+
+    pub(crate) fn math_arity(
+        &self,
+        name: &str,
+        args: &[Value],
+        want: usize,
+        line: usize,
+    ) -> SpirvResult<()> {
+        if args.len() == want {
+            Ok(())
+        } else {
+            Err(self.err_at(
+                line,
+                format!(
+                    "{}() takes {} argument(s), got {}",
+                    name,
+                    want,
+                    args.len()
+                )
+                .as_str(),
+            ))
+        }
+    }
+
+    // genType float operands: numeric scalar/vector only,
+    // implicit int/uint -> float, scalar broadcast to the
+    // widest sibling (documented superset, see header).
+    pub(crate) fn float_args(
+        &mut self,
+        name: &str,
+        args: &[Value],
+        line: usize,
+    ) -> SpirvResult<(Vec<Value>, GlslType)> {
+        let mut comps = 1u32;
+        let mut i = 0usize;
+        while i < args.len() {
+            let ty = args[i].ty;
+            if !ty.is_numeric() || ty.is_matrix() {
+                return Err(self.err_at(
+                    line,
+                    format!(
+                        "{}() argument {} is {}, needs float genType",
+                        name,
+                        i + 1,
+                        ty.name()
+                    )
+                    .as_str(),
+                ));
+            }
+            if ty.comps > comps {
+                comps = ty.comps;
+            }
+            i += 1;
+        }
+        let mut i = 0usize;
+        while i < args.len() {
+            if args[i].ty.comps != 1 && args[i].ty.comps != comps {
+                return Err(self.err_at(
+                    line,
+                    format!(
+                        "{}() component mismatch: {} vs vec{}",
+                        name,
+                        args[i].ty.name(),
+                        comps
+                    )
+                    .as_str(),
+                ));
+            }
+            i += 1;
+        }
+        let ty = GlslType::vec(Base::Float, comps);
+        let mut out: Vec<Value> = Vec::new();
+        let mut i = 0usize;
+        while i < args.len() {
+            out.push(self.broadcast(args[i], ty, line)?);
+            i += 1;
+        }
+        Ok((out, ty))
+    }
+
+    // Integer genType operands (abs/sign/min/max/clamp/
+    // bit ops): no float anywhere (caller checks), mixed
+    // int/uint promotes to uint, scalar broadcast.
+    pub(crate) fn int_args(
+        &mut self,
+        name: &str,
+        args: &[Value],
+        line: usize,
+    ) -> SpirvResult<(Vec<Value>, GlslType)> {
+        let mut comps = 1u32;
+        let mut base = Base::Int;
+        let mut i = 0usize;
+        while i < args.len() {
+            let ty = args[i].ty;
+            if ty.base != Base::Int && ty.base != Base::UInt
+                || ty.is_matrix() || ty.is_array()
+            {
+                return Err(self.err_at(
+                    line,
+                    format!(
+                        "{}() argument {} is {}, needs integer genType",
+                        name,
+                        i + 1,
+                        ty.name()
+                    )
+                    .as_str(),
+                ));
+            }
+            if ty.base == Base::UInt {
+                base = Base::UInt;
+            }
+            if ty.comps > comps {
+                comps = ty.comps;
+            }
+            i += 1;
+        }
+        let mut i = 0usize;
+        while i < args.len() {
+            if args[i].ty.comps != 1 && args[i].ty.comps != comps {
+                return Err(self.err_at(
+                    line,
+                    format!(
+                        "{}() component mismatch: {} vs {}",
+                        name,
+                        args[i].ty.name(),
+                        GlslType::vec(base, comps).name()
+                    )
+                    .as_str(),
+                ));
+            }
+            i += 1;
+        }
+        let ty = GlslType::vec(base, comps);
+        let mut out: Vec<Value> = Vec::new();
+        let mut i = 0usize;
+        while i < args.len() {
+            out.push(self.broadcast(args[i], ty, line)?);
+            i += 1;
+        }
+        Ok((out, ty))
+    }
+
+    pub(crate) fn any_float(&self, args: &[Value]) -> bool {
+        let mut i = 0usize;
+        while i < args.len() {
+            if args[i].ty.base == Base::Float {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    // Parse a math builtin call; '(' is not yet consumed.
+    pub(crate) fn parse_math_call(
+        &mut self,
+        name: &str,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        self.expect_sym("(")?;
+        let mut args: Vec<Value> = Vec::new();
+        if !self.at_sym(")") {
+            loop {
+                args.push(self.parse_assign_expr()?);
+                if self.eat_sym(",") {
+                    continue;
+                }
+                break;
+            }
+        }
+        self.expect_sym(")")?;
+        self.math_call(name, &args[..], line)
+    }
+
+    fn math_call(
+        &mut self,
+        name: &str,
+        args: &[Value],
+        line: usize,
+    ) -> SpirvResult<Value> {
+        // Unary genType float -> same type (GLSL.std.450).
+        let unary_float: Option<u32> = match name {
+            "radians" => Some(11),
+            "degrees" => Some(12),
+            "sin" => Some(13),
+            "cos" => Some(14),
+            "tan" => Some(15),
+            "asin" => Some(16),
+            "acos" => Some(17),
+            "sinh" => Some(19),
+            "cosh" => Some(20),
+            "tanh" => Some(21),
+            "asinh" => Some(22),
+            "acosh" => Some(23),
+            "atanh" => Some(24),
+            "exp" => Some(27),
+            "log" => Some(28),
+            "exp2" => Some(29),
+            "log2" => Some(30),
+            "sqrt" => Some(31),
+            "inversesqrt" => Some(32),
+            "floor" => Some(8),
+            "ceil" => Some(9),
+            "fract" => Some(10),
+            "trunc" => Some(3),
+            "round" => Some(1),
+            "roundEven" => Some(2),
+            "normalize" => Some(69),
+            _ => None,
+        };
+        if let Some(inst) = unary_float {
+            self.math_arity(name, args, 1, line)?;
+            let (ops, ty) = self.float_args(name, args, line)?;
+            return self.ext_inst(ty, inst, &ops[..]);
+        }
+        match name {
+            "atan" => {
+                if args.len() == 1 {
+                    let (ops, ty) =
+                        self.float_args(name, args, line)?;
+                    self.ext_inst(ty, 18, &ops[..])
+                } else if args.len() == 2 {
+                    // GLSL atan(y, x) == Atan2(y, x).
+                    let (ops, ty) =
+                        self.float_args(name, args, line)?;
+                    self.ext_inst(ty, 25, &ops[..])
+                } else {
+                    Err(self.err_at(
+                        line,
+                        format!(
+                            "atan() takes 1 or 2 argument(s), got {}",
+                            args.len()
+                        )
+                        .as_str(),
+                    ))
+                }
+            }
+            "abs" | "sign" => {
+                self.math_arity(name, args, 1, line)?;
+                if args[0].ty.base == Base::UInt {
+                    return Err(self.err_at(
+                        line,
+                        format!(
+                            "{}() has no uint form in GLSL",
+                            name
+                        )
+                        .as_str(),
+                    ));
+                }
+                if self.any_float(args) {
+                    let (ops, ty) =
+                        self.float_args(name, args, line)?;
+                    let inst = if name == "abs" { 4 } else { 6 };
+                    self.ext_inst(ty, inst, &ops[..])
+                } else {
+                    let (ops, ty) =
+                        self.int_args(name, args, line)?;
+                    let inst = if name == "abs" { 5 } else { 7 };
+                    self.ext_inst(ty, inst, &ops[..])
+                }
+            }
+            "pow" | "step" => {
+                self.math_arity(name, args, 2, line)?;
+                let (ops, ty) = self.float_args(name, args, line)?;
+                let inst = if name == "pow" { 26 } else { 48 };
+                self.ext_inst(ty, inst, &ops[..])
+            }
+            "mod" => {
+                self.math_arity(name, args, 2, line)?;
+                let (ops, ty) = self.float_args(name, args, line)?;
+                // OpFMod is x - y*floor(x/y): GLSL mod().
+                self.core_inst(Opcode::FMod, ty, &ops[..])
+            }
+            "min" | "max" => {
+                self.math_arity(name, args, 2, line)?;
+                if self.any_float(args) {
+                    let (ops, ty) =
+                        self.float_args(name, args, line)?;
+                    let inst = if name == "min" { 37 } else { 40 };
+                    self.ext_inst(ty, inst, &ops[..])
+                } else {
+                    let (ops, ty) =
+                        self.int_args(name, args, line)?;
+                    let inst = match (name, ty.base) {
+                        ("min", Base::UInt) => 38,
+                        ("min", _) => 39,
+                        (_, Base::UInt) => 41,
+                        (_, _) => 42,
+                    };
+                    self.ext_inst(ty, inst, &ops[..])
+                }
+            }
+            "clamp" => {
+                self.math_arity(name, args, 3, line)?;
+                if self.any_float(args) {
+                    let (ops, ty) =
+                        self.float_args(name, args, line)?;
+                    self.ext_inst(ty, 43, &ops[..])
+                } else {
+                    let (ops, ty) =
+                        self.int_args(name, args, line)?;
+                    let inst =
+                        if ty.base == Base::UInt { 44 } else { 45 };
+                    self.ext_inst(ty, inst, &ops[..])
+                }
+            }
+            "mix" => {
+                self.math_arity(name, args, 3, line)?;
+                // mix(genType, genType, bool/genBType) is the
+                // component-select form: OpSelect, not FMix.
+                if args[2].ty.base == Base::Bool {
+                    if args[2].ty.is_matrix()
+                        || args[2].ty.is_array()
+                    {
+                        return Err(self.err_at(
+                            line,
+                            "mix() bool selector must be bool/bvec",
+                        ));
+                    }
+                    let (ops, ty) = self.float_args(
+                        name,
+                        &args[0..2],
+                        line,
+                    )?;
+                    let cond = if args[2].ty.comps == ty.comps {
+                        args[2]
+                    } else if args[2].ty.comps == 1 {
+                        self.splat(args[2], ty.comps)?
+                    } else {
+                        return Err(self.err_at(
+                            line,
+                            format!(
+                                "mix() selector {} does not match {}",
+                                args[2].ty.name(),
+                                ty.name()
+                            )
+                            .as_str(),
+                        ));
+                    };
+                    // OpSelect(cond, true, false): mix picks
+                    // y when the selector is true.
+                    return self.core_inst(
+                        Opcode::Select,
+                        ty,
+                        &[cond, ops[1], ops[0]],
+                    );
+                }
+                let (ops, ty) = self.float_args(name, args, line)?;
+                self.ext_inst(ty, 46, &ops[..])
+            }
+            "smoothstep" => {
+                self.math_arity(name, args, 3, line)?;
+                let (ops, ty) = self.float_args(name, args, line)?;
+                self.ext_inst(ty, 49, &ops[..])
+            }
+            "fma" => {
+                self.math_arity(name, args, 3, line)?;
+                let (ops, ty) = self.float_args(name, args, line)?;
+                self.ext_inst(ty, 50, &ops[..])
+            }
+            "length" => {
+                self.math_arity(name, args, 1, line)?;
+                let (ops, _ty) = self.float_args(name, args, line)?;
+                self.ext_inst(
+                    GlslType::scalar(Base::Float),
+                    66,
+                    &ops[..],
+                )
+            }
+            "distance" => {
+                self.math_arity(name, args, 2, line)?;
+                let (ops, _ty) = self.float_args(name, args, line)?;
+                self.ext_inst(
+                    GlslType::scalar(Base::Float),
+                    67,
+                    &ops[..],
+                )
+            }
+            "dot" => {
+                self.math_arity(name, args, 2, line)?;
+                let (ops, _ty) = self.float_args(name, args, line)?;
+                self.core_inst(
+                    Opcode::Dot,
+                    GlslType::scalar(Base::Float),
+                    &ops[..],
+                )
+            }
+            "cross" => {
+                self.math_arity(name, args, 2, line)?;
+                let (ops, ty) = self.float_args(name, args, line)?;
+                if ty.comps != 3 {
+                    return Err(self.err_at(
+                        line,
+                        format!(
+                            "cross() needs vec3 operands, got {}",
+                            ty.name()
+                        )
+                        .as_str(),
+                    ));
+                }
+                self.ext_inst(ty, 68, &ops[..])
+            }
+            "reflect" => {
+                self.math_arity(name, args, 2, line)?;
+                let (ops, ty) = self.float_args(name, args, line)?;
+                self.ext_inst(ty, 71, &ops[..])
+            }
+            "faceforward" => {
+                self.math_arity(name, args, 3, line)?;
+                let (ops, ty) = self.float_args(name, args, line)?;
+                self.ext_inst(ty, 70, &ops[..])
+            }
+            "refract" => {
+                self.math_arity(name, args, 3, line)?;
+                // eta stays a float scalar (no broadcast).
+                if args[2].ty.comps != 1
+                    || args[2].ty.is_matrix()
+                    || args[2].ty.base == Base::Bool
+                {
+                    return Err(self.err_at(
+                        line,
+                        format!(
+                            "refract() eta must be a float scalar, got {}",
+                            args[2].ty.name()
+                        )
+                        .as_str(),
+                    ));
+                }
+                let (ops, ty) =
+                    self.float_args(name, &args[0..2], line)?;
+                let eta = self.convert_base(
+                    args[2],
+                    Base::Float,
+                    line,
+                )?;
+                self.ext_inst(ty, 72, &[ops[0], ops[1], eta])
+            }
+            "isnan" | "isinf" => {
+                self.math_arity(name, args, 1, line)?;
+                let (ops, ty) = self.float_args(name, args, line)?;
+                let op = if name == "isnan" {
+                    Opcode::IsNan
+                } else {
+                    Opcode::IsInf
+                };
+                self.core_inst(
+                    op,
+                    GlslType::vec(Base::Bool, ty.comps),
+                    &ops[..],
+                )
+            }
+            "ldexp" => {
+                self.math_arity(name, args, 2, line)?;
+                let (ops, ty) =
+                    self.float_args(name, &args[0..1], line)?;
+                if args[1].ty.base != Base::Int
+                    && args[1].ty.base != Base::UInt
+                {
+                    return Err(self.err_at(
+                        line,
+                        "ldexp() exponent must be integer genType",
+                    ));
+                }
+                let (exps, _ety) =
+                    self.int_args(name, &args[1..2], line)?;
+                let exp = if exps[0].ty.comps == ty.comps {
+                    exps[0]
+                } else if exps[0].ty.comps == 1 {
+                    self.splat(exps[0], ty.comps)?
+                } else {
+                    return Err(self.err_at(
+                        line,
+                        "ldexp() exponent component mismatch",
+                    ));
+                };
+                self.ext_inst(ty, 53, &[ops[0], exp])
+            }
+            _ => self.math_call_ops(name, args, line),
+        }
+    }
+}

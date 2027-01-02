@@ -1,0 +1,927 @@
+// GLSL subset lowering: control flow + lvalues (split
+// from glsl_lower.rt for the 1000-line rule; same
+// Lowerer). Structured emission only: if/else gets
+// OpSelectionMerge, loops OpLoopMerge with a separate
+// continue block (for-update lives there), break/continue
+// branch to the innermost loop's merge/continue labels,
+// return/discard terminate the block. A merge block no
+// arm falls through to gets OpUnreachable (glslang shape)
+// and the following statement is loud dead code, never
+// silently dropped. switch stays loud blocked by name.
+//
+// Mutable locals are Function variables (glsl_lower.rt),
+// so merges need no OpPhi: branches converge through
+// memory. &&/||/?: branch for real when the skipped side
+// can have side effects (user/builtin call, assignment,
+// ++/-- found by token scan); pure operands keep the
+// eager OpLogical*/OpSelect shape. Loop conditions with
+// a side-effecting short-circuit desugar to a conditional
+// break at the body head, keeping the loop construct
+// structured (the OpLoopMerge header stays branch-only).
+
+use crate::error::SpirvResult;
+use crate::glsl_lex::{TokKind, Token};
+use crate::glsl_lower::{
+    type_of_name, Base, GlslType, Lowerer, SymKind, Value,
+};
+use crate::opcodes::Opcode;
+
+// Innermost-loop branch targets for break/continue.
+#[derive(Drop, Clone, Copy)]
+pub(crate) struct LoopCtx {
+    pub(crate) break_label: crate::builder::Id,
+    pub(crate) continue_label: crate::builder::Id,
+}
+
+// One partial-access segment of an lvalue: .swizzle,
+// [index] (vector component / matrix column / uniform
+// array element), or .member (struct member, by registry
+// member index; glsl_struct.rt).
+#[derive(Drop, Clone, Debug)]
+pub(crate) enum Segment {
+    Swizzle(Vec<u32>),
+    Index(Value),
+    Member(u32),
+}
+
+// An assignable place: symbol (block instance already
+// resolved to its member) plus partial segments
+// (.member.swizzle, [index].swizzle, [index][index],
+// nested .member.member, ...). Index values are
+// evaluated once, at parse time.
+#[derive(Drop, Clone, Debug)]
+pub(crate) struct Lvalue {
+    pub(crate) idx: usize,
+    pub(crate) segments: Vec<Segment>,
+    pub(crate) part_ty: GlslType,
+    pub(crate) line: usize,
+}
+
+fn is_assign_op(text: &str) -> bool {
+    match text {
+        "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^="
+        | "<<=" | ">>=" => true,
+        _ => false,
+    }
+}
+
+fn compound_of(op: &str) -> &str {
+    match op {
+        "=" => "",
+        "+=" => "+",
+        "-=" => "-",
+        "*=" => "*",
+        "/=" => "/",
+        "%=" => "%",
+        "&=" => "&",
+        "|=" => "|",
+        "^=" => "^",
+        "<<=" => "<<",
+        _ => ">>",
+    }
+}
+
+impl Lowerer {
+    // ---- lvalues ----
+
+    pub(crate) fn parse_lvalue(
+        &mut self,
+        name_tok: Token,
+    ) -> SpirvResult<Lvalue> {
+        let idx = self.resolve(name_tok.text.as_str(), name_tok.line)?;
+        let idx = self.resolve_block_member(idx, name_tok.line)?;
+        let mut segments: Vec<Segment> = Vec::new();
+        let mut part_ty = self.syms[idx].ty;
+        loop {
+            if self.at_sym(".") {
+                self.bump();
+                let field = self.expect_name()?;
+                if part_ty.is_struct() && !part_ty.is_array() {
+                    let (index, member_ty) = self.struct_member(
+                        part_ty,
+                        field.text.as_str(),
+                        field.line,
+                    )?;
+                    part_ty = member_ty;
+                    segments.push(Segment::Member(index));
+                    continue;
+                }
+                if part_ty.is_matrix() || part_ty.is_array() {
+                    return Err(self.err_at(
+                        name_tok.line,
+                        format!(
+                            "swizzle assignment on {}",
+                            part_ty.name()
+                        )
+                        .as_str(),
+                    ));
+                }
+                let comps = self.parse_swizzle(
+                    field.text.as_str(),
+                    part_ty,
+                    field.line,
+                )?;
+                part_ty =
+                    GlslType::vec(part_ty.base, comps.len() as u32);
+                segments.push(Segment::Swizzle(comps));
+            } else if self.at_sym("[") {
+                self.bump();
+                let index = self.parse_assign_expr()?;
+                self.expect_sym("]")?;
+                part_ty = if part_ty.is_array() {
+                    part_ty.elem()
+                } else if part_ty.is_struct() {
+                    return Err(self.err_at(
+                        name_tok.line,
+                        format!(
+                            "index assignment on struct {} (use .member)",
+                            self.ty_name(part_ty)
+                        )
+                        .as_str(),
+                    ));
+                } else if part_ty.is_matrix() {
+                    part_ty.column()
+                } else if part_ty.comps > 1 && part_ty.cols == 1 {
+                    GlslType::scalar(part_ty.base)
+                } else {
+                    return Err(self.err_at(
+                        name_tok.line,
+                        format!(
+                            "index assignment on scalar {}",
+                            part_ty.name()
+                        )
+                        .as_str(),
+                    ));
+                };
+                segments.push(Segment::Index(index));
+            } else {
+                break;
+            }
+        }
+        Ok(Lvalue {
+            idx,
+            segments,
+            part_ty,
+            line: name_tok.line,
+        })
+    }
+
+    pub(crate) fn lvalue_ty(&self, lv: &Lvalue) -> GlslType {
+        lv.part_ty
+    }
+
+    pub(crate) fn lvalue_writable(&self, lv: &Lvalue) -> bool {
+        let sym = &self.syms[lv.idx];
+        sym.writable
+            && (sym.kind == SymKind::Local
+                || sym.kind == SymKind::GlobalOut
+                || sym.kind == SymKind::BuiltinOut
+                || sym.kind == SymKind::PrivateGlobal)
+    }
+
+    pub(crate) fn read_lvalue(
+        &mut self,
+        lv: &Lvalue,
+    ) -> SpirvResult<Value> {
+        // Uniform array element / matrix column: fold the
+        // index into the access chain (glsl_uniform.rt).
+        let kind = self.syms[lv.idx].kind;
+        if (kind == SymKind::UniformMember
+            || kind == SymKind::PushMember)
+            && lv.segments.len() == 1
+            && (self.syms[lv.idx].ty.is_array()
+                || self.syms[lv.idx].ty.is_matrix())
+        {
+            if let Segment::Index(index) = lv.segments[0] {
+                return self.load_uniform_member(
+                    lv.idx,
+                    Some(index),
+                    lv.line,
+                );
+            }
+        }
+        let mut value = self.load_symbol(lv.idx, lv.line)?;
+        let mut s = 0usize;
+        while s < lv.segments.len() {
+            value =
+                self.segment_read(value, &lv.segments[s], lv.line)?;
+            s += 1;
+        }
+        Ok(value)
+    }
+
+    fn segment_read(
+        &mut self,
+        value: Value,
+        segment: &Segment,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        match segment {
+            Segment::Swizzle(comps) => {
+                self.swizzle_read(value, &comps[..])
+            }
+            Segment::Index(index) => {
+                self.index_read(value, *index, line)
+            }
+            Segment::Member(index) => {
+                let member_ty = self.structs
+                    [value.ty.struct_idx as usize]
+                    .members[*index as usize]
+                    .ty;
+                let ty_id = self.type_id(member_ty)?;
+                let id = self.b.composite_extract(
+                    ty_id,
+                    value.id,
+                    &[*index],
+                )?;
+                Ok(Value {
+                    id,
+                    ty: member_ty,
+                    is_const: value.is_const,
+                })
+            }
+        }
+    }
+
+    fn segment_splice(
+        &mut self,
+        whole: Value,
+        segment: &Segment,
+        part: Value,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        match segment {
+            Segment::Swizzle(comps) => {
+                self.splice_swizzle(whole, &comps[..], part, line)
+            }
+            Segment::Index(index) => {
+                self.splice_index(whole, *index, part, line)
+            }
+            Segment::Member(index) => {
+                self.struct_insert(whole, *index, part)
+            }
+        }
+    }
+
+    // Part value must already be converted to lvalue_ty.
+    pub(crate) fn write_lvalue(
+        &mut self,
+        lv: &Lvalue,
+        part: Value,
+    ) -> SpirvResult<()> {
+        if lv.segments.is_empty() {
+            return self.store_symbol(lv.idx, part, lv.line);
+        }
+        if !self.syms[lv.idx].writable {
+            return Err(self.err_at(
+                lv.line,
+                format!(
+                    "assignment to read-only '{}'",
+                    self.syms[lv.idx].name
+                )
+                .as_str(),
+            ));
+        }
+        let current = self.load_symbol(lv.idx, lv.line)?;
+        let mut wholes: Vec<Value> = vec![current];
+        let mut s = 0usize;
+        while s + 1 < lv.segments.len() {
+            let next = self.segment_read(
+                wholes[s],
+                &lv.segments[s],
+                lv.line,
+            )?;
+            wholes.push(next);
+            s += 1;
+        }
+        let mut value = part;
+        let mut s = lv.segments.len();
+        while s > 0 {
+            s -= 1;
+            value = self.segment_splice(
+                wholes[s],
+                &lv.segments[s],
+                value,
+                lv.line,
+            )?;
+        }
+        self.store_symbol(lv.idx, value, lv.line)
+    }
+
+    fn splice_swizzle(
+        &mut self,
+        whole: Value,
+        swizzle: &[u32],
+        part: Value,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        let mut seen: Vec<u32> = Vec::new();
+        let mut i = 0usize;
+        while i < swizzle.len() {
+            let mut j = 0usize;
+            while j < seen.len() {
+                if seen[j] == swizzle[i] {
+                    return Err(self.err_at(
+                        line,
+                        "duplicate component in swizzle assignment",
+                    ));
+                }
+                j += 1;
+            }
+            seen.push(swizzle[i]);
+            i += 1;
+        }
+        let mut out = whole;
+        let whole_ty_id = self.type_id(whole.ty)?;
+        let mut k = 0usize;
+        while k < swizzle.len() {
+            let comp = self.extract_comp(part, k as u32)?;
+            let id = self.b.emit(
+                Opcode::CompositeInsert,
+                Some(whole_ty_id),
+                &[comp.id, out.id, swizzle[k]],
+            )?;
+            out = Value { id, ty: whole.ty, is_const: false };
+            k += 1;
+        }
+        Ok(out)
+    }
+
+    fn splice_index(
+        &mut self,
+        whole: Value,
+        index: Value,
+        part: Value,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        if whole.ty.is_matrix() {
+            return self.splice_column(whole, index, part, line);
+        }
+        if whole.ty.is_array() {
+            // Element assignment: spill + OpAccessChain
+            // store (glsl_array.rt).
+            return self.array_splice(whole, index, part, line);
+        }
+        let whole_ty_id = self.type_id(whole.ty)?;
+        let id = self.b.emit(
+            Opcode::VectorInsertDynamic,
+            Some(whole_ty_id),
+            &[part.id, whole.id, index.id],
+        )?;
+        Ok(Value { id, ty: whole.ty, is_const: false })
+    }
+
+    // compound "" is plain assignment; returns stored part.
+    pub(crate) fn assign_lvalue(
+        &mut self,
+        lv: &Lvalue,
+        compound: &str,
+        rhs: Value,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        let part_ty = self.lvalue_ty(lv);
+        let part = if compound.is_empty() {
+            self.convert_implicit(rhs, part_ty, line)?
+        } else {
+            let current = self.read_lvalue(lv)?;
+            let combined =
+                self.binary_op(compound, current, rhs, line)?;
+            self.convert_implicit(combined, part_ty, line)?
+        };
+        self.write_lvalue(lv, part)?;
+        Ok(Value { id: part.id, ty: part_ty, is_const: false })
+    }
+
+    // Lookahead helper: skip up to `max` .ident / [balanced]
+    // segments starting at token offset `j` from pos;
+    // returns the offset after them.
+    pub(crate) fn skip_lvalue_segments(
+        &self,
+        mut j: usize,
+        max: usize,
+    ) -> Option<usize> {
+        let mut n = 0usize;
+        while n < max {
+            if self.peek_at(j).text.as_str() == "." {
+                if self.peek_at(j + 1).kind != TokKind::Ident {
+                    return None;
+                }
+                j += 2;
+            } else if self.peek_at(j).text.as_str() == "[" {
+                let mut depth = 0i32;
+                loop {
+                    let t = self.peek_at(j);
+                    if t.kind == TokKind::Eof {
+                        return None;
+                    }
+                    if t.text.as_str() == "[" {
+                        depth += 1;
+                    } else if t.text.as_str() == "]" {
+                        depth -= 1;
+                        if depth == 0 {
+                            j += 1;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+            } else {
+                break;
+            }
+            n += 1;
+        }
+        Some(j)
+    }
+
+    // Lookahead: ident segments assign-op (block member
+    // plus up to two partial segments).
+    fn at_assignment(&self) -> bool {
+        if self.peek().kind != TokKind::Ident {
+            return false;
+        }
+        match self.skip_lvalue_segments(1, 6) {
+            Some(j) => {
+                let op = self.peek_at(j);
+                op.kind == TokKind::Sym
+                    && is_assign_op(op.text.as_str())
+            }
+            None => false,
+        }
+    }
+
+    // Assignment expression or plain expression. Assignment
+    // is right-associative; the value is the stored part.
+    pub(crate) fn parse_assign_expr(&mut self) -> SpirvResult<Value> {
+        if self.at_assignment() {
+            let name_tok = self.bump();
+            let lv = self.parse_lvalue(name_tok)?;
+            let op_tok = self.bump();
+            let rhs = self.parse_assign_expr()?;
+            return self.assign_lvalue(
+                &lv,
+                compound_of(op_tok.text.as_str()),
+                rhs,
+                op_tok.line,
+            );
+        }
+        self.parse_expr()
+    }
+
+    pub(crate) fn parse_comma_expr(&mut self) -> SpirvResult<Value> {
+        let mut value = self.parse_assign_expr()?;
+        while self.eat_sym(",") {
+            value = self.parse_assign_expr()?;
+        }
+        Ok(value)
+    }
+
+    pub(crate) fn inc_dec(
+        &mut self,
+        lv: &Lvalue,
+        increment: bool,
+        prefix: bool,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        let ty = self.lvalue_ty(lv);
+        if ty.is_matrix() || ty.is_array() {
+            return Err(self.blocked_at(
+                line,
+                format!(
+                    "increment/decrement on {}",
+                    ty.name()
+                )
+                .as_str(),
+            ));
+        }
+        if !ty.is_numeric() {
+            return Err(self.err_at(
+                line,
+                format!(
+                    "increment/decrement on non-numeric {}",
+                    ty.name()
+                )
+                .as_str(),
+            ));
+        }
+        let old = self.read_lvalue(lv)?;
+        let scalar_ty = GlslType::scalar(ty.base);
+        let scalar_id = self.type_id(scalar_ty)?;
+        let one_id = match ty.base {
+            Base::Float => self.b.constant_f32(scalar_id, 1.0)?,
+            Base::Int => self.b.constant_i32(scalar_id, 1)?,
+            _ => self.b.constant_u32(scalar_id, 1)?,
+        };
+        let one = self.splat(
+            Value { id: one_id, ty: scalar_ty, is_const: true },
+            ty.comps,
+        )?;
+        let new = self.binary_op(
+            if increment { "+" } else { "-" },
+            old,
+            one,
+            line,
+        )?;
+        let stored = self.assign_lvalue(lv, "", new, line)?;
+        if prefix {
+            Ok(stored)
+        } else {
+            Ok(Value { id: old.id, ty, is_const: false })
+        }
+    }
+
+    // ---- side-effect scan (short-circuit decision) ----
+
+    fn token_side_effect(&self, at: usize) -> bool {
+        let tok = self.peek_at(at - self.pos);
+        if tok.kind == TokKind::Sym {
+            return is_assign_op(tok.text.as_str())
+                || tok.text.as_str() == "++"
+                || tok.text.as_str() == "--";
+        }
+        if tok.kind == TokKind::Ident {
+            let next = self.peek_at(at + 1 - self.pos);
+            return next.text.as_str() == "("
+                && type_of_name(tok.text.as_str()).is_none();
+        }
+        false
+    }
+
+    // Scan from pos until a depth-0 terminator in `stops`
+    // (or an unmatched closer); true if any token can have
+    // a side effect. Over-approximation only costs the
+    // branching shape, never correctness.
+    pub(crate) fn scan_side_effect(&self, stops: &[&str]) -> bool {
+        let mut depth = 0i32;
+        let mut j = self.pos;
+        loop {
+            let tok = self.peek_at(j - self.pos);
+            if tok.kind == TokKind::Eof {
+                return false;
+            }
+            let text = tok.text.as_str();
+            if depth == 0 {
+                if text == ";" || text == "," {
+                    return false;
+                }
+                let mut s = 0usize;
+                while s < stops.len() {
+                    if text == stops[s] {
+                        return false;
+                    }
+                    s += 1;
+                }
+                if text == ")" || text == "]" || text == "}" {
+                    return false;
+                }
+            }
+            if self.token_side_effect(j) {
+                return true;
+            }
+            if text == "(" || text == "[" {
+                depth += 1;
+            } else if text == ")" || text == "]" {
+                depth -= 1;
+            }
+            j += 1;
+        }
+    }
+
+    // Ternary arms scan: then-arm to its matching ':',
+    // else-arm to a statement terminator.
+    pub(crate) fn scan_ternary_side_effect(&self) -> bool {
+        let mut depth = 0i32;
+        let mut questions = 0i32;
+        let mut j = self.pos;
+        loop {
+            let tok = self.peek_at(j - self.pos);
+            if tok.kind == TokKind::Eof {
+                return false;
+            }
+            let text = tok.text.as_str();
+            if depth == 0 && questions == 0 {
+                if text == ";" || text == ")" || text == "]"
+                    || text == "}"
+                {
+                    return false;
+                }
+            }
+            if self.token_side_effect(j) {
+                return true;
+            }
+            if text == "(" || text == "[" {
+                depth += 1;
+            } else if text == ")" || text == "]" {
+                depth -= 1;
+            } else if depth == 0 && text == "?" {
+                questions += 1;
+            } else if depth == 0 && text == ":" && questions > 0 {
+                questions -= 1;
+            }
+            j += 1;
+        }
+    }
+
+    pub(crate) fn check_condition(
+        &self,
+        cond: Value,
+        line: usize,
+        what: &str,
+    ) -> SpirvResult<Value> {
+        if cond.ty != GlslType::scalar(Base::Bool) {
+            return Err(self.err_at(
+                line,
+                format!(
+                    "{} condition must be a scalar bool, got {}",
+                    what,
+                    cond.ty.name()
+                )
+                .as_str(),
+            ));
+        }
+        Ok(cond)
+    }
+
+    // Substatement with its own scope (declaration as an
+    // unbraced arm/body does not leak).
+    pub(crate) fn parse_substatement(&mut self) -> SpirvResult<()> {
+        self.scope += 1;
+        let result = self.parse_statement();
+        self.retain_scope(self.scope - 1);
+        self.scope -= 1;
+        result
+    }
+}
+
+impl Lowerer {
+    // ---- statements ----
+
+    pub(crate) fn parse_if(&mut self) -> SpirvResult<()> {
+        let line = self.bump().line;
+        self.expect_sym("(")?;
+        let cond = self.parse_assign_expr()?;
+        self.expect_sym(")")?;
+        self.check_condition(cond, line, "if")?;
+        let merge = self.b.reserve_label()?;
+        let then_label = self.b.reserve_label()?;
+        let else_label = self.b.reserve_label()?;
+        self.b.selection_merge(merge, 0)?;
+        self.b
+            .branch_conditional(cond.id, then_label, else_label)?;
+        self.b.label_at(then_label)?;
+        self.terminated = false;
+        self.parse_substatement()?;
+        let then_fell = !self.terminated;
+        if then_fell {
+            self.b.branch(merge)?;
+        }
+        self.b.label_at(else_label)?;
+        self.terminated = false;
+        let else_fell = if self.at_ident("else") {
+            self.bump();
+            self.parse_substatement()?;
+            let fell = !self.terminated;
+            if fell {
+                self.b.branch(merge)?;
+            }
+            fell
+        } else {
+            self.b.branch(merge)?;
+            true
+        };
+        self.b.label_at(merge)?;
+        if then_fell || else_fell {
+            self.terminated = false;
+        } else {
+            self.b.unreachable()?;
+            self.terminated = true;
+        }
+        Ok(())
+    }
+
+    // Loop body under a LoopCtx; returns fall-through.
+    fn parse_loop_body(
+        &mut self,
+        ctx: LoopCtx,
+    ) -> SpirvResult<bool> {
+        self.loops.push(ctx);
+        self.terminated = false;
+        let result = self.parse_substatement();
+        self.loops.pop();
+        result?;
+        Ok(!self.terminated)
+    }
+
+    pub(crate) fn parse_while(&mut self) -> SpirvResult<()> {
+        let line = self.bump().line;
+        self.expect_sym("(")?;
+        let branching =
+            !self.in_const && self.scan_side_effect(&[]);
+        let header = self.b.reserve_label()?;
+        let body = self.b.reserve_label()?;
+        let cont = self.b.reserve_label()?;
+        let merge = self.b.reserve_label()?;
+        self.b.branch(header)?;
+        self.b.label_at(header)?;
+        if branching {
+            // Conditional-break desugar (see file header).
+            self.b.loop_merge(merge, cont, 0)?;
+            self.b.branch(body)?;
+            self.b.label_at(body)?;
+            let cond = self.parse_assign_expr()?;
+            self.expect_sym(")")?;
+            self.check_condition(cond, line, "while")?;
+            let after = self.b.reserve_label()?;
+            self.b.selection_merge(after, 0)?;
+            self.b.branch_conditional(cond.id, after, merge)?;
+            self.b.label_at(after)?;
+        } else {
+            let cond = self.parse_assign_expr()?;
+            self.expect_sym(")")?;
+            self.check_condition(cond, line, "while")?;
+            self.b.loop_merge(merge, cont, 0)?;
+            self.b.branch_conditional(cond.id, body, merge)?;
+            self.b.label_at(body)?;
+        }
+        let fell = self.parse_loop_body(LoopCtx {
+            break_label: merge,
+            continue_label: cont,
+        })?;
+        if fell {
+            self.b.branch(cont)?;
+        }
+        self.b.label_at(cont)?;
+        self.b.branch(header)?;
+        self.b.label_at(merge)?;
+        self.terminated = false;
+        Ok(())
+    }
+
+    pub(crate) fn parse_do(&mut self) -> SpirvResult<()> {
+        self.bump();
+        let header = self.b.reserve_label()?;
+        let body = self.b.reserve_label()?;
+        let cont = self.b.reserve_label()?;
+        let merge = self.b.reserve_label()?;
+        self.b.branch(header)?;
+        self.b.label_at(header)?;
+        self.b.loop_merge(merge, cont, 0)?;
+        self.b.branch(body)?;
+        self.b.label_at(body)?;
+        let fell = self.parse_loop_body(LoopCtx {
+            break_label: merge,
+            continue_label: cont,
+        })?;
+        if fell {
+            self.b.branch(cont)?;
+        }
+        let while_tok = self.expect_name()?;
+        if while_tok.text.as_str() != "while" {
+            return Err(self.err_at(
+                while_tok.line,
+                format!(
+                    "expected 'while' after do body, got '{}'",
+                    while_tok.text
+                )
+                .as_str(),
+            ));
+        }
+        self.expect_sym("(")?;
+        let branching =
+            !self.in_const && self.scan_side_effect(&[]);
+        self.b.label_at(cont)?;
+        let cond = self.parse_assign_expr()?;
+        self.expect_sym(")")?;
+        self.expect_sym(";")?;
+        self.check_condition(cond, while_tok.line, "do-while")?;
+        if branching {
+            let after = self.b.reserve_label()?;
+            self.b.selection_merge(after, 0)?;
+            self.b.branch_conditional(cond.id, after, merge)?;
+            self.b.label_at(after)?;
+            self.b.branch(header)?;
+        } else {
+            self.b.branch_conditional(cond.id, header, merge)?;
+        }
+        self.b.label_at(merge)?;
+        self.terminated = false;
+        Ok(())
+    }
+
+    pub(crate) fn parse_for(&mut self) -> SpirvResult<()> {
+        let line = self.bump().line;
+        self.expect_sym("(")?;
+        self.scope += 1;
+        let result = self.parse_for_rest(line);
+        self.retain_scope(self.scope - 1);
+        self.scope -= 1;
+        result
+    }
+
+    fn parse_for_rest(&mut self, line: usize) -> SpirvResult<()> {
+        // Init: declaration, expression list, or empty.
+        if self.eat_sym(";") {
+            // empty init
+        } else if self.at_ident("const")
+            || self.at_ident("highp")
+            || self.at_ident("mediump")
+            || self.at_ident("lowp")
+            || self.at_ident("struct")
+            || (self.peek().kind == TokKind::Ident
+                && (type_of_name(self.peek().text.as_str()).is_some()
+                    || self.is_struct_name(
+                        self.peek().text.as_str(),
+                    ))
+                && self.peek_at(1).kind == TokKind::Ident)
+        {
+            let is_const = self.at_ident("const");
+            if is_const {
+                self.bump();
+            }
+            self.parse_local_decl(is_const)?;
+        } else {
+            self.parse_comma_expr()?;
+            self.expect_sym(";")?;
+        }
+        let branching = !self.in_const
+            && !self.at_sym(";")
+            && self.scan_side_effect(&[";"]);
+        let header = self.b.reserve_label()?;
+        let body = self.b.reserve_label()?;
+        let cont = self.b.reserve_label()?;
+        let merge = self.b.reserve_label()?;
+        self.b.branch(header)?;
+        self.b.label_at(header)?;
+        if branching {
+            self.b.loop_merge(merge, cont, 0)?;
+            self.b.branch(body)?;
+            self.b.label_at(body)?;
+            let cond = self.parse_assign_expr()?;
+            self.expect_sym(";")?;
+            self.check_condition(cond, line, "for")?;
+            let after = self.b.reserve_label()?;
+            self.b.selection_merge(after, 0)?;
+            self.b.branch_conditional(cond.id, after, merge)?;
+            self.b.label_at(after)?;
+        } else if self.eat_sym(";") {
+            // for (;;): no condition.
+            self.b.loop_merge(merge, cont, 0)?;
+            self.b.branch(body)?;
+            self.b.label_at(body)?;
+        } else {
+            let cond = self.parse_assign_expr()?;
+            self.expect_sym(";")?;
+            self.check_condition(cond, line, "for")?;
+            self.b.loop_merge(merge, cont, 0)?;
+            self.b.branch_conditional(cond.id, body, merge)?;
+            self.b.label_at(body)?;
+        }
+        // Update clause: skip its tokens, parse the body
+        // (source order), then come back and lower the
+        // update in the continue block.
+        let update_start = self.pos;
+        let mut depth = 0i32;
+        loop {
+            let tok = self.peek();
+            if tok.kind == TokKind::Eof {
+                return Err(self.err_here("unterminated for header"));
+            }
+            if depth == 0 && tok.text.as_str() == ")" {
+                break;
+            }
+            if tok.text.as_str() == "(" || tok.text.as_str() == "[" {
+                depth += 1;
+            } else if tok.text.as_str() == ")"
+                || tok.text.as_str() == "]"
+            {
+                depth -= 1;
+            }
+            self.bump();
+        }
+        let update_end = self.pos;
+        self.bump();
+        let fell = self.parse_loop_body(LoopCtx {
+            break_label: merge,
+            continue_label: cont,
+        })?;
+        if fell {
+            self.b.branch(cont)?;
+        }
+        self.b.label_at(cont)?;
+        let after_body = self.pos;
+        if update_start != update_end {
+            self.pos = update_start;
+            self.terminated = false;
+            self.parse_comma_expr()?;
+            if self.pos != update_end {
+                return Err(
+                    self.err_at(line, "malformed for update clause")
+                );
+            }
+        }
+        self.pos = after_body;
+        self.b.branch(header)?;
+        self.b.label_at(merge)?;
+        self.terminated = false;
+        Ok(())
+    }
+}

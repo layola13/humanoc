@@ -1,0 +1,385 @@
+// Per-part transform: the mount-side TRS one part carries from
+// Extract (hb_render ExtractedPart.transform, filled from the
+// hb_scene GlobalTransform after propagation) or from the
+// `.humanoc` project key below, into pipe_writer's bob chain.
+//
+// bob spec (base ops): move(x,y,z) rot(rx,ry,rz,origin=)
+// scale(s|sx,sy,sz) are pipe ops applied left to right about the
+// origin, so the TRS chain scale -> rot -> move places a part
+// exactly like bevy Transform (scale in local frame, then
+// rotation, then translation; probed on bob: box | scale(2,1,1)
+// | rot(0,0,90) | move(10,0,0) has bbox x 9.5..10.5, y -1..1,
+// while move-then-rot orbits the origin instead). Rotation is
+// XYZ Euler degrees (hb_scene rotation_euler / bob rot()
+// vocabulary), Z up, metres. Identity components emit nothing,
+// so an untransformed part's .pipe line is byte-identical to
+// before this surface existed. The chain sits after load() and
+// before bind(): bind(p) then poses the placed part (probed:
+// scaled/rotated/moved box bound to "head" keeps its volume and
+// placement), and fur() after mat() follows rot() (spec
+// @materials), so the coat rides the transform.
+//
+// Project shape, same per-part style as mat=/fur=/texture=:
+//   transform=<part>[;pos=x,y,z][;rot=rx,ry,rz][;scale=sx,sy,sz]
+// One line per part, at least one of pos/rot/scale, keys may not
+// repeat, unknown part/key fails loudly; the line may stand
+// before or after its part= line (applied after the parse loop).
+// Absent keys are the identity component. Ranges are snapshot
+// guards (validate_part_transform): bob itself rejects zero /
+// non-finite scale factors, but accepts any finite translation,
+// rotation and huge scale silently (probed zero scale); a part
+// placed past 1000 m, turned past ten full turns, or scaled
+// past 1000x (or under the 6-decimal .pipe formatting floor,
+// where scale would print as 0 and bob would reject it) is a
+// typo in a human project, refused here by name. Negative scale
+// is legal (mirror; bob volume stays positive, probed) and
+// carried, like bevy Transform scale.
+
+use crate::bob_json::parse_f64_str;
+use crate::snapshot::{MountError, MountPart, MountResult};
+
+pub const PROJECT_TRANSFORM_FORMAT: &str =
+    "transform=part[;pos=x,y,z][;rot=rx,ry,rz][;scale=sx,sy,sz]";
+/// Human-scene guards, not bob limits (see header).
+pub const MAX_PART_TRANSLATION: f64 = 1000.0;
+pub const MAX_PART_ROTATION_DEG: f64 = 3600.0;
+pub const MAX_PART_SCALE: f64 = 1000.0;
+pub const MIN_PART_SCALE: f64 = 0.000001;
+
+/// One part's world TRS (Extract GlobalTransform / project
+/// transform=). Identity = geometry exactly as baked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PartTransform {
+    /// bob move(x,y,z), metres, Z up.
+    pub translation: (f64, f64, f64),
+    /// bob rot(rx,ry,rz), XYZ Euler degrees.
+    pub rotation_deg: (f64, f64, f64),
+    /// bob scale(sx,sy,sz), local frame, nonzero per component.
+    pub scale: (f64, f64, f64),
+}
+
+impl PartTransform {
+    pub const IDENTITY: PartTransform = PartTransform {
+        translation: (0.0, 0.0, 0.0),
+        rotation_deg: (0.0, 0.0, 0.0),
+        scale: (1.0, 1.0, 1.0),
+    };
+
+    pub fn is_identity(&self) -> bool {
+        self.translation == (0.0, 0.0, 0.0)
+            && self.rotation_deg == (0.0, 0.0, 0.0)
+            && self.scale == (1.0, 1.0, 1.0)
+    }
+}
+
+/// Fail-closed range gate, run by snapshot validate() for every
+/// part (identity included) so programmatic Extract values and
+/// project lines share one rule. NaN fails the finite checks.
+pub fn validate_part_transform(
+    part_name: &str,
+    t: &PartTransform,
+) -> MountResult<()> {
+    let pos = [t.translation.0, t.translation.1, t.translation.2];
+    let rot = [t.rotation_deg.0, t.rotation_deg.1, t.rotation_deg.2];
+    let scale = [t.scale.0, t.scale.1, t.scale.2];
+    let mut i = 0;
+    while i < 3 {
+        if !pos[i].is_finite() || pos[i] > MAX_PART_TRANSLATION
+            || pos[i] < -MAX_PART_TRANSLATION {
+            return Err(MountError::named(
+                "part transform pos out of [-1000,1000] metres", part_name));
+        }
+        if !rot[i].is_finite() || rot[i] > MAX_PART_ROTATION_DEG
+            || rot[i] < -MAX_PART_ROTATION_DEG {
+            return Err(MountError::named(
+                "part transform rot out of [-3600,3600] degrees", part_name));
+        }
+        if !scale[i].is_finite() || scale[i] == 0.0
+            || scale[i].abs() < MIN_PART_SCALE
+            || scale[i].abs() > MAX_PART_SCALE {
+            return Err(MountError::named(
+                "part transform scale component zero or out of [1e-6,1000] abs",
+                part_name));
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn triple_text(v: (f64, f64, f64)) -> MountResult<String> {
+    let mut out = String::new();
+    out.push_str("(");
+    out.push_str(crate::pipe_writer::fmt_num(v.0)?.as_str());
+    out.push_str(", ");
+    out.push_str(crate::pipe_writer::fmt_num(v.1)?.as_str());
+    out.push_str(", ");
+    out.push_str(crate::pipe_writer::fmt_num(v.2)?.as_str());
+    out.push_str(")");
+    Ok(out)
+}
+
+/// The bob pipe chain for one part transform, "" at identity:
+/// ` | scale(sx, sy, sz) | rot(rx, ry, rz) | move(x, y, z)` with
+/// identity components omitted. pipe_writer splices this after
+/// load() and before bind()/mat(); it is the only transform
+/// emission, so Extract and project parts render identically.
+pub fn transform_chain(t: &PartTransform) -> MountResult<String> {
+    let mut out = String::new();
+    if t.scale != (1.0, 1.0, 1.0) {
+        out.push_str(" | scale");
+        out.push_str(triple_text(t.scale)?.as_str());
+    }
+    if t.rotation_deg != (0.0, 0.0, 0.0) {
+        out.push_str(" | rot");
+        out.push_str(triple_text(t.rotation_deg)?.as_str());
+    }
+    if t.translation != (0.0, 0.0, 0.0) {
+        out.push_str(" | move");
+        out.push_str(triple_text(t.translation)?.as_str());
+    }
+    Ok(out)
+}
+
+fn trim(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut a = 0;
+    let mut z = b.len();
+    while a < z && (b[a] == b' ' || b[a] == b'\t' || b[a] == b'\r') {
+        a += 1;
+    }
+    while z > a && (b[z - 1] == b' ' || b[z - 1] == b'\t' || b[z - 1] == b'\r') {
+        z -= 1;
+    }
+    String::from_utf8_lossy(&b[a..z]).into_owned()
+}
+
+fn split_char(s: &str, sep: u8) -> Vec<String> {
+    let b = s.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == sep {
+            out.push(String::from_utf8_lossy(&b[start..i]).into_owned());
+            start = i + 1;
+        }
+        i += 1;
+    }
+    out.push(String::from_utf8_lossy(&b[start..b.len()]).into_owned());
+    out
+}
+
+fn triple(what: &str, s: &str) -> MountResult<(f64, f64, f64)> {
+    let items = split_char(trim(s).as_str(), b',');
+    if items.len() != 3 {
+        return Err(MountError::named(what, s));
+    }
+    let mut v = (0.0, 0.0, 0.0);
+    let mut i = 0;
+    while i < 3 {
+        let n = match parse_f64_str(trim(items[i].as_str()).as_str()) {
+            Some(n) => n,
+            None => return Err(MountError::named(what, items[i].as_str())),
+        };
+        if i == 0 { v.0 = n; } else if i == 1 { v.1 = n; } else { v.2 = n; }
+        i += 1;
+    }
+    Ok(v)
+}
+
+/// One parsed transform= line, applied to its part after the
+/// parse loop so declaration order in the file does not matter.
+#[derive(Drop, Clone, Debug)]
+pub struct TransformLine {
+    pub part: String,
+    pub transform: PartTransform,
+}
+
+pub fn parse_transform(value: &str) -> MountResult<TransformLine> {
+    let fields = split_char(value, b';');
+    if fields.len() < 2 {
+        return Err(MountError::named(PROJECT_TRANSFORM_FORMAT, value));
+    }
+    let part = trim(fields[0].as_str());
+    if part.is_empty() {
+        return Err(MountError::named(PROJECT_TRANSFORM_FORMAT, value));
+    }
+    let mut transform = PartTransform::IDENTITY;
+    let (mut seen_pos, mut seen_rot, mut seen_scale) = (false, false, false);
+    let mut i = 1;
+    while i < fields.len() {
+        let seg = trim(fields[i].as_str());
+        let kv = split_char(seg.as_str(), b'=');
+        if kv.len() != 2 {
+            return Err(MountError::named(PROJECT_TRANSFORM_FORMAT, seg.as_str()));
+        }
+        let key = trim(kv[0].as_str());
+        let val = trim(kv[1].as_str());
+        // Ranges are snapshot-validated; here only shape,
+        // non-numbers (NaN/inf literals included), unknown and
+        // duplicate keys fail.
+        match key.as_str() {
+            "pos" => {
+                if seen_pos {
+                    return Err(MountError::named("duplicate transform key", "pos"));
+                }
+                seen_pos = true;
+                transform.translation =
+                    triple("bad transform pos (want x,y,z metres)", val.as_str())?;
+            }
+            "rot" => {
+                if seen_rot {
+                    return Err(MountError::named("duplicate transform key", "rot"));
+                }
+                seen_rot = true;
+                transform.rotation_deg =
+                    triple("bad transform rot (want rx,ry,rz degrees)", val.as_str())?;
+            }
+            "scale" => {
+                if seen_scale {
+                    return Err(MountError::named("duplicate transform key", "scale"));
+                }
+                seen_scale = true;
+                transform.scale =
+                    triple("bad transform scale (want sx,sy,sz nonzero)", val.as_str())?;
+            }
+            _ => return Err(MountError::named("unknown transform key", key.as_str())),
+        }
+        i += 1;
+    }
+    Ok(TransformLine { part, transform })
+}
+
+/// Land transform= lines on their parts: unknown part and a
+/// second transform= line for the same part fail loudly, never
+/// merged/dropped (mat=/fur= discipline).
+pub fn apply_transforms(
+    parts: &mut Vec<MountPart>,
+    lines: Vec<TransformLine>,
+) -> MountResult<()> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = &lines[i];
+        let mut s = 0;
+        while s < seen.len() {
+            if seen[s] == line.part {
+                return Err(MountError::named(
+                    "duplicate transform line for part", line.part.as_str()));
+            }
+            s += 1;
+        }
+        let mut found = false;
+        let mut p = 0;
+        while p < parts.len() {
+            if parts[p].name == line.part {
+                parts[p].transform = line.transform;
+                found = true;
+            }
+            p += 1;
+        }
+        if !found {
+            return Err(MountError::named(
+                "transform line names unknown part", line.part.as_str()));
+        }
+        seen.push(line.part.clone());
+        i += 1;
+    }
+    Ok(())
+}
+
+pub fn selftest() -> MountResult<()> {
+    // Identity emits nothing; full TRS emits scale|rot|move in
+    // that order; single components emit alone.
+    if transform_chain(&PartTransform::IDENTITY)?.as_str() != ""
+        || !PartTransform::IDENTITY.is_identity() {
+        return Err(MountError::new("selftest: identity transform chain"));
+    }
+    let full = PartTransform {
+        translation: (1.5, -2.0, 0.25),
+        rotation_deg: (0.0, 0.0, 45.0),
+        scale: (3.0, 1.0, 0.5),
+    };
+    if transform_chain(&full)?.as_str()
+        != " | scale(3, 1, 0.5) | rot(0, 0, 45) | move(1.5, -2, 0.25)" {
+        return Err(MountError::new("selftest: transform chain order/text"));
+    }
+    let moved = PartTransform {
+        translation: (0.0, 0.0, 0.5),
+        ..PartTransform::IDENTITY
+    };
+    if transform_chain(&moved)?.as_str() != " | move(0, 0, 0.5)" {
+        return Err(MountError::new("selftest: move-only transform chain"));
+    }
+    // Range gate: boundary values pass, everything past fails.
+    validate_part_transform("cube", &full)?;
+    validate_part_transform("cube", &PartTransform {
+        translation: (1000.0, -1000.0, 0.0),
+        rotation_deg: (3600.0, -3600.0, 0.0),
+        scale: (-1000.0, 0.000001, 1.0),
+    })?;
+    let bad = [
+        PartTransform { translation: (f64::NAN, 0.0, 0.0), ..PartTransform::IDENTITY },
+        PartTransform { translation: (0.0, f64::INFINITY, 0.0), ..PartTransform::IDENTITY },
+        PartTransform { translation: (1000.1, 0.0, 0.0), ..PartTransform::IDENTITY },
+        PartTransform { rotation_deg: (0.0, 0.0, f64::NAN), ..PartTransform::IDENTITY },
+        PartTransform { rotation_deg: (3600.1, 0.0, 0.0), ..PartTransform::IDENTITY },
+        PartTransform { scale: (0.0, 1.0, 1.0), ..PartTransform::IDENTITY },
+        PartTransform { scale: (1.0, -0.0, 1.0), ..PartTransform::IDENTITY },
+        PartTransform { scale: (1.0, 1.0, f64::NAN), ..PartTransform::IDENTITY },
+        PartTransform { scale: (1000.1, 1.0, 1.0), ..PartTransform::IDENTITY },
+        PartTransform { scale: (0.0000001, 1.0, 1.0), ..PartTransform::IDENTITY },
+    ];
+    let mut i = 0;
+    while i < bad.len() {
+        if validate_part_transform("cube", &bad[i]).is_ok() {
+            return Err(MountError::new("selftest: bad part transform validated"));
+        }
+        i += 1;
+    }
+    // Project shape: parse, apply order-free, duplicate/unknown
+    // line and key, bad triples and NaN literal all fail.
+    let snap = crate::project::parse_project(
+        "schema=humanoc-project/1\nrig=none\ntransform=cube;pos=1,0,0.5;scale=2,1,1\npart=cube:cube.glb::1,0,0\npart=ball:ball.glb::0,1,0\ntransform=ball;rot=0,0,90\n")?;
+    if snap.parts[0].transform.translation != (1.0, 0.0, 0.5)
+        || snap.parts[0].transform.scale != (2.0, 1.0, 1.0)
+        || snap.parts[1].transform.rotation_deg != (0.0, 0.0, 90.0)
+        || snap.parts[1].transform.translation != (0.0, 0.0, 0.0) {
+        return Err(MountError::new("selftest: transform project parse wrong"));
+    }
+    let pipe = crate::pipe_writer::render_pipe(&snap)?;
+    if !crate::bob_cli::contains(pipe.as_str(),
+            "cube = load(\"cube.glb\") | scale(2, 1, 1) | move(1, 0, 0.5) | mat(color=(1, 0, 0))\n")
+        || !crate::bob_cli::contains(pipe.as_str(),
+            "ball = load(\"ball.glb\") | rot(0, 0, 90) | mat(color=(0, 1, 0))\n") {
+        return Err(MountError::new("selftest: transform pipe emission wrong"));
+    }
+    let base = "schema=humanoc-project/1\nrig=none\npart=cube:cube.glb::1,0,0\n";
+    let bad_projects = [
+        "transform=cube\n",
+        "transform=cube;pos=1,0\n",
+        "transform=cube;pos=1,0,NaN\n",
+        "transform=cube;pos=1,0,inf\n",
+        "transform=cube;pos=1001,0,0\n",
+        "transform=cube;rot=0,0,3601\n",
+        "transform=cube;scale=0,1,1\n",
+        "transform=cube;scale=1,1,0.0000001\n",
+        "transform=cube;pos=1,0,0;pos=2,0,0\n",
+        "transform=cube;pos=1,0,0\ntransform=cube;rot=0,0,1\n",
+        "transform=spleen;pos=1,0,0\n",
+        "transform=cube;at=1,0,0\n",
+        "transform=;pos=1,0,0\n",
+    ];
+    let mut j = 0;
+    while j < bad_projects.len() {
+        let mut text = String::new();
+        text.push_str(base);
+        text.push_str(bad_projects[j]);
+        if crate::project::parse_project(text.as_str()).is_ok() {
+            return Err(MountError::named(
+                "selftest: bad transform project accepted", bad_projects[j]));
+        }
+        j += 1;
+    }
+    Ok(())
+}

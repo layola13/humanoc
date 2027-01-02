@@ -1,0 +1,823 @@
+// Selftests for the glTF decode surface (accessor /
+// primitive / skin / animation), split from selftest.rt
+// to keep both files under the 1000-line rule. Called by
+// selftest::run_all; returns its own check count.
+
+use crate::accessor::{
+    decode_indices, extract_component, semantic_for_attribute,
+    vertex_buffer_key, AccessorDesc, AccessorType, BufferViewDesc,
+    ComponentType, IndexFormat, PrimitiveMode, SparseDesc,
+    ATTRIBUTE_SEMANTICS,
+};
+use crate::animation::{
+    advance_clip_time, decode_animation, eval_curve, eval_curve_quat,
+    eval_track, slerp_quat, wrap_time, AnimData, AnimLoopMode,
+    AnimNodeInfo, AnimPath, ChannelDesc, Interpolation, SamplerDesc,
+};
+use crate::error::{str_of, PcAssetError, PcAssetResult};
+use crate::primitive::{
+    decode_morph_targets, plan_primitive, plan_vertex_buffer,
+};
+use crate::skin::{
+    bone_palette, decode_skin, identity_matrix, invert_matrix,
+    link_skins, multiply_matrix, palette_texture_data, skin_point,
+    validate_skin_weights, SkinCache, SkinDesc,
+};
+
+fn check(ok: bool, what: &str) -> PcAssetResult<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(PcAssetError::named("selftest failed", what))
+    }
+}
+
+fn expect_err<T: Drop>(result: PcAssetResult<T>, what: &str) -> PcAssetResult<()> {
+    match result {
+        Ok(_) => Err(PcAssetError::named("selftest expected failure", what)),
+        Err(_) => Ok(()),
+    }
+}
+
+fn near(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-9
+}
+
+fn push_f32(bytes: &mut Vec<u8>, v: f32) {
+    let bits = v.to_bits();
+    bytes.push((bits & 0xff) as u8);
+    bytes.push(((bits >> 8) & 0xff) as u8);
+    bytes.push(((bits >> 16) & 0xff) as u8);
+    bytes.push(((bits >> 24) & 0xff) as u8);
+}
+
+fn push_u16(bytes: &mut Vec<u8>, v: u16) {
+    bytes.push((v & 0xff) as u8);
+    bytes.push(((v >> 8) & 0xff) as u8);
+}
+
+fn push_i16(bytes: &mut Vec<u8>, v: i16) {
+    push_u16(bytes, v as u16);
+}
+
+fn push_u32(bytes: &mut Vec<u8>, v: u32) {
+    bytes.push((v & 0xff) as u8);
+    bytes.push(((v >> 8) & 0xff) as u8);
+    bytes.push(((v >> 16) & 0xff) as u8);
+    bytes.push(((v >> 24) & 0xff) as u8);
+}
+
+fn view(offset: usize, length: usize) -> BufferViewDesc {
+    BufferViewDesc {
+        buffer: 0,
+        byte_offset: offset,
+        byte_length: length,
+        byte_stride: None,
+    }
+}
+
+pub fn run_decode() -> PcAssetResult<usize> {
+    let mut n = 0usize;
+
+    // ---- component / accessor types ----
+    let codes = [5120u32, 5121, 5122, 5123, 5124, 5125, 5126];
+    let sizes = [1usize, 1, 2, 2, 4, 4, 4];
+    let mut i = 0;
+    while i < codes.len() {
+        let ct = ComponentType::parse(codes[i])?;
+        check(ct.code() == codes[i], "component code roundtrip")?; n += 1;
+        check(ct.byte_size() == sizes[i], "component byte size")?; n += 1;
+        check(ct.engine_type_code() == i as u32, "engine TYPE code")?; n += 1;
+        i += 1;
+    }
+    expect_err(ComponentType::parse(5127), "component 5127 loud")?; n += 1;
+    expect_err(ComponentType::parse(0), "component 0 loud")?; n += 1;
+    check(ComponentType::Float32.is_float(), "float32 is float")?; n += 1;
+    check(ComponentType::Int16.is_signed(), "int16 signed")?; n += 1;
+    check(!ComponentType::UInt16.is_signed(), "uint16 unsigned")?; n += 1;
+    // dequantize edges: signed clamp at -1, unsigned to [0,1]
+    check(near(ComponentType::Int8.dequantize(-128.0), -1.0), "i8 dequant clamp")?; n += 1;
+    check(near(ComponentType::Int8.dequantize(127.0), 1.0), "i8 dequant max")?; n += 1;
+    check(near(ComponentType::UInt8.dequantize(255.0), 1.0), "u8 dequant max")?; n += 1;
+    check(near(ComponentType::Int16.dequantize(-32768.0), -1.0), "i16 dequant clamp")?; n += 1;
+    check(near(ComponentType::UInt16.dequantize(32768.0), 32768.0 / 65535.0), "u16 dequant mid")?; n += 1;
+    check(near(ComponentType::Float32.dequantize(2.5), 2.5), "float dequant identity")?; n += 1;
+
+    let type_names = ["SCALAR", "VEC2", "VEC3", "VEC4", "MAT2", "MAT3", "MAT4"];
+    let type_counts = [1usize, 2, 3, 4, 4, 9, 16];
+    let mut t = 0;
+    while t < type_names.len() {
+        let ty = AccessorType::parse(type_names[t])?;
+        check(ty.num_components() == type_counts[t], "accessor components")?; n += 1;
+        check(ty.name() == type_names[t], "accessor type name")?; n += 1;
+        t += 1;
+    }
+    expect_err(AccessorType::parse("VEC5"), "VEC5 loud")?; n += 1;
+
+    // ---- tight float decode + byte offset ----
+    let mut buf: Vec<u8> = Vec::new();
+    push_f32(&mut buf, 9.0); // padding element before offset
+    push_f32(&mut buf, 1.0); push_f32(&mut buf, 2.0); push_f32(&mut buf, 3.0);
+    push_f32(&mut buf, 4.0); push_f32(&mut buf, 5.0); push_f32(&mut buf, 6.0);
+    let buffers = vec![buf];
+    let views = vec![view(0, 28)];
+    let mut pos = AccessorDesc::plain(0, ComponentType::Float32, 2, AccessorType::Vec3);
+    pos.byte_offset = 4;
+    let decoded = pos.decode(&buffers, &views)?;
+    check(decoded.len() == 6 && near(decoded[0], 1.0) && near(decoded[5], 6.0), "tight vec3 decode")?; n += 1;
+    let mut misaligned = pos.clone();
+    misaligned.byte_offset = 2;
+    expect_err(misaligned.decode(&buffers, &views), "misaligned offset loud")?; n += 1;
+    let mut overrun = pos.clone();
+    overrun.count = 3;
+    expect_err(overrun.decode(&buffers, &views), "accessor overrun loud")?; n += 1;
+    let missing_view = AccessorDesc::plain(7, ComponentType::Float32, 1, AccessorType::Scalar);
+    expect_err(missing_view.decode(&buffers, &views), "missing bufferView loud")?; n += 1;
+
+    // no bufferView: zero-filled base
+    let mut zeros = AccessorDesc::plain(0, ComponentType::Float32, 2, AccessorType::Vec2);
+    zeros.buffer_view = None;
+    let zero_data = zeros.decode(&buffers, &views)?;
+    check(zero_data.len() == 4 && near(zero_data[3], 0.0), "no-view zeros")?; n += 1;
+
+    // ---- strided interleaved decode (pos+normal, stride 24) ----
+    let mut interleaved: Vec<u8> = Vec::new();
+    push_f32(&mut interleaved, 1.0); push_f32(&mut interleaved, 0.0); push_f32(&mut interleaved, 0.0);
+    push_f32(&mut interleaved, 0.0); push_f32(&mut interleaved, 1.0); push_f32(&mut interleaved, 0.0);
+    push_f32(&mut interleaved, 2.0); push_f32(&mut interleaved, 0.0); push_f32(&mut interleaved, 0.0);
+    push_f32(&mut interleaved, 0.0); push_f32(&mut interleaved, 0.0); push_f32(&mut interleaved, 1.0);
+    let buffers2 = vec![interleaved];
+    let mut strided_view = view(0, 48);
+    strided_view.byte_stride = Some(24);
+    let views2 = vec![strided_view];
+    let spos = AccessorDesc::plain(0, ComponentType::Float32, 2, AccessorType::Vec3);
+    let spos_data = spos.decode(&buffers2, &views2)?;
+    check(near(spos_data[0], 1.0) && near(spos_data[3], 2.0), "strided position flatten")?; n += 1;
+    let mut snormal = spos.clone();
+    snormal.byte_offset = 12;
+    let snormal_data = snormal.decode(&buffers2, &views2)?;
+    check(near(snormal_data[1], 1.0) && near(snormal_data[5], 1.0), "strided normal flatten")?; n += 1;
+    let mut bad_stride_view = view(0, 48);
+    bad_stride_view.byte_stride = Some(8);
+    expect_err(spos.decode(&buffers2, &vec![bad_stride_view]), "stride below element loud")?; n += 1;
+    let mut odd_stride_view = view(0, 48);
+    odd_stride_view.byte_stride = Some(6);
+    expect_err(odd_stride_view.validate(&buffers2), "stride not multiple of 4 loud")?; n += 1;
+    expect_err(view(40, 16).validate(&buffers2), "bufferView overrun loud")?; n += 1;
+
+    // ---- integer decode: sign extension, u32, normalized ----
+    let mut ibuf: Vec<u8> = Vec::new();
+    push_i16(&mut ibuf, -2); push_i16(&mut ibuf, 300);
+    ibuf.push(0); ibuf.push(128); ibuf.push(255); ibuf.push(64);
+    push_u32(&mut ibuf, 4000000000);
+    let ibuffers = vec![ibuf];
+    let iviews = vec![view(0, 4), view(4, 4), view(8, 4)];
+    let shorts = AccessorDesc::plain(0, ComponentType::Int16, 2, AccessorType::Scalar);
+    let short_data = shorts.decode(&ibuffers, &iviews)?;
+    check(near(short_data[0], -2.0) && near(short_data[1], 300.0), "i16 sign extend")?; n += 1;
+    let short_float = shorts.decode_float(&ibuffers, &iviews)?;
+    check(near(short_float[0], -2.0), "unnormalized int float passthrough")?; n += 1;
+    let mut colors = AccessorDesc::plain(1, ComponentType::UInt8, 1, AccessorType::Vec4);
+    colors.normalized = true;
+    let color_data = colors.decode_float(&ibuffers, &iviews)?;
+    check(near(color_data[0], 0.0) && near(color_data[2], 1.0), "normalized u8 dequantize")?; n += 1;
+    check(near(color_data[1], 128.0 / 255.0), "normalized u8 mid")?; n += 1;
+    let raw_color = colors.decode(&ibuffers, &iviews)?;
+    check(near(raw_color[2], 255.0), "raw decode keeps codes")?; n += 1;
+    let big = AccessorDesc::plain(2, ComponentType::UInt32, 1, AccessorType::Scalar);
+    check(big.decode_u32(&ibuffers, &iviews)?[0] == 4000000000, "u32 decode exact")?; n += 1;
+    expect_err(shorts.decode_u32(&ibuffers, &iviews), "negative index loud")?; n += 1;
+    let float_acc = AccessorDesc::plain(2, ComponentType::Float32, 1, AccessorType::Scalar);
+    expect_err(float_acc.decode_u32(&ibuffers, &iviews), "float index loud")?; n += 1;
+    let mut bad_norm = float_acc.clone();
+    bad_norm.normalized = true;
+    expect_err(bad_norm.decode(&ibuffers, &iviews), "normalized float loud")?; n += 1;
+
+    // ---- sparse patching ----
+    let mut sbuf: Vec<u8> = Vec::new();
+    sbuf.push(1); sbuf.push(3); // sparse indices u8
+    sbuf.push(0); sbuf.push(0); // padding to 4
+    push_f32(&mut sbuf, 10.0); push_f32(&mut sbuf, 30.0); // values
+    push_f32(&mut sbuf, 1.0); push_f32(&mut sbuf, 2.0);
+    push_f32(&mut sbuf, 3.0); push_f32(&mut sbuf, 4.0); // base
+    let sbuffers = vec![sbuf];
+    let sviews = vec![view(0, 2), view(4, 8), view(12, 16)];
+    let mut sparse = AccessorDesc::plain(2, ComponentType::Float32, 4, AccessorType::Scalar);
+    sparse.sparse = Some(SparseDesc {
+        count: 2,
+        indices_view: 0,
+        indices_byte_offset: 0,
+        indices_type: ComponentType::UInt8,
+        values_view: 1,
+        values_byte_offset: 0,
+    });
+    let sparse_data = sparse.decode(&sbuffers, &sviews)?;
+    check(
+        near(sparse_data[0], 1.0) && near(sparse_data[1], 10.0)
+            && near(sparse_data[2], 3.0) && near(sparse_data[3], 30.0),
+        "sparse patch over base",
+    )?; n += 1;
+    let mut sparse_zero = sparse.clone();
+    sparse_zero.buffer_view = None;
+    let sparse_zero_data = sparse_zero.decode(&sbuffers, &sviews)?;
+    check(near(sparse_zero_data[0], 0.0) && near(sparse_zero_data[1], 10.0), "sparse patch over zeros")?; n += 1;
+    let mut sparse_oob = sparse.clone();
+    sparse_oob.count = 3;
+    expect_err(sparse_oob.decode(&sbuffers, &sviews), "sparse index oob loud")?; n += 1;
+    let mut sparse_signed = sparse.clone();
+    if let Some(sp) = sparse_signed.sparse.as_mut() {
+        sp.indices_type = ComponentType::Int8;
+    }
+    expect_err(sparse_signed.decode(&sbuffers, &sviews), "sparse signed indices loud")?; n += 1;
+
+    // ---- bounding box ----
+    let mut boxed = AccessorDesc::plain(0, ComponentType::Float32, 2, AccessorType::Vec3);
+    check(boxed.bounding_box()?.is_none(), "no min/max no bbox")?; n += 1;
+    boxed.min = vec![-1.0, 0.0, 2.0];
+    boxed.max = vec![3.0, 4.0, 6.0];
+    match boxed.bounding_box()? {
+        Some((center, half)) => {
+            check(near(center.0, 1.0) && near(center.2, 4.0), "bbox center")?; n += 1;
+            check(near(half.0, 2.0) && near(half.1, 2.0), "bbox half extents")?; n += 1;
+        }
+        None => return Err(PcAssetError::new("selftest expected bbox")),
+    }
+    let mut boxed_bad = boxed.clone();
+    boxed_bad.min = vec![5.0, 0.0, 2.0];
+    expect_err(boxed_bad.bounding_box(), "bbox min over max loud")?; n += 1;
+    let mut boxed_norm = AccessorDesc::plain(0, ComponentType::Int16, 1, AccessorType::Vec3);
+    boxed_norm.normalized = true;
+    boxed_norm.min = vec![-32767.0, 0.0, 0.0];
+    boxed_norm.max = vec![32767.0, 0.0, 0.0];
+    match boxed_norm.bounding_box()? {
+        Some((center, half)) => {
+            check(near(center.0, 0.0) && near(half.0, 1.0), "bbox dequantized")?; n += 1;
+        }
+        None => return Err(PcAssetError::new("selftest expected norm bbox")),
+    }
+
+    // ---- extract component / semantics / modes / indices ----
+    let lane = extract_component(&vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 3, 1, 2)?;
+    check(lane.len() == 2 && near(lane[0], 2.0) && near(lane[1], 5.0), "extract component")?; n += 1;
+    expect_err(extract_component(&vec![1.0], 3, 3, 1), "extract lane loud")?; n += 1;
+    check(ATTRIBUTE_SEMANTICS.len() == 14, "14 attribute semantics")?; n += 1;
+    check(semantic_for_attribute("JOINTS_0") == Some("BLENDINDICES"), "joints semantic")?; n += 1;
+    check(semantic_for_attribute("COLOR_0") == Some("COLOR"), "color semantic")?; n += 1;
+    check(semantic_for_attribute("TEXCOORD_7") == Some("TEXCOORD7"), "texcoord7 semantic")?; n += 1;
+    check(semantic_for_attribute("JOINTS_1").is_none(), "joints_1 dropped")?; n += 1;
+    check(semantic_for_attribute("_CUSTOM").is_none(), "custom attribute dropped")?; n += 1;
+
+    check(PrimitiveMode::parse(None)? == PrimitiveMode::Triangles, "mode default triangles")?; n += 1;
+    let mut mode_code = 0u32;
+    while mode_code <= 6 {
+        check(PrimitiveMode::parse(Some(mode_code))?.code() == mode_code, "mode code roundtrip")?; n += 1;
+        mode_code += 1;
+    }
+    expect_err(PrimitiveMode::parse(Some(7)), "mode 7 loud")?; n += 1;
+    check(PrimitiveMode::TriangleStrip.is_triangle(), "strip is triangle")?; n += 1;
+    check(!PrimitiveMode::Lines.is_triangle(), "lines not triangle")?; n += 1;
+    PrimitiveMode::Triangles.validate_count(6)?; n += 1;
+    expect_err(PrimitiveMode::Triangles.validate_count(4), "triangle count loud")?; n += 1;
+    expect_err(PrimitiveMode::Lines.validate_count(3), "line count loud")?; n += 1;
+
+    check(IndexFormat::from_component_type(ComponentType::UInt8)? == IndexFormat::UInt8, "index format u8")?; n += 1;
+    check(IndexFormat::UInt8.for_device(true) == IndexFormat::UInt16, "webgpu widens u8 indices")?; n += 1;
+    check(IndexFormat::UInt8.for_device(false) == IndexFormat::UInt8, "webgl keeps u8 indices")?; n += 1;
+    expect_err(IndexFormat::from_component_type(ComponentType::Int16), "signed indices loud")?; n += 1;
+    let mut idx_buf: Vec<u8> = Vec::new();
+    push_u16(&mut idx_buf, 0); push_u16(&mut idx_buf, 2); push_u16(&mut idx_buf, 1);
+    let idx_buffers = vec![idx_buf];
+    let idx_views = vec![view(0, 6)];
+    let idx_acc = AccessorDesc::plain(0, ComponentType::UInt16, 3, AccessorType::Scalar);
+    let (format, indices) = decode_indices(&idx_acc, &idx_buffers, &idx_views, 3, false)?;
+    check(format == IndexFormat::UInt16 && indices[1] == 2, "decode indices")?; n += 1;
+    expect_err(decode_indices(&idx_acc, &idx_buffers, &idx_views, 2, false), "index oob loud")?; n += 1;
+
+    let key = vertex_buffer_key(&vec![
+        (str_of("POSITION"), 3),
+        (str_of("NORMAL"), 1),
+        (str_of("_CUSTOM"), 9),
+    ])?;
+    check(key == "NORMAL:1,POSITION:3", "vertex buffer key sorted+dropped")?; n += 1;
+    expect_err(vertex_buffer_key(&vec![(str_of("_CUSTOM"), 1)]), "vb key empty loud")?; n += 1;
+
+    // ---- primitive plan / morph targets ----
+    let mut pbuf: Vec<u8> = Vec::new();
+    let mut v = 0;
+    while v < 3 {
+        push_f32(&mut pbuf, v as f32); push_f32(&mut pbuf, 0.0); push_f32(&mut pbuf, 0.0);
+        v += 1;
+    }
+    let mut uv = 0;
+    while uv < 3 {
+        push_f32(&mut pbuf, 0.0); push_f32(&mut pbuf, 1.0);
+        uv += 1;
+    }
+    let mut j = 0;
+    while j < 3 {
+        pbuf.push(0); pbuf.push(1); pbuf.push(0); pbuf.push(0);
+        j += 1;
+    }
+    let mut w = 0;
+    while w < 3 {
+        push_f32(&mut pbuf, 0.75); push_f32(&mut pbuf, 0.25);
+        push_f32(&mut pbuf, 0.0); push_f32(&mut pbuf, 0.0);
+        w += 1;
+    }
+    // morph delta positions for 3 vertices
+    let morph_offset = pbuf.len();
+    let mut mp = 0;
+    while mp < 9 {
+        push_f32(&mut pbuf, 0.1);
+        mp += 1;
+    }
+    let pbuffers = vec![pbuf];
+    let pviews = vec![
+        view(0, 36), view(36, 24), view(60, 12), view(72, 48),
+        view(morph_offset, 36),
+    ];
+    let mut position = AccessorDesc::plain(0, ComponentType::Float32, 3, AccessorType::Vec3);
+    position.min = vec![0.0, 0.0, 0.0];
+    position.max = vec![2.0, 0.0, 0.0];
+    let paccessors = vec![
+        position.clone(),
+        AccessorDesc::plain(1, ComponentType::Float32, 3, AccessorType::Vec2),
+        AccessorDesc::plain(2, ComponentType::UInt8, 3, AccessorType::Vec4),
+        AccessorDesc::plain(3, ComponentType::Float32, 3, AccessorType::Vec4),
+        AccessorDesc::plain(4, ComponentType::Float32, 3, AccessorType::Vec3),
+    ];
+    let attributes = vec![
+        (str_of("POSITION"), 0usize),
+        (str_of("TEXCOORD_0"), 1usize),
+        (str_of("JOINTS_0"), 2usize),
+        (str_of("WEIGHTS_0"), 3usize),
+        (str_of("_CUSTOM"), 0usize),
+    ];
+    let plan = plan_vertex_buffer(&attributes, &paccessors, &pviews, &pbuffers)?;
+    check(plan.vertex_count == 3 && plan.attributes.len() == 4, "vb plan attributes")?; n += 1;
+    check(plan.dropped.len() == 1 && plan.dropped[0] == "_CUSTOM", "vb plan dropped named")?; n += 1;
+    check(plan.needs_generated_normals, "vb plan generates normals")?; n += 1;
+    check(plan.attributes[0].semantic == "POSITION" && plan.attributes[0].size == 12, "vb attribute desc")?; n += 1;
+    check(plan.attributes[2].semantic == "BLENDINDICES", "vb joints semantic")?; n += 1;
+    expect_err(
+        plan_vertex_buffer(&vec![(str_of("TEXCOORD_0"), 1usize)], &paccessors, &pviews, &pbuffers),
+        "vb plan no position loud",
+    )?; n += 1;
+    expect_err(
+        plan_vertex_buffer(
+            &vec![(str_of("POSITION"), 0usize), (str_of("JOINTS_0"), 2usize)],
+            &paccessors, &pviews, &pbuffers,
+        ),
+        "vb plan joints without weights loud",
+    )?; n += 1;
+    expect_err(
+        plan_vertex_buffer(
+            &vec![(str_of("POSITION"), 0usize), (str_of("NORMAL"), 1usize)],
+            &paccessors, &pviews, &pbuffers,
+        ),
+        "vb plan normal shape loud",
+    )?; n += 1;
+
+    let prim = plan_primitive(None, Some(3), Some(0), 1, &plan, &position)?;
+    check(prim.indexed && prim.count == 3, "primitive indexed count")?; n += 1;
+    check(prim.flat_shaded, "primitive flat shaded without normal")?; n += 1;
+    check(prim.aabb.is_some(), "primitive aabb from position")?; n += 1;
+    expect_err(plan_primitive(None, Some(4), None, 0, &plan, &position), "primitive count loud")?; n += 1;
+    expect_err(plan_primitive(None, Some(3), Some(5), 1, &plan, &position), "primitive material loud")?; n += 1;
+
+    let morphs = decode_morph_targets(
+        &vec![(Some(4usize), None)],
+        &vec![str_of("smile")],
+        &vec![0.5],
+        3,
+        &paccessors,
+        &pbuffers,
+        &pviews,
+    )?;
+    check(morphs.len() == 1 && morphs[0].name == "smile", "morph target name")?; n += 1;
+    check(morphs[0].default_weight == Some(0.5), "morph default weight")?; n += 1;
+    check(
+        morphs[0].delta_positions.as_ref().map(|d| d.len()) == Some(9),
+        "morph delta decoded",
+    )?; n += 1;
+    expect_err(
+        decode_morph_targets(
+            &vec![(Some(4usize), None)], &vec![str_of("a"), str_of("b")],
+            &Vec::new(), 3, &paccessors, &pbuffers, &pviews,
+        ),
+        "morph targetNames length loud",
+    )?; n += 1;
+    expect_err(
+        decode_morph_targets(
+            &vec![(Some(4usize), None)], &Vec::new(), &Vec::new(),
+            4, &paccessors, &pbuffers, &pviews,
+        ),
+        "morph delta count loud",
+    )?; n += 1;
+
+    // ---- skin decode / cache / links / weights ----
+    let mut kbuf: Vec<u8> = Vec::new();
+    let mut m = 0;
+    while m < 2 {
+        let mut e = 0;
+        while e < 16 {
+            push_f32(&mut kbuf, if e == 0 || e == 5 || e == 10 || e == 15 {
+                1.0
+            } else if e == 12 {
+                m as f32
+            } else {
+                0.0
+            });
+            e += 1;
+        }
+        m += 1;
+    }
+    let kbuffers = vec![kbuf];
+    let kviews = vec![view(0, 128)];
+    let kaccessors = vec![AccessorDesc::plain(
+        0, ComponentType::Float32, 2, AccessorType::Mat4,
+    )];
+    let node_names = vec![str_of("root"), str_of("hip"), str_of("spine")];
+    let skin_desc = SkinDesc {
+        name: Some(str_of("body")),
+        joints: vec![1, 2],
+        inverse_bind_matrices: Some(0),
+        skeleton: Some(0),
+    };
+    let skin = decode_skin(&skin_desc, &kaccessors, &kbuffers, &kviews, &node_names)?;
+    check(skin.bone_names[0] == "hip" && skin.bone_names[1] == "spine", "skin bone names")?; n += 1;
+    check(skin.cache_key == "hip#spine", "skin cache key")?; n += 1;
+    check(near(skin.inverse_bind[1][12], 1.0), "skin ibm translation")?; n += 1;
+    let mut identity_desc = skin_desc.clone();
+    identity_desc.inverse_bind_matrices = None;
+    let identity_skin = decode_skin(&identity_desc, &kaccessors, &kbuffers, &kviews, &node_names)?;
+    check(identity_skin.inverse_bind[0] == identity_matrix(), "skin identity ibm fallback")?; n += 1;
+    let mut dup_desc = skin_desc.clone();
+    dup_desc.joints = vec![1, 1];
+    expect_err(decode_skin(&dup_desc, &kaccessors, &kbuffers, &kviews, &node_names), "skin dup joint loud")?; n += 1;
+    let mut oob_desc = skin_desc.clone();
+    oob_desc.joints = vec![1, 9];
+    expect_err(decode_skin(&oob_desc, &kaccessors, &kbuffers, &kviews, &node_names), "skin joint oob loud")?; n += 1;
+    let short_accessors = vec![AccessorDesc::plain(
+        0, ComponentType::Float32, 1, AccessorType::Mat4,
+    )];
+    expect_err(
+        decode_skin(&skin_desc, &short_accessors, &kbuffers, &kviews, &node_names),
+        "skin ibm count loud",
+    )?; n += 1;
+
+    let mut cache = SkinCache::new();
+    let (first, reused_first) = cache.intern(skin.clone())?;
+    check(first == 0 && !reused_first, "skin cache first intern")?; n += 1;
+    let (second, reused_second) = cache.intern(skin.clone())?;
+    check(second == 0 && reused_second, "skin cache dedup")?; n += 1;
+    expect_err(cache.intern(identity_skin), "skin cache collision loud")?; n += 1;
+
+    let links = link_skins(
+        &vec![Some(0usize), None, Some(1usize)],
+        &vec![Some(0usize), Some(0usize), None],
+        2,
+        1,
+    )?;
+    check(links.links.len() == 1 && links.links[0] == (0, 0), "skin links")?; n += 1;
+    check(links.skins_without_mesh == 1, "skin without mesh counted")?; n += 1;
+    expect_err(
+        link_skins(&vec![Some(0usize)], &vec![Some(3usize)], 1, 1),
+        "skin link index loud",
+    )?; n += 1;
+
+    let deviation = validate_skin_weights(
+        &vec![0u32, 1, 0, 0, 1, 1, 0, 0],
+        &vec![0.75, 0.25, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0],
+        2,
+        0.001,
+    )?;
+    check(near(deviation, 0.0), "skin weights sum to 1")?; n += 1;
+    expect_err(
+        validate_skin_weights(&vec![0u32, 1, 0, 0], &vec![0.5, 0.4, 0.0, 0.0], 2, 0.001),
+        "skin weight sum loud",
+    )?; n += 1;
+    expect_err(
+        validate_skin_weights(&vec![0u32, 5, 0, 0], &vec![0.5, 0.5, 0.0, 0.0], 2, 0.001),
+        "skin joint index loud",
+    )?; n += 1;
+
+    // ---- animation decode ----
+    check(Interpolation::parse(None)? == Interpolation::Linear, "interp default linear")?; n += 1;
+    check(Interpolation::parse(Some("CUBICSPLINE"))?.outputs_per_key() == 3, "cubic triplet")?; n += 1;
+    expect_err(Interpolation::parse(Some("BEZIER")), "interp loud")?; n += 1;
+    check(AnimPath::parse("rotation")?.property_path() == "localRotation", "rotation path")?; n += 1;
+    expect_err(AnimPath::parse("color"), "anim path loud")?; n += 1;
+
+    // Buffer layout: times(3) | translation(3x3) | rotation(3x4)
+    // | weights(3 keys x 2 targets) | cubic scale(3 keys x3 x3)
+    let mut abuf: Vec<u8> = Vec::new();
+    push_f32(&mut abuf, 0.0); push_f32(&mut abuf, 0.5); push_f32(&mut abuf, 1.0);
+    let trans_off = abuf.len();
+    let mut tv = 0;
+    while tv < 9 {
+        push_f32(&mut abuf, tv as f32);
+        tv += 1;
+    }
+    let rot_off = abuf.len();
+    // q0 identity, q1 negated identity (same rotation, flip),
+    // q2 identity again: after flip all w = +1.
+    push_f32(&mut abuf, 0.0); push_f32(&mut abuf, 0.0); push_f32(&mut abuf, 0.0); push_f32(&mut abuf, 1.0);
+    push_f32(&mut abuf, 0.0); push_f32(&mut abuf, 0.0); push_f32(&mut abuf, 0.0); push_f32(&mut abuf, -1.0);
+    push_f32(&mut abuf, 0.0); push_f32(&mut abuf, 0.0); push_f32(&mut abuf, 0.0); push_f32(&mut abuf, 1.0);
+    let weights_off = abuf.len();
+    // key-major interleaved: (smile, blink) per key
+    push_f32(&mut abuf, 0.125); push_f32(&mut abuf, 0.875);
+    push_f32(&mut abuf, 0.25); push_f32(&mut abuf, 0.75);
+    push_f32(&mut abuf, 0.375); push_f32(&mut abuf, 0.625);
+    let cubic_off = abuf.len();
+    let mut cv = 0;
+    while cv < 27 {
+        push_f32(&mut abuf, 1.0);
+        cv += 1;
+    }
+    let abuffers = vec![abuf];
+    let aviews = vec![
+        view(0, 12),
+        view(trans_off, 36),
+        view(rot_off, 48),
+        view(weights_off, 24),
+        view(cubic_off, 108),
+    ];
+    let aaccessors = vec![
+        AccessorDesc::plain(0, ComponentType::Float32, 3, AccessorType::Scalar),
+        AccessorDesc::plain(1, ComponentType::Float32, 3, AccessorType::Vec3),
+        AccessorDesc::plain(2, ComponentType::Float32, 3, AccessorType::Vec4),
+        AccessorDesc::plain(3, ComponentType::Float32, 6, AccessorType::Scalar),
+        AccessorDesc::plain(4, ComponentType::Float32, 9, AccessorType::Vec3),
+    ];
+    let anodes = vec![
+        AnimNodeInfo { name: str_of("root"), parent: None, mesh: None },
+        AnimNodeInfo { name: str_of("arm"), parent: Some(0), mesh: Some(0) },
+    ];
+    let samplers = vec![
+        SamplerDesc { input: 0, output: 1, interpolation: Interpolation::Linear },
+        SamplerDesc { input: 0, output: 2, interpolation: Interpolation::Linear },
+        SamplerDesc { input: 0, output: 3, interpolation: Interpolation::Step },
+        SamplerDesc { input: 0, output: 4, interpolation: Interpolation::CubicSpline },
+    ];
+    let channels = vec![
+        ChannelDesc { sampler: 0, node: Some(1), path: AnimPath::Translation },
+        ChannelDesc { sampler: 1, node: Some(1), path: AnimPath::Rotation },
+        ChannelDesc { sampler: 2, node: Some(1), path: AnimPath::Weights },
+        ChannelDesc { sampler: 3, node: Some(1), path: AnimPath::Scale },
+    ];
+    let anim = decode_animation(
+        None, 2, &samplers, &channels, &aaccessors, &abuffers, &aviews,
+        &anodes, &vec![vec![str_of("smile"), str_of("blink")]], &vec![2usize],
+    )?;
+    check(anim.name == "animation_2", "anim default name")?; n += 1;
+    check(near(anim.duration, 1.0), "anim duration last key")?; n += 1;
+    check(anim.inputs.len() == 1, "anim input dedup")?; n += 1;
+    // 4 sampler outputs + 2 morph split outputs
+    check(anim.outputs.len() == 6, "anim outputs with morph split")?; n += 1;
+    // 3 transform curves + 2 morph curves
+    check(anim.curves.len() == 5, "anim curves with morph split")?; n += 1;
+    check(anim.curves[0].paths[0].property_path == "localPosition", "anim translation curve")?; n += 1;
+    check(
+        anim.curves[0].paths[0].entity_path.len() == 2
+            && anim.curves[0].paths[0].entity_path[0] == "root"
+            && anim.curves[0].paths[0].entity_path[1] == "arm",
+        "anim entity path root-first",
+    )?; n += 1;
+    let rot_out = &anim.outputs[anim.curves[1].output];
+    check(near(rot_out.data[7], 1.0) && near(rot_out.data[11], 1.0), "anim quat winding flipped")?; n += 1;
+    check(anim.curves[3].paths[0].property_path == "weight.name.smile", "anim morph named curve")?; n += 1;
+    check(anim.curves[4].paths[0].property_path == "weight.name.blink", "anim morph second curve")?; n += 1;
+    let smile_out = &anim.outputs[anim.curves[3].output];
+    check(
+        smile_out.data.len() == 3 && near(smile_out.data[0], 0.125)
+            && near(smile_out.data[2], 0.375),
+        "anim morph deinterleaved",
+    )?; n += 1;
+    check(anim.curves[2].interpolation == Interpolation::CubicSpline, "anim cubic curve kept")?; n += 1;
+
+    // morph without target names: weight.<index>
+    let anim_unnamed = decode_animation(
+        Some("wave"), 0, &samplers, &channels, &aaccessors, &abuffers,
+        &aviews, &anodes, &Vec::new(), &vec![2usize],
+    )?;
+    check(anim_unnamed.name == "wave", "anim named")?; n += 1;
+    check(anim_unnamed.curves[3].paths[0].property_path == "weight.0", "anim morph index curve")?; n += 1;
+
+    // negative probes
+    expect_err(
+        decode_animation(
+            None, 0, &samplers,
+            &vec![ChannelDesc { sampler: 0, node: None, path: AnimPath::Translation }],
+            &aaccessors, &abuffers, &aviews, &anodes, &Vec::new(), &Vec::new(),
+        ),
+        "anim channel no node loud",
+    )?; n += 1;
+    expect_err(
+        decode_animation(
+            None, 0, &samplers,
+            &vec![
+                ChannelDesc { sampler: 2, node: Some(1), path: AnimPath::Weights },
+                ChannelDesc { sampler: 2, node: Some(1), path: AnimPath::Translation },
+            ],
+            &aaccessors, &abuffers, &aviews, &anodes, &Vec::new(), &vec![2usize],
+        ),
+        "anim sampler weights+transform loud",
+    )?; n += 1;
+    expect_err(
+        decode_animation(
+            None, 0, &samplers, &channels, &aaccessors, &abuffers,
+            &aviews, &anodes, &Vec::new(), &vec![3usize],
+        ),
+        "anim morph target count mismatch loud",
+    )?; n += 1;
+    expect_err(
+        decode_animation(
+            None, 0,
+            &vec![SamplerDesc { input: 0, output: 1, interpolation: Interpolation::Linear }],
+            &vec![ChannelDesc { sampler: 0, node: Some(1), path: AnimPath::Rotation }],
+            &aaccessors, &abuffers, &aviews, &anodes, &Vec::new(), &Vec::new(),
+        ),
+        "anim rotation vec3 output loud",
+    )?; n += 1;
+    // non-increasing key times
+    let mut bad_times: Vec<u8> = Vec::new();
+    push_f32(&mut bad_times, 0.0); push_f32(&mut bad_times, 0.5); push_f32(&mut bad_times, 0.5);
+    let mut bad_buf = bad_times;
+    let mut bv = 0;
+    while bv < 9 {
+        push_f32(&mut bad_buf, 0.0);
+        bv += 1;
+    }
+    expect_err(
+        decode_animation(
+            None, 0,
+            &vec![SamplerDesc { input: 0, output: 1, interpolation: Interpolation::Linear }],
+            &vec![ChannelDesc { sampler: 0, node: Some(1), path: AnimPath::Translation }],
+            &aaccessors, &vec![bad_buf], &aviews, &anodes, &Vec::new(), &Vec::new(),
+        ),
+        "anim key times not increasing loud",
+    )?; n += 1;
+
+    // ---- AnimTrack evaluation: curve interp pins ----
+    let times = AnimData { components: 1, data: vec![0.0, 1.0, 2.0] };
+    let vec3_out = AnimData {
+        components: 3,
+        data: vec![0.0, 0.0, 0.0, 2.0, 4.0, 6.0, 2.0, 4.0, 10.0],
+    };
+    let mid = eval_curve(&times, &vec3_out, Interpolation::Linear, 0.5)?;
+    check(near(mid[0], 1.0) && near(mid[1], 2.0) && near(mid[2], 3.0), "linear midpoint")?; n += 1;
+    let quarter = eval_curve(&times, &vec3_out, Interpolation::Linear, 1.25)?;
+    check(near(quarter[2], 7.0), "linear second segment")?; n += 1;
+    let before = eval_curve(&times, &vec3_out, Interpolation::Linear, -3.0)?;
+    check(near(before[0], 0.0), "linear clamps before first key")?; n += 1;
+    let after = eval_curve(&times, &vec3_out, Interpolation::Linear, 9.0)?;
+    check(near(after[2], 10.0), "linear clamps after last key")?; n += 1;
+    let stepped = eval_curve(&times, &vec3_out, Interpolation::Step, 0.999)?;
+    check(near(stepped[0], 0.0), "step holds left key")?; n += 1;
+    let step_at = eval_curve(&times, &vec3_out, Interpolation::Step, 1.0)?;
+    check(near(step_at[0], 2.0), "step at key takes that key")?; n += 1;
+    // cubic Hermite: p0=0 out-tan=2, p1=1 in-tan=0, len=1,
+    // t=0.5 weights (.5,.125,.5,-.125) -> .125*2 + .5 = .75
+    let cubic_times = AnimData { components: 1, data: vec![0.0, 1.0] };
+    let cubic_out = AnimData {
+        components: 1,
+        data: vec![0.0, 0.0, 2.0, 0.0, 1.0, 0.0],
+    };
+    let cubic_mid = eval_curve(&cubic_times, &cubic_out, Interpolation::CubicSpline, 0.5)?;
+    check(near(cubic_mid[0], 0.75), "cubic hermite midpoint")?; n += 1;
+    let cubic_start = eval_curve(&cubic_times, &cubic_out, Interpolation::CubicSpline, 0.0)?;
+    check(near(cubic_start[0], 0.0), "cubic at first key is value")?; n += 1;
+    let cubic_end = eval_curve(&cubic_times, &cubic_out, Interpolation::CubicSpline, 1.0)?;
+    check(near(cubic_end[0], 1.0), "cubic at last key is value")?; n += 1;
+    // tangent scaling by segment length: same shape over
+    // 2s, out-tan 1 -> .125*1*2 + .5 = .75 at t=1 (mid)
+    let cubic2_times = AnimData { components: 1, data: vec![0.0, 2.0] };
+    let cubic2_out = AnimData {
+        components: 1,
+        data: vec![0.0, 0.0, 1.0, 0.0, 1.0, 0.0],
+    };
+    let cubic2_mid = eval_curve(&cubic2_times, &cubic2_out, Interpolation::CubicSpline, 1.0)?;
+    check(near(cubic2_mid[0], 0.75), "cubic tangent scaled by len")?; n += 1;
+
+    // ---- quat slerp pins ----
+    let ident = [0.0, 0.0, 0.0, 1.0];
+    let z90 = [0.0, 0.0, 0.7071067811865476, 0.7071067811865476];
+    let z45 = slerp_quat(ident, z90, 0.5)?;
+    check(near(z45[2], 0.3826834323650898) && near(z45[3], 0.9238795325112867), "slerp midpoint 45deg")?; n += 1;
+    let z45_neg = slerp_quat(ident, [0.0, 0.0, -z90[2], -z90[3]], 0.5)?;
+    check(near(z45_neg[2], z45[2]) && near(z45_neg[3], z45[3]), "slerp shortest arc")?; n += 1;
+    let slerp_end = slerp_quat(ident, z90, 1.0)?;
+    check(near(slerp_end[2], z90[2]), "slerp alpha 1 is rhs")?; n += 1;
+    let rot_out = AnimData {
+        components: 4,
+        data: vec![0.0, 0.0, 0.0, 1.0, z90[0], z90[1], z90[2], z90[3]],
+    };
+    let rot_mid = eval_curve_quat(&cubic_times, &rot_out, Interpolation::Linear, 0.5)?;
+    check(near(rot_mid[2], z45[2]) && near(rot_mid[3], z45[3]), "rotation curve slerps")?; n += 1;
+    // upstream AnimCache lerp differs from slerp (pinned):
+    let rot_lerp = eval_curve(&cubic_times, &rot_out, Interpolation::Linear, 0.5)?;
+    check(near(rot_lerp[2], z90[2] / 2.0) && !near(rot_lerp[2], z45[2]), "curve lerp is upstream form")?; n += 1;
+    expect_err(slerp_quat([0.0; 4], z90, 0.5), "slerp zero quat loud")?; n += 1;
+    expect_err(slerp_quat(ident, z90, 1.5), "slerp alpha loud")?; n += 1;
+    expect_err(eval_curve_quat(&cubic_times, &vec3_out, Interpolation::Linear, 0.5), "rotation vec3 loud")?; n += 1;
+
+    // ---- loop / clamp wrap pins (AnimClip) ----
+    check(near(wrap_time(2.0, 2.0, AnimLoopMode::Loop)?, 2.0), "loop exact duration stays")?; n += 1;
+    check(near(wrap_time(2.5, 2.0, AnimLoopMode::Loop)?, 0.5), "loop wraps past")?; n += 1;
+    check(near(wrap_time(4.0, 2.0, AnimLoopMode::Loop)?, 0.0), "loop double duration zero")?; n += 1;
+    check(near(wrap_time(-0.5, 2.0, AnimLoopMode::Loop)?, 1.5), "loop wraps backward")?; n += 1;
+    check(near(wrap_time(3.0, 2.0, AnimLoopMode::Clamp)?, 2.0), "clamp past end")?; n += 1;
+    check(near(wrap_time(-1.0, 2.0, AnimLoopMode::Clamp)?, 0.0), "clamp before start")?; n += 1;
+    check(near(wrap_time(5.0, 0.0, AnimLoopMode::Loop)?, 0.0), "zero duration wraps zero")?; n += 1;
+    let (adv_t, adv_play) = advance_clip_time(1.5, 1.0, 2.0, AnimLoopMode::Loop)?;
+    check(near(adv_t, 0.5) && adv_play, "advance loop keeps playing")?; n += 1;
+    let (adv_t2, adv_play2) = advance_clip_time(1.5, 1.0, 2.0, AnimLoopMode::Clamp)?;
+    check(near(adv_t2, 2.0) && !adv_play2, "advance clamp pauses")?; n += 1;
+    let (adv_t3, adv_play3) = advance_clip_time(0.5, -1.0, 2.0, AnimLoopMode::Clamp)?;
+    check(near(adv_t3, 0.0) && !adv_play3, "advance backward clamp pauses")?; n += 1;
+    let (adv_t4, adv_play4) = advance_clip_time(0.5, -1.0, 2.0, AnimLoopMode::Loop)?;
+    check(near(adv_t4, 1.5) && adv_play4, "advance backward loop wraps")?; n += 1;
+    expect_err(wrap_time(f64::NAN, 2.0, AnimLoopMode::Loop), "wrap nan loud")?; n += 1;
+    expect_err(wrap_time(1.0, -2.0, AnimLoopMode::Loop), "wrap negative duration loud")?; n += 1;
+    expect_err(eval_curve(&times, &vec3_out, Interpolation::Linear, f64::NAN), "eval nan time loud")?; n += 1;
+    expect_err(
+        eval_curve(&AnimData { components: 1, data: Vec::new() }, &vec3_out, Interpolation::Linear, 0.0),
+        "eval empty keys loud",
+    )?; n += 1;
+    expect_err(
+        eval_curve(&times, &AnimData { components: 3, data: vec![0.0; 6] }, Interpolation::Linear, 0.0),
+        "eval output count loud",
+    )?; n += 1;
+    expect_err(
+        eval_curve(&AnimData { components: 1, data: vec![0.0, 0.0] }, &cubic_out, Interpolation::Linear, 0.0),
+        "eval non-increasing keys loud",
+    )?; n += 1;
+
+    // ---- eval_track over the decoded fixture ----
+    let values = eval_track(&anim, 0.25, AnimLoopMode::Clamp)?;
+    check(values.len() == 5, "track value per curve path")?; n += 1;
+    check(values[0].property_path == "localPosition" && near(values[0].value[0], 1.5), "track translation midpoint")?; n += 1;
+    check(values[1].property_path == "localRotation" && near(values[1].value[3], 1.0), "track rotation identity")?; n += 1;
+    check(values[2].property_path == "localScale" && near(values[2].value[0], 1.0), "track cubic scale")?; n += 1;
+    check(values[3].property_path == "weight.name.smile" && near(values[3].value[0], 0.125), "track morph weight step")?; n += 1;
+    let looped = eval_track(&anim, 1.25, AnimLoopMode::Loop)?;
+    check(near(looped[0].value[0], 1.5), "track loop wraps time")?; n += 1;
+    let clamped = eval_track(&anim, 1.25, AnimLoopMode::Clamp)?;
+    check(near(clamped[0].value[0], 6.0), "track clamp holds last key")?; n += 1;
+
+    // ---- skin palette pins ----
+    let translate = |x: f64, y: f64, z: f64| -> [f64; 16] {
+        let mut m = identity_matrix();
+        m[12] = x;
+        m[13] = y;
+        m[14] = z;
+        m
+    };
+    let ident_palette = bone_palette(
+        &identity_skin_fixture(), &vec![identity_matrix(), identity_matrix()], None,
+    )?;
+    check(ident_palette[0] == identity_matrix() && ident_palette[1] == identity_matrix(), "palette identity bones")?; n += 1;
+    // bone world +2x against IBM -2x cancels to identity
+    let mut cancel_skin = identity_skin_fixture();
+    cancel_skin.inverse_bind[0] = translate(-2.0, 0.0, 0.0);
+    let cancel = bone_palette(
+        &cancel_skin, &vec![translate(2.0, 0.0, 0.0), identity_matrix()], None,
+    )?;
+    check(cancel[0] == identity_matrix(), "palette world times ibm cancels")?; n += 1;
+    // root at +1x, bone at +3x: palette carries +2x
+    let rooted = bone_palette(
+        &identity_skin_fixture(),
+        &vec![translate(3.0, 0.0, 0.0), identity_matrix()],
+        Some(&translate(1.0, 0.0, 0.0)),
+    )?;
+    check(near(rooted[0][12], 2.0) && near(rooted[1][12], -1.0), "palette root-relative")?; n += 1;
+    let tex = palette_texture_data(&rooted)?;
+    check(tex.len() == 24 && near(tex[3], 2.0) && near(tex[12 + 3], -1.0), "palette texture 4x3 layout")?; n += 1;
+    check(near(tex[0], 1.0) && near(tex[5], 1.0) && near(tex[10], 1.0), "palette texture diagonal")?; n += 1;
+    let skinned = skin_point(&rooted, [0, 1, 0, 0], [0.5, 0.5, 0.0, 0.0], [0.0, 0.0, 0.0])?;
+    check(near(skinned[0], 0.5), "skin point blends palette")?; n += 1;
+    let product = multiply_matrix(&translate(1.0, 2.0, 3.0), &translate(10.0, 0.0, 0.0))?;
+    check(near(product[12], 11.0) && near(product[13], 2.0), "matrix multiply translation")?; n += 1;
+    let inverse = invert_matrix(&translate(1.0, 2.0, 3.0))?;
+    check(near(inverse[12], -1.0) && near(inverse[14], -3.0), "matrix invert translation")?; n += 1;
+    expect_err(bone_palette(&identity_skin_fixture(), &vec![identity_matrix()], None), "palette count loud")?; n += 1;
+    expect_err(invert_matrix(&[0.0; 16]), "invert singular loud")?; n += 1;
+    let mut nan_matrix = identity_matrix();
+    nan_matrix[0] = f64::NAN;
+    expect_err(multiply_matrix(&nan_matrix, &identity_matrix()), "multiply nan loud")?; n += 1;
+    expect_err(skin_point(&rooted, [9, 0, 0, 0], [1.0, 0.0, 0.0, 0.0], [0.0; 3]), "skin point joint loud")?; n += 1;
+
+    Ok(n)
+}
+
+fn identity_skin_fixture() -> crate::skin::DecodedSkin {
+    crate::skin::DecodedSkin {
+        name: None,
+        joints: vec![1, 2],
+        bone_names: vec![str_of("hip"), str_of("spine")],
+        inverse_bind: vec![identity_matrix(), identity_matrix()],
+        cache_key: str_of("hip#spine"),
+    }
+}

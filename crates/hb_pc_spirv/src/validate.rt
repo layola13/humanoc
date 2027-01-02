@@ -1,0 +1,418 @@
+// Structural SPIR-V module validation over a word stream,
+// reproducible without a SPIR-V toolchain (none exists on
+// this machine: glslang/spirv-val/tint/naga absent, see
+// docs/PC_SPIRV.md). This is deliberately NOT spirv-val: it
+// checks the header, instruction framing, opcode manifest
+// membership, minimum word counts, logical-layout section
+// order, result-id uniqueness/bounds, function/label
+// structure and the targeted id references whose operand
+// positions are fixed (entry point, execution mode, names,
+// decorations, type/constant operands are not type-checked).
+// Operand type compatibility remains the driver/spirv-val
+// authority; the SwiftShader probe is the loadability check.
+// Unknown opcodes (outside the opcodes.rt manifest) are
+// loud, never skipped: a module we cannot name is a module
+// we do not claim to have validated.
+
+use crate::builder::{SPIRV_MAGIC};
+use crate::error::{SpirvError, SpirvResult};
+use crate::opcodes::{
+    opcode_info_of_code, AddressingModel, Capability, Decoration,
+    ExecutionMode, ExecutionModel, MemoryModel, Opcode, StorageClass,
+};
+
+#[derive(Drop, Clone, Debug)]
+pub struct ModuleInfo {
+    pub version: u32,
+    pub generator: u32,
+    pub id_bound: u32,
+    pub word_count: usize,
+    pub instruction_count: usize,
+    pub capabilities: Vec<u32>,
+    pub entry_points: Vec<(u32, String, u32)>,
+    pub function_count: usize,
+    pub defined_ids: usize,
+}
+
+fn err_at(what: &str, word: usize) -> SpirvError {
+    SpirvError::named(what, format!("at word {}", word).as_str())
+}
+
+fn contains(ids: &Vec<u32>, id: u32) -> bool {
+    let mut i = 0usize;
+    while i < ids.len() {
+        if ids[i] == id {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+// Decode a literal string starting at words[start]; returns
+// (text, words consumed). Loud on unterminated string.
+pub fn decode_string(
+    words: &[u32],
+    start: usize,
+) -> SpirvResult<(String, usize)> {
+    let mut out = String::new();
+    let mut i = start;
+    while i < words.len() {
+        let w = words[i];
+        let mut b = 0usize;
+        while b < 4 {
+            let byte = ((w >> (8 * b as u32)) & 0xff) as u8;
+            if byte == 0 {
+                return Ok((out, i - start + 1));
+            }
+            // Literal strings in our modules are ASCII names;
+            // non-UTF8 bytes are loud rather than lossy.
+            if byte > 0x7f {
+                return Err(SpirvError::named(
+                    "SPIR-V literal string has non-ASCII byte",
+                    format!("0x{:02x}", byte).as_str(),
+                ));
+            }
+            out.push(byte as char);
+            b += 1;
+        }
+        i += 1;
+    }
+    Err(SpirvError::new("SPIR-V literal string is unterminated"))
+}
+
+pub fn validate_module(words: &[u32]) -> SpirvResult<ModuleInfo> {
+    if words.len() < 5 {
+        return Err(SpirvError::named(
+            "SPIR-V module shorter than header",
+            format!("{} words", words.len()).as_str(),
+        ));
+    }
+    if words[0] != SPIRV_MAGIC {
+        return Err(SpirvError::named(
+            "SPIR-V bad magic",
+            format!("0x{:08x}", words[0]).as_str(),
+        ));
+    }
+    // Version word: 0x00MMmm00 for SPIR-V 1.x (revision in
+    // low byte pre-1.2). Accept 1.0..=1.6, loud outside:
+    // claiming validation of a future version would be fake.
+    let version = words[1];
+    let major = (version >> 16) & 0xff;
+    let minor = (version >> 8) & 0xff;
+    if major != 1 || minor > 6 {
+        return Err(SpirvError::named(
+            "SPIR-V version outside validated range 1.0..=1.6",
+            format!("0x{:08x}", version).as_str(),
+        ));
+    }
+    let bound = words[3];
+    if bound == 0 {
+        return Err(SpirvError::new("SPIR-V id bound is 0"));
+    }
+    if words[4] != 0 {
+        return Err(SpirvError::named(
+            "SPIR-V schema must be 0",
+            format!("{}", words[4]).as_str(),
+        ));
+    }
+
+    let mut info = ModuleInfo {
+        version,
+        generator: words[2],
+        id_bound: bound,
+        word_count: words.len(),
+        instruction_count: 0,
+        capabilities: Vec::new(),
+        entry_points: Vec::new(),
+        function_count: 0,
+        defined_ids: 0,
+    };
+    let mut defined: Vec<u32> = Vec::new();
+    let mut functions: Vec<u32> = Vec::new();
+    let mut globals: Vec<u32> = Vec::new();
+    // Entry/interface references are checked after the walk:
+    // entry points precede the functions/variables they name.
+    let mut entry_refs: Vec<(u32, Vec<u32>)> = Vec::new();
+    let mut mode_refs: Vec<u32> = Vec::new();
+    let mut max_rank = 0u32;
+    let mut saw_memory_model = false;
+    let mut in_function = false;
+    let mut function_labels = 0usize;
+    let mut i = 5usize;
+    while i < words.len() {
+        let first = words[i];
+        let wc = (first >> 16) as usize;
+        let code = first & 0xffff;
+        if wc == 0 {
+            return Err(err_at("SPIR-V zero word count", i));
+        }
+        if i + wc > words.len() {
+            return Err(err_at("SPIR-V instruction overruns module", i));
+        }
+        let op_info = opcode_info_of_code(code)
+            .map_err(|e| err_at(e.message.as_str(), i))?;
+        let op = op_info.value;
+        if wc < op_info.min_words {
+            return Err(err_at(
+                format!(
+                    "{} below minimum word count {}",
+                    op_info.name, op_info.min_words
+                )
+                .as_str(),
+                i,
+            ));
+        }
+        info.instruction_count += 1;
+
+        // Section order / function structure.
+        if in_function {
+            if op == Opcode::Function {
+                return Err(err_at("SPIR-V nested OpFunction", i));
+            }
+            if op_info.rank != 10 && op != Opcode::Variable {
+                return Err(err_at(
+                    format!(
+                        "{} inside function body (section rank {})",
+                        op_info.name, op_info.rank
+                    )
+                    .as_str(),
+                    i,
+                ));
+            }
+            if op == Opcode::Variable {
+                // Local variable: storage operand is words[i+3].
+                if words[i + 3] != StorageClass::Function.code() {
+                    return Err(err_at(
+                        "SPIR-V non-Function variable inside function",
+                        i,
+                    ));
+                }
+                // SPIR-V: Function variables only in the
+                // first block of the function.
+                if function_labels != 1 {
+                    return Err(err_at(
+                        "SPIR-V Function variable outside the entry block",
+                        i,
+                    ));
+                }
+            }
+            if op == Opcode::Label {
+                function_labels += 1;
+            }
+            if op == Opcode::FunctionEnd {
+                if function_labels == 0 {
+                    return Err(err_at(
+                        "SPIR-V function without a label",
+                        i,
+                    ));
+                }
+                in_function = false;
+            }
+        } else {
+            if op == Opcode::FunctionEnd
+                || op == Opcode::Label
+                || op == Opcode::Return
+                || op == Opcode::ReturnValue
+                || op == Opcode::Branch
+                || op == Opcode::BranchConditional
+            {
+                return Err(err_at(
+                    format!("{} outside a function", op_info.name).as_str(),
+                    i,
+                ));
+            }
+            if op == Opcode::Variable
+                && words[i + 3] == StorageClass::Function.code()
+            {
+                return Err(err_at(
+                    "SPIR-V Function-storage variable outside a function",
+                    i,
+                ));
+            }
+            if op_info.rank < max_rank {
+                return Err(err_at(
+                    format!(
+                        "{} out of logical-layout order (rank {} after {})",
+                        op_info.name, op_info.rank, max_rank
+                    )
+                    .as_str(),
+                    i,
+                ));
+            }
+            if op_info.rank > max_rank {
+                max_rank = op_info.rank;
+            }
+            if op == Opcode::Function {
+                in_function = true;
+                function_labels = 0;
+                info.function_count += 1;
+            }
+        }
+
+        // Result id definition: uniqueness + bound.
+        let result_id: Option<u32> = if op_info.result == 2 {
+            // Result type id must be in bounds too.
+            let ty = words[i + 1];
+            if ty == 0 || ty >= bound {
+                return Err(err_at(
+                    format!("{} result type id out of bounds", op_info.name)
+                        .as_str(),
+                    i,
+                ));
+            }
+            Some(words[i + 2])
+        } else if op_info.result == 1 {
+            Some(words[i + 1])
+        } else {
+            None
+        };
+        if let Some(id) = result_id {
+            if id == 0 || id >= bound {
+                return Err(err_at(
+                    format!("{} result id out of bounds", op_info.name)
+                        .as_str(),
+                    i,
+                ));
+            }
+            if contains(&defined, id) {
+                return Err(err_at(
+                    format!("SPIR-V id %{} defined twice", id).as_str(),
+                    i,
+                ));
+            }
+            defined.push(id);
+            if op == Opcode::Function {
+                functions.push(id);
+            }
+            if op == Opcode::Variable && !in_function {
+                globals.push(id);
+            }
+        }
+
+        // Targeted operand checks with fixed positions.
+        match op {
+            Opcode::Capability => {
+                Capability::from_code(words[i + 1])
+                    .map_err(|e| err_at(e.message.as_str(), i))?;
+                info.capabilities.push(words[i + 1]);
+            }
+            Opcode::MemoryModel => {
+                if saw_memory_model {
+                    return Err(err_at("SPIR-V second OpMemoryModel", i));
+                }
+                saw_memory_model = true;
+                AddressingModel::from_code(words[i + 1])
+                    .map_err(|e| err_at(e.message.as_str(), i))?;
+                MemoryModel::from_code(words[i + 2])
+                    .map_err(|e| err_at(e.message.as_str(), i))?;
+            }
+            Opcode::EntryPoint => {
+                let model = words[i + 1];
+                ExecutionModel::from_code(model)
+                    .map_err(|e| err_at(e.message.as_str(), i))?;
+                let func = words[i + 2];
+                let (name, used) = decode_string(words, i + 3)?;
+                if name.is_empty() {
+                    return Err(err_at("SPIR-V entry point name is empty", i));
+                }
+                let iface_start = i + 3 + used;
+                if iface_start > i + wc {
+                    return Err(err_at(
+                        "SPIR-V entry point string overruns instruction",
+                        i,
+                    ));
+                }
+                let mut iface: Vec<u32> = Vec::new();
+                let mut j = iface_start;
+                while j < i + wc {
+                    iface.push(words[j]);
+                    j += 1;
+                }
+                // Duplicate (model, name) is ambiguous for
+                // pipeline creation: loud.
+                let mut k = 0usize;
+                while k < info.entry_points.len() {
+                    if info.entry_points[k].0 == model
+                        && info.entry_points[k].1.as_str() == name.as_str()
+                    {
+                        return Err(err_at(
+                            "SPIR-V duplicate entry point",
+                            i,
+                        ));
+                    }
+                    k += 1;
+                }
+                info.entry_points.push((model, name, func));
+                entry_refs.push((func, iface));
+            }
+            Opcode::ExecutionMode => {
+                ExecutionMode::from_code(words[i + 2])
+                    .map_err(|e| err_at(e.message.as_str(), i))?;
+                mode_refs.push(words[i + 1]);
+            }
+            Opcode::Decorate => {
+                Decoration::from_code(words[i + 2])
+                    .map_err(|e| err_at(e.message.as_str(), i))?;
+            }
+            Opcode::TypePointer => {
+                StorageClass::from_code(words[i + 2])
+                    .map_err(|e| err_at(e.message.as_str(), i))?;
+            }
+            Opcode::Variable => {
+                StorageClass::from_code(words[i + 3])
+                    .map_err(|e| err_at(e.message.as_str(), i))?;
+            }
+            _ => {}
+        }
+        i += wc;
+    }
+    if in_function {
+        return Err(SpirvError::new(
+            "SPIR-V module ends inside a function (no OpFunctionEnd)",
+        ));
+    }
+    if info.capabilities.is_empty() {
+        return Err(SpirvError::new("SPIR-V module has no capability"));
+    }
+    if !saw_memory_model {
+        return Err(SpirvError::new("SPIR-V module has no memory model"));
+    }
+    if info.entry_points.is_empty() {
+        return Err(SpirvError::new("SPIR-V module has no entry point"));
+    }
+    let mut e = 0usize;
+    while e < entry_refs.len() {
+        let func = entry_refs[e].0;
+        if !contains(&functions, func) {
+            return Err(SpirvError::named(
+                "SPIR-V entry point does not name a defined function",
+                format!("%{}", func).as_str(),
+            ));
+        }
+        let iface = &entry_refs[e].1;
+        let mut j = 0usize;
+        while j < iface.len() {
+            if !contains(&globals, iface[j]) {
+                return Err(SpirvError::named(
+                    "SPIR-V entry point interface id is not a global variable",
+                    format!("%{}", iface[j]).as_str(),
+                ));
+            }
+            j += 1;
+        }
+        e += 1;
+    }
+    let mut m = 0usize;
+    while m < mode_refs.len() {
+        if !contains(&functions, mode_refs[m]) {
+            return Err(SpirvError::named(
+                "SPIR-V execution mode does not name a defined function",
+                format!("%{}", mode_refs[m]).as_str(),
+            ));
+        }
+        m += 1;
+    }
+    info.defined_ids = defined.len();
+    Ok(info)
+}

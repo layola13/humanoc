@@ -1,0 +1,467 @@
+// bob .pipe fragment emission for lights.
+//
+// bob surface (bob/src/spec.txt @scene, read-only):
+//   light(kind, at=|[points], dir=|look=, color=, power=W,
+//         radius=, angle=deg, blend=, size=m|(w,h))
+//   sun(dir, strength=)  -- we emit light("sun", dir=, power=)
+//   world(color=, strength=, ...)  -- ambient lowers here
+// Fragment text only: hb_plugins_bob pipe_writer remains the sole
+// whole-script .pipe writer; splice via its
+// render_pipe_with_camera_light (SceneFragment, field-identical
+// shape). This module never writes files.
+//
+// Unit calibration (re-measured 2026-12-30 on bob 1.4, head-on
+// white matte plate, centre-pixel probe, render(exposure=0,
+// tonemap="none"), sRGB-decoded linear response; full table in
+// docs/LIGHT_CALIBRATION.md, probe tool tools/calibration_probe.ml):
+//   bob sun:    linear ~= power / pi        (p=1 -> 0.316)
+//   bob point/spot at distance d:
+//               linear ~= power / (4 pi^2 d^2)  (p=30, d=2 -> 0.186)
+//   bob area 1x1 at 2 m: linear ~= 0.023 * power (~3.7x point at
+//     same power/distance, matching bevy rect's hemispheric
+//     Phi/(pi d^2) vs point Phi/(4 pi d^2) ratio of 4)
+//   bob world:  linear ~= 1.01 * strength   (s=0.098 -> 0.099)
+// i.e. bob power is already physical (lux / lumens) at exposure=0.
+// Bevy side (bevy_pbr pbr_lighting.wesl + bevy_camera Exposure
+// default BLENDER ev100=9.7): pre-tonemap linear for a white
+// Lambertian facing the light is illuminance/pi * 2^-9.7/1.2
+// = 3.19e-4 * lux; point/spot E = lumens/(4 pi d^2) (spot adds
+// cone attenuation^2 only); ambient ~= brightness * 2^-9.7/1.2.
+// Equating the two linear radiances gives one shared divisor:
+// 998 lux per bob sun power, 998 lumens per bob watt and 998
+// ambient brightness per bob world strength (998 = 1.2 * 2^9.7,
+// the bevy default exposure factor inverted).  CORRECTION: the
+// first calibration (divisor 276 / ambient 820, same day) used a
+// probe plate the lights hit at cos ~ 0.28 without accounting for
+// it, so direct light shipped 3.6x too bright; bob 1.3.3 and 1.4
+// give identical probe values, this is not a bob change.  The
+// pre-calibration guessed constants (10000/3333/80) made
+// sun/point/spot/rect ~10x too dim and ambient ~12x too bright.
+// Residual mismatch: bob's default tonemap + auto-exposure
+// compress highlights harder than bevy TonyMcMapface (auto-darken
+// only bites above linear ~3, probed), so >~10000 lux /
+// close-range cinema lights clip less in bob; mid-tones match.
+// A non-default bevy Exposure ev100 scales every bob power by
+// 2^(9.7-ev100) (project exposure= stops does the same job).
+//
+// Honesty contract: range / shadow surface / cascade / lightmapped
+// flags have no bob parameter; non-default values are named in
+// PipeFragment.dropped, never silently lost. Out-of-range fails
+// before any text is produced.
+
+use crate::error::{str_of, LightError, LightResult};
+use crate::lights::{validate_light_set, Light};
+use crate::shadow::ShadowConfig;
+
+pub const LUMENS_PER_BOB_WATT: f64 = 998.0;
+pub const LUX_PER_BOB_SUN_POWER: f64 = 998.0;
+pub const AMBIENT_BRIGHTNESS_PER_WORLD_STRENGTH: f64 = 998.0;
+
+#[derive(Drop, Clone, Debug)]
+pub struct PipeFragment {
+    pub text: String,
+    pub dropped: Vec<&'static str>,
+    pub notes: Vec<&'static str>,
+}
+
+impl PipeFragment {
+    fn new(text: String) -> PipeFragment {
+        PipeFragment {
+            text,
+            dropped: Vec::new(),
+            notes: Vec::new(),
+        }
+    }
+}
+
+/// Same 6-decimal algorithm as hb_plugins_bob pipe_writer::fmt_num
+/// (and hb_camera bob_pipe): fragment numbers match whole-script
+/// numbers byte for byte. Duplicated while crates are
+/// dependency-free; coordinator dedupes when wiring build.ml.
+pub fn fmt_num(v: f64) -> LightResult<String> {
+    if !v.is_finite() || v > 1.0e12 || v < -1.0e12 {
+        return Err(LightError::new("non-finite or oversize number for .pipe"));
+    }
+    let mut out = String::new();
+    let neg = v < 0.0;
+    let a = if neg { -v } else { v };
+    let scaled = (a * 1000000.0 + 0.5) as u64;
+    if scaled == 0 {
+        out.push_str("0");
+        return Ok(out);
+    }
+    if neg {
+        out.push_str("-");
+    }
+    push_u64(&mut out, scaled / 1000000);
+    let frac_part = scaled % 1000000;
+    if frac_part != 0 {
+        out.push_str(".");
+        let mut digits = [0u8; 6];
+        let mut f = frac_part;
+        let mut i = 6;
+        while i > 0 {
+            i -= 1;
+            digits[i] = b'0' + (f % 10) as u8;
+            f /= 10;
+        }
+        let mut last = 6;
+        while last > 0 && digits[last - 1] == b'0' {
+            last -= 1;
+        }
+        let mut k = 0;
+        while k < last {
+            out.push(digits[k] as char);
+            k += 1;
+        }
+    }
+    Ok(out)
+}
+
+fn push_u64(out: &mut String, mut v: u64) {
+    if v == 0 {
+        out.push_str("0");
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut n = 0;
+    while v > 0 {
+        buf[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        out.push(buf[n] as char);
+    }
+}
+
+fn triple(v: (f64, f64, f64)) -> LightResult<String> {
+    let mut out = String::new();
+    out.push_str("(");
+    out.push_str(fmt_num(v.0)?.as_str());
+    out.push_str(", ");
+    out.push_str(fmt_num(v.1)?.as_str());
+    out.push_str(", ");
+    out.push_str(fmt_num(v.2)?.as_str());
+    out.push_str(")");
+    Ok(out)
+}
+
+fn kv_triple(out: &mut String, key: &str, v: (f64, f64, f64)) -> LightResult<()> {
+    out.push_str(", ");
+    out.push_str(key);
+    out.push_str("=");
+    out.push_str(triple(v)?.as_str());
+    Ok(())
+}
+
+fn kv_num(out: &mut String, key: &str, v: f64) -> LightResult<()> {
+    out.push_str(", ");
+    out.push_str(key);
+    out.push_str("=");
+    out.push_str(fmt_num(v)?.as_str());
+    Ok(())
+}
+
+fn shadow_dropped(
+    shadow: &ShadowConfig,
+    default: &ShadowConfig,
+    dropped: &mut Vec<&'static str>,
+) {
+    if !shadow.is_default(default) {
+        dropped.push("shadow_config");
+    }
+}
+
+pub fn light_fragment(light: &Light) -> LightResult<PipeFragment> {
+    light.validate()?;
+    let mut text = str_of("# light ");
+    text.push_str(light.name());
+    text.push_str(" kind=");
+    text.push_str(light.bob_kind());
+    text.push_str("\n");
+    let mut dropped: Vec<&'static str> = Vec::new();
+    let mut notes: Vec<&'static str> = Vec::new();
+    match light {
+        Light::Directional(l) => {
+            text.push_str("light(\"sun\"");
+            kv_triple(&mut text, "dir", l.direction)?;
+            kv_triple(&mut text, "color", l.color)?;
+            kv_num(&mut text, "power", l.illuminance / LUX_PER_BOB_SUN_POWER)?;
+            text.push_str(")\n");
+            notes.push("lux->bob sun power calibrated 2026-12-30 (docs/LIGHT_CALIBRATION.md)");
+            notes.push("bob always ray-traces shadows; shadow_maps surface unmapped");
+            shadow_dropped(
+                &l.shadow,
+                &ShadowConfig::directional_default(),
+                &mut dropped,
+            );
+            if l.cascade.is_some() {
+                dropped.push("cascade_shadow_config");
+            }
+            if !l.affects_lightmapped_mesh_diffuse {
+                dropped.push("affects_lightmapped_mesh_diffuse");
+            }
+            if l.sun_disk.is_some() {
+                // world(sun_size=deg) exists but belongs to the
+                // world/ambient fragment; not guessed here.
+                dropped.push("sun_disk");
+            }
+        }
+        Light::Point(l) => {
+            text.push_str("light(\"point\"");
+            kv_triple(&mut text, "at", l.at)?;
+            kv_triple(&mut text, "color", l.color)?;
+            kv_num(&mut text, "power", l.intensity / LUMENS_PER_BOB_WATT)?;
+            if l.radius > 0.0 {
+                kv_num(&mut text, "radius", l.radius)?;
+            }
+            text.push_str(")\n");
+            notes.push("lumens->bob watts calibrated 2026-12-30 (docs/LIGHT_CALIBRATION.md)");
+            notes.push("bevy range cutoff has no bob parameter");
+            notes.push("bob always ray-traces shadows; shadow_maps surface unmapped");
+            if l.range != 20.0 {
+                dropped.push("range");
+            }
+            shadow_dropped(&l.shadow, &ShadowConfig::point_default(), &mut dropped);
+            if !l.affects_lightmapped_mesh_diffuse {
+                dropped.push("affects_lightmapped_mesh_diffuse");
+            }
+        }
+        Light::Spot(l) => {
+            text.push_str("light(\"spot\"");
+            kv_triple(&mut text, "at", l.at)?;
+            kv_triple(&mut text, "look", l.look)?;
+            kv_triple(&mut text, "color", l.color)?;
+            kv_num(&mut text, "power", l.intensity / LUMENS_PER_BOB_WATT)?;
+            kv_num(&mut text, "angle", l.outer_angle_deg())?;
+            // Always emit blend: bob's omitted-blend default is
+            // only slightly soft, so omitting it silently hardens
+            // the bevy cone. Value is the fitted mapping
+            // (lights::SpotLight::bob_blend, radial-probe fit
+            // against bevy attenuation^2, LIGHT_CALIBRATION.md),
+            // not the geometric (outer-inner)/outer, which left
+            // the edge band ~2x too bright.
+            kv_num(&mut text, "blend", l.bob_blend())?;
+            notes.push("spot inner/outer->bob blend approximate (cone shape differs)");
+            if l.radius > 0.0 {
+                kv_num(&mut text, "radius", l.radius)?;
+            }
+            text.push_str(")\n");
+            notes.push("lumens->bob watts calibrated 2026-12-30 (docs/LIGHT_CALIBRATION.md)");
+            notes.push("bevy range cutoff has no bob parameter");
+            notes.push("bob always ray-traces shadows; shadow_maps surface unmapped");
+            if l.range != 20.0 {
+                dropped.push("range");
+            }
+            shadow_dropped(&l.shadow, &ShadowConfig::point_default(), &mut dropped);
+            if !l.affects_lightmapped_mesh_diffuse {
+                dropped.push("affects_lightmapped_mesh_diffuse");
+            }
+        }
+        Light::Ambient(l) => {
+            text.push_str("world(");
+            text.push_str("color=");
+            text.push_str(triple(l.color)?.as_str());
+            kv_num(
+                &mut text,
+                "strength",
+                l.brightness / AMBIENT_BRIGHTNESS_PER_WORLD_STRENGTH,
+            )?;
+            text.push_str(")\n");
+            notes.push("ambient brightness->world strength calibrated 2026-12-30 (docs/LIGHT_CALIBRATION.md)");
+            if !l.global {
+                // bevy per-camera AmbientLight vs bob world() which
+                // is scene-global: scope widens, say so.
+                dropped.push("ambient.per_camera_scope");
+            }
+            if !l.affects_lightmapped_meshes {
+                dropped.push("affects_lightmapped_meshes");
+            }
+        }
+        Light::Rect(l) => {
+            text.push_str("light(\"area\"");
+            kv_triple(&mut text, "at", l.at)?;
+            kv_triple(&mut text, "look", l.look)?;
+            kv_triple(&mut text, "color", l.color)?;
+            kv_num(&mut text, "power", l.intensity / LUMENS_PER_BOB_WATT)?;
+            text.push_str(", size=(");
+            text.push_str(fmt_num(l.width)?.as_str());
+            text.push_str(", ");
+            text.push_str(fmt_num(l.height)?.as_str());
+            text.push_str("))\n");
+            notes.push("lumens->bob watts calibrated 2026-12-30 (docs/LIGHT_CALIBRATION.md)");
+            notes.push("bevy range cutoff has no bob parameter");
+            if l.range != 20.0 {
+                dropped.push("range");
+            }
+        }
+    }
+    let mut frag = PipeFragment::new(text);
+    frag.dropped = dropped;
+    frag.notes = notes;
+    Ok(frag)
+}
+
+/// Emit a whole light set (deterministic): ambient world() first
+/// (pipe_writer splice rule: world precedes light() so declared
+/// lights add on top), the rest in caller order.
+pub fn light_set_fragment(lights: &[Light]) -> LightResult<PipeFragment> {
+    validate_light_set(lights)?;
+    let mut text = String::new();
+    let mut dropped: Vec<&'static str> = Vec::new();
+    let mut notes: Vec<&'static str> = Vec::new();
+    let mut pass = 0;
+    while pass < 2 {
+        let mut i = 0;
+        while i < lights.len() {
+            let ambient = match &lights[i] {
+                Light::Ambient(_) => true,
+                _ => false,
+            };
+            if ambient == (pass == 0) {
+                let frag = light_fragment(&lights[i])?;
+                text.push_str(frag.text.as_str());
+                let mut d = 0;
+                while d < frag.dropped.len() {
+                    dropped.push(frag.dropped[d]);
+                    d += 1;
+                }
+                let mut n = 0;
+                while n < frag.notes.len() {
+                    notes.push(frag.notes[n]);
+                    n += 1;
+                }
+            }
+            i += 1;
+        }
+        pass += 1;
+    }
+    let mut out = PipeFragment::new(text);
+    out.dropped = dropped;
+    out.notes = notes;
+    Ok(out)
+}
+
+fn contains(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i + n.len() <= h.len() {
+        let mut j = 0;
+        let mut same = true;
+        while j < n.len() {
+            if h[i + j] != n[j] {
+                same = false;
+            }
+            j += 1;
+        }
+        if same {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub fn selftest() -> LightResult<usize> {
+    let mut passed = 0usize;
+    let sun = Light::Directional(crate::lights::DirectionalLight::new(
+        "sun",
+        (0.3, 0.5, -1.0),
+    ));
+    let frag = light_fragment(&sun)?;
+    if !contains(frag.text.as_str(), "light(\"sun\", dir=(0.3, 0.5, -1)")
+        || !contains(frag.text.as_str(), "power=10.02004)")
+        || !frag.dropped.is_empty()
+        || frag.notes.is_empty()
+    {
+        return Err(LightError::new("selftest: sun fragment wrong"));
+    }
+    passed += 1;
+    let spot = Light::Spot(crate::lights::SpotLight::new(
+        "key",
+        (-2.0, -3.0, 4.0),
+        (0.0, 0.0, 0.9),
+    ));
+    let frag2 = light_fragment(&spot)?;
+    if !contains(frag2.text.as_str(), "light(\"spot\", at=(-2, -3, 4), look=(0, 0, 0.9)")
+        || !contains(frag2.text.as_str(), "power=1002.004008, angle=81, blend=1)")
+    {
+        return Err(LightError::new("selftest: spot fragment wrong"));
+    }
+    passed += 1;
+    let ambient = Light::Ambient(crate::lights::AmbientLight::new("ambient", true));
+    let frag3 = light_fragment(&ambient)?;
+    if !contains(frag3.text.as_str(), "world(color=(1, 1, 1), strength=0.08016)") {
+        return Err(LightError::new("selftest: ambient fragment wrong"));
+    }
+    passed += 1;
+    let rect = Light::Rect(crate::lights::RectLight::new(
+        "softbox",
+        (-2.0, -3.0, 4.0),
+        (0.0, 0.0, 0.9),
+    ));
+    let frag4 = light_fragment(&rect)?;
+    if !contains(frag4.text.as_str(), "light(\"area\"")
+        || !contains(frag4.text.as_str(), "size=(1, 1))")
+    {
+        return Err(LightError::new("selftest: rect fragment wrong"));
+    }
+    passed += 1;
+    // Per-camera ambient scope is reported dropped (world is global).
+    let per_cam = Light::Ambient(crate::lights::AmbientLight::new("amb2", false));
+    let frag_amb = light_fragment(&per_cam)?;
+    if frag_amb.dropped.len() != 1
+        || frag_amb.dropped[0] != "ambient.per_camera_scope"
+    {
+        return Err(LightError::new("selftest: per-camera ambient not reported"));
+    }
+    passed += 1;
+    // Non-default shadow/range reported dropped, not silently lost.
+    let mut point = crate::lights::PointLight::new("fill", (2.0, -2.0, 2.0));
+    point.range = 5.0;
+    point.shadow.shadow_maps_enabled = true;
+    let frag5 = light_fragment(&Light::Point(point))?;
+    if frag5.dropped.len() != 2 {
+        return Err(LightError::new("selftest: dropped fields not reported"));
+    }
+    passed += 1;
+    // Negative probes: invalid light and non-finite number fail.
+    let mut bad = crate::lights::PointLight::new("bad", (0.0, 0.0, 2.0));
+    bad.color = (2.0, 0.0, 0.0);
+    if light_fragment(&Light::Point(bad)).is_ok() || fmt_num(f64::INFINITY).is_ok() {
+        return Err(LightError::new("selftest: unemittable light accepted"));
+    }
+    passed += 1;
+    // Ambient world() emits before light() even when listed last
+    // (pipe_writer splice rule), set otherwise in caller order.
+    let mut mixed: Vec<Light> = Vec::new();
+    mixed.push(Light::Directional(crate::lights::DirectionalLight::new(
+        "sun2",
+        (0.3, 0.5, -1.0),
+    )));
+    mixed.push(Light::Ambient(crate::lights::AmbientLight::new("amb3", true)));
+    let frag_mixed = light_set_fragment(&mixed)?;
+    if !contains(frag_mixed.text.as_str(),
+            "# light amb3 kind=world\nworld(color=(1, 1, 1), strength=0.08016)\n# light sun2 kind=sun\nlight(\"sun\"")
+    {
+        return Err(LightError::new("selftest: ambient not emitted first"));
+    }
+    passed += 1;
+    // Set emission is deterministic: same input, same bytes.
+    let mut lights: Vec<Light> = Vec::new();
+    lights.push(sun);
+    lights.push(spot);
+    let a = light_set_fragment(&lights)?;
+    let b = light_set_fragment(&lights)?;
+    if a.text != b.text {
+        return Err(LightError::new("selftest: light set not deterministic"));
+    }
+    passed += 1;
+    Ok(passed)
+}

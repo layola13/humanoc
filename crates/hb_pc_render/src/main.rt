@@ -1,0 +1,492 @@
+// hb_pc_render — PlayCanvas welcome pc-render binary
+// (line R2, 2027-01-01): hb_pc_framework/hb_pc_material
+// scene declarations -> hb_pc_graphics standard-frontend
+// lit assembly -> hb_pc_spirv lowering -> hb_gpu gate +
+// link -> hb_gpu SwiftShader Vulkan draw -> PNG.
+// This is the bottom-up PlayCanvas render path made
+// real for one example; bob traced remains the sole
+// acceptance truth and this frame enters no preview,
+// gallery, similarity ledger, or verify
+// (docs/PC_RENDER.md registers every degradation).
+//
+// Usage:
+//   hb_pc_render --welcome-dir examples/playcanvas_welcome \
+//       --out build/pc-render/playcanvas_welcome_pc.png \
+//       [--size 854x480]
+// Exit: 0 frame written; 3 BLOCKED (no Vulkan ICD /
+// device, loud, no frame); 1 error.
+
+mod device;
+mod device_resources;
+mod device_submit;
+mod math;
+mod png;
+mod program;
+mod scene;
+
+use hb_gpu::env_atlas::EnvAtlas;
+use hb_gpu::scene_glb::parse_glb;
+use hb_gpu::spirv_lit_link::{LinkedKind, LitLinkPlan};
+use hb_pc_spirv::Base;
+
+use crate::device::{render, DrawItem, RenderOutcome};
+use crate::program::{
+    build_program, class_of, pack_uniform_block,
+    DrawUniforms, ProgramClass,
+};
+use crate::scene::{
+    bob_to_pc, build_welcome_scene, WelcomeScene,
+    CAMERA_BOB, TARGET_BOB,
+};
+
+fn fail(message: String) -> ! {
+    eprintln!("hb_pc_render: {}", message);
+    std::process::exit(1);
+}
+
+// Upstream body vertex-colour gradient: #ffab45 at the
+// bottom to #f06530 at the top (gen.ml gradient.png
+// rows carry the same ramp for the bob texture face).
+fn body_gradient(y: f32) -> [f32; 4] {
+    let t = ((y + 0.02) / 1.0).clamp(0.0, 1.0);
+    let lerp = |a: f32, b: f32| (a + (b - a) * t) / 255.0;
+    [
+        lerp(255.0, 240.0),
+        lerp(171.0, 101.0),
+        lerp(69.0, 48.0),
+        1.0,
+    ]
+}
+
+fn attribute_format(
+    attr: &hb_pc_spirv::glsl_lower::InterfaceVar,
+) -> Result<u32, String> {
+    // VK_FORMAT_R32*_SFLOAT/SINT/UINT families (same
+    // mapping as hb_gpu spirv_lit_draw).
+    let base = match attr.ty.base {
+        Base::Float => 100u32,
+        Base::Int => 98,
+        Base::UInt => 99,
+        _ => {
+            return Err(format!(
+                "attribute '{}' base {:?} has no vertex format",
+                attr.name, attr.ty.base
+            ));
+        }
+    };
+    match attr.ty.comps {
+        1 => Ok(base),
+        2 => Ok(base + 3),
+        3 => Ok(base + 6),
+        4 => Ok(base + 9),
+        _ => Err(format!(
+            "attribute '{}' comps {}",
+            attr.name, attr.ty.comps
+        )),
+    }
+}
+
+fn pack_part(
+    scene: &WelcomeScene,
+    plans: &[LitLinkPlan],
+    welcome_dir: &str,
+    view_projection: math::Mat4,
+) -> Result<Vec<DrawItem>, String> {
+    let mut draws: Vec<DrawItem> = Vec::new();
+    let mut pi = 0usize;
+    while pi < scene.parts.len() {
+        let part = &scene.parts[pi];
+        let material = scene.material(part.material);
+        let plan_index = match class_of(part.material) {
+            ProgramClass::Body => 0,
+            ProgramClass::Standard => 1,
+        };
+        let plan = &plans[plan_index];
+        let path = format!("{}/{}", welcome_dir, part.file);
+        let bytes = std::fs::read(path.as_str())
+            .map_err(|e| format!("read {}: {}", path, e))?;
+        let mesh = parse_glb(&bytes[..])
+            .map_err(|e| format!("{}: {}", part.name, e))?;
+        if mesh.positions.len() != mesh.normals.len()
+            || mesh.indices.is_empty()
+        {
+            return Err(format!(
+                "part {} positions {} normals {} indices {}",
+                part.name,
+                mesh.positions.len(),
+                mesh.normals.len(),
+                mesh.indices.len()
+            ));
+        }
+        // Attribute slots in declaration order.
+        let mut slots: Vec<(u32, u32, u32)> = Vec::new();
+        let mut offsets: Vec<u32> = Vec::new();
+        let mut stride = 0u32;
+        let mut a = 0usize;
+        while a < plan.vertex_inputs.len() {
+            let attr = &plan.vertex_inputs[a];
+            offsets.push(stride);
+            slots.push((
+                attr.location,
+                attribute_format(attr)?,
+                stride,
+            ));
+            stride += attr.ty.cols * attr.ty.comps * 4;
+            a += 1;
+        }
+        let mut vertex_bytes: Vec<u8> = Vec::new();
+        let mut v = 0usize;
+        while v < mesh.positions.len() {
+            let pos = mesh.positions[v];
+            let normal = mesh.normals[v];
+            let mut a = 0usize;
+            while a < plan.vertex_inputs.len() {
+                let attr = &plan.vertex_inputs[a];
+                let values: Vec<f32> = match attr.name.as_str() {
+                    "vertex_position" => {
+                        vec![pos[0], pos[1], pos[2], 1.0]
+                    }
+                    "vertex_normal" => {
+                        vec![normal[0], normal[1], normal[2]]
+                    }
+                    // scene_glb does not consume
+                    // TEXCOORD_0 and vUv0 is unused in
+                    // the fragment; zeros registered in
+                    // docs/PC_RENDER.md.
+                    "vertex_texCoord0" => vec![0.0, 0.0],
+                    "vertex_color" => {
+                        body_gradient(pos[1]).to_vec()
+                    }
+                    other => {
+                        return Err(format!(
+                            "attribute '{}' has no registered \
+                             scene value; register it, never \
+                             zero-feed silently",
+                            other
+                        ));
+                    }
+                };
+                if values.len()
+                    != (attr.ty.cols * attr.ty.comps) as usize
+                {
+                    return Err(format!(
+                        "attribute '{}' {} values, want {}",
+                        attr.name,
+                        values.len(),
+                        attr.ty.cols * attr.ty.comps
+                    ));
+                }
+                let mut i = 0usize;
+                while i < values.len() {
+                    vertex_bytes.extend_from_slice(
+                        &values[i].to_bits().to_le_bytes(),
+                    );
+                    i += 1;
+                }
+                a += 1;
+            }
+            v += 1;
+        }
+        let mut index_bytes: Vec<u8> = Vec::new();
+        let mut i = 0usize;
+        while i < mesh.indices.len() {
+            index_bytes
+                .extend_from_slice(&mesh.indices[i].to_le_bytes());
+            i += 1;
+        }
+        let uniforms = DrawUniforms {
+            scene,
+            material,
+            view_projection,
+            model: math::identity(),
+        };
+        let mut uniform_bytes: Vec<Vec<u8>> = Vec::new();
+        let mut d = 0usize;
+        while d < plan.descriptors.len() {
+            let desc = &plan.descriptors[d];
+            match desc.kind {
+                LinkedKind::UniformBuffer => {
+                    uniform_bytes.push(pack_uniform_block(
+                        &uniforms,
+                        desc.name.as_str(),
+                        desc.block_size,
+                        &desc.members[..],
+                    )?);
+                }
+                LinkedKind::CombinedSampler => {
+                    uniform_bytes.push(Vec::new());
+                }
+            }
+            d += 1;
+        }
+        println!(
+            "pc-render part {} material={} verts={} tris={} \
+             unconsumed_attrs={:?}",
+            part.name,
+            part.material,
+            mesh.positions.len(),
+            mesh.indices.len() / 3,
+            mesh.unconsumed_attributes
+        );
+        draws.push(DrawItem {
+            plan_index,
+            vertex_bytes,
+            stride,
+            slots,
+            index_bytes,
+            index_count: mesh.indices.len() as u32,
+            first_index: 0,
+            uniform_bytes,
+            textures: Vec::new(),
+        });
+        pi += 1;
+    }
+    Ok(draws)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut welcome_dir =
+        String::from("examples/playcanvas_welcome");
+    let mut out = String::from(
+        "build/pc-render/playcanvas_welcome_pc.png",
+    );
+    let mut env_atlas_raw = String::new();
+    let mut env_atlas_size = 512usize;
+    let mut width = 854u32;
+    let mut height = 480u32;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--welcome-dir" if i + 1 < args.len() => {
+                welcome_dir = args[i + 1].clone();
+                i += 2;
+            }
+            "--out" if i + 1 < args.len() => {
+                out = args[i + 1].clone();
+                i += 2;
+            }
+            "--size" if i + 1 < args.len() => {
+                let mut parts = args[i + 1].split('x');
+                let w = parts.next().unwrap_or("");
+                let h = parts.next().unwrap_or("");
+                width = w.parse::<u32>().unwrap_or(0);
+                height = h.parse::<u32>().unwrap_or(0);
+                if width == 0 || height == 0 {
+                    fail(format!(
+                        "--size must be WxH: {}",
+                        args[i + 1]
+                    ));
+                }
+                i += 2;
+            }
+            "--env-atlas-raw" if i + 1 < args.len() => {
+                env_atlas_raw = args[i + 1].clone();
+                i += 2;
+            }
+            "--env-atlas-size" if i + 1 < args.len() => {
+                env_atlas_size =
+                    args[i + 1].parse::<usize>().unwrap_or(0);
+                if env_atlas_size == 0 {
+                    fail(format!(
+                        "--env-atlas-size must be N: {}",
+                        args[i + 1]
+                    ));
+                }
+                i += 2;
+            }
+            other => fail(format!(
+                "unknown argument '{}' (usage: hb_pc_render \
+                 --welcome-dir DIR --out PNG [--size WxH] \
+                 [--env-atlas-raw RGBA --env-atlas-size N])",
+                other
+            )),
+        }
+    }
+    let scene = match build_welcome_scene() {
+        Ok(s) => s,
+        Err(e) => fail(e),
+    };
+    println!(
+        "pc-render scene: materials={} parts={} lights={} \
+         camera fov={} probes={}",
+        scene.materials.len(),
+        scene.parts.len(),
+        scene.lights.len(),
+        scene.camera.fov,
+        scene.probes
+    );
+    let plans = vec![
+        match build_program(&scene, ProgramClass::Body) {
+            Ok(p) => p,
+            Err(e) => fail(e),
+        },
+        match build_program(&scene, ProgramClass::Standard) {
+            Ok(p) => p,
+            Err(e) => fail(e),
+        },
+    ];
+    let mut p = 0usize;
+    while p < plans.len() {
+        println!(
+            "pc-render plan {}: descriptors={} varyings={} \
+             remapped={} attributes={}",
+            plans[p].name,
+            plans[p].descriptors.len(),
+            plans[p].matched_varyings,
+            plans[p].remapped_bindings,
+            plans[p].vertex_inputs.len()
+        );
+        p += 1;
+    }
+    let eye = bob_to_pc(CAMERA_BOB);
+    let target = bob_to_pc(TARGET_BOB);
+    let view = math::look_at(eye, target);
+    let proj = math::perspective_vulkan(
+        scene.camera.fov,
+        width as f32 / height as f32,
+        scene.camera.near_clip,
+        scene.camera.far_clip,
+    );
+    let view_projection = math::mul(&proj, &view);
+    let draws = match pack_part(
+        &scene,
+        &plans[..],
+        welcome_dir.as_str(),
+        view_projection,
+    ) {
+        Ok(d) => d,
+        Err(e) => fail(e),
+    };
+    let clear = scene.camera.clear_color;
+    // True envAtlas bytes (line3): raw RGBA8 decoded by
+    // the driver from the upstream studio-env-atlas.png
+    // (ffmpeg, labelled); absent = cleared-neutral A/B.
+    let env_atlas = if env_atlas_raw.is_empty() {
+        println!(
+            "pc-render env: no atlas bytes, cleared-neutral \
+             compensation (A/B control)"
+        );
+        None
+    } else {
+        let bytes = match std::fs::read(env_atlas_raw.as_str()) {
+            Ok(b) => b,
+            Err(e) => fail(format!(
+                "read env atlas {}: {}",
+                env_atlas_raw, e
+            )),
+        };
+        match EnvAtlas::new(env_atlas_size, bytes) {
+            Ok(a) => {
+                println!(
+                    "pc-render env: true envAtlas {}x{} RGBP \
+                     upload ({} bytes)",
+                    a.size,
+                    a.size,
+                    a.rgba.len()
+                );
+                Some(a)
+            }
+            Err(e) => fail(e),
+        }
+    };
+    let frame = match render(
+        &plans[..],
+        &draws[..],
+        width,
+        height,
+        clear,
+        env_atlas.as_ref(),
+    ) {
+        RenderOutcome::Ok(f) => f,
+        RenderOutcome::Blocked(r) => {
+            eprintln!("hb_pc_render: BLOCKED {}", r);
+            std::process::exit(3);
+        }
+        RenderOutcome::Err(r) => fail(r),
+    };
+    // Pixel stats: coverage vs clear colour, mean, centre.
+    let clear_byte = |v: f32| (v * 255.0 + 0.5) as u8;
+    let clear_px = [
+        clear_byte(clear[0]),
+        clear_byte(clear[1]),
+        clear_byte(clear[2]),
+        clear_byte(clear[3]),
+    ];
+    let count = (width as usize) * (height as usize);
+    let mut covered = 0usize;
+    let mut sum = [0u64; 3];
+    let mut px = 0usize;
+    while px < count {
+        let p = [
+            frame.pixels[px * 4],
+            frame.pixels[px * 4 + 1],
+            frame.pixels[px * 4 + 2],
+        ];
+        if p != [clear_px[0], clear_px[1], clear_px[2]] {
+            covered += 1;
+        }
+        sum[0] += p[0] as u64;
+        sum[1] += p[1] as u64;
+        sum[2] += p[2] as u64;
+        px += 1;
+    }
+    let center_at =
+        ((height / 2) as usize * width as usize
+            + (width / 2) as usize)
+            * 4;
+    println!(
+        "pc-render frame ok on {} type={} api={:#x} {}x{} \
+         draws={} covered={}/{} ({:.1}%) mean_rgb=[{},{},{}] \
+         centre=[{},{},{},{}] corner=[{},{},{},{}]",
+        frame.device_name,
+        frame.device_type,
+        frame.api_version,
+        width,
+        height,
+        draws.len(),
+        covered,
+        count,
+        covered as f64 * 100.0 / count as f64,
+        sum[0] / count as u64,
+        sum[1] / count as u64,
+        sum[2] / count as u64,
+        frame.pixels[center_at],
+        frame.pixels[center_at + 1],
+        frame.pixels[center_at + 2],
+        frame.pixels[center_at + 3],
+        frame.pixels[0],
+        frame.pixels[1],
+        frame.pixels[2],
+        frame.pixels[3]
+    );
+    if covered == 0 {
+        fail(
+            "pc-render frame is all clear colour; draw did \
+             not rasterize"
+                .to_string(),
+        );
+    }
+    let png_bytes =
+        match png::encode_rgba_png(width, height, &frame.pixels[..])
+        {
+            Ok(b) => b,
+            Err(e) => fail(e),
+        };
+    if let Some(parent) = std::path::Path::new(out.as_str()).parent()
+    {
+        if !parent.as_os_str().is_empty() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                fail(format!("create {}: {}", parent.display(), e));
+            }
+        }
+    }
+    match std::fs::write(out.as_str(), &png_bytes[..]) {
+        Ok(()) => println!(
+            "pc-render wrote {} ({} bytes)",
+            out,
+            png_bytes.len()
+        ),
+        Err(e) => fail(format!("write {}: {}", out, e)),
+    }
+}

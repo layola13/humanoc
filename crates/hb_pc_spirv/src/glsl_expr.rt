@@ -1,0 +1,985 @@
+// GLSL subset lowering: expressions (split from
+// glsl_lower.rt for the 1000-line rule; same Lowerer).
+// Precedence-climbing parser that emits SPIR-V as it goes:
+// operands before operators, so no AST is needed in the
+// subset. Type rules follow GLSL ES 3.00
+// for the supported shapes: implicit int->float,
+// uint->float, int->uint; scalar-vector broadcast in
+// binary operators (not in assignment); vector constructors
+// splat a single scalar, splice components, and truncate a
+// single wider vector. Texture builtin calls dispatch to
+// glsl_texture.rt, math builtin calls to glsl_math.rt,
+// user function calls to glsl_func.rt; other builtin
+// calls are loud blocked by name. &&/||/?:
+// branch when the skipped side can have side effects
+// (glsl_branch.rt).
+
+use crate::error::SpirvResult;
+use crate::glsl_lex::TokKind;
+use crate::glsl_lower::{
+    blocked_type_name, type_of_name, Base, GlslType, Lowerer,
+    SymKind, Value,
+};
+use crate::opcodes::Opcode;
+
+impl Lowerer {
+    pub(crate) fn parse_expr(&mut self) -> SpirvResult<Value> {
+        let cond = self.parse_binary(1)?;
+        if self.at_sym("?") {
+            let line = self.bump().line;
+            if cond.ty.base != Base::Bool || cond.ty.comps != 1 {
+                return Err(self.err_at(
+                    line,
+                    "ternary condition must be a scalar bool",
+                ));
+            }
+            if !self.in_const && self.scan_ternary_side_effect() {
+                return self.parse_ternary_branch(cond, line);
+            }
+            let then_value = self.parse_comma_expr()?;
+            self.expect_sym(":")?;
+            let else_value = self.parse_assign_expr()?;
+            let ty = self.promote_pair(then_value, else_value, line)?;
+            let a = self.convert_implicit(then_value, ty, line)?;
+            let b = self.convert_implicit(else_value, ty, line)?;
+            if ty.is_array() {
+                // OpSelect takes no array result:
+                // element-wise select (glsl_array.rt).
+                // Before the struct arm: an array of
+                // structs is_struct() too.
+                return self.array_select(cond, a, b, line);
+            }
+            if ty.is_struct() {
+                // OpSelect takes no struct result:
+                // member-wise select (glsl_struct.rt).
+                return self.struct_select(cond, a, b, line);
+            }
+            let ty_id = self.type_id(ty)?;
+            let id = self.b.select(ty_id, cond.id, a.id, b.id)?;
+            return Ok(Value {
+                id,
+                ty,
+                is_const: cond.is_const
+                    && then_value.is_const
+                    && else_value.is_const,
+            });
+        }
+        Ok(cond)
+    }
+
+    fn binary_prec(&self, op: &str) -> i32 {
+        match op {
+            "||" => 1,
+            "&&" => 2,
+            "|" => 3,
+            "^" => 4,
+            "&" => 5,
+            "==" | "!=" => 6,
+            "<" | "<=" | ">" | ">=" => 7,
+            "<<" | ">>" => 8,
+            "+" | "-" => 9,
+            "*" | "/" | "%" => 10,
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn parse_binary(
+        &mut self,
+        min_prec: i32,
+    ) -> SpirvResult<Value> {
+        let mut left = self.parse_unary()?;
+        loop {
+            let tok = self.peek();
+            if tok.kind != TokKind::Sym {
+                break;
+            }
+            let prec = self.binary_prec(tok.text.as_str());
+            if prec < min_prec || prec == 0 {
+                break;
+            }
+            self.bump();
+            if (tok.text.as_str() == "&&" || tok.text.as_str() == "||")
+                && !self.in_const
+                && self.scan_side_effect(&["||", "?", ":"])
+            {
+                left = self.parse_logical_branch(
+                    tok.text.as_str(),
+                    left,
+                    prec,
+                    tok.line,
+                )?;
+                continue;
+            }
+            let right = self.parse_binary(prec + 1)?;
+            left = self.binary_op(tok.text.as_str(), left, right, tok.line)?;
+        }
+        Ok(left)
+    }
+
+    fn parse_unary(&mut self) -> SpirvResult<Value> {
+        let tok = self.peek();
+        if tok.kind == TokKind::Sym {
+            match tok.text.as_str() {
+                "-" | "+" | "!" | "~" => {
+                    self.bump();
+                    let value = self.parse_unary()?;
+                    return self.unary_op(tok.text.as_str(), value, tok.line);
+                }
+                "++" | "--" => {
+                    self.bump();
+                    let name_tok = self.expect_name()?;
+                    let lv = self.parse_lvalue(name_tok)?;
+                    return self.inc_dec(
+                        &lv,
+                        tok.text.as_str() == "++",
+                        true,
+                        tok.line,
+                    );
+                }
+                _ => {}
+            }
+        }
+        if tok.kind == TokKind::Ident && self.at_postfix_inc_dec() {
+            let name_tok = self.bump();
+            let lv = self.parse_lvalue(name_tok)?;
+            let op_tok = self.bump();
+            return self.inc_dec(
+                &lv,
+                op_tok.text.as_str() == "++",
+                false,
+                op_tok.line,
+            );
+        }
+        let value = self.parse_primary()?;
+        self.parse_postfix(value)
+    }
+
+    fn at_postfix_inc_dec(&self) -> bool {
+        match self.skip_lvalue_segments(1, 6) {
+            Some(j) => {
+                let next = self.peek_at(j);
+                next.text.as_str() == "++"
+                    || next.text.as_str() == "--"
+            }
+            None => false,
+        }
+    }
+
+    fn parse_postfix(&mut self, mut value: Value) -> SpirvResult<Value> {
+        loop {
+            if let Some(len) = self.try_parse_length(value)? {
+                value = len;
+                continue;
+            }
+            if self.at_sym(".") {
+                let dot_line = self.bump().line;
+                if value.ty.is_struct() && !value.ty.is_array() {
+                    let field = self.expect_name()?;
+                    value = self.struct_extract(
+                        value,
+                        field.text.as_str(),
+                        field.line,
+                    )?;
+                    continue;
+                }
+                if value.ty.is_matrix() || value.ty.is_array() {
+                    return Err(self.err_at(
+                        dot_line,
+                        format!(
+                            "swizzle/member access on {}",
+                            value.ty.name()
+                        )
+                        .as_str(),
+                    ));
+                }
+                let sw = self.expect_name()?;
+                let comps = self.parse_swizzle(
+                    sw.text.as_str(),
+                    value.ty,
+                    sw.line,
+                )?;
+                value = self.swizzle_read(value, &comps[..])?;
+            } else if self.at_sym("[") {
+                let line = self.bump().line;
+                let index = self.parse_assign_expr()?;
+                self.expect_sym("]")?;
+                value = self.index_read(value, index, line)?;
+            } else if self.at_sym("++") || self.at_sym("--") {
+                return Err(self.err_here(
+                    "increment/decrement of a non-lvalue",
+                ));
+            } else {
+                break;
+            }
+        }
+        Ok(value)
+    }
+
+    fn parse_primary(&mut self) -> SpirvResult<Value> {
+        let tok = self.bump();
+        match tok.kind {
+            TokKind::FloatLit => {
+                let ty = GlslType::scalar(Base::Float);
+                let ty_id = self.type_id(ty)?;
+                let id = self.b.constant_f32(ty_id, tok.fval)?;
+                Ok(Value { id, ty, is_const: true })
+            }
+            TokKind::IntLit => {
+                let ty = GlslType::scalar(Base::Int);
+                let ty_id = self.type_id(ty)?;
+                let id = self.b.constant_i32(ty_id, tok.ival as i32)?;
+                Ok(Value { id, ty, is_const: true })
+            }
+            TokKind::UIntLit => {
+                let ty = GlslType::scalar(Base::UInt);
+                let ty_id = self.type_id(ty)?;
+                let id = self.b.constant_u32(ty_id, tok.uval)?;
+                Ok(Value { id, ty, is_const: true })
+            }
+            TokKind::Sym => {
+                if tok.text.as_str() == "(" {
+                    let value = self.parse_comma_expr()?;
+                    self.expect_sym(")")?;
+                    Ok(value)
+                } else {
+                    Err(self.err_at(
+                        tok.line,
+                        format!("expected an expression, got '{}'", tok.text)
+                            .as_str(),
+                    ))
+                }
+            }
+            TokKind::Ident => {
+                match tok.text.as_str() {
+                    "true" | "false" => {
+                        let ty = GlslType::scalar(Base::Bool);
+                        let ty_id = self.type_id(ty)?;
+                        let id = self.b.constant_bool(
+                            ty_id,
+                            tok.text.as_str() == "true",
+                        )?;
+                        return Ok(Value { id, ty, is_const: true });
+                    }
+                    _ => {}
+                }
+                if self.at_sym("[")
+                    && (type_of_name(tok.text.as_str()).is_some()
+                        || self
+                            .struct_index(tok.text.as_str())
+                            .is_some())
+                {
+                    // Array constructor `vec3[4](...)` /
+                    // `vec3[](...)` / `Struct[2](...)`
+                    // (glsl_array.rt).
+                    let elem_ty =
+                        match type_of_name(tok.text.as_str()) {
+                            Some(ty) => ty,
+                            None => GlslType::struct_ty(
+                                self.struct_index(
+                                    tok.text.as_str(),
+                                )
+                                .unwrap() as i32,
+                            ),
+                        };
+                    let declared_len = self
+                        .parse_array_declarator(
+                            tok.text.as_str(),
+                            tok.line,
+                        )?;
+                    return self.parse_array_constructor(
+                        elem_ty,
+                        declared_len,
+                        tok.line,
+                    );
+                }
+                if self.at_sym("(") {
+                    if let Some(ty) = type_of_name(tok.text.as_str()) {
+                        return self.parse_constructor(ty, tok.line);
+                    }
+                    if let Some(idx) =
+                        self.struct_index(tok.text.as_str())
+                    {
+                        return self.parse_struct_constructor(
+                            GlslType::struct_ty(idx as i32),
+                            tok.line,
+                        );
+                    }
+                    if crate::glsl_texture::is_texture_builtin(
+                        tok.text.as_str(),
+                    ) {
+                        return self
+                            .parse_texture_call(tok.text.as_str(), tok.line);
+                    }
+                    if crate::glsl_texture::blocked_texture_builtin(
+                        tok.text.as_str(),
+                    ) {
+                        return Err(self.blocked_at(
+                            tok.line,
+                            format!(
+                                "texture builtin '{}()' (constant-offset/query form not in the subset)",
+                                tok.text
+                            )
+                            .as_str(),
+                        ));
+                    }
+                    if crate::glsl_math::is_math_builtin(
+                        tok.text.as_str(),
+                    ) {
+                        return self
+                            .parse_math_call(tok.text.as_str(), tok.line);
+                    }
+                    if crate::glsl_math::blocked_math_builtin(
+                        tok.text.as_str(),
+                    ) {
+                        return Err(self.blocked_at(
+                            tok.line,
+                            format!(
+                                "builtin function call '{}()' (outside the math builtin subset)",
+                                tok.text
+                            )
+                            .as_str(),
+                        ));
+                    }
+                    if blocked_type_name(tok.text.as_str()) {
+                        return Err(self.blocked_at(
+                            tok.line,
+                            format!("constructor '{}()'", tok.text).as_str(),
+                        ));
+                    }
+                    if self.has_user_function(tok.text.as_str()) {
+                        return self.parse_call(tok);
+                    }
+                    return Err(self.blocked_at(
+                        tok.line,
+                        format!(
+                            "builtin function call '{}()'",
+                            tok.text
+                        )
+                        .as_str(),
+                    ));
+                }
+                let idx = self.resolve(tok.text.as_str(), tok.line)?;
+                let idx = self.resolve_block_member(idx, tok.line)?;
+                // Uniform array element / matrix column:
+                // fold the index into the access chain
+                // instead of loading the whole member.
+                let kind = self.syms[idx].kind;
+                if (kind == SymKind::UniformMember
+                    || kind == SymKind::PushMember)
+                    && (self.syms[idx].ty.is_array()
+                        || self.syms[idx].ty.is_matrix())
+                    && self.at_sym("[")
+                {
+                    self.bump();
+                    let index = self.parse_assign_expr()?;
+                    self.expect_sym("]")?;
+                    return self.load_uniform_member(
+                        idx,
+                        Some(index),
+                        tok.line,
+                    );
+                }
+                self.load_symbol(idx, tok.line)
+            }
+            TokKind::Eof => {
+                Err(self.err_at(tok.line, "unexpected end of GLSL source"))
+            }
+        }
+    }
+
+    fn parse_constructor(
+        &mut self,
+        ty: GlslType,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        self.expect_sym("(")?;
+        let mut args: Vec<Value> = Vec::new();
+        if !self.at_sym(")") {
+            loop {
+                args.push(self.parse_assign_expr()?);
+                if self.eat_sym(",") {
+                    continue;
+                }
+                break;
+            }
+        }
+        self.expect_sym(")")?;
+        if args.is_empty() {
+            return Err(self.err_at(line, "constructor with no arguments"));
+        }
+        if ty.is_matrix() {
+            return self.matrix_constructor(ty, args, line);
+        }
+        let mut a = 0usize;
+        while a < args.len() {
+            if args[a].ty.is_matrix()
+                || args[a].ty.is_array()
+                || args[a].ty.is_struct()
+            {
+                return Err(self.err_at(
+                    line,
+                    format!(
+                        "{} constructor from {}",
+                        ty.name(),
+                        self.ty_name(args[a].ty)
+                    )
+                    .as_str(),
+                ));
+            }
+            a += 1;
+        }
+        if ty.comps == 1 {
+            // Scalar conversion: takes the first component.
+            let first = self.extract_comp(args[0], 0)?;
+            return self.convert_explicit(first, ty, line);
+        }
+        // Single scalar splats; single wider vector truncates.
+        if args.len() == 1 && args[0].ty.comps == 1 {
+            let scalar = self.convert_explicit(args[0], GlslType::scalar(ty.base), line)?;
+            return self.splat(scalar, ty.comps);
+        }
+        let mut total = 0u32;
+        let mut i = 0usize;
+        while i < args.len() {
+            total += args[i].ty.comps;
+            i += 1;
+        }
+        if total < ty.comps {
+            return Err(self.err_at(
+                line,
+                format!(
+                    "{} constructor needs {} components, got {}",
+                    ty.name(),
+                    ty.comps,
+                    total
+                )
+                .as_str(),
+            ));
+        }
+        if total > ty.comps && args.len() != 1 {
+            return Err(self.err_at(
+                line,
+                format!(
+                    "{} constructor has too many components ({})",
+                    ty.name(),
+                    total
+                )
+                .as_str(),
+            ));
+        }
+        let mut comps: Vec<crate::builder::Id> = Vec::new();
+        let mut is_const = true;
+        let mut a = 0usize;
+        while a < args.len() && (comps.len() as u32) < ty.comps {
+            is_const = is_const && args[a].is_const;
+            let mut c = 0u32;
+            while c < args[a].ty.comps && (comps.len() as u32) < ty.comps {
+                let comp = self.extract_comp(args[a], c)?;
+                let converted = self.convert_explicit(
+                    comp,
+                    GlslType::scalar(ty.base),
+                    line,
+                )?;
+                comps.push(converted.id);
+                c += 1;
+            }
+            a += 1;
+        }
+        let ty_id = self.type_id(ty)?;
+        let id = self.b.composite_construct(ty_id, &comps[..])?;
+        Ok(Value { id, ty, is_const })
+    }
+
+    pub(crate) fn parse_swizzle(
+        &self,
+        text: &str,
+        ty: GlslType,
+        line: usize,
+    ) -> SpirvResult<Vec<u32>> {
+        let bytes = text.as_bytes();
+        if bytes.is_empty() || bytes.len() > 4 {
+            return Err(self.err_at(line, "swizzle must have 1-4 components"));
+        }
+        let sets: [&[u8]; 3] = [b"xyzw", b"rgba", b"stpq"];
+        let mut set_idx: i32 = -1;
+        let mut out: Vec<u32> = Vec::new();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let mut found: i32 = -1;
+            let mut found_set: i32 = -1;
+            let mut s = 0usize;
+            while s < 3 {
+                let mut c = 0usize;
+                while c < 4 {
+                    if sets[s][c] == bytes[i] {
+                        found = c as i32;
+                        found_set = s as i32;
+                    }
+                    c += 1;
+                }
+                s += 1;
+            }
+            if found < 0 {
+                return Err(self.err_at(
+                    line,
+                    format!("'{}' is not a swizzle", text).as_str(),
+                ));
+            }
+            if set_idx < 0 {
+                set_idx = found_set;
+            } else if set_idx != found_set {
+                return Err(self.err_at(
+                    line,
+                    format!("swizzle '{}' mixes component sets", text)
+                        .as_str(),
+                ));
+            }
+            if (found as u32) >= ty.comps {
+                return Err(self.err_at(
+                    line,
+                    format!(
+                        "swizzle '{}' out of range for {}",
+                        text,
+                        ty.name()
+                    )
+                    .as_str(),
+                ));
+            }
+            out.push(found as u32);
+            i += 1;
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn extract_comp(
+        &mut self,
+        value: Value,
+        comp: u32,
+    ) -> SpirvResult<Value> {
+        if value.ty.is_struct() {
+            return Err(self.err_here(
+                format!(
+                    "component access on struct {} (use .member)",
+                    self.ty_name(value.ty)
+                )
+                .as_str(),
+            ));
+        }
+        if value.ty.is_matrix() {
+            return self.extract_column_const(value, comp);
+        }
+        if value.ty.comps == 1 {
+            return Ok(value);
+        }
+        let scalar_ty = GlslType::scalar(value.ty.base);
+        let ty_id = self.type_id(scalar_ty)?;
+        let id = self.b.composite_extract(ty_id, value.id, &[comp])?;
+        Ok(Value { id, ty: scalar_ty, is_const: value.is_const })
+    }
+
+    pub(crate) fn swizzle_read(
+        &mut self,
+        value: Value,
+        comps: &[u32],
+    ) -> SpirvResult<Value> {
+        if comps.len() == 1 {
+            return self.extract_comp(value, comps[0]);
+        }
+        let ty = GlslType::vec(value.ty.base, comps.len() as u32);
+        if value.ty.comps == 1 {
+            return self.splat(value, ty.comps);
+        }
+        let ty_id = self.type_id(ty)?;
+        let id = self.b.vector_shuffle(ty_id, value.id, value.id, comps)?;
+        Ok(Value { id, ty, is_const: value.is_const })
+    }
+
+    pub(crate) fn index_read(
+        &mut self,
+        value: Value,
+        index: Value,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        if value.ty.is_matrix() {
+            return self.extract_column(value, index, line);
+        }
+        if value.ty.is_array() {
+            // Element read on a whole-array value (local
+            // load, constructor, call result, const or
+            // parenthesized uniform array): spill +
+            // OpAccessChain (glsl_array.rt); a direct
+            // uniform-member index still folds into the
+            // block access chain in parse_primary.
+            return self.array_index_read(value, index, line);
+        }
+        if value.ty.is_struct() {
+            return Err(self.err_at(
+                line,
+                format!(
+                    "indexing struct {} (use .member)",
+                    self.ty_name(value.ty)
+                )
+                .as_str(),
+            ));
+        }
+        if value.ty.comps == 1 {
+            return Err(self.err_at(
+                line,
+                format!("indexing a scalar {}", value.ty.name()).as_str(),
+            ));
+        }
+        if index.ty.comps != 1
+            || index.ty.cols >= 2
+            || (index.ty.base != Base::Int && index.ty.base != Base::UInt)
+        {
+            return Err(self.err_at(line, "vector index must be int/uint"));
+        }
+        let scalar_ty = GlslType::scalar(value.ty.base);
+        let ty_id = self.type_id(scalar_ty)?;
+        let id = self.b.emit(
+            Opcode::VectorExtractDynamic,
+            Some(ty_id),
+            &[value.id, index.id],
+        )?;
+        Ok(Value {
+            id,
+            ty: scalar_ty,
+            is_const: value.is_const && index.is_const,
+        })
+    }
+
+    pub(crate) fn splat(
+        &mut self,
+        scalar: Value,
+        comps: u32,
+    ) -> SpirvResult<Value> {
+        if comps == 1 {
+            return Ok(scalar);
+        }
+        let ty = GlslType::vec(scalar.ty.base, comps);
+        let mut ids: Vec<crate::builder::Id> = Vec::new();
+        let mut i = 0u32;
+        while i < comps {
+            ids.push(scalar.id);
+            i += 1;
+        }
+        let ty_id = self.type_id(ty)?;
+        let id = self.b.composite_construct(ty_id, &ids[..])?;
+        Ok(Value { id, ty, is_const: scalar.is_const })
+    }
+
+    pub(crate) fn binary_op(
+        &mut self,
+        op: &str,
+        left: Value,
+        right: Value,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        let is_const = left.is_const && right.is_const;
+        // Array arm first: an array of structs
+        // is_struct() too.
+        if left.ty.is_array() || right.ty.is_array() {
+            // Only equality is defined on arrays in GLSL.
+            if op == "==" || op == "!=" {
+                return self.array_equality(op, left, right, line);
+            }
+            return Err(self.err_at(
+                line,
+                format!(
+                    "operator '{}' on array {} / {}",
+                    op,
+                    self.ty_name(left.ty),
+                    self.ty_name(right.ty)
+                )
+                .as_str(),
+            ));
+        }
+        if left.ty.is_struct() || right.ty.is_struct() {
+            // Only equality is defined on structs in GLSL.
+            if op == "==" || op == "!=" {
+                return self.struct_equality(op, left, right, line);
+            }
+            return Err(self.err_at(
+                line,
+                format!(
+                    "operator '{}' on struct {} / {}",
+                    op,
+                    self.ty_name(left.ty),
+                    self.ty_name(right.ty)
+                )
+                .as_str(),
+            ));
+        }
+        if left.ty.is_matrix() || right.ty.is_matrix() {
+            return self.matrix_binary(op, left, right, line);
+        }
+        match op {
+            "&&" | "||" => {
+                if left.ty != GlslType::scalar(Base::Bool)
+                    || right.ty != GlslType::scalar(Base::Bool)
+                {
+                    return Err(self.err_at(
+                        line,
+                        "logical operator needs scalar bool operands",
+                    ));
+                }
+                let ty_id = self.type_id(left.ty)?;
+                let opcode = if op == "&&" {
+                    Opcode::LogicalAnd
+                } else {
+                    Opcode::LogicalOr
+                };
+                // Eager path only: parse_binary branches
+                // instead when the RHS can have side effects.
+                let id = self.b.binop(opcode, ty_id, left.id, right.id)?;
+                return Ok(Value { id, ty: left.ty, is_const });
+            }
+            "==" | "!=" => {
+                return self.equality_op(op, left, right, line);
+            }
+            "<" | "<=" | ">" | ">=" => {
+                if left.ty.comps != 1 || right.ty.comps != 1 {
+                    return Err(self.err_at(
+                        line,
+                        "relational operator on vectors (use lessThan() family, blocked)",
+                    ));
+                }
+                let ty = self.promote_pair(left, right, line)?;
+                let a = self.broadcast(left, ty, line)?;
+                let b = self.broadcast(right, ty, line)?;
+                let opcode = match (ty.base, op) {
+                    (Base::Float, "<") => Opcode::FOrdLessThan,
+                    (Base::Float, "<=") => Opcode::FOrdLessThanEqual,
+                    (Base::Float, ">") => Opcode::FOrdGreaterThan,
+                    (Base::Float, _) => Opcode::FOrdGreaterThanEqual,
+                    (Base::UInt, "<") => Opcode::ULessThan,
+                    (Base::UInt, "<=") => Opcode::ULessThanEqual,
+                    (Base::UInt, ">") => Opcode::UGreaterThan,
+                    (Base::UInt, _) => Opcode::UGreaterThanEqual,
+                    (_, "<") => Opcode::SLessThan,
+                    (_, "<=") => Opcode::SLessThanEqual,
+                    (_, ">") => Opcode::SGreaterThan,
+                    (_, _) => Opcode::SGreaterThanEqual,
+                };
+                let bool_ty = GlslType::scalar(Base::Bool);
+                let ty_id = self.type_id(bool_ty)?;
+                let id = self.b.binop(opcode, ty_id, a.id, b.id)?;
+                return Ok(Value { id, ty: bool_ty, is_const });
+            }
+            "&" | "|" | "^" | "<<" | ">>" => {
+                return self.bitwise_op(op, left, right, line);
+            }
+            "+" | "-" | "*" | "/" | "%" => {
+                if !left.ty.is_numeric() || !right.ty.is_numeric() {
+                    return Err(self.err_at(
+                        line,
+                        "arithmetic on a non-numeric value",
+                    ));
+                }
+                let ty = self.promote_pair(left, right, line)?;
+                // Float vec * scalar uses the dedicated opcode
+                // (glslang shape); everything else broadcasts.
+                if op == "*"
+                    && ty.base == Base::Float
+                    && ty.comps > 1
+                    && (left.ty.comps == 1) != (right.ty.comps == 1)
+                {
+                    let (vec_value, scalar_value) =
+                        if left.ty.comps == 1 {
+                            (right, left)
+                        } else {
+                            (left, right)
+                        };
+                    let v = self.broadcast(vec_value, ty, line)?;
+                    let s = self.convert_base(
+                        scalar_value,
+                        Base::Float,
+                        line,
+                    )?;
+                    let ty_id = self.type_id(ty)?;
+                    let id = self.b.binop(
+                        Opcode::VectorTimesScalar,
+                        ty_id,
+                        v.id,
+                        s.id,
+                    )?;
+                    return Ok(Value { id, ty, is_const });
+                }
+                let a = self.broadcast(left, ty, line)?;
+                let b = self.broadcast(right, ty, line)?;
+                let opcode = match (ty.base, op) {
+                    (Base::Float, "+") => Opcode::FAdd,
+                    (Base::Float, "-") => Opcode::FSub,
+                    (Base::Float, "*") => Opcode::FMul,
+                    (Base::Float, "/") => Opcode::FDiv,
+                    (Base::Float, _) => Opcode::FMod,
+                    (Base::UInt, "+") => Opcode::IAdd,
+                    (Base::UInt, "-") => Opcode::ISub,
+                    (Base::UInt, "*") => Opcode::IMul,
+                    (Base::UInt, "/") => Opcode::UDiv,
+                    (Base::UInt, _) => Opcode::UMod,
+                    (_, "+") => Opcode::IAdd,
+                    (_, "-") => Opcode::ISub,
+                    (_, "*") => Opcode::IMul,
+                    (_, "/") => Opcode::SDiv,
+                    (_, _) => Opcode::SMod,
+                };
+                let ty_id = self.type_id(ty)?;
+                let id = self.b.binop(opcode, ty_id, a.id, b.id)?;
+                return Ok(Value { id, ty, is_const });
+            }
+            _ => Err(self.err_at(
+                line,
+                format!("unknown binary operator '{}'", op).as_str(),
+            )),
+        }
+    }
+
+    pub(crate) fn equality_op(
+        &mut self,
+        op: &str,
+        left: Value,
+        right: Value,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        let is_const = left.is_const && right.is_const;
+        if left.ty.is_array() || right.ty.is_array() {
+            return self.array_equality(op, left, right, line);
+        }
+        if left.ty.is_struct() || right.ty.is_struct() {
+            return self.struct_equality(op, left, right, line);
+        }
+        let bool_ty = GlslType::scalar(Base::Bool);
+        if left.ty.base == Base::Bool || right.ty.base == Base::Bool {
+            if left.ty != right.ty {
+                return Err(self.err_at(line, "bool equality type mismatch"));
+            }
+            let ty = left.ty;
+            let opcode = if op == "==" {
+                Opcode::LogicalEqual
+            } else {
+                Opcode::LogicalNotEqual
+            };
+            if ty.comps == 1 {
+                let ty_id = self.type_id(bool_ty)?;
+                let id = self.b.binop(opcode, ty_id, left.id, right.id)?;
+                return Ok(Value { id, ty: bool_ty, is_const });
+            }
+            let vec_bool_id = self.type_id(ty)?;
+            let compared =
+                self.b.binop(opcode, vec_bool_id, left.id, right.id)?;
+            let compared_value =
+                Value { id: compared, ty, is_const };
+            return self.all_components(compared_value, op == "==");
+        }
+        let ty = self.promote_pair(left, right, line)?;
+        if ty.comps == 1 {
+            let a = self.broadcast(left, ty, line)?;
+            let b = self.broadcast(right, ty, line)?;
+            let opcode = match (ty.base, op) {
+                (Base::Float, "==") => Opcode::FOrdEqual,
+                (Base::Float, _) => Opcode::FOrdNotEqual,
+                (_, "==") => Opcode::IEqual,
+                (_, _) => Opcode::INotEqual,
+            };
+            let ty_id = self.type_id(bool_ty)?;
+            let id = self.b.binop(opcode, ty_id, a.id, b.id)?;
+            return Ok(Value { id, ty: bool_ty, is_const });
+        }
+        // Vector equality is a scalar bool in GLSL: compare
+        // component-wise, then reduce (all for ==, any for !=
+        // via not-equal components).
+        let a = self.broadcast(left, ty, line)?;
+        let b = self.broadcast(right, ty, line)?;
+        let vec_bool_ty = GlslType::vec(Base::Bool, ty.comps);
+        let vec_bool_id = self.type_id(vec_bool_ty)?;
+        let opcode = match (ty.base, op) {
+            (Base::Float, "==") => Opcode::FOrdEqual,
+            (Base::Float, _) => Opcode::FOrdNotEqual,
+            (_, "==") => Opcode::IEqual,
+            (_, _) => Opcode::INotEqual,
+        };
+        let compared = self.b.binop(opcode, vec_bool_id, a.id, b.id)?;
+        let compared_value =
+            Value { id: compared, ty: vec_bool_ty, is_const };
+        self.all_components(compared_value, op == "==")
+    }
+
+    // Reduce a bvec: all=true -> LogicalAnd chain,
+    // all=false -> LogicalOr chain.
+    fn all_components(
+        &mut self,
+        value: Value,
+        all: bool,
+    ) -> SpirvResult<Value> {
+        let bool_ty = GlslType::scalar(Base::Bool);
+        let ty_id = self.type_id(bool_ty)?;
+        let mut acc = self.extract_comp(value, 0)?;
+        let mut c = 1u32;
+        while c < value.ty.comps {
+            let comp = self.extract_comp(value, c)?;
+            let opcode = if all {
+                Opcode::LogicalAnd
+            } else {
+                Opcode::LogicalOr
+            };
+            let id = self.b.binop(opcode, ty_id, acc.id, comp.id)?;
+            acc = Value { id, ty: bool_ty, is_const: value.is_const };
+            c += 1;
+        }
+        Ok(acc)
+    }
+
+    fn bitwise_op(
+        &mut self,
+        op: &str,
+        left: Value,
+        right: Value,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        let is_const = left.is_const && right.is_const;
+        let int_like = |base: Base| {
+            base == Base::Int || base == Base::UInt
+        };
+        if !int_like(left.ty.base) || !int_like(right.ty.base) {
+            return Err(self.err_at(line, "bitwise operator on non-integer"));
+        }
+        if op == "<<" || op == ">>" {
+            // Result type is the left type; shift count is
+            // broadcast to the same component count.
+            let ty = left.ty;
+            if right.ty.comps != 1 && right.ty.comps != ty.comps {
+                return Err(self.err_at(
+                    line,
+                    "shift count component mismatch",
+                ));
+            }
+            let count = if right.ty.comps == ty.comps {
+                right
+            } else {
+                self.splat(right, ty.comps)?
+            };
+            let opcode = if op == "<<" {
+                Opcode::ShiftLeftLogical
+            } else if ty.base == Base::Int {
+                Opcode::ShiftRightArithmetic
+            } else {
+                Opcode::ShiftRightLogical
+            };
+            let ty_id = self.type_id(ty)?;
+            let id = self.b.binop(opcode, ty_id, left.id, count.id)?;
+            return Ok(Value { id, ty, is_const });
+        }
+        let ty = self.promote_pair(left, right, line)?;
+        let a = self.broadcast(left, ty, line)?;
+        let b = self.broadcast(right, ty, line)?;
+        let opcode = match op {
+            "&" => Opcode::BitwiseAnd,
+            "|" => Opcode::BitwiseOr,
+            _ => Opcode::BitwiseXor,
+        };
+        let ty_id = self.type_id(ty)?;
+        let id = self.b.binop(opcode, ty_id, a.id, b.id)?;
+        Ok(Value { id, ty, is_const })
+    }
+}

@@ -1,0 +1,177 @@
+// Queued/waiting scene spawning (bevy_scene/src/spawn.rs +
+// spawn_system.rs, MIT OR Apache-2.0): entities carrying
+// ScenePatchInstance are queued; scenes whose dependencies are not
+// loaded wait; each frame's SpawnScene schedule drains what is
+// ready. Immediate spawn_scene errors if dependencies are missing.
+//
+// Here the schedule is a deterministic state machine producing a
+// SpawnPlan (entity allocations + component entries in order);
+// hb_ecs applies the plan to the World. Entity ids in the plan
+// are plan-local indices; the caller maps them to live ids.
+// Nothing spawns partially: a plan is built whole or not at all
+// (bevy despawns the intermediate entity on apply failure; the
+// plan equivalent is building before touching the World).
+
+use crate::component::ComponentEntry;
+use crate::error::{str_of, SceneError, SceneResult};
+use crate::patch::{ResolvedSceneRoot, ScenePatchInstance};
+use crate::scene::Scene;
+
+#[derive(Drop, Clone, Debug)]
+pub struct SpawnedEntity {
+    /// Plan-local index.
+    pub index: usize,
+    pub name: Option<String>,
+    /// Plan-local parent index, None for the root.
+    pub parent: Option<usize>,
+    pub components: Vec<ComponentEntry>,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct SpawnPlan {
+    pub root: usize,
+    pub entities: Vec<SpawnedEntity>,
+}
+
+impl SpawnPlan {
+    pub fn entity_by_name(&self, name: &str) -> SceneResult<usize> {
+        let mut i = 0;
+        while i < self.entities.len() {
+            let matches = match &self.entities[i].name {
+                Some(n) => n.as_str() == name,
+                None => false,
+            };
+            if matches {
+                return Ok(self.entities[i].index);
+            }
+            i += 1;
+        }
+        Err(SceneError::named("no spawned entity with name", name))
+    }
+}
+
+/// Build the spawn plan for a resolved root (immediate path).
+pub fn plan_spawn(root: &ResolvedSceneRoot) -> SceneResult<SpawnPlan> {
+    root.scene.validate()?;
+    let mut entities: Vec<SpawnedEntity> = Vec::new();
+    plan_scene(&root.scene, None, &mut entities);
+    Ok(SpawnPlan { root: 0, entities })
+}
+
+fn plan_scene(scene: &Scene, parent: Option<usize>, entities: &mut Vec<SpawnedEntity>) {
+    let index = entities.len();
+    entities.push(SpawnedEntity {
+        index,
+        name: scene.name.clone(),
+        parent,
+        components: scene.components.clone(),
+    });
+    let mut i = 0;
+    while i < scene.children.len() {
+        plan_scene(&scene.children[i], Some(index), entities);
+        i += 1;
+    }
+}
+
+/// One queued spawn request: target entity (live id from hb_ecs)
+/// plus the patch instance component found on it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QueuedScene {
+    pub target_entity: u64,
+    pub instance: ScenePatchInstance,
+}
+
+/// bevy QueuedScenes + WaitingScenes, merged into one explicit
+/// queue: requests wait until their patch reports resolved, then
+/// drain in FIFO order. Duplicate queueing of the same target is
+/// loud (bevy would spawn twice; that is a bug, not a feature).
+#[derive(Drop, Clone, Debug)]
+pub struct SceneSpawnQueue {
+    queued: Vec<QueuedScene>,
+}
+
+impl SceneSpawnQueue {
+    pub fn new() -> SceneSpawnQueue {
+        SceneSpawnQueue { queued: Vec::new() }
+    }
+
+    pub fn queue(&mut self, target_entity: u64, instance: ScenePatchInstance) -> SceneResult<()> {
+        let mut i = 0;
+        while i < self.queued.len() {
+            if self.queued[i].target_entity == target_entity {
+                return Err(SceneError::new(
+                    "entity already queued for scene spawn",
+                ));
+            }
+            i += 1;
+        }
+        self.queued.push(QueuedScene { target_entity, instance });
+        Ok(())
+    }
+
+    pub fn len(&self) -> usize {
+        self.queued.len()
+    }
+
+    pub fn waiting_for(&self, patch_id: u64) -> usize {
+        let mut n = 0;
+        let mut i = 0;
+        while i < self.queued.len() {
+            if self.queued[i].instance.patch_id == patch_id {
+                n += 1;
+            }
+            i += 1;
+        }
+        n
+    }
+
+    /// Drain requests whose patch id is in `resolved_patch_ids`.
+    /// Returns them FIFO; the rest keep waiting. This is one
+    /// SpawnScene schedule tick.
+    pub fn drain_ready(&mut self, resolved_patch_ids: &[u64]) -> Vec<QueuedScene> {
+        let mut ready: Vec<QueuedScene> = Vec::new();
+        let mut waiting: Vec<QueuedScene> = Vec::new();
+        let mut i = 0;
+        while i < self.queued.len() {
+            let request = self.queued[i];
+            let mut is_ready = false;
+            let mut j = 0;
+            while j < resolved_patch_ids.len() {
+                if resolved_patch_ids[j] == request.instance.patch_id {
+                    is_ready = true;
+                    break;
+                }
+                j += 1;
+            }
+            if is_ready {
+                ready.push(request);
+            } else {
+                waiting.push(request);
+            }
+            i += 1;
+        }
+        self.queued = waiting;
+        ready
+    }
+
+    /// Cancel a queued spawn (entity despawned before resolve).
+    /// Cancelling an unknown target is loud.
+    pub fn cancel(&mut self, target_entity: u64) -> SceneResult<()> {
+        let mut i = 0;
+        while i < self.queued.len() {
+            if self.queued[i].target_entity == target_entity {
+                self.queued.remove(i);
+                return Ok(());
+            }
+            i += 1;
+        }
+        Err(SceneError::new("no queued scene spawn for entity"))
+    }
+}
+
+/// Doctor line for a queue, deterministic text.
+pub fn queue_report(queue: &SceneSpawnQueue) -> String {
+    let mut s = str_of("scene_spawn_queue waiting=");
+    s.push_str(crate::error::usize_text(queue.len()).as_str());
+    s
+}

@@ -1,0 +1,686 @@
+// Transform / GlobalTransform + hierarchy propagation.
+// Semantics from bevy_transform (components/transform.rs,
+// components/global_transform.rs, systems.rs propagate): local TRS relative
+// to parent, global = parent_global * local, compose right-to-left.
+// Difference, registered: bevy GlobalTransform wraps Affine3A (keeps shear);
+// here GlobalTransform is decomposed TRS, so non-uniform parent scale +
+// rotated child loses shear. Humanoid part hierarchy uses uniform scale;
+// shear-carrying affine is a P2 residual, not silently claimed.
+// Entity ids are plain usize indices into the node slice: hb_ecs (line 1)
+// owns Entity identity; this crate must not invent a second one.
+
+use crate::quat::Quat;
+use crate::vec3::{vec3, Vec3};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Transform {
+    pub translation: Vec3,
+    pub rotation: Quat,
+    pub scale: Vec3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlobalTransform {
+    pub translation: Vec3,
+    pub rotation: Quat,
+    pub scale: Vec3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TransformError {
+    NonFinite,
+    ZeroScale,
+    NonUnitRotation,
+    /// Inverse/reparent of a non-uniformly scaled TRS is not a TRS
+    /// (it needs shear; bevy carries Affine3A). Refused loudly
+    /// instead of returning a silently wrong decomposition.
+    NonUniformScale,
+    ParentOutOfRange,
+    SelfParent,
+    Cycle,
+    /// look_at/align direction inputs cannot define a rotation:
+    /// zero or non-finite direction/up/axis, target coincident
+    /// with the translation, or secondary/up (anti-)parallel to
+    /// the main direction. Bevy silently substitutes fallback
+    /// axes in these cases; here the caller must pick a fallback
+    /// explicitly (iron rule: no silent degradation).
+    DegenerateDirection,
+}
+
+impl Transform {
+    pub const IDENTITY: Transform = Transform {
+        translation: Vec3::ZERO,
+        rotation: Quat::IDENTITY,
+        scale: Vec3::ONE,
+    };
+
+    pub fn from_xyz(x: f32, y: f32, z: f32) -> Transform {
+        Transform { translation: vec3(x, y, z), ..Transform::IDENTITY }
+    }
+    pub fn from_translation(translation: Vec3) -> Transform {
+        Transform { translation, ..Transform::IDENTITY }
+    }
+    pub fn from_rotation(rotation: Quat) -> Transform {
+        Transform { rotation, ..Transform::IDENTITY }
+    }
+    pub fn from_scale(scale: Vec3) -> Transform {
+        Transform { scale, ..Transform::IDENTITY }
+    }
+    pub fn with_translation(mut self, translation: Vec3) -> Transform {
+        self.translation = translation;
+        self
+    }
+    pub fn with_rotation(mut self, rotation: Quat) -> Transform {
+        self.rotation = rotation;
+        self
+    }
+    pub fn with_scale(mut self, scale: Vec3) -> Transform {
+        self.scale = scale;
+        self
+    }
+
+    pub fn validate(self) -> Result<Transform, TransformError> {
+        if !self.translation.is_finite() || !self.rotation.is_finite() || !self.scale.is_finite() {
+            return Err(TransformError::NonFinite);
+        }
+        if self.scale.x == 0.0 || self.scale.y == 0.0 || self.scale.z == 0.0 {
+            return Err(TransformError::ZeroScale);
+        }
+        if (self.rotation.length_squared() - 1.0).abs() > 1e-3 {
+            return Err(TransformError::NonUnitRotation);
+        }
+        Ok(self)
+    }
+
+    pub fn is_finite(self) -> bool {
+        self.translation.is_finite() && self.rotation.is_finite() && self.scale.is_finite()
+    }
+
+    /// self * child: apply child first, then self (bevy mul_transform).
+    pub fn mul_transform(self, child: Transform) -> Transform {
+        Transform {
+            translation: self
+                .translation
+                .add(self.rotation.mul_vec3(self.scale.mul_components(child.translation))),
+            rotation: self.rotation.mul(child.rotation),
+            scale: self.scale.mul_components(child.scale),
+        }
+    }
+
+    pub fn transform_point(self, point: Vec3) -> Vec3 {
+        self.translation
+            .add(self.rotation.mul_vec3(self.scale.mul_components(point)))
+    }
+
+    /// Direction: rotation + scale, no translation (bevy transform_vector).
+    pub fn transform_vector(self, vector: Vec3) -> Vec3 {
+        self.rotation.mul_vec3(self.scale.mul_components(vector))
+    }
+
+    /// Inverse TRS. Loud Err on zero scale / non-unit rotation instead of
+    /// bevy Affine inverse silently producing garbage on singular input.
+    /// Non-uniform scale is also refused: the true inverse of
+    /// R*S with non-uniform S is not representable as R'*S' (the
+    /// scale axes rotate), so the TRS formula below would be
+    /// silently wrong (P2 differential fix; affine form is the
+    /// registered residual in the line-4 ledger).
+    pub fn try_inverse(self) -> Result<Transform, TransformError> {
+        let checked = self.validate()?;
+        if scale_is_nonuniform(checked.scale) {
+            return Err(TransformError::NonUniformScale);
+        }
+        let inv_rotation = match checked.rotation.try_inverse() {
+            Some(q) => q,
+            None => return Err(TransformError::NonUnitRotation),
+        };
+        let inv_scale = Vec3::ONE.div_components(checked.scale);
+        Ok(Transform {
+            translation: inv_rotation
+                .mul_vec3(checked.translation.neg())
+                .mul_components(inv_scale),
+            rotation: inv_rotation,
+            scale: inv_scale,
+        })
+    }
+
+    // Local axes (bevy local_x/y/z, forward = -Z).
+    pub fn local_x(self) -> Vec3 {
+        self.rotation.mul_vec3(Vec3::X)
+    }
+    pub fn local_y(self) -> Vec3 {
+        self.rotation.mul_vec3(Vec3::Y)
+    }
+    pub fn local_z(self) -> Vec3 {
+        self.rotation.mul_vec3(Vec3::Z)
+    }
+    pub fn forward(self) -> Vec3 {
+        self.rotation.mul_vec3(Vec3::NEG_Z)
+    }
+    pub fn back(self) -> Vec3 {
+        self.local_z()
+    }
+    pub fn right(self) -> Vec3 {
+        self.local_x()
+    }
+    pub fn left(self) -> Vec3 {
+        self.local_x().neg()
+    }
+    pub fn up(self) -> Vec3 {
+        self.local_y()
+    }
+    pub fn down(self) -> Vec3 {
+        self.local_y().neg()
+    }
+
+    /// Rotate in parent frame (bevy rotate): rotation = q * rotation.
+    pub fn rotate(&mut self, q: Quat) {
+        self.rotation = q.mul(self.rotation);
+    }
+    /// Rotate in local frame (bevy rotate_local): rotation = rotation * q.
+    pub fn rotate_local(&mut self, q: Quat) {
+        self.rotation = self.rotation.mul(q);
+    }
+    pub fn rotate_x(&mut self, angle_rad: f32) {
+        self.rotate(Quat::from_rotation_x(angle_rad));
+    }
+    pub fn rotate_y(&mut self, angle_rad: f32) {
+        self.rotate(Quat::from_rotation_y(angle_rad));
+    }
+    pub fn rotate_z(&mut self, angle_rad: f32) {
+        self.rotate(Quat::from_rotation_z(angle_rad));
+    }
+    pub fn rotate_local_x(&mut self, angle_rad: f32) {
+        self.rotate_local(Quat::from_rotation_x(angle_rad));
+    }
+    pub fn rotate_local_y(&mut self, angle_rad: f32) {
+        self.rotate_local(Quat::from_rotation_y(angle_rad));
+    }
+    pub fn rotate_local_z(&mut self, angle_rad: f32) {
+        self.rotate_local(Quat::from_rotation_z(angle_rad));
+    }
+
+    /// Orbit the translation around `point` (parent frame), without
+    /// changing orientation (bevy translate_around).
+    pub fn translate_around(&mut self, point: Vec3, rotation: Quat) {
+        self.translation = point.add(rotation.mul_vec3(self.translation.sub(point)));
+    }
+    /// Orbit around `point` and rotate orientation with it
+    /// (bevy rotate_around).
+    pub fn rotate_around(&mut self, point: Vec3, rotation: Quat) {
+        self.translate_around(point, rotation);
+        self.rotate(rotation);
+    }
+
+    /// Rotation aligning local `main_axis` onto `main_direction`
+    /// while local `secondary_axis` points as close as possible
+    /// to `secondary_direction` (bevy `Transform::align`
+    /// semantics: the secondary image lies in the half-plane
+    /// spanned by the two directions, with positive contribution
+    /// from `secondary_direction`). Only the rotation is
+    /// replaced; translation and scale are preserved. Direction
+    /// magnitudes are ignored. Degenerate inputs (zero/non-finite
+    /// vectors, secondary (anti-)parallel to main on either side,
+    /// or an invalid self) are a loud Err, where bevy silently
+    /// substitutes fallback axes / drops the secondary constraint.
+    pub fn try_aligned(
+        self,
+        main_axis: Vec3,
+        main_direction: Vec3,
+        secondary_axis: Vec3,
+        secondary_direction: Vec3,
+    ) -> Result<Transform, TransformError> {
+        let checked = self.validate()?;
+        let rotation = align_rotation(
+            main_axis,
+            main_direction,
+            secondary_axis,
+            secondary_direction,
+        )?;
+        Ok(Transform { rotation, ..checked })
+    }
+
+    /// In-place form of try_aligned; on Err self is unchanged
+    /// (the rotation is fully computed before assignment).
+    pub fn try_align(
+        &mut self,
+        main_axis: Vec3,
+        main_direction: Vec3,
+        secondary_axis: Vec3,
+        secondary_direction: Vec3,
+    ) -> Result<(), TransformError> {
+        *self = (*self).try_aligned(
+            main_axis,
+            main_direction,
+            secondary_axis,
+            secondary_direction,
+        )?;
+        Ok(())
+    }
+
+    /// Rotation so forward (-Z) points along `direction` and up
+    /// (+Y) points as close as possible to `up` (bevy
+    /// `looking_to`); exactly try_aligned(NEG_Z, direction, Y, up).
+    /// Zero/non-finite direction or up, or up (anti-)parallel to
+    /// direction, is a loud Err (bevy substitutes Dir3::Z / Dir3::Y
+    /// / an arbitrary orthogonal right vector instead).
+    pub fn try_looking_to(
+        self,
+        direction: Vec3,
+        up: Vec3,
+    ) -> Result<Transform, TransformError> {
+        self.try_aligned(Vec3::NEG_Z, direction, Vec3::Y, up)
+    }
+
+    /// In-place form of try_looking_to; unchanged on Err.
+    pub fn try_look_to(
+        &mut self,
+        direction: Vec3,
+        up: Vec3,
+    ) -> Result<(), TransformError> {
+        *self = (*self).try_looking_to(direction, up)?;
+        Ok(())
+    }
+
+    /// Rotation so forward (-Z) points from this translation
+    /// toward `target`, up (+Y) as close as possible to `up`
+    /// (bevy `looking_at`). A target coincident with the
+    /// translation (zero view direction) is a loud Err, where
+    /// bevy silently looks along +Z instead; a target so far that
+    /// target - translation overflows to non-finite is likewise
+    /// refused rather than normalized into garbage.
+    pub fn try_looking_at(
+        self,
+        target: Vec3,
+        up: Vec3,
+    ) -> Result<Transform, TransformError> {
+        if !target.is_finite() {
+            return Err(TransformError::DegenerateDirection);
+        }
+        self.try_looking_to(target.sub(self.translation), up)
+    }
+
+    /// In-place form of try_looking_at; unchanged on Err.
+    pub fn try_look_at(
+        &mut self,
+        target: Vec3,
+        up: Vec3,
+    ) -> Result<(), TransformError> {
+        *self = (*self).try_looking_at(target, up)?;
+        Ok(())
+    }
+
+    pub fn to_global(self) -> GlobalTransform {
+        GlobalTransform {
+            translation: self.translation,
+            rotation: self.rotation,
+            scale: self.scale,
+        }
+    }
+}
+
+/// Orthonormal right-handed frame (e1, e2, e3) with e1 along
+/// `main` and e2 in the main/secondary plane toward `secondary`.
+/// None if either input is zero/non-finite or the secondary is
+/// (anti-)parallel to the main (residual below 1e-6, i.e. the
+/// secondary direction is noise-dominated at f32 precision).
+fn align_frame(main: Vec3, secondary: Vec3) -> Option<(Vec3, Vec3, Vec3)> {
+    let e1 = match main.try_normalize() {
+        Some(v) => v,
+        None => return None,
+    };
+    let s = match secondary.try_normalize() {
+        Some(v) => v,
+        None => return None,
+    };
+    let residual = s.sub(e1.mul_scalar(e1.dot(s)));
+    if residual.length() <= 1e-6 {
+        return None;
+    }
+    let e2 = match residual.try_normalize() {
+        Some(v) => v,
+        None => return None,
+    };
+    let e3 = e1.cross(e2);
+    Some((e1, e2, e3))
+}
+
+/// Rotation taking the local align_frame to the world align_frame:
+/// R v = f1 (e1.v) + f2 (e2.v) + f3 (e3.v), so the basis columns
+/// handed to try_from_basis are the images of +X/+Y/+Z.
+fn align_rotation(
+    main_axis: Vec3,
+    main_direction: Vec3,
+    secondary_axis: Vec3,
+    secondary_direction: Vec3,
+) -> Result<Quat, TransformError> {
+    let (e1, e2, e3) = match align_frame(main_axis, secondary_axis) {
+        Some(frame) => frame,
+        None => return Err(TransformError::DegenerateDirection),
+    };
+    let (f1, f2, f3) = match align_frame(main_direction, secondary_direction) {
+        Some(frame) => frame,
+        None => return Err(TransformError::DegenerateDirection),
+    };
+    match Quat::try_from_basis(
+        basis_image(f1, f2, f3, e1.x, e2.x, e3.x),
+        basis_image(f1, f2, f3, e1.y, e2.y, e3.y),
+        basis_image(f1, f2, f3, e1.z, e2.z, e3.z),
+    ) {
+        Some(q) => Ok(q),
+        None => Err(TransformError::DegenerateDirection),
+    }
+}
+
+fn basis_image(f1: Vec3, f2: Vec3, f3: Vec3, a: f32, b: f32, c: f32) -> Vec3 {
+    f1.mul_scalar(a).add(f2.mul_scalar(b)).add(f3.mul_scalar(c))
+}
+
+fn scale_is_nonuniform(s: Vec3) -> bool {
+    let spread = (s.x - s.y).abs().max((s.y - s.z).abs());
+    let magnitude = s.x.abs().max(s.y.abs()).max(s.z.abs());
+    spread > magnitude * 1e-6
+}
+
+impl GlobalTransform {
+    pub const IDENTITY: GlobalTransform = GlobalTransform {
+        translation: Vec3::ZERO,
+        rotation: Quat::IDENTITY,
+        scale: Vec3::ONE,
+    };
+
+    pub fn from_xyz(x: f32, y: f32, z: f32) -> GlobalTransform {
+        Transform::from_xyz(x, y, z).to_global()
+    }
+    pub fn from_translation(translation: Vec3) -> GlobalTransform {
+        Transform::from_translation(translation).to_global()
+    }
+    pub fn from_rotation(rotation: Quat) -> GlobalTransform {
+        Transform::from_rotation(rotation).to_global()
+    }
+    pub fn from_scale(scale: Vec3) -> GlobalTransform {
+        Transform::from_scale(scale).to_global()
+    }
+
+    pub fn is_finite(self) -> bool {
+        self.compute_transform().is_finite()
+    }
+    pub fn forward(self) -> Vec3 {
+        self.compute_transform().forward()
+    }
+    pub fn back(self) -> Vec3 {
+        self.compute_transform().back()
+    }
+    pub fn right(self) -> Vec3 {
+        self.compute_transform().right()
+    }
+    pub fn left(self) -> Vec3 {
+        self.compute_transform().left()
+    }
+    pub fn up(self) -> Vec3 {
+        self.compute_transform().up()
+    }
+    pub fn down(self) -> Vec3 {
+        self.compute_transform().down()
+    }
+
+    pub fn compute_transform(self) -> Transform {
+        Transform {
+            translation: self.translation,
+            rotation: self.rotation,
+            scale: self.scale,
+        }
+    }
+
+    /// TRS composition (bevy Transform::mul_transform formula).
+    /// Unlike bevy's Affine3A GlobalTransform composition this
+    /// loses shear when self's scale is non-uniform and the child
+    /// is rotated; prefer try_mul_transform, which refuses that
+    /// case loudly instead of returning a silently wrong global.
+    pub fn mul_transform(self, child: Transform) -> GlobalTransform {
+        self.compute_transform().mul_transform(child).to_global()
+    }
+
+    pub fn try_mul_transform(
+        self,
+        child: Transform,
+    ) -> Result<GlobalTransform, TransformError> {
+        self.compute_transform().validate()?;
+        child.validate()?;
+        let child_rotated =
+            child.rotation.x.abs() + child.rotation.y.abs() + child.rotation.z.abs() > 1e-6;
+        if child_rotated && scale_is_nonuniform(self.scale) {
+            return Err(TransformError::NonUniformScale);
+        }
+        let global = self.mul_transform(child);
+        // Finite inputs can still overflow (scale product, rotated
+        // translation sum): refuse instead of storing inf/NaN.
+        global.compute_transform().validate()?;
+        Ok(global)
+    }
+
+    pub fn transform_point(self, point: Vec3) -> Vec3 {
+        self.compute_transform().transform_point(point)
+    }
+    pub fn transform_vector(self, vector: Vec3) -> Vec3 {
+        self.compute_transform().transform_vector(vector)
+    }
+
+    /// Local transform this global would have under `parent`
+    /// (bevy GlobalTransform::reparented_to).
+    pub fn reparented_to(
+        self,
+        parent: GlobalTransform,
+    ) -> Result<Transform, TransformError> {
+        let inv = parent.compute_transform().try_inverse()?;
+        Ok(inv.mul_transform(self.compute_transform()))
+    }
+}
+
+/// One hierarchy node. `parent` is an index into the same slice, None = root.
+/// Order in the slice is registration order and is never rearranged by
+/// propagation (determinism: same input slice -> same output, always).
+#[derive(Clone, Copy, Debug)]
+pub struct TransformNode {
+    pub parent: Option<usize>,
+    pub local: Transform,
+    pub global: GlobalTransform,
+    pub dirty: bool,
+}
+
+impl TransformNode {
+    pub fn root(local: Transform) -> TransformNode {
+        TransformNode { parent: None, local, global: local.to_global(), dirty: true }
+    }
+    pub fn child(parent: usize, local: Transform) -> TransformNode {
+        TransformNode {
+            parent: Some(parent),
+            local,
+            global: GlobalTransform::IDENTITY,
+            dirty: true,
+        }
+    }
+}
+
+fn depth_of(nodes: &Vec<TransformNode>, mut index: usize) -> Result<usize, TransformError> {
+    let mut depth = 0usize;
+    loop {
+        // Bounded walk: more steps than nodes means a cycle. Loud, never hangs.
+        if depth > nodes.len() {
+            return Err(TransformError::Cycle);
+        }
+        match nodes.get(index) {
+            None => return Err(TransformError::ParentOutOfRange),
+            Some(node) => match node.parent {
+                None => return Ok(depth),
+                Some(parent) => {
+                    if parent == index {
+                        return Err(TransformError::SelfParent);
+                    }
+                    if parent >= nodes.len() {
+                        return Err(TransformError::ParentOutOfRange);
+                    }
+                    index = parent;
+                    depth += 1;
+                }
+            },
+        }
+    }
+}
+
+/// Validate the whole forest before touching any global: a bad hierarchy
+/// fails whole, never half-propagates (no silent partial state).
+pub fn validate_hierarchy(nodes: &Vec<TransformNode>) -> Result<(), TransformError> {
+    let mut i = 0usize;
+    while i < nodes.len() {
+        match nodes.get(i) {
+            None => return Err(TransformError::ParentOutOfRange),
+            Some(node) => {
+                node.local.validate()?;
+                // A clean node's stored global is trusted as its
+                // children's parent frame: it must itself be valid,
+                // or a NaN/inf global would silently poison the
+                // subtree. Dirty nodes are exempt (recomputed).
+                if !node.dirty {
+                    node.global.compute_transform().validate()?;
+                }
+            }
+        }
+        depth_of(nodes, i)?;
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Mark a node and all descendants dirty. Returns how many were
+/// newly marked (already-dirty nodes are not counted). An
+/// out-of-range root marks nothing and returns 0, indistinguishable
+/// from "all already dirty" — callers must pass a valid index
+/// (registered API limitation; propagate validates the forest).
+pub fn mark_dirty_subtree(nodes: &mut Vec<TransformNode>, root: usize) -> usize {
+    let mut marked = 0usize;
+    let mut i = 0usize;
+    while i < nodes.len() {
+        // Descendant test by ancestor walk, bounded by node count.
+        let mut cursor = i;
+        let mut steps = 0usize;
+        let mut hit = false;
+        loop {
+            if cursor == root {
+                hit = true;
+                break;
+            }
+            if steps > nodes.len() {
+                break;
+            }
+            match nodes.get(cursor) {
+                Some(node) => match node.parent {
+                    Some(parent) => {
+                        cursor = parent;
+                        steps += 1;
+                    }
+                    None => break,
+                },
+                None => break,
+            }
+        }
+        if hit {
+            if let Some(node) = nodes.get_mut(i) {
+                if !node.dirty {
+                    node.dirty = true;
+                    marked += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    marked
+}
+
+/// Propagate globals parent-before-child. Deterministic order: ascending
+/// depth, ties broken by slice index (stable). Only dirty nodes (or nodes
+/// whose parent recomputed) are rewritten; returns recomputed count.
+/// This is the PostUpdate system body; hb_app (line 2) schedules it.
+pub fn propagate(nodes: &mut Vec<TransformNode>) -> Result<usize, TransformError> {
+    validate_hierarchy(nodes)?;
+    let n = nodes.len();
+    let mut depths: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        depths.push(depth_of(nodes, i)?);
+        i += 1;
+    }
+    // Stable insertion sort of indices by depth: O(n^2) worst case but
+    // deterministic and allocation-light; part hierarchies are small.
+    // (bevy systems.rs uses change-detection bitsets for scale; that
+    // optimization is registered as dropped, semantics kept.)
+    let mut order: Vec<usize> = Vec::new();
+    i = 0;
+    while i < n {
+        order.push(i);
+        i += 1;
+    }
+    let mut a = 1usize;
+    while a < n {
+        let mut b = a;
+        while b > 0 {
+            let prev = order[b - 1];
+            let cur = order[b];
+            if depths[prev] <= depths[cur] {
+                break;
+            }
+            order[b - 1] = cur;
+            order[b] = prev;
+            b -= 1;
+        }
+        a += 1;
+    }
+
+    let mut recomputed: Vec<bool> = Vec::new();
+    // Compute into a side table and commit only on full success:
+    // a shear refusal or overflow mid-tree must not half-propagate.
+    let mut globals: Vec<GlobalTransform> = Vec::new();
+    i = 0;
+    while i < n {
+        recomputed.push(false);
+        globals.push(nodes[i].global);
+        i += 1;
+    }
+    let mut count = 0usize;
+    let mut k = 0usize;
+    while k < n {
+        let index = order[k];
+        let (parent, local, dirty) = match nodes.get(index) {
+            Some(node) => (node.parent, node.local, node.dirty),
+            None => return Err(TransformError::ParentOutOfRange),
+        };
+        let parent_recomputed = match parent {
+            Some(p) => recomputed[p],
+            None => false,
+        };
+        if dirty || parent_recomputed {
+            let global = match parent {
+                None => {
+                    let global = local.to_global();
+                    global.compute_transform().validate()?;
+                    global
+                }
+                Some(p) => globals[p].try_mul_transform(local)?,
+            };
+            globals[index] = global;
+            recomputed[index] = true;
+            count += 1;
+        }
+        k += 1;
+    }
+    i = 0;
+    while i < n {
+        if recomputed[i] {
+            if let Some(node) = nodes.get_mut(i) {
+                node.global = globals[i];
+                node.dirty = false;
+            }
+        }
+        i += 1;
+    }
+    Ok(count)
+}

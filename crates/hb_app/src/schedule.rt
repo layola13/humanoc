@@ -1,0 +1,629 @@
+// Line 2: Schedule layers, SystemSet ordering, systems! manifest macro.
+//
+// Source mapping: bevy_app main_schedule.rs (MainScheduleOrder,
+// Startup/PreUpdate/Update/FixedUpdate/PostUpdate/Last labels,
+// FixedMain sub-order), bevy_ecs schedule semantics as used through
+// bevy_app (add_systems, configure_sets before/after, ambiguity
+// detection), bevy_time fixed.rs (run_fixed_main_schedule loop).
+//
+// Adaptations (PLAN 5.1/5.2, iron rules 2/6/7):
+// - Schedule labels are PLAN's eleven build-pipeline layers, a closed
+//   enum. No ScheduleLabel trait, no interned labels, no reflection:
+//   a schedule that is not in the enum does not exist.
+// - SystemSets are PLAN's fourteen sets with an explicit chain order.
+//   Ordering is declared (before/after on systems or sets), never
+//   inferred from registration order; registration order only breaks
+//   ties deterministically in the serial executor.
+// - systems! is the X-macro single source of truth: one manifest list
+//   expands to the descriptor table, the name table, and the register
+//   function. What is not in the list cannot be registered.
+// - Ambiguity (two unordered systems in one schedule where one writes
+//   what the other reads or writes) is a loud error at finalize time,
+//   Bevy's ambiguity detection made unconditional for determinism.
+
+use crate::app::HumanApp;
+use crate::error::AppError;
+use crate::state::AppState;
+
+/// PLAN 5.1 schedule layers in execution order. Startup runs once;
+/// the rest run per update, with FixedUpdate repeated per consumed
+/// fixed step (see clock.rt). Extract..Export are the build pipeline
+/// Bevy does not have; they replace Bevy's render/extract sub-apps
+/// (single World + Extract snapshot, COPYPLAN line 2 discard list).
+#[derive(Clone, Copy, PartialEq)]
+pub enum ScheduleLabel {
+    Startup,
+    PreUpdate,
+    Update,
+    FixedUpdate,
+    PostUpdate,
+    Extract,
+    Bake,
+    Mount,
+    Verify,
+    Export,
+    Last,
+}
+
+pub const SCHEDULE_COUNT: usize = 11;
+
+impl ScheduleLabel {
+    pub fn name(&self) -> &'static str {
+        match self {
+            ScheduleLabel::Startup => "Startup",
+            ScheduleLabel::PreUpdate => "PreUpdate",
+            ScheduleLabel::Update => "Update",
+            ScheduleLabel::FixedUpdate => "FixedUpdate",
+            ScheduleLabel::PostUpdate => "PostUpdate",
+            ScheduleLabel::Extract => "Extract",
+            ScheduleLabel::Bake => "Bake",
+            ScheduleLabel::Mount => "Mount",
+            ScheduleLabel::Verify => "Verify",
+            ScheduleLabel::Export => "Export",
+            ScheduleLabel::Last => "Last",
+        }
+    }
+
+    pub fn index(&self) -> usize {
+        match self {
+            ScheduleLabel::Startup => 0,
+            ScheduleLabel::PreUpdate => 1,
+            ScheduleLabel::Update => 2,
+            ScheduleLabel::FixedUpdate => 3,
+            ScheduleLabel::PostUpdate => 4,
+            ScheduleLabel::Extract => 5,
+            ScheduleLabel::Bake => 6,
+            ScheduleLabel::Mount => 7,
+            ScheduleLabel::Verify => 8,
+            ScheduleLabel::Export => 9,
+            ScheduleLabel::Last => 10,
+        }
+    }
+
+    pub fn from_index(index: usize) -> Option<ScheduleLabel> {
+        match index {
+            0 => Some(ScheduleLabel::Startup),
+            1 => Some(ScheduleLabel::PreUpdate),
+            2 => Some(ScheduleLabel::Update),
+            3 => Some(ScheduleLabel::FixedUpdate),
+            4 => Some(ScheduleLabel::PostUpdate),
+            5 => Some(ScheduleLabel::Extract),
+            6 => Some(ScheduleLabel::Bake),
+            7 => Some(ScheduleLabel::Mount),
+            8 => Some(ScheduleLabel::Verify),
+            9 => Some(ScheduleLabel::Export),
+            10 => Some(ScheduleLabel::Last),
+            _ => None,
+        }
+    }
+
+    pub fn runs_once(&self) -> bool {
+        *self == ScheduleLabel::Startup
+    }
+}
+
+/// PLAN 5.2 system sets in chain order. `Unset` is for systems that
+/// declare no set; they order only by explicit before/after.
+/// The chain is a total order: in one schedule, every system of an
+/// earlier set runs before every system of a later set, unless an
+/// explicit constraint says otherwise (which then must not cycle).
+#[derive(Clone, Copy, PartialEq)]
+pub enum SystemSet {
+    Unset,
+    Input,
+    Validate,
+    ParamSolve,
+    ExpressionSolve,
+    Dynamics,
+    MaterialSolve,
+    AssetResolve,
+    DirtyPropagation,
+    Extract,
+    Bake,
+    Mount,
+    Verify,
+    Export,
+    Diagnostics,
+}
+
+pub const SYSTEM_SET_COUNT: usize = 15;
+
+impl SystemSet {
+    pub fn name(&self) -> &'static str {
+        match self {
+            SystemSet::Unset => "Unset",
+            SystemSet::Input => "InputSet",
+            SystemSet::Validate => "ValidateSet",
+            SystemSet::ParamSolve => "ParamSolveSet",
+            SystemSet::ExpressionSolve => "ExpressionSolveSet",
+            SystemSet::Dynamics => "DynamicsSet",
+            SystemSet::MaterialSolve => "MaterialSolveSet",
+            SystemSet::AssetResolve => "AssetResolveSet",
+            SystemSet::DirtyPropagation => "DirtyPropagationSet",
+            SystemSet::Extract => "ExtractSet",
+            SystemSet::Bake => "BakeSet",
+            SystemSet::Mount => "MountSet",
+            SystemSet::Verify => "VerifySet",
+            SystemSet::Export => "ExportSet",
+            SystemSet::Diagnostics => "DiagnosticsSet",
+        }
+    }
+
+    pub fn chain_index(&self) -> Option<usize> {
+        match self {
+            SystemSet::Unset => None,
+            SystemSet::Input => Some(0),
+            SystemSet::Validate => Some(1),
+            SystemSet::ParamSolve => Some(2),
+            SystemSet::ExpressionSolve => Some(3),
+            SystemSet::Dynamics => Some(4),
+            SystemSet::MaterialSolve => Some(5),
+            SystemSet::AssetResolve => Some(6),
+            SystemSet::DirtyPropagation => Some(7),
+            SystemSet::Extract => Some(8),
+            SystemSet::Bake => Some(9),
+            SystemSet::Mount => Some(10),
+            SystemSet::Verify => Some(11),
+            SystemSet::Export => Some(12),
+            SystemSet::Diagnostics => Some(13),
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<SystemSet> {
+        let mut i = 0;
+        while i < SYSTEM_SET_COUNT {
+            let set = match i {
+                0 => SystemSet::Unset,
+                1 => SystemSet::Input,
+                2 => SystemSet::Validate,
+                3 => SystemSet::ParamSolve,
+                4 => SystemSet::ExpressionSolve,
+                5 => SystemSet::Dynamics,
+                6 => SystemSet::MaterialSolve,
+                7 => SystemSet::AssetResolve,
+                8 => SystemSet::DirtyPropagation,
+                9 => SystemSet::Extract,
+                10 => SystemSet::Bake,
+                11 => SystemSet::Mount,
+                12 => SystemSet::Verify,
+                13 => SystemSet::Export,
+                _ => SystemSet::Diagnostics,
+            };
+            if set.name() == name {
+                return Some(set);
+            }
+            i = i + 1;
+        }
+        None
+    }
+}
+
+/// A system body. Plain fn pointer: no closures, no trait objects, no
+/// reflection. State the system needs lives in the World/Resources it
+/// reaches through HumanApp (line 1 ECS), not in captures.
+pub type SystemFn = fn(&mut HumanApp) -> Result<(), AppError>;
+
+/// Everything the executor and Doctor know about one system, declared
+/// in the systems! manifest (PLAN 5.3 metadata list).
+#[derive(Drop, Clone)]
+pub struct SystemDescriptor {
+    pub name: String,
+    pub owner: String,
+    pub schedule: ScheduleLabel,
+    pub set: SystemSet,
+    pub run: SystemFn,
+    pub reads: Vec<String>,
+    pub writes: Vec<String>,
+    pub before: Vec<String>,
+    pub after: Vec<String>,
+    /// run_if state gate: bitmask of AppState::mask_bit. 0 = all states.
+    pub state_mask: u32,
+    /// Exclusive systems order against every other system in the
+    /// schedule by registration order, exempt from ambiguity errors.
+    pub exclusive: bool,
+}
+
+impl SystemDescriptor {
+    pub fn new(
+        name: &str,
+        owner: &str,
+        schedule: ScheduleLabel,
+        set: SystemSet,
+        run: SystemFn,
+    ) -> SystemDescriptor {
+        SystemDescriptor {
+            name: String::from(name),
+            owner: String::from(owner),
+            schedule,
+            set,
+            run,
+            reads: Vec::new(),
+            writes: Vec::new(),
+            before: Vec::new(),
+            after: Vec::new(),
+            state_mask: 0,
+            exclusive: false,
+        }
+    }
+
+    pub fn allowed_in(&self, state: AppState) -> bool {
+        self.state_mask == 0 || (self.state_mask & state.mask_bit()) != 0
+    }
+}
+
+fn names_contain(names: &Vec<String>, needle: &str) -> bool {
+    let mut i = 0;
+    while i < names.len() {
+        if names[i].as_str() == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+/// Collect ordering edges (from, to) for one schedule's systems.
+/// Sources: set chain, explicit before/after naming a system here,
+/// explicit before/after naming a set, exclusive chaining.
+/// Unknown explicit targets are loud errors.
+fn collect_edges(
+    schedule: ScheduleLabel,
+    systems: &Vec<SystemDescriptor>,
+) -> Result<Vec<(usize, usize)>, AppError> {
+    let n = systems.len();
+    let mut edges: Vec<(usize, usize)> = Vec::new();
+
+    let mut a = 0;
+    while a < n {
+        let mut b = 0;
+        while b < n {
+            if a != b {
+                if let (Some(ca), Some(cb)) =
+                    (systems[a].set.chain_index(), systems[b].set.chain_index())
+                {
+                    if ca < cb {
+                        edges.push((a, b));
+                    }
+                }
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+
+    let mut s = 0;
+    while s < n {
+        let mut k = 0;
+        while k < systems[s].before.len() {
+            let target = systems[s].before[k].clone();
+            // Ordering a system against itself is a cycle, not a
+            // no-op (P2 scan: P1 silently ignored it).
+            if target.as_str() == systems[s].name.as_str() {
+                return Err(AppError::OrderingCycle {
+                    schedule: String::from(schedule.name()),
+                    remaining: vec![systems[s].name.clone()],
+                });
+            }
+            let mut matched = false;
+            let mut t = 0;
+            while t < n {
+                if systems[t].name.as_str() == target.as_str() {
+                    if t != s {
+                        edges.push((s, t));
+                    }
+                    matched = true;
+                }
+                t = t + 1;
+            }
+            if !matched {
+                if let Some(set) = SystemSet::from_name(target.as_str()) {
+                    let mut t = 0;
+                    while t < n {
+                        if systems[t].set == set && t != s {
+                            edges.push((s, t));
+                        }
+                        t = t + 1;
+                    }
+                    matched = true;
+                }
+            }
+            if !matched {
+                return Err(AppError::UnknownOrderingTarget {
+                    system: systems[s].name.clone(),
+                    target,
+                });
+            }
+            k = k + 1;
+        }
+        let mut k = 0;
+        while k < systems[s].after.len() {
+            let target = systems[s].after[k].clone();
+            if target.as_str() == systems[s].name.as_str() {
+                return Err(AppError::OrderingCycle {
+                    schedule: String::from(schedule.name()),
+                    remaining: vec![systems[s].name.clone()],
+                });
+            }
+            let mut matched = false;
+            let mut t = 0;
+            while t < n {
+                if systems[t].name.as_str() == target.as_str() {
+                    if t != s {
+                        edges.push((t, s));
+                    }
+                    matched = true;
+                }
+                t = t + 1;
+            }
+            if !matched {
+                if let Some(set) = SystemSet::from_name(target.as_str()) {
+                    let mut t = 0;
+                    while t < n {
+                        if systems[t].set == set && t != s {
+                            edges.push((t, s));
+                        }
+                        t = t + 1;
+                    }
+                    matched = true;
+                }
+            }
+            if !matched {
+                return Err(AppError::UnknownOrderingTarget {
+                    system: systems[s].name.clone(),
+                    target,
+                });
+            }
+            k = k + 1;
+        }
+        s = s + 1;
+    }
+
+    let mut s = 0;
+    while s < n {
+        if systems[s].exclusive {
+            let mut t = 0;
+            while t < n {
+                if t < s {
+                    edges.push((t, s));
+                } else if t > s {
+                    edges.push((s, t));
+                }
+                t = t + 1;
+            }
+        }
+        s = s + 1;
+    }
+    Ok(edges)
+}
+
+/// Resolve execution order for one schedule's systems (already filtered
+/// to that schedule, in registration order). Returns indices into
+/// `systems` in run order. Kahn's algorithm always taking the lowest
+/// registration index among ready nodes: the same manifest always
+/// yields the same order (iron rule 7). A cycle names the systems
+/// that could not be ordered.
+pub fn resolve_order(
+    schedule: ScheduleLabel,
+    systems: &Vec<SystemDescriptor>,
+) -> Result<Vec<usize>, AppError> {
+    let n = systems.len();
+    let edges = collect_edges(schedule, systems)?;
+    let mut adjacency: Vec<Vec<usize>> = Vec::new();
+    let mut indegree: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        adjacency.push(Vec::new());
+        indegree.push(0);
+        i = i + 1;
+    }
+    let mut e = 0;
+    while e < edges.len() {
+        let (from, to) = edges[e];
+        let mut seen = false;
+        let mut j = 0;
+        while j < adjacency[from].len() {
+            if adjacency[from][j] == to {
+                seen = true;
+            }
+            j = j + 1;
+        }
+        if !seen {
+            adjacency[from].push(to);
+            indegree[to] = indegree[to] + 1;
+        }
+        e = e + 1;
+    }
+
+    let mut done: Vec<bool> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        done.push(false);
+        i = i + 1;
+    }
+    let mut order: Vec<usize> = Vec::new();
+    while order.len() < n {
+        let mut pick: Option<usize> = None;
+        let mut i = 0;
+        while i < n {
+            if !done[i] && indegree[i] == 0 {
+                pick = Some(i);
+                break;
+            }
+            i = i + 1;
+        }
+        match pick {
+            None => {
+                let mut remaining: Vec<String> = Vec::new();
+                let mut i = 0;
+                while i < n {
+                    if !done[i] {
+                        remaining.push(systems[i].name.clone());
+                    }
+                    i = i + 1;
+                }
+                return Err(AppError::OrderingCycle {
+                    schedule: String::from(schedule.name()),
+                    remaining,
+                });
+            }
+            Some(p) => {
+                done[p] = true;
+                order.push(p);
+                let mut j = 0;
+                while j < adjacency[p].len() {
+                    let to = adjacency[p][j];
+                    indegree[to] = indegree[to] - 1;
+                    j = j + 1;
+                }
+            }
+        }
+    }
+    Ok(order)
+}
+
+/// Ambiguity check (Bevy schedule ambiguity detection): within one
+/// schedule, two systems with no ordering path between them where one
+/// writes a name the other reads or writes are an error, unless either
+/// is exclusive. Reachability is the transitive closure of the same
+/// edges resolve_order uses.
+pub fn check_ambiguity(
+    schedule: ScheduleLabel,
+    systems: &Vec<SystemDescriptor>,
+) -> Result<(), AppError> {
+    let n = systems.len();
+    let edges = collect_edges(schedule, systems)?;
+    let mut reach: Vec<Vec<bool>> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let mut row: Vec<bool> = Vec::new();
+        let mut j = 0;
+        while j < n {
+            row.push(i == j);
+            j = j + 1;
+        }
+        reach.push(row);
+        i = i + 1;
+    }
+    let mut e = 0;
+    while e < edges.len() {
+        let (from, to) = edges[e];
+        reach[from][to] = true;
+        e = e + 1;
+    }
+    // Exclusive pairs are ordered by construction; collect_edges
+    // already chained them, so no special case is needed here.
+    let mut k = 0;
+    while k < n {
+        let mut i = 0;
+        while i < n {
+            let mut j = 0;
+            while j < n {
+                if reach[i][k] && reach[k][j] {
+                    reach[i][j] = true;
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        k = k + 1;
+    }
+
+    let mut a = 0;
+    while a < n {
+        let mut b = a + 1;
+        while b < n {
+            if !reach[a][b] && !reach[b][a] {
+                let mut conflict: Option<String> = None;
+                let mut w = 0;
+                while w < systems[a].writes.len() {
+                    let name = &systems[a].writes[w];
+                    if names_contain(&systems[b].reads, name.as_str())
+                        || names_contain(&systems[b].writes, name.as_str())
+                    {
+                        conflict = Some(name.clone());
+                    }
+                    w = w + 1;
+                }
+                let mut w = 0;
+                while w < systems[b].writes.len() {
+                    let name = &systems[b].writes[w];
+                    if names_contain(&systems[a].reads, name.as_str())
+                        || names_contain(&systems[a].writes, name.as_str())
+                    {
+                        conflict = Some(name.clone());
+                    }
+                    w = w + 1;
+                }
+                if let Some(name) = conflict {
+                    return Err(AppError::AmbiguousSystems {
+                        schedule: String::from(schedule.name()),
+                        first: systems[a].name.clone(),
+                        second: systems[b].name.clone(),
+                        access: name,
+                    });
+                }
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    Ok(())
+}
+
+/// The systems! X-macro manifest (PLAN 5.3, iron rule 2).
+///
+/// One list is the single source of truth; it expands to:
+/// - a `&'static [&'static str]` name table (Doctor / spec output),
+/// - a register function that builds each descriptor and hands it to
+///   HumanApp::add_system, where duplicate names fail loudly.
+///
+/// Row grammar (every field explicit, nothing inferred):
+///   "name" => function @ Schedule / Set
+///       reads ["CompA"] writes ["CompB"]
+///       before ["other"] after ["ValidateSet"]
+///       states (mask_expr) exclusive false;
+///
+/// `states` is a u32 mask expression, e.g.
+/// `AppState::Solving.mask_bit() | AppState::Baking.mask_bit()`,
+/// or 0 for all states. Cross-crate invocation rules for Rattle
+/// macros are unverified until P3 compilation; registered blocked
+/// in the line-2 ledger.
+#[macro_export]
+macro_rules! systems {
+    (
+        register fn $register:ident;
+        names const $names:ident;
+        $(
+            $name:literal => $run:path @ $schedule:path / $set:path
+            reads [$($read:literal),* $(,)?]
+            writes [$($write:literal),* $(,)?]
+            before [$($before:literal),* $(,)?]
+            after [$($after:literal),* $(,)?]
+            states ($mask:expr)
+            exclusive $exclusive:literal;
+        )*
+    ) => {
+        pub const $names: &[&str] = &[$($name),*];
+
+        pub fn $register(
+            app: &mut $crate::app::HumanApp,
+            owner: &str,
+        ) -> Result<(), $crate::error::AppError> {
+            $(
+                {
+                    let mut descriptor = $crate::schedule::SystemDescriptor::new(
+                        $name, owner, $schedule, $set, $run,
+                    );
+                    $( descriptor.reads.push(String::from($read)); )*
+                    $( descriptor.writes.push(String::from($write)); )*
+                    $( descriptor.before.push(String::from($before)); )*
+                    $( descriptor.after.push(String::from($after)); )*
+                    descriptor.state_mask = $mask;
+                    descriptor.exclusive = $exclusive;
+                    app.add_system(descriptor)?;
+                }
+            )*
+            Ok(())
+        }
+    };
+}

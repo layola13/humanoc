@@ -1,0 +1,913 @@
+// hb_gpu::spirv_module_frame — real shader-module
+// creation and one drawn frame through the strict
+// consumption gate (line2, 2026-12-31; emitter modules
+// and lowered draw 2027-01-01): plan_spirv_module +
+// require_create_version on the minimal hand pair
+// (shader VERTEX_SPIRV/FRAGMENT_SPIRV), on the three
+// hb_pc_spirv emitter modules
+// (spirv_emitter_gate::gated_emitter_modules:
+// fullscreen vertex, triangle vertex, solid fragment),
+// and on the GLSL-subset lowered lit-minimal pair
+// (gated_lowered_modules), then vkCreateShaderModule
+// for all seven on the brought-up device. The lowered
+// pair then goes into a real graphics pipeline:
+// render pass + framebuffer + draw(3) fullscreen
+// triangle + copy-to-buffer readback, every pixel
+// verified against the colour the lowered vertex
+// writes into vColor (verify_lowered_pixels; a
+// clear-colour frame fails). This is the execution
+// half of spirv_consume: the plan is not paper, the
+// driver accepts and executes the exact words the gate
+// planned, hand-written, emitter-generated and
+// GLSL-lowered alike. Mutated modules (unknown opcode,
+// hand, emitter and lowered) are refused by the gate
+// before any driver call in the same run, proving
+// rejection happens on our side, never by sending
+// garbage to vkCreateShaderModule and hoping. Full
+// lit GLSL (uniform/mat/texture/control flow) and WGSL
+// lowering remain blocked, no chunk text reaches here,
+// and hb_pc_graphics Shader.ready stays false; the
+// subset unit's executed flag stays false on the
+// compile face — this draw is the execution evidence,
+// scoped to the lit-minimal pair only.
+//
+// Degradation contract, same as every frame here: no
+// ICD / no device / no graphics queue is Blocked
+// (probe_main exit 3), registered loudly, no fallback
+// to bob, no fake module, no fake frame. SwiftShader
+// is a CPU Vulkan implementation: creation + draw
+// success there proves the module/driver/pipeline
+// contract, not real-GPU frame rate (unverified,
+// registered). The pipeline shape mirrors pipeline.rt
+// (the hand --triangle frame) but is not shared code:
+// that verified path stays untouched, and this probe's
+// subject is the gated lowered words, so its resources
+// live and die here. bob traced remains the sole
+// acceptance truth; nothing here enters preview,
+// gallery, similarity ledger, or verify.
+
+use crate::fog_device::{
+    bring_up_fog_device, teardown_fog_device, FogDevice,
+};
+use crate::pipeline::err_at;
+use crate::probe::{ProbeOutcome, CLEAR_RGBA};
+use crate::resources::{
+    allocate, create_shader_module, Handles,
+};
+use crate::shader::{FRAGMENT_SPIRV, VERTEX_SPIRV};
+use crate::spirv_consume::{
+    plan_spirv_module, require_create_version, SpirvPlan,
+};
+use crate::spirv_emitter_gate::{
+    gated_emitter_modules, gated_lowered_modules,
+    verify_lowered_pixels,
+};
+use crate::spirv_lit_gate::gated_lit_modules;
+use crate::spirv_module_create::create_all;
+use crate::sys::*;
+
+#[derive(Drop, Clone, Debug)]
+pub struct SpirvModuleReport {
+    pub device_name: String,
+    pub device_type: u32,
+    pub api_version: u32,
+    pub vertex_words: usize,
+    pub fragment_words: usize,
+    pub vertex_bound: u32,
+    pub fragment_bound: u32,
+    /// Mutant unknown-opcode module refused pre-driver.
+    pub mutant_refused: bool,
+    /// Emitter modules created through the gate
+    /// (fullscreen vertex, triangle vertex, solid
+    /// fragment), words/bound in registration order.
+    pub emitter_created: usize,
+    pub emitter_fullscreen_words: usize,
+    pub emitter_fullscreen_bound: u32,
+    pub emitter_vertex_words: usize,
+    pub emitter_vertex_bound: u32,
+    pub emitter_fragment_words: usize,
+    pub emitter_fragment_bound: u32,
+    /// Emitter mutant unknown-opcode refused pre-driver.
+    pub emitter_mutant_refused: bool,
+    /// Lowered lit-minimal pair created through the
+    /// gate and drawn; words/bound vertex then fragment.
+    pub lowered_created: usize,
+    pub lowered_vertex_words: usize,
+    pub lowered_vertex_bound: u32,
+    pub lowered_fragment_words: usize,
+    pub lowered_fragment_bound: u32,
+    /// Lowered mutant unknown-opcode refused pre-driver.
+    pub lowered_mutant_refused: bool,
+    /// Assembled-lit stages created through the gate
+    /// (spirv_lit_gate census lowered stages only;
+    /// blocked stages create nothing).
+    pub lit_created: usize,
+    pub lit_total_words: usize,
+    /// Lit mutant unknown-opcode refused pre-driver.
+    pub lit_mutant_refused: bool,
+    /// Draw readback frame size and verified pixels
+    /// (every pixel = lowered fullscreen colour).
+    pub draw_width: u32,
+    pub draw_height: u32,
+    pub draw_pixels_verified: usize,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub enum SpirvModuleOutcome {
+    Ok(SpirvModuleReport),
+    Blocked(String),
+    Err(String),
+}
+
+fn outcome_of(outcome: ProbeOutcome) -> SpirvModuleOutcome {
+    match outcome {
+        ProbeOutcome::Blocked(r) => {
+            SpirvModuleOutcome::Blocked(r)
+        }
+        ProbeOutcome::Err(r) => SpirvModuleOutcome::Err(r),
+        ProbeOutcome::Ok(_) => SpirvModuleOutcome::Err(
+            String::from(
+                "spirv module: unexpected frame outcome \
+                 from device bring-up",
+            ),
+        ),
+    }
+}
+
+pub fn run_spirv_module_probe(
+    width: u32,
+    height: u32,
+) -> SpirvModuleOutcome {
+    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        return SpirvModuleOutcome::Err(format!(
+            "spirv module draw size {}x{} out of bounds \
+             (1..=8192)",
+            width, height
+        ));
+    }
+    // Gate first, device second: an invalid module is
+    // an error on any machine, ICD or not.
+    let vertex_plan =
+        match plan_spirv_module(VERTEX_SPIRV, "triangle vertex") {
+            Ok(p) => p,
+            Err(e) => return SpirvModuleOutcome::Err(e),
+        };
+    let fragment_plan = match plan_spirv_module(
+        FRAGMENT_SPIRV,
+        "triangle fragment",
+    ) {
+        Ok(p) => p,
+        Err(e) => return SpirvModuleOutcome::Err(e),
+    };
+    if let Err(e) =
+        require_create_version(&vertex_plan, "triangle vertex")
+    {
+        return SpirvModuleOutcome::Err(e);
+    }
+    if let Err(e) = require_create_version(
+        &fragment_plan,
+        "triangle fragment",
+    ) {
+        return SpirvModuleOutcome::Err(e);
+    }
+    // Negative live gate: unknown opcode mutant refused
+    // here, never handed to the driver.
+    let mut mutant: Vec<u32> = Vec::new();
+    let mut i = 0usize;
+    while i < FRAGMENT_SPIRV.len() {
+        mutant.push(FRAGMENT_SPIRV[i]);
+        i += 1;
+    }
+    // First type instruction (OpTypeVoid, opcode 19)
+    // becomes extension opcode 4416.
+    let mut at = 5usize;
+    while at < mutant.len() {
+        let wc = (mutant[at] >> 16) as usize;
+        if wc == 0 || at + wc > mutant.len() {
+            break;
+        }
+        if mutant[at] & 0xffff == 19 {
+            mutant[at] = (mutant[at] & 0xffff_0000) | 4416;
+            break;
+        }
+        at += wc;
+    }
+    let mutant_refused =
+        plan_spirv_module(&mutant[..], "mutant").is_err();
+    if !mutant_refused {
+        return SpirvModuleOutcome::Err(String::from(
+            "spirv module: unknown-opcode mutant was \
+             planned; gate broken, refusing to create",
+        ));
+    }
+    // Emitter modules through the same gate, generated
+    // fresh in this run (gate failure is an error on any
+    // machine, ICD or not, exactly like the hand pair).
+    let emitter = match gated_emitter_modules() {
+        Ok(m) => m,
+        Err(e) => return SpirvModuleOutcome::Err(e),
+    };
+    if emitter.len() != 3 {
+        return SpirvModuleOutcome::Err(format!(
+            "spirv module: {} emitter modules gated, want 3",
+            emitter.len()
+        ));
+    }
+    // Emitter negative live gate: unknown opcode in the
+    // generated fragment refused here, never the driver.
+    let mut emitter_mutant = emitter[2].1.clone();
+    emitter_mutant[5] =
+        (emitter_mutant[5] & 0xffff_0000) | 4416;
+    let emitter_mutant_refused = plan_spirv_module(
+        &emitter_mutant[..],
+        "emitter mutant",
+    )
+    .is_err();
+    if !emitter_mutant_refused {
+        return SpirvModuleOutcome::Err(String::from(
+            "spirv module: emitter unknown-opcode mutant \
+             was planned; gate broken, refusing to create",
+        ));
+    }
+    // Lowered lit-minimal pair through the same gate,
+    // lowered fresh in this run through the contract
+    // door (subset refusal would be an error here, on
+    // any machine, exactly like the hand pair).
+    let lowered = match gated_lowered_modules() {
+        Ok(m) => m,
+        Err(e) => return SpirvModuleOutcome::Err(e),
+    };
+    if lowered.len() != 2 {
+        return SpirvModuleOutcome::Err(format!(
+            "spirv module: {} lowered modules gated, want 2",
+            lowered.len()
+        ));
+    }
+    let mut lowered_mutant = lowered[1].1.clone();
+    lowered_mutant[5] =
+        (lowered_mutant[5] & 0xffff_0000) | 4416;
+    let lowered_mutant_refused = plan_spirv_module(
+        &lowered_mutant[..],
+        "lowered mutant",
+    )
+    .is_err();
+    if !lowered_mutant_refused {
+        return SpirvModuleOutcome::Err(String::from(
+            "spirv module: lowered unknown-opcode mutant \
+             was planned; gate broken, refusing to create",
+        ));
+    }
+
+    // Assembled lit stages through the same gate,
+    // assembled + lowered fresh in this run
+    // (spirv_lit_gate). Blocked stages are census
+    // verdicts there; here only lowered stages create.
+    let lit = match gated_lit_modules() {
+        Ok(m) => m,
+        Err(e) => return SpirvModuleOutcome::Err(e),
+    };
+    if lit.is_empty() {
+        return SpirvModuleOutcome::Err(String::from(
+            "spirv module: no assembled lit stage lowered; \
+             census regression, refusing to report success",
+        ));
+    }
+    let mut lit_mutant = lit[0].1.clone();
+    lit_mutant[5] = (lit_mutant[5] & 0xffff_0000) | 4416;
+    let lit_mutant_refused =
+        plan_spirv_module(&lit_mutant[..], "lit mutant")
+            .is_err();
+    if !lit_mutant_refused {
+        return SpirvModuleOutcome::Err(String::from(
+            "spirv module: lit unknown-opcode mutant was \
+             planned; gate broken, refusing to create",
+        ));
+    }
+    let mut lit_total_words = 0usize;
+    let mut li = 0usize;
+    while li < lit.len() {
+        lit_total_words += lit[li].2.words;
+        li += 1;
+    }
+
+    let dev = unsafe {
+        match bring_up_fog_device(b"humanoc-spirv-module\0") {
+            Ok(d) => d,
+            Err(outcome) => return outcome_of(outcome),
+        }
+    };
+    let report = SpirvModuleReport {
+        device_name: dev.name.clone(),
+        device_type: dev.device_type,
+        api_version: dev.api_version,
+        vertex_words: vertex_plan.words,
+        fragment_words: fragment_plan.words,
+        vertex_bound: vertex_plan.bound,
+        fragment_bound: fragment_plan.bound,
+        mutant_refused,
+        emitter_created: emitter.len(),
+        emitter_fullscreen_words: emitter[0].2.words,
+        emitter_fullscreen_bound: emitter[0].2.bound,
+        emitter_vertex_words: emitter[1].2.words,
+        emitter_vertex_bound: emitter[1].2.bound,
+        emitter_fragment_words: emitter[2].2.words,
+        emitter_fragment_bound: emitter[2].2.bound,
+        emitter_mutant_refused,
+        lowered_created: lowered.len(),
+        lowered_vertex_words: lowered[0].2.words,
+        lowered_vertex_bound: lowered[0].2.bound,
+        lowered_fragment_words: lowered[1].2.words,
+        lowered_fragment_bound: lowered[1].2.bound,
+        lowered_mutant_refused,
+        lit_created: lit.len(),
+        lit_total_words,
+        lit_mutant_refused,
+        draw_width: width,
+        draw_height: height,
+        draw_pixels_verified: 0,
+    };
+    let mut report = report;
+    let created = unsafe {
+        create_all(dev.device, &emitter, &lowered, &lit)
+    };
+    let drawn = match created {
+        Ok(()) => unsafe {
+            draw_lowered(&dev, &lowered, width, height)
+        },
+        Err(outcome) => Err(outcome),
+    };
+    unsafe {
+        teardown_fog_device(&dev);
+    }
+    match drawn {
+        Ok(pixels) => {
+            report.draw_pixels_verified = pixels;
+            SpirvModuleOutcome::Ok(report)
+        }
+        Err(outcome) => outcome_of(outcome),
+    }
+}
+
+unsafe fn draw_lowered(
+    dev: &FogDevice,
+    lowered: &Vec<(&'static str, Vec<u32>, SpirvPlan)>,
+    width: u32,
+    height: u32,
+) -> Result<usize, ProbeOutcome> {
+    let device = dev.device;
+    let mut h = Handles::new();
+    let pixels = draw_lowered_inner(
+        dev, lowered, width, height, &mut h,
+    );
+    h.destroy(device);
+    let pixels = pixels?;
+    match verify_lowered_pixels(&pixels[..], width, height) {
+        Ok(count) => Ok(count),
+        Err(e) => Err(ProbeOutcome::Err(e)),
+    }
+}
+
+unsafe fn draw_lowered_inner(
+    dev: &FogDevice,
+    lowered: &Vec<(&'static str, Vec<u32>, SpirvPlan)>,
+    width: u32,
+    height: u32,
+    h: &mut Handles,
+) -> Result<Vec<u8>, ProbeOutcome> {
+    let device = dev.device;
+    // Colour attachment, also transfer source.
+    let image_info = ImageCreateInfo {
+        s_type: ST_IMAGE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        image_type: VK_IMAGE_TYPE_2D,
+        format: VK_FORMAT_R8G8B8A8_UNORM,
+        extent: Extent3D { width, height, depth: 1 },
+        mip_levels: 1,
+        array_layers: 1,
+        samples: VK_SAMPLE_COUNT_1,
+        tiling: VK_IMAGE_TILING_OPTIMAL,
+        usage: VK_IMAGE_USAGE_COLOR_ATTACHMENT
+            | VK_IMAGE_USAGE_TRANSFER_SRC,
+        sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+        queue_family_index_count: 0,
+        p_queue_family_indices: std::ptr::null(),
+        initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    let r = vkCreateImage(
+        device, &image_info, std::ptr::null(), &mut h.image,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateImage(lowered draw)", r));
+    }
+    let mut req = MemoryRequirements {
+        size: 0,
+        alignment: 0,
+        memory_type_bits: 0,
+    };
+    vkGetImageMemoryRequirements(device, h.image, &mut req);
+    h.image_memory = allocate(
+        device,
+        &dev.type_flags[..],
+        &req,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL,
+        0,
+        "lowered draw image",
+    )?;
+    let r = vkBindImageMemory(device, h.image, h.image_memory, 0);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkBindImageMemory(lowered draw)", r));
+    }
+    let view_info = ImageViewCreateInfo {
+        s_type: ST_IMAGE_VIEW_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        image: h.image,
+        view_type: VK_IMAGE_VIEW_TYPE_2D,
+        format: VK_FORMAT_R8G8B8A8_UNORM,
+        components: ComponentMapping {
+            r: VK_COMPONENT_SWIZZLE_IDENTITY,
+            g: VK_COMPONENT_SWIZZLE_IDENTITY,
+            b: VK_COMPONENT_SWIZZLE_IDENTITY,
+            a: VK_COMPONENT_SWIZZLE_IDENTITY,
+        },
+        subresource_range: ImageSubresourceRange {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+    };
+    let r = vkCreateImageView(
+        device, &view_info, std::ptr::null(), &mut h.view,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateImageView(lowered draw)", r));
+    }
+    // Host-visible readback buffer.
+    let buffer_info = BufferCreateInfo {
+        s_type: ST_BUFFER_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        size: (width as u64) * (height as u64) * 4,
+        usage: VK_BUFFER_USAGE_TRANSFER_DST,
+        sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+        queue_family_index_count: 0,
+        p_queue_family_indices: std::ptr::null(),
+    };
+    let r = vkCreateBuffer(
+        device, &buffer_info, std::ptr::null(), &mut h.buffer,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateBuffer(lowered draw)", r));
+    }
+    vkGetBufferMemoryRequirements(device, h.buffer, &mut req);
+    h.buffer_memory = allocate(
+        device,
+        &dev.type_flags[..],
+        &req,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE
+            | VK_MEMORY_PROPERTY_HOST_COHERENT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE,
+        "lowered draw readback buffer",
+    )?;
+    let r =
+        vkBindBufferMemory(device, h.buffer, h.buffer_memory, 0);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkBindBufferMemory(lowered draw)", r));
+    }
+    // Render pass: clear on load, store, explicit
+    // barrier to TRANSFER_SRC afterwards.
+    let attachment = AttachmentDescription {
+        flags: 0,
+        format: VK_FORMAT_R8G8B8A8_UNORM,
+        samples: VK_SAMPLE_COUNT_1,
+        load_op: VK_ATTACHMENT_LOAD_OP_CLEAR,
+        store_op: VK_ATTACHMENT_STORE_OP_STORE,
+        stencil_load_op: VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+        stencil_store_op: VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+        final_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    };
+    let color_ref = AttachmentReference {
+        attachment: 0,
+        layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    };
+    let subpass = SubpassDescription {
+        flags: 0,
+        pipeline_bind_point: VK_PIPELINE_BIND_POINT_GRAPHICS,
+        input_attachment_count: 0,
+        p_input_attachments: std::ptr::null(),
+        color_attachment_count: 1,
+        p_color_attachments: &color_ref,
+        p_resolve_attachments: std::ptr::null(),
+        p_depth_stencil_attachment: std::ptr::null(),
+        preserve_attachment_count: 0,
+        p_preserve_attachments: std::ptr::null(),
+    };
+    let dependency = SubpassDependency {
+        src_subpass: VK_SUBPASS_EXTERNAL,
+        dst_subpass: 0,
+        src_stage_mask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
+        dst_stage_mask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
+        src_access_mask: 0,
+        dst_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE,
+        dependency_flags: 0,
+    };
+    let pass_info = RenderPassCreateInfo {
+        s_type: ST_RENDER_PASS_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        attachment_count: 1,
+        p_attachments: &attachment,
+        subpass_count: 1,
+        p_subpasses: &subpass,
+        dependency_count: 1,
+        p_dependencies: &dependency,
+    };
+    let r = vkCreateRenderPass(
+        device, &pass_info, std::ptr::null(), &mut h.render_pass,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateRenderPass(lowered draw)", r));
+    }
+    let fb_info = FramebufferCreateInfo {
+        s_type: ST_FRAMEBUFFER_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        render_pass: h.render_pass,
+        attachment_count: 1,
+        p_attachments: &h.view,
+        width,
+        height,
+        layers: 1,
+    };
+    let r = vkCreateFramebuffer(
+        device, &fb_info, std::ptr::null(), &mut h.framebuffer,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateFramebuffer(lowered draw)", r));
+    }
+    h.vertex_module = create_shader_module(
+        device,
+        &lowered[0].1[..],
+        "vkCreateShaderModule(lowered draw vertex)",
+    )?;
+    h.fragment_module = create_shader_module(
+        device,
+        &lowered[1].1[..],
+        "vkCreateShaderModule(lowered draw fragment)",
+    )?;
+    let layout_info = PipelineLayoutCreateInfo {
+        s_type: ST_PIPELINE_LAYOUT_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        set_layout_count: 0,
+        p_set_layouts: std::ptr::null(),
+        push_constant_range_count: 0,
+        p_push_constant_ranges: std::ptr::null(),
+    };
+    let r = vkCreatePipelineLayout(
+        device, &layout_info, std::ptr::null(), &mut h.layout,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at(
+            "vkCreatePipelineLayout(lowered draw)",
+            r,
+        ));
+    }
+    let entry_name = b"main\0";
+    let stages = [
+        PipelineShaderStageCreateInfo {
+            s_type: ST_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            stage: VK_SHADER_STAGE_VERTEX,
+            module: h.vertex_module,
+            p_name: entry_name.as_ptr(),
+            p_specialization_info: std::ptr::null(),
+        },
+        PipelineShaderStageCreateInfo {
+            s_type: ST_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            stage: VK_SHADER_STAGE_FRAGMENT,
+            module: h.fragment_module,
+            p_name: entry_name.as_ptr(),
+            p_specialization_info: std::ptr::null(),
+        },
+    ];
+    let vertex_input = PipelineVertexInputStateCreateInfo {
+        s_type: ST_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        vertex_binding_description_count: 0,
+        p_vertex_binding_descriptions: std::ptr::null(),
+        vertex_attribute_description_count: 0,
+        p_vertex_attribute_descriptions: std::ptr::null(),
+    };
+    let input_assembly = PipelineInputAssemblyStateCreateInfo {
+        s_type: ST_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        topology: VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+        primitive_restart_enable: 0,
+    };
+    let viewport = Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: width as f32,
+        height: height as f32,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    };
+    let scissor = Rect2D {
+        offset: Offset2D { x: 0, y: 0 },
+        extent: Extent2D { width, height },
+    };
+    let viewport_state = PipelineViewportStateCreateInfo {
+        s_type: ST_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        viewport_count: 1,
+        p_viewports: &viewport,
+        scissor_count: 1,
+        p_scissors: &scissor,
+    };
+    let rasterization = PipelineRasterizationStateCreateInfo {
+        s_type: ST_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        depth_clamp_enable: 0,
+        rasterizer_discard_enable: 0,
+        polygon_mode: VK_POLYGON_MODE_FILL,
+        cull_mode: VK_CULL_MODE_NONE,
+        front_face: VK_FRONT_FACE_COUNTER_CLOCKWISE,
+        depth_bias_enable: 0,
+        depth_bias_constant_factor: 0.0,
+        depth_bias_clamp: 0.0,
+        depth_bias_slope_factor: 0.0,
+        line_width: 1.0,
+    };
+    let multisample = PipelineMultisampleStateCreateInfo {
+        s_type: ST_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        rasterization_samples: VK_SAMPLE_COUNT_1,
+        sample_shading_enable: 0,
+        min_sample_shading: 0.0,
+        p_sample_mask: std::ptr::null(),
+        alpha_to_coverage_enable: 0,
+        alpha_to_one_enable: 0,
+    };
+    let stencil_off = StencilOpState {
+        fail_op: 0,
+        pass_op: 0,
+        depth_fail_op: 0,
+        compare_op: 0,
+        compare_mask: 0,
+        write_mask: 0,
+        reference: 0,
+    };
+    let depth_stencil = PipelineDepthStencilStateCreateInfo {
+        s_type: ST_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        depth_test_enable: 0,
+        depth_write_enable: 0,
+        depth_compare_op: 0,
+        depth_bounds_test_enable: 0,
+        stencil_test_enable: 0,
+        front: stencil_off,
+        back: stencil_off,
+        min_depth_bounds: 0.0,
+        max_depth_bounds: 1.0,
+    };
+    let blend_attachment = PipelineColorBlendAttachmentState {
+        blend_enable: 0,
+        src_color_blend_factor: 0,
+        dst_color_blend_factor: 0,
+        color_blend_op: 0,
+        src_alpha_blend_factor: 0,
+        dst_alpha_blend_factor: 0,
+        alpha_blend_op: 0,
+        color_write_mask: VK_COLOR_COMPONENT_ALL,
+    };
+    let color_blend = PipelineColorBlendStateCreateInfo {
+        s_type: ST_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        logic_op_enable: 0,
+        logic_op: 0,
+        attachment_count: 1,
+        p_attachments: &blend_attachment,
+        blend_constants: [0.0; 4],
+    };
+    let pipeline_info = GraphicsPipelineCreateInfo {
+        s_type: ST_GRAPHICS_PIPELINE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        stage_count: 2,
+        p_stages: stages.as_ptr(),
+        p_vertex_input_state: &vertex_input,
+        p_input_assembly_state: &input_assembly,
+        p_tessellation_state: std::ptr::null(),
+        p_viewport_state: &viewport_state,
+        p_rasterization_state: &rasterization,
+        p_multisample_state: &multisample,
+        p_depth_stencil_state: &depth_stencil,
+        p_color_blend_state: &color_blend,
+        p_dynamic_state: std::ptr::null(),
+        layout: h.layout,
+        render_pass: h.render_pass,
+        subpass: 0,
+        base_pipeline_handle: 0,
+        base_pipeline_index: -1,
+    };
+    let r = vkCreateGraphicsPipelines(
+        device,
+        0,
+        1,
+        &pipeline_info,
+        std::ptr::null(),
+        &mut h.pipeline,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at(
+            "vkCreateGraphicsPipelines(lowered draw)",
+            r,
+        ));
+    }
+    submit_lowered(dev, h, width, height)
+}
+
+unsafe fn submit_lowered(
+    dev: &FogDevice,
+    h: &mut Handles,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, ProbeOutcome> {
+    let device = dev.device;
+    let pool_info = CommandPoolCreateInfo {
+        s_type: ST_COMMAND_POOL_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        queue_family_index: dev.family,
+    };
+    let r = vkCreateCommandPool(
+        device, &pool_info, std::ptr::null(), &mut h.pool,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateCommandPool(lowered draw)", r));
+    }
+    let alloc_info = CommandBufferAllocateInfo {
+        s_type: ST_COMMAND_BUFFER_ALLOCATE_INFO,
+        p_next: std::ptr::null(),
+        command_pool: h.pool,
+        level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        command_buffer_count: 1,
+    };
+    let mut cmd: VkHandle = 0;
+    let r = vkAllocateCommandBuffers(device, &alloc_info, &mut cmd);
+    if r != VK_SUCCESS {
+        return Err(err_at(
+            "vkAllocateCommandBuffers(lowered draw)",
+            r,
+        ));
+    }
+    let begin_info = CommandBufferBeginInfo {
+        s_type: ST_COMMAND_BUFFER_BEGIN_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        p_inheritance_info: std::ptr::null(),
+    };
+    let r = vkBeginCommandBuffer(cmd, &begin_info);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkBeginCommandBuffer(lowered draw)", r));
+    }
+    let pass_begin = RenderPassBeginInfo {
+        s_type: ST_RENDER_PASS_BEGIN_INFO,
+        p_next: std::ptr::null(),
+        render_pass: h.render_pass,
+        framebuffer: h.framebuffer,
+        render_area: Rect2D {
+            offset: Offset2D { x: 0, y: 0 },
+            extent: Extent2D { width, height },
+        },
+        clear_value_count: 1,
+        p_clear_values: CLEAR_RGBA.as_ptr(),
+    };
+    vkCmdBeginRenderPass(
+        cmd, &pass_begin, VK_SUBPASS_CONTENTS_INLINE,
+    );
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, h.pipeline);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkCmdEndRenderPass(cmd);
+    let barrier = ImageMemoryBarrier {
+        s_type: ST_IMAGE_MEMORY_BARRIER,
+        p_next: std::ptr::null(),
+        src_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE,
+        dst_access_mask: VK_ACCESS_TRANSFER_READ,
+        old_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        new_layout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        image: h.image,
+        subresource_range: ImageSubresourceRange {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+    };
+    vkCmdPipelineBarrier(
+        cmd,
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
+        VK_PIPELINE_STAGE_TRANSFER,
+        0,
+        0,
+        std::ptr::null(),
+        0,
+        std::ptr::null(),
+        1,
+        &barrier,
+    );
+    let region = BufferImageCopy {
+        buffer_offset: 0,
+        buffer_row_length: 0,
+        buffer_image_height: 0,
+        image_subresource: ImageSubresourceLayers {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+        image_offset: Offset3D { x: 0, y: 0, z: 0 },
+        image_extent: Extent3D { width, height, depth: 1 },
+    };
+    vkCmdCopyImageToBuffer(
+        cmd,
+        h.image,
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        h.buffer,
+        1,
+        &region,
+    );
+    let r = vkEndCommandBuffer(cmd);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkEndCommandBuffer(lowered draw)", r));
+    }
+    let fence_info = FenceCreateInfo {
+        s_type: ST_FENCE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+    };
+    let mut fence: VkHandle = 0;
+    let r = vkCreateFence(
+        device, &fence_info, std::ptr::null(), &mut fence,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateFence(lowered draw)", r));
+    }
+    let submit = SubmitInfo {
+        s_type: ST_SUBMIT_INFO,
+        p_next: std::ptr::null(),
+        wait_semaphore_count: 0,
+        p_wait_semaphores: std::ptr::null(),
+        p_wait_dst_stage_mask: std::ptr::null(),
+        command_buffer_count: 1,
+        p_command_buffers: &cmd,
+        signal_semaphore_count: 0,
+        p_signal_semaphores: std::ptr::null(),
+    };
+    let r = vkQueueSubmit(dev.queue, 1, &submit, fence);
+    if r != VK_SUCCESS {
+        vkDestroyFence(device, fence, std::ptr::null());
+        return Err(err_at("vkQueueSubmit(lowered draw)", r));
+    }
+    // 10 s fence timeout, same contract as pipeline.rt:
+    // a hang fails loudly, never blocks.
+    let r = vkWaitForFences(device, 1, &fence, 1, 10_000_000_000);
+    vkDestroyFence(device, fence, std::ptr::null());
+    if r != VK_SUCCESS {
+        return Err(err_at("vkWaitForFences(lowered draw)", r));
+    }
+    let byte_len = (width as usize) * (height as usize) * 4;
+    let mut mapped: *mut u8 = std::ptr::null_mut();
+    let r = vkMapMemory(
+        device, h.buffer_memory, 0, VK_WHOLE_SIZE, 0, &mut mapped,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkMapMemory(lowered draw)", r));
+    }
+    let mut pixels: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < byte_len {
+        pixels.push(*mapped.add(i));
+        i += 1;
+    }
+    vkUnmapMemory(device, h.buffer_memory);
+    Ok(pixels)
+}

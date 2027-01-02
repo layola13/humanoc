@@ -1,0 +1,837 @@
+// Animation systems layer: bevy_animation's plugin/system shape
+// (AnimationPlugin, animate_targets, AnimationTransitions system;
+// MIT OR Apache-2.0) made runnable in this crate.
+//
+// What runs here, for real: an ECS-shaped store (component columns
+// keyed by entity id, the u64 convention AnimatedBy already uses),
+// clip assets (bevy Assets<AnimationClip> shape), and three plain
+// system functions with explicit system params, declared once in
+// the animation_systems! X-macro manifest (name / schedule / set /
+// reads / writes, no reflection) and executed in manifest order by
+// run_animation_frame. Schedule and set names are hb_app's
+// (ScheduleLabel::FixedUpdate/PostUpdate, SystemSet::Dynamics) so
+// assembly registers these descriptors unchanged; dt arrives from
+// hb_app's sole authoritative clock (FixedStepBatch), never from a
+// second accumulator here (clock ruling, fixed.rt).
+//
+// Adaptation, registered not hidden: bevy runs animate_targets in
+// PostUpdate off the virtual clock; here advancing players is a
+// FixedUpdate/Dynamics system (deterministic fixed step, PLAN 5)
+// and sampling targets stays PostUpdate. The ECS assembly seam
+// lives in assembly.rt: AnimationPlayer / AnimationTargetId /
+// AnimatedBy / ChannelValues are real hb_ecs components on real
+// World entities (manifest + typed columns, hb_render precedent),
+// registered with hb_app HumanApp; this store remains the
+// host-free value column the same systems run on in selftests.
+// hb_anim needs hb_ecs + hb_app in tools/build.ml for assembly.rt
+// to link (coordinator-owned file, one dep line).
+//
+// Bone/transform curves are bob's (clips()/skeleton/bind via
+// bob_rig); these systems drive the scalar channels (morph /
+// expression / viseme / gaze) and lower the player's active clips
+// to a bob rig plan (bob_plan_for_player).
+
+use crate::bob_rig::{
+    bob_rig_plan, is_builtin_clip, BindSpec, BobRigPlan, ClipSpec, SkeletonSpec,
+};
+use crate::curve::CurveError;
+use crate::layers::ChannelValues;
+use crate::player::{
+    AnimatedBy, AnimationClip, AnimationPlayer, AnimationTargetId,
+    AnimationTransitions, RepeatAnimation,
+};
+
+/// Surfaces bevy_animation has that this crate does not fake.
+/// Each entry names the missing execution surface, not a TODO
+/// shrug: assembly/bob/upstream must land it before it can run.
+pub const ANIMATION_BLOCKED: &[&str] = &[
+    "explicit_skin_weights (bob bind() computes automatic weights or takes a bone list; no per-vertex weight import surface, weights are never faked)",
+    "app_system_body_columns (hb_app SystemFn reaches only HumanApp; typed AnimColumns are caller-owned, so the registered system bodies note the host contract and the host calls run_ecs_animation_frame in the schedule slot)",
+    "animation_graph_blend_tree (bevy AnimationGraph/BlendGraph asset + node weights; layers.rt + transitions are the blend surface here)",
+    "keyframed_animation_events (bevy clip event tracks fire AnimationEvent at key times; only completion/finished edges are emitted here)",
+    "transform_bone_curves (bevy TransformCurve/rotation/translation tracks; bones are bob clips()/cycle, scalar channels only here)",
+    "morph_weights_asset (bevy morph target weight curves as asset; scalar Track channels carry the weights, no morph asset type)",
+    "gltf_animation_import (bob load() imports no animation; re-author as bob clips via bob_rig or scalar AnimationClip tracks)",
+    "scalar_channel_to_bob (sampled breath/expression/viseme channels have no bob clips() surface; caller .pipe pose expression consumes them)",
+    "parallel_executor (deterministic serial manifest order only, PLAN iron rule)",
+];
+
+/// One row of the systems manifest: everything hb_app assembly
+/// needs to register the system (SystemDescriptor shape) without
+/// reflection. Schedule/set are hb_app label names verbatim.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AnimSystemDescriptor {
+    pub name: &'static str,
+    pub schedule: &'static str,
+    pub set: &'static str,
+    pub reads: &'static [&'static str],
+    pub writes: &'static [&'static str],
+}
+
+// The X-macro manifest is the single source of truth: descriptor
+// table + name table expand from this one list (iron rule: no
+// reflection, registration only through清单 macros).
+macro_rules! animation_systems {
+    ($(($name:literal, $schedule:literal, $set:literal,
+        [$($read:literal),* $(,)?], [$($write:literal),* $(,)?])),* $(,)?) => {
+        pub const ANIMATION_SYSTEMS: &[AnimSystemDescriptor] = &[
+            $(AnimSystemDescriptor {
+                name: $name,
+                schedule: $schedule,
+                set: $set,
+                reads: &[$($read),*],
+                writes: &[$($write),*],
+            }),*
+        ];
+        pub const ANIMATION_SYSTEM_NAMES: &[&str] = &[$($name),*];
+    };
+}
+
+animation_systems!(
+    ("advance_transitions", "FixedUpdate", "DynamicsSet",
+     ["AnimationPlayer", "AnimationTransitions"], ["AnimationPlayer"]),
+    ("advance_players", "FixedUpdate", "DynamicsSet",
+     ["AnimationClip"], ["AnimationPlayer", "AnimationEvent"]),
+    ("animate_targets", "PostUpdate", "DynamicsSet",
+     ["AnimationPlayer", "AnimationClip", "AnimatedBy", "AnimationTargetId"],
+     ["ChannelValues"]),
+);
+
+/// bevy AnimationEvent, completion form only (keyframed event
+/// tracks are blocked, see ANIMATION_BLOCKED). Drained by caller.
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct AnimationEvent {
+    pub entity: u64,
+    pub clip: String,
+    /// true = final repetition finished (just_finished edge);
+    /// false = a repetition completed and playback continues.
+    pub finished: bool,
+}
+
+/// One animated target row: bevy (AnimationTargetId, AnimatedBy)
+/// component pair plus the sampled scalar output column.
+#[derive(Drop, Clone, Debug)]
+pub struct AnimTarget {
+    pub entity: u64,
+    pub target_id: AnimationTargetId,
+    pub animated_by: AnimatedBy,
+    pub values: ChannelValues,
+}
+
+/// In-flight crossfade for one player entity (bevy
+/// AnimationTransitions state): incoming weight rises, every
+/// outgoing start weight declines by the same fraction.
+#[derive(Drop, Clone, Debug)]
+struct TransitionState {
+    entity: u64,
+    incoming: String,
+    outgoing: Vec<(String, f32)>,
+    elapsed: f32,
+    transitions: AnimationTransitions,
+}
+
+/// The animation value columns + clip assets the systems run on.
+/// Entity is a pure u64 id (hb_ecs Entity index convention); this
+/// store owns no structure beyond animation components.
+#[derive(Drop, Clone, Debug)]
+pub struct AnimationStore {
+    clips: Vec<AnimationClip>,
+    players: Vec<(u64, AnimationPlayer)>,
+    targets: Vec<AnimTarget>,
+    transitions: Vec<TransitionState>,
+    events: Vec<AnimationEvent>,
+    tick: u64,
+}
+
+fn str_of(s: &str) -> String {
+    let mut out = String::new();
+    out.push_str(s);
+    out
+}
+
+impl AnimationStore {
+    pub fn new() -> AnimationStore {
+        AnimationStore {
+            clips: Vec::new(),
+            players: Vec::new(),
+            targets: Vec::new(),
+            transitions: Vec::new(),
+            events: Vec::new(),
+            tick: 0,
+        }
+    }
+
+    pub fn tick(&self) -> u64 {
+        self.tick
+    }
+
+    /// Assets<AnimationClip>::add, name-keyed: duplicate asset
+    /// names fail loudly instead of shadowing.
+    pub fn add_clip(&mut self, clip: AnimationClip) -> Result<(), CurveError> {
+        clip.validate()?;
+        if self.clip(clip.name.as_str()).is_some() {
+            return Err(CurveError::DuplicateChannel);
+        }
+        self.clips.push(clip);
+        Ok(())
+    }
+
+    pub fn clip(&self, name: &str) -> Option<&AnimationClip> {
+        let mut i = 0;
+        while i < self.clips.len() {
+            if self.clips[i].name == name {
+                return Some(&self.clips[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn player_index(&self, entity: u64) -> Option<usize> {
+        let mut i = 0;
+        while i < self.players.len() {
+            if self.players[i].0 == entity {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Spawn the AnimationPlayer component on an entity. One
+    /// player per entity (bevy component semantics): a second
+    /// insert is loud, not a silent replace.
+    pub fn spawn_player(&mut self, entity: u64) -> Result<(), CurveError> {
+        if self.player_index(entity).is_some() {
+            return Err(CurveError::DuplicateChannel);
+        }
+        self.players.push((entity, AnimationPlayer::new()));
+        Ok(())
+    }
+
+    pub fn player(&self, entity: u64) -> Option<&AnimationPlayer> {
+        match self.player_index(entity) {
+            Some(i) => Some(&self.players[i].1),
+            None => None,
+        }
+    }
+
+    pub fn player_mut(&mut self, entity: u64) -> Option<&mut AnimationPlayer> {
+        match self.player_index(entity) {
+            Some(i) => Some(&mut self.players[i].1),
+            None => None,
+        }
+    }
+
+    /// Insert (AnimationTargetId, AnimatedBy) on an entity. The
+    /// driving player must exist and the target entity must not
+    /// already carry a target row: dangling AnimatedBy is loud
+    /// here, not a silent no-op in animate_targets.
+    pub fn add_target(
+        &mut self,
+        entity: u64,
+        target_name: &str,
+        player_entity: u64,
+    ) -> Result<(), CurveError> {
+        if self.player_index(player_entity).is_none() {
+            return Err(CurveError::EmptyTrack);
+        }
+        let mut i = 0;
+        while i < self.targets.len() {
+            if self.targets[i].entity == entity {
+                return Err(CurveError::DuplicateChannel);
+            }
+            i += 1;
+        }
+        self.targets.push(AnimTarget {
+            entity,
+            target_id: AnimationTargetId::from_name(target_name)?,
+            animated_by: AnimatedBy(player_entity),
+            values: ChannelValues::new(),
+        });
+        Ok(())
+    }
+
+    pub fn target(&self, entity: u64) -> Option<&AnimTarget> {
+        let mut i = 0;
+        while i < self.targets.len() {
+            if self.targets[i].entity == entity {
+                return Some(&self.targets[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Despawn cleanup: player row, target row, targets driven by
+    /// this entity, and its transition all go together, so no
+    /// column keeps a dangling entity reference.
+    pub fn remove_entity(&mut self, entity: u64) -> bool {
+        let mut removed = false;
+        if let Some(i) = self.player_index(entity) {
+            self.players.remove(i);
+            removed = true;
+        }
+        let mut i = 0;
+        while i < self.targets.len() {
+            if self.targets[i].entity == entity
+                || self.targets[i].animated_by.0 == entity
+            {
+                self.targets.remove(i);
+                removed = true;
+            } else {
+                i += 1;
+            }
+        }
+        let mut i = 0;
+        while i < self.transitions.len() {
+            if self.transitions[i].entity == entity {
+                self.transitions.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        removed
+    }
+
+    /// bevy player.play(handle): resolve the clip asset by name,
+    /// unknown asset or missing player fails loudly.
+    pub fn play(&mut self, entity: u64, clip: &str) -> Result<(), CurveError> {
+        let asset = match self.clip(clip) {
+            Some(c) => c.clone(),
+            None => return Err(CurveError::EmptyTrack),
+        };
+        match self.player_mut(entity) {
+            Some(p) => {
+                p.play(&asset)?;
+                Ok(())
+            }
+            None => Err(CurveError::EmptyTrack),
+        }
+    }
+
+    pub fn start(&mut self, entity: u64, clip: &str) -> Result<(), CurveError> {
+        let asset = match self.clip(clip) {
+            Some(c) => c.clone(),
+            None => return Err(CurveError::EmptyTrack),
+        };
+        match self.player_mut(entity) {
+            Some(p) => {
+                p.start(&asset)?;
+                Ok(())
+            }
+            None => Err(CurveError::EmptyTrack),
+        }
+    }
+
+    /// bevy AnimationTransitions::play: crossfade the player to a
+    /// new clip over `duration` seconds. Outgoing clips keep
+    /// playing at declining weight; advance_transitions stops
+    /// them at weight 0. Zero duration is an instant switch.
+    pub fn play_with_transition(
+        &mut self,
+        entity: u64,
+        clip: &str,
+        duration: f32,
+    ) -> Result<(), CurveError> {
+        let transitions = AnimationTransitions::new(duration)?;
+        self.play(entity, clip)?;
+        // Snapshot outgoing (every other active clip + its weight).
+        let mut outgoing: Vec<(String, f32)> = Vec::new();
+        if let Some(p) = self.player(entity) {
+            let active = p.active_animations();
+            let mut i = 0;
+            while i < active.len() {
+                if active[i].clip != clip {
+                    outgoing.push((active[i].clip.clone(), active[i].weight()));
+                }
+                i += 1;
+            }
+        }
+        if duration == 0.0 || outgoing.is_empty() {
+            if let Some(p) = self.player_mut(entity) {
+                let mut i = 0;
+                while i < outgoing.len() {
+                    p.stop(outgoing[i].0.as_str());
+                    i += 1;
+                }
+                if let Some(a) = p.get_mut(clip) {
+                    a.set_weight(1.0)?;
+                }
+            }
+            return Ok(());
+        }
+        // Incoming starts at weight 0 and rises (bevy shape).
+        if let Some(p) = self.player_mut(entity) {
+            if let Some(a) = p.get_mut(clip) {
+                a.set_weight(0.0)?;
+            }
+        }
+        // A new transition replaces any in-flight one on the entity.
+        let mut i = 0;
+        while i < self.transitions.len() {
+            if self.transitions[i].entity == entity {
+                self.transitions.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        self.transitions.push(TransitionState {
+            entity,
+            incoming: str_of(clip),
+            outgoing,
+            elapsed: 0.0,
+            transitions,
+        });
+        Ok(())
+    }
+
+    pub fn drain_events(&mut self) -> Vec<AnimationEvent> {
+        let mut out: Vec<AnimationEvent> = Vec::new();
+        while !self.events.is_empty() {
+            out.push(self.events.remove(0));
+        }
+        out
+    }
+}
+
+/// System: advance crossfades (FixedUpdate/DynamicsSet). Weights
+/// follow AnimationTransitions::weights; outgoing clips reaching
+/// weight 0 are stopped, the incoming clip lands at weight 1.
+pub fn advance_transitions_system(
+    store: &mut AnimationStore,
+    dt: f32,
+) -> Result<usize, CurveError> {
+    if !dt.is_finite() || dt < 0.0 {
+        return Err(CurveError::NonFinite);
+    }
+    let mut finished = 0usize;
+    let mut i = 0;
+    while i < store.transitions.len() {
+        store.transitions[i].elapsed += dt;
+        let elapsed = store.transitions[i].elapsed;
+        let (out_scale, in_weight) =
+            store.transitions[i].transitions.weights(elapsed)?;
+        let done = store.transitions[i].transitions.is_done(elapsed);
+        let entity = store.transitions[i].entity;
+        let incoming = store.transitions[i].incoming.clone();
+        let outgoing = store.transitions[i].outgoing.clone();
+        if let Some(p) = store.player_mut(entity) {
+            let mut k = 0;
+            while k < outgoing.len() {
+                if done {
+                    p.stop(outgoing[k].0.as_str());
+                } else if let Some(a) = p.get_mut(outgoing[k].0.as_str()) {
+                    a.set_weight((outgoing[k].1 * out_scale).max(0.0).min(1.0))?;
+                }
+                k += 1;
+            }
+            if let Some(a) = p.get_mut(incoming.as_str()) {
+                a.set_weight(if done { 1.0 } else { in_weight })?;
+            }
+        }
+        if done {
+            store.transitions.remove(i);
+            finished += 1;
+        } else {
+            i += 1;
+        }
+    }
+    Ok(finished)
+}
+
+/// System: advance every player's active animations by the fixed
+/// step dt (FixedUpdate/DynamicsSet). Completion/finished edges
+/// are queued as AnimationEvents. One bad dt moves nothing.
+pub fn advance_players_system(
+    store: &mut AnimationStore,
+    dt: f32,
+) -> Result<usize, CurveError> {
+    if !dt.is_finite() || dt < 0.0 {
+        return Err(CurveError::NonFinite);
+    }
+    let mut completions = 0usize;
+    let mut pi = 0;
+    while pi < store.players.len() {
+        let entity = store.players[pi].0;
+        // Snapshot active clip names: advance mutates in place.
+        let mut names: Vec<String> = Vec::new();
+        {
+            let active = store.players[pi].1.active_animations();
+            let mut i = 0;
+            while i < active.len() {
+                names.push(active[i].clip.clone());
+                i += 1;
+            }
+        }
+        let mut ni = 0;
+        while ni < names.len() {
+            let completed = match store.players[pi].1.get_mut(names[ni].as_str()) {
+                Some(a) => a.advance(dt)?,
+                None => false,
+            };
+            if completed {
+                completions += 1;
+                let finished = match store.players[pi].1.get(names[ni].as_str()) {
+                    Some(a) => a.just_finished(),
+                    None => false,
+                };
+                store.events.push(AnimationEvent {
+                    entity,
+                    clip: names[ni].clone(),
+                    finished,
+                });
+            }
+            ni += 1;
+        }
+        pi += 1;
+    }
+    Ok(completions)
+}
+
+/// System: sample every target from its player's active clips
+/// (PostUpdate/DynamicsSet, bevy animate_targets shape). Channels
+/// blend by active weight, normalized by total weight; a target
+/// whose player has no weighted active clip gets empty values
+/// (deterministic, never stale). An active clip missing from the
+/// asset store is loud, not skipped.
+pub fn animate_targets_system(store: &mut AnimationStore) -> Result<usize, CurveError> {
+    let mut updated = 0usize;
+    let mut ti = 0;
+    while ti < store.targets.len() {
+        let player_entity = store.targets[ti].animated_by.0;
+        // Collect (clip, seek_time, weight) first: sampling needs
+        // the asset store while writing the target column.
+        let mut actives: Vec<(String, f32, f32)> = Vec::new();
+        match store.player(player_entity) {
+            Some(p) => {
+                let active = p.active_animations();
+                let mut i = 0;
+                while i < active.len() {
+                    actives.push((
+                        active[i].clip.clone(),
+                        active[i].seek_time(),
+                        active[i].weight(),
+                    ));
+                    i += 1;
+                }
+            }
+            None => return Err(CurveError::EmptyTrack),
+        }
+        let mut sums: Vec<(String, f32, f32)> = Vec::new(); // channel, w*v, w
+        let mut ai = 0;
+        while ai < actives.len() {
+            let (name, seek, weight) = &actives[ai];
+            if *weight > 0.0 {
+                let asset = match store.clip(name.as_str()) {
+                    Some(c) => c.clone(),
+                    None => return Err(CurveError::EmptyTrack),
+                };
+                let sampled = asset.sample_all(*seek)?;
+                let mut ei = 0;
+                while ei < sampled.entries.len() {
+                    let (channel, value) = &sampled.entries[ei];
+                    let mut found = false;
+                    let mut si = 0;
+                    while si < sums.len() {
+                        if sums[si].0 == *channel {
+                            sums[si].1 += weight * value;
+                            sums[si].2 += weight;
+                            found = true;
+                        }
+                        si += 1;
+                    }
+                    if !found {
+                        sums.push((channel.clone(), weight * value, *weight));
+                    }
+                    ei += 1;
+                }
+            }
+            ai += 1;
+        }
+        let mut values = ChannelValues::new();
+        let mut si = 0;
+        while si < sums.len() {
+            if sums[si].2 > 0.0 {
+                values
+                    .entries
+                    .push((sums[si].0.clone(), sums[si].1 / sums[si].2));
+            }
+            si += 1;
+        }
+        store.targets[ti].values = values;
+        updated += 1;
+        ti += 1;
+    }
+    Ok(updated)
+}
+
+/// One scheduled frame: manifest order, serial and deterministic.
+/// FixedUpdate systems consume the host fixed-step dt, then
+/// PostUpdate sampling reads the advanced players. Returns the
+/// number of targets sampled.
+pub fn run_animation_frame(
+    store: &mut AnimationStore,
+    dt: f32,
+) -> Result<usize, CurveError> {
+    if !dt.is_finite() || dt < 0.0 {
+        return Err(CurveError::NonFinite);
+    }
+    advance_transitions_system(store, dt)?;
+    advance_players_system(store, dt)?;
+    let updated = animate_targets_system(store)?;
+    store.tick += 1;
+    Ok(updated)
+}
+
+/// Lower a player's active clips to a bob rig plan: bob builtin
+/// cycles by name, other clips as own clips with the asset
+/// duration (once unless RepeatAnimation::Forever). Scalar
+/// channel content stays in the systems above; bob_rig registers
+/// the own-clip pose expression as blocked. Unknown player or
+/// missing clip asset is loud.
+pub fn bob_plan_for_player(
+    store: &AnimationStore,
+    entity: u64,
+    skel: &SkeletonSpec,
+    binds: &[BindSpec],
+) -> Result<BobRigPlan, CurveError> {
+    let player = match store.player(entity) {
+        Some(p) => p,
+        None => return Err(CurveError::EmptyTrack),
+    };
+    let mut clips: Vec<ClipSpec> = Vec::new();
+    let active = player.active_animations();
+    let mut i = 0;
+    while i < active.len() {
+        let name = active[i].clip.as_str();
+        if is_builtin_clip(skel.kind, name) {
+            clips.push(ClipSpec::builtin(name));
+        } else {
+            let asset = match store.clip(name) {
+                Some(c) => c,
+                None => return Err(CurveError::EmptyTrack),
+            };
+            let once = active[i].repeat_mode() != RepeatAnimation::Forever;
+            clips.push(ClipSpec::own(name, asset.duration as f64, once));
+        }
+        i += 1;
+    }
+    bob_rig_plan(skel, &clips, binds)
+}
+
+pub fn selftest() -> Result<usize, &'static str> {
+    use crate::bob_rig::SkeletonKind;
+    use crate::curve::{key, Interp, Track};
+    let mut passed = 0usize;
+    let eps = 1e-5;
+
+    // Manifest pinned: order, schedules, sets (hb_app names).
+    if ANIMATION_SYSTEM_NAMES.len() != 3
+        || ANIMATION_SYSTEMS[0].name != "advance_transitions"
+        || ANIMATION_SYSTEMS[1].schedule != "FixedUpdate"
+        || ANIMATION_SYSTEMS[2].name != "animate_targets"
+        || ANIMATION_SYSTEMS[2].schedule != "PostUpdate"
+        || ANIMATION_SYSTEMS[2].set != "DynamicsSet"
+        || ANIMATION_BLOCKED.len() != 9
+    {
+        return Err("systems manifest");
+    }
+    passed += 1;
+
+    // Store: clip assets, player entity 1, head target entity 2
+    // driven by it; second player entity 3 stays independent.
+    let mut store = AnimationStore::new();
+    let mut breath_keys: Vec<crate::curve::Keyframe> = Vec::new();
+    breath_keys.push(key(0.0, 0.0));
+    breath_keys.push(key(2.0, 1.0));
+    let mut idle_tracks: Vec<Track> = Vec::new();
+    idle_tracks.push(Track::new(String::from("breath"), Interp::Linear, breath_keys));
+    store
+        .add_clip(AnimationClip::new(String::from("idle"), 2.0, idle_tracks)
+            .map_err(|_| "idle clip")?)
+        .map_err(|_| "add idle")?;
+    let mut walk_keys: Vec<crate::curve::Keyframe> = Vec::new();
+    walk_keys.push(key(0.0, 1.0));
+    walk_keys.push(key(1.0, 0.0));
+    let mut walk_tracks: Vec<Track> = Vec::new();
+    walk_tracks.push(Track::new(String::from("breath"), Interp::Linear, walk_keys));
+    store
+        .add_clip(AnimationClip::new(String::from("walk"), 1.0, walk_tracks)
+            .map_err(|_| "walk clip")?)
+        .map_err(|_| "add walk")?;
+    store.spawn_player(1).map_err(|_| "spawn player")?;
+    store.spawn_player(3).map_err(|_| "spawn player 3")?;
+    store.add_target(2, "head", 1).map_err(|_| "add target")?;
+
+    // Negative probes: duplicate asset/player/target, dangling
+    // AnimatedBy, unknown clip, empty target name all loud.
+    let dup_clip = AnimationClip::new(String::from("idle"), 1.0, Vec::new())
+        .map_err(|_| "dup clip new")?;
+    if store.add_clip(dup_clip).is_ok()
+        || store.spawn_player(1).is_ok()
+        || store.add_target(2, "neck", 1).is_ok()
+        || store.add_target(9, "orphan", 77).is_ok()
+        || store.add_target(9, "", 1).is_ok()
+        || store.play(1, "nope").is_ok()
+        || store.play(77, "idle").is_ok()
+    {
+        return Err("store negative probe accepted");
+    }
+    passed += 1;
+
+    // Scheduled frames真跑: idle Forever, dt 0.5 x2 -> seek 1.0,
+    // breath sampled 0.5 on the head target; tick counts frames.
+    store.play(1, "idle").map_err(|_| "play idle")?;
+    store
+        .player_mut(1)
+        .unwrap()
+        .get_mut("idle")
+        .unwrap()
+        .repeat_forever();
+    if run_animation_frame(&mut store, 0.5).map_err(|_| "frame 1")? != 1
+        || run_animation_frame(&mut store, 0.5).map_err(|_| "frame 2")? != 1
+    {
+        return Err("frame target count");
+    }
+    let head = store.target(2).unwrap();
+    if store.tick() != 2
+        || (head.values.get("breath").unwrap_or(-1.0) - 0.5).abs() > eps
+        || head.target_id.name != "head"
+        || head.animated_by.0 != 1
+    {
+        return Err("scheduled sample value");
+    }
+    passed += 1;
+
+    // Crossfade idle -> walk over 1s: at half, weights 0.5/0.5 and
+    // breath is the normalized blend; at end idle is stopped.
+    store
+        .play_with_transition(1, "walk", 1.0)
+        .map_err(|_| "transition play")?;
+    store
+        .player_mut(1)
+        .unwrap()
+        .get_mut("walk")
+        .unwrap()
+        .repeat_forever();
+    run_animation_frame(&mut store, 0.5).map_err(|_| "fade frame")?;
+    {
+        let p = store.player(1).unwrap();
+        let idle_w = p.get("idle").unwrap().weight();
+        let walk_w = p.get("walk").unwrap().weight();
+        if (idle_w - 0.5).abs() > eps || (walk_w - 0.5).abs() > eps {
+            return Err("crossfade weights");
+        }
+    }
+    // idle seek 1.5 -> breath 0.75; walk seek 0.5 -> breath 0.5;
+    // normalized 0.5/0.5 blend = 0.625.
+    let breath = store.target(2).unwrap().values.get("breath").unwrap_or(-1.0);
+    if (breath - 0.625).abs() > eps {
+        return Err("crossfade blend value");
+    }
+    run_animation_frame(&mut store, 0.5).map_err(|_| "fade end frame")?;
+    {
+        let p = store.player(1).unwrap();
+        if p.is_playing_animation("idle")
+            || (p.get("walk").unwrap().weight() - 1.0).abs() > eps
+        {
+            return Err("crossfade end state");
+        }
+    }
+    passed += 1;
+
+    // Completion events: walk Forever wraps (finished=false);
+    // a Never clip on player 3 finishes exactly once.
+    store.play(3, "idle").map_err(|_| "play idle 3")?;
+    let _ = store.drain_events();
+    run_animation_frame(&mut store, 2.0).map_err(|_| "event frame")?;
+    let events = store.drain_events();
+    let mut saw_wrap = false;
+    let mut saw_finish = false;
+    let mut i = 0;
+    while i < events.len() {
+        if events[i].entity == 1 && events[i].clip == "walk" && !events[i].finished {
+            saw_wrap = true;
+        }
+        if events[i].entity == 3 && events[i].clip == "idle" && events[i].finished {
+            saw_finish = true;
+        }
+        i += 1;
+    }
+    if !saw_wrap || !saw_finish || !store.drain_events().is_empty() {
+        return Err("animation events");
+    }
+    passed += 1;
+
+    // NaN/negative dt: loud, and no state moves (tick, seek).
+    let tick_before = store.tick();
+    let seek_before = store.player(1).unwrap().get("walk").unwrap().seek_time();
+    if run_animation_frame(&mut store, f32::NAN).is_ok()
+        || run_animation_frame(&mut store, -0.5).is_ok()
+        || store.tick() != tick_before
+        || store.player(1).unwrap().get("walk").unwrap().seek_time() != seek_before
+    {
+        return Err("bad dt moved state");
+    }
+    passed += 1;
+
+    // Bob lowering: active walk is a biped builtin cycle; the
+    // plan carries clips/skeleton/cycle/bind lines for pipe_writer.
+    let skel = SkeletonSpec::builtin(SkeletonKind::Biped, 1.7);
+    let mut binds: Vec<BindSpec> = Vec::new();
+    binds.push(BindSpec {
+        part: str_of("body"),
+        source_file: str_of("body.glb"),
+        bones: Vec::new(),
+    });
+    let plan = bob_plan_for_player(&store, 1, &skel, &binds)
+        .map_err(|_| "bob plan for player")?;
+    let expected: [&str; 4] = [
+        "clips(\"walk\")",
+        "rig = skeleton(\"biped\", 1.7)",
+        "p = cycle(rig, clip)",
+        "body = load(\"body.glb\") | bind(p)",
+    ];
+    if plan.plan_lines.len() != expected.len() {
+        return Err("bob plan line count");
+    }
+    let mut i = 0;
+    while i < expected.len() {
+        if plan.plan_lines[i] != expected[i] {
+            return Err("bob plan line mismatch");
+        }
+        i += 1;
+    }
+    if bob_plan_for_player(&store, 77, &skel, &binds).is_ok() {
+        return Err("bob plan unknown player accepted");
+    }
+    passed += 1;
+
+    // Despawn cleanup: removing player 1 removes its target row;
+    // player 3 untouched; removing again reports false.
+    if !store.remove_entity(1)
+        || store.player(1).is_some()
+        || store.target(2).is_some()
+        || store.player(3).is_none()
+        || store.remove_entity(1)
+    {
+        return Err("despawn cleanup");
+    }
+    // No weighted active clip -> empty values, never stale: fresh
+    // target on player 3 (idle finished, weight 1, seek at end
+    // still samples; stop it and values clear).
+    store.add_target(4, "chest", 3).map_err(|_| "add chest")?;
+    run_animation_frame(&mut store, 0.25).map_err(|_| "chest frame")?;
+    if store.target(4).unwrap().values.get("breath").is_none() {
+        return Err("finished clip not sampled");
+    }
+    store.player_mut(3).unwrap().stop_all();
+    run_animation_frame(&mut store, 0.25).map_err(|_| "clear frame")?;
+    if !store.target(4).unwrap().values.entries.is_empty() {
+        return Err("stale values after stop_all");
+    }
+    passed += 1;
+
+    Ok(passed)
+}

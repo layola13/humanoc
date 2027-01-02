@@ -1,0 +1,359 @@
+// CPU reference raymarch: the exact arithmetic the GLSL and
+// WGSL shaders run per fog-buffer pixel, so shader behaviour
+// can be probed numerically without a GPU (this machine has
+// no Vulkan ICD, GPU_EVAL 1.2; shader compile/run is NOT
+// claimed anywhere in this crate).
+//
+// Registered CPU-vs-shader differences, by construction:
+// - Shadow: CPU takes analytic AABB occluders (exact 0/1),
+//   shaders sample a shadow map with PCF (soft edge). The
+//   march arithmetic around the shadow factor is identical.
+// - Depth: CPU takes scene_distance directly, shaders
+//   reconstruct it from the depth buffer.
+// Everything else (density, HG, segment integration, jitter,
+// early exit, composite) is line-for-line the same formula.
+//
+// Integration per segment [s, s+ds), sample at s + jitter*ds:
+//   sigma_i = density_at(z_sample)
+//   dT      = exp(-sigma_i * ds)
+//   L      += T * albedo * intensity * tint * S_i * (1 - dT)
+//   T      *= dT
+// with S_i = ambient + sum over volumetric lights of
+// colour * intensity * phase * shadow * attenuation.
+// This is the standard single-scatter segment integral with
+// S held constant over the segment; for uniform density and
+// constant S it telescopes to analytic_uniform_inscatter
+// exactly at any step count (probe-verified), so step count
+// only prices shadow/height variation along the ray, which
+// is why PlayCanvas can run 12 steps on thin even fog.
+
+use crate::params::{hg_phase, VolumetricFogParams, EARLY_EXIT_T};
+
+pub type Vec3 = [f32; 3];
+
+pub fn v_add(a: Vec3, b: Vec3) -> Vec3 {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+pub fn v_scale(a: Vec3, k: f32) -> Vec3 {
+    [a[0] * k, a[1] * k, a[2] * k]
+}
+
+pub fn v_dot(a: Vec3, b: Vec3) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+pub fn v_len(a: Vec3) -> f32 {
+    v_dot(a, a).sqrt()
+}
+
+pub fn v_norm(a: Vec3) -> Vec3 {
+    let l = v_len(a);
+    if l > 0.0 {
+        v_scale(a, 1.0 / l)
+    } else {
+        [0.0, 0.0, 0.0]
+    }
+}
+
+/// One light's volumetric contribution. Default for every
+/// kind is volumetric = true: bob scatters all lights, and
+/// the preview defaults to bob, not to Bevy/PlayCanvas
+/// opt-in (GPU_EVAL 3.2). The flag exists as a debug/
+/// semantic switch, registered, default on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FogLight {
+    Directional {
+        dir_to_light: Vec3,
+        color: Vec3,
+        intensity: f32,
+        volumetric: bool,
+    },
+    Point {
+        position: Vec3,
+        color: Vec3,
+        intensity: f32,
+        volumetric: bool,
+    },
+    Spot {
+        position: Vec3,
+        /// Direction the spot shines (unit).
+        direction: Vec3,
+        cos_inner: f32,
+        cos_outer: f32,
+        color: Vec3,
+        intensity: f32,
+        volumetric: bool,
+    },
+}
+
+/// Analytic occluder for the CPU shadow factor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Aabb {
+    pub min: Vec3,
+    pub max: Vec3,
+}
+
+/// Ray vs AABB, returns entry distance if the ray hits in
+/// front of the origin. Slab method; a zero direction
+/// component outside its slab is a miss, inside is unbounded.
+pub fn ray_aabb(origin: Vec3, dir: Vec3, b: &Aabb) -> Option<f32> {
+    let mut t_near = 0.0f32;
+    let mut t_far = f32::INFINITY;
+    let mut axis = 0usize;
+    while axis < 3 {
+        let o = origin[axis];
+        let d = dir[axis];
+        if d == 0.0 {
+            if o < b.min[axis] || o > b.max[axis] {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / d;
+            let mut t0 = (b.min[axis] - o) * inv;
+            let mut t1 = (b.max[axis] - o) * inv;
+            if t0 > t1 {
+                let tmp = t0;
+                t0 = t1;
+                t1 = tmp;
+            }
+            if t0 > t_near {
+                t_near = t0;
+            }
+            if t1 < t_far {
+                t_far = t1;
+            }
+            if t_near > t_far {
+                return None;
+            }
+        }
+        axis += 1;
+    }
+    Some(t_near)
+}
+
+/// 0 if any occluder blocks the path to the light within
+/// max_dist, else 1. The epsilon keeps a sample sitting on
+/// an occluder surface from shadowing itself.
+pub fn shadow_factor(
+    point: Vec3,
+    dir_to_light: Vec3,
+    max_dist: f32,
+    occluders: &[Aabb],
+) -> f32 {
+    let origin = v_add(point, v_scale(dir_to_light, 0.001));
+    let mut i = 0usize;
+    while i < occluders.len() {
+        match ray_aabb(origin, dir_to_light, &occluders[i]) {
+            Some(t) => {
+                if t < max_dist {
+                    return 0.0;
+                }
+            }
+            None => {}
+        }
+        i += 1;
+    }
+    1.0
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = (x - edge0) / (edge1 - edge0);
+    let c = if t < 0.0 {
+        0.0
+    } else if t > 1.0 {
+        1.0
+    } else {
+        t
+    };
+    c * c * (3.0 - 2.0 * c)
+}
+
+/// Interleaved gradient noise (Jimenez), the standard
+/// raymarch jitter: fract(52.9829189 * fract(0.06711056*x
+/// + 0.00583715*y)), rotated by the golden-ratio conjugate
+/// per frame so temporal accumulation averages the dither
+/// instead of freezing it. Identical constants in both
+/// shaders (probe-checked parity). Returns [0, 1).
+pub fn ign_jitter(pixel_x: u32, pixel_y: u32, frame: u32) -> f32 {
+    let x = pixel_x as f32;
+    let y = pixel_y as f32;
+    let inner = 0.06711056 * x + 0.00583715 * y;
+    let n = 52.9829189 * (inner - inner.floor());
+    let base = n - n.floor();
+    let rotated = base + (frame as f32) * 0.61803399;
+    rotated - rotated.floor()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MarchResult {
+    /// Premultiplied inscatter radiance (linear RGB).
+    pub inscatter: Vec3,
+    /// Transmittance to the scene surface (or max_distance).
+    pub transmittance: f32,
+    /// Segments actually marched before early exit.
+    pub steps_taken: u32,
+}
+
+/// March one ray. dir must be unit; scene_distance is the
+/// depth-buffer distance to the opaque surface (use a large
+/// value for sky). jitter01 in [0,1) offsets every sample
+/// within its segment; pass 0.5 for the unjittered centre
+/// rule. Caller validates params (params.validate()).
+pub fn march(
+    p: &VolumetricFogParams,
+    origin: Vec3,
+    dir: Vec3,
+    scene_distance: f32,
+    lights: &[FogLight],
+    occluders: &[Aabb],
+    jitter01: f32,
+) -> MarchResult {
+    let dist = if scene_distance < p.max_distance {
+        scene_distance
+    } else {
+        p.max_distance
+    };
+    if dist <= 0.0 || p.sigma == 0.0 {
+        return MarchResult {
+            inscatter: [0.0, 0.0, 0.0],
+            transmittance: 1.0,
+            steps_taken: 0,
+        };
+    }
+    let steps = p.steps;
+    let ds = dist / (steps as f32);
+    let mut inscatter: Vec3 = [0.0, 0.0, 0.0];
+    let mut t_acc = 1.0f32;
+    let mut taken = 0u32;
+    let mut i = 0u32;
+    while i < steps {
+        let s = ((i as f32) + jitter01) * ds;
+        let point = v_add(origin, v_scale(dir, s));
+        let sigma_i = p.density_at(point[2]);
+        // Source radiance S at the sample.
+        let mut source: Vec3 = v_scale(p.ambient_color, p.ambient_intensity);
+        let mut li = 0usize;
+        while li < lights.len() {
+            source = v_add(
+                source,
+                light_source(p, &lights[li], point, dir, occluders),
+            );
+            li += 1;
+        }
+        let d_t = (-(sigma_i * ds)).exp();
+        let k = t_acc * p.albedo * p.intensity * (1.0 - d_t);
+        inscatter[0] += k * p.tint[0] * source[0];
+        inscatter[1] += k * p.tint[1] * source[1];
+        inscatter[2] += k * p.tint[2] * source[2];
+        t_acc *= d_t;
+        taken += 1;
+        if t_acc < EARLY_EXIT_T {
+            break;
+        }
+        i += 1;
+    }
+    MarchResult {
+        inscatter,
+        transmittance: t_acc,
+        steps_taken: taken,
+    }
+}
+
+/// One light's S contribution at a sample point: colour *
+/// intensity * HG phase * shadow * attenuation. Point/spot
+/// attenuation is 1/d^2 (physical, matches bob falloff
+/// shape; absolute scale is the 998-calibrated power the
+/// caller puts in intensity, GPU_EVAL 2.3 rule 2).
+fn light_source(
+    p: &VolumetricFogParams,
+    light: &FogLight,
+    point: Vec3,
+    view_dir: Vec3,
+    occluders: &[Aabb],
+) -> Vec3 {
+    match *light {
+        FogLight::Directional {
+            dir_to_light,
+            color,
+            intensity,
+            volumetric,
+        } => {
+            if !volumetric {
+                return [0.0, 0.0, 0.0];
+            }
+            let l = v_norm(dir_to_light);
+            let shadow = shadow_factor(point, l, f32::INFINITY, occluders);
+            let phase = hg_phase(v_dot(view_dir, l), p.anisotropy_g);
+            v_scale(color, intensity * phase * shadow)
+        }
+        FogLight::Point {
+            position,
+            color,
+            intensity,
+            volumetric,
+        } => {
+            if !volumetric {
+                return [0.0, 0.0, 0.0];
+            }
+            let to_light = [
+                position[0] - point[0],
+                position[1] - point[1],
+                position[2] - point[2],
+            ];
+            let d = v_len(to_light);
+            if d <= 0.0 {
+                return [0.0, 0.0, 0.0];
+            }
+            let l = v_scale(to_light, 1.0 / d);
+            let shadow = shadow_factor(point, l, d, occluders);
+            let phase = hg_phase(v_dot(view_dir, l), p.anisotropy_g);
+            let atten = 1.0 / (d * d);
+            v_scale(color, intensity * phase * shadow * atten)
+        }
+        FogLight::Spot {
+            position,
+            direction,
+            cos_inner,
+            cos_outer,
+            color,
+            intensity,
+            volumetric,
+        } => {
+            if !volumetric {
+                return [0.0, 0.0, 0.0];
+            }
+            let to_light = [
+                position[0] - point[0],
+                position[1] - point[1],
+                position[2] - point[2],
+            ];
+            let d = v_len(to_light);
+            if d <= 0.0 {
+                return [0.0, 0.0, 0.0];
+            }
+            let l = v_scale(to_light, 1.0 / d);
+            // Cone: angle between spot axis and light->point.
+            let cos_cone = v_dot(v_norm(direction), v_scale(l, -1.0));
+            if cos_cone <= cos_outer {
+                return [0.0, 0.0, 0.0];
+            }
+            let cone = smoothstep(cos_outer, cos_inner, cos_cone);
+            let shadow = shadow_factor(point, l, d, occluders);
+            let phase = hg_phase(v_dot(view_dir, l), p.anisotropy_g);
+            let atten = 1.0 / (d * d);
+            v_scale(color, intensity * phase * shadow * atten * cone)
+        }
+    }
+}
+
+/// Composite: out = scene * T + inscatter. This is the only
+/// blend; the fog buffer stores (inscatter, T) premultiplied
+/// so half-res upsampling interpolates both consistently.
+pub fn composite(scene: Vec3, m: &MarchResult) -> Vec3 {
+    [
+        scene[0] * m.transmittance + m.inscatter[0],
+        scene[1] * m.transmittance + m.inscatter[1],
+        scene[2] * m.transmittance + m.inscatter[2],
+    ]
+}

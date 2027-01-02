@@ -1,0 +1,465 @@
+// Typed asset handles and ids.
+//
+// Transcribed semantics from bevy_asset (handle.rs / id.rs / path.rs),
+// MIT/Apache-2.0, Bevy contributors; reimplemented in Rattle for
+// HumanBuild. Deviations, all registered in docs/tracks/line3-asset.md:
+//   * No reflection: an asset type is identified by a compile-time
+//     TYPE_ID / TYPE_NAME pair declared in the asset_types! list
+//     (loader.rt), never by runtime type discovery.
+//   * Asset payloads are packed bytes (PLAN section 2): `Asset::decode`
+//     turns packed bytes into the typed value, `encode` is its inverse.
+//     There is no erased `Any` box anywhere in this crate.
+//   * AssetPath is always relative and normalized; absolute paths and
+//     `..` segments are rejected loudly instead of being resolved.
+
+use std::marker::PhantomData;
+use std::sync::Arc;
+
+use crate::error::AssetError;
+use crate::util;
+
+/// Compile-time identity of an asset type. Values are written explicitly
+/// in the asset_types! list, are stable once published, are never
+/// reordered or reused; new types append at the tail (PLAN section 3.3
+/// rule, applied to asset types as well).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct AssetTypeId(pub u32);
+
+/// A loadable asset type.
+///
+/// `decode`/`encode` are the packed-binary boundary: loaders produce
+/// packed bytes, `Assets<T>` stores decoded values. `dependencies`
+/// mirrors bevy's VisitAssetDependencies without reflection: the type
+/// itself lists the handles it keeps alive.
+pub trait Asset: Drop {
+    const TYPE_ID: AssetTypeId;
+    const TYPE_NAME: &'static str;
+
+    fn decode(bytes: &[u8]) -> Result<Self, AssetError>;
+    fn encode(&self) -> Vec<u8>;
+    fn dependencies(&self) -> Vec<UntypedHandle>;
+}
+
+/// Runtime slot of an asset inside its `Assets<T>` store / the server
+/// catalog. `generation` distinguishes a reused slot from its previous
+/// occupant, so a stale handle fails loudly instead of aliasing.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct AssetIndex {
+    pub index: u32,
+    pub generation: u32,
+}
+
+impl AssetIndex {
+    pub fn new(index: u32, generation: u32) -> AssetIndex {
+        AssetIndex { index, generation }
+    }
+
+    /// Packed form for scene archives / diagnostics: generation in the
+    /// high half, index in the low half.
+    pub fn to_bits(&self) -> u64 {
+        ((self.generation as u64) << 32) | (self.index as u64)
+    }
+
+    pub fn from_bits(bits: u64) -> AssetIndex {
+        AssetIndex {
+            index: (bits & 0xffffffff) as u32,
+            generation: (bits >> 32) as u32,
+        }
+    }
+}
+
+/// Untyped asset identity: which type, and either a runtime slot or a
+/// stable-across-runs uuid (for assets registered by uuid, e.g. the
+/// base mesh). Mirrors bevy's UntypedAssetId.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum UntypedAssetId {
+    Index { type_id: AssetTypeId, index: AssetIndex },
+    Uuid { type_id: AssetTypeId, uuid: u128 },
+}
+
+impl UntypedAssetId {
+    pub fn type_id(&self) -> AssetTypeId {
+        match self {
+            UntypedAssetId::Index { type_id, .. } => *type_id,
+            UntypedAssetId::Uuid { type_id, .. } => *type_id,
+        }
+    }
+
+    pub fn is_uuid(&self) -> bool {
+        match self {
+            UntypedAssetId::Uuid { .. } => true,
+            UntypedAssetId::Index { .. } => false,
+        }
+    }
+
+    /// `type#12:3` for index ids, `type#uuid:<hex>` for uuid ids.
+    /// `type_name` is supplied by the caller from the registry table;
+    /// this crate never invents a name for an unknown type id.
+    pub fn describe(&self, type_name: &str) -> String {
+        let mut out = util::text(type_name);
+        out.push('#');
+        match self {
+            UntypedAssetId::Index { index, .. } => {
+                util::push_u64(&mut out, index.index as u64);
+                out.push(':');
+                util::push_u64(&mut out, index.generation as u64);
+            }
+            UntypedAssetId::Uuid { uuid, .. } => {
+                out.push_str("uuid:");
+                util::push_hex64(&mut out, (*uuid >> 64) as u64);
+                util::push_hex64(&mut out, *uuid as u64);
+            }
+        }
+        out
+    }
+}
+
+/// Typed asset identity. The PhantomData marker carries the type at
+/// compile time at zero size; no value of T is ever stored here.
+#[derive(Clone, Debug)]
+#[derive_where(Copy, Drop)]
+pub struct AssetId<T> {
+    id: UntypedAssetId,
+    marker: PhantomData<*mut T>,
+}
+
+impl<T> PartialEq for AssetId<T> {
+    fn eq(&self, other: &AssetId<T>) -> bool {
+        self.id == other.id
+    }
+}
+
+impl<T: Asset> AssetId<T> {
+    pub fn index(index: AssetIndex) -> AssetId<T> {
+        AssetId {
+            id: UntypedAssetId::Index { type_id: T::TYPE_ID, index },
+            marker: PhantomData,
+        }
+    }
+
+    pub fn uuid(uuid: u128) -> AssetId<T> {
+        AssetId {
+            id: UntypedAssetId::Uuid { type_id: T::TYPE_ID, uuid },
+            marker: PhantomData,
+        }
+    }
+
+    /// Checked conversion from an untyped id: a type-tag mismatch is a
+    /// loud TypeMismatch, never a silent reinterpretation.
+    pub fn from_untyped(id: UntypedAssetId) -> Result<AssetId<T>, AssetError> {
+        if id.type_id() == T::TYPE_ID {
+            Ok(AssetId { id, marker: PhantomData })
+        } else {
+            let mut s = util::text("asset id type tag ");
+            util::push_u64(&mut s, id.type_id().0 as u64);
+            s.push_str(" does not match ");
+            s.push_str(T::TYPE_NAME);
+            s.push_str(" (tag ");
+            util::push_u64(&mut s, T::TYPE_ID.0 as u64);
+            s.push(')');
+            Err(AssetError::TypeMismatch(s))
+        }
+    }
+
+    pub fn untyped(&self) -> UntypedAssetId {
+        self.id
+    }
+}
+
+/// Shared inner state of a strong handle. The server catalog and every
+/// clone of the handle share one Arc; when the catalog is the only
+/// remaining owner, the asset is unused (AssetEvent::Unused).
+#[derive(Drop, Debug)]
+pub struct StrongHandle {
+    id: UntypedAssetId,
+    path: Option<String>,
+}
+
+impl StrongHandle {
+    pub fn new(id: UntypedAssetId, path: Option<String>) -> Arc<StrongHandle> {
+        Arc::new(StrongHandle { id, path })
+    }
+
+    pub fn id(&self) -> UntypedAssetId {
+        self.id
+    }
+
+    pub fn path(&self) -> Option<&str> {
+        match &self.path {
+            Some(p) => Some(p.as_str()),
+            None => None,
+        }
+    }
+}
+
+/// A typed reference to an asset, mirroring bevy's Handle<A>:
+///   * Strong: keeps the asset alive; carries id + optional path.
+///   * Uuid: stable-across-runs identifier; dropping it frees nothing.
+/// There is deliberately no Weak variant in this transcription: bevy's
+/// current Handle has none either (weak refs live in the server's
+/// path/id lookup), and unused detection is done by the server
+/// polling Arc ownership (server::AssetServer::poll_unused).
+#[derive(Drop)]
+pub enum Handle<T> {
+    Strong(Arc<StrongHandle>),
+    Uuid(u128, PhantomData<*mut T>),
+}
+
+impl<T> Clone for Handle<T> {
+    fn clone(&self) -> Handle<T> {
+        match self {
+            Handle::Strong(inner) => Handle::Strong(inner.clone()),
+            Handle::Uuid(uuid, _) => Handle::Uuid(*uuid, PhantomData),
+        }
+    }
+}
+
+/// Handle equality is by asset id (bevy Handle PartialEq), not by
+/// Arc identity: two strong handles to the same id are equal.
+impl<T: Asset> PartialEq for Handle<T> {
+    fn eq(&self, other: &Handle<T>) -> bool {
+        self.untyped_id() == other.untyped_id()
+    }
+}
+
+impl<T: Asset> Handle<T> {
+    pub fn strong(id: AssetId<T>, path: Option<String>) -> Handle<T> {
+        Handle::Strong(StrongHandle::new(id.untyped(), path))
+    }
+
+    pub fn uuid(uuid: u128) -> Handle<T> {
+        Handle::Uuid(uuid, PhantomData)
+    }
+
+    pub fn id(&self) -> AssetId<T> {
+        match self {
+            Handle::Strong(inner) => AssetId { id: inner.id(), marker: PhantomData },
+            Handle::Uuid(uuid, _) => AssetId::uuid(*uuid),
+        }
+    }
+
+    pub fn untyped_id(&self) -> UntypedAssetId {
+        self.id().untyped()
+    }
+
+    pub fn path(&self) -> Option<&str> {
+        match self {
+            Handle::Strong(inner) => inner.path(),
+            Handle::Uuid(_, _) => None,
+        }
+    }
+
+    pub fn is_strong(&self) -> bool {
+        match self {
+            Handle::Strong(_) => true,
+            Handle::Uuid(_, _) => false,
+        }
+    }
+
+    pub fn untyped(&self) -> UntypedHandle {
+        match self {
+            Handle::Strong(inner) => UntypedHandle::Strong(inner.clone()),
+            Handle::Uuid(uuid, _) => UntypedHandle::Uuid {
+                type_id: T::TYPE_ID,
+                uuid: *uuid,
+            },
+        }
+    }
+}
+
+/// Type-erased handle: same two shapes, type carried as a tag.
+/// Conversion back to Handle<T> is checked (TypeMismatch on a bad tag).
+#[derive(Drop, Clone)]
+pub enum UntypedHandle {
+    Strong(Arc<StrongHandle>),
+    Uuid { type_id: AssetTypeId, uuid: u128 },
+}
+
+impl PartialEq for UntypedHandle {
+    fn eq(&self, other: &UntypedHandle) -> bool {
+        self.id() == other.id()
+    }
+}
+
+impl UntypedHandle {
+    pub fn id(&self) -> UntypedAssetId {
+        match self {
+            UntypedHandle::Strong(inner) => inner.id(),
+            UntypedHandle::Uuid { type_id, uuid } => UntypedAssetId::Uuid {
+                type_id: *type_id,
+                uuid: *uuid,
+            },
+        }
+    }
+
+    pub fn type_id(&self) -> AssetTypeId {
+        self.id().type_id()
+    }
+
+    pub fn path(&self) -> Option<&str> {
+        match self {
+            UntypedHandle::Strong(inner) => inner.path(),
+            UntypedHandle::Uuid { .. } => None,
+        }
+    }
+
+    pub fn typed<T: Asset>(&self) -> Result<Handle<T>, AssetError> {
+        // Validate the tag first; only then build the typed handle.
+        let _checked = AssetId::<T>::from_untyped(self.id())?;
+        match self {
+            UntypedHandle::Strong(inner) => Ok(Handle::Strong(inner.clone())),
+            UntypedHandle::Uuid { uuid, .. } => Ok(Handle::Uuid(*uuid, PhantomData)),
+        }
+    }
+}
+
+/// A normalized relative asset path with an optional `#label` naming a
+/// labeled sub-asset inside the file (bevy AssetPath semantics).
+/// Examples: `meshes/base.packed`, `rigs/standard.packed#spine`.
+#[derive(Drop, Clone, PartialEq, Debug)]
+pub struct AssetPath {
+    path: String,
+    label: Option<String>,
+}
+
+impl AssetPath {
+    /// Parse and normalize. Loud failures: empty path, absolute path,
+    /// backslash, empty / `.` / `..` segment, empty label, a second
+    /// `#`. Asset paths never escape the asset root.
+    pub fn parse(raw: &str) -> Result<AssetPath, AssetError> {
+        if raw.is_empty() {
+            return Err(crate::error::err_malformed("asset path", "empty"));
+        }
+        let bytes = raw.as_bytes();
+        let mut hash_at: Option<usize> = None;
+        let mut i = 0;
+        while i < raw.len() {
+            match bytes.get(i) {
+                Some(b'#') => {
+                    if hash_at.is_some() {
+                        return Err(crate::error::err_malformed(
+                            "asset path",
+                            "more than one '#' label separator",
+                        ));
+                    }
+                    hash_at = Some(i);
+                }
+                Some(b'\\') => {
+                    return Err(crate::error::err_malformed(
+                        "asset path",
+                        "backslash is not a path separator here",
+                    ));
+                }
+                _ => {}
+            }
+            i = i + 1;
+        }
+        let (path_part, label) = match hash_at {
+            Some(at) => {
+                let p = raw.get(0..at).unwrap_or("");
+                let l = raw.get(at + 1..raw.len()).unwrap_or("");
+                if l.is_empty() {
+                    return Err(crate::error::err_malformed(
+                        "asset path",
+                        "empty label after '#'",
+                    ));
+                }
+                if !util::is_registry_id(l) {
+                    return Err(crate::error::err_malformed(
+                        "asset path",
+                        "label is not a registry identifier",
+                    ));
+                }
+                (p, Some(util::text(l)))
+            }
+            None => (raw, None),
+        };
+        if path_part.is_empty() {
+            return Err(crate::error::err_malformed("asset path", "empty path"));
+        }
+        match path_part.as_bytes().get(0) {
+            Some(b'/') => {
+                return Err(crate::error::err_malformed(
+                    "asset path",
+                    "absolute paths are not asset paths",
+                ));
+            }
+            _ => {}
+        }
+        // Segment check: no empty, "." or ".." segments.
+        let mut seg_start = 0usize;
+        let pb = path_part.as_bytes();
+        let mut j = 0usize;
+        loop {
+            let at_end = j == path_part.len();
+            let is_sep = match pb.get(j) {
+                Some(b'/') => true,
+                _ => false,
+            };
+            if at_end || is_sep {
+                let seg = path_part.get(seg_start..j).unwrap_or("");
+                if seg.is_empty() || seg == "." || seg == ".." {
+                    let mut s = util::text("bad segment '");
+                    s.push_str(seg);
+                    s.push_str("' in asset path ");
+                    s.push_str(raw);
+                    return Err(AssetError::Malformed(s));
+                }
+                seg_start = j + 1;
+            }
+            if at_end {
+                break;
+            }
+            j = j + 1;
+        }
+        Ok(AssetPath { path: util::text(path_part), label })
+    }
+
+    pub fn path(&self) -> &str {
+        self.path.as_str()
+    }
+
+    pub fn label(&self) -> Option<&str> {
+        match &self.label {
+            Some(l) => Some(l.as_str()),
+            None => None,
+        }
+    }
+
+    /// Extension without dot, from the path part (label excluded).
+    pub fn extension(&self) -> &str {
+        util::path_extension(self.path.as_str())
+    }
+
+    /// Canonical text form: `path` or `path#label`.
+    pub fn to_text(&self) -> String {
+        let mut out = self.path.clone();
+        match &self.label {
+            Some(l) => {
+                out.push('#');
+                out.push_str(l.as_str());
+            }
+            None => {}
+        }
+        out
+    }
+
+    /// Same path with a different label (labeled sub-asset addressing).
+    pub fn with_label(&self, label: &str) -> Result<AssetPath, AssetError> {
+        if !util::is_registry_id(label) {
+            return Err(crate::error::err_malformed(
+                "asset path",
+                "label is not a registry identifier",
+            ));
+        }
+        Ok(AssetPath {
+            path: self.path.clone(),
+            label: Some(util::text(label)),
+        })
+    }
+
+    /// Same path, label removed (the containing file asset).
+    pub fn without_label(&self) -> AssetPath {
+        AssetPath { path: self.path.clone(), label: None }
+    }
+}

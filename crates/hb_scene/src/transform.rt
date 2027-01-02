@@ -1,0 +1,656 @@
+// Transform hierarchy propagation (bevy_transform, MIT OR
+// Apache-2.0, Bevy contributors): local Transform relative to the
+// parent, GlobalTransform = parent_global * local, propagated
+// parent-before-child by a PostUpdate-shaped system tick.
+// `TransformPropagation::run` is that system body
+// (bevy propagate_parent_transforms + sync_simple_transforms
+// merged into one deterministic pass): only changed subtrees
+// recompute, the count is returned, and a bad hierarchy fails
+// whole with no partial globals committed.
+//
+// Registered differences from bevy/hb_math:
+// - f64 channels (scene FieldValue world), bevy/hb_math use f32.
+// - GlobalTransform is decomposed TRS, not Affine3A: a
+//   non-uniformly scaled ancestor over a rotated child needs
+//   shear and is refused loudly instead of silently approximated
+//   (same rule as hb_math::GlobalTransform::try_mul_transform).
+// - Entity identity is the spawn-plan index; hb_ecs owns live
+//   Entity ids and hb_app owns scheduling. This crate has no
+//   build dependency on either (coordinator wiring, ledger), so
+//   the system is a plain struct the app ticks each frame.
+// - rotation_euler in the scene registry is degrees, XYZ order
+//   (bob rot() vocabulary); from_euler_xyz/to_euler_xyz are the
+//   radian bevy-shaped pair, degrees helpers sit beside them.
+
+use crate::component::FieldValue;
+use crate::error::{SceneError, SceneResult};
+use crate::spawn::SpawnPlan;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Vec3 {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+impl Vec3 {
+    pub const ZERO: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+    pub const ONE: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 };
+    pub fn new(x: f64, y: f64, z: f64) -> Vec3 {
+        Vec3 { x, y, z }
+    }
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
+    }
+    pub fn add(self, other: Vec3) -> Vec3 {
+        Vec3::new(self.x + other.x, self.y + other.y, self.z + other.z)
+    }
+    pub fn mul_components(self, other: Vec3) -> Vec3 {
+        Vec3::new(self.x * other.x, self.y * other.y, self.z * other.z)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Quat {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub w: f64,
+}
+
+impl Quat {
+    pub const IDENTITY: Quat = Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 };
+    pub fn from_xyzw(x: f64, y: f64, z: f64, w: f64) -> Quat {
+        Quat { x, y, z, w }
+    }
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.z.is_finite() && self.w.is_finite()
+    }
+    pub fn length_squared(self) -> f64 {
+        self.x * self.x + self.y * self.y + self.z * self.z + self.w * self.w
+    }
+    /// Hamilton product: self * other applies other first.
+    pub fn mul(self, other: Quat) -> Quat {
+        Quat {
+            x: self.w * other.x + self.x * other.w + self.y * other.z - self.z * other.y,
+            y: self.w * other.y - self.x * other.z + self.y * other.w + self.z * other.x,
+            z: self.w * other.z + self.x * other.y - self.y * other.x + self.z * other.w,
+            w: self.w * other.w - self.x * other.x - self.y * other.y - self.z * other.z,
+        }
+    }
+    pub fn conjugate(self) -> Quat {
+        Quat { x: -self.x, y: -self.y, z: -self.z, w: self.w }
+    }
+    pub fn mul_vec3(self, v: Vec3) -> Vec3 {
+        // v' = v + 2 * cross(q.xyz, cross(q.xyz, v) + w * v)
+        let cx = self.y * v.z - self.z * v.y + self.w * v.x;
+        let cy = self.z * v.x - self.x * v.z + self.w * v.y;
+        let cz = self.x * v.y - self.y * v.x + self.w * v.z;
+        Vec3::new(
+            v.x + 2.0 * (self.y * cz - self.z * cy),
+            v.y + 2.0 * (self.z * cx - self.x * cz),
+            v.z + 2.0 * (self.x * cy - self.y * cx),
+        )
+    }
+    pub fn from_axis_angle(axis: Vec3, angle_rad: f64) -> SceneResult<Quat> {
+        let len = (axis.x * axis.x + axis.y * axis.y + axis.z * axis.z).sqrt();
+        if len == 0.0 || !len.is_finite() || !angle_rad.is_finite() {
+            return Err(SceneError::new("transform axis/angle degenerate"));
+        }
+        let half = angle_rad / 2.0;
+        let s = half.sin() / len;
+        Ok(Quat {
+            x: axis.x * s,
+            y: axis.y * s,
+            z: axis.z * s,
+            w: half.cos(),
+        })
+    }
+    /// Euler XYZ (bevy EulerRot::XYZ): R = Rx * Ry * Rz applied
+    /// right-to-left, matching glam from_euler(EulerRot::XYZ).
+    pub fn from_euler_xyz(x: f64, y: f64, z: f64) -> Quat {
+        let qx = Quat { x: (x / 2.0).sin(), y: 0.0, z: 0.0, w: (x / 2.0).cos() };
+        let qy = Quat { x: 0.0, y: (y / 2.0).sin(), z: 0.0, w: (y / 2.0).cos() };
+        let qz = Quat { x: 0.0, y: 0.0, z: (z / 2.0).sin(), w: (z / 2.0).cos() };
+        qx.mul(qy).mul(qz)
+    }
+    pub fn from_euler_xyz_degrees(x: f64, y: f64, z: f64) -> Quat {
+        let k = 3.141592653589793 / 180.0;
+        Quat::from_euler_xyz(x * k, y * k, z * k)
+    }
+    /// Inverse of from_euler_xyz. Gimbal case (|y| = 90 deg) pins
+    /// z = 0 and folds the remainder into x, deterministically.
+    pub fn to_euler_xyz(self) -> (f64, f64, f64) {
+        // Rotation matrix elements from the quaternion.
+        let (x, y, z, w) = (self.x, self.y, self.z, self.w);
+        let r02 = 2.0 * (x * z + y * w);
+        let r12 = 2.0 * (y * z - x * w);
+        let r22 = 1.0 - 2.0 * (x * x + y * y);
+        let r01 = 2.0 * (x * y - z * w);
+        let r00 = 1.0 - 2.0 * (y * y + z * z);
+        let r10 = 2.0 * (x * y + z * w);
+        let r11 = 1.0 - 2.0 * (x * x + z * z);
+        let sin_y = clamp_unit(r02);
+        let ey = asin_approx(sin_y);
+        if sin_y.abs() < 0.9999999 {
+            (atan2_approx(-r12, r22), ey, atan2_approx(-r01, r00))
+        } else {
+            (atan2_approx(r10, r11), ey, 0.0)
+        }
+    }
+    pub fn to_euler_xyz_degrees(self) -> (f64, f64, f64) {
+        let (x, y, z) = self.to_euler_xyz();
+        let k = 180.0 / 3.141592653589793;
+        (x * k, y * k, z * k)
+    }
+}
+
+fn clamp_unit(v: f64) -> f64 {
+    if v > 1.0 {
+        1.0
+    } else if v < -1.0 {
+        -1.0
+    } else {
+        v
+    }
+}
+
+// Deterministic trig inverses (hb_color math precedent: no libm
+// surface assumed beyond sin/cos/sqrt). atan2 via atan series on
+// a reduced argument; accuracy ~1e-7, plenty for bob rot() text
+// at 6 decimals and for propagation checks at 1e-6.
+fn atan_approx(v: f64) -> f64 {
+    // Reduce: atan(v) = pi/2 - atan(1/v) for v > 1, sign-symmetric.
+    let pi = 3.141592653589793;
+    if v > 1.0 {
+        return pi / 2.0 - atan_approx(1.0 / v);
+    }
+    if v < -1.0 {
+        return -pi / 2.0 - atan_approx(1.0 / v);
+    }
+    // Half-angle reduction twice, then Taylor.
+    let mut t = v;
+    let mut scale = 1.0;
+    let mut i = 0;
+    while i < 2 {
+        t = t / (1.0 + (1.0 + t * t).sqrt());
+        scale *= 2.0;
+        i += 1;
+    }
+    let t2 = t * t;
+    let series = t * (1.0 - t2 / 3.0 + t2 * t2 / 5.0 - t2 * t2 * t2 / 7.0
+        + t2 * t2 * t2 * t2 / 9.0);
+    scale * series
+}
+
+fn atan2_approx(y: f64, x: f64) -> f64 {
+    let pi = 3.141592653589793;
+    if x > 0.0 {
+        atan_approx(y / x)
+    } else if x < 0.0 {
+        if y >= 0.0 {
+            atan_approx(y / x) + pi
+        } else {
+            atan_approx(y / x) - pi
+        }
+    } else if y > 0.0 {
+        pi / 2.0
+    } else if y < 0.0 {
+        -pi / 2.0
+    } else {
+        0.0
+    }
+}
+
+fn asin_approx(v: f64) -> f64 {
+    atan2_approx(v, (1.0 - v * v).sqrt())
+}
+
+/// Local transform component (bevy Transform).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Transform {
+    pub translation: Vec3,
+    pub rotation: Quat,
+    pub scale: Vec3,
+}
+
+impl Transform {
+    pub const IDENTITY: Transform = Transform {
+        translation: Vec3::ZERO,
+        rotation: Quat::IDENTITY,
+        scale: Vec3::ONE,
+    };
+    pub fn from_xyz(x: f64, y: f64, z: f64) -> Transform {
+        Transform { translation: Vec3::new(x, y, z), ..Transform::IDENTITY }
+    }
+    pub fn from_translation(translation: Vec3) -> Transform {
+        Transform { translation, ..Transform::IDENTITY }
+    }
+    pub fn from_rotation(rotation: Quat) -> Transform {
+        Transform { rotation, ..Transform::IDENTITY }
+    }
+    pub fn from_scale(scale: Vec3) -> Transform {
+        Transform { scale, ..Transform::IDENTITY }
+    }
+    pub fn with_translation(mut self, translation: Vec3) -> Transform {
+        self.translation = translation;
+        self
+    }
+    pub fn with_rotation(mut self, rotation: Quat) -> Transform {
+        self.rotation = rotation;
+        self
+    }
+    pub fn with_scale(mut self, scale: Vec3) -> Transform {
+        self.scale = scale;
+        self
+    }
+    pub fn validate(self) -> SceneResult<Transform> {
+        if !self.translation.is_finite() || !self.rotation.is_finite() || !self.scale.is_finite() {
+            return Err(SceneError::new("transform is non-finite"));
+        }
+        if self.scale.x == 0.0 || self.scale.y == 0.0 || self.scale.z == 0.0 {
+            return Err(SceneError::new("transform scale component is zero"));
+        }
+        if (self.rotation.length_squared() - 1.0).abs() > 1e-3 {
+            return Err(SceneError::new("transform rotation is not a unit quaternion"));
+        }
+        Ok(self)
+    }
+    /// self * child: child applied first (bevy mul_transform).
+    pub fn mul_transform(self, child: Transform) -> Transform {
+        Transform {
+            translation: self
+                .translation
+                .add(self.rotation.mul_vec3(self.scale.mul_components(child.translation))),
+            rotation: self.rotation.mul(child.rotation),
+            scale: self.scale.mul_components(child.scale),
+        }
+    }
+    pub fn transform_point(self, point: Vec3) -> Vec3 {
+        self.translation
+            .add(self.rotation.mul_vec3(self.scale.mul_components(point)))
+    }
+    /// Inverse TRS; non-uniform scale has no TRS inverse composed
+    /// with rotation, refused loudly (hb_math parity).
+    pub fn try_inverse(self) -> SceneResult<Transform> {
+        self.validate()?;
+        if scale_is_nonuniform(self.scale)
+            && (self.rotation.x.abs() + self.rotation.y.abs() + self.rotation.z.abs() > 1e-9)
+        {
+            return Err(SceneError::new(
+                "inverse of rotated non-uniform transform needs shear",
+            ));
+        }
+        let inv_scale = Vec3::new(1.0 / self.scale.x, 1.0 / self.scale.y, 1.0 / self.scale.z);
+        let inv_rotation = self.rotation.conjugate();
+        let inv_translation = inv_rotation
+            .mul_vec3(inv_scale.mul_components(self.translation))
+            .mul_components(Vec3::new(-1.0, -1.0, -1.0));
+        Ok(Transform {
+            translation: inv_translation,
+            rotation: inv_rotation,
+            scale: inv_scale,
+        })
+    }
+    pub fn to_global(self) -> GlobalTransform {
+        GlobalTransform {
+            translation: self.translation,
+            rotation: self.rotation,
+            scale: self.scale,
+        }
+    }
+}
+
+fn scale_is_nonuniform(scale: Vec3) -> bool {
+    (scale.x - scale.y).abs() > 1e-9
+        || (scale.y - scale.z).abs() > 1e-9
+        || (scale.x - scale.z).abs() > 1e-9
+}
+
+/// World transform component (bevy GlobalTransform, TRS form).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlobalTransform {
+    pub translation: Vec3,
+    pub rotation: Quat,
+    pub scale: Vec3,
+}
+
+impl GlobalTransform {
+    pub const IDENTITY: GlobalTransform = GlobalTransform {
+        translation: Vec3::ZERO,
+        rotation: Quat::IDENTITY,
+        scale: Vec3::ONE,
+    };
+    pub fn compute_transform(self) -> Transform {
+        Transform {
+            translation: self.translation,
+            rotation: self.rotation,
+            scale: self.scale,
+        }
+    }
+    /// Parent global * child local, with the shear refusal: a
+    /// rotated child under non-uniform parent scale cannot be
+    /// represented as TRS, so it fails instead of approximating.
+    pub fn try_mul_transform(self, child: Transform) -> SceneResult<GlobalTransform> {
+        self.compute_transform().validate()?;
+        child.validate()?;
+        let child_rotated =
+            child.rotation.x.abs() + child.rotation.y.abs() + child.rotation.z.abs() > 1e-9;
+        if child_rotated && scale_is_nonuniform(self.scale) {
+            return Err(SceneError::new(
+                "global transform would need shear (non-uniform parent scale, rotated child)",
+            ));
+        }
+        let global = self.compute_transform().mul_transform(child).to_global();
+        global.compute_transform().validate()?;
+        Ok(global)
+    }
+    pub fn transform_point(self, point: Vec3) -> Vec3 {
+        self.compute_transform().transform_point(point)
+    }
+    /// Local transform this global would have under `parent`
+    /// (bevy GlobalTransform::reparented_to).
+    pub fn reparented_to(self, parent: GlobalTransform) -> SceneResult<Transform> {
+        let inv = parent.compute_transform().try_inverse()?;
+        Ok(inv.mul_transform(self.compute_transform()))
+    }
+}
+
+/// One hierarchy node: ChildOf link + local/global components +
+/// change flag (bevy change detection, explicit here).
+#[derive(Clone, Copy, Debug)]
+pub struct TransformNode {
+    pub parent: Option<usize>,
+    pub local: Transform,
+    pub global: GlobalTransform,
+    pub changed: bool,
+}
+
+/// The propagation system state: a forest of transform nodes in
+/// registration order (never rearranged; determinism). Tick it
+/// with run() after local edits, like bevy's PostUpdate
+/// TransformSystem::TransformPropagate.
+#[derive(Drop, Clone, Debug)]
+pub struct TransformPropagation {
+    nodes: Vec<TransformNode>,
+}
+
+impl TransformPropagation {
+    pub fn new() -> TransformPropagation {
+        TransformPropagation { nodes: Vec::new() }
+    }
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+    pub fn add_root(&mut self, local: Transform) -> SceneResult<usize> {
+        local.validate()?;
+        self.nodes.push(TransformNode {
+            parent: None,
+            local,
+            global: local.to_global(),
+            changed: true,
+        });
+        Ok(self.nodes.len() - 1)
+    }
+    pub fn add_child(
+        &mut self,
+        parent: usize,
+        local: Transform,
+    ) -> SceneResult<usize> {
+        local.validate()?;
+        if parent >= self.nodes.len() {
+            return Err(SceneError::new("transform parent index out of range"));
+        }
+        self.nodes.push(TransformNode {
+            parent: Some(parent),
+            local,
+            global: GlobalTransform::IDENTITY,
+            changed: true,
+        });
+        Ok(self.nodes.len() - 1)
+    }
+    pub fn parent(&self, index: usize) -> SceneResult<Option<usize>> {
+        match self.nodes.get(index) {
+            Some(node) => Ok(node.parent),
+            None => Err(SceneError::new("transform node index out of range")),
+        }
+    }
+    pub fn local(&self, index: usize) -> SceneResult<Transform> {
+        match self.nodes.get(index) {
+            Some(node) => Ok(node.local),
+            None => Err(SceneError::new("transform node index out of range")),
+        }
+    }
+    pub fn global(&self, index: usize) -> SceneResult<GlobalTransform> {
+        match self.nodes.get(index) {
+            Some(node) => Ok(node.global),
+            None => Err(SceneError::new("transform node index out of range")),
+        }
+    }
+    /// Edit a local transform; the node and its subtree recompute
+    /// on the next run() (descendants via parent-recomputed).
+    pub fn set_local(&mut self, index: usize, local: Transform) -> SceneResult<()> {
+        local.validate()?;
+        match self.nodes.get_mut(index) {
+            Some(node) => {
+                node.local = local;
+                node.changed = true;
+                Ok(())
+            }
+            None => Err(SceneError::new("transform node index out of range")),
+        }
+    }
+    /// Reparent a node. keep_global=true preserves the world
+    /// transform by rewriting the local (bevy reparented_to);
+    /// cycles and self-parenting are loud and change nothing.
+    pub fn reparent(
+        &mut self,
+        index: usize,
+        new_parent: Option<usize>,
+        keep_global: bool,
+    ) -> SceneResult<()> {
+        if index >= self.nodes.len() {
+            return Err(SceneError::new("transform node index out of range"));
+        }
+        if let Some(parent) = new_parent {
+            if parent >= self.nodes.len() {
+                return Err(SceneError::new("transform parent index out of range"));
+            }
+            if parent == index {
+                return Err(SceneError::new("transform node cannot parent itself"));
+            }
+            // Cycle: new parent must not be in index's subtree.
+            let mut cursor = parent;
+            let mut steps = 0;
+            loop {
+                if cursor == index {
+                    return Err(SceneError::new("transform reparent would cycle"));
+                }
+                steps += 1;
+                if steps > self.nodes.len() {
+                    return Err(SceneError::new("transform hierarchy has a cycle"));
+                }
+                match self.nodes[cursor].parent {
+                    Some(next) => cursor = next,
+                    None => break,
+                }
+            }
+        }
+        // Settle globals first so keep_global reads current state.
+        self.run()?;
+        let new_local = if keep_global {
+            let global = self.nodes[index].global;
+            match new_parent {
+                Some(parent) => global.reparented_to(self.nodes[parent].global)?,
+                None => global.compute_transform(),
+            }
+        } else {
+            self.nodes[index].local
+        };
+        new_local.validate()?;
+        self.nodes[index].parent = new_parent;
+        self.nodes[index].local = new_local;
+        self.nodes[index].changed = true;
+        Ok(())
+    }
+
+    fn depth_of(&self, start: usize) -> SceneResult<usize> {
+        let mut depth = 0usize;
+        let mut index = start;
+        loop {
+            if depth > self.nodes.len() {
+                return Err(SceneError::new("transform hierarchy has a cycle"));
+            }
+            match self.nodes.get(index) {
+                None => return Err(SceneError::new("transform parent out of range")),
+                Some(node) => match node.parent {
+                    None => return Ok(depth),
+                    Some(parent) => {
+                        if parent == index {
+                            return Err(SceneError::new("transform node parents itself"));
+                        }
+                        if parent >= self.nodes.len() {
+                            return Err(SceneError::new("transform parent out of range"));
+                        }
+                        index = parent;
+                        depth += 1;
+                    }
+                },
+            }
+        }
+    }
+
+    /// One propagation tick. Validates the whole forest first,
+    /// computes into a side table, commits only on full success:
+    /// a shear refusal mid-tree leaves every global untouched.
+    /// Returns how many globals recomputed (0 = fully settled).
+    pub fn run(&mut self) -> SceneResult<usize> {
+        let n = self.nodes.len();
+        let mut depths: Vec<usize> = Vec::new();
+        let mut i = 0;
+        while i < n {
+            self.nodes[i].local.validate()?;
+            if !self.nodes[i].changed {
+                // A settled global is trusted as the children's
+                // frame; it must itself be valid.
+                self.nodes[i].global.compute_transform().validate()?;
+            }
+            depths.push(self.depth_of(i)?);
+            i += 1;
+        }
+        // Parent-before-child: stable order by (depth, index).
+        let mut order: Vec<usize> = Vec::new();
+        i = 0;
+        while i < n {
+            order.push(i);
+            i += 1;
+        }
+        let mut a = 1;
+        while a < n {
+            let mut b = a;
+            while b > 0 {
+                let prev = order[b - 1];
+                let cur = order[b];
+                if depths[prev] <= depths[cur] {
+                    break;
+                }
+                order[b - 1] = cur;
+                order[b] = prev;
+                b -= 1;
+            }
+            a += 1;
+        }
+        let mut globals: Vec<GlobalTransform> = Vec::new();
+        let mut recomputed: Vec<bool> = Vec::new();
+        i = 0;
+        while i < n {
+            globals.push(self.nodes[i].global);
+            recomputed.push(false);
+            i += 1;
+        }
+        let mut count = 0usize;
+        let mut k = 0;
+        while k < n {
+            let index = order[k];
+            let parent = self.nodes[index].parent;
+            let parent_recomputed = match parent {
+                Some(p) => recomputed[p],
+                None => false,
+            };
+            if self.nodes[index].changed || parent_recomputed {
+                let global = match parent {
+                    None => {
+                        let g = self.nodes[index].local.to_global();
+                        g.compute_transform().validate()?;
+                        g
+                    }
+                    Some(p) => globals[p].try_mul_transform(self.nodes[index].local)?,
+                };
+                globals[index] = global;
+                recomputed[index] = true;
+                count += 1;
+            }
+            k += 1;
+        }
+        i = 0;
+        while i < n {
+            if recomputed[i] {
+                self.nodes[i].global = globals[i];
+                self.nodes[i].changed = false;
+            }
+            i += 1;
+        }
+        Ok(count)
+    }
+}
+
+/// Build the propagation forest from a spawn plan: each entity's
+/// `transform` component (translation / rotation_euler degrees /
+/// scale, registry defaults identity) plus its parent link.
+/// Plan order is parent-before-child by construction, but parent
+/// indices are validated anyway; a forward parent reference is
+/// loud, not reordered silently.
+pub fn transforms_from_spawn_plan(
+    plan: &SpawnPlan,
+) -> SceneResult<TransformPropagation> {
+    let mut system = TransformPropagation::new();
+    let mut i = 0;
+    while i < plan.entities.len() {
+        let entity = &plan.entities[i];
+        let mut local = Transform::IDENTITY;
+        let mut c = 0;
+        while c < entity.components.len() {
+            let entry = &entity.components[c];
+            if entry.component == "transform" {
+                if let Some(FieldValue::Vec3(x, y, z)) = entry.get("translation") {
+                    local.translation = Vec3::new(x, y, z);
+                }
+                if let Some(FieldValue::Vec3(x, y, z)) = entry.get("rotation_euler") {
+                    local.rotation = Quat::from_euler_xyz_degrees(x, y, z);
+                }
+                if let Some(FieldValue::Vec3(x, y, z)) = entry.get("scale") {
+                    local.scale = Vec3::new(x, y, z);
+                }
+            }
+            c += 1;
+        }
+        match entity.parent {
+            None => {
+                system.add_root(local)?;
+            }
+            Some(parent) => {
+                if parent >= i {
+                    return Err(SceneError::new(
+                        "spawn plan parent does not precede child",
+                    ));
+                }
+                system.add_child(parent, local)?;
+            }
+        }
+        i += 1;
+    }
+    Ok(system)
+}

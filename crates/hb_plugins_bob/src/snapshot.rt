@@ -1,0 +1,993 @@
+// BuildSnapshot: the immutable Extract product. BobCorePlugin is the only
+// consumer that turns a snapshot into `.pipe` text (see pipe_writer.rt);
+// every other plugin talks to the World, never to Bob. Types here are the
+// line-8 local seam: when hb_ecs/hb_domain land, Extract fills these from
+// Components; the snapshot shape itself does not change.
+//
+// Rules inherited from PLAN.md: no reflection, no silent degradation.
+// Unknown names, duplicate part names, out-of-range scalars and empty
+// builds are loud errors, never clamped or dropped.
+
+#[derive(Drop, Clone, Debug)]
+pub struct MountError {
+    pub message: String,
+}
+
+impl MountError {
+    pub fn new(message: &str) -> MountError {
+        let mut s = String::new();
+        s.push_str(message);
+        MountError { message: s }
+    }
+    pub fn named(what: &str, name: &str) -> MountError {
+        let mut s = String::new();
+        s.push_str(what);
+        s.push_str(": ");
+        s.push_str(name);
+        MountError { message: s }
+    }
+}
+
+pub type MountResult<T> = Result<T, MountError>;
+
+/// Camera/light/render specifications live in scene_spec.rt
+/// (1000-line file limit); re-exported so every existing
+/// `snapshot::CameraSpec`-style path keeps working.
+pub use crate::scene_spec::{
+    CameraSpec, LightKind, LightSpec, MaterialSpec, RenderSpec, Tonemap,
+    WorldSpec,
+    LIGHT_KINDS, MAX_BOUNCES, MAX_CAMERA_APERTURE, MAX_CAMERA_FOCUS,
+    MAX_EMISSION, MAX_EXPOSURE, MAX_LIGHT_POWER, MAX_LIGHT_RADIUS,
+    MAX_LIGHT_SIZE, MAX_WORLD_STRENGTH, TONEMAPS,
+};
+
+/// Rig/clip specifications live in rig_spec.rt (1000-line file
+/// limit); re-exported so `snapshot::RigSpec`-style paths stand.
+pub use crate::rig_spec::{
+    bone_exists, is_builtin_clip, BoneSpec, ClipPose, ClipSpec, PoseTurn,
+    RigSpec, BIPED_CLIPS, BIPED_CENTRE_BONES, BIPED_SIDED_BONES,
+};
+
+/// Fur coat + texture-map specifications live in
+/// surface_spec.rt (1000-line file limit); re-exported so
+/// `snapshot::FurSpec`-style paths stand.
+pub use crate::surface_spec::{
+    FurSpec, MAX_FUR_DENSITY, MAX_FUR_LENGTH, MAX_FUR_THICK,
+    MAX_TEXTURE_TSCALE, TEXTURE_EXTS,
+};
+
+/// Per-part TRS specifications live in transform_spec.rt
+/// (1000-line file limit); re-exported so
+/// `snapshot::PartTransform`-style paths stand.
+pub use crate::transform_spec::{
+    PartTransform, MAX_PART_ROTATION_DEG, MAX_PART_SCALE,
+    MAX_PART_TRANSLATION, MIN_PART_SCALE,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PartKind {
+    Body,
+    Eye,
+    Teeth,
+    Tongue,
+    Hair,
+    Brow,
+    Lash,
+    Beard,
+    Wear,
+    Accessory,
+    PreviewOnly,
+}
+
+/// Part-kind names, one table for the project file, the .pipe header
+/// comment, Extract and MCP human_spec: name <-> kind never drifts
+/// between writers or discovery.
+pub const PART_KINDS: &[(&str, PartKind)] = &[
+    ("body", PartKind::Body),
+    ("eye", PartKind::Eye),
+    ("teeth", PartKind::Teeth),
+    ("tongue", PartKind::Tongue),
+    ("hair", PartKind::Hair),
+    ("brow", PartKind::Brow),
+    ("lash", PartKind::Lash),
+    ("beard", PartKind::Beard),
+    ("wear", PartKind::Wear),
+    ("accessory", PartKind::Accessory),
+    ("preview_only", PartKind::PreviewOnly),
+];
+
+/// Bob spec @rig: eyes bind to their bones only (bind(p, "head")); a
+/// whole-pose eye would smear across the skin weights. validate()
+/// enforces this and MCP human_spec reports the same constant, so
+/// discovery cannot promise a looser rule than the gate applies.
+pub const EYE_REQUIRES_BIND_BONE: bool = true;
+
+impl PartKind {
+    pub fn from_name(name: &str) -> Option<PartKind> {
+        let mut i = 0;
+        while i < PART_KINDS.len() {
+            if PART_KINDS[i].0 == name {
+                return Some(PART_KINDS[i].1);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn name(&self) -> &'static str {
+        let mut i = 0;
+        while i < PART_KINDS.len() {
+            if PART_KINDS[i].1 == *self {
+                return PART_KINDS[i].0;
+            }
+            i += 1;
+        }
+        "body" // unreachable: table covers every variant
+    }
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct MountPart {
+    /// Exported .pipe name; must be a plain identifier, unique per build.
+    pub name: String,
+    pub kind: PartKind,
+    /// Baked mesh file the Mount stage `load()`s (relative to the .pipe).
+    pub source_file: String,
+    /// Empty = bind to the whole pose; non-empty = bind(pose, "bone") or bind(pose, ["a", "b"])
+    /// for eyes/hats/accessories that follow one bone only.
+    pub bind_bones: Vec<String>,
+    pub material: MaterialSpec,
+    /// World TRS from Extract GlobalTransform / project
+    /// transform=; identity = geometry as baked. pipe_writer
+    /// emits scale|rot|move after load(), before bind()/mat().
+    pub transform: PartTransform,
+    /// bob fur() coat chained after mat() (spec @materials);
+    /// None = bare part, Some(bare) = fur() with bob defaults.
+    pub fur: Option<FurSpec>,
+    pub visible: bool,
+    pub lod: u32,
+    /// Declared exact topological component count (project
+    /// components=<part>:<n>, declared_components.rt): Verify
+    /// requires bob pieces == n; None requires pieces == 1.
+    /// Watertight/volume/etc. still fail-close either way.
+    pub declared_components: Option<u64>,
+}
+
+/// Human-scale fog guards, not bob limits (bob 1.3.3 accepts any
+/// amount/height, even negative): density 1/m already hides a
+/// human scene within metres (spec @scene: 0.02 hides 200 m), and
+/// a fog scale height past 1000 m is a typo in a human project.
+pub const MAX_FOG_DENSITY: f64 = 1.0;
+pub const MAX_FOG_HEIGHT: f64 = 1000.0;
+
+#[derive(Drop, Clone, Debug)]
+pub struct FogSpec {
+    /// bob fog(amount=): extinction coefficient sigma per metre
+    /// (pixel-probed T=exp(-amount*distance), docs/
+    /// FOG_CALIBRATION.md), lamps/sun/glowing parts light it
+    /// (halos/beams); 0 = explicitly no fog. Bevy DistanceFog
+    /// lowers to this single sigma (hb_pbr fog.rt conversions);
+    /// bob fog() takes no colour, so the fog colour rides the
+    /// background= compensation (world colour = fog colour,
+    /// measured inscatter asymptote equal), approximate.
+    pub density: f64,
+    /// bob fog(height=m): scale height in metres,
+    /// rho(z)=amount*exp(-z/height) (probed, not a ceiling);
+    /// None omits it, uniform density stands.
+    pub height: Option<f64>,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct BuildSnapshot {
+    pub character_id: u64,
+    /// e.g. "mpfb-base/1"; Mount refuses a snapshot it cannot name.
+    pub topology_version: String,
+    /// Hash of the parameter vector; written into the .pipe header so a
+    /// generated script is traceable to exactly one parameter set.
+    pub params_hash: String,
+    pub parts: Vec<MountPart>,
+    pub rig: Option<RigSpec>,
+    pub clips: Vec<ClipSpec>,
+    pub camera: Option<CameraSpec>,
+    /// Emitted as bob light() lines, in snapshot order, after the
+    /// parts and before camera()/render() (spec @scene order).
+    pub lights: Vec<LightSpec>,
+    /// Emitted as one bob fog() line after the lights, before
+    /// camera()/render(); None = no fog line, bob default stands.
+    pub fog: Option<FogSpec>,
+    /// One bob world(color=, strength=) line after parts;
+    /// None = no line, bob default world stands.
+    pub world: Option<WorldSpec>,
+    pub render: Option<RenderSpec>,
+    /// Sidecar asset files staged beside the .pipe (project
+    /// asset= lines): glTF .bin buffers and texture pictures a
+    /// loose .gltf part references by relative URI. Not bob
+    /// parts; the driver copies them via the #hb-asset manifest.
+    pub assets: Vec<String>,
+}
+
+/// Names bob's .pipe language already owns; a part may not shadow them.
+const RESERVED: &[&str] = &[
+    "rig", "p", "t", "frame", "frames", "fps", "clip", "camera", "render",
+    "light", "world", "fog", "mat", "fur", "load", "bind", "skeleton", "pose", "cycle",
+    "move", "rot", "scale",
+    "clips", "join", "mirror", "sphere", "box", "tube", "print", "assert",
+];
+
+pub fn is_identifier(name: &str) -> bool {
+    let b = name.as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    let first = b[0];
+    if !(first == b'_' || (first >= b'a' && first <= b'z')) {
+        return false;
+    }
+    let mut i = 1;
+    while i < b.len() {
+        let c = b[i];
+        if !(c == b'_' || (c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9')) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn check_unit(what: &str, v: f64) -> MountResult<()> {
+    if v < 0.0 || v > 1.0 || v != v {
+        return Err(MountError::named("scalar out of [0,1]", what));
+    }
+    Ok(())
+}
+
+fn check_opt_unit(what: &str, v: Option<f64>) -> MountResult<()> {
+    match v {
+        Some(x) => check_unit(what, x),
+        None => Ok(()),
+    }
+}
+
+fn check_finite3(what: &str, v: (f64, f64, f64)) -> MountResult<()> {
+    if v.0.is_finite() && v.1.is_finite() && v.2.is_finite() {
+        Ok(())
+    } else {
+        Err(MountError::named("non-finite coordinate", what))
+    }
+}
+
+/// Header fields are written raw into the .pipe comment line; anything
+/// outside a conservative token charset could inject script lines.
+fn check_header_token(what: &str, s: &str) -> MountResult<()> {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return Err(MountError::named("snapshot header field is empty", what));
+    }
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        let ok = (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z')
+            || (c >= b'0' && c <= b'9') || c == b'-' || c == b'_' || c == b'.'
+            || c == b'/' || c == b'+' || c == b':';
+        if !ok {
+            return Err(MountError::named("snapshot header field is not a token", what));
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+impl BuildSnapshot {
+    /// Fail-closed validation run at Extract and again before Mount.
+    pub fn validate(&self) -> MountResult<()> {
+        check_header_token("topology_version", self.topology_version.as_str())?;
+        check_header_token("params_hash", self.params_hash.as_str())?;
+        if self.parts.is_empty() {
+            return Err(MountError::new("snapshot has no parts"));
+        }
+        let mut any_visible = false;
+        let mut v = 0;
+        while v < self.parts.len() {
+            if self.parts[v].visible {
+                any_visible = true;
+            }
+            v += 1;
+        }
+        if !any_visible {
+            return Err(MountError::new("snapshot has no visible parts"));
+        }
+        let mut i = 0;
+        while i < self.parts.len() {
+            let part = &self.parts[i];
+            if !is_identifier(part.name.as_str()) {
+                return Err(MountError::named("part name is not an identifier", part.name.as_str()));
+            }
+            let mut r = 0;
+            while r < RESERVED.len() {
+                if part.name.as_str() == RESERVED[r] {
+                    return Err(MountError::named("part name shadows a bob name", part.name.as_str()));
+                }
+                r += 1;
+            }
+            if part.source_file.is_empty() {
+                return Err(MountError::named("part has no baked source file", part.name.as_str()));
+            }
+            crate::transform_spec::validate_part_transform(
+                part.name.as_str(), &part.transform)?;
+            // Declared components: exact count >= 2, never on a
+            // preset=gltf part (already pieces-exempt); the same
+            // rule project components= parsing enforces, so a
+            // programmatic Extract cannot smuggle a looser one.
+            if let Some(n) = part.declared_components {
+                if n < 2 {
+                    return Err(MountError::named(
+                        "declared components must be >= 2", part.name.as_str()));
+                }
+                if part.material.preset.as_str() == "gltf" {
+                    return Err(MountError::named(
+                        "declared components on preset=gltf part",
+                        part.name.as_str()));
+                }
+            }
+            check_unit("material.color.r", part.material.color.0)?;
+            check_unit("material.color.g", part.material.color.1)?;
+            check_unit("material.color.b", part.material.color.2)?;
+            check_opt_unit("material.metallic", part.material.metallic)?;
+            check_opt_unit("material.roughness", part.material.roughness)?;
+            check_opt_unit("material.clearcoat", part.material.clearcoat)?;
+            check_opt_unit("material.subsurface", part.material.subsurface)?;
+            check_opt_unit("material.sheen", part.material.sheen)?;
+            if let Some(v) = part.material.sss_radius {
+                // bob accepts sss_radius=-1/100 silently (probed).
+                if !(v >= 0.0 && v <= 1.0) {
+                    return Err(MountError::new(
+                        "material sss_radius out of [0,1] metres (bob sss_radius=)"));
+                }
+            }
+            check_opt_unit("material.aniso", part.material.aniso)?;
+            check_opt_unit("material.transmission", part.material.transmission)?;
+            if let Some(v) = part.material.ior {
+                if !(v >= 1.0 && v <= 3.0) {
+                    return Err(MountError::new("material ior out of [1,3] (bob ior=)"));
+                }
+            }
+            check_opt_unit("material.alpha", part.material.alpha)?;
+            if let Some(e) = part.material.emissive {
+                check_unit("material.emissive.r", e.0)?;
+                check_unit("material.emissive.g", e.1)?;
+                check_unit("material.emissive.b", e.2)?;
+            }
+            if let Some(s) = part.material.emission {
+                // bob accepts emission=-1/100 silently (probed).
+                if !(s >= 0.0 && s <= MAX_EMISSION) {
+                    return Err(MountError::new(
+                        "material emission out of [0,1000] (bob emission=)"));
+                }
+            }
+            crate::surface_spec::validate_texture(
+                &part.material.texture, &part.material.rough_tex,
+                &part.material.bump_tex, &part.material.normal_tex,
+                part.material.texture_tscale, part.material.texture_uv)?;
+            if let Some(fur) = &part.fur {
+                crate::surface_spec::validate_fur(fur)?;
+            }
+            let mut b = 0;
+            while b < part.bind_bones.len() {
+                if !is_identifier(part.bind_bones[b].as_str()) {
+                    return Err(MountError::named(
+                        "bind bone is not an identifier", part.bind_bones[b].as_str()));
+                }
+                let mut b2 = b + 1;
+                while b2 < part.bind_bones.len() {
+                    if part.bind_bones[b2] == part.bind_bones[b] {
+                        return Err(MountError::named(
+                            "duplicate bind bone", part.bind_bones[b].as_str()));
+                    }
+                    b2 += 1;
+                }
+                b += 1;
+            }
+            if !part.bind_bones.is_empty() && self.rig.is_none() {
+                return Err(MountError::named(
+                    "bind bones without a rig", part.name.as_str()));
+            }
+            // Bind targets must be bones this rig actually has
+            // (declared + bob-mirrored for custom, spec table for
+            // biped/bird); bob would fail later with less context.
+            if let Some(rig) = &self.rig {
+                let mut bb = 0;
+                while bb < part.bind_bones.len() {
+                    if !bone_exists(rig, part.bind_bones[bb].as_str()) {
+                        return Err(MountError::named(
+                            "bind bone not in rig",
+                            part.bind_bones[bb].as_str()));
+                    }
+                    bb += 1;
+                }
+            }
+            // Bob spec @rig: eyes bind to their bones only
+            // (bind(p, "head")); a whole-pose eye would smear across
+            // the skin weights, so an unbound eye is a loud Extract
+            // bug, not a part Mount may quietly emit.
+            if EYE_REQUIRES_BIND_BONE && part.kind == PartKind::Eye
+                && part.bind_bones.is_empty() {
+                return Err(MountError::named(
+                    "eye part must bind to a bone", part.name.as_str()));
+            }
+            let mut j = i + 1;
+            while j < self.parts.len() {
+                if self.parts[j].name == part.name {
+                    return Err(MountError::named("duplicate part name", part.name.as_str()));
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        let rig_ref = match &self.rig {
+            Some(r) => Some(r),
+            None => None,
+        };
+        crate::rig_spec::validate_rig_and_clips(
+            rig_ref, self.clips.as_slice())?;
+        if let Some(cam) = &self.camera {
+            if !(cam.fov_deg > 0.0 && cam.fov_deg < 180.0) {
+                return Err(MountError::new("camera fov out of (0,180)"));
+            }
+            check_finite3("camera.at", cam.at)?;
+            check_finite3("camera.look", cam.look)?;
+            if cam.at.0 == cam.look.0 && cam.at.1 == cam.look.1
+                && cam.at.2 == cam.look.2 {
+                return Err(MountError::new("camera at == look (no view direction)"));
+            }
+            if let Some(a) = cam.aperture {
+                if !(a >= 0.0 && a <= MAX_CAMERA_APERTURE) {
+                    return Err(MountError::new(
+                        "camera aperture out of [0,1] metres"));
+                }
+            }
+            if let Some(f) = cam.focus {
+                if !(f > 0.0 && f <= MAX_CAMERA_FOCUS) {
+                    return Err(MountError::new(
+                        "camera focus out of (0,1000] metres"));
+                }
+            }
+        }
+        let mut li = 0;
+        while li < self.lights.len() {
+            let light = &self.lights[li];
+            check_finite3("light.vector", light.vector)?;
+            check_unit("light.color.r", light.color.0)?;
+            check_unit("light.color.g", light.color.1)?;
+            check_unit("light.color.b", light.color.2)?;
+            if !(light.power > 0.0) || light.power > MAX_LIGHT_POWER {
+                return Err(MountError::named(
+                    "light power out of (0,1000000]", light.kind.name()));
+            }
+            match light.kind {
+                LightKind::Sun => {
+                    if light.vector.0 == 0.0 && light.vector.1 == 0.0
+                        && light.vector.2 == 0.0 {
+                        return Err(MountError::new("sun light dir is zero"));
+                    }
+                    if light.radius.is_some() || light.look.is_some()
+                        || light.size.is_some() || light.angle_deg.is_some()
+                        || light.blend.is_some() {
+                        return Err(MountError::new(
+                            "sun light takes no radius/look/size/angle/blend"));
+                    }
+                }
+                LightKind::Point => {
+                    let radius = match light.radius {
+                        Some(r) => r,
+                        None => return Err(MountError::new(
+                            "point light needs a radius (0 = point source)")),
+                    };
+                    if !(radius >= 0.0) || radius > MAX_LIGHT_RADIUS {
+                        return Err(MountError::new(
+                            "point light radius out of [0,10]"));
+                    }
+                    if light.look.is_some() || light.size.is_some()
+                        || light.angle_deg.is_some() || light.blend.is_some() {
+                        return Err(MountError::new(
+                            "point light takes no look/size/angle/blend"));
+                    }
+                }
+                LightKind::Area => {
+                    let look = match light.look {
+                        Some(v) => v,
+                        None => return Err(MountError::new(
+                            "area light needs a look point")),
+                    };
+                    check_finite3("light.look", look)?;
+                    if look.0 == light.vector.0 && look.1 == light.vector.1
+                        && look.2 == light.vector.2 {
+                        return Err(MountError::new(
+                            "area light at == look (no facing)"));
+                    }
+                    let size = match light.size {
+                        Some(v) => v,
+                        None => return Err(MountError::new(
+                            "area light needs a size (w,h)")),
+                    };
+                    if !(size.0 > 0.0) || size.0 > MAX_LIGHT_SIZE
+                        || !(size.1 > 0.0) || size.1 > MAX_LIGHT_SIZE {
+                        return Err(MountError::new(
+                            "area light size out of (0,100] metres"));
+                    }
+                    if light.radius.is_some() || light.angle_deg.is_some()
+                        || light.blend.is_some() {
+                        return Err(MountError::new(
+                            "area light takes no radius/angle/blend"));
+                    }
+                }
+                LightKind::Spot => {
+                    let look = match light.look {
+                        Some(v) => v,
+                        None => return Err(MountError::new(
+                            "spot light needs a look point")),
+                    };
+                    check_finite3("light.look", look)?;
+                    if look.0 == light.vector.0 && look.1 == light.vector.1
+                        && look.2 == light.vector.2 {
+                        return Err(MountError::new(
+                            "spot light at == look (no facing)"));
+                    }
+                    let radius = match light.radius {
+                        Some(r) => r,
+                        None => return Err(MountError::new(
+                            "spot light needs a radius (0 = point source)")),
+                    };
+                    if !(radius >= 0.0) || radius > MAX_LIGHT_RADIUS {
+                        return Err(MountError::new(
+                            "spot light radius out of [0,10]"));
+                    }
+                    let angle = match light.angle_deg {
+                        Some(a) => a,
+                        None => return Err(MountError::new(
+                            "spot light needs an angle (degrees)")),
+                    };
+                    // bob accepts angle=200 silently; a cone past
+                    // a hemisphere is not a spot.
+                    if !(angle > 0.0 && angle < 180.0) {
+                        return Err(MountError::new(
+                            "spot light angle out of (0,180) degrees"));
+                    }
+                    let blend = match light.blend {
+                        Some(b) => b,
+                        None => return Err(MountError::new(
+                            "spot light needs a blend in [0,1]")),
+                    };
+                    if !(blend >= 0.0 && blend <= 1.0) {
+                        return Err(MountError::new(
+                            "spot light blend out of [0,1]"));
+                    }
+                    if light.size.is_some() {
+                        return Err(MountError::new(
+                            "spot light takes no size"));
+                    }
+                }
+            }
+            li += 1;
+        }
+        if let Some(w) = &self.world {
+            check_unit("world.color.r", w.color.0)?;
+            check_unit("world.color.g", w.color.1)?;
+            check_unit("world.color.b", w.color.2)?;
+            if let Some(s) = w.strength {
+                // bob accepts strength=-1/100 silently (probed).
+                if !(s >= 0.0 && s <= MAX_WORLD_STRENGTH) {
+                    return Err(MountError::new(
+                        "world strength out of [0,100] (bob world(strength=))"));
+                }
+            }
+        }
+        if let Some(f) = &self.fog {
+            // NaN fails both compares, as with bloom below.
+            if !(f.density >= 0.0 && f.density <= MAX_FOG_DENSITY) {
+                return Err(MountError::new(
+                    "fog density out of [0,1] (bob fog(amount=))"));
+            }
+            if let Some(h) = f.height {
+                if !(h > 0.0 && h <= MAX_FOG_HEIGHT) {
+                    return Err(MountError::new(
+                        "fog height out of (0,1000] metres"));
+                }
+            }
+        }
+        if let Some(r) = &self.render {
+            // bob spec limits: size at most 8192x4096 pixels in all,
+            // spp at most 65536, frames 1..10000, fps 1..1000.
+            if r.width == 0 || r.height == 0
+                || (r.width as u64) * (r.height as u64) > 8192 * 4096
+                || r.spp == 0 || r.spp > 65_536
+                || r.frames == 0 || r.frames > 10_000
+                || r.fps == 0 || r.fps > 1_000
+            {
+                return Err(MountError::new("render spec out of bob limits"));
+            }
+            if let Some(b) = r.bloom {
+                // bob spec bloom=auto|0..1; NaN fails both compares.
+                if !(b >= 0.0 && b <= 1.0) {
+                    return Err(MountError::new(
+                        "render bloom out of [0,1] (bob bloom=auto|0..1)"));
+                }
+            }
+            if let Some(s) = r.shutter {
+                // Frame fraction; bob accepts >1/negative silently.
+                if !(s >= 0.0 && s <= 1.0) {
+                    return Err(MountError::new(
+                        "render shutter out of [0,1] (frame fraction)"));
+                }
+            }
+            if let Some(e) = r.exposure {
+                if !(e >= -MAX_EXPOSURE && e <= MAX_EXPOSURE) {
+                    return Err(MountError::new(
+                        "render exposure out of [-16,16] stops"));
+                }
+            }
+            if let Some(l) = r.lens {
+                if !(l >= 0.0 && l <= 1.0) {
+                    return Err(MountError::new(
+                        "render lens out of [0,1] (bob lens=0..1)"));
+                }
+            }
+            if let Some(bn) = r.bounces {
+                if bn > MAX_BOUNCES {
+                    return Err(MountError::new(
+                        "render bounces out of [0,64]"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn part(&self, name: &str) -> Option<&MountPart> {
+        let mut i = 0;
+        while i < self.parts.len() {
+            if self.parts[i].name.as_str() == name {
+                return Some(&self.parts[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
+pub fn selftest() -> MountResult<()> {
+    let mut snap = BuildSnapshot {
+        character_id: 1,
+        topology_version: String::new(),
+        params_hash: String::new(),
+        parts: Vec::new(),
+        rig: None,
+        clips: Vec::new(),
+        camera: None,
+        lights: Vec::new(),
+        fog: None,
+        world: None,
+        render: None,
+        assets: Vec::new(),
+    };
+    snap.topology_version.push_str("mpfb-base/1");
+    snap.params_hash.push_str("test");
+    // Empty build must fail loudly, not mount nothing.
+    if snap.validate().is_ok() {
+        return Err(MountError::new("selftest: empty snapshot validated"));
+    }
+    let mut body = MountPart {
+        name: String::new(),
+        kind: PartKind::Body,
+        source_file: String::new(),
+        bind_bones: Vec::new(),
+        material: MaterialSpec::plain((0.79, 0.56, 0.42)),
+        transform: PartTransform::IDENTITY,
+        fur: None,
+        visible: true,
+        lod: 0,
+        declared_components: None,
+    };
+    body.name.push_str("body");
+    body.source_file.push_str("body.glb");
+    snap.parts.push(body);
+    snap.validate()?;
+    // Kind names round-trip through the one table; unknown is None.
+    if PartKind::from_name("eye") != Some(PartKind::Eye)
+        || PartKind::from_name("preview_only") != Some(PartKind::PreviewOnly)
+        || PartKind::from_name("spleen").is_some()
+        || PartKind::Eye.name() != "eye"
+    {
+        return Err(MountError::new("selftest: part kind name table wrong"));
+    }
+    // An eye with no bind bone is rejected; bound to head on a rig
+    // it validates (bob spec @rig eyes shape).
+    let mut eye = snap.parts[0].clone();
+    eye.name = String::new();
+    eye.name.push_str("eye_l");
+    eye.kind = PartKind::Eye;
+    eye.source_file = String::new();
+    eye.source_file.push_str("eye_l.glb");
+    snap.parts.push(eye);
+    if snap.validate().is_ok() {
+        return Err(MountError::new("selftest: unbound eye validated"));
+    }
+    let mut head = String::new();
+    head.push_str("head");
+    snap.parts[1].bind_bones.push(head);
+    let mut rig_kind = String::new();
+    rig_kind.push_str("biped");
+    snap.rig = Some(RigSpec {
+        kind: rig_kind,
+        size: 1.7,
+        joint_overrides: Vec::new(),
+        names: None,
+        root_bone: false,
+        bones: Vec::new(),
+        pose: Vec::new(),
+        pose_move: None,
+    });
+    snap.validate()?;
+    // Lights: sun + point + area validate; zero dir, sun radius,
+    // missing/oversize point radius, area at == look / bad size,
+    // out-of-range power/colour and camera at == look all fail.
+    snap.lights.push(LightSpec {
+        kind: LightKind::Sun,
+        vector: (0.4, -0.6, -1.0),
+        look: None,
+        color: (1.0, 0.95, 0.9),
+        power: 3.0,
+        radius: None,
+        size: None,
+        angle_deg: None,
+        blend: None,
+    });
+    snap.lights.push(LightSpec {
+        kind: LightKind::Point,
+        vector: (0.8, -1.2, 2.0),
+        look: None,
+        color: (1.0, 0.9, 0.8),
+        power: 40.0,
+        radius: Some(0.05),
+        size: None,
+        angle_deg: None,
+        blend: None,
+    });
+    snap.lights.push(LightSpec {
+        kind: LightKind::Area,
+        vector: (0.0, 0.0, 1.98),
+        look: Some((0.0, 0.0, 0.0)),
+        color: (1.0, 1.0, 1.0),
+        power: 30.0,
+        radius: None,
+        size: Some((0.6, 0.6)),
+        angle_deg: None,
+        blend: None,
+    });
+    snap.camera = Some(CameraSpec {
+        at: (0.595, -2.21, 1.496),
+        look: (0.0, 0.0, 0.901),
+        fov_deg: 35.0,
+        aperture: None,
+        focus: None,
+        ortho: false,
+    });
+    snap.validate()?;
+    if LightKind::from_name("sun") != Some(LightKind::Sun)
+        || LightKind::from_name("area") != Some(LightKind::Area)
+        || LightKind::from_name("spot") != Some(LightKind::Spot)
+        || LightKind::from_name("laser").is_some()
+        || LightKind::Point.name() != "point"
+        || Tonemap::from_name("agx") != Some(Tonemap::Agx)
+        || Tonemap::from_name("bogus").is_some()
+        || Tonemap::None.name() != "none"
+    {
+        return Err(MountError::new("selftest: light kind name table wrong"));
+    }
+    snap.lights[0].vector = (0.0, 0.0, 0.0);
+    if snap.validate().is_ok() {
+        return Err(MountError::new("selftest: zero sun dir validated"));
+    }
+    snap.lights[0].vector = (0.4, -0.6, -1.0);
+    snap.lights[0].radius = Some(0.1);
+    if snap.validate().is_ok() {
+        return Err(MountError::new("selftest: sun radius validated"));
+    }
+    snap.lights[0].radius = None;
+    snap.lights[1].radius = None;
+    if snap.validate().is_ok() {
+        return Err(MountError::new("selftest: point without radius validated"));
+    }
+    snap.lights[1].radius = Some(-0.5);
+    if snap.validate().is_ok() {
+        return Err(MountError::new("selftest: negative light radius validated"));
+    }
+    snap.lights[1].radius = Some(0.05);
+    snap.lights[1].power = 0.0;
+    if snap.validate().is_ok() {
+        return Err(MountError::new("selftest: zero light power validated"));
+    }
+    snap.lights[1].power = MAX_LIGHT_POWER + 1.0;
+    if snap.validate().is_ok() {
+        return Err(MountError::new("selftest: oversize light power validated"));
+    }
+    snap.lights[1].power = 40.0;
+    snap.lights[1].color = (1.5, 0.9, 0.8);
+    if snap.validate().is_ok() {
+        return Err(MountError::new("selftest: light colour >1 validated"));
+    }
+    snap.lights[1].color = (1.0, 0.9, 0.8);
+    snap.lights[2].look = Some((0.0, 0.0, 1.98));
+    if snap.validate().is_ok() {
+        return Err(MountError::new("selftest: area at == look validated"));
+    }
+    snap.lights[2].look = Some((0.0, 0.0, 0.0));
+    snap.lights[2].size = Some((0.0, 0.6));
+    if snap.validate().is_ok() {
+        return Err(MountError::new("selftest: area zero size validated"));
+    }
+    snap.lights[2].size = Some((0.6, MAX_LIGHT_SIZE + 1.0));
+    if snap.validate().is_ok() {
+        return Err(MountError::new("selftest: area oversize validated"));
+    }
+    snap.lights[2].size = None;
+    if snap.validate().is_ok() {
+        return Err(MountError::new("selftest: area without size validated"));
+    }
+    snap.lights[2].size = Some((0.6, 0.6));
+    snap.camera = Some(CameraSpec {
+        at: (0.0, 0.0, 1.0),
+        look: (0.0, 0.0, 1.0),
+        fov_deg: 35.0,
+        aperture: None,
+        focus: None,
+        ortho: false,
+    });
+    if snap.validate().is_ok() {
+        return Err(MountError::new("selftest: camera at == look validated"));
+    }
+    snap.camera = None;
+    snap.validate()?;
+    // Spot + camera lens + render knobs: valid forms validate,
+    // every out-of-range form bob silently accepts fails here.
+    snap.lights.push(LightSpec {
+        kind: LightKind::Spot,
+        vector: (0.3, -1.2, 3.2),
+        look: Some((0.0, 0.0, 0.5)),
+        color: (1.0, 0.978, 0.931),
+        power: 600.0,
+        radius: Some(0.0),
+        size: None,
+        angle_deg: Some(30.0),
+        blend: Some(0.3),
+    });
+    snap.camera = Some(CameraSpec {
+        at: (0.8, -2.95, 1.2),
+        look: (0.0, 0.0, 0.9),
+        fov_deg: 37.0,
+        aperture: Some(0.025),
+        focus: Some(3.06),
+        ortho: false,
+    });
+    snap.render = Some(RenderSpec {
+        width: 854, height: 480, spp: 16, frames: 150, fps: 30,
+        shutter: Some(0.5), exposure: Some(-0.3),
+        tonemap: Some(Tonemap::Agx), lens: Some(0.7),
+        ground: Some(false), transparent: false,
+        denoise: Some(false), bounces: Some(8), photo: false,
+        bloom: Some(0.15),
+    });
+    snap.validate()?;
+    snap.lights[3].angle_deg = Some(200.0);
+    if snap.validate().is_ok() {
+        return Err(MountError::new("selftest: spot angle 200 validated"));
+    }
+    snap.lights[3].angle_deg = Some(30.0);
+    snap.lights[3].blend = Some(2.0);
+    if snap.validate().is_ok() {
+        return Err(MountError::new("selftest: spot blend 2 validated"));
+    }
+    snap.lights[3].blend = None;
+    if snap.validate().is_ok() {
+        return Err(MountError::new("selftest: spot without blend validated"));
+    }
+    snap.lights[3].blend = Some(0.3);
+    snap.lights[0].angle_deg = Some(30.0);
+    if snap.validate().is_ok() {
+        return Err(MountError::new("selftest: sun angle validated"));
+    }
+    snap.lights[0].angle_deg = None;
+    if let Some(cam) = &mut snap.camera { cam.aperture = Some(-1.0); }
+    if snap.validate().is_ok() {
+        return Err(MountError::new("selftest: negative aperture validated"));
+    }
+    if let Some(cam) = &mut snap.camera {
+        cam.aperture = Some(0.025);
+        cam.focus = Some(-1.0);
+    }
+    if snap.validate().is_ok() {
+        return Err(MountError::new("selftest: negative focus validated"));
+    }
+    if let Some(cam) = &mut snap.camera { cam.focus = Some(3.06); }
+    if let Some(r) = &mut snap.render { r.shutter = Some(1.5); }
+    if snap.validate().is_ok() {
+        return Err(MountError::new("selftest: shutter 1.5 validated"));
+    }
+    if let Some(r) = &mut snap.render { r.shutter = Some(-0.5); }
+    if snap.validate().is_ok() {
+        return Err(MountError::new("selftest: shutter -0.5 validated"));
+    }
+    if let Some(r) = &mut snap.render {
+        r.shutter = Some(0.5);
+        r.exposure = Some(100.0);
+    }
+    if snap.validate().is_ok() {
+        return Err(MountError::new("selftest: exposure 100 validated"));
+    }
+    if let Some(r) = &mut snap.render {
+        r.exposure = Some(f64::NAN);
+    }
+    if snap.validate().is_ok() {
+        return Err(MountError::new("selftest: NaN exposure validated"));
+    }
+    if let Some(r) = &mut snap.render {
+        r.exposure = Some(-0.3);
+        r.lens = Some(1.5);
+    }
+    if snap.validate().is_ok() {
+        return Err(MountError::new("selftest: lens 1.5 validated"));
+    }
+    if let Some(r) = &mut snap.render {
+        r.lens = Some(0.7);
+        r.bounces = Some(MAX_BOUNCES + 1);
+    }
+    if snap.validate().is_ok() {
+        return Err(MountError::new("selftest: oversize bounces validated"));
+    }
+    if let Some(r) = &mut snap.render { r.bounces = Some(8); }
+    snap.validate()?;
+    snap.render = None;
+    snap.camera = None;
+    snap.lights.pop();
+    snap.validate()?;
+    // Duplicate names must fail.
+    let dup = snap.parts[0].clone();
+    snap.parts.push(dup);
+    if snap.validate().is_ok() {
+        return Err(MountError::new("selftest: duplicate part validated"));
+    }
+    snap.parts.pop();
+    // Fog: density in [0,1] (0 = explicitly no fog), height in
+    // (0,1000]; negative/oversize/NaN density and zero/negative/
+    // oversize height all fail (bob itself accepts them all).
+    snap.fog = Some(FogSpec { density: 0.08, height: Some(3.0) });
+    snap.validate()?;
+    snap.fog = Some(FogSpec { density: 0.0, height: None });
+    snap.validate()?;
+    snap.fog = Some(FogSpec { density: -0.1, height: None });
+    if snap.validate().is_ok() {
+        return Err(MountError::new("selftest: negative fog density validated"));
+    }
+    snap.fog = Some(FogSpec { density: MAX_FOG_DENSITY + 0.1, height: None });
+    if snap.validate().is_ok() {
+        return Err(MountError::new("selftest: oversize fog density validated"));
+    }
+    snap.fog = Some(FogSpec { density: f64::NAN, height: None });
+    if snap.validate().is_ok() {
+        return Err(MountError::new("selftest: NaN fog density validated"));
+    }
+    snap.fog = Some(FogSpec { density: 0.08, height: Some(0.0) });
+    if snap.validate().is_ok() {
+        return Err(MountError::new("selftest: zero fog height validated"));
+    }
+    snap.fog = Some(FogSpec { density: 0.08, height: Some(-1.0) });
+    if snap.validate().is_ok() {
+        return Err(MountError::new("selftest: negative fog height validated"));
+    }
+    snap.fog = Some(FogSpec {
+        density: 0.08, height: Some(MAX_FOG_HEIGHT + 1.0) });
+    if snap.validate().is_ok() {
+        return Err(MountError::new("selftest: oversize fog height validated"));
+    }
+    snap.fog = None;
+    snap.validate()?;
+    Ok(())
+}

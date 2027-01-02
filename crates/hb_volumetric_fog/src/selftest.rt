@@ -1,0 +1,497 @@
+// Selftests + negative probes. Returns check count.
+
+use crate::params::{
+    analytic_uniform_inscatter, hg_phase, transmittance, FogResult,
+    VolumetricFogParams,
+};
+use crate::probe::{
+    banding_rmse, hg_integral, mirror_fog, slat_columns, uniform_march,
+};
+use crate::reflection::{
+    composite_with_reflection, march_reflection, reflect_dir, reflection_origin,
+    ReflectionKind, ReflectionSegment, REFLECTION_ORIGIN_EPSILON,
+};
+use crate::raymarch::{composite, ign_jitter, march, FogLight, MarchResult};
+use crate::upsample::{bilateral_upsample, temporal_blend, FogTexel};
+
+fn check(ok: bool, what: &'static str) -> FogResult<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(crate::params::fog_err(what))
+    }
+}
+
+fn near(a: f32, b: f32, tol: f32) -> bool {
+    let d = a - b;
+    (if d < 0.0 { -d } else { d }) <= tol
+}
+
+pub fn run_all() -> FogResult<usize> {
+    let mut n = 0usize;
+
+    // Presets validate; defaults are the PlayCanvas engine
+    // shape (24 steps, half resolution).
+    VolumetricFogParams::defaults().validate()?;
+    n += 1;
+    VolumetricFogParams::bevy_volumetric().validate()?;
+    n += 1;
+    VolumetricFogParams::playcanvas_car().validate()?;
+    n += 1;
+    VolumetricFogParams::playcanvas_catapult().validate()?;
+    n += 1;
+    check(
+        VolumetricFogParams::defaults().steps == 24
+            && VolumetricFogParams::defaults().scale == 0.5,
+        "defaults must be 24 steps half res",
+    )?;
+    n += 1;
+
+    // Negative probes: every out-of-range parameter is loud.
+    let mut p = VolumetricFogParams::defaults();
+    p.steps = 3;
+    check(p.validate().is_err(), "steps below PlayCanvas range loud")?;
+    n += 1;
+    p.steps = 129;
+    check(p.validate().is_err(), "steps above PlayCanvas range loud")?;
+    n += 1;
+    p = VolumetricFogParams::defaults();
+    p.sigma = -0.01;
+    check(p.validate().is_err(), "negative sigma loud")?;
+    n += 1;
+    p = VolumetricFogParams::defaults();
+    p.anisotropy_g = 1.0;
+    check(p.validate().is_err(), "g=1 loud")?;
+    n += 1;
+    p = VolumetricFogParams::defaults();
+    p.scale = 0.0;
+    check(p.validate().is_err(), "scale 0 loud")?;
+    n += 1;
+    p = VolumetricFogParams::defaults();
+    p.albedo = 1.5;
+    check(p.validate().is_err(), "albedo > 1 loud")?;
+    n += 1;
+
+    // Sigma verbatim: T = exp(-sigma d), no hidden factor.
+    check(near(transmittance(0.06, 10.0), 0.548812, 0.00001), "T sigma .06 d10")?;
+    n += 1;
+    check(transmittance(0.0, 100.0) == 1.0, "sigma 0 exact no fog")?;
+    n += 1;
+
+    // Height: bob formula at base 0, PlayCanvas clamp above
+    // base, uniform at falloff 0.
+    let mut h = VolumetricFogParams::defaults();
+    h.sigma = 0.06;
+    h.height_falloff = 0.2;
+    check(near(h.density_at(0.0), 0.06, 0.000001), "density at z0 = sigma")?;
+    n += 1;
+    check(
+        near(h.density_at(5.0), 0.06 * 0.367879, 0.00001),
+        "density at one scale height",
+    )?;
+    n += 1;
+    check(h.density_at(-5.0) > 0.06, "bob formula z<0 denser, verbatim")?;
+    n += 1;
+    let cat = VolumetricFogParams::playcanvas_catapult();
+    check(
+        near(cat.density_at(0.0), cat.sigma, 0.0000001)
+            && near(cat.density_at(26.0), cat.sigma, 0.0000001),
+        "heightBase clamp below base",
+    )?;
+    n += 1;
+    check(
+        cat.density_at(26.0 + 71.42857) < cat.sigma * 0.4,
+        "catapult scale height ~71.4m",
+    )?;
+    n += 1;
+
+    // HG: normalised, isotropic at g=0, forward lobe grows
+    // with g, side/back ratio at g=0.5 is the GPU_EVAL
+    // registered ~2.4 (bob measured side~=back: preview
+    // differs, on record).
+    check(near(hg_integral(0.5), 1.0, 0.001), "HG g.5 integrates to 1")?;
+    n += 1;
+    check(near(hg_integral(0.6), 1.0, 0.001), "HG g.6 integrates to 1")?;
+    n += 1;
+    check(
+        near(hg_phase(0.3, 0.0), 0.07957747, 0.0000001),
+        "HG g0 isotropic 1/4pi",
+    )?;
+    n += 1;
+    check(
+        hg_phase(1.0, 0.6) > hg_phase(1.0, 0.5)
+            && hg_phase(1.0, 0.5) > hg_phase(0.0, 0.5)
+            && hg_phase(0.0, 0.5) > hg_phase(-1.0, 0.5),
+        "HG lobe ordering",
+    )?;
+    n += 1;
+
+    // Uniform march telescopes to closed form at all counts.
+    let counts = [4u32, 12, 16, 24, 64, 128];
+    let mut i = 0usize;
+    while i < counts.len() {
+        let (m, a) = uniform_march(counts[i]);
+        check(near(m, a, 0.00001), "uniform march = analytic")?;
+        n += 1;
+        i += 1;
+    }
+
+    // Zero sigma / zero distance are exact identities.
+    let mut z = VolumetricFogParams::defaults();
+    z.sigma = 0.0;
+    z.ambient_color = [1.0, 1.0, 1.0];
+    z.ambient_intensity = 1.0;
+    let mz = march(&z, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 20.0, &[], &[], 0.5);
+    check(
+        mz.transmittance == 1.0 && mz.inscatter[0] == 0.0 && mz.steps_taken == 0,
+        "sigma 0 march identity",
+    )?;
+    n += 1;
+    let scene = composite([0.2, 0.4, 0.6], &mz);
+    check(scene[0] == 0.2 && scene[2] == 0.6, "composite identity at T=1")?;
+    n += 1;
+
+    // Analytic oracle shape: saturates at albedo*S.
+    let bp = VolumetricFogParams::bevy_volumetric();
+    let far = analytic_uniform_inscatter(&bp, [2.0, 2.0, 2.0], 10000.0);
+    check(near(far[0], 1.0, 0.0001), "inscatter asymptote albedo*S")?;
+    n += 1;
+
+    // Volumetric opt-out flag actually removes the light;
+    // default-on is bob alignment.
+    let mut lp = VolumetricFogParams::defaults();
+    lp.sigma = 0.04;
+    let on = [FogLight::Directional {
+        dir_to_light: [0.0, 1.0, 0.0],
+        color: [1.0, 1.0, 1.0],
+        intensity: 10.0,
+        volumetric: true,
+    }];
+    let off = [FogLight::Directional {
+        dir_to_light: [0.0, 1.0, 0.0],
+        color: [1.0, 1.0, 1.0],
+        intensity: 10.0,
+        volumetric: false,
+    }];
+    let m_on = march(&lp, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 10.0, &on, &[], 0.5);
+    let m_off = march(&lp, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 10.0, &off, &[], 0.5);
+    check(
+        m_on.inscatter[0] > 0.1 && m_off.inscatter[0] == 0.0,
+        "volumetric flag gates light",
+    )?;
+    n += 1;
+    check(
+        near(m_on.transmittance, m_off.transmittance, 0.000001),
+        "extinction independent of light gating",
+    )?;
+    n += 1;
+
+    // Early exit: optically thick fog stops marching.
+    let mut thick = VolumetricFogParams::defaults();
+    thick.sigma = 1.0;
+    thick.steps = 128;
+    thick.max_distance = 100.0;
+    let mt = march(&thick, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 100.0, &[], &[], 0.5);
+    check(
+        mt.steps_taken < 128 && mt.transmittance < 0.01,
+        "early exit on thick fog",
+    )?;
+    n += 1;
+
+    // Jitter stays in [0,1) and rotates with frame.
+    let mut ok = true;
+    let mut y = 0u32;
+    while y < 32 {
+        let mut x = 0u32;
+        while x < 32 {
+            let j = ign_jitter(x, y, 3);
+            if j < 0.0 || j >= 1.0 {
+                ok = false;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    check(ok, "IGN jitter in [0,1)")?;
+    n += 1;
+    check(
+        ign_jitter(5, 7, 0) != ign_jitter(5, 7, 1),
+        "jitter rotates per frame",
+    )?;
+    n += 1;
+
+    // Banding at catapult's 12 steps: single-frame jitter
+    // trades staircase for noise (RMSE up, on record);
+    // jitter + temporal accumulation is the clean picture:
+    // RMSE and adjacent-pixel jump both under centre rule.
+    let (centre_rmse, _jitter_rmse, temporal_rmse, jump_centre, jump_temporal) =
+        banding_rmse();
+    check(
+        temporal_rmse < centre_rmse * 0.5,
+        "jitter+temporal halves banding RMSE",
+    )?;
+    n += 1;
+    check(
+        jump_temporal < jump_centre * 0.5,
+        "jitter+temporal removes staircase jumps",
+    )?;
+    n += 1;
+
+    // Slat columns separate (the volumetric_fog multi-column
+    // shape): gaps bright, slats dark.
+    let (peaks, gap_min, slat_max) = slat_columns();
+    check(peaks >= 3, "slat gaps form separate columns")?;
+    n += 1;
+    check(gap_min > slat_max * 3.0, "column/valley contrast")?;
+    n += 1;
+
+    // Upsample: size mismatch loud; constant buffer exact;
+    // temporal alpha 1 is identity.
+    let half = vec![
+        FogTexel { inscatter: [0.3, 0.3, 0.3], transmittance: 0.7, depth: 9.0 };
+        4
+    ];
+    let depth = vec![9.0f32; 16];
+    check(
+        bilateral_upsample(&half, 2, 2, &depth, 4, 3, 1.0).is_err(),
+        "upsample size mismatch loud",
+    )?;
+    n += 1;
+    let up = bilateral_upsample(&half, 2, 2, &depth, 4, 4, 1.0)?;
+    check(
+        up.len() == 16 && near(up[5].inscatter[0], 0.3, 0.000001)
+            && near(up[5].transmittance, 0.7, 0.000001),
+        "constant buffer upsamples exactly",
+    )?;
+    n += 1;
+    let prev = FogTexel { inscatter: [1.0, 0.0, 0.0], transmittance: 0.0, depth: 5.0 };
+    let curr = FogTexel { inscatter: [0.0, 1.0, 0.0], transmittance: 1.0, depth: 6.0 };
+    let blended = temporal_blend(&prev, &curr, 1.0);
+    check(
+        blended.inscatter[1] == 1.0 && blended.transmittance == 1.0,
+        "temporal alpha 1 identity",
+    )?;
+    n += 1;
+    let half_blend = temporal_blend(&prev, &curr, 0.5);
+    check(
+        near(half_blend.inscatter[0], 0.5, 0.000001)
+            && near(half_blend.transmittance, 0.5, 0.000001),
+        "temporal alpha .5 averages",
+    )?;
+    n += 1;
+
+    // Reflection segment marching (FOG_CHANNEL section 4,
+    // probe 7): mirror reflecting a black wall through
+    // uniform fog. Fogged reflection region brighter than
+    // no-fog and than primary-only fog; two segments
+    // telescope to the closed form over d1 + d2 and
+    // transmittances multiply.
+    let (pixel, analytic, no_fog, primary_only, refl_ins, t_product, _, _, _) =
+        mirror_fog();
+    check(pixel > no_fog && no_fog == 0.0, "mirror fog brighter than no fog")?;
+    n += 1;
+    check(
+        pixel > primary_only * 1.5 && refl_ins > 0.1,
+        "reflection segment inscatter really marched",
+    )?;
+    n += 1;
+    check(near(pixel, analytic, 0.00001), "two segments telescope d1+d2")?;
+    n += 1;
+    check(
+        near(t_product, transmittance(0.06, 20.0), 0.00001),
+        "T1*T2 = exp(-sigma*(d1+d2))",
+    )?;
+    n += 1;
+
+    // Reflection geometry helpers: floor mirror reflects
+    // down-forward to up-forward; origin offset is the
+    // registered epsilon along the normal.
+    let inv_sqrt2 = 0.70710678f32;
+    let reflected = reflect_dir([0.0, inv_sqrt2, -inv_sqrt2], [0.0, 0.0, 1.0])?;
+    check(
+        near(reflected[1], inv_sqrt2, 0.00001)
+            && near(reflected[2], inv_sqrt2, 0.00001),
+        "reflect_dir floor mirror",
+    )?;
+    n += 1;
+    let origin = reflection_origin([1.0, 2.0, 3.0], [0.0, 0.0, 2.0])?;
+    check(
+        near(origin[2], 3.0 + REFLECTION_ORIGIN_EPSILON, 0.0000001),
+        "reflection origin epsilon offset",
+    )?;
+    n += 1;
+    check(
+        reflect_dir([0.0, 2.0, 0.0], [0.0, 0.0, 1.0]).is_err(),
+        "reflect_dir non-unit loud",
+    )?;
+    n += 1;
+    check(
+        reflect_dir([0.0, 0.0, 1.0], [0.0, 0.0, 1.0]).is_err(),
+        "reflect_dir incident away from surface loud",
+    )?;
+    n += 1;
+
+    // Segment contract: d2 = 0 identity, inscatter
+    // monotone in d2 with T falling, environment d2 must
+    // equal max_distance, glossy blocked loud.
+    let mut rp = VolumetricFogParams::bevy_volumetric();
+    rp.ambient_color = [1.0, 1.0, 1.0];
+    rp.ambient_intensity = 1.0;
+    let mut seg = ReflectionSegment {
+        kind: ReflectionKind::Planar,
+        origin: [0.0, 5.0, 0.0],
+        direction: [0.0, 1.0, 0.0],
+        segment_length: 0.0,
+        hit_radiance: [0.3, 0.6, 0.9],
+    };
+    let zero = march_reflection(&rp, &seg, &[], &[], 0.5)?;
+    check(
+        zero.fogged_hit[0] == 0.3 && zero.fogged_hit[2] == 0.9
+            && zero.march.transmittance == 1.0 && !zero.truncated,
+        "reflection d2=0 identity",
+    )?;
+    n += 1;
+    seg.hit_radiance = [0.0, 0.0, 0.0];
+    seg.segment_length = 5.0;
+    let near_seg = march_reflection(&rp, &seg, &[], &[], 0.5)?;
+    seg.segment_length = 20.0;
+    let far_seg = march_reflection(&rp, &seg, &[], &[], 0.5)?;
+    check(
+        far_seg.march.inscatter[0] > near_seg.march.inscatter[0]
+            && far_seg.march.transmittance < near_seg.march.transmittance,
+        "reflection inscatter monotone in d2, T falls",
+    )?;
+    n += 1;
+    seg.kind = ReflectionKind::Environment;
+    seg.segment_length = rp.max_distance;
+    seg.hit_radiance = [1.0, 1.0, 1.0];
+    let env = march_reflection(&rp, &seg, &[], &[], 0.5)?;
+    check(
+        env.effective_length == rp.max_distance && !env.truncated
+            && env.fogged_hit[0] > 0.0,
+        "environment reflection marches to max_distance",
+    )?;
+    n += 1;
+    seg.segment_length = 10.0;
+    check(
+        march_reflection(&rp, &seg, &[], &[], 0.5).is_err(),
+        "environment d2 != max_distance loud",
+    )?;
+    n += 1;
+    seg.kind = ReflectionKind::Glossy;
+    seg.segment_length = 10.0;
+    check(
+        march_reflection(&rp, &seg, &[], &[], 0.5).is_err(),
+        "glossy reflection blocked loud, not faked",
+    )?;
+    n += 1;
+
+    // Truncation negative probe: d2 beyond max_distance
+    // marches max_distance exactly -- same result at
+    // d2 = 100 and d2 = 1000, analytic over 30, and
+    // strictly less inscatter than the untruncated
+    // asymptote, so fog past the clamp is not claimed.
+    let mut capped = rp;
+    capped.max_distance = 30.0;
+    seg.kind = ReflectionKind::Planar;
+    seg.hit_radiance = [0.0, 0.0, 0.0];
+    seg.segment_length = 100.0;
+    let trunc100 = march_reflection(&capped, &seg, &[], &[], 0.5)?;
+    seg.segment_length = 1000.0;
+    let trunc1000 = march_reflection(&capped, &seg, &[], &[], 0.5)?;
+    check(
+        trunc100.truncated && trunc1000.truncated
+            && trunc1000.effective_length == 30.0
+            && near(trunc100.fogged_hit[0], trunc1000.fogged_hit[0], 0.0000001),
+        "reflection segment truncated at max_distance",
+    )?;
+    n += 1;
+    check(
+        near(
+            trunc1000.fogged_hit[0],
+            0.5 * (1.0 - transmittance(0.06, 30.0)),
+            0.00001,
+        ) && trunc1000.fogged_hit[0] < 0.49,
+        "truncated fog = analytic30, not untruncated",
+    )?;
+    n += 1;
+
+    // Contract violations are loud, never silently fixed:
+    // non-unit direction, negative d2, negative hit,
+    // weight outside [0, 1].
+    seg.segment_length = 10.0;
+    seg.direction = [0.0, 2.0, 0.0];
+    check(
+        march_reflection(&rp, &seg, &[], &[], 0.5).is_err(),
+        "reflection non-unit direction loud",
+    )?;
+    n += 1;
+    seg.direction = [0.0, 1.0, 0.0];
+    seg.segment_length = -1.0;
+    check(
+        march_reflection(&rp, &seg, &[], &[], 0.5).is_err(),
+        "reflection negative d2 loud",
+    )?;
+    n += 1;
+    seg.segment_length = 10.0;
+    seg.hit_radiance = [-0.1, 0.0, 0.0];
+    check(
+        march_reflection(&rp, &seg, &[], &[], 0.5).is_err(),
+        "reflection negative hit radiance loud",
+    )?;
+    n += 1;
+    seg.hit_radiance = [0.0, 0.0, 0.0];
+    let ok_seg = march_reflection(&rp, &seg, &[], &[], 0.5)?;
+    let primary = march(&rp, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 5.0, &[], &[], 0.5);
+    check(
+        composite_with_reflection(&primary, [0.0, 0.0, 0.0], 1.5, &ok_seg)
+            .is_err(),
+        "reflection weight > 1 loud",
+    )?;
+    n += 1;
+
+    // HG phase follows the reflected direction: a
+    // directional light ahead of the reflected ray
+    // (forward scatter) inscatters far more than the
+    // same light behind it.
+    let mut lit = VolumetricFogParams::defaults();
+    lit.sigma = 0.06;
+    let ahead = [FogLight::Directional {
+        dir_to_light: [0.0, 1.0, 0.0],
+        color: [1.0, 1.0, 1.0],
+        intensity: 10.0,
+        volumetric: true,
+    }];
+    let behind = [FogLight::Directional {
+        dir_to_light: [0.0, -1.0, 0.0],
+        color: [1.0, 1.0, 1.0],
+        intensity: 10.0,
+        volumetric: true,
+    }];
+    let fwd = march_reflection(&lit, &seg, &ahead, &[], 0.5)?;
+    let back = march_reflection(&lit, &seg, &behind, &[], 0.5)?;
+    check(
+        fwd.march.inscatter[0] > back.march.inscatter[0] * 4.0,
+        "HG phase uses reflected direction",
+    )?;
+    n += 1;
+
+    // Cost model: half-res 24 steps vs full-res 64 at
+    // 854x480 is >10x fewer shadow taps.
+    let mut cost = VolumetricFogParams::defaults();
+    let half24 = cost.shadow_taps(854, 480);
+    cost.scale = 1.0;
+    cost.steps = 64;
+    let full64 = cost.shadow_taps(854, 480);
+    check(half24 * 10 < full64, "half24 >10x cheaper than full64")?;
+    n += 1;
+
+    let _ = MarchResult {
+        inscatter: [0.0, 0.0, 0.0],
+        transmittance: 1.0,
+        steps_taken: 0,
+    };
+    // Per-light bounding-quad march + shadow atlas tap.
+    n += crate::local_selftest::run_local()?;
+    Ok(n)
+}

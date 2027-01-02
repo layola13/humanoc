@@ -1,0 +1,916 @@
+// Line 2 self-tests and negative probes (COPYPLAN P1: every line
+// ships its own probes; P3 runs them, this phase only writes them).
+//
+// Each probe asserts one behaviour transcribed from bevy_app /
+// bevy_state / bevy_time or one PLAN iron rule. Negative probes assert
+// that forbidden things fail loudly: duplicate registration, missing
+// dependency, version mismatch, group target missing, ordering cycle,
+// unknown ordering target, ambiguity, invalid state transition,
+// invalid clock values, unbounded editor run, lifecycle violation.
+// run_selftests returns the number of probes passed; the first
+// failure aborts with a descriptive error naming the probe.
+
+use crate::app::{BatchJob, HumanApp};
+use crate::clock::{FixedClock, IntervalGate, Stopwatch, Timer, TimerMode, VirtualClock};
+use crate::error::{AppError, Namespace};
+use crate::plugin::{PluginDescriptor, PluginGroupBuilder, PluginGroupId};
+use crate::schedule::{ScheduleLabel, SystemDescriptor, SystemSet};
+use crate::state::{AppState, HookKind, NextStateKind};
+
+fn fail(probe: &str) -> AppError {
+    let mut detail = String::from("selftest probe failed: ");
+    detail.push_str(probe);
+    AppError::InvalidClock { detail }
+}
+
+fn check(condition: bool, probe: &str) -> Result<(), AppError> {
+    if condition {
+        Ok(())
+    } else {
+        Err(fail(probe))
+    }
+}
+
+// ---- Probe systems: observable only through the app log. -----------
+
+fn sys_first(app: &mut HumanApp) -> Result<(), AppError> {
+    app.note(String::from("ran:first"));
+    Ok(())
+}
+
+fn sys_second(app: &mut HumanApp) -> Result<(), AppError> {
+    app.note(String::from("ran:second"));
+    Ok(())
+}
+
+fn sys_gated(app: &mut HumanApp) -> Result<(), AppError> {
+    app.note(String::from("ran:gated"));
+    Ok(())
+}
+
+fn sys_boom(_app: &mut HumanApp) -> Result<(), AppError> {
+    Err(AppError::InvalidClock {
+        detail: String::from("probe system failure"),
+    })
+}
+
+fn log_contains(app: &HumanApp, needle: &str) -> bool {
+    let lines = app.log_lines();
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].as_str() == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn log_position(app: &HumanApp, needle: &str) -> Option<usize> {
+    let lines = app.log_lines();
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].as_str() == needle {
+            return Some(i);
+        }
+        i = i + 1;
+    }
+    None
+}
+
+fn log_count(app: &HumanApp, needle: &str) -> usize {
+    let lines = app.log_lines();
+    let mut count: usize = 0;
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].as_str() == needle {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    count
+}
+
+fn log_last_position(app: &HumanApp, needle: &str) -> Option<usize> {
+    let lines = app.log_lines();
+    let mut found: Option<usize> = None;
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].as_str() == needle {
+            found = Some(i);
+        }
+        i = i + 1;
+    }
+    found
+}
+
+// ---- Probe hooks: same-state hook sets, observable via the log. ----
+
+fn hook_exit_ready(app: &mut HumanApp) -> Result<(), AppError> {
+    app.note(String::from("hook:exit-ready"));
+    Ok(())
+}
+
+fn hook_transition_ready_ready(app: &mut HumanApp) -> Result<(), AppError> {
+    app.note(String::from("hook:transition-ready-ready"));
+    Ok(())
+}
+
+fn hook_enter_ready(app: &mut HumanApp) -> Result<(), AppError> {
+    app.note(String::from("hook:enter-ready"));
+    Ok(())
+}
+
+// The systems! manifest under test: one list expands to the name
+// table and the register function. Set chain must order Validate
+// before ParamSolve even though registration order is reversed in
+// the second app built below; here explicit after also applies.
+crate::systems! {
+    register fn register_probe_systems;
+    names const PROBE_SYSTEM_NAMES;
+    "probe.validate" => sys_first @ ScheduleLabel::Update / SystemSet::Validate
+        reads ["MacroParams"] writes ["ValidatedParams"]
+        before [] after [] states (0) exclusive false;
+    "probe.solve" => sys_second @ ScheduleLabel::Update / SystemSet::ParamSolve
+        reads ["ValidatedParams"] writes ["MorphWeights"]
+        before [] after ["probe.validate"] states (0) exclusive false;
+    "probe.gated" => sys_gated @ ScheduleLabel::Update / SystemSet::Diagnostics
+        reads [] writes []
+        before [] after [] states (AppState::Solving.mask_bit()) exclusive false;
+}
+
+fn probe_plugin(id: &str) -> PluginDescriptor {
+    PluginDescriptor::new(id, "0.1.0")
+}
+
+pub fn run_selftests() -> Result<usize, AppError> {
+    let mut passed: usize = 0;
+
+    // 1. Manifest macro expanded: name table matches the list.
+    check(PROBE_SYSTEM_NAMES.len() == 3, "systems! name table")?;
+    passed = passed + 1;
+
+    // 2. Happy path: plugin + manifest systems, headless run, order.
+    {
+        let mut app = HumanApp::new();
+        app.add_plugin(probe_plugin("probe.core"))?;
+        register_probe_systems(&mut app, "probe.core")?;
+        let exit = app.run_headless(16_667);
+        check(exit.is_success(), "headless run succeeds")?;
+        let first = log_position(&app, "ran:first");
+        let second = log_position(&app, "ran:second");
+        check(
+            first.is_some() && second.is_some() && first.unwrap() < second.unwrap(),
+            "set chain + explicit after order",
+        )?;
+        // Gated system must be skipped in Loading state, and counted.
+        check(!log_contains(&app, "ran:gated"), "state gate skips")?;
+        check(
+            app.diagnostics.systems_skipped_by_state >= 1,
+            "state skip counted",
+        )?;
+        passed = passed + 1;
+    }
+
+    // 3. Duplicate system registration fails loudly.
+    {
+        let mut app = HumanApp::new();
+        register_probe_systems(&mut app, "probe.core")?;
+        let again = register_probe_systems(&mut app, "probe.other");
+        check(again.is_err(), "duplicate system rejected")?;
+        passed = passed + 1;
+    }
+
+    // 4. Duplicate component / parameter names rejected; same name in
+    //    a different namespace is fine.
+    {
+        let mut app = HumanApp::new();
+        app.register_component("Transform", "probe.a")?;
+        check(
+            app.register_component("Transform", "probe.b").is_err(),
+            "duplicate component rejected",
+        )?;
+        app.register_parameter("Transform", "probe.b")?;
+        check(
+            app.registered_names(Namespace::Component).len() == 1,
+            "namespace isolation",
+        )?;
+        passed = passed + 1;
+    }
+
+    // 5. Invalid names rejected (empty, whitespace).
+    {
+        let mut app = HumanApp::new();
+        check(app.register_parameter("", "probe.a").is_err(), "empty name")?;
+        check(
+            app.register_parameter("macro age", "probe.a").is_err(),
+            "whitespace name",
+        )?;
+        passed = passed + 1;
+    }
+
+    // 6. Duplicate unique plugin id rejected.
+    {
+        let mut app = HumanApp::new();
+        app.add_plugin(probe_plugin("probe.dup"))?;
+        check(
+            app.add_plugin(probe_plugin("probe.dup")).is_err(),
+            "duplicate plugin rejected",
+        )?;
+        passed = passed + 1;
+    }
+
+    // 7. Missing dependency fails at prepare, naming both sides.
+    {
+        let mut app = HumanApp::new();
+        let mut plugin = probe_plugin("probe.needy");
+        plugin.dependencies.push(String::from("probe.absent"));
+        app.add_plugin(plugin)?;
+        match app.prepare() {
+            Err(AppError::MissingDependency { .. }) => {}
+            _ => return Err(fail("missing dependency error kind")),
+        }
+        check(app.state.current() == AppState::Error, "missing dep -> Error")?;
+        passed = passed + 1;
+    }
+
+    // 8. API version and topology mismatch rejected at add time.
+    {
+        let mut app = HumanApp::new();
+        let mut plugin = probe_plugin("probe.old-api");
+        plugin.api_version = String::from("hb-app/0");
+        check(app.add_plugin(plugin).is_err(), "api mismatch")?;
+        let mut plugin = probe_plugin("probe.old-topo");
+        plugin.topology_version = String::from("mpfb-base/0");
+        check(app.add_plugin(plugin).is_err(), "topology mismatch")?;
+        passed = passed + 1;
+    }
+
+    // 9. Overlapping parameter namespaces rejected.
+    {
+        let mut app = HumanApp::new();
+        let mut a = probe_plugin("probe.eye-a");
+        a.parameter_namespace = String::from("eye.");
+        app.add_plugin(a)?;
+        let mut b = probe_plugin("probe.eye-b");
+        b.parameter_namespace = String::from("eye.iris.");
+        check(app.add_plugin(b).is_err(), "namespace overlap")?;
+        passed = passed + 1;
+    }
+
+    // 10. Plugin group builder: order, set, disable, missing target.
+    {
+        let mut group = PluginGroupBuilder::new("ProbePlugins");
+        group.add(probe_plugin("probe.one"))?;
+        group.add(probe_plugin("probe.three"))?;
+        group.add_before("probe.three", probe_plugin("probe.two"))?;
+        let ids = group.enabled_ids();
+        check(
+            ids.len() == 3
+                && ids[0].as_str() == "probe.one"
+                && ids[1].as_str() == "probe.two"
+                && ids[2].as_str() == "probe.three",
+            "group add_before order",
+        )?;
+        check(
+            group.add_before("probe.absent", probe_plugin("probe.x")).is_err(),
+            "group missing target",
+        )?;
+        // P2: re-adding is a Bevy upsert (move to end, re-enable),
+        // not a duplicate error.
+        group.add(probe_plugin("probe.one"))?;
+        let ids = group.enabled_ids();
+        check(
+            ids.len() == 3 && ids[2].as_str() == "probe.one",
+            "group re-add moves to end",
+        )?;
+        check(!group.enabled("probe.absent"), "enabled absent is false")?;
+        group.disable("probe.two")?;
+        check(group.enabled_ids().len() == 2, "group disable")?;
+        check(group.disabled_ids().len() == 1, "group disabled listed")?;
+        let mut app = HumanApp::new();
+        let disabled = group.finish(&mut app)?;
+        check(disabled.len() == 1, "group finish reports disabled")?;
+        check(app.is_plugin_added("probe.one"), "group finish adds")?;
+        check(!app.is_plugin_added("probe.two"), "disabled not built")?;
+        passed = passed + 1;
+    }
+
+    // 11. Declared groups have members and distinct names.
+    {
+        check(
+            PluginGroupId::Minimal.member_ids().len() == 6,
+            "MinimalPlugins members",
+        )?;
+        check(
+            PluginGroupId::HumanDefault.member_ids().len() == 6,
+            "HumanDefaultPlugins members",
+        )?;
+        check(
+            PluginGroupId::DeepParam.member_ids().len() == 5,
+            "DeepParamPlugins members",
+        )?;
+        check(
+            PluginGroupId::Editor.member_ids().len() == 5,
+            "EditorPlugins members",
+        )?;
+        check(
+            PluginGroupId::Headless.member_ids().len() == 4,
+            "HeadlessPlugins members",
+        )?;
+        passed = passed + 1;
+    }
+
+    // 12. Ordering cycle fails at prepare.
+    {
+        let mut app = HumanApp::new();
+        let mut a = SystemDescriptor::new(
+            "probe.a",
+            "probe",
+            ScheduleLabel::Update,
+            SystemSet::Unset,
+            sys_first,
+        );
+        a.before.push(String::from("probe.b"));
+        let mut b = SystemDescriptor::new(
+            "probe.b",
+            "probe",
+            ScheduleLabel::Update,
+            SystemSet::Unset,
+            sys_second,
+        );
+        b.before.push(String::from("probe.a"));
+        app.add_system(a)?;
+        app.add_system(b)?;
+        match app.prepare() {
+            Err(AppError::OrderingCycle { .. }) => {}
+            _ => return Err(fail("ordering cycle error kind")),
+        }
+        passed = passed + 1;
+    }
+
+    // 13. Unknown ordering target fails at prepare.
+    {
+        let mut app = HumanApp::new();
+        let mut a = SystemDescriptor::new(
+            "probe.a",
+            "probe",
+            ScheduleLabel::Update,
+            SystemSet::Unset,
+            sys_first,
+        );
+        a.after.push(String::from("probe.ghost"));
+        app.add_system(a)?;
+        match app.prepare() {
+            Err(AppError::UnknownOrderingTarget { .. }) => {}
+            _ => return Err(fail("unknown target error kind")),
+        }
+        passed = passed + 1;
+    }
+
+    // 14. Ambiguous unordered write/read pair fails at prepare;
+    //     declaring the order fixes it.
+    {
+        let mut app = HumanApp::new();
+        let mut a = SystemDescriptor::new(
+            "probe.writer",
+            "probe",
+            ScheduleLabel::Update,
+            SystemSet::Unset,
+            sys_first,
+        );
+        a.writes.push(String::from("MorphWeights"));
+        let mut b = SystemDescriptor::new(
+            "probe.reader",
+            "probe",
+            ScheduleLabel::Update,
+            SystemSet::Unset,
+            sys_second,
+        );
+        b.reads.push(String::from("MorphWeights"));
+        app.add_system(a)?;
+        app.add_system(b)?;
+        match app.prepare() {
+            Err(AppError::AmbiguousSystems { .. }) => {}
+            _ => return Err(fail("ambiguity error kind")),
+        }
+        passed = passed + 1;
+    }
+
+    // 15. State machine: legal path, illegal jump, same-state kinds,
+    //     Error recovery only via Loading.
+    {
+        let mut app = HumanApp::new();
+        // P2: state just added -> state_changed on first update,
+        // initial enter delivered once.
+        check(app.state.state_changed(), "initial state_changed")?;
+        check(
+            app.state.take_initial_enter() == Some(AppState::Loading),
+            "initial enter once",
+        )?;
+        check(app.state.take_initial_enter().is_none(), "initial enter taken")?;
+        check(
+            app.state.request(AppState::Exporting).is_err(),
+            "Loading->Exporting illegal",
+        )?;
+        app.state.request(AppState::Ready)?;
+        let transition = app.state.apply_pending();
+        check(transition.is_some(), "Loading->Ready applies")?;
+        check(app.state.in_state(AppState::Ready), "in_state")?;
+        check(app.state.state_changed(), "state_changed flag")?;
+        // Same-state applies under both kinds (Bevy
+        // same_state_transition_*): PendingIfDifferent selects
+        // OnTransition only, Pending selects all three hooks.
+        app.state.request(AppState::Ready)?;
+        let same = app.state.apply_pending();
+        check(same.is_some(), "PendingIfDifferent same-state applies")?;
+        let same = same.unwrap();
+        check(
+            same.from == AppState::Ready && same.to == AppState::Ready,
+            "PendingIfDifferent identity endpoints",
+        )?;
+        check(
+            same.kind == NextStateKind::PendingIfDifferent,
+            "PendingIfDifferent kind recorded",
+        )?;
+        check(
+            !same.runs_exit_enter(),
+            "PendingIfDifferent same-state: transition only",
+        )?;
+        app.state.request_allow_same(AppState::Ready)?;
+        let same = app.state.apply_pending();
+        check(same.is_some(), "Pending same-state applies")?;
+        let same = same.unwrap();
+        check(
+            same.kind == NextStateKind::Pending,
+            "Pending kind recorded",
+        )?;
+        check(
+            same.runs_exit_enter(),
+            "Pending same-state: exit+transition+enter",
+        )?;
+        app.state.force_error();
+        check(
+            app.state.request(AppState::Solving).is_err(),
+            "Error->Solving illegal",
+        )?;
+        app.state.request(AppState::Loading)?;
+        passed = passed + 1;
+    }
+
+    // 16. Fixed clock: accumulation, step consumption, cap + discard
+    //     accounting, invalid values.
+    {
+        let mut fixed = FixedClock::from_hz(64)?;
+        check(fixed.timestep_micros() == 15_625, "64Hz timestep")?;
+        fixed.accumulate_overstep(15_625 * 3 + 100);
+        check(fixed.consume_steps() == 3, "fixed steps consumed")?;
+        check(fixed.overstep_micros() == 100, "overstep remainder")?;
+        fixed.accumulate_overstep(15_625 * 100);
+        check(fixed.consume_steps() == 8, "fixed step cap")?;
+        check(fixed.discarded_micros() > 0, "discard accounted")?;
+        check(FixedClock::from_timestep_micros(0).is_err(), "zero timestep")?;
+        check(FixedClock::from_hz(0).is_err(), "zero hz")?;
+        // Batch handoff (clock ruling): batches tile the step line,
+        // step time is index*timestep exactly, alpha is the remainder
+        // fraction, cap discard does not renumber later steps.
+        let mut batch_clock = FixedClock::from_hz(64)?;
+        batch_clock.accumulate_overstep(15_625 * 3 + 100);
+        let batch_a = batch_clock.consume_batch();
+        check(batch_a.steps == 3, "batch steps")?;
+        check(batch_a.first_step_index == 0, "batch first index")?;
+        check(batch_a.step_time_micros(0) == 0, "first step t=0")?;
+        check(batch_a.step_time_micros(2) == 31_250, "step time exact")?;
+        check(batch_a.dt_seconds() == 0.015625, "batch dt seconds")?;
+        check(batch_a.alpha() > 0.0 && batch_a.alpha() < 1.0, "batch alpha")?;
+        batch_clock.accumulate_overstep(15_625 * 100);
+        let batch_b = batch_clock.consume_batch();
+        check(batch_b.steps == 8, "batch cap")?;
+        check(batch_b.first_step_index == 3, "batch tiles after discard")?;
+        check(batch_b.step_time_micros(0) == 46_875, "no renumber on discard")?;
+        check(batch_clock.discarded_micros() > 0, "batch discard accounted")?;
+        passed = passed + 1;
+    }
+
+    // 17. Virtual clock: pause, speed, max-delta clamp.
+    {
+        let mut virt = VirtualClock::new();
+        check(virt.advance(10_000) == 10_000, "virtual passthrough")?;
+        virt.pause();
+        check(virt.advance(10_000) == 0, "virtual paused")?;
+        check(virt.effective_speed_milli() == 0, "paused speed zero")?;
+        virt.unpause();
+        virt.set_relative_speed_milli(2000)?;
+        check(virt.advance(10_000) == 20_000, "virtual double speed")?;
+        // P2: scale first, then clamp scaled delta to max (Bevy):
+        // 2x speed cannot push virtual delta past 250ms.
+        check(virt.advance(10_000_000) == 250_000, "max delta clamp")?;
+        check(virt.advance(200_000) == 250_000, "scaled clamp")?;
+        check(virt.set_relative_speed_milli(0).is_err(), "zero speed")?;
+        passed = passed + 1;
+    }
+
+    // 18. Timer / Stopwatch / IntervalGate semantics.
+    {
+        let mut timer = Timer::new(1_000, TimerMode::Repeating)?;
+        timer.tick(2_500);
+        check(timer.just_finished(), "timer just_finished")?;
+        check(timer.times_finished_this_tick() == 2, "timer repeat count")?;
+        check(timer.elapsed_micros() == 500, "timer remainder carried")?;
+        check(timer.finished(), "repeating finished on elapse tick")?;
+        timer.tick(100);
+        check(!timer.finished(), "repeating finished clears next tick")?;
+        let mut once = Timer::new(1_000, TimerMode::Once)?;
+        once.tick(5_000);
+        check(once.finished() && once.remaining_micros() == 0, "once timer")?;
+        once.tick(5_000);
+        check(!once.just_finished(), "once timer stays finished")?;
+        check(Timer::new(0, TimerMode::Once).is_err(), "zero timer")?;
+        let mut watch = Stopwatch::new();
+        watch.tick(700);
+        watch.pause();
+        watch.tick(700);
+        check(watch.elapsed_micros() == 700, "stopwatch pause")?;
+        let mut gate = IntervalGate::new(1_000)?;
+        check(!gate.tick(600), "gate closed")?;
+        check(gate.tick(600), "gate opens")?;
+        passed = passed + 1;
+    }
+
+    // 19. System failure forces Error state and error exit.
+    {
+        let mut app = HumanApp::new();
+        let boom = SystemDescriptor::new(
+            "probe.boom",
+            "probe",
+            ScheduleLabel::Update,
+            SystemSet::Unset,
+            sys_boom,
+        );
+        app.add_system(boom)?;
+        let exit = app.run_headless(1_000);
+        check(exit.is_error(), "system failure exit code")?;
+        check(app.state.current() == AppState::Error, "failure -> Error")?;
+        passed = passed + 1;
+    }
+
+    // 20. Lifecycle violations: register after prepare, run twice,
+    //     unbounded editor refused.
+    {
+        let mut app = HumanApp::new();
+        app.prepare()?;
+        check(
+            app.register_component("Late", "probe").is_err(),
+            "register after prepare",
+        )?;
+        let exit = app.run_headless(1_000);
+        check(exit.is_success(), "empty app headless")?;
+        let exit = app.run_headless(1_000);
+        check(exit.is_error(), "second run refused")?;
+        let mut editor_app = HumanApp::new();
+        let exit = editor_app.run_editor(16_667, 0);
+        check(exit.is_error(), "unbounded editor refused")?;
+        passed = passed + 1;
+    }
+
+    // 21. MCP runner: multiple requests, then shutdown.
+    {
+        let mut app = HumanApp::new();
+        register_probe_systems(&mut app, "probe.core")?;
+        app.run_mcp_request(16_667)?;
+        app.run_mcp_request(16_667)?;
+        check(app.diagnostics.updates == 2, "mcp two requests")?;
+        let exit = app.shutdown_mcp();
+        check(exit.is_success(), "mcp shutdown")?;
+        passed = passed + 1;
+    }
+
+    // 22. Batch runner: per-job outcomes, failure stops the rest
+    //     unless continue_on_error.
+    {
+        let mut app = HumanApp::new();
+        let jobs = vec![
+            BatchJob { name: String::from("job-a"), delta_micros: 1_000 },
+            BatchJob { name: String::from("job-b"), delta_micros: 1_000 },
+        ];
+        let outcomes = app.run_batch(&jobs, false);
+        check(outcomes.len() == 2, "batch outcomes")?;
+        check(outcomes[0].exit.is_success(), "batch job success")?;
+        passed = passed + 1;
+    }
+
+    // 23. Editor runner bounded loop runs exactly max_updates.
+    {
+        let mut app = HumanApp::new();
+        let exit = app.run_editor(16_667, 5);
+        check(exit.is_success(), "editor bounded run")?;
+        check(app.diagnostics.updates == 5, "editor update count")?;
+        passed = passed + 1;
+    }
+
+    // 24. Doctor lines are produced and name the schedules.
+    {
+        let mut app = HumanApp::new();
+        register_probe_systems(&mut app, "probe.core")?;
+        app.prepare()?;
+        let lines = app.doctor_lines();
+        check(lines.len() > 10, "doctor lines")?;
+        let names = app.resolved_system_names(ScheduleLabel::Update);
+        check(names.len() == 3, "resolved order listed")?;
+        check(
+            names[0].as_str() == "probe.validate",
+            "resolved order first",
+        )?;
+        passed = passed + 1;
+    }
+
+    // 25. Same-state hook sets at the host boundary (Bevy
+    //     same_state_transition_*): PendingIfDifferent identity runs
+    //     OnTransition only — OnExit/OnEnter must NOT run (negative
+    //     probe); Pending identity runs all three, in order.
+    {
+        let mut app = HumanApp::new();
+        app.add_state_hook(
+            "probe.exit-ready",
+            HookKind::OnExit,
+            AppState::Ready,
+            "probe",
+            hook_exit_ready,
+        )?;
+        app.add_transition_hook(
+            "probe.transition-ready-ready",
+            AppState::Ready,
+            AppState::Ready,
+            "probe",
+            hook_transition_ready_ready,
+        )?;
+        app.add_state_hook(
+            "probe.enter-ready",
+            HookKind::OnEnter,
+            AppState::Ready,
+            "probe",
+            hook_enter_ready,
+        )?;
+        // Loading -> Ready (PendingIfDifferent, real change): the
+        // enter hook fires once; no Ready exit/identity transition.
+        app.state.request(AppState::Ready)?;
+        app.run_mcp_request(16_667)?;
+        check(log_count(&app, "hook:enter-ready") == 1, "enter on arrival")?;
+        check(log_count(&app, "hook:exit-ready") == 0, "no exit on arrival")?;
+        check(
+            log_count(&app, "hook:transition-ready-ready") == 0,
+            "no identity transition on arrival",
+        )?;
+        // Ready -> Ready via request (PendingIfDifferent): only the
+        // transition hook may run.
+        app.state.request(AppState::Ready)?;
+        app.run_mcp_request(16_667)?;
+        check(
+            log_count(&app, "hook:transition-ready-ready") == 1,
+            "PendingIfDifferent identity runs OnTransition",
+        )?;
+        check(
+            log_count(&app, "hook:exit-ready") == 0,
+            "PendingIfDifferent identity must not run OnExit",
+        )?;
+        check(
+            log_count(&app, "hook:enter-ready") == 1,
+            "PendingIfDifferent identity must not run OnEnter",
+        )?;
+        // Ready -> Ready via request_allow_same (Pending): all
+        // three hooks run, exit before transition before enter.
+        app.state.request_allow_same(AppState::Ready)?;
+        app.run_mcp_request(16_667)?;
+        check(
+            log_count(&app, "hook:exit-ready") == 1,
+            "Pending identity runs OnExit",
+        )?;
+        check(
+            log_count(&app, "hook:transition-ready-ready") == 2,
+            "Pending identity runs OnTransition",
+        )?;
+        check(
+            log_count(&app, "hook:enter-ready") == 2,
+            "Pending identity runs OnEnter",
+        )?;
+        let exit_at = log_last_position(&app, "hook:exit-ready");
+        let transition_at = log_last_position(&app, "hook:transition-ready-ready");
+        let enter_at = log_last_position(&app, "hook:enter-ready");
+        check(
+            exit_at.is_some()
+                && transition_at.is_some()
+                && enter_at.is_some()
+                && exit_at.unwrap() < transition_at.unwrap()
+                && transition_at.unwrap() < enter_at.unwrap(),
+            "Pending identity hook order exit<transition<enter",
+        )?;
+        check(app.state.current() == AppState::Ready, "still Ready")?;
+        check(
+            app.diagnostics.transitions_applied == 3,
+            "identity transitions counted as applied",
+        )?;
+        let exit = app.shutdown_mcp();
+        check(exit.is_success(), "same-state probe shutdown")?;
+        passed = passed + 1;
+    }
+
+    // 26. Candidate 1 remainder (bevy_state resources.rs):
+    //     set_if_different preserves an existing same-target
+    //     Pending, PreviousState records the exited state, and
+    //     NextState::reset returns to Unchanged. Negative probes:
+    //     preservation must not downgrade or count a replacement,
+    //     an illegal request must not clobber the queued Pending,
+    //     queueing/resetting must not move PreviousState, and a
+    //     reset transition must run no hooks at the host boundary.
+    {
+        let mut app = HumanApp::new();
+        // PreviousState absent before the first transition, and
+        // the initial enter does not create one.
+        check(app.state.previous_state().is_none(), "no previous initially")?;
+        check(app.state.pending_kind().is_none(), "next state unchanged")?;
+        check(
+            app.state.take_initial_enter() == Some(AppState::Loading),
+            "initial enter delivered",
+        )?;
+        check(
+            app.state.previous_state().is_none(),
+            "initial enter creates no previous",
+        )?;
+        // Reset with nothing queued is a no-op.
+        app.state.reset_next_state();
+        check(app.state.apply_pending().is_none(), "reset empty applies none")?;
+        check(app.state.previous_state().is_none(), "reset empty no previous")?;
+        // set(Ready) then set_if_different(Ready): Pending kept.
+        app.state.request_allow_same(AppState::Ready)?;
+        app.state.request(AppState::Ready)?;
+        check(
+            app.state.pending() == Some(AppState::Ready),
+            "preserved pending target",
+        )?;
+        check(
+            app.state.pending_kind() == Some(NextStateKind::Pending),
+            "set_if_different must not downgrade Pending",
+        )?;
+        check(
+            app.state.replaced_requests() == 0,
+            "preservation is not a replacement",
+        )?;
+        // Illegal request fails without clobbering the queue.
+        check(
+            app.state.request(AppState::Exporting).is_err(),
+            "Loading->Exporting illegal",
+        )?;
+        check(
+            app.state.pending_kind() == Some(NextStateKind::Pending),
+            "illegal request leaves Pending queued",
+        )?;
+        check(
+            app.state.previous_state().is_none(),
+            "queueing creates no previous",
+        )?;
+        let transition = app.state.apply_pending().unwrap();
+        check(
+            transition.kind == NextStateKind::Pending,
+            "preserved Pending applies as Pending",
+        )?;
+        check(
+            app.state.previous_state().unwrap().get() == AppState::Loading,
+            "previous is exited Loading",
+        )?;
+        check(app.state.pending_kind().is_none(), "applied next unchanged")?;
+        // Identity under PendingIfDifferent still records exited:
+        // previous becomes Ready, overwriting Loading.
+        app.state.request(AppState::Ready)?;
+        check(
+            app.state.previous_state().unwrap().get() == AppState::Loading,
+            "queueing identity keeps previous",
+        )?;
+        check(app.state.apply_pending().is_some(), "identity applies")?;
+        check(
+            app.state.previous_state().unwrap().get() == AppState::Ready,
+            "identity previous is exited Ready",
+        )?;
+        // set_if_different with a different target does replace.
+        app.state.request_allow_same(AppState::Editing)?;
+        app.state.request(AppState::Ready)?;
+        check(
+            app.state.pending() == Some(AppState::Ready)
+                && app.state.pending_kind()
+                    == Some(NextStateKind::PendingIfDifferent),
+            "different target replaces Pending",
+        )?;
+        check(app.state.replaced_requests() == 1, "replacement counted")?;
+        // Reset cancels it: nothing applies, nothing else moves.
+        app.state.reset_next_state();
+        app.state.reset_next_state();
+        check(app.state.pending().is_none(), "reset clears pending")?;
+        check(app.state.pending_kind().is_none(), "reset clears kind")?;
+        check(app.state.apply_pending().is_none(), "reset applies none")?;
+        check(app.state.current() == AppState::Ready, "reset keeps current")?;
+        check(
+            app.state.previous_state().unwrap().get() == AppState::Ready,
+            "reset keeps previous",
+        )?;
+        // A fresh request after reset queues and applies normally.
+        app.state.request(AppState::Editing)?;
+        check(app.state.apply_pending().is_some(), "request after reset")?;
+        check(
+            app.state.previous_state().unwrap().get() == AppState::Ready,
+            "previous Ready before Editing",
+        )?;
+        // force_error records previous only when it actually moves.
+        check(app.state.force_error(), "force error from Editing")?;
+        check(
+            app.state.previous_state().unwrap().get() == AppState::Editing,
+            "forced previous is Editing",
+        )?;
+        check(app.state.force_error(), "force error while in Error")?;
+        check(
+            app.state.previous_state().unwrap().get() == AppState::Editing,
+            "re-force must not overwrite previous with Error",
+        )?;
+        passed = passed + 1;
+    }
+    // 27. Host boundary for group 26: preserved Pending identity
+    //     runs exit and enter (a downgrade would skip both); a
+    //     reset identity runs no hooks and applies no transition.
+    {
+        let mut app = HumanApp::new();
+        app.add_state_hook(
+            "probe.exit-ready",
+            HookKind::OnExit,
+            AppState::Ready,
+            "probe",
+            hook_exit_ready,
+        )?;
+        app.add_transition_hook(
+            "probe.transition-ready-ready",
+            AppState::Ready,
+            AppState::Ready,
+            "probe",
+            hook_transition_ready_ready,
+        )?;
+        app.add_state_hook(
+            "probe.enter-ready",
+            HookKind::OnEnter,
+            AppState::Ready,
+            "probe",
+            hook_enter_ready,
+        )?;
+        app.state.request(AppState::Ready)?;
+        app.run_mcp_request(16_667)?;
+        check(log_count(&app, "hook:enter-ready") == 1, "enter on arrival")?;
+        check(
+            app.state.previous_state().unwrap().get() == AppState::Loading,
+            "host previous Loading",
+        )?;
+        app.state.request_allow_same(AppState::Ready)?;
+        app.state.request(AppState::Ready)?;
+        app.run_mcp_request(16_667)?;
+        check(
+            log_count(&app, "hook:exit-ready") == 1,
+            "preserved Pending identity runs OnExit",
+        )?;
+        check(
+            log_count(&app, "hook:transition-ready-ready") == 1,
+            "preserved Pending identity runs OnTransition",
+        )?;
+        check(
+            log_count(&app, "hook:enter-ready") == 2,
+            "preserved Pending identity runs OnEnter",
+        )?;
+        check(
+            app.state.previous_state().unwrap().get() == AppState::Ready,
+            "host identity previous Ready",
+        )?;
+        app.state.request_allow_same(AppState::Ready)?;
+        app.state.reset_next_state();
+        app.run_mcp_request(16_667)?;
+        check(
+            log_count(&app, "hook:exit-ready") == 1,
+            "reset identity must not run OnExit",
+        )?;
+        check(
+            log_count(&app, "hook:transition-ready-ready") == 1,
+            "reset identity must not run OnTransition",
+        )?;
+        check(
+            log_count(&app, "hook:enter-ready") == 2,
+            "reset identity must not run OnEnter",
+        )?;
+        check(
+            app.diagnostics.transitions_applied == 2,
+            "reset applies no transition",
+        )?;
+        check(app.state.current() == AppState::Ready, "reset stays Ready")?;
+        let exit = app.shutdown_mcp();
+        check(exit.is_success(), "candidate1 remainder shutdown")?;
+        passed = passed + 1;
+    }
+
+    // 28-30. Owned-World journey + registration/command negatives
+    //     (selftest_world.rt, line 2 P0).
+    passed = passed + crate::selftest_world::run_world_selftests()?;
+
+    Ok(passed)
+}

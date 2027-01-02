@@ -1,0 +1,398 @@
+// GLB/glTF + scene-archive loader selftests (line 4): the
+// AssetServer truly loads GLB assets (typed Handle, labeled
+// Scene/Mesh, external dependencies), and a scene archive
+// round-trips parameters + structure through the server.
+// Negative fixtures must fail loudly, never load half-way.
+
+use crate::error::AssetError;
+use crate::glb::{parse_gltf, GlbAsset, GlbMeshAsset, GlbSceneAsset};
+use crate::handle::{Asset, AssetPath};
+use crate::loader::SceneArchiveAsset;
+use crate::params::ParamValue;
+use crate::scene::{
+    AssetRefRecord, ComponentRecord, FieldRecord, SceneArchive, SceneEntity,
+    SceneEntityId,
+};
+use crate::selftest::{check, expect_err};
+use crate::server::{AssetServer, LoadState};
+use crate::util;
+
+fn push_u32_le(out: &mut Vec<u8>, v: u32) {
+    out.push((v & 0xff) as u8);
+    out.push(((v >> 8) & 0xff) as u8);
+    out.push(((v >> 16) & 0xff) as u8);
+    out.push(((v >> 24) & 0xff) as u8);
+}
+
+/// Build a spec-shaped GLB: JSON chunk space-padded to 4, BIN
+/// chunk zero-padded to 4, header length exact.
+fn make_glb(json: &str, bin: &[u8]) -> Vec<u8> {
+    let mut json_bytes = util::bytes_of(json);
+    while json_bytes.len() % 4 != 0 {
+        json_bytes.push(b' ');
+    }
+    let mut bin_bytes: Vec<u8> = Vec::new();
+    for b in bin.iter() {
+        bin_bytes.push(*b);
+    }
+    while bin_bytes.len() % 4 != 0 {
+        bin_bytes.push(0);
+    }
+    let total = 12 + 8 + json_bytes.len()
+        + if bin_bytes.is_empty() { 0 } else { 8 + bin_bytes.len() };
+    let mut out: Vec<u8> = Vec::new();
+    for b in "glTF".as_bytes().iter() {
+        out.push(*b);
+    }
+    push_u32_le(&mut out, 2);
+    push_u32_le(&mut out, total as u32);
+    push_u32_le(&mut out, json_bytes.len() as u32);
+    for b in "JSON".as_bytes().iter() {
+        out.push(*b);
+    }
+    for b in json_bytes.iter() {
+        out.push(*b);
+    }
+    if !bin_bytes.is_empty() {
+        push_u32_le(&mut out, bin_bytes.len() as u32);
+        out.push(b'B');
+        out.push(b'I');
+        out.push(b'N');
+        out.push(0);
+        for b in bin_bytes.iter() {
+            out.push(*b);
+        }
+    }
+    out
+}
+
+const BODY_JSON: &str = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"selftest\"},\
+\"scene\":0,\"scenes\":[{\"name\":\"main\",\"nodes\":[0]}],\
+\"nodes\":[{\"name\":\"root\",\"translation\":[1,2,3],\"children\":[1]},\
+{\"name\":\"arm\",\"mesh\":0,\"rotation\":[0,0,0.70710678,0.70710678],\"scale\":[2,2,2]},\
+{\"name\":\"posed\",\"matrix\":[0,2,0,0,-2,0,0,0,0,0,2,0,5,0,0,1]}],\
+\"meshes\":[{\"name\":\"body\",\"primitives\":[{\"attributes\":{\"POSITION\":0},\"material\":0},\
+{\"attributes\":{\"POSITION\":0}}]}],\
+\"materials\":[{\"name\":\"skin\"}],\
+\"buffers\":[{\"byteLength\":16}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":16}],\
+\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":1,\"type\":\"VEC3\"}]}";
+
+fn approx(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-6
+}
+
+pub fn run() -> Result<usize, AssetError> {
+    let mut n = 0usize;
+    let bin: [u8; 16] = [0; 16];
+    let glb = make_glb(BODY_JSON, &bin);
+
+    // Direct parse: structure, TRS, matrix decomposition.
+    let asset = parse_gltf(glb.as_slice())?;
+    check(asset.is_glb_container && asset.bin_len == 16, "glb envelope")?;
+    check(asset.default_scene == Some(0), "glb default scene")?;
+    check(
+        asset.scenes.len() == 1
+            && asset.scenes[0].roots.len() == 1
+            && asset.scenes[0].roots[0] == 0,
+        "glb scene roots",
+    )?;
+    check(asset.nodes.len() == 3 && asset.nodes[1].mesh == Some(0), "glb nodes")?;
+    check(
+        asset.nodes[0].translation == (1.0, 2.0, 3.0),
+        "glb node translation",
+    )?;
+    check(
+        approx(asset.nodes[1].rotation.2, 0.70710678)
+            && asset.nodes[1].scale == (2.0, 2.0, 2.0),
+        "glb node rotation/scale",
+    )?;
+    // Matrix node: scale 2, rotZ 90, translation (5,0,0).
+    check(
+        asset.nodes[2].translation == (5.0, 0.0, 0.0)
+            && approx(asset.nodes[2].scale.0, 2.0)
+            && approx(asset.nodes[2].rotation.2, 0.70710678),
+        "glb matrix decomposed to TRS",
+    )?;
+    check(
+        asset.meshes.len() == 1
+            && asset.meshes[0].primitive_count == 2
+            && asset.meshes[0].primitive_materials.len() == 2
+            && asset.meshes[0].primitive_materials[0] == Some(0)
+            && asset.meshes[0].primitive_materials[1].is_none(),
+        "glb mesh inventory",
+    )?;
+    let parents = asset.node_parents();
+    check(
+        parents.len() == 3
+            && parents[0].is_none()
+            && parents[1] == Some(0)
+            && parents[2].is_none(),
+        "glb parents",
+    )?;
+    check(asset.encode() == glb, "glb encode is byte-exact")?;
+    n += 9;
+
+    // Typed Handle load through the server (bevy load::<T> shape).
+    let server = AssetServer::new()?;
+    let handle = server.load::<GlbAsset>("parts/body.glb")?;
+    check(
+        server.load_state(handle.untyped_id()) == LoadState::Loading,
+        "glb starts loading",
+    )?;
+    server.provide_bytes("parts/body.glb", glb.clone())?;
+    server.pump()?;
+    check(
+        server.load_state(handle.untyped_id()) == LoadState::Loaded,
+        "glb loaded after pump",
+    )?;
+    let decoded = server.decode::<GlbAsset>(handle.untyped_id())?;
+    check(decoded.nodes.len() == 3, "glb decode via handle")?;
+    // Same (path, type) load returns the same entry.
+    let again = server.load::<GlbAsset>("parts/body.glb")?;
+    check(again.untyped_id() == handle.untyped_id(), "glb load dedupes")?;
+    // Untyped load picks the gltf loader by extension, unambiguously.
+    let untyped = server.load_untyped("parts/other.glb")?;
+    check(
+        untyped.type_id() == GlbAsset::TYPE_ID,
+        "glb untyped load type",
+    )?;
+    n += 5;
+
+    // Labeled sub-assets (bevy #Scene0 / #Mesh0), container first.
+    let scene_handle = server.load::<GlbSceneAsset>("parts/body.glb#Scene0")?;
+    let mesh_handle = server.load::<GlbMeshAsset>("parts/body.glb#Mesh0")?;
+    server.pump()?;
+    check(
+        server.load_state(scene_handle.untyped_id()) == LoadState::Loaded,
+        "labeled scene loaded",
+    )?;
+    let scene_asset = server.decode::<GlbSceneAsset>(scene_handle.untyped_id())?;
+    check(
+        scene_asset.name == "main"
+            && scene_asset.roots.len() == 1
+            && scene_asset.roots[0] == 0,
+        "labeled scene payload",
+    )?;
+    let mesh_asset = server.decode::<GlbMeshAsset>(mesh_handle.untyped_id())?;
+    check(
+        mesh_asset.name == "body" && mesh_asset.primitive_count == 2,
+        "labeled mesh payload",
+    )?;
+    // A label the container does not provide fails on pump and
+    // lands in Failed state, never silently Loaded.
+    let missing = server.load::<GlbSceneAsset>("parts/body.glb#Scene9")?;
+    check(server.pump().is_err(), "missing label pump fails")?;
+    match server.load_state(missing.untyped_id()) {
+        LoadState::Failed(_) => {}
+        _ => {
+            return Err(AssetError::Malformed(util::text(
+                "selftest failed: Scene9 resolved",
+            )));
+        }
+    }
+    n += 4;
+
+    // External buffer/image dependencies gate recursive state.
+    let ext_json = "{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"nodes\":[0]}],\
+\"nodes\":[{\"name\":\"root\"}],\
+\"buffers\":[{\"uri\":\"buf.bin\",\"byteLength\":4}],\
+\"images\":[{\"uri\":\"tex.png\"}]}";
+    let ext_server = AssetServer::new()?;
+    let ext = ext_server.load::<GlbAsset>("parts/ext.gltf")?;
+    ext_server.provide_bytes("parts/ext.gltf", util::bytes_of(ext_json))?;
+    ext_server.pump()?;
+    check(
+        ext_server.load_state(ext.untyped_id()) == LoadState::Loaded,
+        "gltf text loaded",
+    )?;
+    check(
+        ext_server.recursive_dependency_load_state(ext.untyped_id())?
+            == LoadState::Loading,
+        "external deps still loading",
+    )?;
+    ext_server.provide_bytes("parts/buf.bin", util::bytes_of("bin!"))?;
+    ext_server.provide_bytes("parts/tex.png", util::bytes_of("png!"))?;
+    ext_server.pump()?;
+    check(
+        ext_server.recursive_dependency_load_state(ext.untyped_id())?
+            == LoadState::Loaded,
+        "external deps loaded recursively",
+    )?;
+    n += 3;
+
+    // Scene archive round-trip through the server: parameters +
+    // structure + a pinned-type asset_ref dependency.
+    let mut archive = SceneArchive::new("Ada");
+    archive.entities.push(SceneEntity {
+        id: SceneEntityId::new(0, 0),
+        name: util::text("Character"),
+        parent: None,
+        components: {
+            let mut v: Vec<ComponentRecord> = Vec::new();
+            v.push(ComponentRecord {
+                name: util::text("CharacterId"),
+                fields: {
+                    let mut f: Vec<FieldRecord> = Vec::new();
+                    f.push(FieldRecord {
+                        name: util::text("value"),
+                        value: ParamValue::I64(7),
+                    });
+                    f
+                },
+            });
+            v
+        },
+    });
+    archive.entities.push(SceneEntity {
+        id: SceneEntityId::new(1, 0),
+        name: util::text("Hair"),
+        parent: Some(SceneEntityId::new(0, 0)),
+        components: Vec::new(),
+    });
+    archive
+        .params
+        .push((util::text("macro.age"), ParamValue::F32(0.42)));
+    archive.morph_weights.push((util::text("nose-width"), 0.25));
+    archive.asset_refs.push(AssetRefRecord {
+        slot: util::text("hair"),
+        type_name: util::text("hair-preset"),
+        path: AssetPath::parse("hair/style-07.packed")?,
+        checksum: None,
+    });
+    let archive_text = archive.serialize();
+    let save_server = AssetServer::new()?;
+    let save = save_server.load::<SceneArchiveAsset>("saves/ada.scene")?;
+    save_server.provide_bytes(
+        "saves/ada.scene",
+        util::bytes_of(archive_text.as_str()),
+    )?;
+    save_server.pump()?;
+    check(
+        save_server.load_state(save.untyped_id()) == LoadState::Loaded,
+        "scene archive loaded via server",
+    )?;
+    check(
+        save_server.recursive_dependency_load_state(save.untyped_id())?
+            == LoadState::Loading,
+        "scene asset_ref dependency gates recursive state",
+    )?;
+    let loaded = save_server.decode::<SceneArchiveAsset>(save.untyped_id())?;
+    check(loaded.archive()? == archive, "scene archive round-trip lossless")?;
+    check(
+        loaded.packed == util::bytes_of(archive_text.as_str()),
+        "scene archive stored canonical",
+    )?;
+    // The pinned-type dependency loads as hair-preset, not a guess.
+    save_server.provide_bytes("hair/style-07.packed", util::bytes_of("hair!"))?;
+    save_server.pump()?;
+    check(
+        save_server.recursive_dependency_load_state(save.untyped_id())?
+            == LoadState::Loaded,
+        "scene dependency loaded recursively",
+    )?;
+    n += 5;
+
+    // Negative fixtures: every one loud.
+    let mut bad_magic = glb.clone();
+    bad_magic[0] = b'X';
+    expect_err(parse_gltf(bad_magic.as_slice()), "bad magic / not json")?;
+    let mut truncated = glb.clone();
+    truncated.pop();
+    expect_err(parse_gltf(truncated.as_slice()), "truncated glb")?;
+    expect_err(
+        parse_gltf(make_glb("{\"asset\":{\"version\":\"1.0\"}}", &[]).as_slice()),
+        "gltf version 1.0 refused",
+    )?;
+    expect_err(
+        parse_gltf(make_glb("{\"scenes\":[]}", &[]).as_slice()),
+        "missing asset.version refused",
+    )?;
+    expect_err(
+        parse_gltf(
+            make_glb(
+                "{\"asset\":{\"version\":\"2.0\"},\"extensionsUsed\":[\"KHR_draco_mesh_compression\"],\
+\"extensionsRequired\":[\"KHR_draco_mesh_compression\"]}",
+                &[],
+            )
+            .as_slice(),
+        ),
+        "required draco refused",
+    )?;
+    expect_err(
+        parse_gltf(
+            make_glb(
+                "{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"children\":[7]}]}",
+                &[],
+            )
+            .as_slice(),
+        ),
+        "child index out of range refused",
+    )?;
+    expect_err(
+        parse_gltf(
+            make_glb(
+                "{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"children\":[1]},{\"children\":[0]}]}",
+                &[],
+            )
+            .as_slice(),
+        ),
+        "node cycle refused",
+    )?;
+    expect_err(
+        parse_gltf(
+            make_glb(
+                "{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"nodes\":[1]}],\
+\"nodes\":[{\"children\":[1]},{}]}",
+                &[],
+            )
+            .as_slice(),
+        ),
+        "scene root also child refused",
+    )?;
+    expect_err(
+        parse_gltf(
+            make_glb(
+                "{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"rotation\":[0,0,0,2]}]}",
+                &[],
+            )
+            .as_slice(),
+        ),
+        "non-unit rotation refused",
+    )?;
+    expect_err(
+        parse_gltf(
+            make_glb(
+                "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"uri\":\"data:application/octet-stream;base64,AAAA\",\"byteLength\":3}]}",
+                &[],
+            )
+            .as_slice(),
+        ),
+        "data uri blocked loudly",
+    )?;
+    expect_err(
+        parse_gltf(
+            make_glb(
+                "{\"asset\":{\"version\":\"2.0\"},\"asset\":{\"version\":\"2.0\"}}",
+                &[],
+            )
+            .as_slice(),
+        ),
+        "duplicate json key refused",
+    )?;
+    // Garbage scene bytes no longer "load" through the packed path.
+    let garbage_server = AssetServer::new()?;
+    let garbage = garbage_server.load::<SceneArchiveAsset>("saves/bad.scene")?;
+    garbage_server.provide_bytes("saves/bad.scene", util::bytes_of("not a scene"))?;
+    let pump_result = garbage_server.pump();
+    let garbage_failed = match garbage_server.load_state(garbage.untyped_id()) {
+        LoadState::Failed(_) => true,
+        _ => false,
+    };
+    check(
+        pump_result.is_err() || garbage_failed,
+        "garbage scene archive fails loudly",
+    )?;
+    n += 12;
+
+    Ok(n)
+}

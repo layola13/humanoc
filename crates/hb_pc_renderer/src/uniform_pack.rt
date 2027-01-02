@@ -1,0 +1,876 @@
+// Lighting uniform packing CPU evaluation, from
+// playcanvas/engine (MIT) c76b6ff:
+//   src/scene/lighting/lights-buffer.js  clustered lights
+//     texture row layout (9 RGBA32F texels per light) and
+//     addLightData() field placement
+//   src/scene/light.js  updateClusteredFlags /
+//     getClusteredFlags bit layout, updateClusterData colour
+//     and cone-angle half packing (versine hybrid),
+//     _getUniformBiasValues per light type
+//   src/scene/lighting/light-slot-uniforms.js  per-slot uniform
+//     format list (appendFormats) and directional dispatch
+//     values (shadowParams, cascade distances/blend, PCSS
+//     camera/cascade params, shadow search area)
+//   src/core/math/float-packing.js  float2Half semantics
+//     (round-to-nearest-even; reimplemented arithmetically from
+//     f64, so double-rounding through f32 upstream can differ
+//     only within half an f32 ulp of a half boundary)
+//
+// Packing is evaluated for real on CPU; uploading the texture /
+// uniform buffer and sampling it in lit shaders stays GPU/
+// blocked on bob. bob traced is the sole acceptance render.
+
+use crate::cascade_fit::CascadeFit;
+use crate::error::{check_finite, check_finite3, PcError, PcResult};
+use crate::exec_math::{v_norm, Mat4, Vec3, DEG_TO_RAD};
+
+/// constants.js light types / falloff / mask bits.
+pub const LIGHTTYPE_DIRECTIONAL: i64 = 0;
+pub const LIGHTTYPE_OMNI: i64 = 1;
+pub const LIGHTTYPE_SPOT: i64 = 2;
+pub const LIGHTFALLOFF_LINEAR: i64 = 0;
+pub const LIGHTFALLOFF_INVERSESQUARED: i64 = 1;
+pub const MASK_AFFECT_DYNAMIC: i64 = 1;
+pub const MASK_AFFECT_LIGHTMAPPED: i64 = 2;
+/// constants.js LIGHT_COLOR_DIVIDER.
+pub const LIGHT_COLOR_DIVIDER: f64 = 100.0;
+/// Light defaults: cascadeBlend 0, penumbraSize 1, cookie 1.
+pub const CASCADE_BLEND_DEFAULT: f64 = 0.0;
+pub const PENUMBRA_SIZE_DEFAULT: f64 = 1.0;
+
+/// Round to nearest integer, ties to even (x >= 0).
+fn round_rne(x: f64) -> f64 {
+    let f = x.floor();
+    let frac = x - f;
+    if frac > 0.5 {
+        f + 1.0
+    } else if frac < 0.5 {
+        f
+    } else if (f as i64) % 2 == 0 {
+        f
+    } else {
+        f + 1.0
+    }
+}
+
+/// FloatPacking.float2Half: IEEE 754 binary16 bits as i64.
+pub fn float2half(value: f64) -> i64 {
+    if value.is_nan() {
+        return 0x7e00;
+    }
+    let sign: i64 = if value < 0.0 || (value == 0.0 && (1.0 / value) < 0.0) {
+        0x8000
+    } else {
+        0
+    };
+    let a = value.abs();
+    if a == 0.0 {
+        return sign;
+    }
+    if !a.is_finite() || a >= 65520.0 {
+        return sign | 0x7c00;
+    }
+    // Normalise a = m * 2^e with m in [1, 2); scaling by powers
+    // of two is exact.
+    let mut m = a;
+    let mut e = 0i64;
+    while m >= 2.0 {
+        m *= 0.5;
+        e += 1;
+    }
+    while m < 1.0 {
+        m *= 2.0;
+        e -= 1;
+    }
+    if e > 15 {
+        return sign | 0x7c00;
+    }
+    if e >= -14 {
+        let mut mant = round_rne((m - 1.0) * 1024.0) as i64;
+        if mant == 1024 {
+            mant = 0;
+            e += 1;
+            if e > 15 {
+                return sign | 0x7c00;
+            }
+        }
+        sign | ((e + 15) << 10) | mant
+    } else {
+        // Denormal: units of 2^-24; may round up to min normal.
+        sign | (round_rne(a * 16777216.0) as i64)
+    }
+}
+
+/// Inverse of float2half (probe/decode side).
+pub fn half2float(bits: i64) -> PcResult<f64> {
+    if bits < 0 || bits > 0xffff {
+        return Err(PcError::new("half bits outside 16-bit range"));
+    }
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let e = (bits >> 10) & 0x1f;
+    let mant = (bits & 0x3ff) as f64;
+    if e == 31 {
+        return Ok(if mant == 0.0 {
+            sign * f64::INFINITY
+        } else {
+            f64::NAN
+        });
+    }
+    if e == 0 {
+        return Ok(sign * mant * (1.0 / 16777216.0));
+    }
+    let mut scale = 1.0f64;
+    let mut k = e - 15;
+    while k > 0 {
+        scale *= 2.0;
+        k -= 1;
+    }
+    while k < 0 {
+        scale *= 0.5;
+        k += 1;
+    }
+    Ok(sign * (1.0 + mant / 1024.0) * scale)
+}
+
+/// channelMap (light.js): cookie channel swizzle codes.
+pub fn cookie_channel_code(channel: &str) -> PcResult<i64> {
+    match channel {
+        "rrr" => Ok(0b0001),
+        "ggg" => Ok(0b0010),
+        "bbb" => Ok(0b0100),
+        "aaa" => Ok(0b1000),
+        "rgb" => Ok(0b0111),
+        _ => Err(PcError::new("unknown cookie channel")),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ClusteredFlagInput {
+    pub light_type: i64,
+    /// LIGHTSHAPE_* (0 punctual, 1 rect, 2 disk, 3 sphere).
+    pub shape: i64,
+    pub falloff_mode: i64,
+    pub cookie_channel: &'static str,
+    /// Light mask; dynamic/lightmapped bits derive from it.
+    pub mask: i64,
+}
+
+/// Light.updateClusteredFlags constant bits (must match the
+/// clusteredLight shader chunk): spot 30, shape 29-28, falloff
+/// 27, cookie channel 26-23, dynamic 22, lightmapped 21.
+pub fn clustered_flags_constant(input: &ClusteredFlagInput) -> PcResult<i64> {
+    if input.light_type < 0 || input.light_type > 2 {
+        return Err(PcError::new("unknown light type"));
+    }
+    if input.shape < 0 || input.shape > 3 {
+        return Err(PcError::new("unknown light shape"));
+    }
+    if input.falloff_mode < 0 || input.falloff_mode > 1 {
+        return Err(PcError::new("unknown light falloff mode"));
+    }
+    let channel = cookie_channel_code(input.cookie_channel)?;
+    let is_dynamic = input.mask & MASK_AFFECT_DYNAMIC != 0;
+    let is_lightmapped = input.mask & MASK_AFFECT_LIGHTMAPPED != 0;
+    Ok(((if input.light_type == LIGHTTYPE_SPOT { 1 } else { 0 }) << 30)
+        | ((input.shape & 0x3) << 28)
+        | ((input.falloff_mode & 0x1) << 27)
+        | ((channel & 0xf) << 23)
+        | ((if is_dynamic { 1 } else { 0 }) << 22)
+        | ((if is_lightmapped { 1 } else { 0 }) << 21))
+}
+
+/// Light.getClusteredFlags: dynamic low bits, shadow intensity
+/// in bits 7-0 (0 when not casting), cookie intensity 15-8.
+/// Intensities floor(intensity * 255) masked to a byte, copied.
+pub fn clustered_flags(
+    constant: i64,
+    cast_shadows: bool,
+    use_cookie: bool,
+    shadow_intensity: f64,
+    cookie_intensity: f64,
+) -> PcResult<i64> {
+    check_finite("shadowIntensity", shadow_intensity)?;
+    check_finite("cookieIntensity", cookie_intensity)?;
+    let shadow_byte = if cast_shadows {
+        (shadow_intensity * 255.0).floor() as i64 & 0xff
+    } else {
+        0
+    };
+    let cookie_byte = if use_cookie {
+        (cookie_intensity * 255.0).floor() as i64 & 0xff
+    } else {
+        0
+    };
+    Ok(constant | shadow_byte | (cookie_byte << 8))
+}
+
+/// Light.updateClusterData: six 16-bit lanes. Colour lanes are
+/// half(clamp(colorLinear / 100, 0, 65504)); lane 3 is the angle
+/// format flags; lanes 4/5 are inner/outer cone cosines shrunk
+/// by 0.99, stored as versine (1-cos) when cos > 0.5.
+pub fn clustered_data16(
+    color_linear: Vec3,
+    inner_cone_deg: f64,
+    outer_cone_deg: f64,
+) -> PcResult<[i64; 6]> {
+    check_finite3("light colour", color_linear)?;
+    check_finite("innerConeAngle", inner_cone_deg)?;
+    check_finite("outerConeAngle", outer_cone_deg)?;
+    if inner_cone_deg < 0.0 || outer_cone_deg < inner_cone_deg
+        || outer_cone_deg > 90.0
+    {
+        return Err(PcError::new("spot cone angles invalid"));
+    }
+    let lane = |c: f64| float2half((c / LIGHT_COLOR_DIVIDER).max(0.0).min(65504.0));
+    let mut flags = 0i64;
+    let mut inner_cos = (inner_cone_deg * 0.99 * DEG_TO_RAD).cos();
+    if inner_cos > 0.5 {
+        inner_cos = 1.0 - inner_cos;
+        flags |= 1;
+    }
+    let mut outer_cos = (outer_cone_deg * 0.99 * DEG_TO_RAD).cos();
+    if outer_cos > 0.5 {
+        outer_cos = 1.0 - outer_cos;
+        flags |= 2;
+    }
+    Ok([
+        lane(color_linear.0),
+        lane(color_linear.1),
+        lane(color_linear.2),
+        flags,
+        float2half(inner_cos),
+        float2half(outer_cos),
+    ])
+}
+
+/// clusteredData as three uint32 lanes (little-endian 16-bit
+/// pairs, as the Uint16Array view over the Uint32Array buffer).
+pub fn clustered_data_u32(data16: &[i64; 6]) -> [i64; 3] {
+    [
+        data16[0] | (data16[1] << 16),
+        data16[2] | (data16[3] << 16),
+        data16[4] | (data16[5] << 16),
+    ]
+}
+
+/// Light._getUniformBiasValues: (bias, normalBias) per type.
+/// Directional bias scales with the shadow camera far clip;
+/// spot bias is the legacy x20 remap; VSM overrides both.
+pub fn uniform_bias_values(
+    light_type: i64,
+    is_vsm: bool,
+    shadow_bias: f64,
+    normal_offset_bias: f64,
+    vsm_bias: f64,
+    attenuation_end: f64,
+    shadow_cam_far: f64,
+) -> PcResult<(f64, f64)> {
+    check_finite("shadowBias", shadow_bias)?;
+    check_finite("normalOffsetBias", normal_offset_bias)?;
+    check_finite("vsmBias", vsm_bias)?;
+    match light_type {
+        LIGHTTYPE_OMNI => Ok((shadow_bias, normal_offset_bias)),
+        LIGHTTYPE_SPOT => {
+            if attenuation_end <= 0.0 {
+                return Err(PcError::new("attenuationEnd must be positive"));
+            }
+            Ok((
+                if is_vsm { -0.00001 * 20.0 } else { shadow_bias * 20.0 },
+                if is_vsm {
+                    vsm_bias / (attenuation_end / 7.0)
+                } else {
+                    normal_offset_bias
+                },
+            ))
+        }
+        LIGHTTYPE_DIRECTIONAL => {
+            if shadow_cam_far <= 0.0 {
+                return Err(PcError::new("shadow camera far must be positive"));
+            }
+            Ok((
+                if is_vsm {
+                    -0.00001 * 20.0
+                } else {
+                    (shadow_bias / shadow_cam_far) * 100.0
+                },
+                if is_vsm {
+                    vsm_bias / (shadow_cam_far / 7.0)
+                } else {
+                    normal_offset_bias
+                },
+            ))
+        }
+        _ => Err(PcError::new("unknown light type")),
+    }
+}
+
+/// lights-buffer TextureIndexFloat texel indices (9 per light).
+pub const LB_POSITION_RANGE: usize = 0;
+pub const LB_DIRECTION_FLAGS: usize = 1;
+pub const LB_COLOR_ANGLES_BIAS: usize = 2;
+pub const LB_PROJ_MAT_0: usize = 3;
+pub const LB_ATLAS_VIEWPORT: usize = 3;
+pub const LB_AREA_DATA_WIDTH: usize = 7;
+pub const LB_AREA_DATA_HEIGHT: usize = 8;
+pub const LB_TEXELS_PER_LIGHT: usize = 9;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PackedWord {
+    F(f64),
+    U(i64),
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct LightBufferInput {
+    pub light_type: i64,
+    pub shape: i64,
+    pub position: Vec3,
+    pub attenuation_end: f64,
+    /// Spot direction (unit); ignored for omni.
+    pub spot_direction: Vec3,
+    pub clustered_data: [i64; 6],
+    pub flags_constant: i64,
+    pub cast_shadows: bool,
+    pub use_cookie: bool,
+    pub shadow_intensity: f64,
+    pub cookie_intensity: f64,
+    /// Bias pair packed into COLOR_ANGLES_BIAS.w when the light
+    /// castShadows flag is set (upstream gates on light.castShadows,
+    /// not on atlas allocation; caller mirrors that).
+    pub biases: Option<(f64, f64)>,
+    /// Spot shadow/cookie projection matrix (texels 3..6).
+    pub proj_matrix: Option<Mat4>,
+    /// Omni atlas viewport (x, y, w): stored x, y, w/3.
+    pub atlas_viewport: Option<(f64, f64, f64)>,
+    /// Area light world matrix; half extents derive from its
+    /// columns. Present only for supported area shapes.
+    pub area_world_mat: Option<Mat4>,
+    /// areaLightShapes mask bit for this shape (isArea).
+    pub is_area_supported: bool,
+}
+
+/// LightsBuffer.addLightData row: 36 words. Unwritten words are
+/// F(0) (fresh buffer) -- upstream leaves stale data in reused
+/// rows, registered deviation: this plan is per-frame exact.
+pub fn pack_light_buffer_row(input: &LightBufferInput) -> PcResult<Vec<PackedWord>> {
+    if input.light_type != LIGHTTYPE_OMNI && input.light_type != LIGHTTYPE_SPOT {
+        return Err(PcError::new(
+            "clustered lights buffer holds omni/spot only",
+        ));
+    }
+    check_finite3("light position", input.position)?;
+    check_finite("attenuationEnd", input.attenuation_end)?;
+    let mut row: Vec<PackedWord> = Vec::new();
+    let mut i = 0;
+    while i < LB_TEXELS_PER_LIGHT * 4 {
+        row.push(PackedWord::F(0.0));
+        i += 1;
+    }
+    let base = LB_POSITION_RANGE * 4;
+    row[base] = PackedWord::F(input.position.0);
+    row[base + 1] = PackedWord::F(input.position.1);
+    row[base + 2] = PackedWord::F(input.position.2);
+    row[base + 3] = PackedWord::F(input.attenuation_end);
+    let data = clustered_data_u32(&input.clustered_data);
+    let cbase = LB_COLOR_ANGLES_BIAS * 4;
+    row[cbase] = PackedWord::U(data[0]);
+    row[cbase + 1] = PackedWord::U(data[1]);
+    row[cbase + 2] = PackedWord::U(data[2]);
+    if let Some((bias, normal_bias)) = input.biases {
+        row[cbase + 3] =
+            PackedWord::U(float2half(bias) | (float2half(normal_bias) << 16));
+    }
+    if input.light_type == LIGHTTYPE_SPOT {
+        let dir = v_norm("spot direction", input.spot_direction)?;
+        let dbase = LB_DIRECTION_FLAGS * 4;
+        row[dbase] = PackedWord::F(dir.0);
+        row[dbase + 1] = PackedWord::F(dir.1);
+        row[dbase + 2] = PackedWord::F(dir.2);
+    }
+    let mut flags = clustered_flags(
+        input.flags_constant,
+        input.cast_shadows,
+        input.use_cookie,
+        input.shadow_intensity,
+        input.cookie_intensity,
+    )?;
+    if !input.is_area_supported {
+        // Unsupported area shape renders as punctual: clear shape.
+        flags &= !(0x3 << 28);
+    }
+    row[LB_DIRECTION_FLAGS * 4 + 3] = PackedWord::U(flags);
+    if let Some(m) = input.proj_matrix {
+        let mut k = 0;
+        while k < 16 {
+            row[LB_PROJ_MAT_0 * 4 + k] = PackedWord::F(m[k]);
+            k += 1;
+        }
+    }
+    if let Some(vp) = input.atlas_viewport {
+        check_finite("atlas viewport", vp.0)?;
+        check_finite("atlas viewport", vp.1)?;
+        check_finite("atlas viewport", vp.2)?;
+        let abase = LB_ATLAS_VIEWPORT * 4;
+        row[abase] = PackedWord::F(vp.0);
+        row[abase + 1] = PackedWord::F(vp.1);
+        row[abase + 2] = PackedWord::F(vp.2 / 3.0);
+    }
+    if input.is_area_supported {
+        if let Some(m) = input.area_world_mat {
+            // transformVector((-0.5,0,0)) and ((0,0,0.5)).
+            let wbase = LB_AREA_DATA_WIDTH * 4;
+            row[wbase] = PackedWord::F(-0.5 * m[0]);
+            row[wbase + 1] = PackedWord::F(-0.5 * m[1]);
+            row[wbase + 2] = PackedWord::F(-0.5 * m[2]);
+            let hbase = LB_AREA_DATA_HEIGHT * 4;
+            row[hbase] = PackedWord::F(0.5 * m[8]);
+            row[hbase + 1] = PackedWord::F(0.5 * m[9]);
+            row[hbase + 2] = PackedWord::F(0.5 * m[10]);
+        }
+    }
+    Ok(row)
+}
+
+/// LightsBuffer storage sizing: maxLights slots including the
+/// reserved slot 0; texture is 9 x maxLights RGBA32F.
+pub fn lights_buffer_size(max_lights: i64) -> PcResult<(i64, i64, i64)> {
+    if max_lights < 1 {
+        return Err(PcError::new("maxLights must be positive"));
+    }
+    Ok((
+        LB_TEXELS_PER_LIGHT as i64,
+        max_lights,
+        LB_TEXELS_PER_LIGHT as i64 * 4 * max_lights,
+    ))
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct SlotUniform {
+    pub name: String,
+    /// UNIFORMTYPE_* name without the prefix.
+    pub uniform_type: &'static str,
+    pub count: i64,
+}
+
+/// LightSlotUniforms.appendFormats: ordered uniform list a light
+/// needs at a slot. Pure function of the light key upstream.
+pub fn slot_uniform_format(
+    slot: i64,
+    light_type: i64,
+    shape: i64,
+    cast_shadows: bool,
+    is_pcss: bool,
+    has_cookie: bool,
+    has_cookie_transform: bool,
+) -> PcResult<Vec<SlotUniform>> {
+    if slot < 0 || light_type < 0 || light_type > 2 || shape < 0 || shape > 3 {
+        return Err(PcError::new("slot uniform format parameters invalid"));
+    }
+    let mut out: Vec<SlotUniform> = Vec::new();
+    let mut add = |out: &mut Vec<SlotUniform>, name: &str, ty: &'static str, count: i64| {
+        let mut full = crate::error::str_of("light");
+        full.push_str(&slot.to_string());
+        full.push_str("_");
+        full.push_str(name);
+        out.push(SlotUniform {
+            name: full,
+            uniform_type: ty,
+            count,
+        });
+    };
+    add(&mut out, "color", "VEC3", 1);
+    if light_type == LIGHTTYPE_DIRECTIONAL {
+        add(&mut out, "direction", "VEC3", 1);
+    } else {
+        add(&mut out, "position", "VEC3", 1);
+        add(&mut out, "radius", "FLOAT", 1);
+        if light_type == LIGHTTYPE_SPOT {
+            add(&mut out, "direction", "VEC3", 1);
+            add(&mut out, "innerConeAngle", "FLOAT", 1);
+            add(&mut out, "outerConeAngle", "FLOAT", 1);
+        }
+    }
+    if shape != 0 {
+        if light_type == LIGHTTYPE_DIRECTIONAL {
+            add(&mut out, "position", "VEC3", 1);
+        }
+        add(&mut out, "halfWidth", "VEC3", 1);
+        add(&mut out, "halfHeight", "VEC3", 1);
+    }
+    if cast_shadows {
+        if light_type != LIGHTTYPE_OMNI {
+            add(&mut out, "shadowMatrix", "MAT4", 1);
+        }
+        add(&mut out, "shadowIntensity", "FLOAT", 1);
+        add(&mut out, "shadowParams", "VEC4", 1);
+        if is_pcss {
+            add(&mut out, "shadowSearchArea", "FLOAT", 1);
+            add(&mut out, "cameraParams", "VEC4", 1);
+            if light_type == LIGHTTYPE_DIRECTIONAL {
+                add(&mut out, "softShadowParams", "VEC4", 1);
+                add(&mut out, "shadowCascadeParams", "MAT4", 1);
+            }
+        }
+        if light_type == LIGHTTYPE_DIRECTIONAL {
+            add(&mut out, "shadowMatrixPalette", "MAT4", 4);
+            add(&mut out, "shadowCascadeDistances", "VEC4", 1);
+            add(&mut out, "shadowCascadeCount", "INT", 1);
+            add(&mut out, "shadowCascadeBlend", "FLOAT", 1);
+        }
+    }
+    if has_cookie {
+        if light_type == LIGHTTYPE_OMNI {
+            add(&mut out, "cookieIntensity", "FLOAT", 1);
+            add(&mut out, "shadowMatrix", "MAT4", 1);
+        } else if light_type == LIGHTTYPE_SPOT {
+            add(&mut out, "cookieIntensity", "FLOAT", 1);
+            if !cast_shadows {
+                add(&mut out, "shadowMatrix", "MAT4", 1);
+            }
+            if has_cookie_transform {
+                add(&mut out, "cookieMatrix", "VEC4", 1);
+                add(&mut out, "cookieOffset", "VEC2", 1);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DirectionalSlotValues {
+    pub shadow_params: (f64, f64, f64, f64),
+    pub cascade_distances: (f64, f64, f64, f64),
+    pub cascade_count: i64,
+    /// 1 - cascadeBlend (shader-side blend factor).
+    pub cascade_blend_uniform: f64,
+    pub shadow_intensity: f64,
+    /// PCSS: (projectionCompensation, far, near, 1) of cascade 0.
+    pub camera_params: (f64, f64, f64, f64),
+    /// PCSS per-cascade columns (compensation, far, near, 1) x4.
+    pub cascade_params: [f64; 16],
+    /// penumbraSize / shadowMapWidth * projectionCompensation.
+    pub shadow_search_area: f64,
+}
+
+/// _dispatchDirectional value packing from cascade fits. With
+/// shadow bounds the cascade distances are all 1e30 (bounds
+/// cover any camera distance) and count collapses to 1 upstream.
+pub fn directional_slot_values(
+    fits: &Vec<CascadeFit>,
+    shadow_resolution: i64,
+    biases: (f64, f64),
+    splits: &Vec<f64>,
+    has_shadow_bounds: bool,
+    cascade_blend: f64,
+    shadow_intensity: f64,
+    penumbra_size: f64,
+) -> PcResult<DirectionalSlotValues> {
+    if fits.is_empty() || fits.len() > 4 || shadow_resolution <= 0 {
+        return Err(PcError::new("directional slot values parameters invalid"));
+    }
+    check_finite("cascadeBlend", cascade_blend)?;
+    check_finite("shadowIntensity", shadow_intensity)?;
+    check_finite("penumbraSize", penumbra_size)?;
+    let first = fits[0];
+    let distances = if has_shadow_bounds {
+        (1e30, 1e30, 1e30, 1e30)
+    } else {
+        if splits.len() < 4 {
+            return Err(PcError::new("cascade splits need 4 entries"));
+        }
+        (splits[0], splits[1], splits[2], splits[3])
+    };
+    let mut cascade_params = [0.0f64; 16];
+    let mut c = 0;
+    while c < 4 {
+        // Cached/own cascade params; past the count, cascade 0's.
+        let f = if c < fits.len() && fits[c].projection_compensation > 0.0 {
+            fits[c]
+        } else {
+            first
+        };
+        cascade_params[c * 4] = f.projection_compensation;
+        cascade_params[c * 4 + 1] = f.far_clip;
+        cascade_params[c * 4 + 2] = f.near_clip;
+        cascade_params[c * 4 + 3] = 1.0;
+        c += 1;
+    }
+    Ok(DirectionalSlotValues {
+        shadow_params: (
+            shadow_resolution as f64,
+            biases.1,
+            biases.0,
+            0.0,
+        ),
+        cascade_distances: distances,
+        cascade_count: if has_shadow_bounds {
+            1
+        } else {
+            fits.len() as i64
+        },
+        cascade_blend_uniform: 1.0 - cascade_blend,
+        shadow_intensity,
+        camera_params: (
+            first.projection_compensation,
+            first.far_clip,
+            first.near_clip,
+            1.0,
+        ),
+        cascade_params,
+        shadow_search_area: penumbra_size / shadow_resolution as f64
+            * first.projection_compensation,
+    })
+}
+
+/// Omni/spot shadowParams: (resolution, normalBias, bias,
+/// 1/attenuationEnd).
+pub fn local_shadow_params(
+    shadow_resolution: i64,
+    biases: (f64, f64),
+    attenuation_end: f64,
+) -> PcResult<(f64, f64, f64, f64)> {
+    if shadow_resolution <= 0 || attenuation_end <= 0.0 {
+        return Err(PcError::new("local shadow params invalid"));
+    }
+    Ok((
+        shadow_resolution as f64,
+        biases.1,
+        biases.0,
+        1.0 / attenuation_end,
+    ))
+}
+
+fn close(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+pub fn selftest() -> PcResult<usize> {
+    let mut passed = 0usize;
+    // float2Half known values incl. denormal, RNE tie, overflow.
+    if float2half(0.0) != 0x0000
+        || float2half(1.0) != 0x3c00
+        || float2half(-2.0) != 0xc000
+        || float2half(0.5) != 0x3800
+        || float2half(65504.0) != 0x7bff
+        || float2half(65520.0) != 0x7c00
+        || float2half(6.103515625e-5) != 0x0400
+        || float2half(5.960464477539063e-8) != 0x0001
+        || float2half(f64::INFINITY) != 0x7c00
+        || float2half(f64::NAN) != 0x7e00
+        || half2float(0x3c00)? != 1.0
+        || !close(half2float(float2half(0.1))?, 0.0999755859375, 1e-12)
+    {
+        return Err(PcError::new("selftest: float2half wrong"));
+    }
+    passed += 1;
+    // Clustered flags: spot+rect+inverse-square+rgb+dynamic+
+    // lightmapped, then dynamic shadow/cookie bytes.
+    let input = ClusteredFlagInput {
+        light_type: LIGHTTYPE_SPOT,
+        shape: 1,
+        falloff_mode: LIGHTFALLOFF_INVERSESQUARED,
+        cookie_channel: "rgb",
+        mask: 3,
+    };
+    let constant = clustered_flags_constant(&input)?;
+    let expect = (1i64 << 30) | (1 << 28) | (1 << 27) | (7 << 23)
+        | (1 << 22) | (1 << 21);
+    if constant != expect {
+        return Err(PcError::new("selftest: clustered constant flags wrong"));
+    }
+    let flags = clustered_flags(constant, true, true, 1.0, 0.5)?;
+    if flags & 0xff != 255 || (flags >> 8) & 0xff != 127 {
+        return Err(PcError::new("selftest: clustered dynamic flags wrong"));
+    }
+    if clustered_flags(constant, false, false, 1.0, 1.0)? & 0xffff != 0 {
+        return Err(PcError::new("selftest: clustered flags leak when off"));
+    }
+    passed += 1;
+    // Clustered data: colour /100 half lanes; narrow cone uses
+    // versine flags, wide cone direct cosine.
+    let data = clustered_data16((100.0, 50.0, 0.0), 10.0, 80.0)?;
+    if data[0] != float2half(1.0) || data[1] != float2half(0.5)
+        || data[3] != 1
+        || half2float(data[5])? > 0.2
+    {
+        return Err(PcError::new("selftest: clustered data16 wrong"));
+    }
+    let u32s = clustered_data_u32(&data);
+    if u32s[0] != (data[0] | (data[1] << 16)) {
+        return Err(PcError::new("selftest: clustered data u32 wrong"));
+    }
+    passed += 1;
+    // Bias rules per type.
+    let omni_b = uniform_bias_values(LIGHTTYPE_OMNI, false, -0.0005, 0.1, 0.0, 20.0, 20.0)?;
+    let spot_b = uniform_bias_values(LIGHTTYPE_SPOT, false, -0.0005, 0.1, 0.0, 20.0, 20.0)?;
+    let dir_b = uniform_bias_values(
+        LIGHTTYPE_DIRECTIONAL,
+        false,
+        -0.0005,
+        0.1,
+        0.0,
+        20.0,
+        50.0,
+    )?;
+    let vsm_b = uniform_bias_values(LIGHTTYPE_SPOT, true, -0.0005, 0.1, 0.07, 14.0, 14.0)?;
+    if omni_b != (-0.0005, 0.1)
+        || !close(spot_b.0, -0.01, 1e-12)
+        || !close(dir_b.0, -0.001, 1e-12)
+        || !close(vsm_b.0, -0.0002, 1e-12)
+        || !close(vsm_b.1, 0.035, 1e-12)
+    {
+        return Err(PcError::new("selftest: uniform bias values wrong"));
+    }
+    passed += 1;
+    // Lights-buffer row: spot with proj matrix + biases; shape
+    // bits cleared when area unsupported.
+    let row_input = LightBufferInput {
+        light_type: LIGHTTYPE_SPOT,
+        shape: 1,
+        position: (1.0, 2.0, 3.0),
+        attenuation_end: 20.0,
+        spot_direction: (0.0, -1.0, 0.0),
+        clustered_data: data,
+        flags_constant: constant,
+        cast_shadows: true,
+        use_cookie: false,
+        shadow_intensity: 1.0,
+        cookie_intensity: 1.0,
+        biases: Some((-0.01, 0.1)),
+        proj_matrix: Some(crate::exec_math::mat_identity()),
+        atlas_viewport: None,
+        area_world_mat: None,
+        is_area_supported: false,
+    };
+    let row = pack_light_buffer_row(&row_input)?;
+    if row.len() != 36
+        || row[3] != PackedWord::F(20.0)
+        || row[LB_PROJ_MAT_0 * 4] != PackedWord::F(1.0)
+        || row[LB_COLOR_ANGLES_BIAS * 4 + 3]
+            != PackedWord::U(float2half(-0.01) | (float2half(0.1) << 16))
+    {
+        return Err(PcError::new("selftest: lights buffer row wrong"));
+    }
+    match row[LB_DIRECTION_FLAGS * 4 + 3] {
+        PackedWord::U(f) => {
+            if (f >> 28) & 0x3 != 0 || f & 0xff != 255 {
+                return Err(PcError::new("selftest: row flags shape not cleared"));
+            }
+        }
+        PackedWord::F(_) => {
+            return Err(PcError::new("selftest: row flags not uint"));
+        }
+    }
+    if lights_buffer_size(256)? != (9, 256, 9 * 4 * 256) {
+        return Err(PcError::new("selftest: lights buffer size wrong"));
+    }
+    passed += 1;
+    // Slot format: directional caster with PCSS gets palette x4;
+    // omni caster gets no shadowMatrix but cookie adds it back.
+    let fmt = slot_uniform_format(2, LIGHTTYPE_DIRECTIONAL, 0, true, true, false, false)?;
+    let mut names: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < fmt.len() {
+        names.push(fmt[i].name.clone());
+        i += 1;
+    }
+    let has = |names: &Vec<String>, want: &str| -> bool {
+        let mut k = 0;
+        while k < names.len() {
+            if names[k].as_str() == want {
+                return true;
+            }
+            k += 1;
+        }
+        false
+    };
+    if !has(&names, "light2_shadowMatrixPalette")
+        || !has(&names, "light2_shadowCascadeParams")
+        || !has(&names, "light2_direction")
+        || fmt[0].name.as_str() != "light2_color"
+    {
+        return Err(PcError::new("selftest: directional slot format wrong"));
+    }
+    let omni_fmt = slot_uniform_format(0, LIGHTTYPE_OMNI, 0, true, false, true, false)?;
+    let mut omni_names: Vec<String> = Vec::new();
+    i = 0;
+    while i < omni_fmt.len() {
+        omni_names.push(omni_fmt[i].name.clone());
+        i += 1;
+    }
+    if !has(&omni_names, "light0_shadowMatrix")
+        || !has(&omni_names, "light0_cookieIntensity")
+        || has(&omni_names, "light0_direction")
+    {
+        return Err(PcError::new("selftest: omni slot format wrong"));
+    }
+    passed += 1;
+    // Directional slot values from a synthetic fit.
+    let fit = CascadeFit {
+        center: (0.0, 0.0, 0.0),
+        radius: 10.0,
+        snapped_center: (0.0, 0.0, 0.0),
+        ortho_height: 10.0,
+        near_clip: 0.01,
+        far_clip: 50.0,
+        cam_pos: (0.0, 0.0, 0.0),
+        view: crate::exec_math::mat_identity(),
+        proj: crate::exec_math::mat_identity(),
+        shadow_matrix: crate::exec_math::mat_identity(),
+        viewport: (0.0, 0.0, 1.0, 1.0),
+        projection_compensation: 10.0,
+        tightened: true,
+        caster_count: 1,
+        depth_range: (0.0, 0.0),
+    };
+    let splits = vec![5.0, 15.0, 30.0, 40.0];
+    let vals = directional_slot_values(
+        &vec![fit],
+        1024,
+        (-0.001, 0.1),
+        &splits,
+        false,
+        0.25,
+        1.0,
+        PENUMBRA_SIZE_DEFAULT,
+    )?;
+    if vals.shadow_params != (1024.0, 0.1, -0.001, 0.0)
+        || vals.cascade_distances != (5.0, 15.0, 30.0, 40.0)
+        || vals.cascade_blend_uniform != 0.75
+        || vals.cascade_params[0] != 10.0
+        || vals.cascade_params[12] != 10.0
+        || !close(vals.shadow_search_area, 10.0 / 1024.0, 1e-12)
+    {
+        return Err(PcError::new("selftest: directional slot values wrong"));
+    }
+    let bounds_vals = directional_slot_values(
+        &vec![fit],
+        1024,
+        (-0.001, 0.1),
+        &splits,
+        true,
+        CASCADE_BLEND_DEFAULT,
+        1.0,
+        PENUMBRA_SIZE_DEFAULT,
+    )?;
+    if bounds_vals.cascade_distances.0 != 1e30 || bounds_vals.cascade_count != 1 {
+        return Err(PcError::new("selftest: bounds cascade distances wrong"));
+    }
+    if local_shadow_params(1024, (-0.01, 0.1), 20.0)?
+        != (1024.0, 0.1, -0.01, 0.05)
+    {
+        return Err(PcError::new("selftest: local shadow params wrong"));
+    }
+    passed += 1;
+    // Negative probes.
+    if cookie_channel_code("xyz").is_ok()
+        || clustered_data16((1.0, 1.0, 1.0), 50.0, 40.0).is_ok()
+        || uniform_bias_values(9, false, 0.0, 0.0, 0.0, 1.0, 1.0).is_ok()
+        || slot_uniform_format(-1, 0, 0, false, false, false, false).is_ok()
+        || half2float(0x10000).is_ok()
+    {
+        return Err(PcError::new("selftest: uniform_pack accepted bad input"));
+    }
+    passed += 1;
+    Ok(passed)
+}

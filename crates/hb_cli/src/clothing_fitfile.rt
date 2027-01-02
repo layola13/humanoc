@@ -1,0 +1,312 @@
+// Clothing fit file: the clothing-fit -> clothing-bake handoff.
+//
+// Text format (humanoc-clothing-fit/1), one record per line:
+// ease, bind torso width, torso probe verts, delete-verts,
+// garment triangles, then one anchor per line (body triangle,
+// barycentric weights, frame offset, bind distance). Floats use
+// Debug formatting so they round-trip exactly. Parsing is strict
+// and loud: bad header, count/line mismatch, duplicate
+// delete-verts, gross barycentric corruption, out-of-range
+// indices and trailing lines all fail -- a fit file is authored
+// data in the .mhclo sense, never silently repaired.
+
+use hb_math::scalar::{rl, vf};
+use hb_plugins_clothing::mhclo::{normalize_bary, Anchor, Bary, FittedGarment, Tri};
+
+fn err(msg: String) -> String {
+    let mut out = String::new();
+    out.push_str("clothing: ");
+    out.push_str(msg.as_str());
+    out
+}
+
+/// Ease stand-off range shared by clothing-fit and the fit file
+/// (metres, added along the anchor frame normal on apply).
+pub fn validate_ease(ease: f64) -> Result<f64, String> {
+    if !ease.is_finite() || ease < 0.0 || ease > 0.05 {
+        return Err(err(format!("--ease {} out of [0,0.05] m", ease)));
+    }
+    Ok(ease)
+}
+
+/// One clothing-fit result, serialised to the fit file and read
+/// back by clothing-bake. Floats use Debug formatting so they
+/// round-trip exactly.
+#[derive(Drop)]
+pub struct FitData {
+    pub ease: f64,
+    pub bind_torso_width: f64,
+    pub torso_verts: Vec<u32>,
+    pub garment: FittedGarment,
+    pub garment_tris: Vec<Tri>,
+}
+
+pub fn serialize_fit(fit: &FitData) -> String {
+    let mut out = String::new();
+    out.push_str("humanoc-clothing-fit/1\n");
+    out.push_str(format!("ease {:?}\n", fit.ease).as_str());
+    out.push_str(format!("bind_torso_width {:?}\n", fit.bind_torso_width).as_str());
+    out.push_str(format!("torso_verts {}", fit.torso_verts.len()).as_str());
+    let mut i = 0;
+    while i < fit.torso_verts.len() {
+        out.push_str(format!(" {}", fit.torso_verts[i]).as_str());
+        i += 1;
+    }
+    out.push_str("\n");
+    out.push_str(format!("delete_verts {}", fit.garment.delete_verts.len()).as_str());
+    let mut i = 0;
+    while i < fit.garment.delete_verts.len() {
+        out.push_str(format!(" {}", fit.garment.delete_verts[i]).as_str());
+        i += 1;
+    }
+    out.push_str("\n");
+    out.push_str(format!("garment_tris {}\n", fit.garment_tris.len()).as_str());
+    let mut t = 0;
+    while t < fit.garment_tris.len() {
+        let tri = fit.garment_tris[t];
+        out.push_str(format!("{} {} {}\n", tri.a, tri.b, tri.c).as_str());
+        t += 1;
+    }
+    out.push_str(format!("anchors {}\n", fit.garment.anchors.len()).as_str());
+    let mut i = 0;
+    while i < fit.garment.anchors.len() {
+        let a = &fit.garment.anchors[i];
+        out.push_str(
+            format!(
+                "{} {:?} {:?} {:?} {:?} {:?} {:?} {:?}\n",
+                a.tri,
+                a.bary.u.0,
+                a.bary.v.0,
+                a.bary.w.0,
+                a.offset.x.0,
+                a.offset.y.0,
+                a.offset.z.0,
+                a.bind_distance.0
+            )
+            .as_str(),
+        );
+        i += 1;
+    }
+    out
+}
+
+fn parse_u32_token(token: &str, what: &str) -> Result<u32, String> {
+    match token.parse::<u32>() {
+        Ok(v) => Ok(v),
+        Err(_) => Err(err(format!("fit file: bad {} {:?}", what, token))),
+    }
+}
+
+fn parse_f64_token(token: &str, what: &str) -> Result<f64, String> {
+    match token.parse::<f64>() {
+        Ok(v) if v.is_finite() => Ok(v),
+        _ => Err(err(format!("fit file: bad {} {:?}", what, token))),
+    }
+}
+
+fn next_tokens<'a>(
+    lines: &[&'a str],
+    cursor: &mut usize,
+    what: &str,
+) -> Result<Vec<&'a str>, String> {
+    if *cursor >= lines.len() {
+        return Err(err(format!("fit file: truncated at {}", what)));
+    }
+    let line = lines[*cursor];
+    *cursor += 1;
+    Ok(line.split(' ').filter(|s| !s.is_empty()).collect())
+}
+
+fn parse_index_list(
+    lines: &[&str],
+    cursor: &mut usize,
+    key: &str,
+) -> Result<Vec<u32>, String> {
+    let tokens = next_tokens(lines, cursor, key)?;
+    if tokens.len() < 2 || tokens[0] != key {
+        return Err(err(format!("fit file: want {} line", key)));
+    }
+    let count = parse_u32_token(tokens[1], key)? as usize;
+    if count > 1_000_000 || tokens.len() != count + 2 {
+        return Err(err(format!(
+            "fit file: {} count {} does not match line",
+            key, count
+        )));
+    }
+    let mut out: Vec<u32> = Vec::new();
+    let mut i = 0;
+    while i < count {
+        out.push(parse_u32_token(tokens[i + 2], key)?);
+        i += 1;
+    }
+    Ok(out)
+}
+
+pub fn parse_fit(text: &str) -> Result<FitData, String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut cursor: usize = 0;
+    let header = next_tokens(&lines, &mut cursor, "header")?;
+    if header.len() != 1 || header[0] != "humanoc-clothing-fit/1" {
+        return Err(err(String::from(
+            "fit file: bad header (want humanoc-clothing-fit/1)",
+        )));
+    }
+    let ease_tokens = next_tokens(&lines, &mut cursor, "ease")?;
+    if ease_tokens.len() != 2 || ease_tokens[0] != "ease" {
+        return Err(err(String::from("fit file: want ease line")));
+    }
+    let ease = validate_ease(parse_f64_token(ease_tokens[1], "ease")?)?;
+    let width_tokens = next_tokens(&lines, &mut cursor, "bind_torso_width")?;
+    if width_tokens.len() != 2 || width_tokens[0] != "bind_torso_width" {
+        return Err(err(String::from("fit file: want bind_torso_width line")));
+    }
+    let bind_torso_width = parse_f64_token(width_tokens[1], "bind_torso_width")?;
+    if bind_torso_width <= 0.0 {
+        return Err(err(String::from("fit file: bind_torso_width must be positive")));
+    }
+    let torso_verts = parse_index_list(&lines, &mut cursor, "torso_verts")?;
+    if torso_verts.is_empty() {
+        return Err(err(String::from("fit file: torso_verts empty")));
+    }
+    let delete_verts = parse_index_list(&lines, &mut cursor, "delete_verts")?;
+    // Duplicate delete-verts are authored-data corruption (the
+    // mhclo rule fit_garment/delete_mask enforce); catch at read.
+    let mut max_delete: u32 = 0;
+    let mut i = 0;
+    while i < delete_verts.len() {
+        if delete_verts[i] > max_delete {
+            max_delete = delete_verts[i];
+        }
+        i += 1;
+    }
+    if !delete_verts.is_empty() {
+        let mut seen: Vec<bool> = Vec::new();
+        seen.resize((max_delete as usize) + 1, false);
+        let mut i = 0;
+        while i < delete_verts.len() {
+            if seen[delete_verts[i] as usize] {
+                return Err(err(format!(
+                    "fit file: duplicate delete-vert {}",
+                    delete_verts[i]
+                )));
+            }
+            seen[delete_verts[i] as usize] = true;
+            i += 1;
+        }
+    }
+    let tris_tokens = next_tokens(&lines, &mut cursor, "garment_tris")?;
+    if tris_tokens.len() != 2 || tris_tokens[0] != "garment_tris" {
+        return Err(err(String::from("fit file: want garment_tris line")));
+    }
+    let tri_count = parse_u32_token(tris_tokens[1], "garment_tris")? as usize;
+    if tri_count == 0 || tri_count > 1_000_000 {
+        return Err(err(format!("fit file: garment_tris count {}", tri_count)));
+    }
+    let mut garment_tris: Vec<Tri> = Vec::new();
+    let mut t = 0;
+    while t < tri_count {
+        let tokens = next_tokens(&lines, &mut cursor, "garment triangle")?;
+        if tokens.len() != 3 {
+            return Err(err(String::from("fit file: garment triangle line must be a b c")));
+        }
+        garment_tris.push(Tri {
+            a: parse_u32_token(tokens[0], "garment triangle")?,
+            b: parse_u32_token(tokens[1], "garment triangle")?,
+            c: parse_u32_token(tokens[2], "garment triangle")?,
+        });
+        t += 1;
+    }
+    let anchors_tokens = next_tokens(&lines, &mut cursor, "anchors")?;
+    if anchors_tokens.len() != 2 || anchors_tokens[0] != "anchors" {
+        return Err(err(String::from("fit file: want anchors line")));
+    }
+    let anchor_count = parse_u32_token(anchors_tokens[1], "anchors")? as usize;
+    if anchor_count == 0 || anchor_count > 1_000_000 {
+        return Err(err(format!("fit file: anchors count {}", anchor_count)));
+    }
+    let mut anchors: Vec<Anchor> = Vec::new();
+    let mut i = 0;
+    while i < anchor_count {
+        let tokens = next_tokens(&lines, &mut cursor, "anchor")?;
+        if tokens.len() != 8 {
+            return Err(err(String::from(
+                "fit file: anchor line must be tri u v w ox oy oz bind_distance",
+            )));
+        }
+        let bary = Bary {
+            u: rl(parse_f64_token(tokens[1], "anchor bary")?),
+            v: rl(parse_f64_token(tokens[2], "anchor bary")?),
+            w: rl(parse_f64_token(tokens[3], "anchor bary")?),
+        };
+        if normalize_bary(bary).is_err() {
+            return Err(err(format!(
+                "fit file: anchor {} barycentric weights grossly invalid",
+                i
+            )));
+        }
+        let bind_distance = parse_f64_token(tokens[7], "anchor bind_distance")?;
+        if bind_distance < 0.0 {
+            return Err(err(format!("fit file: anchor {} negative bind_distance", i)));
+        }
+        anchors.push(Anchor {
+            tri: parse_u32_token(tokens[0], "anchor tri")?,
+            bary,
+            offset: vf(
+                parse_f64_token(tokens[4], "anchor offset")?,
+                parse_f64_token(tokens[5], "anchor offset")?,
+                parse_f64_token(tokens[6], "anchor offset")?,
+            ),
+            bind_distance: rl(bind_distance),
+        });
+        i += 1;
+    }
+    if cursor != lines.len() {
+        return Err(err(String::from("fit file: trailing lines after anchors")));
+    }
+    // Cross-checks the bake would otherwise meet later, named here.
+    let mut i = 0;
+    while i < torso_verts.len() {
+        if (torso_verts[i] as usize) >= anchor_count {
+            return Err(err(format!(
+                "fit file: torso vert {} out of anchor range",
+                torso_verts[i]
+            )));
+        }
+        i += 1;
+    }
+    let mut t = 0;
+    while t < garment_tris.len() {
+        let tri = garment_tris[t];
+        if (tri.a as usize) >= anchor_count
+            || (tri.b as usize) >= anchor_count
+            || (tri.c as usize) >= anchor_count
+        {
+            return Err(err(format!("fit file: garment triangle {} out of range", t)));
+        }
+        t += 1;
+    }
+    Ok(FitData {
+        ease,
+        bind_torso_width,
+        torso_verts,
+        garment: FittedGarment { anchors, delete_verts, ease: rl(ease) },
+        garment_tris,
+    })
+}
+
+pub fn read_fit(path: &str) -> Result<FitData, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) => {
+            return Err(err(format!(
+                "reading fit file {} failed: {:?} (run clothing-fit first)",
+                path, e
+            )))
+        }
+    };
+    let text = match String::from_utf8(bytes) {
+        Ok(t) => t,
+        Err(_) => return Err(err(format!("fit file {}: not UTF-8 text", path))),
+    };
+    parse_fit(text.as_str())
+}

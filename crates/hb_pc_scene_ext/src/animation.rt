@@ -1,0 +1,305 @@
+// scene/animation (2 files / 391 lines upstream):
+// animation.js Animation/AnimationNode/AnimationKey (legacy)
+// + skeleton.js Skeleton/InterpolatedKey. Semantic
+// reimplementation (MIT reference): keyframe storage, node
+// dict, Skeleton time stepping/wrap/clamp, key pair search,
+// lerp/slerp interpolation and skeleton blending are real
+// logic below. Residual: writing interpolated keys onto a
+// live GraphNode graph (setGraph/updateGraph) is host-side;
+// unknown node names warn-and-continue upstream, here counted
+// and returned, never silently dropped.
+
+use crate::common::{pc_ext_err, PcExtResult};
+
+/// AnimationKey: time + position + rotation (quat xyzw) + scale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AnimationKey {
+    pub time: f64,
+    pub position: [f64; 3],
+    pub rotation: [f64; 4],
+    pub scale: [f64; 3],
+}
+
+/// AnimationNode: named keyframe track (upstream _name/_keys,
+/// defaults '' and []).
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct AnimationNode {
+    pub name: String,
+    pub keys: Vec<AnimationKey>,
+}
+
+impl AnimationNode {
+    pub fn new() -> AnimationNode {
+        AnimationNode {
+            name: String::new(),
+            keys: Vec::new(),
+        }
+    }
+}
+
+/// Animation: name '' / duration 0 defaults, node list + dict.
+/// addNode pushes and dict-assigns, so a duplicate name keeps
+/// both nodes in the list while getNode returns the last one
+/// (upstream quirk, pinned).
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct Animation {
+    pub name: String,
+    pub duration: f64,
+    pub nodes: Vec<AnimationNode>,
+}
+
+impl Animation {
+    pub fn new() -> Animation {
+        Animation {
+            name: String::new(),
+            duration: 0.0,
+            nodes: Vec::new(),
+        }
+    }
+
+    pub fn add_node(&mut self, node: AnimationNode) {
+        self.nodes.push(node);
+    }
+
+    pub fn get_node(&self, name: &str) -> Option<&AnimationNode> {
+        self.nodes.iter().rev().find(|n| n.name == name)
+    }
+}
+
+pub fn lerp3(a: [f64; 3], b: [f64; 3], alpha: f64) -> [f64; 3] {
+    [
+        a[0] + alpha * (b[0] - a[0]),
+        a[1] + alpha * (b[1] - a[1]),
+        a[2] + alpha * (b[2] - a[2]),
+    ]
+}
+
+/// Quat.slerp semantics (core/math/quat.js): shortest path via
+/// sign flip, identical quats return lhs, near-180-degree
+/// falls back to the normalized midpoint average blend
+/// (0.5/0.5 weights regardless of alpha upstream, pinned).
+pub fn slerp_quat(a: [f64; 4], b: [f64; 4], alpha: f64) -> [f64; 4] {
+    let (lx, ly, lz, lw) = (a[0], a[1], a[2], a[3]);
+    let (mut rx, mut ry, mut rz, mut rw) = (b[0], b[1], b[2], b[3]);
+    let mut cos_half = lw * rw + lx * rx + ly * ry + lz * rz;
+    if cos_half < 0.0 {
+        rw = -rw;
+        rx = -rx;
+        ry = -ry;
+        rz = -rz;
+        cos_half = -cos_half;
+    }
+    if cos_half.abs() >= 1.0 {
+        return a;
+    }
+    let half_theta = cos_half.acos();
+    let sin_half = (1.0 - cos_half * cos_half).sqrt();
+    if sin_half.abs() < 0.001 {
+        return [
+            lx * 0.5 + rx * 0.5,
+            ly * 0.5 + ry * 0.5,
+            lz * 0.5 + rz * 0.5,
+            lw * 0.5 + rw * 0.5,
+        ];
+    }
+    let ratio_a = ((1.0 - alpha) * half_theta).sin() / sin_half;
+    let ratio_b = (alpha * half_theta).sin() / sin_half;
+    [
+        lx * ratio_a + rx * ratio_b,
+        ly * ratio_a + ry * ratio_b,
+        lz * ratio_a + rz * ratio_b,
+        lw * ratio_a + rw * ratio_b,
+    ]
+}
+
+/// InterpolatedKey result slot (upstream _written/_pos/_quat/
+/// _scale; Quat/Vec3 defaults are identity/zero — note scale
+/// defaults to (0,0,0) upstream, pinned).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InterpolatedKey {
+    pub written: bool,
+    pub position: [f64; 3],
+    pub rotation: [f64; 4],
+    pub scale: [f64; 3],
+}
+
+impl InterpolatedKey {
+    pub fn new() -> InterpolatedKey {
+        InterpolatedKey {
+            written: false,
+            position: [0.0, 0.0, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [0.0, 0.0, 0.0],
+        }
+    }
+}
+
+/// Skeleton over a fixed node-name list (upstream constructor
+/// walks the graph pre-order; here the caller supplies that
+/// pre-order name list). looping defaults true, time 0.
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct Skeleton {
+    pub looping: bool,
+    pub time: f64,
+    pub node_names: Vec<String>,
+    pub interpolated: Vec<InterpolatedKey>,
+    pub curr_key_indices: Vec<i64>,
+    pub animation: Option<Animation>,
+}
+
+impl Skeleton {
+    pub fn new(node_names: Vec<String>) -> Skeleton {
+        let n = node_names.len();
+        Skeleton {
+            looping: true,
+            time: 0.0,
+            node_names,
+            interpolated: vec![InterpolatedKey::new(); n],
+            curr_key_indices: vec![0; n],
+            animation: None,
+        }
+    }
+
+    pub fn num_nodes(&self) -> usize {
+        self.interpolated.len()
+    }
+
+    fn slot_of(&self, name: &str) -> Option<usize> {
+        self.node_names.iter().position(|n| n == name)
+    }
+
+    /// animation setter: assign, then currentTime = 0 (which
+    /// resets key indices and steps addTime(0)).
+    pub fn set_animation(&mut self, anim: Option<Animation>) -> usize {
+        self.animation = anim;
+        self.set_current_time(0.0)
+    }
+
+    /// currentTime setter: set time, reset every key index to
+    /// 0, addTime(0). (updateGraph is host-side residual.)
+    pub fn set_current_time(&mut self, value: f64) -> usize {
+        self.time = value;
+        for i in 0..self.curr_key_indices.len() {
+            self.curr_key_indices[i] = 0;
+        }
+        self.add_time(0.0)
+    }
+
+    /// Skeleton.addTime. Returns the count of unknown-node
+    /// warnings (upstream Debug.warn + continue). Wrap quirks
+    /// pinned: stepping past duration lands exactly on 0 when
+    /// looping (no modulo carry), before 0 lands on duration;
+    /// non-looping clamps and early-outs at duration.
+    pub fn add_time(&mut self, delta: f64) -> usize {
+        let anim = match &self.animation {
+            None => return 0,
+            Some(a) => a.clone(),
+        };
+        let duration = anim.duration;
+        if self.time == duration && !self.looping {
+            return 0;
+        }
+        self.time += delta;
+        if self.time > duration {
+            self.time = if self.looping { 0.0 } else { duration };
+            for node in &anim.nodes {
+                if let Some(s) = self.slot_of(&node.name) {
+                    self.curr_key_indices[s] = 0;
+                }
+            }
+        } else if self.time < 0.0 {
+            self.time = if self.looping { duration } else { 0.0 };
+            for node in &anim.nodes {
+                if let Some(s) = self.slot_of(&node.name) {
+                    self.curr_key_indices[s] =
+                        node.keys.len() as i64 - 2;
+                }
+            }
+        }
+        let offset: i64 = if delta >= 0.0 { 1 } else { -1 };
+        let mut warnings = 0usize;
+        for node in &anim.nodes {
+            let slot = match self.slot_of(&node.name) {
+                None => {
+                    warnings += 1;
+                    continue;
+                }
+                Some(s) => s,
+            };
+            let keys = &node.keys;
+            if keys.is_empty() {
+                // upstream would read keys[0] undefined; loud
+                // count as warning instead of faking a pose
+                warnings += 1;
+                continue;
+            }
+            let mut found = false;
+            if keys.len() != 1 {
+                let mut idx = self.curr_key_indices[slot];
+                while idx < keys.len() as i64 - 1 && idx >= 0 {
+                    let k1 = keys[idx as usize];
+                    let k2 = keys[idx as usize + 1];
+                    if k1.time <= self.time && k2.time >= self.time {
+                        let alpha =
+                            (self.time - k1.time) / (k2.time - k1.time);
+                        let dst = &mut self.interpolated[slot];
+                        dst.position =
+                            lerp3(k1.position, k2.position, alpha);
+                        dst.rotation =
+                            slerp_quat(k1.rotation, k2.rotation, alpha);
+                        dst.scale = lerp3(k1.scale, k2.scale, alpha);
+                        dst.written = true;
+                        self.curr_key_indices[slot] = idx;
+                        found = true;
+                        break;
+                    }
+                    idx += offset;
+                }
+            }
+            if keys.len() == 1
+                || (!found && self.time == 0.0 && self.looping)
+            {
+                let dst = &mut self.interpolated[slot];
+                dst.position = keys[0].position;
+                dst.rotation = keys[0].rotation;
+                dst.scale = keys[0].scale;
+                dst.written = true;
+            }
+        }
+        warnings
+    }
+}
+
+/// Skeleton.blend: per-slot, both written -> slerp/lerp by
+/// alpha; only one written -> copy it; none -> dst untouched
+/// (written stays as-is). Slot counts must match, loud else.
+pub fn blend_skeletons(
+    dst: &mut Skeleton,
+    a: &Skeleton,
+    b: &Skeleton,
+    alpha: f64,
+) -> PcExtResult<()> {
+    if dst.num_nodes() != a.num_nodes() || dst.num_nodes() != b.num_nodes()
+    {
+        return Err(pc_ext_err(
+            "hb_pc_scene_ext animation: blend slot count mismatch",
+        ));
+    }
+    for i in 0..dst.num_nodes() {
+        let k1 = a.interpolated[i];
+        let k2 = b.interpolated[i];
+        if k1.written && k2.written {
+            dst.interpolated[i] = InterpolatedKey {
+                written: true,
+                position: lerp3(k1.position, k2.position, alpha),
+                rotation: slerp_quat(k1.rotation, k2.rotation, alpha),
+                scale: lerp3(k1.scale, k2.scale, alpha),
+            };
+        } else if k1.written {
+            dst.interpolated[i] = k1;
+        } else if k2.written {
+            dst.interpolated[i] = k2;
+        }
+    }
+    Ok(())
+}

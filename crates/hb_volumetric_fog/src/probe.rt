@@ -1,0 +1,539 @@
+// Numeric probe scenarios for the CPU reference. main.rt
+// prints these as key=value lines; probe.ml (OCaml) recomputes
+// the analytic expectations independently and asserts the
+// printed numbers against them, plus shader-constant parity.
+// Scenario definitions live here so the numbers in README.md
+// are reproducible from one command.
+
+use crate::params::{
+    analytic_uniform_inscatter, hg_phase, transmittance, VolumetricFogParams,
+};
+use crate::raymarch::{ign_jitter, march, Aabb, FogLight};
+use crate::reflection::{
+    composite_with_reflection, march_reflection, ReflectionKind, ReflectionSegment,
+};
+use crate::upsample::{bilateral_upsample, FogTexel};
+
+fn close(a: f32, b: f32, tol: f32) -> bool {
+    let d = a - b;
+    (if d < 0.0 { -d } else { d }) <= tol
+}
+
+/// Uniform fog, constant ambient source: the march must
+/// telescope to the closed form at every step count.
+/// Returns (inscatter_r, analytic_r).
+pub fn uniform_march(steps: u32) -> (f32, f32) {
+    let mut p = VolumetricFogParams::bevy_volumetric();
+    p.steps = steps;
+    p.ambient_color = [1.0, 1.0, 1.0];
+    p.ambient_intensity = 1.0;
+    let m = march(&p, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 20.0, &[], &[], 0.5);
+    let a = analytic_uniform_inscatter(&p, [1.0, 1.0, 1.0], 20.0);
+    (m.inscatter[0], a[0])
+}
+
+/// Vertical ray through height fog: sigma 0.06, scale height
+/// 5 m (falloff 0.2), base 0 (bob formula), distance 20,
+/// ambient source 1. Analytic optical depth is
+/// sigma*h*(1-exp(-d/h)); inscatter = albedo*(1-exp(-tau)).
+/// Returns (march_inscatter_r, analytic_r, march_T).
+pub fn height_march(steps: u32) -> (f32, f32, f32) {
+    let mut p = VolumetricFogParams::bevy_volumetric();
+    p.steps = steps;
+    p.height_falloff = 0.2;
+    p.ambient_color = [1.0, 1.0, 1.0];
+    p.ambient_intensity = 1.0;
+    let m = march(&p, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 20.0, &[], &[], 0.5);
+    let tau = p.sigma * 5.0 * (1.0 - (-(20.0f32 / 5.0)).exp());
+    let analytic = p.albedo * (1.0 - (-tau).exp());
+    (m.inscatter[0], analytic, m.transmittance)
+}
+
+/// HG sphere integral by Simpson over cos_theta: must be 1.
+pub fn hg_integral(g: f32) -> f32 {
+    let n = 2000u32;
+    let h = 2.0 / (n as f32);
+    let mut sum = 0.0f32;
+    let mut i = 0u32;
+    while i <= n {
+        let c = -1.0 + (i as f32) * h;
+        let w = if i == 0 || i == n {
+            1.0
+        } else if i % 2 == 1 {
+            4.0
+        } else {
+            2.0
+        };
+        sum += w * hg_phase(c, g);
+        i += 1;
+    }
+    sum * h / 3.0 * 2.0 * 3.14159265
+}
+
+/// Shadow-edge banding: directional light from front-above,
+/// occluder slab y in [4,20], z in [2,20]; a horizontal ray
+/// at height z0 is lit until the shadow boundary depth
+/// s*(z0) then shadowed. 64 pixels sweep z0, 12 steps
+/// (catapult count), reference is 128-step centre rule.
+/// Honest three-way result (probe-measured, README):
+/// centre rule quantises to a staircase (few distinct
+/// levels, large adjacent-pixel jumps = visible bands);
+/// single-frame IGN jitter trades the staircase for noise
+/// (RMSE alone goes UP, that is the dither working, not a
+/// failure); jitter rotated per frame + temporal
+/// accumulation is what actually cleans it (RMSE and max
+/// jump both well under centre rule). Returns
+/// (centre_rmse, jitter1_rmse, temporal8_rmse,
+///  centre_max_jump, temporal8_max_jump).
+pub fn banding_rmse() -> (f32, f32, f32, f32, f32) {
+    let occluders = [Aabb {
+        min: [-10.0, 4.0, 2.0],
+        max: [10.0, 20.0, 20.0],
+    }];
+    // dir_to_light = normalize(0, -0.98, 0.2): light behind
+    // the occluder, above. Shadow ray from (0,s,z0) enters
+    // the slab iff it reaches z=2 while y still >= 4.
+    let lights = [FogLight::Directional {
+        dir_to_light: [0.0, -0.98, 0.2],
+        color: [1.0, 1.0, 1.0],
+        intensity: 10.0,
+        volumetric: true,
+    }];
+    let mut p = VolumetricFogParams::defaults();
+    p.sigma = 0.04;
+    p.max_distance = 30.0;
+    let mut err_centre = 0.0f32;
+    let mut err_jitter = 0.0f32;
+    let mut err_temporal = 0.0f32;
+    let mut centre_profile: Vec<f32> = Vec::new();
+    let mut temporal_profile: Vec<f32> = Vec::new();
+    let pixels = 64u32;
+    let mut i = 0u32;
+    while i < pixels {
+        let z0 = (i as f32) * 0.01;
+        let origin = [0.0, 0.0, z0];
+        let dir = [0.0, 1.0, 0.0];
+        p.steps = 128;
+        let reference = march(&p, origin, dir, 20.0, &lights, &occluders, 0.5);
+        p.steps = 12;
+        let centre = march(&p, origin, dir, 20.0, &lights, &occluders, 0.5);
+        let jittered = march(
+            &p,
+            origin,
+            dir,
+            20.0,
+            &lights,
+            &occluders,
+            ign_jitter(i, 0, 0),
+        );
+        // 8 frames of rotated jitter, plain average = the
+        // temporal accumulation fixed point at alpha 1/8..;
+        // composite uses exponential history, same limit.
+        let mut acc = 0.0f32;
+        let mut frame = 0u32;
+        while frame < 8 {
+            let m = march(
+                &p,
+                origin,
+                dir,
+                20.0,
+                &lights,
+                &occluders,
+                ign_jitter(i, 0, frame),
+            );
+            acc += m.inscatter[0];
+            frame += 1;
+        }
+        let temporal = acc / 8.0;
+        centre_profile.push(centre.inscatter[0]);
+        temporal_profile.push(temporal);
+        let dc = centre.inscatter[0] - reference.inscatter[0];
+        let dj = jittered.inscatter[0] - reference.inscatter[0];
+        let dt = temporal - reference.inscatter[0];
+        err_centre += dc * dc;
+        err_jitter += dj * dj;
+        err_temporal += dt * dt;
+        i += 1;
+    }
+    let max_jump = |profile: &Vec<f32>| -> f32 {
+        let mut best = 0.0f32;
+        let mut j = 0usize;
+        while j + 1 < profile.len() {
+            let d = profile[j + 1] - profile[j];
+            let ad = if d < 0.0 { -d } else { d };
+            if ad > best {
+                best = ad;
+            }
+            j += 1;
+        }
+        best
+    };
+    (
+        (err_centre / (pixels as f32)).sqrt(),
+        (err_jitter / (pixels as f32)).sqrt(),
+        (err_temporal / (pixels as f32)).sqrt(),
+        max_jump(&centre_profile),
+        max_jump(&temporal_profile),
+    )
+}
+
+/// Slat columns: wall of horizontal slats at y in [6, 6.4]
+/// with z bands [0.5,1], [1.5,2], [2.5,3]; light straight
+/// from the front (+y), rays at height z0 in [0,4]. Gaps
+/// must read as bright columns, slats as dark. Returns
+/// (peak_count, min_gap_inscatter, max_slat_inscatter).
+pub fn slat_columns() -> (u32, f32, f32) {
+    let occluders = [
+        Aabb { min: [-10.0, 6.0, 0.5], max: [10.0, 6.4, 1.0] },
+        Aabb { min: [-10.0, 6.0, 1.5], max: [10.0, 6.4, 2.0] },
+        Aabb { min: [-10.0, 6.0, 2.5], max: [10.0, 6.4, 3.0] },
+    ];
+    let lights = [FogLight::Directional {
+        dir_to_light: [0.0, 1.0, 0.0],
+        color: [1.0, 1.0, 1.0],
+        intensity: 10.0,
+        volumetric: true,
+    }];
+    let mut p = VolumetricFogParams::bevy_volumetric();
+    p.steps = 24;
+    let n = 81u32;
+    let mut profile: Vec<f32> = Vec::new();
+    let mut i = 0u32;
+    while i < n {
+        let z0 = (i as f32) * 0.05;
+        // Backdrop 9 m out: fog behind the slats fills the
+        // valleys somewhat (real single-scatter behaviour,
+        // measured ratio in README), columns still separate.
+        let m = march(
+            &p,
+            [0.0, 0.0, z0],
+            [0.0, 1.0, 0.0],
+            9.0,
+            &lights,
+            &occluders,
+            0.5,
+        );
+        profile.push(m.inscatter[0]);
+        i += 1;
+    }
+    let mut peaks = 0u32;
+    let mut j = 1usize;
+    while j + 1 < profile.len() {
+        if profile[j] >= profile[j - 1] && profile[j] > profile[j + 1]
+            && profile[j] > 0.05
+        {
+            peaks += 1;
+        }
+        j += 1;
+    }
+    // Gap centres z = 0.25, 1.25, 2.25, 3.5 -> indices
+    // 5, 25, 45, 70. Slat centres z = 0.75, 1.75, 2.75 ->
+    // indices 15, 35, 55.
+    let gap_min = profile[5]
+        .min(profile[25])
+        .min(profile[45])
+        .min(profile[70]);
+    let slat_max = profile[15].max(profile[35]).max(profile[55]);
+    (peaks, gap_min, slat_max)
+}
+
+/// Half-res upsample on a depth step: full 64x36, depth 5
+/// left / 20 right, true inscatter 0.1 left / 0.8 right;
+/// half buffer 32x18 sampled at texel centres. Returns
+/// (bilinear_rmse, bilateral_rmse) over the full frame.
+pub fn upsample_rmse() -> (f32, f32) {
+    let full_w = 64u32;
+    let full_h = 36u32;
+    let half_w = 32u32;
+    let half_h = 18u32;
+    let mut half: Vec<FogTexel> = Vec::new();
+    let mut hy = 0u32;
+    while hy < half_h {
+        let mut hx = 0u32;
+        while hx < half_w {
+            let left = hx < half_w / 2;
+            half.push(FogTexel {
+                inscatter: if left { [0.1, 0.1, 0.1] } else { [0.8, 0.8, 0.8] },
+                transmittance: if left { 0.9 } else { 0.3 },
+                depth: if left { 5.0 } else { 20.0 },
+            });
+            hx += 1;
+        }
+        hy += 1;
+    }
+    let mut full_depth: Vec<f32> = Vec::new();
+    let mut fy = 0u32;
+    while fy < full_h {
+        let mut fx = 0u32;
+        while fx < full_w {
+            full_depth.push(if fx < full_w / 2 { 5.0 } else { 20.0 });
+            fx += 1;
+        }
+        fy += 1;
+    }
+    let bilinear = bilateral_upsample(
+        &half, half_w, half_h, &full_depth, full_w, full_h, 0.0,
+    )
+    .unwrap_or(Vec::new());
+    let bilateral = bilateral_upsample(
+        &half, half_w, half_h, &full_depth, full_w, full_h, 1.0,
+    )
+    .unwrap_or(Vec::new());
+    let mut err_bi = 0.0f32;
+    let mut err_bl = 0.0f32;
+    let mut idx = 0usize;
+    while idx < bilinear.len() {
+        let fx = (idx as u32) % full_w;
+        let truth = if fx < full_w / 2 { 0.1 } else { 0.8 };
+        let d1 = bilinear[idx].inscatter[0] - truth;
+        let d2 = bilateral[idx].inscatter[0] - truth;
+        err_bi += d1 * d1;
+        err_bl += d2 * d2;
+        idx += 1;
+    }
+    let n = bilinear.len() as f32;
+    ((err_bi / n).sqrt(), (err_bl / n).sqrt())
+}
+
+/// Spot cone + point falloff sanity values for the report:
+/// (spot_centre_inscatter, spot_outside_inscatter,
+///  point_near_inscatter, point_far_inscatter).
+pub fn local_lights() -> (f32, f32, f32, f32) {
+    let mut p = VolumetricFogParams::playcanvas_car();
+    // Spot at (0,10,2) shining -y, inner 20deg outer 30deg.
+    let spot = [FogLight::Spot {
+        position: [0.0, 10.0, 2.0],
+        direction: [0.0, -1.0, 0.0],
+        cos_inner: 0.9396926,
+        cos_outer: 0.8660254,
+        color: [1.0, 1.0, 1.0],
+        intensity: 50.0,
+        volumetric: true,
+    }];
+    let centre = march(&p, [0.0, 0.0, 2.0], [0.0, 1.0, 0.0], 15.0, &spot, &[], 0.5);
+    let outside = march(&p, [8.0, 0.0, 2.0], [0.0, 1.0, 0.0], 15.0, &spot, &[], 0.5);
+    p.steps = 24;
+    let point = [FogLight::Point {
+        position: [0.0, 5.0, 0.0],
+        color: [1.0, 0.0, 0.0],
+        intensity: 10.0,
+        volumetric: true,
+    }];
+    let near = march(&p, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 10.0, &point, &[], 0.5);
+    let far = march(&p, [10.0, 0.0, 0.0], [0.0, 1.0, 0.0], 10.0, &point, &[], 0.5);
+    (
+        centre.inscatter[0],
+        outside.inscatter[0],
+        near.inscatter[0],
+        far.inscatter[0],
+    )
+}
+
+/// Mirror-in-fog probe (FOG_CHANNEL section 8 probe 7):
+/// uniform fog sigma 0.06, albedo 0.5, constant ambient
+/// source S = 1. Primary segment d1 = 5 m to a mirror,
+/// reflected segment d2 = 15 m to a black wall
+/// (hit_radiance 0, surface 0, weight 1), so every photon
+/// in the pixel is fog inscatter and the reflection
+/// region must be brighter with fog than without, and
+/// brighter than primary-only fog (reflection segment not
+/// marched). Uniform + constant source telescopes over
+/// the total path: pixel = albedo * (1 - exp(-sigma *
+/// (d1 + d2))) and T1 * T2 = exp(-sigma * (d1 + d2)).
+/// Truncation arm: max_distance 30, d2 = 1000 must march
+/// exactly 30 m (fogged = analytic over 30, not over
+/// 1000). Returns (pixel, analytic_total, pixel_no_fog,
+/// pixel_primary_only, reflection_inscatter, t1_times_t2,
+/// truncated_fogged, truncated_analytic30,
+/// truncated_effective_length).
+pub fn mirror_fog() -> (f32, f32, f32, f32, f32, f32, f32, f32, f32) {
+    let mut p = VolumetricFogParams::bevy_volumetric();
+    p.ambient_color = [1.0, 1.0, 1.0];
+    p.ambient_intensity = 1.0;
+    let primary = march(&p, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 5.0, &[], &[], 0.5);
+    let segment = ReflectionSegment {
+        kind: ReflectionKind::Planar,
+        origin: [0.0, 5.0, 0.0],
+        direction: [0.0, 1.0, 0.0],
+        segment_length: 15.0,
+        hit_radiance: [0.0, 0.0, 0.0],
+    };
+    let refl = march_reflection(&p, &segment, &[], &[], 0.5)
+        .unwrap_or(crate::reflection::ReflectionFog {
+            march: primary,
+            effective_length: 0.0,
+            truncated: false,
+            fogged_hit: [0.0, 0.0, 0.0],
+        });
+    let pixel = composite_with_reflection(&primary, [0.0, 0.0, 0.0], 1.0, &refl)
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let primary_only =
+        composite_with_reflection(&primary, [0.0, 0.0, 0.0], 0.0, &refl)
+            .unwrap_or([0.0, 0.0, 0.0]);
+    // No-fog arm: sigma 0, same geometry, black wall.
+    let mut clear = p;
+    clear.sigma = 0.0;
+    let primary_clear = march(
+        &clear,
+        [0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        5.0,
+        &[],
+        &[],
+        0.5,
+    );
+    let refl_clear = march_reflection(&clear, &segment, &[], &[], 0.5)
+        .unwrap_or(refl);
+    let pixel_clear =
+        composite_with_reflection(&primary_clear, [0.0, 0.0, 0.0], 1.0, &refl_clear)
+            .unwrap_or([0.0, 0.0, 0.0]);
+    // Truncation arm: d2 far beyond max_distance.
+    let mut capped = p;
+    capped.max_distance = 30.0;
+    let mut long_segment = segment;
+    long_segment.segment_length = 1000.0;
+    let trunc = march_reflection(&capped, &long_segment, &[], &[], 0.5)
+        .unwrap_or(refl);
+    let analytic_total = p.albedo * (1.0 - transmittance(p.sigma, 20.0));
+    let trunc_analytic = p.albedo * (1.0 - transmittance(p.sigma, 30.0));
+    (
+        pixel[0],
+        analytic_total,
+        pixel_clear[0],
+        primary_only[0],
+        refl.march.inscatter[0],
+        primary.transmittance * refl.march.transmittance,
+        trunc.fogged_hit[0],
+        trunc_analytic,
+        trunc.effective_length,
+    )
+}
+
+pub fn probe_lines() -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(format!(
+        "t_sigma006_d10={:.6}",
+        transmittance(0.06, 10.0)
+    ));
+    lines.push(format!(
+        "t_sigma004_d30={:.6}",
+        transmittance(0.04, 30.0)
+    ));
+    lines.push(format!(
+        "t_sigma00017_d340={:.6}",
+        transmittance(0.0017, 340.0)
+    ));
+    let steps_list = [4u32, 12, 16, 24, 64];
+    let mut i = 0usize;
+    while i < steps_list.len() {
+        let (m, a) = uniform_march(steps_list[i]);
+        lines.push(format!(
+            "uniform_steps{}_inscatter={:.6} analytic={:.6} err={:.8}",
+            steps_list[i],
+            m,
+            a,
+            m - a
+        ));
+        i += 1;
+    }
+    let (hm, ha, ht) = height_march(64);
+    lines.push(format!(
+        "height_steps64_inscatter={:.6} analytic={:.6} err={:.8} t={:.6}",
+        hm,
+        ha,
+        hm - ha,
+        ht
+    ));
+    let (hm12, _, _) = height_march(12);
+    lines.push(format!(
+        "height_steps12_inscatter={:.6} err={:.8}",
+        hm12,
+        hm12 - ha
+    ));
+    lines.push(format!("hg_g05_forward={:.6}", hg_phase(1.0, 0.5)));
+    lines.push(format!("hg_g05_side={:.6}", hg_phase(0.0, 0.5)));
+    lines.push(format!("hg_g05_back={:.6}", hg_phase(-1.0, 0.5)));
+    lines.push(format!(
+        "hg_g05_side_back_ratio={:.6}",
+        hg_phase(0.0, 0.5) / hg_phase(-1.0, 0.5)
+    ));
+    lines.push(format!("hg_g05_integral={:.6}", hg_integral(0.5)));
+    lines.push(format!("hg_g06_integral={:.6}", hg_integral(0.6)));
+    lines.push(format!("hg_g0={:.6}", hg_phase(0.3, 0.0)));
+    let (band_centre, band_jitter, band_temporal, jump_centre, jump_temporal) =
+        banding_rmse();
+    lines.push(format!(
+        "banding12_rmse_centre={:.6} rmse_jitter1={:.6} rmse_temporal8={:.6} maxjump_centre={:.6} maxjump_temporal8={:.6}",
+        band_centre, band_jitter, band_temporal, jump_centre, jump_temporal
+    ));
+    let (peaks, gap_min, slat_max) = slat_columns();
+    lines.push(format!(
+        "slat_peaks={} gap_min={:.6} slat_max={:.6}",
+        peaks, gap_min, slat_max
+    ));
+    let (rmse_bi, rmse_bl) = upsample_rmse();
+    lines.push(format!(
+        "upsample_rmse_bilinear={:.6} rmse_bilateral={:.6}",
+        rmse_bi, rmse_bl
+    ));
+    let (spot_c, spot_o, point_n, point_f) = local_lights();
+    lines.push(format!(
+        "spot_centre={:.6} spot_outside={:.6} point_near={:.6} point_far={:.6}",
+        spot_c, spot_o, point_n, point_f
+    ));
+    let (
+        mirror_pixel,
+        mirror_analytic,
+        mirror_no_fog,
+        mirror_primary_only,
+        mirror_refl_inscatter,
+        mirror_t_product,
+        mirror_trunc_fogged,
+        mirror_trunc_analytic,
+        mirror_trunc_effective,
+    ) = mirror_fog();
+    lines.push(format!(
+        "mirror_fog_pixel={:.6} mirror_analytic_total={:.6} mirror_no_fog={:.6} mirror_primary_only={:.6} mirror_refl_inscatter={:.6} mirror_t_product={:.6}",
+        mirror_pixel,
+        mirror_analytic,
+        mirror_no_fog,
+        mirror_primary_only,
+        mirror_refl_inscatter,
+        mirror_t_product
+    ));
+    lines.push(format!(
+        "mirror_trunc_fogged={:.6} mirror_trunc_analytic30={:.6} mirror_trunc_effective={:.6}",
+        mirror_trunc_fogged, mirror_trunc_analytic, mirror_trunc_effective
+    ));
+    // Cost budget at 854x480 (house preview size).
+    let mut p = VolumetricFogParams::defaults();
+    lines.push(format!(
+        "taps_854x480_half24={}",
+        p.shadow_taps(854, 480)
+    ));
+    p.steps = 12;
+    lines.push(format!(
+        "taps_854x480_half12={}",
+        p.shadow_taps(854, 480)
+    ));
+    p.scale = 1.0;
+    p.steps = 64;
+    lines.push(format!(
+        "taps_854x480_full64={}",
+        p.shadow_taps(854, 480)
+    ));
+    // Jitter distribution sanity: mean of IGN over 64x64.
+    let mut sum = 0.0f32;
+    let mut y = 0u32;
+    while y < 64 {
+        let mut x = 0u32;
+        while x < 64 {
+            sum += ign_jitter(x, y, 0);
+            x += 1;
+        }
+        y += 1;
+    }
+    lines.push(format!("ign_mean_64x64={:.6}", sum / 4096.0));
+    let _ = close(0.0, 0.0, 1.0);
+    lines
+}

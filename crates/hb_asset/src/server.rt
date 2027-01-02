@@ -1,0 +1,866 @@
+// AssetServer: catalog, loader registry, load states, dependency graph.
+//
+// Transcribed semantics from bevy_asset (server/mod.rs, server/info.rs,
+// server/loaders.rs, event.rs), MIT/Apache-2.0, Bevy contributors;
+// reimplemented in Rattle. Deviations, registered in
+// docs/tracks/line3-asset.md:
+//   * Deterministic synchronous pump instead of async task pools:
+//     the cli layer (only IO layer) supplies bytes with provide_bytes,
+//     `pump` runs loaders in catalog order. Same input, same order,
+//     same events (PLAN iron rule 7).
+//   * Server ids are globally monotonic and never reused; slot reuse
+//     with generations lives in Assets<T> (assets_store.rt).
+//   * Hot reload: the server-side state machine lives in
+//     server_reload.rt (Idle -> AwaitingBytes -> Reloading ->
+//     Idle/Failed, old payload retained until the new load lands).
+//     File watching itself is IO and stays in the cli layer, which
+//     calls `reload` / `notify_source_modified` and then supplies
+//     fresh bytes, exactly like the initial provide_bytes + pump.
+//   * Recursive dependency state returns Result so a dependency cycle
+//     is a loud DependencyCycle, not a quietly wrong state.
+
+use std::sync::{Arc, Mutex};
+
+use crate::error::AssetError;
+use crate::handle::{
+    Asset, AssetId, AssetIndex, AssetPath, AssetTypeId, Handle, StrongHandle,
+    UntypedAssetId, UntypedHandle,
+};
+use crate::loader::{
+    asset_type_by_id, asset_type_by_name, validate_loader_descriptor,
+    validate_loader_table, ErasedLoadedAsset, LabeledAsset, LoadContext,
+    LoaderDescriptor, LOADERS,
+};
+use crate::metadata::{locked_topology, AssetMetadata, TopologyVersion};
+use crate::util;
+
+/// Load state of one asset (bevy LoadState). Failed carries the
+/// rendered reason; the structured error was already returned to
+/// whoever pumped / provided bytes.
+#[derive(Drop, Clone, PartialEq, Debug)]
+pub enum LoadState {
+    NotLoaded,
+    Loading,
+    Loaded,
+    Failed(String),
+}
+
+impl LoadState {
+    pub fn tag(&self) -> &'static str {
+        match self {
+            LoadState::NotLoaded => "not-loaded",
+            LoadState::Loading => "loading",
+            LoadState::Loaded => "loaded",
+            LoadState::Failed(_) => "failed",
+        }
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        match self {
+            LoadState::Loaded => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_failed(&self) -> bool {
+        match self {
+            LoadState::Failed(_) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Hot-reload state of one catalog entry, orthogonal to LoadState:
+/// a reloading asset stays Loaded with its old payload usable until
+/// the replacement load succeeds (then Modified fires), and a failed
+/// reload keeps the old payload and records the reason here instead
+/// of dropping the asset into LoadState::Failed. Transitions are in
+/// server_reload.rt; no other module moves this state.
+#[derive(Drop, Clone, PartialEq, Debug)]
+pub enum ReloadState {
+    /// Not reloading. Also the state after a successful reload.
+    Idle,
+    /// reload() accepted; waiting for the IO layer to supply fresh
+    /// bytes via provide_reload_bytes (see pending_reloads).
+    AwaitingBytes,
+    /// Fresh bytes supplied; waiting for pump to run the loader.
+    Reloading,
+    /// Last reload attempt failed; old payload retained. A new
+    /// reload() retries from here.
+    Failed(String),
+}
+
+impl ReloadState {
+    pub fn tag(&self) -> &'static str {
+        match self {
+            ReloadState::Idle => "idle",
+            ReloadState::AwaitingBytes => "awaiting-bytes",
+            ReloadState::Reloading => "reloading",
+            ReloadState::Failed(_) => "reload-failed",
+        }
+    }
+}
+
+/// State of an asset's direct dependencies (bevy DependencyLoadState).
+pub type DependencyLoadState = LoadState;
+/// State of an asset's recursive dependencies
+/// (bevy RecursiveDependencyLoadState).
+pub type RecursiveDependencyLoadState = LoadState;
+
+/// Untyped lifecycle event from the server catalog
+/// (bevy UntypedAssetEvent shape).
+#[derive(Drop, Clone, PartialEq, Debug)]
+pub enum UntypedAssetEvent {
+    Added { id: UntypedAssetId },
+    Modified { id: UntypedAssetId },
+    Removed { id: UntypedAssetId },
+    Unused { id: UntypedAssetId },
+    LoadedWithDependencies { id: UntypedAssetId },
+    LoadFailed { id: UntypedAssetId, reason: String },
+}
+
+impl UntypedAssetEvent {
+    pub fn id(&self) -> UntypedAssetId {
+        match self {
+            UntypedAssetEvent::Added { id } => *id,
+            UntypedAssetEvent::Modified { id } => *id,
+            UntypedAssetEvent::Removed { id } => *id,
+            UntypedAssetEvent::Unused { id } => *id,
+            UntypedAssetEvent::LoadedWithDependencies { id } => *id,
+            UntypedAssetEvent::LoadFailed { id, .. } => *id,
+        }
+    }
+
+    pub fn tag(&self) -> &'static str {
+        match self {
+            UntypedAssetEvent::Added { .. } => "added",
+            UntypedAssetEvent::Modified { .. } => "modified",
+            UntypedAssetEvent::Removed { .. } => "removed",
+            UntypedAssetEvent::Unused { .. } => "unused",
+            UntypedAssetEvent::LoadedWithDependencies { .. } => {
+                "loaded-with-dependencies"
+            }
+            UntypedAssetEvent::LoadFailed { .. } => "load-failed",
+        }
+    }
+}
+
+#[derive(Drop, Clone)]
+pub(crate) struct CatalogEntry {
+    pub(crate) id: UntypedAssetId,
+    pub(crate) type_name: String,
+    pub(crate) path: Option<AssetPath>,
+    pub(crate) state: LoadState,
+    pub(crate) metadata: Option<AssetMetadata>,
+    /// Bytes supplied by the IO layer, waiting for pump.
+    pub(crate) supplied: Option<Vec<u8>>,
+    /// Packed payload after a successful load / add.
+    pub(crate) payload: Option<Vec<u8>>,
+    pub(crate) dependencies: Vec<UntypedAssetId>,
+    pub(crate) labeled: Vec<LabeledAsset>,
+    pub(crate) loader_name: Option<String>,
+    pub(crate) strong: Option<Arc<StrongHandle>>,
+    /// True once a strong handle has actually been handed out.
+    /// Catalog/dependency/uuid entries that never issued one are
+    /// not "unused" (bevy Unused fires on last strong drop, and a
+    /// uuid handle holds no strong reference at all).
+    pub(crate) handle_issued: bool,
+    pub(crate) unused_reported: bool,
+    pub(crate) loaded_with_deps_reported: bool,
+    /// Hot-reload state machine (server_reload.rt).
+    pub(crate) reload_state: ReloadState,
+    /// Successful reloads so far; bumped only when a replacement
+    /// payload actually lands, never on request or failure.
+    pub(crate) reload_generation: u64,
+    /// Replacement metadata supplied with reload bytes; swapped in
+    /// only when the reload succeeds, so a failed reload never
+    /// leaves new metadata describing the retained old payload.
+    pub(crate) pending_metadata: Option<AssetMetadata>,
+    /// Live member handles when this entry is a LoadedFolder
+    /// (folder.rt); empty for every other asset. Clones of the
+    /// members' catalog strong handles, so the folder keeps its
+    /// members alive exactly like bevy's dependency handles.
+    pub(crate) folder_handles: Vec<UntypedHandle>,
+}
+
+#[derive(Drop)]
+pub(crate) struct ServerInner {
+    pub(crate) loaders: Vec<LoaderDescriptor>,
+    pub(crate) entries: Vec<CatalogEntry>,
+    pub(crate) next_index: u32,
+    pub(crate) events: Vec<UntypedAssetEvent>,
+    pub(crate) topology: TopologyVersion,
+}
+
+/// The asset server (bevy AssetServer). Interior mutability through a
+/// Mutex like bevy's; execution is serial and deterministic.
+#[derive(Drop)]
+pub struct AssetServer {
+    pub(crate) inner: Mutex<ServerInner>,
+}
+
+impl AssetServer {
+    /// Server with the built-in loader registry (loader::LOADERS),
+    /// validated. Duplicate registrations fail construction loudly.
+    pub fn new() -> Result<AssetServer, AssetError> {
+        let server = AssetServer::empty();
+        server.register_builtin_loaders()?;
+        Ok(server)
+    }
+
+    /// Server with no loaders; register explicitly.
+    pub fn empty() -> AssetServer {
+        AssetServer {
+            inner: Mutex::new(ServerInner {
+                loaders: Vec::new(),
+                entries: Vec::new(),
+                next_index: 0,
+                events: Vec::new(),
+                topology: locked_topology(),
+            }),
+        }
+    }
+
+    pub fn register_builtin_loaders(&self) -> Result<(), AssetError> {
+        validate_loader_table(LOADERS)?;
+        for desc in LOADERS.iter() {
+            self.register_loader(*desc)?;
+        }
+        Ok(())
+    }
+
+    /// Register one loader descriptor. Duplicate loader name, or a
+    /// second loader for the same (asset type, extension), is loud.
+    pub fn register_loader(&self, desc: LoaderDescriptor) -> Result<(), AssetError> {
+        validate_loader_descriptor(&desc)?;
+        if desc.asset_type_id == crate::folder::LOADED_FOLDER_TYPE_ID {
+            // A folder is enumerated, not file-loaded (folder.rt);
+            // a loader for it would let bytes fake a member set.
+            let mut s = util::text("loader ");
+            s.push_str(desc.name);
+            s.push_str(" targets loaded-folder, which has no file loader; use load_folder");
+            return Err(AssetError::Malformed(s));
+        }
+        match asset_type_by_id(desc.asset_type_id) {
+            None => {
+                let mut s = util::text("loader ");
+                s.push_str(desc.name);
+                s.push_str(" targets unknown asset type ");
+                s.push_str(desc.asset_type_name);
+                return Err(AssetError::UnknownId(s));
+            }
+            Some(known) => {
+                if known.type_name != desc.asset_type_name {
+                    let mut s = util::text("loader ");
+                    s.push_str(desc.name);
+                    s.push_str(" names type ");
+                    s.push_str(desc.asset_type_name);
+                    s.push_str(" but its type id is ");
+                    s.push_str(known.type_name);
+                    return Err(AssetError::TypeMismatch(s));
+                }
+            }
+        }
+        let mut inner = self.inner.lock();
+        for existing in inner.loaders.iter() {
+            if existing.name == desc.name {
+                return Err(crate::error::err_duplicate("loader", desc.name));
+            }
+            if existing.asset_type_id == desc.asset_type_id {
+                for ext in desc.extensions.iter() {
+                    if existing.handles_extension(ext) {
+                        let mut s = util::text("two loaders for ");
+                        s.push_str(desc.asset_type_name);
+                        s.push_str(" handle extension ");
+                        s.push_str(ext);
+                        return Err(AssetError::DuplicateId(s));
+                    }
+                }
+            }
+        }
+        inner.loaders.push(desc);
+        Ok(())
+    }
+
+    pub fn loader_count(&self) -> usize {
+        self.inner.lock().loaders.len()
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.inner.lock().entries.len()
+    }
+
+    pub(crate) fn find_entry(inner: &ServerInner, id: UntypedAssetId) -> Option<usize> {
+        let mut i = 0;
+        while i < inner.entries.len() {
+            match inner.entries.get(i) {
+                Some(e) => {
+                    if e.id == id {
+                        return Some(i);
+                    }
+                }
+                None => {}
+            }
+            i = i + 1;
+        }
+        None
+    }
+
+    pub(crate) fn find_by_path(
+        inner: &ServerInner,
+        path: &AssetPath,
+        type_id: AssetTypeId,
+    ) -> Option<usize> {
+        let want = path.to_text();
+        let mut i = 0;
+        while i < inner.entries.len() {
+            match inner.entries.get(i) {
+                Some(e) => {
+                    if e.id.type_id() == type_id {
+                        match &e.path {
+                            Some(p) => {
+                                if p.to_text().as_str() == want.as_str() {
+                                    return Some(i);
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                None => {}
+            }
+            i = i + 1;
+        }
+        None
+    }
+
+    pub(crate) fn new_entry(
+        inner: &mut ServerInner,
+        type_id: AssetTypeId,
+        type_name: &str,
+        path: Option<AssetPath>,
+        state: LoadState,
+    ) -> usize {
+        let index = inner.next_index;
+        inner.next_index = inner.next_index + 1;
+        let id = UntypedAssetId::Index {
+            type_id,
+            index: AssetIndex::new(index, 0),
+        };
+        let path_text = match &path {
+            Some(p) => Some(p.to_text()),
+            None => None,
+        };
+        let strong = StrongHandle::new(id, path_text);
+        inner.entries.push(CatalogEntry {
+            id,
+            type_name: util::text(type_name),
+            path,
+            state,
+            metadata: None,
+            supplied: None,
+            payload: None,
+            dependencies: Vec::new(),
+            labeled: Vec::new(),
+            loader_name: None,
+            strong: Some(strong),
+            handle_issued: false,
+            unused_reported: false,
+            loaded_with_deps_reported: false,
+            reload_state: ReloadState::Idle,
+            reload_generation: 0,
+            pending_metadata: None,
+            folder_handles: Vec::new(),
+        });
+        inner.entries.len() - 1
+    }
+
+    pub(crate) fn handle_of(
+        inner: &mut ServerInner,
+        at: usize,
+    ) -> Option<UntypedHandle> {
+        match inner.entries.get_mut(at) {
+            Some(e) => match &e.strong {
+                Some(s) => {
+                    let handle = UntypedHandle::Strong(s.clone());
+                    // A fresh issuance re-arms Unused reporting: a
+                    // previous drop was already reported, this new
+                    // handle's drop must be reported again.
+                    e.handle_issued = true;
+                    e.unused_reported = false;
+                    Some(handle)
+                }
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    /// Register a catalog entry from an asset-pack manifest before any
+    /// load: path + type + full metadata, state NotLoaded. Unknown
+    /// type names and duplicate (path, type) are loud; metadata must
+    /// validate and match the locked topology.
+    pub fn register_catalog_entry(
+        &self,
+        raw_path: &str,
+        type_name: &str,
+        metadata: AssetMetadata,
+    ) -> Result<UntypedAssetId, AssetError> {
+        let path = AssetPath::parse(raw_path)?;
+        let desc = match asset_type_by_name(type_name) {
+            Some(d) => d,
+            None => return Err(crate::error::err_unknown(type_name)),
+        };
+        if desc.type_id == crate::folder::LOADED_FOLDER_TYPE_ID {
+            // Folders enter through load_folder's manifest, never
+            // as a catalogued file with metadata (folder.rt).
+            let mut s = util::text("loaded-folder catalog entry ");
+            s.push_str(raw_path);
+            s.push_str("; folders are enumerated via load_folder");
+            return Err(AssetError::Malformed(s));
+        }
+        metadata.validate()?;
+        let mut inner = self.inner.lock();
+        metadata.topology.require(&inner.topology)?;
+        if AssetServer::find_by_path(&inner, &path, desc.type_id).is_some() {
+            return Err(crate::error::err_duplicate(
+                "catalog entry",
+                path.to_text().as_str(),
+            ));
+        }
+        // Declared dependencies must name known asset types.
+        for dep in metadata.dependencies.iter() {
+            if asset_type_by_name(dep.type_name.as_str()).is_none() {
+                return Err(crate::error::err_unknown(dep.type_name.as_str()));
+            }
+        }
+        let at = AssetServer::new_entry(
+            &mut inner,
+            desc.type_id,
+            desc.type_name,
+            Some(path),
+            LoadState::NotLoaded,
+        );
+        let id = match inner.entries.get(at) {
+            Some(e) => e.id,
+            None => return Err(AssetError::MissingAsset(util::text("catalog"))),
+        };
+        match inner.entries.get_mut(at) {
+            Some(e) => e.metadata = Some(metadata),
+            None => {}
+        }
+        Ok(id)
+    }
+
+    /// Begin loading a typed asset by path (bevy AssetServer::load).
+    /// Returns a strong handle immediately; state starts Loading and
+    /// completes on pump once bytes are supplied. Loading the same
+    /// (path, type) twice returns a handle to the same entry.
+    /// A `#label` path loads the container and addresses the labeled
+    /// sub-asset, which resolves when the container loads.
+    pub fn load<T: Asset>(&self, raw_path: &str) -> Result<Handle<T>, AssetError> {
+        let path = AssetPath::parse(raw_path)?;
+        let untyped = self.load_untyped_path(&path, Some(T::TYPE_ID))?;
+        untyped.typed::<T>()
+    }
+
+    /// Begin loading without a static type: the loader is chosen by
+    /// extension and must be unambiguous, otherwise loud.
+    pub fn load_untyped(&self, raw_path: &str) -> Result<UntypedHandle, AssetError> {
+        let path = AssetPath::parse(raw_path)?;
+        self.load_untyped_path(&path, None)
+    }
+
+    fn load_untyped_path(
+        &self,
+        path: &AssetPath,
+        want_type: Option<AssetTypeId>,
+    ) -> Result<UntypedHandle, AssetError> {
+        let mut inner = self.inner.lock();
+        // Choose the loader first so a missing loader fails before any
+        // catalog mutation.
+        let ext = path.extension();
+        let mut chosen: Option<LoaderDescriptor> = None;
+        let mut ambiguous: Option<&'static str> = None;
+        for desc in inner.loaders.iter() {
+            if !desc.handles_extension(ext) {
+                continue;
+            }
+            match want_type {
+                // Labeled sub-asset: the container's loader handles the
+                // file extension; the label's own type loader need not.
+                Some(t) if path.label().is_none() => {
+                    if desc.asset_type_id == t {
+                        chosen = Some(*desc);
+                    }
+                }
+                Some(_) => match chosen {
+                    None => chosen = Some(*desc),
+                    Some(prev) => {
+                        if prev.asset_type_id != desc.asset_type_id {
+                            ambiguous = Some(desc.name);
+                        }
+                    }
+                },
+                None => match chosen {
+                    None => chosen = Some(*desc),
+                    Some(prev) => {
+                        if prev.asset_type_id != desc.asset_type_id {
+                            ambiguous = Some(desc.name);
+                        }
+                    }
+                },
+            }
+        }
+        if ambiguous.is_some() {
+            let mut s = util::text("extension '");
+            s.push_str(ext);
+            s.push_str("' is handled by several asset types; load typed");
+            return Err(AssetError::DuplicateId(s));
+        }
+        let desc = match chosen {
+            Some(d) => d,
+            None => {
+                let mut s = util::text("no loader for ");
+                s.push_str(path.to_text().as_str());
+                s.push_str(" (extension '");
+                s.push_str(ext);
+                s.push('\'');
+                s.push(')');
+                return Err(AssetError::MissingLoader(s));
+            }
+        };
+        // Entry type is the requested (label) type; loader is the
+        // container's for labeled paths.
+        let entry_type_id = match want_type {
+            Some(t) => t,
+            None => desc.asset_type_id,
+        };
+        let mut entry_type_name = desc.asset_type_name;
+        for d in inner.loaders.iter() {
+            if d.asset_type_id == entry_type_id {
+                entry_type_name = d.asset_type_name;
+            }
+        }
+        if let Some(at) = AssetServer::find_by_path(&inner, path, entry_type_id) {
+            // Already catalogued: NotLoaded -> Loading, else as-is.
+            match inner.entries.get_mut(at) {
+                Some(e) => {
+                    match e.state {
+                        LoadState::NotLoaded => e.state = LoadState::Loading,
+                        _ => {}
+                    }
+                    if e.loader_name.is_none() {
+                        e.loader_name = Some(util::text(desc.name));
+                    }
+                }
+                None => {}
+            }
+            match AssetServer::handle_of(&mut inner, at) {
+                Some(h) => return Ok(h),
+                None => {
+                    return Err(AssetError::MissingAsset(path.to_text()));
+                }
+            }
+        }
+        // Labeled path: make sure the container entry exists and is
+        // loading; this entry depends on it and resolves in pump.
+        let mut container_id: Option<UntypedAssetId> = None;
+        if path.label().is_some() {
+            let container = path.without_label();
+            // Container type is whatever loader handles the file; the
+            // labeled type was selected above, so find any entry for
+            // the container path, else create one typed as the label
+            // type only when no other loader claims the extension.
+            let mut found: Option<usize> = None;
+            let mut i = 0;
+            while i < inner.entries.len() {
+                match inner.entries.get(i) {
+                    Some(e) => match &e.path {
+                        Some(p) => {
+                            if p.to_text().as_str() == container.to_text().as_str() {
+                                found = Some(i);
+                            }
+                        }
+                        None => {}
+                    },
+                    None => {}
+                }
+                i = i + 1;
+            }
+            match found {
+                Some(at) => {
+                    match inner.entries.get_mut(at) {
+                        Some(e) => {
+                            match e.state {
+                                LoadState::NotLoaded => {
+                                    e.state = LoadState::Loading
+                                }
+                                _ => {}
+                            }
+                            container_id = Some(e.id);
+                        }
+                        None => {}
+                    }
+                }
+                None => {
+                    // No container yet: caller must load the container
+                    // first so its type is unambiguous. Loud, not guessed.
+                    let mut s = util::text("labeled asset ");
+                    s.push_str(path.to_text().as_str());
+                    s.push_str(" has no loaded container; load ");
+                    s.push_str(container.to_text().as_str());
+                    s.push_str(" first");
+                    return Err(AssetError::MissingAsset(s));
+                }
+            }
+        }
+        let at = AssetServer::new_entry(
+            &mut inner,
+            entry_type_id,
+            entry_type_name,
+            Some(path.clone()),
+            LoadState::Loading,
+        );
+        match inner.entries.get_mut(at) {
+            Some(e) => {
+                e.loader_name = Some(util::text(desc.name));
+                match container_id {
+                    Some(cid) => e.dependencies.push(cid),
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        match AssetServer::handle_of(&mut inner, at) {
+            Some(h) => Ok(h),
+            None => Err(AssetError::MissingAsset(path.to_text())),
+        }
+    }
+
+    /// Supply packed bytes for a catalogued path (the IO layer's half
+    /// of loading). Metadata, when the entry has it, is verified:
+    /// size + checksum + topology. Bytes for an unknown path, or a
+    /// second supply for a loaded asset, are loud.
+    pub fn provide_bytes(
+        &self,
+        raw_path: &str,
+        bytes: Vec<u8>,
+    ) -> Result<(), AssetError> {
+        let path = AssetPath::parse(raw_path)?;
+        if path.label().is_some() {
+            // Labeled sub-assets resolve from their container's
+            // loader output; they never receive file bytes directly.
+            let mut s = util::text("bytes supplied for labeled asset ");
+            s.push_str(path.to_text().as_str());
+            s.push_str("; supply the container instead");
+            return Err(AssetError::Malformed(s));
+        }
+        let mut inner = self.inner.lock();
+        let mut found: Option<usize> = None;
+        let mut ambiguous = false;
+        let mut i = 0;
+        while i < inner.entries.len() {
+            match inner.entries.get(i) {
+                Some(e) => match &e.path {
+                    Some(p) => {
+                        if p.to_text().as_str() == path.to_text().as_str() {
+                            if found.is_some() {
+                                // Same path catalogued under two
+                                // types: bytes cannot be routed by
+                                // path alone, never guess the last.
+                                ambiguous = true;
+                            }
+                            found = Some(i);
+                        }
+                    }
+                    None => {}
+                },
+                None => {}
+            }
+            i = i + 1;
+        }
+        if ambiguous {
+            let mut s = util::text("bytes supplied for ambiguous path ");
+            s.push_str(path.to_text().as_str());
+            s.push_str(" (catalogued under several asset types)");
+            return Err(AssetError::DuplicateId(s));
+        }
+        let at = match found {
+            Some(at) => at,
+            None => {
+                let mut s = util::text("bytes supplied for uncatalogued asset ");
+                s.push_str(path.to_text().as_str());
+                return Err(AssetError::MissingAsset(s));
+            }
+        };
+        let topology = inner.topology.clone();
+        match inner.entries.get_mut(at) {
+            Some(e) => {
+                match e.state {
+                    LoadState::Loaded => {
+                        // A loaded asset takes fresh bytes only
+                        // through the reload state machine, never by
+                        // silently overwriting the live payload.
+                        let mut s = util::text("asset already loaded: ");
+                        s.push_str(path.to_text().as_str());
+                        match e.reload_state {
+                            ReloadState::AwaitingBytes => {
+                                s.push_str(
+                                    "; reload pending, use provide_reload_bytes",
+                                );
+                            }
+                            _ => {
+                                s.push_str("; call reload first");
+                            }
+                        }
+                        return Err(AssetError::DuplicateId(s));
+                    }
+                    _ => {}
+                }
+                if e.supplied.is_some() {
+                    // A second supply before pump would silently
+                    // overwrite the first bytes; refuse instead.
+                    let mut s = util::text("bytes already supplied for: ");
+                    s.push_str(path.to_text().as_str());
+                    return Err(AssetError::DuplicateId(s));
+                }
+                match &e.metadata {
+                    Some(meta) => {
+                        meta.validate()?;
+                        meta.topology.require(&topology)?;
+                        meta.verify_bytes(&bytes, path.to_text().as_str())?;
+                    }
+                    None => {}
+                }
+                e.supplied = Some(bytes);
+                match e.state {
+                    LoadState::NotLoaded => e.state = LoadState::Loading,
+                    LoadState::Failed(_) => e.state = LoadState::Loading,
+                    _ => {}
+                }
+                Ok(())
+            }
+            None => Err(AssetError::MissingAsset(path.to_text())),
+        }
+    }
+
+    /// Add an in-memory asset (bevy AssetServer::add): immediately
+    /// Loaded, payload is the value's packed encoding.
+    pub fn add<T: Asset>(&self, value: T) -> Handle<T> {
+        let payload = value.encode();
+        let deps: Vec<UntypedAssetId> = {
+            let mut out: Vec<UntypedAssetId> = Vec::new();
+            for h in value.dependencies().iter() {
+                out.push(h.id());
+            }
+            out
+        };
+        // An in-memory LoadedFolder keeps its live member handles
+        // in the entry, like a load_folder entry (folder.rt).
+        let folder_handles = if T::TYPE_ID
+            == crate::folder::LOADED_FOLDER_TYPE_ID
+        {
+            value.dependencies()
+        } else {
+            Vec::new()
+        };
+        let mut inner = self.inner.lock();
+        let at = AssetServer::new_entry(
+            &mut inner,
+            T::TYPE_ID,
+            T::TYPE_NAME,
+            None,
+            LoadState::Loaded,
+        );
+        let id = match inner.entries.get(at) {
+            Some(e) => e.id,
+            None => UntypedAssetId::Index {
+                type_id: T::TYPE_ID,
+                index: AssetIndex::new(0, 0),
+            },
+        };
+        match inner.entries.get_mut(at) {
+            Some(e) => {
+                e.payload = Some(payload);
+                e.dependencies = deps;
+                e.folder_handles = folder_handles;
+            }
+            None => {}
+        }
+        inner.events.push(UntypedAssetEvent::Added { id });
+        let handle = match AssetServer::handle_of(&mut inner, at) {
+            Some(h) => match h.typed::<T>() {
+                Ok(typed) => typed,
+                Err(_) => Handle::strong(
+                    AssetId::index(AssetIndex::new(0, 0)),
+                    None,
+                ),
+            },
+            None => Handle::strong(AssetId::index(AssetIndex::new(0, 0)), None),
+        };
+        drop(inner);
+        // An in-memory add can complete another asset's dependency
+        // tree (and its own); report without waiting for a pump.
+        self.report_loaded_with_dependencies();
+        handle
+    }
+
+    /// Add under a stable uuid. Duplicate uuid is loud.
+    pub fn add_with_uuid<T: Asset>(
+        &self,
+        uuid: u128,
+        value: T,
+    ) -> Result<Handle<T>, AssetError> {
+        let mut inner = self.inner.lock();
+        let id = UntypedAssetId::Uuid { type_id: T::TYPE_ID, uuid };
+        if AssetServer::find_entry(&inner, id).is_some() {
+            let mut s = util::text(T::TYPE_NAME);
+            s.push_str(" uuid already present");
+            return Err(AssetError::DuplicateId(s));
+        }
+        let payload = value.encode();
+        let deps: Vec<UntypedAssetId> = {
+            let mut out: Vec<UntypedAssetId> = Vec::new();
+            for h in value.dependencies().iter() {
+                out.push(h.id());
+            }
+            out
+        };
+        let folder_handles = if T::TYPE_ID
+            == crate::folder::LOADED_FOLDER_TYPE_ID
+        {
+            value.dependencies()
+        } else {
+            Vec::new()
+        };
+        inner.entries.push(CatalogEntry {
+            id,
+            type_name: util::text(T::TYPE_NAME),
+            path: None,
+            state: LoadState::Loaded,
+            metadata: None,
+            supplied: None,
+            payload: Some(payload),
+            dependencies: deps,
+            labeled: Vec::new(),
+            loader_name: None,
+            strong: Some(StrongHandle::new(id, None)),
+            // The returned handle is a uuid handle: it holds no
+            // strong reference, so this entry is never Unused.
+            handle_issued: false,
+            unused_reported: false,
+            loaded_with_deps_reported: false,
+            reload_state: ReloadState::Idle,
+            reload_generation: 0,
+            pending_metadata: None,
+            folder_handles,
+        });
+        inner.events.push(UntypedAssetEvent::Added { id });
+        drop(inner);
+        self.report_loaded_with_dependencies();
+        Ok(Handle::uuid(uuid))
+    }
+
+    /// Run loaders for every Loading entry that has bytes, in catalog
+}

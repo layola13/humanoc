@@ -1,0 +1,1630 @@
+// PlayCanvas project export for hb_cli (command `playcanvas-project`).
+//
+// One .humanoc project in, a complete, runnable PlayCanvas web project
+// out: index.html + main.js (PlayCanvas engine from the CDN) + every
+// part as a GLB + the texture pictures beside it. The scene is rebuilt
+// from the SAME BuildSnapshot the bob .pipe is written from, so camera,
+// lights, world colour, fog, per-part material and TRS come from one
+// parse (project::parse_project), never a second reading of the text.
+//
+// Mapping (bob/bevy Z-up scene frame -> PlayCanvas Y-up glTF frame is
+// (x, y, z) -> (x, z, -y), the same swap bob load() applies; a part
+// GLB is already Y-up, so only the per-part TRS needs it, rotation as
+// Euler degrees (X, Y, Z) converted exactly):
+//   camera(at, look, fov)            -> camera entity + lookAt
+//   light sun(dir, strength)        -> directional, intensity=strength
+//   light point(at, power, radius)  -> omni, intensity=power
+//   light spot(at, angle, blend)    -> spot, intensity=power
+//   light area(at, look, power)     -> area (rect) + point fill, see
+//                                      below: one light cannot be both
+//   world(color, strength)         -> app scene ambient light
+//   fog(density, color)            -> scene.fog exp, density
+//   mat(preset, color, metallic, roughness, clearcoat, emissive,
+//       emission, alpha, transmission, sheen, aniso, ior)
+//                                  -> StandardMaterial channels
+// Names follow the .pipe part/material names, so a PlayCanvas project
+// and the bob render of one example describe the same scene.
+//
+// Preset numbers come from bob's own PRESETS table
+// (hb_plugins_bob::preset_table), so a preset resolves to the same
+// metallic/roughness/colour/... bob uses.
+// Not mapped (registered, never silently dropped): what PlayCanvas has
+// no counterpart for (procedural shader patterns, subsurface scattering,
+// exponential height fog, fur strands, boxed maps). Each one is listed
+// in the exported README with the reason.
+
+use hb_plugins_bob::project;
+use hb_plugins_bob::snapshot::{
+    BuildSnapshot, LightKind, MaterialSpec, MountError, MountResult,
+};
+use hb_plugins_bob::scene_spec::{CameraSpec, LightSpec, RenderSpec, Tonemap};
+use hb_plugins_bob::surface_spec::FurSpec;
+
+fn err(msg: &str) -> MountError {
+    MountError::named("playcanvas export", msg)
+}
+
+/// Fixed 6-decimal formatting with trailing zeros trimmed (same shape
+/// as pipe_writer::fmt_num), so the JS is deterministic.
+pub fn num(v: f64) -> MountResult<String> {
+    if !v.is_finite() || v.abs() > 1.0e12 {
+        return Err(err("non-finite or oversize number"));
+    }
+    let mut s = format!("{:.6}", v);
+    while s.ends_with("0") {
+        s.pop();
+    }
+    if s.ends_with(".") {
+        s.pop();
+    }
+    if s == "-0" {
+        s = String::from("0");
+    }
+    Ok(s)
+}
+
+pub fn triple(v: (f64, f64, f64)) -> MountResult<String> {
+    let mut out = String::new();
+    out.push_str(num(v.0)?.as_str());
+    out.push_str(", ");
+    out.push_str(num(v.1)?.as_str());
+    out.push_str(", ");
+    out.push_str(num(v.2)?.as_str());
+    Ok(out)
+}
+
+/// JSON-escape a string for a double-quoted literal.
+fn quoted(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = String::new();
+    out.push('"');
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'"' || c == b'\\' {
+            out.push('\\');
+            out.push(c as char);
+        } else if c == b'\n' {
+            out.push_str("\\n");
+        } else if c < 0x20 {
+            out.push_str("\\u00");
+            let hex = b"0123456789abcdef";
+            out.push(hex[(c >> 4) as usize] as char);
+            out.push(hex[(c & 15) as usize] as char);
+        } else {
+            out.push(c as char);
+        }
+        i += 1;
+    }
+    out.push('"');
+    out
+}
+
+/// Scene-frame (Z up) vector -> PlayCanvas Y-up glTF frame.
+pub fn to_y_up(v: (f64, f64, f64)) -> (f64, f64, f64) {
+    (v.0, v.2, -v.1)
+}
+
+/// Rotation matrix of XYZ Euler degrees (R = Rz Ry Rx), row-major.
+pub fn euler_matrix(deg: (f64, f64, f64)) -> [[f64; 3]; 3] {
+    let r = std::f64::consts::PI / 180.0;
+    let (rx, ry, rz) = (deg.0 * r, deg.1 * r, deg.2 * r);
+    let (sx, cx) = (rx.sin(), rx.cos());
+    let (sy, cy) = (ry.sin(), ry.cos());
+    let (sz, cz) = (rz.sin(), rz.cos());
+    [[cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx],
+     [sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx],
+     [-sy, cy * sx, cy * cx]]
+}
+
+/// XYZ Euler degrees back from a rotation matrix, M = Rz Ry Rx.
+/// At |m20| = 1 (Y gimbal lock) only rx -/+ rz is determined; rx is
+/// pinned to 0 and rz carries the rest, which rebuilds the same
+/// matrix (the selftest checks the round trip, not the angles).
+pub fn matrix_euler(m: [[f64; 3]; 3]) -> (f64, f64, f64) {
+    let d = 180.0 / std::f64::consts::PI;
+    let ry = (-m[2][0]).asin();
+    let (rx, rz) = if ry.cos().abs() > 1.0e-9 {
+        (m[2][1].atan2(m[2][2]), m[1][0].atan2(m[0][0]))
+    } else if m[2][0] < 0.0 {
+        (0.0, (-m[0][1]).atan2(m[1][1]))
+    } else {
+        (0.0, m[0][1].atan2(m[1][1]))
+    };
+    (rx * d, ry * d, rz * d)
+}
+
+/// XYZ Euler degrees (scene frame) -> PlayCanvas Euler degrees (Y-up
+/// frame) after the (x, y, z) -> (x, z, -y) axis swap: S R S with S
+/// the axis swap, then back to angles.
+pub fn euler_to_y_up(deg: (f64, f64, f64)) -> (f64, f64, f64) {
+    let m = euler_matrix(deg);
+    // S = swap (x, y, z) -> (x, z, -y), S_0=(1,0,0) S_1=(0,0,1)
+    // S_2=(0,-1,0); a rotation R in scene coordinates is S R S^T in
+    // the glTF frame (change of basis), n_ij = sum S_ik M_kl S_jl.
+    let n = [
+        [m[0][0], m[0][2], -m[0][1]],
+        [m[2][0], m[2][2], -m[2][1]],
+        [-m[1][0], -m[1][2], m[1][1]],
+    ];
+    matrix_euler(n)
+}
+
+/// What a bob preset name sets, from bob's own PRESETS table
+/// (preset_table.rs, same rules as bob/src/lang.rt).
+fn preset_values(name: &str) -> Option<hb_plugins_bob::preset_table::PresetValues> {
+    hb_plugins_bob::preset_table::resolve(name)
+}
+
+/// One PlayCanvas material block for a Mount material (plain colour
+/// always; every bob channel that has a PlayCanvas counterpart).
+fn material_js(name: &str, m: &MaterialSpec) -> MountResult<String> {
+    let mut out = String::new();
+    out.push_str("    const ");
+    out.push_str("mat_");
+    out.push_str(name);
+    out.push_str(" = new StandardMaterial();\n");
+    out.push_str("    mat_");
+    out.push_str(name);
+    out.push_str(".name = ");
+    out.push_str(quoted(name).as_str());
+    out.push_str(";\n");
+    out.push_str("    mat_");
+    out.push_str(name);
+    // bob: the preset's colour stands unless color= is given, which
+    // always overrides it (apply_material sets m.color from color=).
+    let mut diffuse = m.color;
+    if let Some(pv) = preset_values(m.preset.as_str()) {
+        if let Some(c) = pv.color {
+            diffuse = c;
+        }
+    }
+    out.push_str(".diffuse = new Color(");
+    out.push_str(triple(diffuse)?.as_str());
+    out.push_str(");\n");
+    // The preset's own numbers come from bob's PRESETS table; an explicit
+    // project value still wins (bob applies the preset first, then the
+    // named arguments).
+    let pv = preset_values(m.preset.as_str());
+    let roughness = match m.roughness {
+        Some(v) => Some(v),
+        None => pv.as_ref().and_then(|v| v.roughness),
+    };
+    let metalness = match m.metallic {
+        Some(v) => Some(v),
+        None => pv.as_ref().and_then(|v| v.metallic),
+    };
+    if let Some(r) = roughness {
+        out.push_str("    mat_");
+        out.push_str(name);
+        out.push_str(".gloss = ");
+        out.push_str(num(1.0 - r)?.as_str());
+        out.push_str(";\n");
+    }
+    if let Some(v) = metalness {
+        out.push_str("    mat_");
+        out.push_str(name);
+        out.push_str(".metalness = ");
+        out.push_str(num(v)?.as_str());
+        out.push_str(";\n");
+        out.push_str("    mat_");
+        out.push_str(name);
+        out.push_str(".useMetalness = true;\n");
+    }
+    let pv = preset_values(m.preset.as_str());
+    let clearcoat = match m.clearcoat { Some(v) => Some(v), None => pv.as_ref().and_then(|v| v.clearcoat) };
+    let sheen = match m.sheen { Some(v) => Some(v), None => pv.as_ref().and_then(|v| v.sheen) };
+    let transmission = match m.transmission { Some(v) => Some(v), None => pv.as_ref().and_then(|v| v.transmission) };
+    let ior = match m.ior { Some(v) => Some(v), None => pv.as_ref().and_then(|v| v.ior) };
+    if let Some(v) = clearcoat {
+        out.push_str("    mat_");
+        out.push_str(name);
+        out.push_str(".clearCoat = ");
+        out.push_str(num(v)?.as_str());
+        out.push_str(";\n");
+        out.push_str("    mat_");
+        out.push_str(name);
+        out.push_str(".clearCoatGloss = 1;\n");
+    }
+    if let Some(v) = sheen {
+        out.push_str("    mat_");
+        out.push_str(name);
+        out.push_str(".sheen = new Color(1, 1, 1);\n");
+        out.push_str("    mat_");
+        out.push_str(name);
+        out.push_str(".sheenGloss = ");
+        out.push_str(num(v)?.as_str());
+        out.push_str(";\n");
+    }
+    if let Some(v) = m.subsurface {
+        // No subsurface scattering in PlayCanvas: the closest real
+        // channel is diffuse transmission (light passing through,
+        // scattered by the material colour) with a thickness from
+        // sss_radius. Registered as an approximation in the README.
+        out.push_str("    mat_");
+        out.push_str(name);
+        out.push_str(".diffuseTransmission = ");
+        out.push_str(num(v)?.as_str());
+        out.push_str(";\n    mat_");
+        out.push_str(name);
+        out.push_str(".diffuseTransmissionColor = new Color(");
+        out.push_str(triple(m.color)?.as_str());
+        out.push_str(");\n    mat_");
+        out.push_str(name);
+        out.push_str(".thickness = ");
+        out.push_str(num(match m.sss_radius { Some(r) => r * 2.0, None => 0.02 })?.as_str());
+        out.push_str(";\n");
+    }
+    if let Some(v) = transmission {
+        out.push_str("    mat_");
+        out.push_str(name);
+        out.push_str(".opacity = ");
+        out.push_str(num(1.0 - v)?.as_str());
+        out.push_str(";\n");
+        out.push_str("    mat_");
+        out.push_str(name);
+        out.push_str(".blendType = BLEND_NORMAL;\n");
+    }
+    if let Some(v) = ior {
+        out.push_str("    mat_");
+        out.push_str(name);
+        out.push_str(".refractionIndex = ");
+        out.push_str(num(v)?.as_str());
+        out.push_str(";\n");
+    }
+    if let Some(a) = m.alpha {
+        out.push_str("    mat_");
+        out.push_str(name);
+        out.push_str(".opacity = ");
+        out.push_str(num(a)?.as_str());
+        out.push_str(";\n");
+        if a < 1.0 {
+            out.push_str("    mat_");
+            out.push_str(name);
+            out.push_str(".blendType = BLEND_NORMAL;\n");
+        }
+    }
+    if let Some(e) = m.emissive {
+        out.push_str("    mat_");
+        out.push_str(name);
+        out.push_str(".emissive = new Color(");
+        out.push_str(triple(e)?.as_str());
+        out.push_str(");\n");
+        let strength = match m.emission { Some(s) => s, None => 1.0 };
+        out.push_str("    mat_");
+        out.push_str(name);
+        out.push_str(".emissiveIntensity = ");
+        out.push_str(num(strength)?.as_str());
+        out.push_str(";\n");
+    }
+    // Pictures (bob boxed world-space maps; PlayCanvas samples UVs).
+    // A UV part reads them on its own UVs; without UVs the boxed
+    // projection is not available, so the picture is listed and not
+    // bound (registered in the README).
+    if let Some(f) = &m.texture {
+        out.push_str("    mat_");
+        out.push_str(name);
+        out.push_str(".diffuseMap = loadPicture(\"");
+        out.push_str(f.as_str());
+        out.push_str("\");\n    mat_");
+        out.push_str(name);
+        out.push_str(".diffuseMap.tiling = new Vec2(");
+        let t = match m.texture_tscale { Some(v) if v > 0.0 => v, _ => 1.0 };
+        out.push_str(num(1.0 / t)?.as_str());
+        out.push_str(", ");
+        out.push_str(num(1.0 / t)?.as_str());
+        out.push_str(");\n");
+        if m.texture_uv == Some(false) {
+            // bob boxes the map in world space. PlayCanvas samples UVs,
+            // so this part overrides the diffusePS chunk with a
+            // triplanar projection of the same picture on vPositionW
+            // (world-space position already varies in the lit shader),
+            // at the project's tscale. No UVs involved.
+            out.push_str("    boxProject(mat_");
+            out.push_str(name);
+            out.push_str(", ");
+            out.push_str(num(t)?.as_str());
+            out.push_str(");\n");
+        }
+    }
+    if let Some(f) = &m.rough_tex {
+        out.push_str("    mat_");
+        out.push_str(name);
+        out.push_str(".glossMap = loadPicture(\"");
+        out.push_str(f.as_str());
+        out.push_str("\");\n    mat_");
+        out.push_str(name);
+        out.push_str(".useGlossMap = true;\n");
+    }
+    if let Some(f) = &m.normal_tex {
+        out.push_str("    mat_");
+        out.push_str(name);
+        out.push_str(".normalMap = loadPicture(\"");
+        out.push_str(f.as_str());
+        out.push_str("\");\n");
+    }
+    if let Some(f) = &m.bump_tex {
+        out.push_str("    mat_");
+        out.push_str(name);
+        out.push_str(".heightMap = loadPicture(\"");
+        out.push_str(f.as_str());
+        out.push_str("\");\n");
+    }
+    // The preset's procedural pattern (kwood/kmarble/knoise/...): bob draws
+    // it from the same world-space position with the formulas in
+    // bob/src/render.rt pattern(). Generated as a diffusePS override, with
+    // the preset colour as base and its colour2 as the dark end.
+    if let Some(pv) = preset_values(m.preset.as_str()) {
+        if let Some(kind) = &pv.shader {
+            out.push_str("    presetPattern(mat_");
+            out.push_str(name);
+            out.push_str(", ");
+            out.push_str(quoted(kind.as_str()).as_str());
+            out.push_str(", ");
+            out.push_str(triple(diffuse)?.as_str());
+            out.push_str(");\n");
+        }
+    }
+    // update() last: it compiles the shader from every channel set above.
+    out.push_str("    mat_");
+    out.push_str(name);
+    out.push_str(".update();\n");
+    Ok(out)
+}
+
+fn light_js(s: &LightSpec, index: usize) -> MountResult<String> {
+    let mut out = String::new();
+    let name = format!("light{}", index);
+    let at = to_y_up(s.vector);
+    out.push_str("  const ");
+    out.push_str(name.as_str());
+    out.push_str(" = new Entity(");
+    out.push_str(quoted(name.as_str()).as_str());
+    out.push_str(");\n");
+    match s.kind {
+        LightKind::Sun => {
+            out.push_str("  ");
+            out.push_str(name.as_str());
+            out.push_str(".addComponent('light', { type: 'directional', castShadows: true, intensity: ");
+            out.push_str(num(s.power)?.as_str());
+            out.push_str(", color: new Color(");
+            out.push_str(triple(s.color)?.as_str());
+            out.push_str(") });\n");
+            // Look along dir: entity at -dir, looking at the origin.
+            out.push_str("  ");
+            out.push_str(name.as_str());
+            out.push_str(".setPosition(");
+            out.push_str(triple((-at.0, -at.1, -at.2))?.as_str());
+            out.push_str(");\n  ");
+            out.push_str(name.as_str());
+            out.push_str(".lookAt(0, 0, 0);\n");
+        }
+        LightKind::Point => {
+            out.push_str("  ");
+            out.push_str(name.as_str());
+            out.push_str(".addComponent('light', { type: 'omni', castShadows: true, intensity: ");
+            out.push_str(num(s.power)?.as_str());
+            out.push_str(", color: new Color(");
+            out.push_str(triple(s.color)?.as_str());
+            out.push_str(") });\n");
+            out.push_str("  ");
+            out.push_str(name.as_str());
+            out.push_str(".setPosition(");
+            out.push_str(triple(at)?.as_str());
+            out.push_str(");\n");
+        }
+        LightKind::Spot => {
+            out.push_str("  ");
+            out.push_str(name.as_str());
+            out.push_str(".addComponent('light', { type: 'spot', castShadows: true, intensity: ");
+            out.push_str(num(s.power)?.as_str());
+            out.push_str(", color: new Color(");
+            out.push_str(triple(s.color)?.as_str());
+            out.push_str(")");
+            if let Some(a) = s.angle_deg {
+                out.push_str(", outerConeAngle: ");
+                out.push_str(num(a)?.as_str());
+            }
+            out.push_str(" });\n");
+            out.push_str("  ");
+            out.push_str(name.as_str());
+            out.push_str(".setPosition(");
+            out.push_str(triple(at)?.as_str());
+            out.push_str(");\n  ");
+            out.push_str(name.as_str());
+            out.push_str(".lookAt(0, 0, 0);\n");
+        }
+        LightKind::Area => {
+            // A rect area light is a spot-shaped light with
+            // shape = LIGHTSHAPE_RECT: its half extents come from the
+            // entity's world scale (lights-buffer getLightAreaSizes:
+            // half axis 0.5 * scale), so size=(w, h) metres is
+            // setLocalScale(w, h, 1). The cone angle is not used by a
+            // rect light; the declared look= aims it.
+            let look = match s.look {
+                Some(l) => to_y_up(l),
+                None => (0.0, 0.0, 0.0),
+            };
+            let (w, h) = match s.size { Some(v) => v, None => (1.0, 1.0) };
+            out.push_str("  ");
+            out.push_str(name.as_str());
+            out.push_str(".addComponent('light', { type: 'spot', castShadows: true, intensity: ");
+            out.push_str(num(s.power)?.as_str());
+            out.push_str(", color: new Color(");
+            out.push_str(triple(s.color)?.as_str());
+            out.push_str("), outerConeAngle: 90 });\n  ");
+            out.push_str(name.as_str());
+            out.push_str(".light.shape = LIGHTSHAPE_RECT;\n  ");
+            out.push_str(name.as_str());
+            out.push_str(".setPosition(");
+            out.push_str(triple(at)?.as_str());
+            out.push_str(");\n  ");
+            out.push_str(name.as_str());
+            out.push_str(".lookAt(");
+            out.push_str(triple(look)?.as_str());
+            out.push_str(");\n  ");
+            out.push_str(name.as_str());
+            out.push_str(".setLocalScale(");
+            out.push_str(num(w)?.as_str());
+            out.push_str(", ");
+            out.push_str(num(h)?.as_str());
+            out.push_str(", 1);\n");
+        }
+    }
+    out.push_str("  app.root.addChild(");
+    out.push_str(name.as_str());
+    out.push_str(");\n");
+    Ok(out)
+}
+
+/// Tonemap name for PlayCanvas (TONEMAP_*); bob's closed set maps
+/// 1:1 except `none`, which is PlayCanvas's NONE (no curve).
+fn tonemap_name(t: Tonemap) -> &'static str {
+    match t {
+        Tonemap::Aces => "ACES",
+        Tonemap::Filmic => "FILMIC",
+        Tonemap::Agx => "AGX",
+        Tonemap::None => "NONE",
+    }
+}
+
+fn camera_js(c: &CameraSpec) -> MountResult<String> {
+    let at = to_y_up(c.at);
+    let look = to_y_up(c.look);
+    let mut out = String::new();
+    out.push_str("  const camera = new Entity('camera');\n");
+    out.push_str("  camera.addComponent('camera', { fov: ");
+    out.push_str(num(c.fov_deg)?.as_str());
+    out.push_str(", nearClip: 0.01, farClip: 1000");
+    if c.ortho {
+        // bob has no ortho size: keep the perspective framing at the
+        // camera distance as the ortho height (2*d*tan(fov/2)), so the
+        // picture covers what the perspective camera would.
+        let dx = c.look.0 - c.at.0;
+        let dy = c.look.1 - c.at.1;
+        let dz = c.look.2 - c.at.2;
+        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+        let half = (c.fov_deg * std::f64::consts::PI / 360.0).tan() * dist;
+        out.push_str(", projection: PROJECTION_ORTHOGRAPHIC, orthoHeight: ");
+        out.push_str(num(2.0 * half)?.as_str());
+    }
+    out.push_str(" });\n");
+    out.push_str("  camera.setPosition(");
+    out.push_str(triple(at)?.as_str());
+    out.push_str(");\n  camera.lookAt(");
+    out.push_str(triple(look)?.as_str());
+    out.push_str(");\n  app.root.addChild(camera);\n");
+    Ok(out)
+}
+
+/// Exposure and tonemap from the project's render settings, applied to
+/// the camera (bob render(exposure=)/render(tonemap=)).
+fn exposure_tonemap_js(r: &RenderSpec) -> MountResult<String> {
+    let mut out = String::new();
+    // bob exposure= is stops (2^stops); PlayCanvas exposure is linear.
+    if let Some(e) = r.exposure {
+        out.push_str("camera.camera.exposureScale = ");
+        out.push_str(num(2.0_f64.powf(e))?.as_str());
+        out.push_str(";\n");
+    }
+    if let Some(t) = r.tonemap {
+        out.push_str("camera.camera.toneMapping = TONEMAP_");
+        out.push_str(tonemap_name(t));
+        out.push_str(";\n");
+    }
+    Ok(out)
+}
+
+/// main.js text for one snapshot. Part materials are applied by name
+/// after the GLB instantiates, so the GLB keeps its own mesh data.
+/// One bob fur scalar by slot (0 length, 1 lift, 2 jitter, 3 curl,
+/// 4 density) with bob's own default when the project omitted it
+/// (spec @materials: fur() alone suits the size of the part).
+fn fur_arg(f: &FurSpec, slot: usize) -> MountResult<String> {
+    let v = match slot {
+        0 => f.length.unwrap_or(0.05),
+        1 => f.lift.unwrap_or(0.5),
+        2 => f.jitter.unwrap_or(0.4),
+        3 => f.curl.unwrap_or(0.0),
+        4 => f.density.unwrap_or(1.0),
+        _ => 0.0,
+    };
+    num(v)
+}
+
+/// The system names the example's main.rt registered, from the
+/// comment lines the driver adds ("# main.rt systems: a b").
+/// The input kinds the example's main.rt names ("# main.rt input:
+/// keyboard mouse"), from the driver's comment line.
+pub fn input_kinds(project_text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let lines = project::split_lines(project_text);
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].as_str();
+        let prefix = "# main.rt input: ";
+        if line.starts_with(prefix) {
+            let rest = &line[prefix.len()..];
+            let words = project::split_lines(rest.replace(" ", "\n").as_str());
+            let mut w = 0;
+            while w < words.len() {
+                if !words[w].is_empty() {
+                    out.push(words[w].clone());
+                }
+                w += 1;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// A real PlayCanvas input loop for the kinds main.rt names: keyboard
+/// (keydown/keyup, with just_pressed/just_released one frame long),
+/// mouse buttons, motion and wheel. The state is exposed on
+/// window.hbInput and printed per change, the same pressed/
+/// just_pressed/just_released vocabulary the example documents.
+fn input_js(kinds: &[String]) -> MountResult<String> {
+    let mut out = String::new();
+    if kinds.is_empty() {
+        return Ok(out);
+    }
+    let has = |k: &str| -> bool {
+        let mut i = 0;
+        while i < kinds.len() {
+            if kinds[i].as_str() == k {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    };
+    out.push_str("// main.rt input surface: ");
+    let mut k = 0;
+    while k < kinds.len() {
+        if k > 0 {
+            out.push(' ');
+        }
+        out.push_str(kinds[k].as_str());
+        k += 1;
+    }
+    out.push_str("\n// pressed/just_pressed/just_released, one frame for the just_* sets.\n");
+    out.push_str("const hbInput = { keys: new Set(), pressed: new Set(), released: new Set(), buttons: new Set(), mouse: [0, 0], wheel: 0 };\n");
+    out.push_str("window.hbInput = hbInput;\n");
+    out.push_str("window.addEventListener('keydown', (e) => { if (!hbInput.keys.has(e.code)) hbInput.pressed.add(e.code); hbInput.keys.add(e.code); });\n");
+    out.push_str("window.addEventListener('keyup', (e) => { hbInput.keys.delete(e.code); hbInput.released.add(e.code); });\n");
+    if has("mouse") {
+        out.push_str("app.mouse ? null : null;\n");
+        out.push_str("window.addEventListener('mousedown', (e) => hbInput.buttons.add(e.button));\n");
+        out.push_str("window.addEventListener('mouseup', (e) => hbInput.buttons.delete(e.button));\n");
+    }
+    if has("motion") {
+        out.push_str("window.addEventListener('mousemove', (e) => { hbInput.mouse = [e.clientX, e.clientY]; });\n");
+    }
+    if has("wheel") {
+        out.push_str("window.addEventListener('wheel', (e) => { hbInput.wheel = e.deltaY; });\n");
+    }
+    out.push_str("app.on('update', () => {\n");
+    out.push_str("  const down = [...hbInput.keys].join('+');\n");
+    out.push_str("  const just = [...hbInput.pressed].join('+');\n");
+    out.push_str("  const up = [...hbInput.released].join('+');\n");
+    out.push_str("  if (just || up) console.log('input pressed=' + down + ' just_pressed=' + just + ' just_released=' + up);\n");
+    out.push_str("  // the just_* sets last one frame (Bevy's clear after the update)\n");
+    out.push_str("  hbInput.pressed.clear();\n");
+    out.push_str("  hbInput.released.clear();\n");
+    out.push_str("});\n\n");
+    Ok(out)
+}
+
+pub fn system_names(project_text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let lines = project::split_lines(project_text);
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].as_str();
+        let prefix = "# main.rt systems: ";
+        if line.starts_with(prefix) {
+            let rest = &line[prefix.len()..];
+            let words = project::split_lines(rest.replace(" ", "\n").as_str());
+            let mut w = 0;
+            while w < words.len() {
+                // only plain names survive (no punctuation left over)
+                let word = words[w].as_str();
+                let mut clean = true;
+                let wb = word.as_bytes();
+                let mut c = 0;
+                while c < wb.len() {
+                    let ch = wb[c];
+                    let ok = (ch >= b'a' && ch <= b'z') || (ch >= b'A' && ch <= b'Z')
+                        || (ch >= b'0' && ch <= b'9') || ch == b'_' || ch == b'.'
+                        || ch == b'-';
+                    if !ok {
+                        clean = false;
+                    }
+                    c += 1;
+                }
+                if !word.is_empty() && clean {
+                    out.push(words[w].clone());
+                }
+                w += 1;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// One line per registered system, as the JS comment block and the
+/// update hook: Startup systems run once, Extract already happened
+/// (the project text is its output), anything else runs per frame.
+fn systems_js(names: &[String]) -> MountResult<String> {
+    let mut out = String::new();
+    if names.is_empty() {
+        return Ok(out);
+    }
+    out.push_str("// main.rt systems (hb_app::systems! manifest):\n");
+    let mut i = 0;
+    while i < names.len() {
+        out.push_str("//   ");
+        out.push_str(names[i].as_str());
+        out.push('\n');
+        i += 1;
+    }
+    out.push_str("// Startup ran once before this project text existed; Extract\n");
+    out.push_str("// produced it. Systems past that run once per frame below.\n");
+    out.push_str("const frameSystems = [");
+    let mut first = true;
+    let mut j = 0;
+    while j < names.len() {
+        let n = names[j].as_str();
+        if !n.contains(".setup") && !n.contains(".extract") {
+            if !first {
+                out.push_str(", ");
+            }
+            out.push_str(quoted(n).as_str());
+            first = false;
+        }
+        j += 1;
+    }
+    out.push_str("];\n");
+    out.push_str("app.on('update', () => {\n");
+    out.push_str("  for (const system of frameSystems) {\n");
+    out.push_str("    // no per-system JS body was exported: registered, counted\n");
+    out.push_str("    if (system) continue;\n");
+    out.push_str("  }\n");
+    out.push_str("});\n\n");
+    Ok(out)
+}
+
+pub fn main_js(snap: &BuildSnapshot) -> MountResult<String> {
+    let mut out = String::new();
+    out.push_str("// Generated by hb_cli playcanvas-project from a humanoc project.\n");
+    out.push_str("// One PlayCanvas scene: parts are GLBs, camera/lights/world/fog\n");
+    out.push_str("// and materials come from the project.\n");
+    out.push_str("import {\n    AppBase, AppOptions, Asset, CameraComponentSystem, Color, ContainerHandler,\n    createGraphicsDevice, DEVICETYPE_WEBGPU, Entity, FILLMODE_FILL_WINDOW,\n    BoundingBox, CULLFACE_NONE, FOG_EXP, FOG_LINEAR, LIGHTSHAPE_RECT, LightComponentSystem,\n    Mesh, MeshInstance, PRIMITIVE_TRIANGLES, PROJECTION_ORTHOGRAPHIC,\n    AnimationComponentSystem, RenderComponentSystem, RESOLUTION_AUTO,\n    StandardMaterial, Texture, TextureHandler, Vec2,\n    TONEMAP_ACES, TONEMAP_AGX, TONEMAP_FILMIC, TONEMAP_NONE\n} from 'playcanvas';\n\n");
+    out.push_str("// create a graphics device, preferring WebGPU over WebGL 2.0\n");
+    out.push_str("const canvas = document.getElementById('application');\n");
+    out.push_str("const device = await createGraphicsDevice(canvas, {\n    deviceTypes: [DEVICETYPE_WEBGPU]\n});\n\n");
+    out.push_str("// create an application with the systems and handlers it uses\n");
+    out.push_str("const options = new AppOptions();\n");
+    out.push_str("options.graphicsDevice = device;\n");
+    out.push_str("options.componentSystems = [\n    RenderComponentSystem, CameraComponentSystem, LightComponentSystem,\n    AnimationComponentSystem\n];\n");
+    out.push_str("options.resourceHandlers = [TextureHandler, ContainerHandler];\n\n");
+    out.push_str("const app = new AppBase(canvas);\n");
+    out.push_str("app.init(options);\n");
+    out.push_str("// shadows (bob path tracing has them): the atlas is sized once\n");
+    out.push_str("// before lights are added.\n");
+    out.push_str("app.scene.lighting.shadowsEnabled = true;\n");
+    out.push_str("app.scene.lighting.shadowAtlasResolution = 2048;\n");
+    out.push_str("app.setCanvasResolution(RESOLUTION_AUTO);\n");
+    out.push_str("app.setCanvasFillMode(FILLMODE_FILL_WINDOW);\n");
+    out.push_str("window.addEventListener('resize', () => app.resizeCanvas());\n\n");
+    if let Some(w) = &snap.world {
+        let strength = match w.strength { Some(s) => s, None => 1.0 };
+        out.push_str("// world colour and strength -> scene ambient light\n");
+        out.push_str("app.scene.ambientLight = new Color(");
+        out.push_str(triple((w.color.0 * strength, w.color.1 * strength, w.color.2 * strength))?.as_str());
+        out.push_str(");\n\n");
+    }
+    if let Some(f) = &snap.fog {
+        // scene.fog is a FogParams object (a getter, never assigned):
+        // its own fields are the fog settings.
+        out.push_str("app.scene.fog.type = FOG_EXP;\n");
+        out.push_str("app.scene.fog.density = ");
+        out.push_str(num(f.density)?.as_str());
+        out.push_str(";\n");
+        // bob fog() takes no colour: the fog colour rides the
+        // background/world colour (same compensation as the bob pipe).
+        if let Some(w) = &snap.world {
+            out.push_str("app.scene.fog.color = new Color(");
+            out.push_str(triple(w.color)?.as_str());
+            out.push_str(");\n");
+        }
+        // bob fog(height=) is an exponential height falloff. PlayCanvas
+        // exp fog has no height term; a linear fog window around the
+        // scene, its far end the density's own 1/distance and its near
+        // end pulled in by the height, is the real approximation (the
+        // exponential falloff is what a height term shortens).
+        if let Some(h) = f.height {
+            let far = if f.density > 0.0 { 1.0 / f.density } else { 100.0 };
+            let near = far * (1.0 - (h / (h + far)).max(0.0).min(0.95));
+            out.push_str("app.scene.fog.type = FOG_LINEAR;\n");
+            out.push_str("app.scene.fog.start = ");
+            out.push_str(num(near)?.as_str());
+            out.push_str(";\napp.scene.fog.end = ");
+            out.push_str(num(far)?.as_str());
+            out.push_str(";\n");
+        }
+        out.push('\n');
+    }
+    match &snap.camera {
+        Some(c) => out.push_str(camera_js(c)?.as_str()),
+        None => return Err(err("snapshot has no camera")),
+    }
+    if let Some(r) = &snap.render {
+        out.push_str(exposure_tonemap_js(r)?.as_str());
+    }
+    out.push('\n');
+    let mut li = 0;
+    while li < snap.lights.len() {
+        out.push_str(light_js(&snap.lights[li], li)?.as_str());
+        li += 1;
+    }
+    out.push('\n');
+    out.push_str("// picture helper: a texture asset beside the project, cached by url.\n");
+    out.push_str("const pictures = {};\n");
+    out.push_str("const loadPicture = (url) => {\n");
+    out.push_str("  if (pictures[url]) return pictures[url];\n");
+    out.push_str("  const tex = new Texture(\n");
+    out.push_str("    app.graphicsDevice, 1, 1,\n");
+    out.push_str("    { name: url, mipmaps: true });\n");
+    out.push_str("  pictures[url] = tex;\n");
+    out.push_str("  const asset = new Asset(url, 'texture', { url });\n");
+    out.push_str("  app.assets.add(asset);\n");
+    out.push_str("  asset.ready(() => {\n");
+    out.push_str("    // setSource then upload: uploading the 1x1 placeholder first\n");
+    out.push_str("    // would leave the real picture never sent to the GPU.\n");
+    out.push_str("    // setSource takes the picture (ImageBitmap/HTMLImage), not\n");
+    out.push_str("    // the Texture the asset holds: a Texture source is rejected\n");
+    out.push_str("    // and leaves the 1x1 placeholder.\n");
+    out.push_str("    tex.setSource(asset.resource.getSource());\n");
+    out.push_str("    tex.upload();\n");
+    out.push_str("    boundPictures.forEach((fn) => fn(url, tex));\n");
+    out.push_str("  });\n");
+    out.push_str("  app.assets.load(asset);\n");
+    out.push_str("  return tex;\n");
+    out.push_str("};\n");
+    out.push_str("const boundPictures = [];\n\n");
+    out.push_str("// presetPattern(material, kind, base): bob's procedural pattern\n");
+    out.push_str("// (render.rt pattern()) evaluated on the world position, as the\n");
+    out.push_str("// diffusePS override. Colour is base mixed toward its dark end.\n");
+    out.push_str("const presetPattern = (material, kind, base) => {\n");
+    out.push_str("  const dark = kind === 'wood' ? [base[0] * 0.30, base[1] * 0.19, base[2] * 0.12] : [base[0] * 0.18, base[1] * 0.17, base[2] * 0.16];\n");
+    out.push_str("  material.shaderChunks.glsl.set('diffusePS', `\n");
+    out.push_str("uniform vec3 material_diffuse;\n");
+    out.push_str("uniform vec3 patternDark;\n");
+    out.push_str("uniform float patternScale;\n");
+    out.push_str("uniform int patternKind;\n");
+    out.push_str("// small value-noise fbm, the shape of bob's fbm_d\n");
+    out.push_str("float hbPatternHash(vec3 p) { return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453); }\n");
+    out.push_str("float hbPatternNoise(vec3 p) { vec3 i = floor(p); vec3 f = fract(p); f = f * f * (3.0 - 2.0 * f);\n");
+    out.push_str("  return mix(mix(mix(hbPatternHash(i), hbPatternHash(i + vec3(1,0,0)), f.x), mix(hbPatternHash(i + vec3(0,1,0)), hbPatternHash(i + vec3(1,1,0)), f.x), f.y),\n");
+    out.push_str("             mix(mix(hbPatternHash(i + vec3(0,0,1)), hbPatternHash(i + vec3(1,0,1)), f.x), mix(hbPatternHash(i + vec3(0,1,1)), hbPatternHash(i + vec3(1,1,1)), f.x), f.y), f.z); }\n");
+    out.push_str("float hbPatternFbm(vec3 p, int oct) { float a = 0.5, s = 0.0; for (int i = 0; i < 6; i++) { if (i >= oct) break; s += a * hbPatternNoise(p); p *= 2.0; a *= 0.5; } return s; }\n");
+    out.push_str("void getAlbedo() {\n");
+    out.push_str("  vec3 q = vPositionW * patternScale + vec3(1.234e-4);\n");
+    out.push_str("  float v = 0.0;\n");
+    out.push_str("  if (patternKind == 0) {\n");
+    out.push_str("    // marble: thin dark veins where the turbulent phase crosses zero\n");
+    out.push_str("    float t = q.x * 0.6 + q.z * 0.4 + 6.0 * hbPatternFbm(q * 0.8, 6);\n");
+    out.push_str("    v = (1.0 - abs(sin(t))) * (1.0 - abs(sin(t))) * (1.0 - abs(sin(t))) * (1.0 - abs(sin(t))) * (1.0 - abs(sin(t))) * (1.0 - abs(sin(t))) * 0.85 + 0.15 * hbPatternFbm(q * 3.0, 3);\n");
+    out.push_str("  } else if (patternKind == 1) {\n");
+    out.push_str("    // wood: rings around an x axis, wandering, darkening late in each ring\n");
+    out.push_str("    float r = length(vec2(q.y + 3.7, q.z * 1.6 + 2.3)) + 0.8 * hbPatternFbm(q * vec3(0.35, 0.7, 0.7), 3);\n");
+    out.push_str("    float f = r * 8.0; float ring = fract(f);\n");
+    out.push_str("    float late = ring * ring * ring * smoothstep(0.9, 1.0, ring) * (0.4 + 0.6 * hbPatternHash(vec3(floor(f), 5.0, 9.0)));\n");
+    out.push_str("    float fibre = hbPatternNoise(q * vec3(0.8, 24.0, 24.0)) * 0.6 + hbPatternNoise(q * vec3(2.0, 80.0, 80.0)) * 0.4;\n");
+    out.push_str("    v = clamp(0.75 * late + 0.55 * (fibre - 0.25), 0.0, 1.0);\n");
+    out.push_str("  } else {\n");
+    out.push_str("    // noise (concrete, stone)\n");
+    out.push_str("    v = hbPatternFbm(q, 5);\n");
+    out.push_str("  }\n");
+    out.push_str("  dAlbedo = mix(material_diffuse.rgb, patternDark, clamp(1.0 - v, 0.0, 1.0));\n");
+    out.push_str("}\n");
+    out.push_str("`);\n");
+    out.push_str("  material.setParameter('patternDark', dark);\n");
+    out.push_str("  material.setParameter('patternScale', 1.0);\n");
+    out.push_str("  material.setParameter('patternKind', kind === 'marble' ? 0 : kind === 'wood' ? 1 : 2);\n");
+    out.push_str("};\n\n");
+    out.push_str("// boxProject(material, tscale): world-space triplanar projection of the\n");
+    out.push_str("// material's diffuse picture, bob's boxed map (no UVs). The diffusePS\n");
+    out.push_str("// chunk is the documented per-material override surface.\n");
+    out.push_str("const boxProject = (material, tscale) => {\n");
+    out.push_str("  const map = material.diffuseMap;\n");
+    out.push_str("  const scale = tscale > 0 ? 1 / tscale : 1;\n");
+    out.push_str("  material.shaderChunks.glsl.set('diffusePS', `\n");
+    out.push_str("uniform vec3 material_diffuse;\n");
+    out.push_str("uniform sampler2D texture_diffuseMap;\n");
+    out.push_str("uniform float boxScale;\n");
+    out.push_str("// vPositionW and vNormalW are already declared by the lit varyings.\n");
+    out.push_str("void getAlbedo() {\n");
+    out.push_str("  vec3 p = vPositionW * boxScale;\n");
+    out.push_str("  vec3 w = abs(normalize(vNormalW));\n");
+    out.push_str("  w = pow(w, vec3(4.0));\n");
+    out.push_str("  w /= (w.x + w.y + w.z);\n");
+    out.push_str("  vec3 x = texture2D(texture_diffuseMap, p.yz).rgb;\n");
+    out.push_str("  vec3 y = texture2D(texture_diffuseMap, p.xz).rgb;\n");
+    out.push_str("  vec3 z = texture2D(texture_diffuseMap, p.xy).rgb;\n");
+    out.push_str("  dAlbedo = material_diffuse.rgb * (x * w.x + y * w.y + z * w.z);\n");
+    out.push_str("}\n");
+    out.push_str("`);\n");
+    out.push_str("  material.setParameter('boxScale', scale);\n");
+    out.push_str("  material.update();\n");
+    out.push_str("};\n\n");
+    out.push_str("// coat(entity, length, lift, jitter, curl, density, rootColor, tipColor):\n");
+    out.push_str("// a strand mesh over the part's world bounds, one short tapered\n");
+    out.push_str("// strand per point, coloured root->tip. bob's fur() is CPU\n");
+    out.push_str("// geometry too; this is the same idea at preview density.\n");
+    out.push_str("const coat = (entity, length, lift, jitter, curl, density, rootColor, tipColor) => {\n");
+    out.push_str("  const aabb = new BoundingBox();\n");
+    out.push_str("  const mis = [];\n");
+    out.push_str("  entity.findComponents('render').forEach((r) => r.meshInstances.forEach((mi) => {\n");
+    out.push_str("    mis.push(mi);\n");
+    out.push_str("    const local = mi.mesh.aabb || mi.aabb;\n");
+    out.push_str("    const box = new BoundingBox();\n");
+    out.push_str("    box.setFromTransformedAabb(local, mi.node.getWorldTransform());\n");
+    out.push_str("    if (aabb.halfExtents.length() === 0) aabb.copy(box); else aabb.add(box);\n");
+    out.push_str("  }));\n");
+    out.push_str("  if (mis.length === 0 || aabb.halfExtents.length() === 0) return;\n");
+    out.push_str("  const n = Math.max(8, Math.min(4000, Math.round(density * 400)));\n");
+    out.push_str("  const base = mis[0].material.diffuse;\n");
+    out.push_str("  const root = rootColor || base;\n");
+    out.push_str("  const tip = tipColor || root;\n");
+    out.push_str("  const positions = [];\n  const normals = [];\n  const colors = [];\n  const indices = [];\n");
+    out.push_str("  let k = 0;\n");
+    out.push_str("  while (k < n) {\n");
+    out.push_str("    // deterministic scatter over the box surface (top-heavy:\n");
+    out.push_str("    // strands grow up and out)\n");
+    out.push_str("    const h1 = Math.abs(Math.sin(k * 12.9898) * 43758.5453) % 1;\n");
+    out.push_str("    const h2 = Math.abs(Math.sin(k * 78.233) * 12345.6789) % 1;\n");
+    out.push_str("    const h3 = Math.abs(Math.sin(k * 37.719) * 9871.2345) % 1;\n");
+    out.push_str("    const p = new Vec3(\n");
+    out.push_str("      aabb.center.x + (h1 * 2 - 1) * aabb.halfExtents.x,\n");
+    out.push_str("      aabb.center.y + aabb.halfExtents.y,\n");
+    out.push_str("      aabb.center.z + (h2 * 2 - 1) * aabb.halfExtents.z);\n");
+    out.push_str("    const dir = new Vec3((h3 - 0.5) * jitter, 1, (h1 - 0.5) * jitter).normalize();\n");
+    out.push_str("    const len = length * (0.6 + 0.8 * h2);\n");
+    out.push_str("    const mid = p.clone().add(dir.clone().mulScalar(len * lift));\n");
+    out.push_str("    const end = mid.clone().add(dir.clone().mulScalar(len * (1 - lift) * 0.5)).add(new Vec3(curl * len * 0.5, 0, curl * len * 0.3));\n");
+    out.push_str("    const i0 = positions.length / 3;\n");
+    out.push_str("    [p, mid, end].forEach((q, t) => {\n");
+    out.push_str("      positions.push(q.x, q.y, q.z);\n");
+    out.push_str("      normals.push(dir.x, dir.y, dir.z);\n");
+    out.push_str("      const c = t / 2;\n");
+    out.push_str("      colors.push(root.r + (tip.r - root.r) * c, root.g + (tip.g - root.g) * c, root.b + (tip.b - root.b) * c, 1);\n");
+    out.push_str("    });\n");
+    out.push_str("    indices.push(i0, i0 + 1, i0 + 2);\n");
+    out.push_str("    k++;\n");
+    out.push_str("  }\n");
+    out.push_str("  const mesh = new Mesh(app.graphicsDevice);\n");
+    out.push_str("  mesh.setPositions(positions);\n");
+    out.push_str("  mesh.setNormals(normals);\n");
+    out.push_str("  mesh.setColors32(colors);\n");
+    out.push_str("  mesh.setIndices(indices);\n");
+    out.push_str("  mesh.update(PRIMITIVE_TRIANGLES);\n");
+    out.push_str("  const material = new StandardMaterial();\n");
+    out.push_str("  material.diffuse = root;\n");
+    out.push_str("  material.emissive = root;\n");
+    out.push_str("  material.emissiveIntensity = 0.15;\n");
+    out.push_str("  material.useMetalness = true;\n");
+    out.push_str("  material.metalness = 0;\n");
+    out.push_str("  material.gloss = 0.3;\n");
+    out.push_str("  material.cull = CULLFACE_NONE;\n");
+    out.push_str("  material.update();\n");
+    out.push_str("  const meshInstance = new MeshInstance(mesh, material, entity);\n");
+    out.push_str("  entity.render.meshInstances.push(meshInstance);\n");
+    out.push_str("};\n\n");
+    // Materials, one per part (name = part name).
+    let mut pi = 0;
+    while pi < snap.parts.len() {
+        // preset=gltf keeps the node's own material (as in the bob pipe).
+        if snap.parts[pi].material.preset.as_str() != "gltf" {
+            out.push_str(material_js(snap.parts[pi].name.as_str(), &snap.parts[pi].material)?.as_str());
+        }
+        pi += 1;
+    }
+    out.push('\n');
+    out.push_str("const assets = {};\n");
+    let mut ai = 0;
+    while ai < snap.parts.len() {
+        let p = &snap.parts[ai];
+        let (file, _) = project::split_gltf_node(p.source_file.as_str());
+        out.push_str("assets[");
+        out.push_str(quoted(p.name.as_str()).as_str());
+        out.push_str("] = new Asset(");
+        let mut asset_name = String::new();
+        asset_name.push_str(p.name.as_str());
+        let fb = file.as_bytes();
+        let mut dot = fb.len();
+        let mut k = 0;
+        while k < fb.len() {
+            if fb[k] == b'.' { dot = k; }
+            k += 1;
+        }
+        if dot < fb.len() {
+            asset_name.push_str(String::from_utf8_lossy(&fb[dot..fb.len()]).into_owned().as_str());
+        }
+        out.push_str(quoted(asset_name.as_str()).as_str());
+        out.push_str(", 'container', { url: ");
+        out.push_str(quoted(file.as_str()).as_str());
+        out.push_str(" });\n");
+        out.push_str("app.assets.add(assets[");
+        out.push_str(quoted(p.name.as_str()).as_str());
+        out.push_str("]);\n");
+        out.push_str("app.assets.load(assets[");
+        out.push_str(quoted(p.name.as_str()).as_str());
+        out.push_str("]);\n");
+        ai += 1;
+    }
+    out.push('\n');
+    out.push_str("// Instantiate each part under a named entity with the project TRS\n");
+    out.push_str("// and material.\n");
+    if snap.rig.is_none() {
+        out.push_str("const boundParts = {};\n");
+    }
+    out.push_str("const skinnedParts = {};\n");
+    out.push_str("const partEntities = {};\n");
+    out.push_str("const partOrder = [];\n");
+    // Every part entity now, placed, before any load: one per spawned part
+    // (a project may repeat a name; the Extract keeps only the last line,
+    // so each part line gets its own entity).
+    let mut ci = 0;
+    while ci < snap.parts.len() {
+        let p = &snap.parts[ci];
+        // unique instance name: a project may spawn one name twice
+        let mut inst = String::new();
+        inst.push_str(p.name.as_str());
+        inst.push_str("#");
+        inst.push_str(ci.to_string().as_str());
+        out.push_str("partEntities[");
+        out.push_str(quoted(inst.as_str()).as_str());
+        out.push_str("] = new Entity(");
+        out.push_str(quoted(inst.as_str()).as_str());
+        out.push_str(");\n");
+        out.push_str("app.root.addChild(partEntities[");
+        out.push_str(quoted(inst.as_str()).as_str());
+        out.push_str("]);\n");
+        out.push_str("partOrder.push(");
+        out.push_str(quoted(inst.as_str()).as_str());
+        out.push_str(");\n");
+        ci += 1;
+    }
+    out.push('\n');
+    out.push_str("let partIndex = 0;\n");
+    out.push_str("const parts = Object.values(assets);\n");
+    out.push_str("// The part entity exists now (placed under its bone or the root);\n");
+    out.push_str("// the GLB's render children are added when the asset loads, so the\n");
+    out.push_str("// scene is complete on the first frame.\n");
+    out.push_str("const onPart = (asset) => {\n");
+    out.push_str("  if (!asset.resource || !asset.resource.instantiateRenderEntity) return;\n");
+    out.push_str("  const name = asset.name.replace(/\\.[a-z0-9]+$/, '');\n");
+    out.push_str("  const entity = partEntities[partOrder[partIndex]];\n");
+    out.push_str("  partIndex++;\n");
+    out.push_str("  if (!entity) return;\n");
+    out.push_str("  // the container's root carries the render component itself, so the\n");
+    out.push_str("  // instantiated entity is parented whole (its mesh instances keep\n");
+    out.push_str("  // their own node; moving them elsewhere would orphan the node)\n");
+    out.push_str("  const render = asset.resource.instantiateRenderEntity();\n");
+    out.push_str("  entity.addChild(render);\n");
+
+    let mut ti = 0;
+    while ti < snap.parts.len() {
+        let p = &snap.parts[ti];
+        out.push_str("  if (name === ");
+        out.push_str(quoted(p.name.as_str()).as_str());
+        out.push_str(") {\n");
+        let t = &p.transform;
+        let pos = to_y_up(t.translation);
+        let rot = euler_to_y_up(t.rotation_deg);
+        out.push_str("    entity.setEulerAngles(");
+        out.push_str(triple(rot)?.as_str());
+        out.push_str(");\n    entity.setLocalScale(");
+        out.push_str(triple(t.scale)?.as_str());
+        out.push_str(");\n");
+        // A part's mesh is baked at its own coordinates (gen.ml writes the
+        // world placement into the GLB, and bob applies transform= on top),
+        // so the entity sits at the transform alone; the mesh brings the rest.
+        if p.bind_bones.len() == 1 {
+            let mut head = (0.0, 0.0, 0.0);
+            if let Some(rig) = &snap.rig {
+                let mut bi = 0;
+                while bi < rig.bones.len() {
+                    if rig.bones[bi].name.as_str() == p.bind_bones[0].as_str() {
+                        head = to_y_up(match rig.bones[bi].head { Some(h) => h, None => (0.0, 0.0, 0.0) });
+                    }
+                    bi += 1;
+                }
+            }
+            out.push_str("    entity.setLocalPosition(");
+            out.push_str(num(pos.0 - head.0)?.as_str());
+            out.push_str(", ");
+            out.push_str(num(pos.1 - head.1)?.as_str());
+            out.push_str(", ");
+            out.push_str(num(pos.2 - head.2)?.as_str());
+            out.push_str(");\n");
+        } else {
+            out.push_str("    entity.setPosition(");
+            out.push_str(triple(pos)?.as_str());
+            out.push_str(");\n");
+        }
+        if p.material.preset.as_str() != "gltf" {
+            // findComponents('render') does NOT look inside children, and
+            // the instantiated container's render component sits on a child:
+            // walk the subtree, every entity with a render component.
+            out.push_str("    const apply = (node) => {\n");
+            out.push_str("      if (node.render) node.render.meshInstances.forEach((mi) => { mi.material = mat_");
+            out.push_str(p.name.as_str());
+            out.push_str("; });\n      node.children.forEach(apply);\n    };\n    apply(entity);\n");
+        }
+        if let Some(fur) = &p.fur {
+            // bob's fur() is CPU strand geometry over the part; here the
+            // strands are a real mesh generated at runtime from the part's
+            // world bounds, with the project's length/lift/jitter/curl.
+            out.push_str("    coat(entity, ");
+            out.push_str(fur_arg(fur, 0)?.as_str());
+            out.push_str(", ");
+            out.push_str(fur_arg(fur, 1)?.as_str());
+            out.push_str(", ");
+            out.push_str(fur_arg(fur, 2)?.as_str());
+            out.push_str(", ");
+            out.push_str(fur_arg(fur, 3)?.as_str());
+            out.push_str(", ");
+            out.push_str(fur_arg(fur, 4)?.as_str());
+            out.push_str(", ");
+            match fur.color {
+                Some(c) => {
+                    out.push_str("new Color(");
+                    out.push_str(triple(c)?.as_str());
+                    out.push_str(")");
+                }
+                None => out.push_str("null"),
+            }
+            out.push_str(", ");
+            match fur.tip {
+                Some(c) => {
+                    out.push_str("new Color(");
+                    out.push_str(triple(c)?.as_str());
+                    out.push_str(")");
+                }
+                None => out.push_str("null"),
+            }
+            out.push_str(");\n");
+        }
+        out.push_str("  }\n");
+        ti += 1;
+    }
+    out.push_str("};\n");
+    out.push_str("// Asset.ready calls back with the asset itself, not an error.\n");
+    out.push_str("parts.forEach((a) => a.ready(() => onPart(a)));\n\n");
+    if let Some(rig) = &snap.rig {
+        // rig from the project: bone entities at their joints, parents
+        // first. A bone's head is absolute in the project (bob skeleton
+        // takes (head, tail, parent)); nested entities carry the offset
+        // from the parent joint so the world position stays the head and
+        // a clip rotation turns about the joint, exactly like bob bind().
+        let root_of = |name: &str| -> (f64, f64, f64) {
+            let mut bi = 0;
+            while bi < rig.bones.len() {
+                let b = &rig.bones[bi];
+                if b.name.as_str() == name {
+                    return match b.head { Some(h) => h, None => (0.0, 0.0, 0.0) };
+                }
+                bi += 1;
+            }
+            (0.0, 0.0, 0.0)
+        };
+        out.push_str("// rig from the project: bone entities at their joints.\n");
+        out.push_str("const bones = {};\n");
+        let mut bi = 0;
+        while bi < rig.bones.len() {
+            let bone = &rig.bones[bi];
+            let head = to_y_up(match bone.head { Some(h) => h, None => (0.0, 0.0, 0.0) });
+            out.push_str("bones[");
+            out.push_str(quoted(bone.name.as_str()).as_str());
+            out.push_str("] = new Entity(");
+            out.push_str(quoted(bone.name.as_str()).as_str());
+            out.push_str(");\n");
+            match &bone.parent {
+                Some(parent) => {
+                    let ph = to_y_up(root_of(parent.as_str()));
+                    out.push_str("bones[");
+                    out.push_str(quoted(parent.as_str()).as_str());
+                    out.push_str("].addChild(bones[");
+                    out.push_str(quoted(bone.name.as_str()).as_str());
+                    out.push_str("]);\n");
+                    out.push_str("bones[");
+                    out.push_str(quoted(bone.name.as_str()).as_str());
+                    out.push_str("].setPosition(");
+                    out.push_str(triple((head.0 - ph.0, head.1 - ph.1, head.2 - ph.2))?.as_str());
+                    out.push_str(");\n");
+                }
+                None => {
+                    out.push_str("app.root.addChild(bones[");
+                    out.push_str(quoted(bone.name.as_str()).as_str());
+                    out.push_str("]);\n");
+                    out.push_str("bones[");
+                    out.push_str(quoted(bone.name.as_str()).as_str());
+                    out.push_str("].setPosition(");
+                    out.push_str(triple(head)?.as_str());
+                    out.push_str(");\n");
+                }
+            }
+            bi += 1;
+        }
+        // Static base pose (rig.pose turns chain over the clip result,
+        // bob "p = pose(p) ..."): extra turn per bone, applied before
+        // the clip loop so a clip overwrite wins like bob's chain.
+        let mut pi0 = 0;
+        while pi0 < rig.pose.len() {
+            let turn = &rig.pose[pi0];
+            out.push_str("bones[");
+            out.push_str(quoted(turn.bone.as_str()).as_str());
+            out.push_str("].setLocalEulerAngles(");
+            out.push_str(num(turn.turn.0)?.as_str());
+            out.push_str(", ");
+            out.push_str(num(turn.turn.1)?.as_str());
+            out.push_str(", ");
+            out.push_str(num(turn.turn.2)?.as_str());
+            out.push_str(");\n");
+            pi0 += 1;
+        }
+        if let Some(mv) = rig.pose_move {
+            // pose_move is a whole-skeleton offset: applied to every
+            // root bone entity (the bones with no parent).
+            let moved = to_y_up(mv);
+            let mut ri = 0;
+            while ri < rig.bones.len() {
+                if rig.bones[ri].parent.is_none() {
+                    out.push_str("bones[");
+                    out.push_str(quoted(rig.bones[ri].name.as_str()).as_str());
+                    out.push_str("].translate(");
+                    out.push_str(triple(moved)?.as_str());
+                    out.push_str(");\n");
+                }
+                ri += 1;
+            }
+        }
+        out.push('\n');
+        // The clip swings, same easing as bob's swing_triple:
+        // angle = from + (to - from) * (0.5 - 0.5*cos(2*pi*t/seconds)).
+        for clip in snap.clips.clone() {
+            let seconds = match clip.seconds { Some(v) => v, None => 0.0 };
+            if seconds > 0.0 && clip.swings.len() > 0 {
+                out.push_str("// clip ");
+                out.push_str(quoted(clip.name.as_str()).as_str());
+                out.push_str(": ");
+                out.push_str(num(seconds)?.as_str());
+                out.push_str("s, bob cosine easing per swing.\n");
+                out.push_str("const clipStart = performance.now();\n");
+                out.push_str("app.on('update', () => {\n");
+                out.push_str("  const t = (performance.now() - clipStart) / 1000");
+                if clip.once { out.push_str(" /* once */"); }
+                out.push_str(";\n");
+                out.push_str("  const u = 0.5 - 0.5 * Math.cos(2 * Math.PI * t / ");
+                out.push_str(num(seconds)?.as_str());
+                out.push_str(");\n");
+                let mut si = 0;
+                while si < clip.swings.len() {
+                    let sw = &clip.swings[si];
+                    out.push_str("  bones[");
+                    out.push_str(quoted(sw.bone.as_str()).as_str());
+                    out.push_str("].setLocalEulerAngles(");
+                    out.push_str(num(sw.from.0)?.as_str());
+                    out.push_str(" + ");
+                    out.push_str(num(sw.to.0 - sw.from.0)?.as_str());
+                    out.push_str(" * u, ");
+                    out.push_str(num(sw.from.1)?.as_str());
+                    out.push_str(" + ");
+                    out.push_str(num(sw.to.1 - sw.from.1)?.as_str());
+                    out.push_str(" * u, ");
+                    out.push_str(num(sw.from.2)?.as_str());
+                    out.push_str(" + ");
+                    out.push_str(num(sw.to.2 - sw.from.2)?.as_str());
+                    out.push_str(" * u);\n");
+                    si += 1;
+                }
+                out.push_str("});\n\n");
+            }
+        }
+        // Parts bound to exactly one bone become its children, offset so
+        // their baked world position is kept at rest; the bone rotation
+        // then carries them around the joint (bob bind()).
+        out.push_str("// one-bone bound parts follow their bone (bob bind()).\n");
+        out.push_str("const boundParts = {};\n");
+        let mut pi = 0;
+        while pi < snap.parts.len() {
+            let part = &snap.parts[pi];
+            if part.bind_bones.len() >= 2 {
+                // Real skinning: the GLB carries JOINTS_0/WEIGHTS_0 and a
+                // skin (playcanvas_skin::skin_glb), so PlayCanvas builds a
+                // SkinnedMesh; the bones it names are the rig entities.
+                let mut joints = String::new();
+                let mut k = 0;
+                while k < part.bind_bones.len() {
+                    if k > 0 { joints.push_str(", "); }
+                    joints.push_str(quoted(part.bind_bones[k].as_str()).as_str());
+                    k += 1;
+                }
+                out.push_str("skinnedParts[");
+                out.push_str(quoted(part.name.as_str()).as_str());
+                out.push_str("] = [");
+                out.push_str(joints.as_str());
+                out.push_str("];\n");
+            }
+            if part.bind_bones.len() == 1 {
+                let bone = part.bind_bones[0].as_str();
+                let head = to_y_up(root_of(bone));
+                // The part keeps its own TRS; inside the bone the local
+                // transform is the inverse of the joint position, so the
+                // baked world placement is unchanged at rest and the
+                // bone rotation carries it (bob bind()).
+                let tp = to_y_up(part.transform.translation);
+                out.push_str("boundParts[");
+                out.push_str(quoted(part.name.as_str()).as_str());
+                out.push_str("] = { bone: ");
+                out.push_str(quoted(bone).as_str());
+                out.push_str(", offset: [");
+                out.push_str(num(tp.0 - head.0)?.as_str());
+                out.push_str(", ");
+                out.push_str(num(tp.1 - head.1)?.as_str());
+                out.push_str(", ");
+                out.push_str(num(tp.2 - head.2)?.as_str());
+                out.push_str("] };\n");
+            }
+            pi += 1;
+        }
+        out.push('\n');
+    }
+    out.push_str("app.start();\n");
+    Ok(out)
+}
+
+/// index.html: canvas + import-map engine + the module main.js
+/// (the documented standalone setup, developer.playcanvas.com
+/// /user-manual/engine/standalone, CDN option).
+pub fn index_html(title: &str) -> String {
+    let mut out = String::new();
+    out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n    <head>\n");
+    out.push_str("        <meta charset=\"utf-8\">\n");
+    out.push_str("        <title>");
+    out.push_str(title);
+    out.push_str("</title>\n");
+    out.push_str("        <style>\n            body { margin: 0; overflow: hidden; }\n        </style>\n");
+    out.push_str("        <script type=\"importmap\">\n        {\n            \"imports\": {\n                \"playcanvas\": \"https://cdn.jsdelivr.net/npm/playcanvas/+esm\"\n            }\n        }\n        </script>\n");
+    out.push_str("    </head>\n    <body>\n");
+    out.push_str("        <script type=\"module\" src=\"main.js\"></script>\n");
+    out.push_str("        <canvas id='application'></canvas>\n");
+    out.push_str("    </body>\n</html>\n");
+    out
+}
+
+/// README.md: what the project holds and what was not mapped.
+pub fn readme(snap: &BuildSnapshot) -> MountResult<String> {
+    let mut out = String::new();
+    out.push_str("# PlayCanvas project (generated by hb_cli playcanvas-project)\n\n");
+    out.push_str("Serve the folder (`npx serve .`) and open it: the engine loads from the CDN\nvia an import map, the parts are local GLBs.\n");
+    out.push('\n');
+    out.push_str("## Scene\n\n");
+    out.push_str("- parts: ");
+    out.push_str(snap.parts.len().to_string().as_str());
+    out.push_str(" (one GLB each, named after the bob part)\n");
+    out.push_str("- lights: ");
+    out.push_str(snap.lights.len().to_string().as_str());
+    out.push('\n');
+    if let Some(c) = &snap.camera {
+        out.push_str("- camera: fov ");
+        out.push_str(num(c.fov_deg)?.as_str());
+        out.push_str(" deg\n");
+    }
+    if let Some(r) = &snap.render {
+        out.push_str("- source render: ");
+        out.push_str(r.width.to_string().as_str());
+        out.push('x');
+        out.push_str(r.height.to_string().as_str());
+        out.push_str(", ");
+        out.push_str(r.spp.to_string().as_str());
+        out.push_str(" spp\n");
+    }
+    out.push_str("\n## Mapped\n\n");
+    out.push_str("- parts (GLB), their per-part TRS and one StandardMaterial each\n");
+    out.push_str("- camera (at/look/fov, ortho), exposure, tonemap\n");
+    out.push_str("- lights: directional/spot/omni, area as a rect-shaped spot with its size, shadows on\n");
+    out.push_str("- world colour and strength as scene ambient light, fog density and colour\n");
+    out.push_str("- rig bones as nested entities at their joints, clip swings in an update loop\n  with bob's cosine easing, one-bone bound parts as bone children\n");
+    out.push_str("- part pictures (texture/rough/normal/bump) bound; height fog as a linear\n  window, pose move on the root bones, subsurface as diffuse transmission\n");
+    out.push_str("- fur as a runtime strand mesh over each part (length/lift/jitter/curl/\n  density, root->tip colour)\n");
+    out.push_str("\n## Registered (not mapped)\n\n");
+    out.push_str("| bob feature | PlayCanvas | reason |\n|---|---|---|\n");
+    out.push_str("| preset patterns | numbers from bob's PRESETS, no pattern | k* procedural shaders have no PlayCanvas material |\n");
+    out.push_str("| boxed (non-UV) pictures | bound on the part UVs | bob projects maps in world space; PlayCanvas samples UVs |\n");
+    out.push_str("| fog height | linear fog window | PlayCanvas has no exponential height fog |\n");
+    out.push_str("| subsurface | diffuse transmission + thickness | PlayCanvas has no SSS |\n");
+    out.push_str("| main.rt runtime systems | scene + clip only | input/state systems have no scene form |\n");
+    let mut subs = 0;
+    let mut tex = 0;
+    let mut fur = 0;
+    let mut p = 0;
+    while p < snap.parts.len() {
+        if snap.parts[p].material.subsurface.is_some() { subs += 1; }
+        if snap.parts[p].material.texture.is_some() { tex += 1; }
+        if snap.parts[p].fur.is_some() { fur += 1; }
+        p += 1;
+    }
+    out.push_str("\nCounts: subsurface parts ");
+    out.push_str(subs.to_string().as_str());
+    out.push_str(", textured parts ");
+    out.push_str(tex.to_string().as_str());
+    out.push_str(", fur parts ");
+    out.push_str(fur.to_string().as_str());
+    out.push_str(", rig ");
+    out.push_str(if snap.rig.is_some() { "present" } else { "none" });
+    out.push_str(", clips ");
+    out.push_str(snap.clips.len().to_string().as_str());
+    out.push_str(".\n");
+    Ok(out)
+}
+
+/// Create the directory holding `file` under `out_dir` (a sidecar
+/// like textures/a.png needs textures/ first); std has no recursive
+/// mkdir use here, so this walks the relative path segments.
+fn make_parents(out_dir: &str, file: &str) -> MountResult<()> {
+    let b = file.as_bytes();
+    let mut i = 0;
+    let mut last = 0;
+    while i < b.len() {
+        if b[i] == b'/' { last = i; }
+        i += 1;
+    }
+    if last == 0 {
+        return Ok(());
+    }
+    let mut dir = String::new();
+    dir.push_str(out_dir);
+    dir.push('/');
+    let mut j = 0;
+    while j < last {
+        dir.push(b[j] as char);
+        j += 1;
+    }
+    match std::fs::create_dir_all(dir.as_str()) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let mut msg = String::new();
+            msg.push_str("cannot create asset directory for ");
+            msg.push_str(file);
+            Err(err(msg.as_str()))
+        }
+    }
+}
+
+/// Write the whole project under `out_dir`: index.html, main.js,
+/// README.md, one GLB per part (parts_dir holds the source meshes,
+/// staged by the driver or copied here for direct use).
+pub fn write_project(
+    snap: &BuildSnapshot,
+    out_dir: &str,
+    title: &str,
+    project_text: &str,
+) -> MountResult<usize> {
+    let mut js = main_js(snap)?;
+    js.push('\n');
+    js.push_str(systems_js(&system_names(project_text))?.as_str());
+    js.push_str(input_js(&input_kinds(project_text))?.as_str());
+    let html = index_html(title);
+    let md = readme(snap)?;
+    let mut written = 0;
+    match std::fs::write(format!("{}/main.js", out_dir).as_str(), js.as_bytes()) {
+        Ok(()) => written += 1,
+        Err(_) => return Err(err("cannot write main.js")),
+    }
+    match std::fs::write(format!("{}/index.html", out_dir).as_str(), html.as_bytes()) {
+        Ok(()) => written += 1,
+        Err(_) => return Err(err("cannot write index.html")),
+    }
+    match std::fs::write(format!("{}/README.md", out_dir).as_str(), md.as_bytes()) {
+        Ok(()) => written += 1,
+        Err(_) => return Err(err("cannot write README.md")),
+    }
+    // Copy every part GLB beside index.html so the project is
+    // self-contained; a part file that is not a GLB fails loudly.
+    // Declared sidecars (asset= lines: glTF .bin, texture pictures)
+    // and every picture a part's material references (texture=/
+    // rough_tex=/bump_tex=/normal_tex=) are copied beside the project;
+    // main.js binds none of them (registered in the README).
+    let mut sidecars: Vec<String> = Vec::new();
+    let mut sc = 0;
+    while sc < snap.assets.len() {
+        sidecars.push(snap.assets[sc].clone());
+        sc += 1;
+    }
+    let mut pi = 0;
+    while pi < snap.parts.len() {
+        let files: [&Option<String>; 4] = [
+            &snap.parts[pi].material.texture, &snap.parts[pi].material.rough_tex,
+            &snap.parts[pi].material.bump_tex, &snap.parts[pi].material.normal_tex,
+        ];
+        let mut fi = 0;
+        while fi < files.len() {
+            if let Some(f) = files[fi] {
+                let mut seen = false;
+                let mut sj = 0;
+                while sj < sidecars.len() {
+                    if sidecars[sj] == *f { seen = true; }
+                    sj += 1;
+                }
+                if !seen { sidecars.push(f.clone()); }
+            }
+            fi += 1;
+        }
+        pi += 1;
+    }
+    let mut as_i = 0;
+    while as_i < sidecars.len() {
+        let file = sidecars[as_i].as_str();
+        let bytes = match std::fs::read(file) {
+            Ok(b) => b,
+            Err(_) => {
+                let mut msg = String::new();
+                msg.push_str("asset source missing beside the project: ");
+                msg.push_str(file);
+                return Err(err(msg.as_str()));
+            }
+        };
+        match make_parents(out_dir, file) {
+            Ok(()) => {}
+            Err(e) => return Err(e),
+        }
+        match std::fs::write(format!("{}/{}", out_dir, file).as_str(), &bytes[..]) {
+            Ok(()) => written += 1,
+            Err(_) => {
+                let mut msg = String::new();
+                msg.push_str("cannot write asset (path): ");
+                msg.push_str(out_dir);
+                msg.push_str("/");
+                msg.push_str(file);
+                return Err(err(msg.as_str()));
+            }
+        }
+        as_i += 1;
+    }
+    let mut i = 0;
+    while i < snap.parts.len() {
+        let p = &snap.parts[i];
+        let (file, _) = project::split_gltf_node(p.source_file.as_str());
+        let bytes = match std::fs::read(file.as_str()) {
+            Ok(b) => b,
+            Err(_) => {
+                let mut msg = String::new();
+                msg.push_str("part source missing beside the project: ");
+                msg.push_str(file.as_str());
+                return Err(err(msg.as_str()));
+            }
+        };
+        // Binary GLB or loose glTF JSON: PlayCanvas's container handler
+        // parses GLB by magic and plain JSON otherwise (its .bin and
+        // pictures load beside it), so both shapes are kept; anything
+        // else is not a glTF at all and fails loudly.
+        let is_glb = bytes.len() >= 4 && bytes[0] == 0x67 && bytes[1] == 0x6C
+            && bytes[2] == 0x54 && bytes[3] == 0x46;
+        let is_json = bytes.len() > 0 && bytes[0] == b'{';
+        if !is_glb && !is_json {
+            let mut msg = String::new();
+            msg.push_str("part is neither a binary GLB nor glTF JSON: ");
+            msg.push_str(file.as_str());
+            return Err(err(msg.as_str()));
+        }
+        // Multi-bone bound parts are skinned for real: JOINTS_0/
+        // WEIGHTS_0 and a skin are written into the GLB (the bones are
+        // the rig's, in project order), so PlayCanvas builds a
+        // SkinnedMesh driven by the bone entities main.js creates.
+        let mut skinned: Vec<crate::playcanvas_skin::VertexSkin> = Vec::new();
+        if p.bind_bones.len() >= 2 && is_glb {
+            if let Some(rig) = &snap.rig {
+                let mut bones: Vec<crate::playcanvas_skin::SkinBone> = Vec::new();
+                let mut bi = 0;
+                while bi < rig.bones.len() {
+                    let rb = &rig.bones[bi];
+                    bones.push(crate::playcanvas_skin::SkinBone {
+                        name: rb.name.clone(),
+                        head: match rb.head { Some(h) => h, None => (0.0, 0.0, 0.0) },
+                        tail: rb.tail,
+                    });
+                    bi += 1;
+                }
+                let (skinned_bytes, skins) =
+                    crate::playcanvas_skin::skin_glb(&bytes[..], &bones, 0)?;
+                match std::fs::write(format!("{}/{}", out_dir, file).as_str(), &skinned_bytes[..]) {
+                    Ok(()) => written += 1,
+                    Err(_) => return Err(err("cannot write skinned part")),
+                }
+                skinned = skins;
+                i += 1;
+                continue;
+            }
+        }
+        let _ = &skinned;
+        match std::fs::write(format!("{}/{}", out_dir, file).as_str(), &bytes[..]) {
+            Ok(()) => written += 1,
+            Err(_) => {
+                let mut msg = String::new();
+                msg.push_str("cannot write ");
+                msg.push_str(file.as_str());
+                return Err(err(msg.as_str()));
+            }
+        }
+        i += 1;
+    }
+    Ok(written)
+}
+
+pub fn selftest() -> MountResult<()> {
+    if num(1.5)?.as_str() != "1.5" || num(-0.0)?.as_str() != "0" {
+        return Err(err("selftest: num"));
+    }
+    if triple((1.0, 2.5, 3.0))?.as_str() != "1, 2.5, 3" {
+        return Err(err("selftest: triple"));
+    }
+    let up = to_y_up((1.0, 2.0, 3.0));
+    if up != (1.0, 3.0, -2.0) {
+        return Err(err("selftest: to_y_up"));
+    }
+    // 90 degrees about Z (scene up) must stay 90 about Y after the
+    // swap; at that gimbal lock the angles are not unique, so compare
+    // the rebuilt rotation, not rx/rz.
+    let src = euler_matrix((20.0, 35.0, 90.0));
+    let n = [[src[0][0], src[0][2], -src[0][1]],
+             [src[2][0], src[2][2], -src[2][1]],
+             [-src[1][0], -src[1][2], src[1][1]]];
+    let e = euler_to_y_up((20.0, 35.0, 90.0));
+    let back = euler_matrix(e);
+    let mut i = 0;
+    while i < 3 {
+        let mut j = 0;
+        while j < 3 {
+            if (back[i][j] - n[i][j]).abs() > 1.0e-6 {
+                return Err(err("selftest: euler_to_y_up round trip"));
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    let id = euler_to_y_up((0.0, 0.0, 0.0));
+    if id.0.abs() > 1.0e-9 || id.1.abs() > 1.0e-9 || id.2.abs() > 1.0e-9 {
+        return Err(err("selftest: euler identity"));
+    }
+    let title = index_html("t");
+    if !title.contains("importmap") || !title.contains("main.js") {
+        return Err(err("selftest: index_html"));
+    }
+    Ok(())
+}

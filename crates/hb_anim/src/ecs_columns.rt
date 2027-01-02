@@ -1,0 +1,481 @@
+// ECS assembly seam: AnimationPlayer / clip assets真装配到
+// hb_ecs World entities + hb_app HumanApp registration, lowering
+// the active clips to the bob pipe lines (clips() first) that
+// hb_plugins_bob pipe_writer splices into the .pipe script.
+//
+// Organisation copied from bevy_animation's AnimationPlugin
+// (MIT OR Apache-2.0) under the iron rules, following the
+// hb_render extract_world precedent: no reflection, no derive;
+// the anim_components! X-macro manifest below is the single
+// source for component ids, names and field descriptors
+// (hb_ecs components! cannot expand cross-crate yet, its
+// expansion names crate:: paths). hb_ecs World owns entity
+// identity, component presence and change ticks; typed values
+// live in caller-owned AnimColumns, which implements hb_ecs
+// TypedComponentColumn<T> per component so typed queries read
+// real types. Insert/remove keep presence and value in sync; a
+// generation guard stops a despawned entity's value leaking
+// into the entity that reuses its index. Presence without a
+// column value is a loud desync, never a skipped entity.
+//
+// Entity shape (AGENTS.md): the character is one Entity carrying
+// AnimationPlayer; animated parts are child Entities carrying
+// (AnimationTargetId, AnimatedBy, ChannelValues), AnimatedBy
+// holding the player entity's Entity::to_bits(). Clip assets
+// are the AnimationClips resource value column (bevy
+// Assets<AnimationClip>), registered as a World resource.
+//
+// Systems: register_with_app registers the components, the
+// resource and the three systems.rt manifest systems (FixedUpdate
+// advance_transitions/advance_players, PostUpdate
+// animate_targets, DynamicsSet) with HumanApp. hb_app SystemFn
+// reaches only HumanApp and the typed columns are caller-owned,
+// so the registered bodies note the host contract and the host
+// calls run_ecs_animation_frame(&mut world, &mut columns, dt)
+// in the schedule slot (ANIMATION_BLOCKED
+// app_system_body_columns, same gap hb_render registers).
+//
+// Component id allocation: 410..=413 components and 414 resource
+// claimed by hb_anim here (kernel builtins < 16, hb_ecs fixture
+// 100..=103, hb_render 400..=404). Registration into a World
+// that already has any of these ids/names fails loudly through
+// the hb_ecs Registry, so a collision cannot silently alias.
+//
+// Link note: this module needs hb_ecs + hb_app in hb_anim's
+// tools/build.ml dep list (coordinator-owned, one line).
+
+use hb_app::AppError;
+use hb_ecs::component::{Component, ComponentInfo, FieldInfo, ResourceInfo, StorageType};
+use hb_ecs::entity::Entity;
+use hb_ecs::error::{EcsError, EcsResult};
+use hb_ecs::macros::TypedComponentColumn;
+use hb_ecs::world::World;
+
+use crate::curve::CurveError;
+use crate::layers::ChannelValues;
+use crate::player::{
+    AnimatedBy, AnimationClip, AnimationPlayer, AnimationTargetId,
+};
+use crate::systems::AnimationEvent;
+
+#[derive(Drop, Clone, Debug)]
+pub struct AssemblyError {
+    pub message: String,
+}
+
+impl AssemblyError {
+    pub fn new(message: &str) -> AssemblyError {
+        AssemblyError { message: str_of(message) }
+    }
+}
+
+pub type AssemblyResult<T> = Result<T, AssemblyError>;
+
+pub fn str_of(s: &str) -> String {
+    let mut out = String::new();
+    out.push_str(s);
+    out
+}
+
+pub fn ecs_err(context: &str, e: EcsError) -> AssemblyError {
+    let mut msg = str_of(context);
+    msg.push_str(": ");
+    msg.push_str(e.name());
+    AssemblyError { message: msg }
+}
+
+pub fn app_err(context: &str, e: AppError) -> AssemblyError {
+    let mut msg = str_of(context);
+    msg.push_str(": ");
+    msg.push_str(format!("{:?}", e).as_str());
+    AssemblyError { message: msg }
+}
+
+pub fn curve_err(context: &str, e: CurveError) -> AssemblyError {
+    let mut msg = str_of(context);
+    msg.push_str(": ");
+    msg.push_str(format!("{:?}", e).as_str());
+    AssemblyError { message: msg }
+}
+
+/// One row of the animation component manifest.
+pub struct AnimComponentInfo {
+    pub id: u32,
+    pub name: &'static str,
+    pub fields: &'static [FieldInfo],
+}
+
+const PLAYER_FIELDS: &[FieldInfo] = &[
+    FieldInfo { name: "active", type_name: "Vec<ActiveAnimation>", saved: false, dirties: true },
+];
+const TARGET_ID_FIELDS: &[FieldInfo] = &[
+    FieldInfo { name: "name", type_name: "String", saved: true, dirties: true },
+    FieldInfo { name: "hash", type_name: "u64", saved: false, dirties: false },
+];
+const ANIMATED_BY_FIELDS: &[FieldInfo] = &[
+    FieldInfo { name: "player_entity_bits", type_name: "u64", saved: true, dirties: true },
+];
+const VALUES_FIELDS: &[FieldInfo] = &[
+    FieldInfo { name: "entries", type_name: "Vec<(String,f32)>", saved: false, dirties: true },
+];
+
+/// The animation component manifest: id, const name, registry
+/// name, value type, field descriptors. Expands the id constants,
+/// the hb_ecs Component impls and the info table from this one
+/// list (same discipline as hb_render render_components!).
+macro_rules! anim_components {
+    ($(($id:literal, $const_name:ident, $name:literal, $ty:ty, $fields:expr)),* $(,)?) => {
+        $(pub const $const_name: u32 = $id;
+
+        impl Component for $ty {
+            fn component_id() -> u32 { $id }
+            fn component_name() -> &'static str { $name }
+            fn storage_type() -> StorageType { StorageType::Table }
+        })*
+
+        pub const ANIM_COMPONENTS: &[AnimComponentInfo] = &[
+            $(AnimComponentInfo { id: $id, name: $name, fields: $fields }),*
+        ];
+    };
+}
+
+anim_components! {
+    (410, ANIMATION_PLAYER_COMPONENT_ID, "AnimationPlayer", AnimationPlayer, PLAYER_FIELDS),
+    (411, ANIMATION_TARGET_ID_COMPONENT_ID, "AnimationTargetId", AnimationTargetId, TARGET_ID_FIELDS),
+    (412, ANIMATED_BY_COMPONENT_ID, "AnimatedBy", AnimatedBy, ANIMATED_BY_FIELDS),
+    (413, CHANNEL_VALUES_COMPONENT_ID, "ChannelValues", ChannelValues, VALUES_FIELDS),
+}
+
+pub const ANIM_COMPONENT_COUNT: usize = 4;
+/// Assets<AnimationClip> resource (value column in AnimColumns).
+pub const ANIMATION_CLIPS_RESOURCE_ID: u32 = 414;
+pub const ANIMATION_CLIPS_RESOURCE: &str = "AnimationClips";
+pub const ANIM_OWNER: &str = "hb_anim";
+
+/// Register the four components + the clips resource in a
+/// World's registry. Duplicate id/name (including registering
+/// twice) is a loud hb_ecs error; nothing is overwritten.
+pub fn register_anim_components(world: &mut World) -> AssemblyResult<()> {
+    let mut i = 0;
+    while i < ANIM_COMPONENTS.len() {
+        let info = &ANIM_COMPONENTS[i];
+        world
+            .registry_mut()
+            .register_component(ComponentInfo {
+                id: info.id,
+                name: info.name,
+                storage: StorageType::Table,
+                fields: info.fields,
+            })
+            .map_err(|e| ecs_err("register animation component", e))?;
+        i += 1;
+    }
+    world
+        .registry_mut()
+        .register_resource(ResourceInfo {
+            id: ANIMATION_CLIPS_RESOURCE_ID,
+            name: ANIMATION_CLIPS_RESOURCE,
+        })
+        .map_err(|e| ecs_err("register AnimationClips resource", e))?;
+    Ok(())
+}
+
+/// True only if every manifest id is registered under its
+/// manifest name (a different name on the id is a collision,
+/// reported as not-registered so assembly fails loudly).
+pub fn anim_components_registered(world: &World) -> bool {
+    let mut i = 0;
+    while i < ANIM_COMPONENTS.len() {
+        match world.registry().component_info(ANIM_COMPONENTS[i].id) {
+            Some(info) => {
+                if info.name != ANIM_COMPONENTS[i].name {
+                    return false;
+                }
+            }
+            None => return false,
+        }
+        i += 1;
+    }
+    world.registry().has_resource(ANIMATION_CLIPS_RESOURCE_ID)
+}
+
+/// Typed value columns for the animation components plus the
+/// clip asset store and the drained-event queue. Presence/ticks
+/// stay in the World; every mutating method keeps the two in
+/// sync or fails loudly.
+#[derive(Drop, Clone, Debug)]
+pub struct AnimColumns {
+    players: Vec<Option<(u32, AnimationPlayer)>>,
+    target_ids: Vec<Option<(u32, AnimationTargetId)>>,
+    animated_by: Vec<Option<(u32, AnimatedBy)>>,
+    values: Vec<Option<(u32, ChannelValues)>>,
+    clips: Vec<AnimationClip>,
+    events: Vec<AnimationEvent>,
+}
+
+impl AnimColumns {
+    pub fn new() -> AnimColumns {
+        AnimColumns {
+            players: Vec::new(),
+            target_ids: Vec::new(),
+            animated_by: Vec::new(),
+            values: Vec::new(),
+            clips: Vec::new(),
+            events: Vec::new(),
+        }
+    }
+
+    /// Assets<AnimationClip>::add, name-keyed: duplicate asset
+    /// names fail loudly instead of shadowing.
+    pub fn add_clip(&mut self, clip: AnimationClip) -> AssemblyResult<()> {
+        clip.validate().map_err(|e| curve_err("add clip asset", e))?;
+        if self.clip(clip.name.as_str()).is_some() {
+            return Err(AssemblyError::new("duplicate clip asset name"));
+        }
+        self.clips.push(clip);
+        Ok(())
+    }
+
+    pub fn clip(&self, name: &str) -> Option<&AnimationClip> {
+        let mut i = 0;
+        while i < self.clips.len() {
+            if self.clips[i].name == name {
+                return Some(&self.clips[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn clip_count(&self) -> usize {
+        self.clips.len()
+    }
+
+    pub fn drain_events(&mut self) -> Vec<AnimationEvent> {
+        let mut out: Vec<AnimationEvent> = Vec::new();
+        while !self.events.is_empty() {
+            out.push(self.events.remove(0));
+        }
+        out
+    }
+
+    pub fn push_event(&mut self, event: AnimationEvent) {
+        self.events.push(event);
+    }
+
+    /// Clear every column slot for a despawned entity index, so
+    /// no value leaks into the entity that reuses the index.
+    pub fn clear_entity_slots(&mut self, entity: Entity) {
+        let idx = entity.index() as usize;
+        if idx < self.players.len() {
+            self.players[idx] = None;
+        }
+        if idx < self.target_ids.len() {
+            self.target_ids[idx] = None;
+        }
+        if idx < self.animated_by.len() {
+            self.animated_by[idx] = None;
+        }
+        if idx < self.values.len() {
+            self.values[idx] = None;
+        }
+    }
+}
+
+/// One column's inherent + TypedComponentColumn methods (hb_render
+/// render_column! shape). Insert writes World presence first
+/// (dead entity / unregistered id fail before any value is
+/// stored), then the value. Get requires the entity alive,
+/// presence present and generation matching.
+macro_rules! anim_column {
+    ($field:ident, $ty:ty, $id:expr, $insert:ident, $get:ident, $get_mut:ident, $remove:ident) => {
+        impl AnimColumns {
+            pub fn $insert(
+                &mut self,
+                world: &mut World,
+                entity: Entity,
+                value: $ty,
+            ) -> AssemblyResult<bool> {
+                let was_present = world
+                    .insert_component(entity, $id)
+                    .map_err(|e| ecs_err("insert animation component", e))?;
+                while self.$field.len() <= entity.index() as usize {
+                    self.$field.push(None);
+                }
+                self.$field[entity.index() as usize] =
+                    Some((entity.generation(), value));
+                Ok(was_present)
+            }
+
+            pub fn $get(&self, world: &World, entity: Entity) -> Option<&$ty> {
+                if !world.is_alive(entity) || !world.has_component(entity, $id) {
+                    return None;
+                }
+                match self.$field.get(entity.index() as usize) {
+                    Some(Some((generation, value))) => {
+                        if *generation == entity.generation() {
+                            Some(value)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            }
+
+            pub fn $get_mut(
+                &mut self,
+                world: &World,
+                entity: Entity,
+            ) -> Option<&mut $ty> {
+                if !world.is_alive(entity) || !world.has_component(entity, $id) {
+                    return None;
+                }
+                let idx = entity.index() as usize;
+                if idx >= self.$field.len() {
+                    return None;
+                }
+                match &mut self.$field[idx] {
+                    Some((generation, value)) => {
+                        if *generation == entity.generation() {
+                            Some(value)
+                        } else {
+                            None
+                        }
+                    }
+                    None => None,
+                }
+            }
+
+            pub fn $remove(
+                &mut self,
+                world: &mut World,
+                entity: Entity,
+            ) -> AssemblyResult<Option<$ty>> {
+                world
+                    .remove_component(entity, $id)
+                    .map_err(|e| ecs_err("remove animation component", e))?;
+                if (entity.index() as usize) < self.$field.len() {
+                    match self.$field[entity.index() as usize].take() {
+                        Some((generation, value)) => {
+                            if generation == entity.generation() {
+                                return Ok(Some(value));
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                Ok(None)
+            }
+        }
+
+        impl TypedComponentColumn<$ty> for AnimColumns {
+            fn get_typed(&self, entity: Entity) -> Option<&$ty> {
+                match self.$field.get(entity.index() as usize) {
+                    Some(Some((generation, value))) => {
+                        if *generation == entity.generation() {
+                            Some(value)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            }
+
+            fn get_typed_mut(&mut self, entity: Entity) -> Option<&mut $ty> {
+                let idx = entity.index() as usize;
+                if idx >= self.$field.len() {
+                    return None;
+                }
+                match &mut self.$field[idx] {
+                    Some((generation, value)) => {
+                        if *generation == entity.generation() {
+                            Some(value)
+                        } else {
+                            None
+                        }
+                    }
+                    None => None,
+                }
+            }
+
+            fn insert_typed(
+                &mut self,
+                world: &mut World,
+                entity: Entity,
+                value: $ty,
+            ) -> EcsResult<bool> {
+                let was_present = world.insert_component(entity, $id)?;
+                while self.$field.len() <= entity.index() as usize {
+                    self.$field.push(None);
+                }
+                self.$field[entity.index() as usize] =
+                    Some((entity.generation(), value));
+                Ok(was_present)
+            }
+
+            fn set_typed(
+                &mut self,
+                world: &World,
+                entity: Entity,
+                value: $ty,
+            ) -> EcsResult<bool> {
+                if !world.has_component(entity, $id) {
+                    return Err(EcsError::ComponentNotPresent {
+                        entity_index: entity.index(),
+                        component: $id,
+                    });
+                }
+                while self.$field.len() <= entity.index() as usize {
+                    self.$field.push(None);
+                }
+                let replaced = self.$field[entity.index() as usize].is_some();
+                self.$field[entity.index() as usize] =
+                    Some((entity.generation(), value));
+                Ok(replaced)
+            }
+
+            fn remove_typed(
+                &mut self,
+                world: &mut World,
+                entity: Entity,
+            ) -> EcsResult<Option<$ty>> {
+                world.remove_component(entity, $id)?;
+                if (entity.index() as usize) < self.$field.len() {
+                    match self.$field[entity.index() as usize].take() {
+                        Some((generation, value)) => {
+                            if generation == entity.generation() {
+                                return Ok(Some(value));
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                Ok(None)
+            }
+
+            fn get_mut_changed(
+                &mut self,
+                world: &mut World,
+                entity: Entity,
+            ) -> EcsResult<Option<&mut $ty>> {
+                if !world.has_component(entity, $id) {
+                    return Ok(None);
+                }
+                world.mark_component_changed(entity, $id)?;
+                Ok(self.get_typed_mut(entity))
+            }
+        }
+    };
+}
+
+anim_column!(players, AnimationPlayer, ANIMATION_PLAYER_COMPONENT_ID,
+    insert_player, player, player_mut, remove_player);
+anim_column!(target_ids, AnimationTargetId, ANIMATION_TARGET_ID_COMPONENT_ID,
+    insert_target_id, target_id, target_id_mut, remove_target_id);
+anim_column!(animated_by, AnimatedBy, ANIMATED_BY_COMPONENT_ID,
+    insert_animated_by, animated_by_of, animated_by_mut, remove_animated_by);
+anim_column!(values, ChannelValues, CHANNEL_VALUES_COMPONENT_ID,
+    insert_values, values_of, values_mut, remove_values);
+

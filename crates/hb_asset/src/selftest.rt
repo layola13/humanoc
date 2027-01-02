@@ -1,0 +1,763 @@
+// Selftests and negative probes for hb_asset.
+//
+// COPYPLAN P1: every line carries its own ledger and selftests;
+// P2 negative probes (forbidden things must be refused, unknown
+// keys / out-of-range / duplicates must fail loudly) start here and
+// are never deleted. `run_all` returns the number of checks passed;
+// the first failure returns its AssetError. No test harness assumed:
+// hb_cli / the crate test runner calls this like any function.
+
+use crate::assets_store::{AssetEvent, Assets};
+use crate::error::AssetError;
+use crate::handle::{
+    Asset, AssetId, AssetIndex, AssetPath, Handle, UntypedAssetId,
+};
+use crate::loader::{
+    validate_asset_type_table, validate_loader_table, AssetLoader, BaseMesh,
+    LoadContext, LoadedAsset, MorphTargetSet, RigData, ASSET_TYPES, LOADERS,
+};
+use crate::metadata::{
+    locked_topology, AssetDependency, AssetMetadata, Checksum, License,
+    TopologyVersion,
+};
+use crate::params::{
+    apply_migrations, lookup_param, spec_text, validate_param_table,
+    ParamMigration, ParamSet, ParamValue, PARAMS,
+};
+use crate::scene::{
+    AssetRefRecord, ComponentDescriptor, ComponentRecord, FieldDescriptor,
+    FieldRecord, SceneArchive, SceneEntity, SceneEntityId,
+};
+use crate::params::ParamKind;
+use crate::server::{AssetServer, LoadState};
+use crate::util;
+
+pub(crate) fn check(ok: bool, what: &str) -> Result<(), AssetError> {
+    if ok {
+        Ok(())
+    } else {
+        let mut s = util::text("selftest failed: ");
+        s.push_str(what);
+        Err(AssetError::Malformed(s))
+    }
+}
+
+pub(crate) fn expect_err<T: Drop>(
+    result: Result<T, AssetError>,
+    what: &str,
+) -> Result<(), AssetError> {
+    match result {
+        Ok(_) => {
+            let mut s = util::text("selftest expected failure: ");
+            s.push_str(what);
+            Err(AssetError::Malformed(s))
+        }
+        Err(_) => Ok(()),
+    }
+}
+
+fn bytes_eq(bytes: &[u8], text: &str) -> bool {
+    let want = util::bytes_of(text);
+    if bytes.len() != want.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes.get(i) != want.get(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pub(crate) fn payload_is(server: &AssetServer, id: UntypedAssetId, text: &str) -> bool {
+    match server.payload(id) {
+        Some(bytes) => bytes_eq(bytes.as_slice(), text),
+        None => false,
+    }
+}
+
+pub(crate) fn reload_tag(server: &AssetServer, id: UntypedAssetId) -> &'static str {
+    match server.reload_state(id) {
+        Some(state) => state.tag(),
+        None => "unknown-id",
+    }
+}
+
+pub(crate) fn sample_metadata(bytes: &[u8], deps: Vec<AssetDependency>) -> AssetMetadata {
+    AssetMetadata {
+        source: util::text("selftest-pack"),
+        license: License::Cc0,
+        version: util::text("1.0.0"),
+        checksum: Checksum::of_bytes(bytes),
+        topology: locked_topology(),
+        dependencies: deps,
+        size_bytes: bytes.len() as u64,
+        external: true,
+    }
+}
+
+/// Test-only loader producing a labeled sub-asset. Byte-driven
+/// failure modes for the hot-reload probes: "bad" is rejected by
+/// the loader, "no-inner" loads but drops the labeled sub-asset,
+/// anything else carries the label with the bytes as its payload
+/// marker so a reload is observable in the sub-asset too.
+#[derive(Drop)]
+pub struct ContainerLoader;
+
+impl AssetLoader for ContainerLoader {
+    type Asset = BaseMesh;
+    type Settings = ();
+
+    const NAME: &'static str = "selftest-container";
+    const EXTENSIONS: &'static [&'static str] = &["container"];
+
+    fn create() -> ContainerLoader {
+        ContainerLoader
+    }
+
+    fn default_settings() -> () {
+        ()
+    }
+
+    fn load(
+        &self,
+        bytes: &[u8],
+        _settings: &(),
+        ctx: &mut LoadContext,
+    ) -> Result<LoadedAsset<BaseMesh>, AssetError> {
+        if bytes_eq(bytes, "bad") {
+            return Err(AssetError::LoaderFailed(util::text(
+                "selftest container rejects bad bytes",
+            )));
+        }
+        if !bytes_eq(bytes, "no-inner") {
+            let mut rig = util::bytes_of("rig:");
+            for b in bytes.iter() {
+                rig.push(*b);
+            }
+            let inner = RigData::new(rig);
+            ctx.add_labeled::<RigData>("inner", &inner)?;
+        }
+        Ok(LoadedAsset {
+            value: BaseMesh::decode(bytes)?,
+            dependencies: Vec::new(),
+        })
+    }
+}
+
+const TEST_COMPONENTS: &[ComponentDescriptor] = &[
+    ComponentDescriptor {
+        name: "CharacterId",
+        fields: &[FieldDescriptor {
+            name: "value",
+            kind: ParamKind::I64,
+            archived: true,
+        }],
+    },
+    ComponentDescriptor {
+        name: "PartKind",
+        fields: &[FieldDescriptor {
+            name: "kind",
+            kind: ParamKind::Text,
+            archived: true,
+        }],
+    },
+    ComponentDescriptor {
+        name: "Dirty",
+        fields: &[FieldDescriptor {
+            name: "reason",
+            kind: ParamKind::Text,
+            archived: false,
+        }],
+    },
+];
+
+pub fn run_all() -> Result<usize, AssetError> {
+    let mut n = 0usize;
+
+    // Registries validate and have the declared sizes.
+    validate_loader_table(LOADERS)?;
+    validate_asset_type_table(ASSET_TYPES)?;
+    validate_param_table(PARAMS)?;
+    check(LOADERS.len() == 15, "15 built-in loaders")?;
+    // 18 types, 15 loaders: loaded-folder (id 14) and the labeled
+    // gltf-scene / gltf-mesh sub-assets (ids 16/17) have no file
+    // loader by design (folder.rt / glb.rt).
+    check(ASSET_TYPES.len() == 18, "18 asset types")?;
+    check(PARAMS.len() == 9, "9 starter parameters")?;
+    n = n + 6;
+
+    // AssetPath: labels ok; escapes and absolutes refused.
+    let p = AssetPath::parse("rigs/standard.packed#spine")?;
+    check(p.extension() == "packed", "path extension")?;
+    check(p.label() == Some("spine"), "path label")?;
+    expect_err(AssetPath::parse("../secret.packed"), "dotdot path")?;
+    expect_err(AssetPath::parse("/abs/path.packed"), "absolute path")?;
+    expect_err(AssetPath::parse("a//b.packed"), "empty segment")?;
+    expect_err(AssetPath::parse("a.packed#"), "empty label")?;
+    n = n + 6;
+
+    // Handle type tag is checked on untyped -> typed conversion.
+    let mesh_handle: Handle<BaseMesh> =
+        Handle::strong(AssetId::index(AssetIndex::new(3, 0)), None);
+    let untyped = mesh_handle.untyped();
+    expect_err(untyped.typed::<RigData>(), "handle type mismatch")?;
+    check(untyped.typed::<BaseMesh>().is_ok(), "handle type match")?;
+    n = n + 2;
+
+    // Metadata: incomplete and checksum mismatch are loud.
+    let bytes = util::bytes_of("packed-base");
+    let meta = sample_metadata(bytes.as_slice(), Vec::new());
+    meta.validate()?;
+    meta.verify_bytes(bytes.as_slice(), "base")?;
+    let mut bad = meta.clone();
+    bad.source = String::new();
+    expect_err(bad.validate(), "empty metadata source")?;
+    expect_err(
+        meta.verify_bytes(util::text("tampered!!").as_bytes(), "base"),
+        "checksum mismatch",
+    )?;
+    let other_topology = TopologyVersion::parse("mpfb-base/2")?;
+    expect_err(
+        other_topology.require(&locked_topology()),
+        "topology version mismatch",
+    )?;
+    n = n + 5;
+
+    // Assets<T> store: add / modify event / remove / stale id.
+    let mut store: Assets<BaseMesh> = Assets::new();
+    let h = store.add(BaseMesh::new(bytes.clone()));
+    check(store.get(h.id()).is_some(), "store get")?;
+    let _ = store.get_mut(h.id());
+    let events = store.drain_events();
+    check(events.len() == 2, "added+modified events")?;
+    match events.get(1) {
+        Some(AssetEvent::Modified { .. }) => {}
+        _ => { check(false, "modified event kind")?; return Ok(n); }
+    }
+    let removed = store.remove(h.id());
+    check(removed.is_some(), "store remove")?;
+    check(store.get(h.id()).is_none(), "stale id after remove")?;
+    let h2 = store.add(BaseMesh::new(bytes.clone()));
+    check(h2.id() != h.id(), "slot reuse bumps generation")?;
+    n = n + 6;
+
+    // Server: typed load -> provide -> pump -> decode.
+    let server = AssetServer::new()?;
+    let dep_bytes = util::bytes_of("packed-morphs");
+    let base_id = server.register_catalog_entry(
+        "meshes/base.packed",
+        "base-mesh",
+        sample_metadata(
+            bytes.as_slice(),
+            {
+                let mut deps: Vec<AssetDependency> = Vec::new();
+                deps.push(AssetDependency {
+                    path: AssetPath::parse("morphs/set.packed")?,
+                    type_name: util::text("morph-target-set"),
+                });
+                deps
+            },
+        ),
+    )?;
+    let morph_id = server.register_catalog_entry(
+        "morphs/set.packed",
+        "morph-target-set",
+        sample_metadata(dep_bytes.as_slice(), Vec::new()),
+    )?;
+    let handle = server.load::<BaseMesh>("meshes/base.packed")?;
+    check(
+        server.load_state(handle.untyped_id()).tag() == "loading",
+        "state loading",
+    )?;
+    expect_err(
+        server.provide_bytes(
+            "meshes/base.packed",
+            util::bytes_of("wrong-bytes!"),
+        ),
+        "provide bytes checksum mismatch",
+    )?;
+    server.provide_bytes("meshes/base.packed", bytes.clone())?;
+    let finished = server.pump()?;
+    check(finished == 1, "pump finished base")?;
+    check(
+        server.load_state(base_id).is_loaded(),
+        "base loaded",
+    )?;
+    // Dependency not yet supplied: recursive state is not Loaded.
+    let recursive = server.recursive_dependency_load_state(base_id)?;
+    check(!recursive.is_loaded(), "recursive waits for dependency")?;
+    server.provide_bytes("morphs/set.packed", dep_bytes.clone())?;
+    server.pump()?;
+    let recursive = server.recursive_dependency_load_state(base_id)?;
+    check(recursive.is_loaded(), "recursive loaded with dependency")?;
+    let decoded = server.decode::<BaseMesh>(base_id)?;
+    check(decoded.packed.len() == bytes.len(), "decode payload")?;
+    expect_err(server.decode::<RigData>(base_id), "decode type mismatch")?;
+    n = n + 9;
+
+    // Server negatives: missing loader, ambiguous untyped extension,
+    // duplicate registration, unknown catalog type, reload of an
+    // unknown path.
+    expect_err(
+        server.load::<BaseMesh>("meshes/base.unknown-ext"),
+        "missing loader",
+    )?;
+    expect_err(
+        server.load_untyped("meshes/base.packed"),
+        "ambiguous untyped extension",
+    )?;
+    expect_err(
+        server.register_catalog_entry(
+            "meshes/base.packed",
+            "base-mesh",
+            sample_metadata(bytes.as_slice(), Vec::new()),
+        ),
+        "duplicate catalog entry",
+    )?;
+    expect_err(
+        server.register_catalog_entry(
+            "x/y.packed",
+            "no-such-type",
+            sample_metadata(bytes.as_slice(), Vec::new()),
+        ),
+        "unknown catalog type",
+    )?;
+    expect_err(
+        server.reload("meshes/never-catalogued.packed"),
+        "reload unknown path",
+    )?;
+    n = n + 5;
+
+    // Labeled sub-asset through a custom loader.
+    let labeled_server = AssetServer::empty();
+    labeled_server.register_loader(crate::loader::LoaderDescriptor {
+        name: ContainerLoader::NAME,
+        asset_type_id: BaseMesh::TYPE_ID,
+        asset_type_name: BaseMesh::TYPE_NAME,
+        extensions: ContainerLoader::EXTENSIONS,
+        load: crate::loader::erased_load::<ContainerLoader>,
+    })?;
+    labeled_server.register_loader(crate::loader::LoaderDescriptor {
+        name: crate::loader::RigDataLoader::NAME,
+        asset_type_id: RigData::TYPE_ID,
+        asset_type_name: RigData::TYPE_NAME,
+        extensions: crate::loader::RigDataLoader::EXTENSIONS,
+        load: crate::loader::erased_load::<crate::loader::RigDataLoader>,
+    })?;
+    let container_handle =
+        labeled_server.load::<BaseMesh>("packs/all.container")?;
+    let inner = labeled_server.load::<RigData>("packs/all.container#inner")?;
+    labeled_server
+        .provide_bytes("packs/all.container", bytes.clone())?;
+    labeled_server.pump()?;
+    check(
+        labeled_server.load_state(inner.untyped_id()).is_loaded(),
+        "labeled sub-asset loaded",
+    )?;
+    let rig = labeled_server.decode::<RigData>(inner.untyped_id())?;
+    check(!rig.packed.is_empty(), "labeled payload")?;
+    n = n + 2;
+
+    // Dependency cycle is loud.
+    let cycle_server = AssetServer::new()?;
+    let a_bytes = util::bytes_of("aaaa");
+    let b_bytes = util::bytes_of("bbbb");
+    let a_id = cycle_server.register_catalog_entry(
+        "a/base.packed",
+        "base-mesh",
+        sample_metadata(
+            a_bytes.as_slice(),
+            {
+                let mut deps: Vec<AssetDependency> = Vec::new();
+                deps.push(AssetDependency {
+                    path: AssetPath::parse("b/set.packed")?,
+                    type_name: util::text("morph-target-set"),
+                });
+                deps
+            },
+        ),
+    )?;
+    cycle_server.register_catalog_entry(
+        "b/set.packed",
+        "morph-target-set",
+        sample_metadata(
+            b_bytes.as_slice(),
+            {
+                let mut deps: Vec<AssetDependency> = Vec::new();
+                deps.push(AssetDependency {
+                    path: AssetPath::parse("a/base.packed")?,
+                    type_name: util::text("base-mesh"),
+                });
+                deps
+            },
+        ),
+    )?;
+    let _ = cycle_server.load::<BaseMesh>("a/base.packed")?;
+    cycle_server.provide_bytes("a/base.packed", a_bytes)?;
+    cycle_server.pump()?;
+    let _ = cycle_server.load::<MorphTargetSet>("b/set.packed")?;
+    cycle_server.provide_bytes("b/set.packed", b_bytes)?;
+    cycle_server.pump()?;
+    expect_err(
+        cycle_server.recursive_dependency_load_state(a_id),
+        "dependency cycle",
+    )?;
+    n = n + 1;
+
+    // Unused detection: drop the only outside strong handle.
+    let unused_server = AssetServer::new()?;
+    let temp_id = {
+        let temp = unused_server.add(BaseMesh::new(bytes.clone()));
+        let id = temp.untyped_id();
+        check(
+            unused_server.poll_unused().is_empty(),
+            "held handle is not unused",
+        )?;
+        id
+        // temp drops here: last outside strong handle gone.
+    };
+    let unused = unused_server.poll_unused();
+    check(
+        unused.len() == 1 && unused.get(0) == Some(&temp_id),
+        "dropped handle reported unused",
+    )?;
+    n = n + 2;
+
+    // Parameters: unknown / out-of-range / wrong kind refused;
+    // defaults fill; migrations rename/drop/add.
+    let mut set = ParamSet::new();
+    expect_err(
+        set.set(PARAMS, "macro.nope", ParamValue::F32(0.5)),
+        "unknown parameter",
+    )?;
+    expect_err(
+        set.set(PARAMS, "macro.age", ParamValue::F32(1.5)),
+        "out of range parameter",
+    )?;
+    expect_err(
+        set.set(PARAMS, "macro.age", ParamValue::Bool(true)),
+        "wrong kind parameter",
+    )?;
+    set.set(PARAMS, "macro.age", ParamValue::F32(0.42))?;
+    set.apply_defaults(PARAMS)?;
+    check(set.len() == PARAMS.len(), "defaults fill registry")?;
+    check(
+        lookup_param(PARAMS, "eye.iris.fibres").is_some(),
+        "param lookup",
+    )?;
+    let spec = spec_text(PARAMS);
+    check(spec.len() > 100, "spec text generated")?;
+    let mut migrated = ParamSet::new();
+    migrated.set(PARAMS, "macro.age", ParamValue::F32(0.3))?;
+    let steps: Vec<ParamMigration> = {
+        let mut v: Vec<ParamMigration> = Vec::new();
+        v.push(ParamMigration::Rename {
+            from: util::text("macro.age"),
+            to: util::text("macro.weight"),
+        });
+        v.push(ParamMigration::AddDefault {
+            id: util::text("macro.sex"),
+        });
+        v
+    };
+    apply_migrations(&mut migrated, PARAMS, steps.as_slice())?;
+    check(
+        migrated.get("macro.weight").is_some()
+            && migrated.get("macro.age").is_none(),
+        "migration rename",
+    )?;
+    n = n + 8;
+
+    // Scene archive: build, validate, round-trip byte-exact.
+    let mut archive = SceneArchive::new("Ada Lovelace");
+    archive.entities.push(SceneEntity {
+        id: SceneEntityId::new(0, 0),
+        name: util::text("Character"),
+        parent: None,
+        components: {
+            let mut v: Vec<ComponentRecord> = Vec::new();
+            v.push(ComponentRecord {
+                name: util::text("CharacterId"),
+                fields: {
+                    let mut f: Vec<FieldRecord> = Vec::new();
+                    f.push(FieldRecord {
+                        name: util::text("value"),
+                        value: ParamValue::I64(7),
+                    });
+                    f
+                },
+            });
+            v
+        },
+    });
+    archive.entities.push(SceneEntity {
+        id: SceneEntityId::new(1, 0),
+        name: util::text("Eye.L"),
+        parent: Some(SceneEntityId::new(0, 0)),
+        components: {
+            let mut v: Vec<ComponentRecord> = Vec::new();
+            v.push(ComponentRecord {
+                name: util::text("PartKind"),
+                fields: {
+                    let mut f: Vec<FieldRecord> = Vec::new();
+                    f.push(FieldRecord {
+                        name: util::text("kind"),
+                        value: ParamValue::Text(util::text("eye")),
+                    });
+                    f
+                },
+            });
+            v
+        },
+    });
+    archive
+        .params
+        .push((util::text("macro.age"), ParamValue::F32(0.42)));
+    archive
+        .params
+        .push((util::text("macro.sex"), ParamValue::F32(0.7)));
+    archive
+        .morph_weights
+        .push((util::text("nose-width"), 0.25));
+    archive.asset_refs.push(AssetRefRecord {
+        slot: util::text("hair"),
+        type_name: util::text("hair-preset"),
+        path: AssetPath::parse("hair/style-07.packed")?,
+        checksum: Some(Checksum::of_bytes(bytes.as_slice())),
+    });
+    archive.validate(PARAMS, TEST_COMPONENTS)?;
+    let text = archive.serialize();
+    let parsed = SceneArchive::parse(text.as_str())?;
+    check(parsed == archive, "scene round-trip lossless")?;
+    check(
+        parsed.serialize().as_str() == text.as_str(),
+        "scene canonical form stable",
+    )?;
+    n = n + 3;
+
+    // Scene negatives: tampered checksum, unknown keyword (with a
+    // recomputed checksum so the keyword check is what fires),
+    // baked component, unknown parameter, non-archived field.
+    let mut tampered = text.clone();
+    tampered.push_str("");
+    let tampered = {
+        // Flip a payload digit; checksum must catch it.
+        let mut t = util::text("");
+        let mut done = false;
+        for c in text.chars() {
+            if !done && c == '7' {
+                t.push('8');
+                done = true;
+            } else {
+                t.push(c);
+            }
+        }
+        t
+    };
+    expect_err(SceneArchive::parse(tampered.as_str()), "tampered scene")?;
+
+    let mut unknown_kw = util::text("human-scene/1\n");
+    unknown_kw.push_str("params-schema human-params/1\n");
+    unknown_kw.push_str("topology mpfb-base/1\n");
+    unknown_kw.push_str("character Ada\n");
+    unknown_kw.push_str("frobnicate yes\n");
+    unknown_kw.push_str("end\n");
+    let sum = Checksum::of_bytes(unknown_kw.as_bytes());
+    unknown_kw.push_str("checksum ");
+    unknown_kw.push_str(sum.to_text().as_str());
+    unknown_kw.push('\n');
+    expect_err(
+        SceneArchive::parse(unknown_kw.as_str()),
+        "unknown scene keyword",
+    )?;
+
+    let mut baked = archive.clone();
+    match baked.entities.get_mut(0) {
+        Some(e) => e.components.push(ComponentRecord {
+            name: util::text("BakedMesh"),
+            fields: Vec::new(),
+        }),
+        None => {}
+    }
+    expect_err(
+        baked.validate(PARAMS, TEST_COMPONENTS),
+        "baked mesh in scene",
+    )?;
+
+    let mut unknown_param = archive.clone();
+    unknown_param
+        .params
+        .push((util::text("macro.nope"), ParamValue::F32(0.5)));
+    expect_err(
+        unknown_param.validate(PARAMS, TEST_COMPONENTS),
+        "unknown parameter in scene",
+    )?;
+
+    let mut dirty = archive.clone();
+    match dirty.entities.get_mut(0) {
+        Some(e) => e.components.push(ComponentRecord {
+            name: util::text("Dirty"),
+            fields: {
+                let mut f: Vec<FieldRecord> = Vec::new();
+                f.push(FieldRecord {
+                    name: util::text("reason"),
+                    value: ParamValue::Text(util::text("edit")),
+                });
+                f
+            },
+        }),
+        None => {}
+    }
+    expect_err(
+        dirty.validate(PARAMS, TEST_COMPONENTS),
+        "non-archived field in scene",
+    )?;
+    n = n + 5;
+
+    // P2 probes: uuid store identity, unused only after issuance,
+    // ambiguous provide_bytes, migration atomicity, GPL refusal,
+    // same-index/different-generation scene round-trip.
+    let mut uuid_store: Assets<BaseMesh> = Assets::new();
+    let uuid_handle = uuid_store.add_with_uuid(42, BaseMesh::new(bytes.clone()))?;
+    check(
+        uuid_store.ids().get(0) == Some(&AssetId::uuid(42)),
+        "uuid ids identity",
+    )?;
+    check(
+        uuid_store.get_strong_handle(uuid_handle.id()).is_none(),
+        "no strong handle for uuid asset",
+    )?;
+    let uuid_events = uuid_store.drain_events();
+    match uuid_events.get(0) {
+        Some(AssetEvent::Added { id }) => {
+            check(*id == AssetId::uuid(42), "uuid added event id")?;
+        }
+        _ => { check(false, "uuid added event kind")?; return Ok(n); }
+    }
+    n = n + 3;
+
+    let catalog_server = AssetServer::new()?;
+    catalog_server.register_catalog_entry(
+        "packs/never-loaded.packed",
+        "base-mesh",
+        sample_metadata(bytes.as_slice(), Vec::new()),
+    )?;
+    let _uuid_added =
+        catalog_server.add_with_uuid::<BaseMesh>(7, BaseMesh::new(bytes.clone()))?;
+    check(
+        catalog_server.poll_unused().is_empty(),
+        "never-issued and uuid entries are not unused",
+    )?;
+    n = n + 1;
+
+    let ambiguous_server = AssetServer::new()?;
+    ambiguous_server.register_catalog_entry(
+        "shared/thing.packed",
+        "base-mesh",
+        sample_metadata(bytes.as_slice(), Vec::new()),
+    )?;
+    ambiguous_server.register_catalog_entry(
+        "shared/thing.packed",
+        "morph-target-set",
+        sample_metadata(bytes.as_slice(), Vec::new()),
+    )?;
+    expect_err(
+        ambiguous_server.provide_bytes("shared/thing.packed", bytes.clone()),
+        "ambiguous provide_bytes path",
+    )?;
+    expect_err(
+        ambiguous_server.provide_bytes("shared/thing.packed#inner", bytes.clone()),
+        "labeled provide_bytes",
+    )?;
+    n = n + 2;
+
+    let mut atomic = ParamSet::new();
+    atomic.set(PARAMS, "macro.age", ParamValue::F32(0.3))?;
+    let bad_rename: Vec<ParamMigration> = {
+        let mut v: Vec<ParamMigration> = Vec::new();
+        v.push(ParamMigration::Rename {
+            from: util::text("macro.age"),
+            to: util::text("eye.seed"),
+        });
+        v
+    };
+    expect_err(
+        apply_migrations(&mut atomic, PARAMS, bad_rename.as_slice()),
+        "rename onto wrong kind",
+    )?;
+    check(
+        atomic.get("macro.age").is_some(),
+        "failed rename keeps source value",
+    )?;
+    n = n + 2;
+
+    let mut gpl_meta = sample_metadata(bytes.as_slice(), Vec::new());
+    gpl_meta.license = License::parse("GPL-3.0")?;
+    expect_err(gpl_meta.validate(), "GPL license refused")?;
+    n = n + 1;
+
+    let mut generations = SceneArchive::new("Gen");
+    generations.entities.push(SceneEntity {
+        id: SceneEntityId::new(0, 0),
+        name: util::text("Old"),
+        parent: None,
+        components: Vec::new(),
+    });
+    generations.entities.push(SceneEntity {
+        id: SceneEntityId::new(0, 1),
+        name: util::text("New"),
+        parent: None,
+        components: {
+            let mut v: Vec<ComponentRecord> = Vec::new();
+            v.push(ComponentRecord {
+                name: util::text("PartKind"),
+                fields: {
+                    let mut f: Vec<FieldRecord> = Vec::new();
+                    f.push(FieldRecord {
+                        name: util::text("kind"),
+                        value: ParamValue::Text(util::text("eye")),
+                    });
+                    f
+                },
+            });
+            v
+        },
+    });
+    let generations_text = generations.serialize();
+    let generations_parsed = SceneArchive::parse(generations_text.as_str())?;
+    check(
+        generations_parsed == generations,
+        "same index different generation round-trip",
+    )?;
+    n = n + 1;
+
+    // Hot-reload state machine probes (selftest_reload.rt), run
+    // against the servers loaded above.
+    n = n + crate::selftest_reload::run(
+        &server,
+        base_id,
+        morph_id,
+        bytes.as_slice(),
+        &labeled_server,
+        &container_handle,
+        &inner,
+    )?;
+
+    // LoadedFolder probes (selftest_folder.rt): manifest load,
+    // canonical order, refresh, atomic negative manifests, codec.
+    n = n + crate::selftest_folder::run()?;
+
+    // GLB/glTF + scene-archive loader probes (selftest_glb.rt):
+    // typed Handle load, labeled Scene/Mesh, external dependencies,
+    // archive round-trip through the server, negative fixtures.
+    n = n + crate::selftest_glb::run()?;
+
+    // LoadState tags are stable for diagnostics.
+    check(LoadState::Loaded.tag() == "loaded", "load state tag")?;
+    n = n + 1;
+
+    Ok(n)
+}

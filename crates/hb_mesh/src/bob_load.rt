@@ -1,0 +1,541 @@
+// Bob boundary for meshes: bob load() is the execution side of
+// bevy_mesh (AGENTS.md: interface/semantics copied, execution
+// lowered to bob .pipe). This module owns the mapping, its
+// validation, and the load() fragment text (load_fragment).
+// Fragment text only: pipe_writer in hb_plugins_bob remains the
+// sole whole-script .pipe writer; a LoadSpec is the structured
+// value, load_fragment its one-line lowering. Default mesh format
+// is GLB (AGENTS.md); other bob extensions stay readable for
+// imports, they are not the house default.
+//
+// Bob load() surface (bob/src/spec.txt @scene, read-only):
+//   load("file.stl|.obj|.glb|.gltf|.3mf|.ply|.off", yup=,
+//        part="name")
+// yup turns a Y-up file into bob's Z-up world (GLB does this
+// itself); part selects one named part of a multi-part file.
+
+use crate::components::Mesh3d;
+use crate::error::{check_relative_path, is_identifier, str_of, MeshError, MeshResult};
+use crate::mesh::Mesh;
+use crate::topology::PrimitiveTopology;
+
+/// File extensions bob load() reads, from bob spec @scene.
+/// Anything else is refused here instead of failing inside bob.
+pub const BOB_LOAD_EXTENSIONS: [&'static str; 7] =
+    ["stl", "obj", "glb", "gltf", "3mf", "ply", "off"];
+
+pub fn bob_load_extension_ok(file: &str) -> bool {
+    let b = file.as_bytes();
+    let mut dot: Option<usize> = None;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'.' {
+            dot = Some(i);
+        }
+        i += 1;
+    }
+    let start = match dot {
+        Some(d) => d + 1,
+        None => return false,
+    };
+    if start >= b.len() {
+        return false;
+    }
+    let mut k = 0;
+    while k < BOB_LOAD_EXTENSIONS.len() {
+        let ext = BOB_LOAD_EXTENSIONS[k].as_bytes();
+        if b.len() - start == ext.len() {
+            let mut same = true;
+            let mut j = 0;
+            while j < ext.len() {
+                if b[start + j] != ext[j] {
+                    same = false;
+                }
+                j += 1;
+            }
+            if same {
+                return true;
+            }
+        }
+        k += 1;
+    }
+    false
+}
+
+/// One bob load() call as a structured value.
+#[derive(Drop, Clone, Debug)]
+pub struct LoadSpec {
+    /// Baked mesh file beside the .pipe (relative, bob extension).
+    pub file: String,
+    /// Named part inside the file (bob part="name"); None loads
+    /// the whole file as one part.
+    pub part: Option<String>,
+    /// File is Y-up and must be turned into bob Z-up (bob yup=).
+    /// GLB/glTF are Y-up by spec and bob converts them itself, so
+    /// yup=true on a .glb/.gltf would double-convert: refused.
+    pub yup: bool,
+}
+
+impl LoadSpec {
+    pub fn whole(file: &str) -> LoadSpec {
+        LoadSpec { file: str_of(file), part: None, yup: false }
+    }
+
+    pub fn validate(&self) -> MeshResult<()> {
+        check_relative_path("load file", self.file.as_str())?;
+        if !bob_load_extension_ok(self.file.as_str()) {
+            return Err(MeshError::named(
+                "bob load() does not read this file extension",
+                self.file.as_str(),
+            ));
+        }
+        match &self.part {
+            Some(part) => {
+                if !is_identifier(part.as_str()) {
+                    return Err(MeshError::named(
+                        "bob load() part name is not an identifier",
+                        part.as_str(),
+                    ));
+                }
+            }
+            None => {}
+        }
+        if self.yup
+            && (self.file.ends_with(".glb") || self.file.ends_with(".gltf"))
+        {
+            return Err(MeshError::named(
+                "yup on glb/gltf would double-convert (bob converts GLB itself)",
+                self.file.as_str(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Which built-in attributes survive a baked-file round trip into
+/// bob load(), per attribute id. Position/normal/uv0/colour travel
+/// in obj/glb; tangent and joint data only in glb (bob bind() owns
+/// skinning, so joint attributes are informational there); uv_1 has
+/// no bob consumer. Custom attributes never survive: they must be
+/// baked into a named channel by their owner or dropped loudly by
+/// the caller, never silently here.
+pub fn attribute_survives_bob_load(id: u64, file: &str) -> bool {
+    let glb = file.ends_with(".glb") || file.ends_with(".gltf");
+    match id {
+        0 => true,
+        1 => true,
+        2 => true,
+        3 => false,
+        4 => glb,
+        5 => true,
+        6 => glb,
+        7 => glb,
+        _ => false,
+    }
+}
+
+/// Check an in-memory Mesh against what bob load() can carry once
+/// baked to `file`: valid mesh, TriangleList, and every attribute
+/// present survives the round trip. Returns the first attribute
+/// that would be lost, by name, instead of losing it silently.
+pub fn bob_load_check(mesh: &Mesh, file: &str) -> MeshResult<()> {
+    mesh.validate()?;
+    if mesh.primitive_topology != PrimitiveTopology::TriangleList {
+        return Err(MeshError::named(
+            "bob load() carries triangle_list only, got",
+            mesh.primitive_topology.name(),
+        ));
+    }
+    if !bob_load_extension_ok(file) {
+        return Err(MeshError::named(
+            "bob load() does not read this file extension",
+            file,
+        ));
+    }
+    let mut i = 0;
+    while i < mesh.attributes.len() {
+        let attr = mesh.attributes[i].0;
+        if !attribute_survives_bob_load(attr.id, file) {
+            return Err(MeshError::named(
+                "vertex attribute would not survive bob load() round trip",
+                attr.name,
+            ));
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// One emitted load() line plus its honesty record.
+#[derive(Drop, Clone, Debug)]
+pub struct PipeFragment {
+    pub text: String,
+    pub dropped: Vec<&'static str>,
+    pub notes: Vec<&'static str>,
+}
+
+/// Emit `name = load("file"[, part="x"][, yup=true])`. The part
+/// name is the .pipe variable the rest of the script binds and
+/// materials; it must be an identifier. yup=false is omitted (bob
+/// default), yup=true is explicit so the axis conversion is visible
+/// in the script. A non-GLB file carries a note: GLB is the house
+/// default (AGENTS.md), imports in other formats are accounted,
+/// not silently normalised.
+/// Names bob's .pipe language already owns (same table as
+/// hb_plugins_bob snapshot RESERVED): a part variable may not
+/// shadow them, or the emitted script rebinds a bob builtin.
+pub const BOB_RESERVED_NAMES: [&'static str; 27] = [
+    "rig", "p", "t", "frame", "frames", "fps", "clip", "camera", "render",
+    "light", "world", "fog", "mat", "fur", "load", "bind", "skeleton", "pose",
+    "cycle", "clips", "join", "mirror", "sphere", "box", "tube", "print",
+    "assert",
+];
+
+pub fn is_bob_reserved(name: &str) -> bool {
+    let mut i = 0;
+    while i < BOB_RESERVED_NAMES.len() {
+        if BOB_RESERVED_NAMES[i] == name {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub fn load_fragment(spec: &LoadSpec, name: &str) -> MeshResult<PipeFragment> {
+    spec.validate()?;
+    if !is_identifier(name) {
+        return Err(MeshError::named(
+            "load part name is not an identifier",
+            name,
+        ));
+    }
+    if is_bob_reserved(name) {
+        return Err(MeshError::named(
+            "load part name shadows a bob name",
+            name,
+        ));
+    }
+    let mut text = str_of(name);
+    text.push_str(" = load(\"");
+    text.push_str(spec.file.as_str());
+    text.push_str("\"");
+    if let Some(part) = &spec.part {
+        text.push_str(", part=\"");
+        text.push_str(part.as_str());
+        text.push_str("\"");
+    }
+    if spec.yup {
+        text.push_str(", yup=true");
+    }
+    text.push_str(")\n");
+    let mut notes: Vec<&'static str> = Vec::new();
+    if !spec.file.ends_with(".glb") && !spec.file.ends_with(".gltf") {
+        notes.push("non-GLB mesh file: GLB is the house default");
+    }
+    Ok(PipeFragment { text, dropped: Vec::new(), notes })
+}
+
+/// Mesh3d component -> bob load() spec. Asset identity at this
+/// layer is the registered name (components.rt); the baked-file
+/// convention is "<asset>.glb" beside the .pipe (GLB is the
+/// house default, AGENTS.md), loaded whole. An asset baked to
+/// another file/format or one named part of a multi-part file
+/// goes through LoadSpec directly — this bridge never guesses
+/// beyond the declared convention. SkinnedMesh / MeshTag /
+/// MorphWeights have no load()/mat() lowering here: skinning
+/// execution is bob bind()/skeleton() (hb_anim line), and tag /
+/// morph weights are reported dropped by their owner at the bob
+/// boundary (track ledger), not folded into the load line.
+pub fn load_spec_for_component(component: &Mesh3d) -> MeshResult<LoadSpec> {
+    component.validate()?;
+    let mut file = str_of(component.mesh.as_str());
+    file.push_str(".glb");
+    let spec = LoadSpec::whole(file.as_str());
+    spec.validate()?;
+    Ok(spec)
+}
+
+/// Mesh3d component -> `asset = load("asset.glb")` fragment; the
+/// .pipe variable is the asset name itself, so the mat() chain
+/// op (hb_pbr mesh_material_fragment) splices straight after it.
+pub fn component_load_fragment(component: &Mesh3d) -> MeshResult<PipeFragment> {
+    let spec = load_spec_for_component(component)?;
+    load_fragment(&spec, component.mesh.as_str())
+}
+
+/// Mesh3d component -> project-file part line
+/// `part=<mesh>:<mesh>.glb:<preset>:r,g,b`, the consumable seam
+/// into pipe_writer today: hb_plugins_bob project parse lands it
+/// as a snapshot MountPart and pipe_writer (sole .pipe writer)
+/// emits `<mesh> = load("<mesh>.glb") | mat(...)`. Preset +
+/// colour are the material's part-line half (hb_material
+/// MaterialScalars::project_lines carries the mat=/texture=
+/// scalar half for the same part name). Kind/bones are not
+/// declared here: kind defaults to body and no bind bones are
+/// named, so an eye/rig-bound part must extend the line at its
+/// owner instead of this bridge guessing a bone.
+pub fn component_part_line(
+    component: &Mesh3d,
+    preset: &str,
+    color: (f64, f64, f64),
+) -> MeshResult<String> {
+    let spec = load_spec_for_component(component)?;
+    if is_bob_reserved(component.mesh.as_str()) {
+        return Err(MeshError::named(
+            "part name shadows a bob name",
+            component.mesh.as_str(),
+        ));
+    }
+    if !preset.is_empty() && !is_identifier(preset) {
+        return Err(MeshError::named(
+            "material preset is not an identifier",
+            preset,
+        ));
+    }
+    let channels = [color.0, color.1, color.2];
+    let mut i = 0;
+    while i < channels.len() {
+        if !(channels[i] >= 0.0 && channels[i] <= 1.0) {
+            return Err(MeshError::new("part colour channel out of [0,1]"));
+        }
+        i += 1;
+    }
+    let mut text = str_of("part=");
+    text.push_str(component.mesh.as_str());
+    text.push_str(":");
+    text.push_str(spec.file.as_str());
+    text.push_str(":");
+    text.push_str(preset);
+    text.push_str(":");
+    text.push_str(fmt_num(color.0)?.as_str());
+    text.push_str(",");
+    text.push_str(fmt_num(color.1)?.as_str());
+    text.push_str(",");
+    text.push_str(fmt_num(color.2)?.as_str());
+    text.push_str("\n");
+    Ok(text)
+}
+
+/// Fixed 6-decimal formatting, trailing zeros trimmed, -0 -> 0.
+/// Same algorithm as hb_plugins_bob pipe_writer::fmt_num and
+/// hb_material bob_pipe::fmt_num, so project lines and .pipe
+/// text spell the same number the same way.
+pub fn fmt_num(v: f64) -> MeshResult<String> {
+    if !v.is_finite() || v > 1.0e12 || v < -1.0e12 {
+        return Err(MeshError::new("non-finite or oversize number for .pipe"));
+    }
+    let mut out = String::new();
+    let neg = v < 0.0;
+    let a = if neg { -v } else { v };
+    let scaled = (a * 1000000.0 + 0.5) as u64;
+    if scaled == 0 {
+        out.push_str("0");
+        return Ok(out);
+    }
+    if neg {
+        out.push_str("-");
+    }
+    push_u64(&mut out, scaled / 1000000);
+    let frac = scaled % 1000000;
+    if frac != 0 {
+        out.push_str(".");
+        let mut digits = [0u8; 6];
+        let mut f = frac;
+        let mut i = 6;
+        while i > 0 {
+            i -= 1;
+            digits[i] = b'0' + (f % 10) as u8;
+            f /= 10;
+        }
+        let mut last = 6;
+        while last > 0 && digits[last - 1] == b'0' {
+            last -= 1;
+        }
+        let mut k = 0;
+        while k < last {
+            out.push(digits[k] as char);
+            k += 1;
+        }
+    }
+    Ok(out)
+}
+
+fn push_u64(out: &mut String, mut v: u64) {
+    if v == 0 {
+        out.push_str("0");
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut n = 0;
+    while v > 0 {
+        buf[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        out.push(buf[n] as char);
+    }
+}
+
+pub fn selftest() -> MeshResult<usize> {
+    let mut passed = 0usize;
+    LoadSpec::whole("body.obj").validate()?;
+    let mut part = LoadSpec::whole("human.glb");
+    part.part = Some(str_of("body"));
+    part.validate()?;
+    let mut yup = LoadSpec::whole("scan.ply");
+    yup.yup = true;
+    yup.validate()?;
+    passed += 1;
+
+    // Negative probes: unknown extension, escaping path, bad part
+    // name, yup double-conversion.
+    if LoadSpec::whole("body.fbx").validate().is_ok()
+        || LoadSpec::whole("body").validate().is_ok()
+        || LoadSpec::whole("../body.obj").validate().is_ok()
+        || LoadSpec::whole("/abs/body.obj").validate().is_ok()
+    {
+        return Err(MeshError::new("selftest: bad load file accepted"));
+    }
+    let mut bad_part = LoadSpec::whole("human.glb");
+    bad_part.part = Some(str_of("Body Part"));
+    if bad_part.validate().is_ok() {
+        return Err(MeshError::new("selftest: bad load part accepted"));
+    }
+    let mut double_yup = LoadSpec::whole("human.glb");
+    double_yup.yup = true;
+    if double_yup.validate().is_ok() {
+        return Err(MeshError::new("selftest: yup double-convert accepted"));
+    }
+    passed += 3;
+
+    // Attribute survival table.
+    if !attribute_survives_bob_load(0, "body.obj")
+        || attribute_survives_bob_load(3, "body.glb")
+        || attribute_survives_bob_load(4, "body.obj")
+        || !attribute_survives_bob_load(4, "body.glb")
+        || attribute_survives_bob_load(99, "body.glb")
+    {
+        return Err(MeshError::new(
+            "selftest: attribute survival table wrong",
+        ));
+    }
+    passed += 1;
+
+    // Mesh-level check: uv_1 mesh refused for bob, plain mesh ok,
+    // line mesh refused.
+    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList);
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_POSITION,
+        crate::vertex::VertexAttributeValues::Float32x3(vec![
+            (0.0, 0.0, 0.0),
+            (1.0, 0.0, 0.0),
+            (0.0, 1.0, 0.0),
+        ]),
+    )?;
+    bob_load_check(&mesh, "body.obj")?;
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_UV_1,
+        crate::vertex::VertexAttributeValues::Float32x2(vec![
+            (0.0, 0.0),
+            (1.0, 0.0),
+            (0.0, 1.0),
+        ]),
+    )?;
+    if bob_load_check(&mesh, "body.glb").is_ok() {
+        return Err(MeshError::new(
+            "selftest: uv_1 mesh passed bob load check",
+        ));
+    }
+    let mut lines = Mesh::new(PrimitiveTopology::LineList);
+    lines.insert_attribute(
+        Mesh::ATTRIBUTE_POSITION,
+        crate::vertex::VertexAttributeValues::Float32x3(vec![
+            (0.0, 0.0, 0.0),
+            (1.0, 0.0, 0.0),
+        ]),
+    )?;
+    if bob_load_check(&lines, "lines.obj").is_ok() {
+        return Err(MeshError::new(
+            "selftest: line mesh passed bob load check",
+        ));
+    }
+    passed += 1;
+
+    // load() fragments, byte-pinned; GLB default carries no note,
+    // other formats and yup are accounted in the open.
+    let glb = load_fragment(&LoadSpec::whole("body.glb"), "body")?;
+    if glb.text.as_str() != "body = load(\"body.glb\")\n" || !glb.notes.is_empty() {
+        return Err(MeshError::new("selftest: glb load fragment wrong"));
+    }
+    let mut named = LoadSpec::whole("human.glb");
+    named.part = Some(str_of("torso"));
+    let named_frag = load_fragment(&named, "torso")?;
+    if named_frag.text.as_str() != "torso = load(\"human.glb\", part=\"torso\")\n" {
+        return Err(MeshError::new("selftest: part load fragment wrong"));
+    }
+    let mut scan = LoadSpec::whole("scan.ply");
+    scan.yup = true;
+    let scan_frag = load_fragment(&scan, "scan")?;
+    if scan_frag.text.as_str() != "scan = load(\"scan.ply\", yup=true)\n"
+        || scan_frag.notes.is_empty()
+    {
+        return Err(MeshError::new("selftest: yup load fragment wrong"));
+    }
+    if load_fragment(&LoadSpec::whole("body.glb"), "Body").is_ok()
+        || load_fragment(&LoadSpec::whole("body.fbx"), "body").is_ok()
+    {
+        return Err(MeshError::new("selftest: unemittable load accepted"));
+    }
+    passed += 1;
+
+    // Component bridge: Mesh3d asset -> GLB load fragment,
+    // byte-pinned; an unnameable asset refuses at the component.
+    let component = Mesh3d::new("body_mesh")?;
+    let spec = load_spec_for_component(&component)?;
+    if spec.file.as_str() != "body_mesh.glb" || spec.part.is_some() || spec.yup {
+        return Err(MeshError::new("selftest: component load spec wrong"));
+    }
+    let frag = component_load_fragment(&component)?;
+    if frag.text.as_str() != "body_mesh = load(\"body_mesh.glb\")\n"
+        || !frag.notes.is_empty()
+    {
+        return Err(MeshError::new("selftest: component load fragment wrong"));
+    }
+    let bad_component = Mesh3d { mesh: str_of("Body Mesh") };
+    if component_load_fragment(&bad_component).is_ok() {
+        return Err(MeshError::new("selftest: bad component lowered to load"));
+    }
+    passed += 1;
+
+    // Project seam: Mesh3d -> part= line pipe_writer's project
+    // parse consumes, byte-pinned; preset/colour halves included.
+    if component_part_line(&component, "skin", (0.79, 0.56, 0.42))?.as_str()
+        != "part=body_mesh:body_mesh.glb:skin:0.79,0.56,0.42\n"
+        || component_part_line(&component, "", (0.5, 0.5, 0.5))?.as_str()
+            != "part=body_mesh:body_mesh.glb::0.5,0.5,0.5\n"
+    {
+        return Err(MeshError::new("selftest: component part line wrong"));
+    }
+    passed += 1;
+
+    // Negative probes: bob-reserved part names refuse at both
+    // fragment and project seam (they would rebind a builtin in
+    // the emitted script); bad preset/colour refuse too.
+    let reserved = Mesh3d::new("mat")?;
+    if component_load_fragment(&reserved).is_ok()
+        || component_part_line(&reserved, "", (0.5, 0.5, 0.5)).is_ok()
+        || load_fragment(&LoadSpec::whole("body.glb"), "load").is_ok()
+        || component_part_line(&component, "Skin Preset", (0.5, 0.5, 0.5))
+            .is_ok()
+        || component_part_line(&component, "", (1.5, 0.5, 0.5)).is_ok()
+        || component_part_line(&component, "", (f64::NAN, 0.5, 0.5)).is_ok()
+        || fmt_num(f64::INFINITY).is_ok()
+    {
+        return Err(MeshError::new("selftest: unemittable part line accepted"));
+    }
+    passed += 1;
+    Ok(passed)
+}

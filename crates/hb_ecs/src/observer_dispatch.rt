@@ -1,0 +1,297 @@
+// Observer dispatch: trigger entry points, the propagation plan
+// (origin -> ancestors, stop semantics, snapshot chain), handler
+// invocation with deferred Commands, and the deferred flush.
+// Split from observer.rt at the 1000-line cap; semantics are
+// documented in observer.rt's module header. Same `impl World`,
+// observer.rs analogue.
+
+use crate::commands::Commands;
+use crate::entity::Entity;
+use crate::error::{EcsError, EcsResult};
+use crate::observer::{
+    Observer, ObserverEvent, ObserverPayload, ObserverReaction, ObserverRecord,
+    ObserverTrigger, MAX_OBSERVER_DEPTH, MAX_OBSERVER_DEFERRED_ROUNDS,
+    MAX_OBSERVER_PROPAGATION_HOPS,
+};
+use crate::world::World;
+
+impl World {
+    /// Fire a custom event (Bevy `world.trigger` / `On<E>`):
+    /// matching Custom observers run immediately in registration
+    /// order and land in the dispatch log. `entity` None is a
+    /// global trigger (entity-targeted observers do not match);
+    /// a dead target fails loudly. With an entity target,
+    /// propagating observers on ancestors receive the trigger
+    /// after the origin's own observers, nearest ancestor first,
+    /// unless a handler stops propagation.
+    pub fn trigger_custom(
+        &mut self,
+        custom: u32,
+        entity: Option<Entity>,
+    ) -> EcsResult<()> {
+        self.trigger_custom_with_payload(custom, entity, ObserverPayload::ZERO)
+    }
+
+    /// As `trigger_custom`, carrying a payload every handler on
+    /// the propagation path can read and mutate for later hops.
+    pub fn trigger_custom_with_payload(
+        &mut self,
+        custom: u32,
+        entity: Option<Entity>,
+        payload: ObserverPayload,
+    ) -> EcsResult<()> {
+        if let Some(target) = entity {
+            if !self.is_alive(target) {
+                return Err(EcsError::EntityNotAlive {
+                    index: target.index(),
+                    generation: target.generation(),
+                });
+            }
+        }
+        self.fire_observers_payload(
+            ObserverEvent::Custom(custom),
+            entity,
+            None,
+            payload,
+        )
+    }
+
+    pub fn remove_observer(&mut self, id: u32) -> bool {
+        self.observers.remove(id)
+    }
+
+    /// Drain the observer trigger log for host-side dispatch.
+    pub fn drain_observer_log(&mut self) -> Vec<ObserverRecord> {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < self.observer_log.len() {
+            if let Some(record) = self.observer_log.get(i) {
+                out.push(*record);
+            }
+            i = i.saturating_add(1);
+        }
+        self.observer_log.clear();
+        out
+    }
+
+    pub(crate) fn fire_observers(
+        &mut self,
+        event: ObserverEvent,
+        entity: Option<Entity>,
+        component: Option<u32>,
+    ) -> EcsResult<()> {
+        self.fire_observers_payload(event, entity, component, ObserverPayload::ZERO)
+    }
+
+    pub(crate) fn fire_observers_payload(
+        &mut self,
+        event: ObserverEvent,
+        entity: Option<Entity>,
+        component: Option<u32>,
+        payload: ObserverPayload,
+    ) -> EcsResult<()> {
+        // Dispatch plan snapshot: origin observers first (global +
+        // entity-targeted, registration order), then for Custom
+        // entity triggers each ancestor's propagating observers,
+        // nearest first. Built whole before anything fires, so
+        // reparenting/registering mid-dispatch and the hop cap
+        // never half-deliver a trigger.
+        let mut plan: Vec<(Option<Entity>, u32, Observer)> = Vec::new();
+        let matching = self.observers.matching(event, component, entity);
+        let mut m = 0usize;
+        while m < matching.len() {
+            if let Some(observer) = matching.get(m) {
+                plan.push((entity, 0, *observer));
+            }
+            m = m.saturating_add(1);
+        }
+        let propagates = match event {
+            ObserverEvent::Custom(_) => entity.is_some(),
+            _ => false,
+        };
+        if propagates && self.observers.has_propagating(event) {
+            let mut hops = 0u32;
+            let mut cursor = entity;
+            while let Some(node) = cursor {
+                cursor = self.parent(node);
+                if let Some(ancestor) = cursor {
+                    hops = hops.saturating_add(1);
+                    if hops > MAX_OBSERVER_PROPAGATION_HOPS {
+                        return Err(EcsError::ObserverPropagationLimit);
+                    }
+                    let found =
+                        self.observers.matching_propagating(event, ancestor);
+                    let mut f = 0usize;
+                    while f < found.len() {
+                        if let Some(observer) = found.get(f) {
+                            plan.push((Some(ancestor), hops, *observer));
+                        }
+                        f = f.saturating_add(1);
+                    }
+                }
+            }
+        }
+        if plan.is_empty() {
+            return Ok(());
+        }
+        if self.observer_depth >= MAX_OBSERVER_DEPTH {
+            return Err(EcsError::ObserverRecursionLimit);
+        }
+        self.observer_depth = self.observer_depth.saturating_add(1);
+        let mut trigger = ObserverTrigger {
+            observer_id: 0,
+            name: "",
+            event,
+            entity,
+            original_entity: entity,
+            hops: 0,
+            component,
+            payload,
+            tick: self.tick.get(),
+            stopped_at_hops: None,
+        };
+        let mut result = Ok(());
+        let mut i = 0usize;
+        while i < plan.len() {
+            if let Some(step_plan) = plan.get(i) {
+                let (node, hops, observer) = *step_plan;
+                // Stop: same-node remainder already ran; anything
+                // above the stopping node is skipped.
+                if let Some(stopped_at) = trigger.stopped_at_hops {
+                    if hops > stopped_at {
+                        break;
+                    }
+                }
+                // Ancestor despawned mid-dispatch: skip its
+                // observers, keep walking the snapshot chain. The
+                // origin (hops 0) always delivers — despawn
+                // lifecycle observers fire on a dying entity.
+                let node_dead = match node {
+                    Some(target) => hops > 0 && !self.is_alive(target),
+                    None => false,
+                };
+                if node_dead {
+                    i = i.saturating_add(1);
+                    continue;
+                }
+                trigger.observer_id = observer.id;
+                trigger.name = observer.name;
+                trigger.entity = node;
+                trigger.hops = hops;
+                trigger.tick = self.tick.get();
+                self.observer_log.push(ObserverRecord {
+                    observer_id: observer.id,
+                    name: observer.name,
+                    event,
+                    entity: node,
+                    original_entity: entity,
+                    hops,
+                    component,
+                    payload: trigger.payload,
+                    tick: self.tick.get(),
+                });
+                let mut step = match observer.reaction {
+                    ObserverReaction::None => Ok(()),
+                    ObserverReaction::MarkDirty(reason) => match node {
+                        Some(target) => {
+                            if self.is_alive(target) {
+                                match self.mark_dirty(target, reason, false) {
+                                    Ok(_) => Ok(()),
+                                    Err(e) => Err(e),
+                                }
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        None => Ok(()),
+                    },
+                    ObserverReaction::SendMessage(message) => {
+                        match self.send_message(message, node, 0) {
+                            Ok(_) => Ok(()),
+                            Err(e) => Err(e),
+                        }
+                    }
+                };
+                if step.is_ok() {
+                    if let Some(handler) = observer.handler {
+                        // The deferred queue is taken out of the World
+                        // so the handler can hold &mut World and
+                        // &mut Commands at once. Commands enqueued by
+                        // nested triggers during the handler land in
+                        // the fresh field queue and are merged after
+                        // this handler's queue, preserving order.
+                        let mut queue = std::mem::replace(
+                            &mut self.observer_commands,
+                            Commands::new(),
+                        );
+                        step = handler(self, &mut trigger, &mut queue);
+                        let nested = std::mem::replace(
+                            &mut self.observer_commands,
+                            Commands::new(),
+                        );
+                        queue.absorb(nested);
+                        self.observer_commands = queue;
+                    }
+                }
+                if step.is_err() {
+                    result = step;
+                    break;
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        self.observer_depth = self.observer_depth.saturating_sub(1);
+        // Deferred application point: only the outermost dispatch
+        // flushes, so structural change never lands mid-dispatch.
+        // On dispatch error the queue stays pending (visible via
+        // pending_observer_commands, droppable via
+        // clear_observer_commands) instead of half-applying.
+        if result.is_ok()
+            && self.observer_depth == 0
+            && !self.observer_applying
+            && !self.observer_commands.is_empty()
+        {
+            result = self.flush_observer_commands();
+        }
+        result
+    }
+
+    /// Apply handler-deferred commands in enqueue order, looping
+    /// while applying fires observers that enqueue more. Round
+    /// limit fails loudly with the tail still queued. Also callable
+    /// by the host as an explicit sync point (e.g. after clearing
+    /// an error); a no-op while a flush is already running.
+    pub fn flush_observer_commands(&mut self) -> EcsResult<()> {
+        if self.observer_applying {
+            return Ok(());
+        }
+        self.observer_applying = true;
+        let mut rounds = 0u32;
+        let mut result = Ok(());
+        while !self.observer_commands.is_empty() {
+            rounds = rounds.saturating_add(1);
+            if rounds > MAX_OBSERVER_DEFERRED_ROUNDS {
+                result = Err(EcsError::ObserverDeferredLimit);
+                break;
+            }
+            let mut queue =
+                std::mem::replace(&mut self.observer_commands, Commands::new());
+            let report = queue.apply(self);
+            if let Some(error) = report.error {
+                // Unapplied tail first, then anything observers
+                // enqueued during this round: order preserved,
+                // nothing silently dropped.
+                let nested = std::mem::replace(
+                    &mut self.observer_commands,
+                    Commands::new(),
+                );
+                queue.absorb(nested);
+                self.observer_commands = queue;
+                result = Err(error);
+                break;
+            }
+        }
+        self.observer_applying = false;
+        result
+    }
+}

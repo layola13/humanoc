@@ -1,0 +1,967 @@
+// Shader preprocessor: core/preprocessor.js (Preprocessor.run)
+// semantics transcribed, code rewritten. This is the conditional
+// evaluation surface the chunk bodies need: #define/#undef,
+// #ifdef/#ifndef/#if/#elif/#else/#endif, #extension, #include
+// with the upstream count form (#include "name, COUNT_DEFINE"
+// repeats the chunk, {i} replaced by the repeat index),
+// {NAME} injection defines, integer-define array-size
+// substitution, comment stripping, empty-line collapse and
+// unused color-attachment stripping.
+//
+// Expression evaluation follows upstream exactly, including its
+// quirks: comparisons compare define *strings* (so "10" < "2"),
+// defined(X) / !defined(X), && / || / parentheses, numeric and
+// boolean literals, and + / - anywhere in an expression is an
+// error. A name with no define evaluates to itself in a
+// comparison (LIGHT_TYPE != DIRECTIONAL works by value names).
+//
+// Registered deviations (loud instead of upstream silent /
+// unbounded, docs/PC_GRAPHICS.md): empty #ifdef/#ifndef
+// expression, include expansion cap (upstream loops forever on
+// an include cycle), count cap. Preprocessing is text assembly
+// only: the output is NOT compiled shader code, shader
+// compilation stays blocked (backend.rt), and bob traced
+// remains the sole acceptance truth.
+
+use crate::error::{str_of, GraphicsError, GraphicsResult};
+use crate::preprocessor_eval::{
+    define_delete, define_get, define_set, evaluate, is_blank,
+    is_integer, is_space, is_word, parse_float_prefix, push_range,
+    replace_all, starts_at, trim, trim_end_str, DefineList,
+};
+
+
+#[derive(Drop, Clone, Debug)]
+pub struct PreprocessOptions {
+    // Strip #define/#undef lines from the output (upstream
+    // stripDefines; WGSL and compute paths set it).
+    pub strip_defines: bool,
+    // Strip single-use pcFragColor1..8 lines (upstream
+    // stripUnusedColorAttachments, iOS WebGL2 workaround).
+    pub strip_unused_color_attachments: bool,
+    // Name used in error messages (upstream sourceName).
+    pub source_name: String,
+}
+
+impl PreprocessOptions {
+    pub fn new() -> PreprocessOptions {
+        PreprocessOptions {
+            strip_defines: false,
+            strip_unused_color_attachments: false,
+            source_name: String::new(),
+        }
+    }
+}
+
+// ShaderDefinitionUtils.getDefinesCode: caps defines, blank
+// line, caller defines, blank line. Values render verbatim
+// ("true", "", "3", "DIRECTIONAL"); an empty value becomes the
+// define value "true" when the preprocessor reads it back.
+pub fn defines_code(
+    caps: &[(String, String)],
+    defines: &[(String, String)],
+) -> String {
+    let mut code = String::new();
+    let mut i = 0;
+    while i < caps.len() {
+        code.push_str("#define ");
+        code.push_str(caps[i].0.as_str());
+        code.push_str(" ");
+        code.push_str(caps[i].1.as_str());
+        code.push_str("\n");
+        i += 1;
+    }
+    code.push_str("\n");
+    let mut j = 0;
+    while j < defines.len() {
+        code.push_str("#define ");
+        code.push_str(defines[j].0.as_str());
+        code.push_str(" ");
+        code.push_str(defines[j].1.as_str());
+        code.push_str("\n");
+        j += 1;
+    }
+    code.push_str("\n");
+    code
+}
+
+// ---- comment / line passes ----------------------------------
+
+// Upstream stripComments regex: /* ... */ (non-greedy) and
+// // to end of line, except // directly after ':' (URLs).
+pub fn strip_comments(source: &str) -> String {
+    if !source.contains("//") && !source.contains("/*") {
+        return str_of(source);
+    }
+    let bytes = source.as_bytes();
+    let mut out = String::new();
+    let mut i = 0usize;
+    let mut run_start = 0usize;
+    while i < bytes.len() {
+        if i + 1 < bytes.len()
+            && bytes[i] == b'/'
+            && bytes[i + 1] == b'*'
+        {
+            // Find closing */; unterminated stays verbatim.
+            let mut j = i + 2;
+            let mut close: Option<usize> = None;
+            while j + 1 < bytes.len() {
+                if bytes[j] == b'*' && bytes[j + 1] == b'/' {
+                    close = Some(j + 2);
+                    break;
+                }
+                j += 1;
+            }
+            match close {
+                Some(end) => {
+                    out.push_str(&source[run_start..i]);
+                    i = end;
+                    run_start = end;
+                    continue;
+                }
+                None => break,
+            }
+        }
+        if i + 1 < bytes.len()
+            && bytes[i] == b'/'
+            && bytes[i + 1] == b'/'
+            && (i == 0 || bytes[i - 1] != b':')
+        {
+            out.push_str(&source[run_start..i]);
+            let mut j = i;
+            while j < bytes.len() && bytes[j] != b'\n' {
+                j += 1;
+            }
+            i = j;
+            run_start = j;
+            continue;
+        }
+        i += 1;
+    }
+    out.push_str(&source[run_start..]);
+    out
+}
+
+fn trim_end_lines(source: &str) -> String {
+    let mut out = String::new();
+    let bytes = source.as_bytes();
+    let mut line_start = 0usize;
+    loop {
+        let mut line_end = line_start;
+        while line_end < bytes.len() && bytes[line_end] != b'\n' {
+            line_end += 1;
+        }
+        out.push_str(trim_end_str(&source[line_start..line_end]));
+        if line_end >= bytes.len() {
+            break;
+        }
+        out.push_str("\n");
+        line_start = line_end + 1;
+    }
+    out
+}
+
+fn remove_empty_lines(source: &str) -> String {
+    // Whitespace-only lines become empty, then runs of 6+
+    // newlines collapse per upstream /(\n\n){3,}/ -> "\n\n"
+    // (even run -> 2, odd run -> 3).
+    let mut stage = String::new();
+    let bytes = source.as_bytes();
+    let mut line_start = 0usize;
+    loop {
+        let mut line_end = line_start;
+        while line_end < bytes.len() && bytes[line_end] != b'\n' {
+            line_end += 1;
+        }
+        let line = &source[line_start..line_end];
+        if trim(line) != "" {
+            stage.push_str(line);
+        }
+        if line_end >= bytes.len() {
+            break;
+        }
+        stage.push_str("\n");
+        line_start = line_end + 1;
+    }
+    let stage_bytes = stage.as_bytes();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < stage_bytes.len() {
+        if stage_bytes[i] == b'\n' {
+            let mut j = i;
+            while j < stage_bytes.len() && stage_bytes[j] == b'\n' {
+                j += 1;
+            }
+            let run = j - i;
+            if run >= 6 {
+                out.push_str("\n\n");
+                if run % 2 == 1 {
+                    out.push_str("\n");
+                }
+            } else {
+                out.push_str(&stage[i..j]);
+            }
+            i = j;
+        } else {
+            let mut j = i;
+            while j < stage_bytes.len() && stage_bytes[j] != b'\n' {
+                j += 1;
+            }
+            out.push_str(&stage[i..j]);
+            i = j;
+        }
+    }
+    out
+}
+
+fn inject_defines(source: &str, inject: &DefineList) -> String {
+    let mut result = str_of(source);
+    let mut i = 0;
+    while i < inject.len() {
+        let key = inject[i].0.clone();
+        let value = inject[i].1.clone();
+        if result.contains(key.as_str()) {
+            // Replace on lines without '#', like upstream.
+            let mut out = String::new();
+            let bytes = result.as_bytes();
+            let mut line_start = 0usize;
+            loop {
+                let mut line_end = line_start;
+                while line_end < bytes.len()
+                    && bytes[line_end] != b'\n'
+                {
+                    line_end += 1;
+                }
+                let line = &result[line_start..line_end];
+                if line.contains("#") {
+                    out.push_str(line);
+                } else {
+                    out.push_str(
+                        replace_all(line, key.as_str(), value.as_str())
+                            .as_str(),
+                    );
+                }
+                if line_end >= bytes.len() {
+                    break;
+                }
+                out.push_str("\n");
+                line_start = line_end + 1;
+            }
+            result = out;
+        }
+        i += 1;
+    }
+    result
+}
+
+fn strip_unused_color_attachments(source: &str) -> String {
+    // Count pcFragColor1..8 word-boundary occurrences.
+    let mut counts = [0usize; 9];
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    while i + 12 <= bytes.len() {
+        if starts_at(source, i, "pcFragColor") {
+            let digit = bytes[i + 11];
+            if digit >= b'1' && digit <= b'8' {
+                let after_ok = i + 12 >= bytes.len()
+                    || !is_word(bytes[i + 12]);
+                if after_ok {
+                    counts[(digit - b'0') as usize] += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    let mut any_single = false;
+    let mut d = 1;
+    while d <= 8 {
+        if counts[d] == 1 {
+            any_single = true;
+        }
+        d += 1;
+    }
+    if !any_single {
+        return str_of(source);
+    }
+    let mut out = String::new();
+    let mut line_start = 0usize;
+    let mut first = true;
+    loop {
+        let mut line_end = line_start;
+        while line_end < bytes.len() && bytes[line_end] != b'\n' {
+            line_end += 1;
+        }
+        let line = &source[line_start..line_end];
+        let mut drop = false;
+        let line_bytes = line.as_bytes();
+        let mut k = 0usize;
+        while k + 12 <= line_bytes.len() {
+            if starts_at(line, k, "pcFragColor") {
+                let digit = line_bytes[k + 11];
+                if digit >= b'1' && digit <= b'8' {
+                    let after_ok = k + 12 >= line_bytes.len()
+                        || !is_word(line_bytes[k + 12]);
+                    if after_ok
+                        && counts[(digit - b'0') as usize] == 1
+                    {
+                        drop = true;
+                    }
+                    break;
+                }
+            }
+            k += 1;
+        }
+        if !drop {
+            if !first {
+                out.push_str("\n");
+            }
+            out.push_str(line);
+            first = false;
+        }
+        if line_end >= bytes.len() {
+            break;
+        }
+        line_start = line_end + 1;
+    }
+    out
+}
+
+fn process_array_sizes(
+    source: &str,
+    defines: &DefineList,
+) -> String {
+    let mut result = str_of(source);
+    let mut i = 0;
+    while i < defines.len() {
+        let value = defines[i].1.as_str();
+        let int_define = match parse_float_prefix(value) {
+            Some(v) => is_integer(v) && !value.contains("."),
+            None => false,
+        };
+        if int_define {
+            let mut from = String::new();
+            from.push_str("[");
+            from.push_str(defines[i].0.as_str());
+            from.push_str("]");
+            let mut to = String::new();
+            to.push_str("[");
+            to.push_str(value);
+            to.push_str("]");
+            result = replace_all(
+                result.as_str(),
+                from.as_str(),
+                to.as_str(),
+            );
+        }
+        i += 1;
+    }
+    result
+}
+
+// ---- main entry points --------------------------------------
+
+// Preprocessor.run: conditional evaluation + include
+// resolution against the supplied include map. Defines come
+// from #define lines in the source (see
+// preprocess_with_defines for the defines-code prepend form).
+pub fn preprocess(
+    source: &str,
+    includes: &[(String, String)],
+    options: &PreprocessOptions,
+) -> GraphicsResult<String> {
+    run(source, includes, &[], options)
+}
+
+// defines_code prepended, then Preprocessor.run (the form
+// shader generation uses: vDefines/fDefines + litMain chunk).
+pub fn preprocess_with_defines(
+    source: &str,
+    defines: &[(String, String)],
+    includes: &[(String, String)],
+    options: &PreprocessOptions,
+) -> GraphicsResult<String> {
+    let mut full = defines_code(&[], defines);
+    full.push_str(source);
+    run(full.as_str(), includes, &[], options)
+}
+
+// As preprocess_with_defines, but include names in `blocked`
+// report a loud blocked error (known chunk, body not
+// transcribed) instead of unknown-chunk.
+pub fn preprocess_with_blocked(
+    source: &str,
+    defines: &[(String, String)],
+    includes: &[(String, String)],
+    blocked: &[String],
+    options: &PreprocessOptions,
+) -> GraphicsResult<String> {
+    let mut full = defines_code(&[], defines);
+    full.push_str(source);
+    run(full.as_str(), includes, blocked, options)
+}
+
+fn run(
+    source: &str,
+    includes: &[(String, String)],
+    blocked: &[String],
+    options: &PreprocessOptions,
+) -> GraphicsResult<String> {
+    let stripped = strip_comments(source);
+    let trimmed = trim_end_lines(stripped.as_str());
+    let mut defines: DefineList = Vec::new();
+    let mut inject: DefineList = Vec::new();
+    let processed = preprocess_core(
+        trimmed.as_str(),
+        &mut defines,
+        &mut inject,
+        includes,
+        blocked,
+        options,
+    )?;
+    let uncommented = strip_comments(processed.as_str());
+    let injected = inject_defines(uncommented.as_str(), &inject);
+    let attachments = if options.strip_unused_color_attachments {
+        strip_unused_color_attachments(injected.as_str())
+    } else {
+        injected
+    };
+    let collapsed = remove_empty_lines(attachments.as_str());
+    Ok(process_array_sizes(collapsed.as_str(), &defines))
+}
+
+fn keyword_at(source: &str, position: usize) -> Option<&'static str> {
+    let bytes = source.as_bytes();
+    if position >= bytes.len() {
+        return None;
+    }
+    let candidates: &[&'static str] = match bytes[position] {
+        b'i' => &["ifdef", "ifndef", "if", "include"],
+        b'e' => &["endif", "else", "elif", "extension"],
+        b'd' => &["define"],
+        b'u' => &["undef"],
+        _ => return None,
+    };
+    let mut i = 0;
+    while i < candidates.len() {
+        if source[position..].starts_with(candidates[i]) {
+            return Some(candidates[i]);
+        }
+        i += 1;
+    }
+    None
+}
+
+// Include expansion cap: upstream splices forever on a cycle;
+// loud here instead (registered deviation). Real lit/compose
+// assemblies expand orders of magnitude fewer includes.
+const MAX_INCLUDE_EXPANSIONS: usize = 10000;
+const MAX_INCLUDE_COUNT: f64 = 10000.0;
+
+fn preprocess_core(
+    source_in: &str,
+    defines: &mut DefineList,
+    inject: &mut DefineList,
+    includes: &[(String, String)],
+    blocked: &[String],
+    options: &PreprocessOptions,
+) -> GraphicsResult<String> {
+    let mut source = str_of(source_in);
+    let mut output = String::new();
+    let mut position = 0usize;
+    let mut cursor = 0usize;
+    // (any_keep, parent_keep) per open conditional block.
+    let mut stack: Vec<(bool, bool)> = Vec::new();
+    let mut keep = true;
+    let mut expansions = 0usize;
+
+    loop {
+        // Find next '#'.
+        let bytes = source.as_bytes();
+        let mut hash: Option<usize> = None;
+        let mut scan = cursor;
+        while scan < bytes.len() {
+            if bytes[scan] == b'#' {
+                hash = Some(scan);
+                break;
+            }
+            scan += 1;
+        }
+        let hash = match hash {
+            Some(h) => h,
+            None => {
+                if keep {
+                    push_range(
+                        &mut output,
+                        source.as_str(),
+                        position,
+                        source.len(),
+                    );
+                }
+                break;
+            }
+        };
+        let keyword = match keyword_at(source.as_str(), hash + 1) {
+            Some(k) => k,
+            None => {
+                // Not handled here, e.g. #version.
+                cursor = hash + 1;
+                continue;
+            }
+        };
+        let mut start = hash;
+        while start > cursor
+            && is_blank(source.as_bytes()[start - 1])
+        {
+            start -= 1;
+        }
+        let keyword_end = hash + 1 + keyword.len();
+        let mut line_end = keyword_end;
+        while line_end < source.len()
+            && source.as_bytes()[line_end] != b'\n'
+        {
+            line_end += 1;
+        }
+
+        if keyword == "define" {
+            if keep {
+                let expression =
+                    trim(&source[keyword_end..line_end]);
+                let (identifier, id_end) =
+                    match find_identifier(expression) {
+                        Some(found) => found,
+                        None => {
+                            return Err(GraphicsError::named(
+                                "invalid #define in shader \
+                                 preprocessing",
+                                options.source_name.as_str(),
+                            ));
+                        }
+                    };
+                let mut value =
+                    str_of(trim(&expression[id_end..]));
+                if value == "" {
+                    value = str_of("true");
+                }
+                let replacement = identifier.starts_with("{")
+                    && identifier.ends_with("}");
+                if replacement {
+                    define_set(
+                        inject,
+                        identifier.as_str(),
+                        value.as_str(),
+                    );
+                } else {
+                    define_set(
+                        defines,
+                        identifier.as_str(),
+                        value.as_str(),
+                    );
+                }
+                if options.strip_defines || replacement {
+                    push_range(
+                        &mut output,
+                        source.as_str(),
+                        position,
+                        hash,
+                    );
+                    position = line_end + 1;
+                }
+            }
+            cursor = line_end + 1;
+        } else if keyword == "undef" {
+            if keep {
+                let identifier =
+                    trim(&source[keyword_end..line_end]);
+                let name = str_of(identifier);
+                define_delete(defines, name.as_str());
+                if options.strip_defines {
+                    push_range(
+                        &mut output,
+                        source.as_str(),
+                        position,
+                        hash,
+                    );
+                    position = line_end + 1;
+                }
+            }
+            cursor = line_end + 1;
+        } else if keyword == "extension" {
+            if !keep {
+                cursor = keyword_end;
+                continue;
+            }
+            let (identifier, behavior, match_end) =
+                match parse_extension(source.as_str(), hash + 1) {
+                    Some(parsed) => parsed,
+                    None => {
+                        return Err(GraphicsError::named(
+                            "invalid #extension in shader \
+                             preprocessing",
+                            options.source_name.as_str(),
+                        ));
+                    }
+                };
+            if behavior == "disable" {
+                define_delete(defines, identifier.as_str());
+            } else {
+                define_set(defines, identifier.as_str(), "true");
+            }
+            cursor = match_end;
+        } else if keyword == "ifdef"
+            || keyword == "ifndef"
+            || keyword == "if"
+        {
+            if keep {
+                push_range(
+                    &mut output,
+                    source.as_str(),
+                    position,
+                    start,
+                );
+                let expression =
+                    trim(&source[keyword_end..line_end]);
+                if expression == "" {
+                    return Err(GraphicsError::named(
+                        "empty conditional expression in \
+                         shader preprocessing",
+                        keyword,
+                    ));
+                }
+                let (evaluated, error) =
+                    evaluate(expression, defines);
+                if error {
+                    return Err(GraphicsError::named(
+                        "unsupported preprocessor expression \
+                         (+ and - are not supported)",
+                        expression,
+                    ));
+                }
+                let result = if keyword == "ifndef" {
+                    !evaluated
+                } else {
+                    evaluated
+                };
+                stack.push((result, true));
+                keep = result;
+            } else {
+                // Inside a removed block: removed with it.
+                stack.push((true, false));
+            }
+            position = line_end + 1;
+            cursor = position;
+        } else if keyword == "endif"
+            || keyword == "else"
+            || keyword == "elif"
+        {
+            if stack.len() == 0 {
+                return Err(GraphicsError::named(
+                    "conditional directive without preceding \
+                     #if/#ifdef/#ifndef in shader \
+                     preprocessing",
+                    keyword,
+                ));
+            }
+            let block = stack[stack.len() - 1];
+            if keep {
+                push_range(
+                    &mut output,
+                    source.as_str(),
+                    position,
+                    start,
+                );
+            }
+            position = if keyword == "elif"
+                || keyword_end == line_end
+                || is_blank(source.as_bytes()[keyword_end])
+            {
+                line_end + 1
+            } else {
+                keyword_end
+            };
+            cursor = position;
+            if keyword == "endif" {
+                stack.pop();
+                keep = block.1;
+            } else {
+                keep = false;
+                if !block.0 {
+                    if keyword == "else" {
+                        keep = true;
+                    } else {
+                        let expression =
+                            trim(&source[keyword_end..line_end]);
+                        if expression == "" {
+                            return Err(GraphicsError::new(
+                                "empty #elif expression in \
+                                 shader preprocessing",
+                            ));
+                        }
+                        let (evaluated, error) =
+                            evaluate(expression, defines);
+                        if error {
+                            return Err(GraphicsError::named(
+                                "unsupported preprocessor \
+                                 expression (+ and - are not \
+                                 supported)",
+                                expression,
+                            ));
+                        }
+                        keep = evaluated;
+                    }
+                    let top = stack.len() - 1;
+                    stack[top].0 = keep;
+                }
+            }
+        } else if keyword == "include" {
+            if !keep {
+                cursor = keyword_end;
+                continue;
+            }
+            let (identifier, count_identifier, match_end) =
+                match parse_include(source.as_str(), hash + 1) {
+                    Some(parsed) => parsed,
+                    None => {
+                        return Err(GraphicsError::named(
+                            "invalid #include in shader \
+                             preprocessing",
+                            options.source_name.as_str(),
+                        ));
+                    }
+                };
+            let include_source = match define_get(
+                includes,
+                identifier.as_str(),
+            ) {
+                Some(body) => str_of(body),
+                None => {
+                    let mut b = 0;
+                    let mut is_blocked = false;
+                    while b < blocked.len() {
+                        if blocked[b] == identifier {
+                            is_blocked = true;
+                        }
+                        b += 1;
+                    }
+                    if is_blocked {
+                        return Err(GraphicsError::blocked(
+                            format!(
+                                "shader chunk body not \
+                                 transcribed: {}",
+                                identifier
+                            )
+                            .as_str(),
+                        ));
+                    }
+                    return Err(GraphicsError::named(
+                        "include not resolved in shader \
+                         preprocessing",
+                        identifier.as_str(),
+                    ));
+                }
+            };
+            let mut include_text =
+                strip_comments(include_source.as_str());
+            include_text = replace_all(
+                include_text.as_str(),
+                "\r\n",
+                "\n",
+            );
+            if let Some(count_name) = count_identifier {
+                let count_value =
+                    define_get(defines, count_name.as_str());
+                let count = match count_value {
+                    Some(v) => parse_float_prefix(v),
+                    None => None,
+                };
+                match count {
+                    Some(c) if is_integer(c) => {
+                        if c > MAX_INCLUDE_COUNT {
+                            return Err(GraphicsError::named(
+                                "include count over cap in \
+                                 shader preprocessing",
+                                count_name.as_str(),
+                            ));
+                        }
+                        let mut repeated = String::new();
+                        let mut i = 0.0f64;
+                        while i < c {
+                            repeated.push_str(
+                                replace_all(
+                                    include_text.as_str(),
+                                    "{i}",
+                                    format!("{}", i as i64)
+                                        .as_str(),
+                                )
+                                .as_str(),
+                            );
+                            i += 1.0;
+                        }
+                        include_text = repeated;
+                    }
+                    _ => {
+                        return Err(GraphicsError::named(
+                            "include count identifier not \
+                             resolved in shader preprocessing",
+                            count_name.as_str(),
+                        ));
+                    }
+                }
+            }
+            expansions += 1;
+            if expansions > MAX_INCLUDE_EXPANSIONS {
+                return Err(GraphicsError::new(
+                    "include expansion cap exceeded in shader \
+                     preprocessing (include cycle?)",
+                ));
+            }
+            push_range(&mut output, source.as_str(), position, hash);
+            let mut next = include_text;
+            push_range(
+                &mut next,
+                source.as_str(),
+                match_end,
+                source.len(),
+            );
+            source = next;
+            position = 0;
+            cursor = 0;
+        }
+    }
+
+    if stack.len() > 0 {
+        return Err(GraphicsError::named(
+            "shader preprocessing reached end without #endif",
+            options.source_name.as_str(),
+        ));
+    }
+    Ok(output)
+}
+
+// First \{?[\w-]+\}? match in the expression; returns the
+// identifier and its end offset within the expression.
+fn find_identifier(expression: &str) -> Option<(String, usize)> {
+    let bytes = expression.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let mut j = i;
+        if bytes[j] == b'{' {
+            j += 1;
+        }
+        let word_start = j;
+        while j < bytes.len()
+            && (is_word(bytes[j]) || bytes[j] == b'-')
+        {
+            j += 1;
+        }
+        if j > word_start {
+            if j < bytes.len() && bytes[j] == b'}' {
+                j += 1;
+            }
+            return Some((str_of(&expression[i..j]), j));
+        }
+        i += 1;
+    }
+    None
+}
+
+// extension[ \t]+([\w-]+)[ \t]*:[ \t]*(enable|require|warn|
+// disable) at `position`; returns (name, behavior, match end).
+fn parse_extension(
+    source: &str,
+    position: usize,
+) -> Option<(String, &'static str, usize)> {
+    let bytes = source.as_bytes();
+    let mut i = position + 9; // "extension"
+    if i >= bytes.len() || !is_blank(bytes[i]) {
+        return None;
+    }
+    while i < bytes.len() && is_blank(bytes[i]) {
+        i += 1;
+    }
+    let name_start = i;
+    while i < bytes.len() && (is_word(bytes[i]) || bytes[i] == b'-') {
+        i += 1;
+    }
+    if i == name_start {
+        return None;
+    }
+    let name = str_of(&source[name_start..i]);
+    while i < bytes.len() && is_blank(bytes[i]) {
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b':' {
+        return None;
+    }
+    i += 1;
+    while i < bytes.len() && is_blank(bytes[i]) {
+        i += 1;
+    }
+    let behaviors: [&'static str; 4] =
+        ["enable", "require", "warn", "disable"];
+    let mut b = 0;
+    while b < behaviors.len() {
+        if source[i..].starts_with(behaviors[b]) {
+            return Some((
+                name,
+                behaviors[b],
+                i + behaviors[b].len(),
+            ));
+        }
+        b += 1;
+    }
+    None
+}
+
+// include[ \t]+"([\w-]+)(?:\s*,\s*([\w-]+))?" at `position`;
+// returns (name, count define, match end).
+fn parse_include(
+    source: &str,
+    position: usize,
+) -> Option<(String, Option<String>, usize)> {
+    let bytes = source.as_bytes();
+    let mut i = position + 7; // "include"
+    if i >= bytes.len() || !is_blank(bytes[i]) {
+        return None;
+    }
+    while i < bytes.len() && is_blank(bytes[i]) {
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b'"' {
+        return None;
+    }
+    i += 1;
+    let name_start = i;
+    while i < bytes.len() && (is_word(bytes[i]) || bytes[i] == b'-') {
+        i += 1;
+    }
+    if i == name_start {
+        return None;
+    }
+    let name = str_of(&source[name_start..i]);
+    let mut count_name: Option<String> = None;
+    let mut j = i;
+    while j < bytes.len() && is_space(bytes[j]) {
+        j += 1;
+    }
+    if j < bytes.len() && bytes[j] == b',' {
+        j += 1;
+        while j < bytes.len() && is_space(bytes[j]) {
+            j += 1;
+        }
+        let count_start = j;
+        while j < bytes.len()
+            && (is_word(bytes[j]) || bytes[j] == b'-')
+        {
+            j += 1;
+        }
+        if j == count_start {
+            return None;
+        }
+        count_name = Some(str_of(&source[count_start..j]));
+        i = j;
+    }
+    if i >= bytes.len() || bytes[i] != b'"' {
+        return None;
+    }
+    Some((name, count_name, i + 1))
+}

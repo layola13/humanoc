@@ -1,0 +1,557 @@
+// SpawnPlan -> bob scene lowering plan (bevy_scene spawn output
+// executed by bob: spec @scene/@sculta load/group/light/mat).
+// hb_scene previously stopped at the spawn plan; this is the
+// execution surface: mesh/scene_root entities become
+// `name = load("file.glb")` parts with move/rot/scale/mat
+// chains, point lights become light("point", ...), named
+// hierarchy becomes group("parent/child", [...]). Plan lines
+// are typed data for hb_plugins_bob pipe_writer (the only .pipe
+// writer, AGENTS.md); line shapes verified against the real bob
+// binary (eval --fast --json, load/part/move/rot/scale/mat/
+// group/light).
+//
+// Honest gaps, registered in `blocked`, never silently dropped:
+// - camera: registry has fov/near/far but no look target; bob
+//   camera(at, look) cannot be formed.
+// - directional_light: no direction field in the registry.
+// - material.asset without base_color: material asset
+//   resolution belongs to hb_material/hb_pbr wiring.
+// - point_light.range: bob point light has no range cutoff.
+// Parent transform composition is done here (line 4): bob parts
+// are world-space, so the plan runs transform::TransformPropagation
+// over the spawn plan and emits each part's GlobalTransform
+// (move/rot/scale) and each point light's global position. A
+// hierarchy needing shear fails the whole plan loudly.
+// Legacy .obj mesh assets warn loudly (AGENTS.md: default GLB)
+// but still load, matching driver behaviour for unmigrated
+// examples. Unknown component/field, duplicate part name,
+// unquotable path, out-of-range color, zero scale: loud error,
+// no partial plan.
+
+use crate::component::{ComponentEntry, FieldValue, SCENE_COMPONENTS};
+use crate::error::{is_identifier, str_of, usize_text, SceneError, SceneResult};
+use crate::spawn::SpawnPlan;
+use crate::transform::transforms_from_spawn_plan;
+
+#[derive(Drop, Clone, Debug)]
+pub struct BobScenePlan {
+    pub plan_lines: Vec<String>,
+    pub part_names: Vec<String>,
+    pub omitted_invisible: Vec<String>,
+    pub warnings: Vec<String>,
+    pub blocked: Vec<String>,
+}
+
+fn fmt_num(v: f64) -> SceneResult<String> {
+    if !v.is_finite() || v > 1.0e12 || v < -1.0e12 {
+        return Err(SceneError::new("non-finite or oversize number for bob plan"));
+    }
+    let mut out = String::new();
+    let neg = v < 0.0;
+    let a = if neg { -v } else { v };
+    let scaled = (a * 1000000.0 + 0.5) as u64;
+    if scaled == 0 {
+        out.push_str("0");
+        return Ok(out);
+    }
+    if neg {
+        out.push_str("-");
+    }
+    push_u64(&mut out, scaled / 1000000);
+    let frac = scaled % 1000000;
+    if frac != 0 {
+        out.push_str(".");
+        let mut digits = [0u8; 6];
+        let mut f = frac;
+        let mut i = 6;
+        while i > 0 {
+            i -= 1;
+            digits[i] = b'0' + (f % 10) as u8;
+            f /= 10;
+        }
+        let mut last = 6;
+        while last > 0 && digits[last - 1] == b'0' {
+            last -= 1;
+        }
+        let mut k = 0;
+        while k < last {
+            out.push(digits[k] as char);
+            k += 1;
+        }
+    }
+    Ok(out)
+}
+
+fn push_u64(out: &mut String, mut v: u64) {
+    if v == 0 {
+        out.push_str("0");
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut n = 0;
+    while v > 0 {
+        buf[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        out.push(buf[n] as char);
+    }
+}
+
+fn triple(v: (f64, f64, f64)) -> SceneResult<String> {
+    let mut out = String::new();
+    out.push_str("(");
+    out.push_str(fmt_num(v.0)?.as_str());
+    out.push_str(", ");
+    out.push_str(fmt_num(v.1)?.as_str());
+    out.push_str(", ");
+    out.push_str(fmt_num(v.2)?.as_str());
+    out.push_str(")");
+    Ok(out)
+}
+
+fn quoted(s: &str) -> SceneResult<String> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'"' || b[i] == b'\\' || b[i] < 0x20 {
+            return Err(SceneError::named("unquotable string for bob plan", s));
+        }
+        i += 1;
+    }
+    let mut out = String::new();
+    out.push_str("\"");
+    out.push_str(s);
+    out.push_str("\"");
+    Ok(out)
+}
+
+fn component<'a>(entity: &'a crate::spawn::SpawnedEntity, name: &str)
+    -> Option<&'a ComponentEntry>
+{
+    let mut i = 0;
+    while i < entity.components.len() {
+        if entity.components[i].component == name {
+            return Some(&entity.components[i]);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn vec3_field(entry: &ComponentEntry, field: &str) -> Option<(f64, f64, f64)> {
+    match entry.get(field) {
+        Some(FieldValue::Vec3(x, y, z)) => Some((x, y, z)),
+        _ => None,
+    }
+}
+
+fn f64_field(entry: &ComponentEntry, field: &str) -> Option<f64> {
+    match entry.get(field) {
+        Some(FieldValue::F64(v)) => Some(v),
+        _ => None,
+    }
+}
+
+fn path_field(entry: &ComponentEntry, field: &str) -> Option<String> {
+    match entry.get(field) {
+        Some(FieldValue::AssetPath(p)) => Some(p),
+        _ => None,
+    }
+}
+
+/// Mesh formats bob load() reads (spec @sculta READS list).
+fn loadable(path: &str) -> bool {
+    path.ends_with(".glb")
+        || path.ends_with(".gltf")
+        || path.ends_with(".stl")
+        || path.ends_with(".obj")
+        || path.ends_with(".3mf")
+        || path.ends_with(".ply")
+        || path.ends_with(".off")
+}
+
+fn check_color(what: &str, c: (f64, f64, f64)) -> SceneResult<()> {
+    let parts = [c.0, c.1, c.2];
+    let mut i = 0;
+    while i < 3 {
+        if !parts[i].is_finite() || parts[i] < 0.0 || parts[i] > 1.0 {
+            return Err(SceneError::named("bob color component out of 0..1", what));
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn entity_part_name(plan: &SpawnPlan, index: usize) -> SceneResult<String> {
+    match &plan.entities[index].name {
+        Some(name) => {
+            if is_identifier(name.as_str()) {
+                Ok(name.clone())
+            } else {
+                Err(SceneError::named("scene entity name is not a bob identifier", name.as_str()))
+            }
+        }
+        None => {
+            let mut s = str_of("entity_");
+            s.push_str(usize_text(index).as_str());
+            Ok(s)
+        }
+    }
+}
+
+/// Global (world) TRS triples for one entity after propagation:
+/// translation, rotation_euler degrees, scale. Bob parts are
+/// world-space, so ancestors are already composed in.
+fn global_triples(
+    system: &crate::transform::TransformPropagation,
+    index: usize,
+) -> SceneResult<((f64, f64, f64), (f64, f64, f64), (f64, f64, f64))> {
+    let global = system.global(index)?;
+    Ok((
+        (global.translation.x, global.translation.y, global.translation.z),
+        global.rotation.to_euler_xyz_degrees(),
+        (global.scale.x, global.scale.y, global.scale.z),
+    ))
+}
+
+pub fn bob_scene_plan(plan: &SpawnPlan) -> SceneResult<BobScenePlan> {
+    // Validate every component against the registry first: one
+    // bad entity fails the whole plan, nothing partial.
+    let mut i = 0;
+    while i < plan.entities.len() {
+        let mut c = 0;
+        while c < plan.entities[i].components.len() {
+            plan.entities[i].components[c].validate_in(SCENE_COMPONENTS)?;
+            c += 1;
+        }
+        i += 1;
+    }
+
+    // Propagate the hierarchy once: every part/light below is
+    // placed by its GlobalTransform, ancestors composed.
+    let mut transform_system = transforms_from_spawn_plan(plan)?;
+    transform_system.run()?;
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut part_names: Vec<String> = Vec::new();
+    let mut omitted: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut blocked: Vec<String> = Vec::new();
+    let mut group_lines: Vec<String> = Vec::new();
+
+    i = 0;
+    while i < plan.entities.len() {
+        let entity = &plan.entities[i];
+        let name = entity_part_name(plan, i)?;
+        let (translation, rotation, scale) = global_triples(&transform_system, i)?;
+        if scale.0 == 0.0 || scale.1 == 0.0 || scale.2 == 0.0 {
+            return Err(SceneError::named("scene scale component is zero", name.as_str()));
+        }
+
+        let visible = match component(entity, "visibility") {
+            Some(v) => match v.get("visible") {
+                Some(FieldValue::Bool(b)) => b,
+                _ => true,
+            },
+            None => true,
+        };
+
+        // Geometry source: mesh.asset or scene_root.patch.
+        let mut source: Option<String> = None;
+        if let Some(mesh) = component(entity, "mesh") {
+            source = path_field(mesh, "asset");
+            if source.is_none() {
+                return Err(SceneError::named("mesh component without asset", name.as_str()));
+            }
+        }
+        if let Some(root) = component(entity, "scene_root") {
+            if source.is_some() {
+                return Err(SceneError::named(
+                    "entity has both mesh and scene_root geometry",
+                    name.as_str(),
+                ));
+            }
+            source = path_field(root, "patch");
+            if source.is_none() {
+                return Err(SceneError::named("scene_root without patch", name.as_str()));
+            }
+        }
+
+        if let Some(path) = &source {
+            if !loadable(path.as_str()) {
+                return Err(SceneError::named(
+                    "bob load() cannot read this mesh format",
+                    path.as_str(),
+                ));
+            }
+            let mut j = 0;
+            while j < part_names.len() {
+                if part_names[j] == name {
+                    return Err(SceneError::named("duplicate bob part name in scene", name.as_str()));
+                }
+                j += 1;
+            }
+            if !visible {
+                let mut comment = str_of("# omitted (invisible): ");
+                comment.push_str(name.as_str());
+                lines.push(comment);
+                omitted.push(name.clone());
+            } else {
+                if path.ends_with(".obj") {
+                    let mut w = str_of("legacy OBJ part (AGENTS.md: default GLB): ");
+                    w.push_str(name.as_str());
+                    warnings.push(w);
+                }
+                // Ancestors already composed into the global
+                // triples above (TransformPropagation::run).
+                let mut line = String::new();
+                line.push_str(name.as_str());
+                line.push_str(" = load(");
+                line.push_str(quoted(path.as_str())?.as_str());
+                line.push_str(")");
+                if scale != (1.0, 1.0, 1.0) {
+                    line.push_str(" | scale");
+                    line.push_str(triple(scale)?.as_str());
+                }
+                if rotation != (0.0, 0.0, 0.0) {
+                    line.push_str(" | rot");
+                    line.push_str(triple(rotation)?.as_str());
+                }
+                if translation != (0.0, 0.0, 0.0) {
+                    line.push_str(" | move");
+                    line.push_str(triple(translation)?.as_str());
+                }
+                if let Some(material) = component(entity, "material") {
+                    match vec3_field(material, "base_color") {
+                        Some(color) => {
+                            check_color(name.as_str(), color)?;
+                            line.push_str(" | mat(");
+                            line.push_str(quoted(name.as_str())?.as_str());
+                            line.push_str(", color=");
+                            line.push_str(triple(color)?.as_str());
+                            if let Some(alpha) = f64_field(material, "alpha") {
+                                if !alpha.is_finite() || alpha < 0.0 || alpha > 1.0 {
+                                    return Err(SceneError::named(
+                                        "material alpha out of 0..1",
+                                        name.as_str(),
+                                    ));
+                                }
+                                line.push_str(", alpha=");
+                                line.push_str(fmt_num(alpha)?.as_str());
+                            }
+                            line.push_str(")");
+                        }
+                        None => {
+                            let mut b = str_of("material_asset_resolution: ");
+                            b.push_str(name.as_str());
+                            blocked.push(b);
+                        }
+                    }
+                }
+                lines.push(line);
+                part_names.push(name.clone());
+
+                // Named hierarchy -> bob group path.
+                if entity.parent.is_some() {
+                    let mut path_parts: Vec<String> = Vec::new();
+                    let mut cursor = entity.parent;
+                    let mut named_chain = true;
+                    let mut guard2 = 0;
+                    while let Some(a) = cursor {
+                        if a >= plan.entities.len() || guard2 > plan.entities.len() {
+                            return Err(SceneError::new("spawn plan parent index out of range"));
+                        }
+                        match &plan.entities[a].name {
+                            Some(n) if is_identifier(n.as_str()) => {
+                                path_parts.push(n.clone())
+                            }
+                            _ => {
+                                named_chain = false;
+                                break;
+                            }
+                        }
+                        cursor = plan.entities[a].parent;
+                        guard2 += 1;
+                    }
+                    if named_chain && !path_parts.is_empty() {
+                        let mut group_path = String::new();
+                        let mut k = path_parts.len();
+                        while k > 0 {
+                            k -= 1;
+                            if !group_path.is_empty() {
+                                group_path.push_str("/");
+                            }
+                            group_path.push_str(path_parts[k].as_str());
+                        }
+                        let mut g = String::new();
+                        g.push_str("group(");
+                        g.push_str(quoted(group_path.as_str())?.as_str());
+                        g.push_str(", [");
+                        g.push_str(quoted(name.as_str())?.as_str());
+                        g.push_str("])");
+                        group_lines.push(g);
+                    }
+                }
+            }
+        } else if component(entity, "material").is_some() {
+            let mut b = str_of("material_without_geometry: ");
+            b.push_str(name.as_str());
+            blocked.push(b);
+        }
+
+        // Lights / camera: bob lines where the registry carries
+        // enough, blocked where it does not.
+        if let Some(light) = component(entity, "point_light") {
+            let color = vec3_field(light, "color").unwrap_or((1.0, 1.0, 1.0));
+            check_color(name.as_str(), color)?;
+            let power = f64_field(light, "intensity").unwrap_or(0.0);
+            if !power.is_finite() || power < 0.0 {
+                return Err(SceneError::named("point light intensity invalid", name.as_str()));
+            }
+            let mut line = String::new();
+            line.push_str("light(\"point\", at=");
+            line.push_str(triple(translation)?.as_str());
+            line.push_str(", color=");
+            line.push_str(triple(color)?.as_str());
+            line.push_str(", power=");
+            line.push_str(fmt_num(power)?.as_str());
+            line.push_str(")");
+            lines.push(line);
+            if f64_field(light, "range").is_some() {
+                let mut b = str_of("point_light_range (bob has no range cutoff): ");
+                b.push_str(name.as_str());
+                blocked.push(b);
+            }
+        }
+        if component(entity, "directional_light").is_some() {
+            let mut b = str_of("directional_light_direction (registry has no direction field): ");
+            b.push_str(name.as_str());
+            blocked.push(b);
+        }
+        if component(entity, "camera").is_some() {
+            let mut b = str_of("camera_look_target (registry has fov/near/far only): ");
+            b.push_str(name.as_str());
+            blocked.push(b);
+        }
+        i += 1;
+    }
+
+    let mut g = 0;
+    while g < group_lines.len() {
+        lines.push(group_lines[g].clone());
+        g += 1;
+    }
+
+    Ok(BobScenePlan {
+        plan_lines: lines,
+        part_names,
+        omitted_invisible: omitted,
+        warnings,
+        blocked,
+    })
+}
+
+pub fn selftest() -> SceneResult<usize> {
+    use crate::patch::ScenePatch;
+    use crate::scene::Scene;
+    use crate::spawn::plan_spawn;
+    let mut n = 0;
+
+    // room > crate (mesh+transform+material), lamp, camera.
+    let mut room = Scene::named("room")?;
+    let mut crate_scene = Scene::named("crate_a")?;
+    let mut mesh = ComponentEntry::new("mesh");
+    mesh.set("asset", FieldValue::AssetPath(str_of("meshes/crate.glb")))?;
+    crate_scene.add_component(mesh)?;
+    let mut transform = ComponentEntry::new("transform");
+    transform.set("translation", FieldValue::Vec3(1.0, 0.0, 0.0))?;
+    transform.set("rotation_euler", FieldValue::Vec3(0.0, 0.0, 90.0))?;
+    transform.set("scale", FieldValue::Vec3(2.0, 2.0, 2.0))?;
+    crate_scene.add_component(transform)?;
+    let mut material = ComponentEntry::new("material");
+    material.set("base_color", FieldValue::Vec3(0.5, 0.5, 0.5))?;
+    crate_scene.add_component(material)?;
+    room.add_child(crate_scene)?;
+    let mut lamp = Scene::named("lamp")?;
+    let mut lamp_t = ComponentEntry::new("transform");
+    lamp_t.set("translation", FieldValue::Vec3(0.0, 0.0, 3.0))?;
+    lamp.add_component(lamp_t)?;
+    let mut light = ComponentEntry::new("point_light");
+    light.set("color", FieldValue::Vec3(1.0, 1.0, 1.0))?;
+    light.set("intensity", FieldValue::F64(40.0))?;
+    light.set("range", FieldValue::F64(10.0))?;
+    lamp.add_component(light)?;
+    room.add_child(lamp)?;
+    let mut cam = Scene::named("cam")?;
+    let mut camera = ComponentEntry::new("camera");
+    camera.set("fov_degrees", FieldValue::F64(40.0))?;
+    cam.add_component(camera)?;
+    room.add_child(cam)?;
+
+    let mut patch = ScenePatch::load(room)?;
+    patch.resolve(&[str_of("meshes/crate.glb")])?;
+    let spawn = plan_spawn(patch.resolved_root()?)?;
+    let plan = bob_scene_plan(&spawn)?;
+    // Exact bob lines (verified: bob eval --fast --json).
+    let expected: [&str; 3] = [
+        "crate_a = load(\"meshes/crate.glb\") | scale(2, 2, 2) | rot(0, 0, 90) | move(1, 0, 0) | mat(\"crate_a\", color=(0.5, 0.5, 0.5))",
+        "light(\"point\", at=(0, 0, 3), color=(1, 1, 1), power=40)",
+        "group(\"room\", [\"crate_a\"])",
+    ];
+    if plan.plan_lines.len() != expected.len() {
+        return Err(SceneError::new("selftest bob scene line count"));
+    }
+    let mut i = 0;
+    while i < expected.len() {
+        if plan.plan_lines[i] != expected[i] {
+            return Err(SceneError::named("selftest bob scene line", plan.plan_lines[i].as_str()));
+        }
+        i += 1;
+    }
+    n += 1;
+    // Blocked: light range + camera look target, nothing dropped.
+    if plan.blocked.len() != 2 || plan.part_names.len() != 1 {
+        return Err(SceneError::new("selftest bob scene blocked count"));
+    }
+    n += 1;
+
+    // Invisible mesh omitted loudly; OBJ warns; bad format and
+    // zero scale fail whole-plan.
+    let mut hidden = Scene::named("root")?;
+    let mut hidden_part = Scene::named("ghost")?;
+    let mut gm = ComponentEntry::new("mesh");
+    gm.set("asset", FieldValue::AssetPath(str_of("ghost.glb")))?;
+    hidden_part.add_component(gm)?;
+    let mut vis = ComponentEntry::new("visibility");
+    vis.set("visible", FieldValue::Bool(false))?;
+    hidden_part.add_component(vis)?;
+    hidden.add_child(hidden_part)?;
+    let mut patch2 = ScenePatch::load(hidden)?;
+    patch2.resolve(&[str_of("ghost.glb")])?;
+    let plan2 = bob_scene_plan(&plan_spawn(patch2.resolved_root()?)?)?;
+    if plan2.omitted_invisible.len() != 1
+        || plan2.plan_lines[0] != "# omitted (invisible): ghost"
+        || !plan2.part_names.is_empty()
+    {
+        return Err(SceneError::new("selftest invisible omission"));
+    }
+    n += 1;
+
+    let mut bad = Scene::named("root")?;
+    let mut thing = Scene::named("thing")?;
+    let mut tm = ComponentEntry::new("mesh");
+    tm.set("asset", FieldValue::AssetPath(str_of("thing.fbx")))?;
+    thing.add_component(tm)?;
+    bad.add_child(thing)?;
+    let mut patch3 = ScenePatch::load(bad)?;
+    patch3.resolve(&[str_of("thing.fbx")])?;
+    if bob_scene_plan(&plan_spawn(patch3.resolved_root()?)?).is_ok() {
+        return Err(SceneError::new("selftest fbx load accepted"));
+    }
+    n += 1;
+
+    Ok(n)
+}

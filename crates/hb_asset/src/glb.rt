@@ -1,0 +1,925 @@
+// GLB / glTF asset loading through the AssetServer (line 4).
+//
+// Semantics transcribed from bevy_gltf's loader (MIT OR Apache-2.0,
+// Bevy contributors) on top of bevy_asset's Handle/Loader surface:
+// `server.load::<GlbAsset>("parts/body.glb")` returns a strong
+// handle immediately, the cli supplies bytes, `pump()` runs
+// GlbLoader, and labeled sub-assets are addressable the bevy way
+// (`body.glb#Scene0`, `body.glb#Mesh0`) once the container loaded.
+// Geometry decoding itself stays with bob `load("*.glb")`
+// (AGENTS.md); this loader is the asset-graph half bevy_gltf does
+// before spawning: container envelope, JSON structure, node
+// hierarchy + TRS, scene roots, mesh/material inventories,
+// extension gating, and external buffer/image dependencies
+// declared through LoadContext so recursive load state is real.
+//
+// Loud, never silent: bad magic/version/length, chunks that do
+// not tile, non-object JSON, duplicate JSON keys, missing or
+// non-2.0 asset.version, unsupported extensionsRequired
+// (meshopt/draco/unknown), out-of-range scene/node/mesh/skin/
+// camera indices, a node with two parents, hierarchy cycles, a
+// scene root that is also a child, non-finite or non-unit node
+// rotation, data: URIs (blocked, registered), external URIs that
+// escape the asset root. Node `matrix` is decomposed to TRS
+// (bevy Mat4::to_scale_rotation_translation shape); a mirrored
+// (negative-determinant) matrix is refused instead of guessed.
+
+use crate::error::AssetError;
+use crate::handle::{Asset, AssetTypeId, UntypedHandle};
+use crate::glb_json::{arr_of, num_of, parse_json, str_of, Json};
+use crate::util;
+
+pub const GLTF_TYPE_ID: AssetTypeId = AssetTypeId(15);
+pub const GLTF_SCENE_TYPE_ID: AssetTypeId = AssetTypeId(16);
+pub const GLTF_MESH_TYPE_ID: AssetTypeId = AssetTypeId(17);
+
+/// Extensions this loader implements well enough to accept in
+/// extensionsRequired (mirrors hb_gltf's manifest required_ok set;
+/// the two crates have no build dependency, so the list is
+/// transcribed, and docs/tracks/line3-asset.md registers the
+/// duplication for the coordinator's build wiring).
+const REQUIRED_OK: &[&str] = &[
+    "KHR_mesh_quantization",
+    "KHR_materials_anisotropy",
+    "KHR_materials_clearcoat",
+    "KHR_materials_dispersion",
+    "KHR_materials_specular",
+    "KHR_materials_transmission",
+    "KHR_materials_volume",
+    "KHR_materials_ior",
+    "KHR_materials_emissive_strength",
+    "KHR_materials_unlit",
+    "KHR_texture_transform",
+    "KHR_lights_punctual",
+];
+
+pub(crate) fn fail(detail: &str) -> AssetError {
+    let mut s = util::text("gltf: ");
+    s.push_str(detail);
+    AssetError::LoaderFailed(s)
+}
+
+pub(crate) fn fail_named(detail: &str, name: &str) -> AssetError {
+    let mut s = util::text("gltf: ");
+    s.push_str(detail);
+    s.push_str(": ");
+    s.push_str(name);
+    AssetError::LoaderFailed(s)
+}
+
+// ----------------------------------------------------------------
+// Typed glTF asset (bevy_gltf::Gltf shape, asset-graph half).
+// ----------------------------------------------------------------
+
+/// One glTF node: hierarchy link + local TRS (matrix decomposed).
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct GlbNode {
+    pub name: String,
+    pub children: Vec<usize>,
+    pub mesh: Option<usize>,
+    pub skin: Option<usize>,
+    pub camera: Option<usize>,
+    pub translation: (f64, f64, f64),
+    /// Quaternion (x, y, z, w), normalized on load.
+    pub rotation: (f64, f64, f64, f64),
+    pub scale: (f64, f64, f64),
+}
+
+/// One glTF scene: root node indices (bevy GltfScene roots).
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct GlbSceneInfo {
+    pub name: String,
+    pub roots: Vec<usize>,
+}
+
+/// One glTF mesh inventory entry (primitives stay in bob's hands).
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct GlbMeshInfo {
+    pub name: String,
+    pub primitive_count: usize,
+    /// Material index per primitive, None = default material.
+    pub primitive_materials: Vec<Option<usize>>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct GlbAsset {
+    /// Original file bytes; encode() is the identity, so a loaded
+    /// asset re-encodes byte-exact (bob load() consumes these).
+    pub bytes: Vec<u8>,
+    pub is_glb_container: bool,
+    pub json_len: usize,
+    pub bin_len: usize,
+    pub default_scene: Option<usize>,
+    pub scenes: Vec<GlbSceneInfo>,
+    pub nodes: Vec<GlbNode>,
+    pub meshes: Vec<GlbMeshInfo>,
+    pub material_count: usize,
+    pub texture_count: usize,
+    pub image_count: usize,
+    pub sampler_count: usize,
+    pub animation_count: usize,
+    pub skin_count: usize,
+    pub camera_count: usize,
+    pub accessor_count: usize,
+    pub buffer_view_count: usize,
+    pub buffer_count: usize,
+    pub extensions_used: Vec<String>,
+    pub extensions_required: Vec<String>,
+    /// External buffer/image URIs, relative to the asset's folder.
+    /// The loader declares each as a LoadContext dependency.
+    pub external_uris: Vec<String>,
+}
+
+impl GlbAsset {
+    /// Parent of each node (None = scene root or orphan), derived
+    /// from the validated single-parent hierarchy.
+    pub fn node_parents(&self) -> Vec<Option<usize>> {
+        let mut parents: Vec<Option<usize>> = Vec::new();
+        let mut i = 0;
+        while i < self.nodes.len() {
+            parents.push(None);
+            i += 1;
+        }
+        let mut p = 0;
+        while p < self.nodes.len() {
+            let mut c = 0;
+            while c < self.nodes[p].children.len() {
+                let child = self.nodes[p].children[c];
+                if child < parents.len() {
+                    parents[child] = Some(p);
+                }
+                c += 1;
+            }
+            p += 1;
+        }
+        parents
+    }
+}
+
+impl Asset for GlbAsset {
+    const TYPE_ID: AssetTypeId = GLTF_TYPE_ID;
+    const TYPE_NAME: &'static str = "gltf";
+    fn decode(bytes: &[u8]) -> Result<GlbAsset, AssetError> {
+        parse_gltf(bytes)
+    }
+    fn encode(&self) -> Vec<u8> {
+        self.bytes.clone()
+    }
+    fn dependencies(&self) -> Vec<UntypedHandle> {
+        Vec::new()
+    }
+}
+
+/// Labeled sub-asset `path#Scene{i}` (bevy GltfScene label).
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct GlbSceneAsset {
+    pub name: String,
+    pub roots: Vec<usize>,
+}
+
+impl Asset for GlbSceneAsset {
+    const TYPE_ID: AssetTypeId = GLTF_SCENE_TYPE_ID;
+    const TYPE_NAME: &'static str = "gltf-scene";
+    fn decode(bytes: &[u8]) -> Result<GlbSceneAsset, AssetError> {
+        let (name, nums) = decode_labeled(bytes, "gltf-scene/1")?;
+        let mut roots: Vec<usize> = Vec::new();
+        for n in nums.iter() {
+            roots.push(*n);
+        }
+        Ok(GlbSceneAsset { name, roots })
+    }
+    fn encode(&self) -> Vec<u8> {
+        encode_labeled("gltf-scene/1", self.name.as_str(), self.roots.as_slice())
+    }
+    fn dependencies(&self) -> Vec<UntypedHandle> {
+        Vec::new()
+    }
+}
+
+/// Labeled sub-asset `path#Mesh{i}` (bevy GltfMesh label).
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct GlbMeshAsset {
+    pub name: String,
+    pub primitive_count: usize,
+    pub primitive_materials: Vec<Option<usize>>,
+}
+
+impl Asset for GlbMeshAsset {
+    const TYPE_ID: AssetTypeId = GLTF_MESH_TYPE_ID;
+    const TYPE_NAME: &'static str = "gltf-mesh";
+    fn decode(bytes: &[u8]) -> Result<GlbMeshAsset, AssetError> {
+        // Layout: header, hex name, then one number per primitive:
+        // material index + 1, 0 = default material.
+        let (name, nums) = decode_labeled(bytes, "gltf-mesh/1")?;
+        let mut materials: Vec<Option<usize>> = Vec::new();
+        for n in nums.iter() {
+            if *n == 0 {
+                materials.push(None);
+            } else {
+                materials.push(Some(n - 1));
+            }
+        }
+        Ok(GlbMeshAsset {
+            name,
+            primitive_count: materials.len(),
+            primitive_materials: materials,
+        })
+    }
+    fn encode(&self) -> Vec<u8> {
+        let mut nums: Vec<usize> = Vec::new();
+        for m in self.primitive_materials.iter() {
+            match m {
+                Some(index) => nums.push(index + 1),
+                None => nums.push(0),
+            }
+        }
+        encode_labeled("gltf-mesh/1", self.name.as_str(), nums.as_slice())
+    }
+    fn dependencies(&self) -> Vec<UntypedHandle> {
+        Vec::new()
+    }
+}
+
+/// Labeled payload codec: `<schema>\n<hex name>\n<n> <n> ...\n`.
+/// Names are arbitrary glTF strings, so they travel hex-escaped;
+/// anything else is malformed, never guessed.
+fn encode_labeled(schema: &str, name: &str, nums: &[usize]) -> Vec<u8> {
+    let mut s = util::text(schema);
+    s.push('\n');
+    for b in name.as_bytes().iter() {
+        let hi = b >> 4;
+        let lo = b & 0x0f;
+        s.push(if hi < 10 { (b'0' + hi) as char } else { (b'a' + hi - 10) as char });
+        s.push(if lo < 10 { (b'0' + lo) as char } else { (b'a' + lo - 10) as char });
+    }
+    s.push('\n');
+    let mut i = 0;
+    while i < nums.len() {
+        if i > 0 {
+            s.push(' ');
+        }
+        util::push_usize(&mut s, nums[i]);
+        i += 1;
+    }
+    s.push('\n');
+    util::bytes_of(s.as_str())
+}
+
+fn decode_labeled(bytes: &[u8], schema: &str) -> Result<(String, Vec<usize>), AssetError> {
+    let text = match String::from_utf8(bytes.to_vec()) {
+        Ok(t) => t,
+        Err(_) => return Err(fail("labeled payload is not utf-8")),
+    };
+    let mut lines: Vec<&str> = Vec::new();
+    let mut start = 0usize;
+    let tb = text.as_bytes();
+    let mut i = 0;
+    while i < text.len() {
+        if tb[i] == b'\n' {
+            lines.push(text.get(start..i).unwrap_or(""));
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start != text.len() || lines.len() != 3 || lines[0] != schema {
+        return Err(fail_named("bad labeled payload", schema));
+    }
+    let hex = lines[1].as_bytes();
+    if hex.len() % 2 != 0 {
+        return Err(fail("labeled name hex is odd-length"));
+    }
+    let mut name_bytes: Vec<u8> = Vec::new();
+    let mut h = 0;
+    while h < hex.len() {
+        let hi = match util::parse_hex64(lines[1].get(h..h + 1).unwrap_or("")) {
+            Some(v) => v as u8,
+            None => return Err(fail("labeled name is not hex")),
+        };
+        let lo = match util::parse_hex64(lines[1].get(h + 1..h + 2).unwrap_or("")) {
+            Some(v) => v as u8,
+            None => return Err(fail("labeled name is not hex")),
+        };
+        name_bytes.push((hi << 4) | lo);
+        h += 2;
+    }
+    let name = match String::from_utf8(name_bytes) {
+        Ok(n) => n,
+        Err(_) => return Err(fail("labeled name is not utf-8")),
+    };
+    let mut nums: Vec<usize> = Vec::new();
+    if !lines[2].is_empty() {
+        let mut word_start = 0usize;
+        let lb = lines[2].as_bytes();
+        let mut j = 0;
+        loop {
+            if j == lines[2].len() || lb[j] == b' ' {
+                let word = lines[2].get(word_start..j).unwrap_or("");
+                match util::parse_u64(word) {
+                    Some(v) => nums.push(v as usize),
+                    None => return Err(fail("labeled number malformed")),
+                }
+                word_start = j + 1;
+            }
+            if j == lines[2].len() {
+                break;
+            }
+            j += 1;
+        }
+    }
+    Ok((name, nums))
+}
+
+// ----------------------------------------------------------------
+// Envelope + document validation.
+// ----------------------------------------------------------------
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, AssetError> {
+    if offset + 4 > bytes.len() {
+        return Err(fail("glb truncated"));
+    }
+    Ok(bytes[offset] as u32
+        | ((bytes[offset + 1] as u32) << 8)
+        | ((bytes[offset + 2] as u32) << 16)
+        | ((bytes[offset + 3] as u32) << 24))
+}
+
+/// Split a GLB container into (json bytes, bin length). Plain
+/// .gltf text (no magic) is its own JSON with no BIN chunk.
+fn split_container(bytes: &[u8]) -> Result<(Vec<u8>, usize, bool), AssetError> {
+    let is_glb = bytes.len() >= 4
+        && bytes[0] == 0x67
+        && bytes[1] == 0x6c
+        && bytes[2] == 0x54
+        && bytes[3] == 0x46;
+    if !is_glb {
+        // .gltf text: must at least look like a JSON object; the
+        // JSON parser gives the precise refusal otherwise.
+        let mut json: Vec<u8> = Vec::new();
+        for b in bytes.iter() {
+            json.push(*b);
+        }
+        return Ok((json, 0, false));
+    }
+    if bytes.len() < 12 {
+        return Err(fail("glb too short for header"));
+    }
+    if read_u32_le(bytes, 4)? != 2 {
+        return Err(fail("glb version must be 2"));
+    }
+    if read_u32_le(bytes, 8)? as usize != bytes.len() {
+        return Err(fail("glb length does not match file size"));
+    }
+    let json_len = read_u32_le(bytes, 12)? as usize;
+    if read_u32_le(bytes, 16)? != 0x4e4f534a {
+        return Err(fail("glb first chunk must be JSON"));
+    }
+    if json_len % 4 != 0 {
+        return Err(fail("glb json chunk length is not 4-aligned"));
+    }
+    if 20 + json_len > bytes.len() {
+        return Err(fail("glb json chunk overruns file"));
+    }
+    let mut json: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < json_len {
+        json.push(bytes[20 + i]);
+        i += 1;
+    }
+    // JSON chunk padding is spaces (glTF spec); strip it so the
+    // strict parser sees the document only.
+    while let Some(last) = json.last().copied() {
+        if last == b' ' {
+            json.pop();
+        } else {
+            break;
+        }
+    }
+    let mut offset = 20 + json_len;
+    let mut bin_len = 0usize;
+    if offset < bytes.len() {
+        let chunk_len = read_u32_le(bytes, offset)? as usize;
+        if read_u32_le(bytes, offset + 4)? != 0x004e4942 {
+            return Err(fail("glb second chunk must be BIN"));
+        }
+        if chunk_len % 4 != 0 {
+            return Err(fail("glb bin chunk length is not 4-aligned"));
+        }
+        if offset + 8 + chunk_len != bytes.len() {
+            return Err(fail("glb chunks do not tile file"));
+        }
+        bin_len = chunk_len;
+        offset = bytes.len();
+    }
+    if offset != bytes.len() {
+        return Err(fail("glb chunks do not tile file"));
+    }
+    Ok((json, bin_len, true))
+}
+
+fn count_of(doc: &Json, key: &str) -> Result<usize, AssetError> {
+    match doc.get(key) {
+        None => Ok(0),
+        Some(v) => match v.as_arr() {
+            Some(items) => Ok(items.len()),
+            None => Err(fail_named("gltf key is not an array", key)),
+        },
+    }
+}
+
+fn index_of(value: &Json, what: &str, count: usize) -> Result<usize, AssetError> {
+    let v = match value.as_num() {
+        Some(v) => v,
+        None => return Err(fail_named("gltf index is not a number", what)),
+    };
+    if v < 0.0 || v != v.floor() || v > 4294967295.0 {
+        return Err(fail_named("gltf index is not a valid index", what));
+    }
+    let index = v as usize;
+    if index >= count {
+        return Err(fail_named("gltf index out of range", what));
+    }
+    Ok(index)
+}
+
+fn opt_index(
+    obj: &Json,
+    key: &str,
+    count: usize,
+) -> Result<Option<usize>, AssetError> {
+    match obj.get(key) {
+        None => Ok(None),
+        Some(v) => Ok(Some(index_of(v, key, count)?)),
+    }
+}
+
+fn name_of(obj: &Json) -> Result<String, AssetError> {
+    match obj.get("name") {
+        None => Ok(String::new()),
+        Some(v) => match v.as_str() {
+            Some(s) => Ok(util::text(s)),
+            None => Err(fail("gltf name is not a string")),
+        },
+    }
+}
+
+fn num_array(obj: &Json, key: &str, len: usize) -> Result<Option<Vec<f64>>, AssetError> {
+    match obj.get(key) {
+        None => Ok(None),
+        Some(v) => {
+            let items = match v.as_arr() {
+                Some(items) => items,
+                None => return Err(fail_named("gltf transform is not an array", key)),
+            };
+            if items.len() != len {
+                return Err(fail_named("gltf transform has wrong length", key));
+            }
+            let mut out: Vec<f64> = Vec::new();
+            for item in items.iter() {
+                match item.as_num() {
+                    Some(n) if n.is_finite() => out.push(n),
+                    _ => return Err(fail_named("gltf transform not finite", key)),
+                }
+            }
+            Ok(Some(out))
+        }
+    }
+}
+
+/// Column-major 4x4 -> TRS (bevy Mat4::to_scale_rotation_translation).
+/// Mirrored matrices (negative determinant) are refused loudly:
+/// glTF forbids them in node matrices in practice, and guessing a
+/// sign flip would silently mirror the part.
+fn decompose_matrix(m: &[f64]) -> Result<((f64, f64, f64), (f64, f64, f64, f64), (f64, f64, f64)), AssetError> {
+    let translation = (m[12], m[13], m[14]);
+    if m[3] != 0.0 || m[7] != 0.0 || m[11] != 0.0 || m[15] != 1.0 {
+        return Err(fail("gltf node matrix is not affine"));
+    }
+    let sx = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt();
+    let sy = (m[4] * m[4] + m[5] * m[5] + m[6] * m[6]).sqrt();
+    let sz = (m[8] * m[8] + m[9] * m[9] + m[10] * m[10]).sqrt();
+    if sx == 0.0 || sy == 0.0 || sz == 0.0 {
+        return Err(fail("gltf node matrix has zero scale axis"));
+    }
+    // Rotation columns, normalized.
+    let (r00, r10, r20) = (m[0] / sx, m[1] / sx, m[2] / sx);
+    let (r01, r11, r21) = (m[4] / sy, m[5] / sy, m[6] / sy);
+    let (r02, r12, r22) = (m[8] / sz, m[9] / sz, m[10] / sz);
+    let det = r00 * (r11 * r22 - r12 * r21)
+        - r01 * (r10 * r22 - r12 * r20)
+        + r02 * (r10 * r21 - r11 * r20);
+    if det < 0.0 {
+        return Err(fail("gltf node matrix is mirrored (negative determinant)"));
+    }
+    // Orthonormality: shear cannot be represented as TRS.
+    let d01 = r00 * r01 + r10 * r11 + r20 * r21;
+    let d02 = r00 * r02 + r10 * r12 + r20 * r22;
+    let d12 = r01 * r02 + r11 * r12 + r21 * r22;
+    if d01.abs() > 1e-4 || d02.abs() > 1e-4 || d12.abs() > 1e-4 {
+        return Err(fail("gltf node matrix carries shear, not TRS"));
+    }
+    let trace = r00 + r11 + r22;
+    let (mut qx, mut qy, mut qz, mut qw);
+    if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0;
+        qw = 0.25 * s;
+        qx = (r21 - r12) / s;
+        qy = (r02 - r20) / s;
+        qz = (r10 - r01) / s;
+    } else if r00 > r11 && r00 > r22 {
+        let s = (1.0 + r00 - r11 - r22).sqrt() * 2.0;
+        qw = (r21 - r12) / s;
+        qx = 0.25 * s;
+        qy = (r01 + r10) / s;
+        qz = (r02 + r20) / s;
+    } else if r11 > r22 {
+        let s = (1.0 + r11 - r00 - r22).sqrt() * 2.0;
+        qw = (r02 - r20) / s;
+        qx = (r01 + r10) / s;
+        qy = 0.25 * s;
+        qz = (r12 + r21) / s;
+    } else {
+        let s = (1.0 + r22 - r00 - r11).sqrt() * 2.0;
+        qw = (r10 - r01) / s;
+        qx = (r02 + r20) / s;
+        qy = (r12 + r21) / s;
+        qz = 0.25 * s;
+    }
+    let len = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt();
+    if len == 0.0 || !len.is_finite() {
+        return Err(fail("gltf node matrix rotation is degenerate"));
+    }
+    qx /= len;
+    qy /= len;
+    qz /= len;
+    qw /= len;
+    Ok((translation, (qx, qy, qz, qw), (sx, sy, sz)))
+}
+
+fn string_array(doc: &Json, key: &str) -> Result<Vec<String>, AssetError> {
+    let mut out: Vec<String> = Vec::new();
+    match doc.get(key) {
+        None => Ok(out),
+        Some(v) => {
+            let items = match v.as_arr() {
+                Some(items) => items,
+                None => return Err(fail_named("gltf key is not an array", key)),
+            };
+            for item in items.iter() {
+                match item.as_str() {
+                    Some(s) => out.push(util::text(s)),
+                    None => return Err(fail_named("gltf entry is not a string", key)),
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// External URI rules: relative, no scheme, no data: (blocked),
+/// no percent-escapes to second-guess, never escapes via `..`
+/// (AssetPath refuses those segments again at dependency time).
+fn check_external_uri(uri: &str) -> Result<(), AssetError> {
+    if uri.is_empty() {
+        return Err(fail("gltf external uri is empty"));
+    }
+    if uri.starts_with("data:") {
+        let mut s = util::text("gltf data: uri is blocked in this loader: ");
+        s.push_str(uri.get(0..32).unwrap_or(uri));
+        return Err(AssetError::Blocked(s));
+    }
+    for b in uri.as_bytes().iter() {
+        if *b == b':' || *b == b'%' || *b == b'\\' || *b < 0x20 {
+            return Err(fail_named("gltf external uri is not a plain relative path", uri));
+        }
+    }
+    if uri.as_bytes()[0] == b'/' {
+        return Err(fail_named("gltf external uri is absolute", uri));
+    }
+    Ok(())
+}
+
+/// Parse + validate a GLB container or .gltf JSON document into
+/// the typed asset. This is GlbAsset::decode; the loader adds
+/// dependency + labeled declarations on top.
+pub fn parse_gltf(bytes: &[u8]) -> Result<GlbAsset, AssetError> {
+    if bytes.is_empty() {
+        return Err(fail("empty gltf asset"));
+    }
+    let (json_bytes, bin_len, is_glb) = split_container(bytes)?;
+    let json_len = json_bytes.len();
+    let doc = parse_json(json_bytes.as_slice())?;
+    match &doc {
+        Json::Obj(_) => {}
+        _ => return Err(fail("gltf document is not a json object")),
+    }
+    // asset.version must be exactly "2.0" (bevy_gltf gate).
+    let asset_obj = match doc.get("asset") {
+        Some(v) => v,
+        None => return Err(fail("gltf json missing asset object")),
+    };
+    match str_of(asset_obj, "version") {
+        Some("2.0") => {}
+        Some(other) => return Err(fail_named("unsupported gltf version", other)),
+        None => return Err(fail("gltf json missing asset.version")),
+    }
+    let extensions_used = string_array(&doc, "extensionsUsed")?;
+    let extensions_required = string_array(&doc, "extensionsRequired")?;
+    for name in extensions_required.iter() {
+        let mut ok = false;
+        for allowed in REQUIRED_OK.iter() {
+            if *allowed == name.as_str() {
+                ok = true;
+            }
+        }
+        // Required must also be declared used (glTF spec).
+        let mut declared = false;
+        for used in extensions_used.iter() {
+            if used == name {
+                declared = true;
+            }
+        }
+        if !declared {
+            return Err(fail_named("extensionsRequired not in extensionsUsed", name.as_str()));
+        }
+        if !ok {
+            return Err(fail_named("unsupported required gltf extension", name.as_str()));
+        }
+    }
+
+    let scene_count = count_of(&doc, "scenes")?;
+    let node_count = count_of(&doc, "nodes")?;
+    let mesh_count = count_of(&doc, "meshes")?;
+    let material_count = count_of(&doc, "materials")?;
+    let skin_count = count_of(&doc, "skins")?;
+    let camera_count = count_of(&doc, "cameras")?;
+    let buffer_count = count_of(&doc, "buffers")?;
+
+    let default_scene = opt_index(&doc, "scene", scene_count)?;
+
+    // Nodes first: scenes reference them as roots.
+    let mut nodes: Vec<GlbNode> = Vec::new();
+    if let Some(items) = arr_of(&doc, "nodes") {
+        for item in items.iter() {
+            match item {
+                Json::Obj(_) => {}
+                _ => return Err(fail("gltf node is not an object")),
+            }
+            let mut children: Vec<usize> = Vec::new();
+            if let Some(child_items) = item.get("children") {
+                let arr = match child_items.as_arr() {
+                    Some(arr) => arr,
+                    None => return Err(fail("gltf node children is not an array")),
+                };
+                for child in arr.iter() {
+                    children.push(index_of(child, "children", node_count)?);
+                }
+            }
+            let (translation, rotation, scale) =
+                match num_array(item, "matrix", 16)? {
+                    Some(m) => {
+                        if item.get("translation").is_some()
+                            || item.get("rotation").is_some()
+                            || item.get("scale").is_some()
+                        {
+                            return Err(fail("gltf node has both matrix and TRS"));
+                        }
+                        decompose_matrix(m.as_slice())?
+                    }
+                    None => {
+                        let t = num_array(item, "translation", 3)?;
+                        let r = num_array(item, "rotation", 4)?;
+                        let s = num_array(item, "scale", 3)?;
+                        let translation = match t {
+                            Some(v) => (v[0], v[1], v[2]),
+                            None => (0.0, 0.0, 0.0),
+                        };
+                        let rotation = match r {
+                            Some(v) => {
+                                let len = (v[0] * v[0] + v[1] * v[1]
+                                    + v[2] * v[2] + v[3] * v[3])
+                                    .sqrt();
+                                if len == 0.0 || (len - 1.0).abs() > 0.01 {
+                                    return Err(fail(
+                                        "gltf node rotation is not a unit quaternion",
+                                    ));
+                                }
+                                (v[0] / len, v[1] / len, v[2] / len, v[3] / len)
+                            }
+                            None => (0.0, 0.0, 0.0, 1.0),
+                        };
+                        let scale = match s {
+                            Some(v) => (v[0], v[1], v[2]),
+                            None => (1.0, 1.0, 1.0),
+                        };
+                        (translation, rotation, scale)
+                    }
+                };
+            nodes.push(GlbNode {
+                name: name_of(item)?,
+                children,
+                mesh: opt_index(item, "mesh", mesh_count)?,
+                skin: opt_index(item, "skin", skin_count)?,
+                camera: opt_index(item, "camera", camera_count)?,
+                translation,
+                rotation,
+                scale,
+            });
+        }
+    }
+    // Single-parent + acyclic hierarchy (glTF node graph is a forest).
+    let mut parent_of: Vec<Option<usize>> = Vec::new();
+    let mut i = 0;
+    while i < nodes.len() {
+        parent_of.push(None);
+        i += 1;
+    }
+    let mut p = 0;
+    while p < nodes.len() {
+        let mut c = 0;
+        while c < nodes[p].children.len() {
+            let child = nodes[p].children[c];
+            if child == p {
+                return Err(fail("gltf node is its own child"));
+            }
+            if parent_of[child].is_some() {
+                return Err(fail("gltf node has two parents"));
+            }
+            parent_of[child] = Some(p);
+            c += 1;
+        }
+        p += 1;
+    }
+    let mut n = 0;
+    while n < nodes.len() {
+        let mut cursor = n;
+        let mut steps = 0;
+        while let Some(parent) = parent_of[cursor] {
+            steps += 1;
+            if steps > nodes.len() {
+                return Err(fail("gltf node hierarchy has a cycle"));
+            }
+            cursor = parent;
+        }
+        n += 1;
+    }
+
+    let mut scenes: Vec<GlbSceneInfo> = Vec::new();
+    if let Some(items) = arr_of(&doc, "scenes") {
+        for item in items.iter() {
+            match item {
+                Json::Obj(_) => {}
+                _ => return Err(fail("gltf scene is not an object")),
+            }
+            let mut roots: Vec<usize> = Vec::new();
+            if let Some(root_items) = item.get("nodes") {
+                let arr = match root_items.as_arr() {
+                    Some(arr) => arr,
+                    None => return Err(fail("gltf scene nodes is not an array")),
+                };
+                for root in arr.iter() {
+                    let index = index_of(root, "scene nodes", node_count)?;
+                    if parent_of[index].is_some() {
+                        return Err(fail("gltf scene root is also a child node"));
+                    }
+                    let mut dup = false;
+                    for existing in roots.iter() {
+                        if *existing == index {
+                            dup = true;
+                        }
+                    }
+                    if dup {
+                        return Err(fail("gltf scene lists a root twice"));
+                    }
+                    roots.push(index);
+                }
+            }
+            scenes.push(GlbSceneInfo { name: name_of(item)?, roots });
+        }
+    }
+
+    let mut meshes: Vec<GlbMeshInfo> = Vec::new();
+    if let Some(items) = arr_of(&doc, "meshes") {
+        for item in items.iter() {
+            match item {
+                Json::Obj(_) => {}
+                _ => return Err(fail("gltf mesh is not an object")),
+            }
+            let primitives = match arr_of(item, "primitives") {
+                Some(prims) => prims,
+                None => return Err(fail("gltf mesh has no primitives array")),
+            };
+            if primitives.is_empty() {
+                return Err(fail("gltf mesh has zero primitives"));
+            }
+            let mut materials: Vec<Option<usize>> = Vec::new();
+            for prim in primitives.iter() {
+                match prim {
+                    Json::Obj(_) => {}
+                    _ => return Err(fail("gltf primitive is not an object")),
+                }
+                if prim.get("attributes").is_none() {
+                    return Err(fail("gltf primitive has no attributes"));
+                }
+                materials.push(opt_index(prim, "material", material_count)?);
+            }
+            meshes.push(GlbMeshInfo {
+                name: name_of(item)?,
+                primitive_count: materials.len(),
+                primitive_materials: materials,
+            });
+        }
+    }
+
+    // Buffers / images: external URIs become dependencies; the GLB
+    // BIN chunk is buffer 0 and must cover its declared length.
+    let mut external_uris: Vec<String> = Vec::new();
+    if let Some(items) = arr_of(&doc, "buffers") {
+        let mut bi = 0;
+        for item in items.iter() {
+            match item {
+                Json::Obj(_) => {}
+                _ => return Err(fail("gltf buffer is not an object")),
+            }
+            let byte_length = match num_of(item, "byteLength") {
+                Some(v) if v >= 0.0 && v == v.floor() => v as usize,
+                _ => return Err(fail("gltf buffer byteLength missing or invalid")),
+            };
+            match item.get("uri") {
+                Some(uri_value) => {
+                    let uri = match uri_value.as_str() {
+                        Some(u) => u,
+                        None => return Err(fail("gltf buffer uri is not a string")),
+                    };
+                    check_external_uri(uri)?;
+                    external_uris.push(util::text(uri));
+                }
+                None => {
+                    if bi != 0 || !is_glb {
+                        return Err(fail(
+                            "gltf buffer without uri is only buffer 0 of a GLB",
+                        ));
+                    }
+                    if byte_length > bin_len {
+                        return Err(fail("glb BIN chunk shorter than buffer 0 byteLength"));
+                    }
+                }
+            }
+            bi += 1;
+        }
+    }
+    if is_glb && bin_len > 0 && buffer_count == 0 {
+        return Err(fail("glb has a BIN chunk but no buffers"));
+    }
+    if let Some(items) = arr_of(&doc, "images") {
+        for item in items.iter() {
+            match item {
+                Json::Obj(_) => {}
+                _ => return Err(fail("gltf image is not an object")),
+            }
+            match item.get("uri") {
+                Some(uri_value) => {
+                    let uri = match uri_value.as_str() {
+                        Some(u) => u,
+                        None => return Err(fail("gltf image uri is not a string")),
+                    };
+                    check_external_uri(uri)?;
+                    external_uris.push(util::text(uri));
+                }
+                None => {
+                    if item.get("bufferView").is_none() {
+                        return Err(fail("gltf image has neither uri nor bufferView"));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut owned: Vec<u8> = Vec::new();
+    for b in bytes.iter() {
+        owned.push(*b);
+    }
+    Ok(GlbAsset {
+        bytes: owned,
+        is_glb_container: is_glb,
+        json_len,
+        bin_len,
+        default_scene,
+        scenes,
+        nodes,
+        meshes,
+        material_count,
+        texture_count: count_of(&doc, "textures")?,
+        image_count: count_of(&doc, "images")?,
+        sampler_count: count_of(&doc, "samplers")?,
+        animation_count: count_of(&doc, "animations")?,
+        skin_count,
+        camera_count,
+        accessor_count: count_of(&doc, "accessors")?,
+        buffer_view_count: count_of(&doc, "bufferViews")?,
+        buffer_count,
+        extensions_used,
+        extensions_required,
+        external_uris,
+    })
+}
+

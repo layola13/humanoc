@@ -1,0 +1,574 @@
+// CPU particle simulation (execution deepening, line 8).
+//
+// Source semantics: playcanvas/engine (MIT)
+// src/scene/particle-system/{particle-emitter,cpu-updater}.js.
+// This is a real CPU updater consuming the typed
+// PcParticleSystemData row: spawn placement (box contour /
+// sphere shell with inner ratios), staggered emission
+// (life starts at -rate*i, rate lerped by the particle's
+// random factor), graph evaluation through the upstream
+// precision-32 quantize + sample lerp, velocity /
+// localVelocity / radialSpeed mixing by per-particle random
+// factors exactly as cpu-updater.js (including the
+// frac(rnd*100/1000/10000) mixes for radial/alpha/scale),
+// initialVelocity, rotation integration, wrap bounds
+// (glMod), loop / single-shot respawn bookkeeping, prewarm
+// stepping and the three sort keys with a stable sorted
+// index list. Graph defaults when a graph is None are the
+// emitter defaults (color/scale/alpha 1, velocities and
+// speeds 0); a graph2 of None means "same as graph"
+// upstream, so the mix is a no-op. Curve keys evaluate with
+// the upstream default CURVE_SMOOTHSTEP interpolation;
+// PcCurveData carries no curve type, so non-default curve
+// types are a registered residual, not silently linear.
+//
+// Determinism deviation: upstream uses Math.random; here a
+// seeded xorshift64* drives spawn so runs are reproducible
+// (same distribution inputs, different stream). Loud
+// validation: dt must be finite and >= 0, data row is
+// validated on construction.
+//
+// BLOCKED, registered not faked: GPU updater, vertex-buffer
+// / quad / mesh particle geometry, material/shader/batching,
+// anim-tile UV selection, depth softening, align-to-motion
+// angle derivation and node world-transform (rotation/scale)
+// application to spawn positions and localVelocity -- the
+// emitter basis here is identity plus a caller-supplied
+// emitter position; the scene-graph line owns transforms.
+// Nothing here renders; bob traced remains sole acceptance.
+
+use crate::error::{PcError, PcResult};
+use crate::particle_data::{PcCurveData, PcParticleSystemData};
+
+const DEG_TO_RAD: f32 = 0.017453292519943295;
+/// Upstream emitter graph quantize precision.
+pub const PC_PARTICLE_GRAPH_PRECISION: usize = 32;
+
+#[derive(Drop, Clone)]
+pub struct PcParticle {
+    pub position: [f32; 3],
+    /// Rotation angle, radians (startAngle integrated by
+    /// rotationSpeed graph, degrees converted upstream).
+    pub angle: f32,
+    /// Seconds since spawn; negative while emission is
+    /// still staggered towards this particle.
+    pub life: f32,
+    /// Per-particle random factors in [0, 1), fixed at spawn.
+    pub random: [f32; 3],
+    /// Loop/single-shot visibility flag (upstream sign slot).
+    pub visible: bool,
+    /// Alive this update: visible and 0 < life < lifetime.
+    pub enabled: bool,
+    pub scale: f32,
+    pub alpha: f32,
+    pub color: [f32; 3],
+    /// Last integrated velocity (align/stretch input).
+    pub move_dir: [f32; 3],
+    /// PARTICLESORT_* key from the last update.
+    pub sort_key: f32,
+}
+
+fn saturate(x: f32) -> f32 {
+    if x < 0.0 {
+        0.0
+    } else if x > 1.0 {
+        1.0
+    } else {
+        x
+    }
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+fn gl_mod(x: f32, y: f32) -> f32 {
+    x - y * (x / y).floor()
+}
+
+/// One channel of a graph at normalised life, upstream
+/// Curve.value with the default smoothstep interpolation,
+/// clamped to the end keys outside the key range.
+fn eval_channel(graph: &PcCurveData, channel: usize, t: f32) -> f32 {
+    let keys = &graph.channels[channel.min(graph.channels.len() - 1)];
+    let n = keys.len();
+    if t <= keys[0].0 {
+        return keys[0].1;
+    }
+    if t >= keys[n - 1].0 {
+        return keys[n - 1].1;
+    }
+    let mut i = 0usize;
+    while i + 1 < n && t >= keys[i + 1].0 {
+        i += 1;
+    }
+    let span = keys[i + 1].0 - keys[i].0;
+    if span <= 0.0 {
+        return keys[i + 1].1;
+    }
+    let u = (t - keys[i].0) / span;
+    lerp(keys[i].1, keys[i + 1].1, u * u * (3.0 - 2.0 * u))
+}
+
+/// Graph value through the upstream precision-32 quantize:
+/// samples at i/31, linearly interpolated by nlife, exactly
+/// the cpu-updater q* table read. None graph = default.
+fn eval_graph(
+    graph: &Option<PcCurveData>,
+    channel: usize,
+    nlife: f32,
+    default: f32,
+) -> f32 {
+    match graph {
+        None => default,
+        Some(g) => {
+            let p1 = (PC_PARTICLE_GRAPH_PRECISION - 1) as f32;
+            let c = saturate(nlife) * p1;
+            let cf = c.floor();
+            let cc = c.ceil();
+            let frac = c - cf;
+            let a = eval_channel(g, channel, cf / p1);
+            let b = eval_channel(g, channel, cc / p1);
+            lerp(a, b, frac)
+        }
+    }
+}
+
+/// graph/graph2 pair mixed by a random factor; graph2 None
+/// aliases graph upstream, so the mix collapses.
+fn eval_mixed(
+    graph: &Option<PcCurveData>,
+    graph2: &Option<PcCurveData>,
+    channel: usize,
+    nlife: f32,
+    default: f32,
+    mix: f32,
+) -> f32 {
+    let a = eval_graph(graph, channel, nlife, default);
+    if graph2.is_none() {
+        return a;
+    }
+    let b = eval_graph(graph2, channel, nlife, default);
+    lerp(a, b, mix)
+}
+
+#[derive(Drop)]
+pub struct PcParticleSim {
+    pub data: PcParticleSystemData,
+    pub particles: Vec<PcParticle>,
+    pub emitter_position: [f32; 3],
+    pub sim_time: f32,
+    rng_state: u64,
+}
+
+impl PcParticleSim {
+    pub fn new(
+        data: PcParticleSystemData,
+        seed: u64,
+    ) -> PcResult<PcParticleSim> {
+        data.validate()?;
+        let mut sim = PcParticleSim {
+            data,
+            particles: Vec::new(),
+            emitter_position: [0.0, 0.0, 0.0],
+            sim_time: 0.0,
+            rng_state: if seed == 0 { 0x9E3779B97F4A7C15 } else { seed },
+        };
+        sim.reset();
+        if sim.data.pre_warm {
+            sim.prewarm()?;
+        }
+        Ok(sim)
+    }
+
+    fn next_random(&mut self) -> f32 {
+        // xorshift64*: deterministic stand-in for Math.random.
+        let mut x = self.rng_state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng_state = x;
+        let bits = x.wrapping_mul(0x2545F4914F6CDD1D);
+        ((bits >> 40) as f32) / 16777216.0
+    }
+
+    fn rate2(&self) -> f32 {
+        self.data.rate2.unwrap_or(self.data.rate)
+    }
+
+    fn start_angle2(&self) -> f32 {
+        self.data.start_angle2.unwrap_or(self.data.start_angle)
+    }
+
+    /// calcSpawnPosition: place particle i, refresh its
+    /// random factors and angle, stagger its life.
+    fn spawn(&mut self, i: usize) {
+        let rx = self.next_random();
+        let ry = self.next_random();
+        let rz = self.next_random();
+        let rw = self.next_random();
+        let d = &self.data;
+        let mut pos = [rx - 0.5, ry - 0.5, rz - 0.5];
+        if d.emitter_shape == 0 {
+            // Box: contour-surface mapping with inner ratio.
+            let max = pos[0].abs().max(pos[1].abs()).max(pos[2].abs());
+            let mut a = 0usize;
+            while a < 3 {
+                let ratio = if d.emitter_extents[a] == 0.0 {
+                    0.0
+                } else {
+                    d.emitter_extents_inner[a] / d.emitter_extents[a]
+                };
+                let edge = max + (0.5 - max) * ratio;
+                pos[a] = if max == pos[a].abs() {
+                    edge * if pos[a] < 0.0 { -1.0 } else { 1.0 }
+                } else {
+                    edge * 2.0 * pos[a]
+                };
+                // spawnMatrix scale: extents are full size,
+                // contour coordinates are in [-0.5, 0.5].
+                pos[a] *= d.emitter_extents[a];
+                a += 1;
+            }
+        } else {
+            // Sphere shell between inner and outer radius.
+            let len = (pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2])
+                .sqrt();
+            let inner_ratio = if d.emitter_radius == 0.0 {
+                0.0
+            } else {
+                d.emitter_radius_inner / d.emitter_radius
+            };
+            let r = rw * (1.0 - inner_ratio) + inner_ratio;
+            if len > 0.0 {
+                let s = r * d.emitter_radius / len;
+                pos = [pos[0] * s, pos[1] * s, pos[2] * s];
+            } else {
+                pos = [0.0, 0.0, 0.0];
+            }
+        }
+        if !d.local_space {
+            pos[0] += self.emitter_position[0];
+            pos[1] += self.emitter_position[1];
+            pos[2] += self.emitter_position[2];
+        }
+        let particle_rate = lerp(d.rate, self.rate2(), rx);
+        let angle = lerp(
+            d.start_angle * DEG_TO_RAD,
+            self.start_angle2() * DEG_TO_RAD,
+            rx,
+        );
+        let p = &mut self.particles[i];
+        p.position = pos;
+        p.angle = angle;
+        p.random = [rx, ry, rz];
+        p.life = -particle_rate * (i as f32);
+        p.visible = true;
+        p.enabled = false;
+        p.scale = 0.0;
+        p.alpha = 0.0;
+        p.move_dir = [0.0, 0.0, 0.0];
+    }
+
+    /// Reallocate and respawn every particle (upstream
+    /// reset/addTime(0) slice without material work).
+    pub fn reset(&mut self) {
+        self.sim_time = 0.0;
+        self.particles.clear();
+        let mut i = 0usize;
+        while i < self.data.num_particles as usize {
+            self.particles.push(PcParticle {
+                position: [0.0, 0.0, 0.0],
+                angle: 0.0,
+                life: 0.0,
+                random: [0.0, 0.0, 0.0],
+                visible: true,
+                enabled: false,
+                scale: 0.0,
+                alpha: 0.0,
+                color: [1.0, 1.0, 1.0],
+                move_dir: [0.0, 0.0, 0.0],
+                sort_key: 0.0,
+            });
+            i += 1;
+        }
+        let mut j = 0usize;
+        while j < self.particles.len() {
+            self.spawn(j);
+            j += 1;
+        }
+    }
+
+    /// Upstream prewarm(lifetime): precision-bounded steps.
+    pub fn prewarm(&mut self) -> PcResult<()> {
+        let time = self.data.lifetime;
+        let iterations = PC_PARTICLE_GRAPH_PRECISION;
+        let step = time / (iterations as f32);
+        let mut i = 0usize;
+        while i < iterations {
+            self.update(step, [0.0, 0.0, 0.0])?;
+            i += 1;
+        }
+        Ok(())
+    }
+
+    pub fn alive_count(&self) -> usize {
+        let mut n = 0usize;
+        let mut i = 0usize;
+        while i < self.particles.len() {
+            if self.particles[i].enabled {
+                n += 1;
+            }
+            i += 1;
+        }
+        n
+    }
+
+    /// Indices ordered by the sort key ascending (upstream
+    /// vbToSort order); sort mode 0 keeps identity order.
+    pub fn sorted_indices(&self) -> Vec<usize> {
+        let mut idx: Vec<usize> = Vec::new();
+        let mut i = 0usize;
+        while i < self.particles.len() {
+            idx.push(i);
+            i += 1;
+        }
+        if self.data.sort == 0 {
+            return idx;
+        }
+        // Insertion sort: stable, allocation-free beyond idx.
+        let mut a = 1usize;
+        while a < idx.len() {
+            let mut b = a;
+            while b > 0
+                && self.particles[idx[b - 1]].sort_key
+                    > self.particles[idx[b]].sort_key
+            {
+                let tmp = idx[b - 1];
+                idx[b - 1] = idx[b];
+                idx[b] = tmp;
+                b -= 1;
+            }
+            a += 1;
+        }
+        idx
+    }
+
+    /// One CPU updater step. camera_position feeds the
+    /// PARTICLESORT_DISTANCE key only. Returns alive count.
+    pub fn update(
+        &mut self,
+        dt: f32,
+        camera_position: [f32; 3],
+    ) -> PcResult<usize> {
+        if !dt.is_finite() || dt < 0.0 {
+            return Err(PcError::InvalidDelta);
+        }
+        self.sim_time += dt;
+        let lifetime = self.data.lifetime;
+        let mut i = 0usize;
+        while i < self.particles.len() {
+            self.update_particle(i, dt, lifetime, camera_position);
+            i += 1;
+        }
+        Ok(self.alive_count())
+    }
+
+    fn update_particle(
+        &mut self,
+        i: usize,
+        dt: f32,
+        lifetime: f32,
+        camera_position: [f32; 3],
+    ) {
+        let prev_life = self.particles[i].life;
+        let mut life = prev_life + dt;
+        let respawn = prev_life <= 0.0 || life >= lifetime;
+        if respawn && self.particles[i].visible {
+            // Upstream respawns in place; the staggered life
+            // is then corrected by the death bookkeeping
+            // below when the particle actually died.
+            let keep_life = life;
+            self.spawn(i);
+            if life < lifetime {
+                life = keep_life;
+            }
+        }
+        let d = &self.data;
+        let rnd = self.particles[i].random;
+        let nlife = saturate(life / lifetime);
+        let mut enabled = life > 0.0 && life < lifetime;
+        if enabled {
+            let rot_speed = eval_mixed(
+                &d.rotation_speed_graph,
+                &d.rotation_speed_graph2,
+                0,
+                nlife,
+                0.0,
+                rnd[1],
+            ) * DEG_TO_RAD;
+            let scale = eval_mixed(
+                &d.scale_graph,
+                &d.scale_graph2,
+                0,
+                nlife,
+                1.0,
+                (rnd[0] * 10000.0).fract(),
+            );
+            let alpha = eval_mixed(
+                &d.alpha_graph,
+                &d.alpha_graph2,
+                0,
+                nlife,
+                1.0,
+                (rnd[0] * 1000.0).fract(),
+            );
+            let radial_speed = eval_mixed(
+                &d.radial_speed_graph,
+                &d.radial_speed_graph2,
+                0,
+                nlife,
+                0.0,
+                (rnd[0] * 100.0).fract(),
+            );
+            let mut vel = [0.0f32; 3];
+            let mut a = 0usize;
+            while a < 3 {
+                let local = eval_mixed(
+                    &d.local_velocity_graph,
+                    &d.local_velocity_graph2,
+                    a,
+                    nlife,
+                    0.0,
+                    rnd[a],
+                );
+                let world = eval_mixed(
+                    &d.velocity_graph,
+                    &d.velocity_graph2,
+                    a,
+                    nlife,
+                    0.0,
+                    rnd[a],
+                );
+                vel[a] = local + world;
+                a += 1;
+            }
+            if d.initial_velocity > 0.0 {
+                if d.emitter_shape == 1 {
+                    let mut dir = [
+                        rnd[0] * 2.0 - 1.0,
+                        rnd[1] * 2.0 - 1.0,
+                        rnd[2] * 2.0 - 1.0,
+                    ];
+                    let len = (dir[0] * dir[0]
+                        + dir[1] * dir[1]
+                        + dir[2] * dir[2])
+                        .sqrt();
+                    if len > 0.0 {
+                        dir = [
+                            dir[0] / len * d.initial_velocity,
+                            dir[1] / len * d.initial_velocity,
+                            dir[2] / len * d.initial_velocity,
+                        ];
+                        vel[0] += dir[0];
+                        vel[1] += dir[1];
+                        vel[2] += dir[2];
+                    }
+                } else {
+                    // Vec3.FORWARD is -Z upstream.
+                    vel[2] -= d.initial_velocity;
+                }
+            }
+            // Radial velocity away from the emitter origin.
+            let origin = if d.local_space {
+                [0.0, 0.0, 0.0]
+            } else {
+                self.emitter_position
+            };
+            let rel = [
+                self.particles[i].position[0] - origin[0],
+                self.particles[i].position[1] - origin[1],
+                self.particles[i].position[2] - origin[2],
+            ];
+            let rel_len =
+                (rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2])
+                    .sqrt();
+            if rel_len > 0.0 && radial_speed != 0.0 {
+                let s = radial_speed / rel_len;
+                vel[0] += rel[0] * s;
+                vel[1] += rel[1] * s;
+                vel[2] += rel[2] * s;
+            }
+            let mut color = [1.0f32; 3];
+            let mut c = 0usize;
+            while c < 3 {
+                color[c] = saturate(eval_mixed(
+                    &d.color_graph,
+                    &d.color_graph2,
+                    c,
+                    nlife,
+                    1.0,
+                    rnd[c],
+                ));
+                c += 1;
+            }
+            let p = &mut self.particles[i];
+            p.position[0] += vel[0] * dt;
+            p.position[1] += vel[1] * dt;
+            p.position[2] += vel[2] * dt;
+            p.angle += rot_speed * dt;
+            p.scale = scale;
+            p.alpha = alpha;
+            p.color = color;
+            p.move_dir = vel;
+            if d.wrap {
+                let mut w = 0usize;
+                while w < 3 {
+                    if d.wrap_bounds[w] > 0.0 {
+                        let base = if d.local_space {
+                            0.0
+                        } else {
+                            self.emitter_position[w]
+                        };
+                        let local = p.position[w] - base;
+                        p.position[w] = base
+                            + gl_mod(local, d.wrap_bounds[w])
+                            - d.wrap_bounds[w] * 0.5;
+                    }
+                    w += 1;
+                }
+            }
+            match d.sort {
+                1 => {
+                    let dx = p.position[0] - camera_position[0];
+                    let dy = p.position[1] - camera_position[1];
+                    let dz = p.position[2] - camera_position[2];
+                    p.sort_key = -(dx * dx + dy * dy + dz * dz);
+                }
+                2 => p.sort_key = life,
+                3 => p.sort_key = -life,
+                _ => p.sort_key = 0.0,
+            }
+        }
+        // Death / stagger bookkeeping (cpu-updater tail).
+        if life >= lifetime {
+            let particle_rate = lerp(d.rate, self.rate2(), rnd[0]);
+            let cycle = lifetime.max(
+                (d.num_particles as f32) * particle_rate,
+            );
+            life -= cycle;
+            self.particles[i].visible = d.loops;
+            if !d.loops {
+                enabled = false;
+            }
+        }
+        if life < 0.0 && d.loops {
+            self.particles[i].visible = true;
+        }
+        if !self.particles[i].visible {
+            enabled = false;
+        }
+        self.particles[i].life = life;
+        self.particles[i].enabled = enabled;
+    }
+}

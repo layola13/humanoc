@@ -1,0 +1,944 @@
+// hb_gpu::spirv_lit_draw_device — Vulkan execution
+// face for the linked lit pairs (line1, 2027-01-01;
+// pure face + scene + criteria in spirv_lit_draw.rt,
+// link plan in spirv_lit_link.rt). Per pair: descriptor
+// set layouts built from the linked descriptors
+// (uniform buffers filled by member name, sampler
+// images cleared to known colours), vertex input from
+// the reflected attributes, graphics pipeline from the
+// linked words, one fullscreen-triangle draw, readback
+// verified by spirv_lit_draw::verify_lit_pixels.
+// Every handle destroyed on every path; no ICD / no
+// device is Blocked (probe exit 3), never a fake frame
+// and never a bob fallback. SwiftShader is a CPU
+// Vulkan implementation. bob traced remains the sole
+// acceptance truth; nothing here enters preview,
+// gallery, similarity ledger, or verify.
+
+use crate::fog_depth::{create_nearest_sampler, DescriptorImageInfo};
+use crate::fog_local_pipeline::create_compare_sampler;
+use crate::fog_device::{
+    bring_up_fog_device, teardown_fog_device, FogDevice,
+};
+use crate::geometry::DescriptorBufferInfo;
+use crate::pipeline::err_at;
+use crate::probe::{ProbeOutcome, CLEAR_RGBA};
+use crate::resources::{allocate, create_shader_module};
+use crate::scene_setup::{
+    VertexInputAttributeDescription,
+    VertexInputBindingDescription,
+};
+use crate::spirv_lit_draw::{
+    pack_lit_vertices, pack_uniform_block,
+    sampler_clear_color, verify_lit_pixels, LitDrawOutcome,
+    LitDrawReport, LitPairDraw,
+};
+use crate::spirv_lit_draw_resources::{
+    create_filled_buffer, create_lit_descriptors,
+    create_sampler_image, LitHandles, SamplerImageShape,
+};
+use crate::spirv_lit_link::{LinkedKind, LitLinkPlan};
+use crate::sys::*;
+
+const VK_VERTEX_INPUT_RATE_VERTEX: u32 = 0;
+
+fn outcome_of(outcome: ProbeOutcome) -> LitDrawOutcome {
+    match outcome {
+        ProbeOutcome::Blocked(r) => LitDrawOutcome::Blocked(r),
+        ProbeOutcome::Err(r) => LitDrawOutcome::Err(r),
+        ProbeOutcome::Ok(_) => LitDrawOutcome::Err(String::from(
+            "lit draw: unexpected frame outcome from device \
+             bring-up",
+        )),
+    }
+}
+
+pub fn draw_plans(
+    plans: &[LitLinkPlan],
+    width: u32,
+    height: u32,
+) -> LitDrawOutcome {
+    let dev = unsafe {
+        match bring_up_fog_device(b"humanoc-lit-draw\0") {
+            Ok(d) => d,
+            Err(outcome) => return outcome_of(outcome),
+        }
+    };
+    let mut report = LitDrawReport {
+        device_name: dev.name.clone(),
+        device_type: dev.device_type,
+        api_version: dev.api_version,
+        width,
+        height,
+        pairs: Vec::new(),
+    };
+    let mut failure: Option<ProbeOutcome> = None;
+    let mut i = 0usize;
+    while i < plans.len() && failure.is_none() {
+        match unsafe { draw_plan(&dev, &plans[i], width, height) } {
+            Ok(pair) => report.pairs.push(pair),
+            Err(outcome) => failure = Some(outcome),
+        }
+        i += 1;
+    }
+    unsafe {
+        teardown_fog_device(&dev);
+    }
+    match failure {
+        Some(outcome) => outcome_of(outcome),
+        None => LitDrawOutcome::Ok(report),
+    }
+}
+
+// Host-visible buffer with bytes written through the
+// mapping; registered in handles before any failure
+// path can leak it.
+unsafe fn draw_plan(
+    dev: &FogDevice,
+    plan: &LitLinkPlan,
+    width: u32,
+    height: u32,
+) -> Result<LitPairDraw, ProbeOutcome> {
+    let mut h = LitHandles::new();
+    let pixels = draw_plan_inner(dev, plan, width, height, &mut h);
+    h.destroy(dev.device);
+    let pixels = pixels?;
+    match verify_lit_pixels(plan, &pixels[..], width, height) {
+        Ok(pair) => Ok(pair),
+        Err(e) => Err(ProbeOutcome::Err(e)),
+    }
+}
+
+unsafe fn draw_plan_inner(
+    dev: &FogDevice,
+    plan: &LitLinkPlan,
+    width: u32,
+    height: u32,
+    h: &mut LitHandles,
+) -> Result<Vec<u8>, ProbeOutcome> {
+    let device = dev.device;
+    // Pure packing first: unregistered member/attribute
+    // fails before any device object exists.
+    let (vertex_bytes, stride, slots) = match pack_lit_vertices(plan) {
+        Ok(v) => v,
+        Err(e) => return Err(ProbeOutcome::Err(e)),
+    };
+    let mut uniform_bytes: Vec<Vec<u8>> = Vec::new();
+    let mut d = 0usize;
+    while d < plan.descriptors.len() {
+        let desc = &plan.descriptors[d];
+        if desc.kind == LinkedKind::UniformBuffer {
+            match pack_uniform_block(
+                plan.name,
+                desc.name.as_str(),
+                desc.block_size,
+                &desc.members[..],
+            ) {
+                Ok(bytes) => uniform_bytes.push(bytes),
+                Err(e) => return Err(ProbeOutcome::Err(e)),
+            }
+        } else {
+            uniform_bytes.push(Vec::new());
+        }
+        d += 1;
+    }
+
+    // Colour attachment + readback.
+    let image_info = ImageCreateInfo {
+        s_type: ST_IMAGE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        image_type: VK_IMAGE_TYPE_2D,
+        format: VK_FORMAT_R8G8B8A8_UNORM,
+        extent: Extent3D { width, height, depth: 1 },
+        mip_levels: 1,
+        array_layers: 1,
+        samples: VK_SAMPLE_COUNT_1,
+        tiling: VK_IMAGE_TILING_OPTIMAL,
+        usage: VK_IMAGE_USAGE_COLOR_ATTACHMENT
+            | VK_IMAGE_USAGE_TRANSFER_SRC,
+        sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+        queue_family_index_count: 0,
+        p_queue_family_indices: std::ptr::null(),
+        initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    let r = vkCreateImage(
+        device,
+        &image_info,
+        std::ptr::null(),
+        &mut h.image,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateImage(lit draw)", r));
+    }
+    let mut req = MemoryRequirements {
+        size: 0,
+        alignment: 0,
+        memory_type_bits: 0,
+    };
+    vkGetImageMemoryRequirements(device, h.image, &mut req);
+    h.image_memory = allocate(
+        device,
+        &dev.type_flags[..],
+        &req,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL,
+        0,
+        "lit draw image",
+    )?;
+    let r = vkBindImageMemory(device, h.image, h.image_memory, 0);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkBindImageMemory(lit draw)", r));
+    }
+    let view_info = ImageViewCreateInfo {
+        s_type: ST_IMAGE_VIEW_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        image: h.image,
+        view_type: VK_IMAGE_VIEW_TYPE_2D,
+        format: VK_FORMAT_R8G8B8A8_UNORM,
+        components: ComponentMapping {
+            r: VK_COMPONENT_SWIZZLE_IDENTITY,
+            g: VK_COMPONENT_SWIZZLE_IDENTITY,
+            b: VK_COMPONENT_SWIZZLE_IDENTITY,
+            a: VK_COMPONENT_SWIZZLE_IDENTITY,
+        },
+        subresource_range: ImageSubresourceRange {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+    };
+    let r = vkCreateImageView(
+        device,
+        &view_info,
+        std::ptr::null(),
+        &mut h.view,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateImageView(lit draw)", r));
+    }
+    let readback_bytes: Vec<u8> =
+        vec![0u8; (width as usize) * (height as usize) * 4];
+    // Readback buffer lives outside h.buffers (own
+    // fields) so the copy target is unambiguous.
+    let buffer_info = BufferCreateInfo {
+        s_type: ST_BUFFER_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        size: readback_bytes.len() as u64,
+        usage: VK_BUFFER_USAGE_TRANSFER_DST,
+        sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+        queue_family_index_count: 0,
+        p_queue_family_indices: std::ptr::null(),
+    };
+    let r = vkCreateBuffer(
+        device,
+        &buffer_info,
+        std::ptr::null(),
+        &mut h.readback,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateBuffer(lit readback)", r));
+    }
+    vkGetBufferMemoryRequirements(device, h.readback, &mut req);
+    h.readback_memory = allocate(
+        device,
+        &dev.type_flags[..],
+        &req,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE
+            | VK_MEMORY_PROPERTY_HOST_COHERENT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE,
+        "lit draw readback",
+    )?;
+    let r = vkBindBufferMemory(
+        device,
+        h.readback,
+        h.readback_memory,
+        0,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkBindBufferMemory(lit readback)", r));
+    }
+
+    // Vertex + uniform buffers, sampler images.
+    let vertex_buffer = create_filled_buffer(
+        dev,
+        h,
+        VK_BUFFER_USAGE_VERTEX_BUFFER,
+        &vertex_bytes[..],
+        "lit vertex buffer",
+    )?;
+    let mut descriptor_buffers: Vec<VkHandle> = Vec::new();
+    let mut sampler_images: Vec<(
+        VkHandle,
+        SamplerImageShape,
+        [f32; 4],
+    )> = Vec::new();
+    let mut image_infos: Vec<DescriptorImageInfo> = Vec::new();
+    let mut buffer_infos: Vec<DescriptorBufferInfo> = Vec::new();
+    h.sampler = create_nearest_sampler(device)?;
+    let mut d = 0usize;
+    while d < plan.descriptors.len() {
+        let desc = &plan.descriptors[d];
+        match desc.kind {
+            LinkedKind::UniformBuffer => {
+                let buffer = create_filled_buffer(
+                    dev,
+                    h,
+                    VK_BUFFER_USAGE_UNIFORM_BUFFER,
+                    &uniform_bytes[d][..],
+                    "lit uniform buffer",
+                )?;
+                descriptor_buffers.push(buffer);
+                buffer_infos.push(DescriptorBufferInfo {
+                    buffer,
+                    offset: 0,
+                    range: desc.block_size as u64,
+                });
+                image_infos.push(DescriptorImageInfo {
+                    sampler: 0,
+                    image_view: 0,
+                    image_layout: 0,
+                });
+            }
+            LinkedKind::CombinedSampler => {
+                let (image, view, shape) = create_sampler_image(
+                    dev,
+                    h,
+                    plan.name,
+                    desc.name.as_str(),
+                    desc.type_name.as_str(),
+                )?;
+                // Shadow forms sample through the
+                // comparison sampler (LESS_OR_EQUAL,
+                // created once per plan); colour forms
+                // through the plain nearest sampler.
+                let sampler = if shape.shadow {
+                    if h.shadow_sampler == 0 {
+                        h.shadow_sampler =
+                            create_compare_sampler(device)?;
+                    }
+                    h.shadow_sampler
+                } else {
+                    h.sampler
+                };
+                descriptor_buffers.push(0);
+                buffer_infos.push(DescriptorBufferInfo {
+                    buffer: 0,
+                    offset: 0,
+                    range: 0,
+                });
+                image_infos.push(DescriptorImageInfo {
+                    sampler,
+                    image_view: view,
+                    image_layout:
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                });
+                sampler_images.push((
+                    image,
+                    shape,
+                    sampler_clear_color(desc.name.as_str()),
+                ));
+            }
+        }
+        d += 1;
+    }
+
+    let sets = create_lit_descriptors(
+        dev,
+        h,
+        plan,
+        &image_infos[..],
+        &buffer_infos[..],
+    )?;
+
+    // Render pass, framebuffer, modules, pipeline.
+    let attachment = AttachmentDescription {
+        flags: 0,
+        format: VK_FORMAT_R8G8B8A8_UNORM,
+        samples: VK_SAMPLE_COUNT_1,
+        load_op: VK_ATTACHMENT_LOAD_OP_CLEAR,
+        store_op: VK_ATTACHMENT_STORE_OP_STORE,
+        stencil_load_op: VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+        stencil_store_op: VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+        final_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    };
+    let color_ref = AttachmentReference {
+        attachment: 0,
+        layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    };
+    let subpass = SubpassDescription {
+        flags: 0,
+        pipeline_bind_point: VK_PIPELINE_BIND_POINT_GRAPHICS,
+        input_attachment_count: 0,
+        p_input_attachments: std::ptr::null(),
+        color_attachment_count: 1,
+        p_color_attachments: &color_ref,
+        p_resolve_attachments: std::ptr::null(),
+        p_depth_stencil_attachment: std::ptr::null(),
+        preserve_attachment_count: 0,
+        p_preserve_attachments: std::ptr::null(),
+    };
+    let dependency = SubpassDependency {
+        src_subpass: VK_SUBPASS_EXTERNAL,
+        dst_subpass: 0,
+        src_stage_mask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
+        dst_stage_mask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
+        src_access_mask: 0,
+        dst_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE,
+        dependency_flags: 0,
+    };
+    let pass_info = RenderPassCreateInfo {
+        s_type: ST_RENDER_PASS_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        attachment_count: 1,
+        p_attachments: &attachment,
+        subpass_count: 1,
+        p_subpasses: &subpass,
+        dependency_count: 1,
+        p_dependencies: &dependency,
+    };
+    let r = vkCreateRenderPass(
+        device,
+        &pass_info,
+        std::ptr::null(),
+        &mut h.render_pass,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateRenderPass(lit draw)", r));
+    }
+    let fb_info = FramebufferCreateInfo {
+        s_type: ST_FRAMEBUFFER_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        render_pass: h.render_pass,
+        attachment_count: 1,
+        p_attachments: &h.view,
+        width,
+        height,
+        layers: 1,
+    };
+    let r = vkCreateFramebuffer(
+        device,
+        &fb_info,
+        std::ptr::null(),
+        &mut h.framebuffer,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateFramebuffer(lit draw)", r));
+    }
+    h.vertex_module = create_shader_module(
+        device,
+        &plan.vertex_words[..],
+        "vkCreateShaderModule(lit draw vertex)",
+    )?;
+    h.fragment_module = create_shader_module(
+        device,
+        &plan.fragment_words[..],
+        "vkCreateShaderModule(lit draw fragment)",
+    )?;
+    let layout_info = PipelineLayoutCreateInfo {
+        s_type: ST_PIPELINE_LAYOUT_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        set_layout_count: h.descriptor_layouts.len() as u32,
+        p_set_layouts: h.descriptor_layouts.as_ptr(),
+        push_constant_range_count: 0,
+        p_push_constant_ranges: std::ptr::null(),
+    };
+    let r = vkCreatePipelineLayout(
+        device,
+        &layout_info,
+        std::ptr::null(),
+        &mut h.pipeline_layout,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreatePipelineLayout(lit draw)", r));
+    }
+    let entry_name = b"main\0";
+    let stages = [
+        PipelineShaderStageCreateInfo {
+            s_type: ST_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            stage: VK_SHADER_STAGE_VERTEX,
+            module: h.vertex_module,
+            p_name: entry_name.as_ptr(),
+            p_specialization_info: std::ptr::null(),
+        },
+        PipelineShaderStageCreateInfo {
+            s_type: ST_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            stage: VK_SHADER_STAGE_FRAGMENT,
+            module: h.fragment_module,
+            p_name: entry_name.as_ptr(),
+            p_specialization_info: std::ptr::null(),
+        },
+    ];
+    let binding_desc = [VertexInputBindingDescription {
+        binding: 0,
+        stride,
+        input_rate: VK_VERTEX_INPUT_RATE_VERTEX,
+    }];
+    let mut attribute_descs: Vec<VertexInputAttributeDescription> =
+        Vec::new();
+    let mut a = 0usize;
+    while a < slots.len() {
+        attribute_descs.push(VertexInputAttributeDescription {
+            location: slots[a].location,
+            binding: 0,
+            format: slots[a].format,
+            offset: slots[a].offset,
+        });
+        a += 1;
+    }
+    let vertex_input = PipelineVertexInputStateCreateInfo {
+        s_type: ST_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        vertex_binding_description_count: 1,
+        p_vertex_binding_descriptions: binding_desc.as_ptr()
+            as *const u8,
+        vertex_attribute_description_count:
+            attribute_descs.len() as u32,
+        p_vertex_attribute_descriptions: attribute_descs.as_ptr()
+            as *const u8,
+    };
+    let input_assembly = PipelineInputAssemblyStateCreateInfo {
+        s_type: ST_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        topology: VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+        primitive_restart_enable: 0,
+    };
+    let viewport = Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: width as f32,
+        height: height as f32,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    };
+    let scissor = Rect2D {
+        offset: Offset2D { x: 0, y: 0 },
+        extent: Extent2D { width, height },
+    };
+    let viewport_state = PipelineViewportStateCreateInfo {
+        s_type: ST_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        viewport_count: 1,
+        p_viewports: &viewport,
+        scissor_count: 1,
+        p_scissors: &scissor,
+    };
+    let rasterization = PipelineRasterizationStateCreateInfo {
+        s_type: ST_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        depth_clamp_enable: 0,
+        rasterizer_discard_enable: 0,
+        polygon_mode: VK_POLYGON_MODE_FILL,
+        cull_mode: VK_CULL_MODE_NONE,
+        front_face: VK_FRONT_FACE_COUNTER_CLOCKWISE,
+        depth_bias_enable: 0,
+        depth_bias_constant_factor: 0.0,
+        depth_bias_clamp: 0.0,
+        depth_bias_slope_factor: 0.0,
+        line_width: 1.0,
+    };
+    let multisample = PipelineMultisampleStateCreateInfo {
+        s_type: ST_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        rasterization_samples: VK_SAMPLE_COUNT_1,
+        sample_shading_enable: 0,
+        min_sample_shading: 0.0,
+        p_sample_mask: std::ptr::null(),
+        alpha_to_coverage_enable: 0,
+        alpha_to_one_enable: 0,
+    };
+    let stencil_off = StencilOpState {
+        fail_op: 0,
+        pass_op: 0,
+        depth_fail_op: 0,
+        compare_op: 0,
+        compare_mask: 0,
+        write_mask: 0,
+        reference: 0,
+    };
+    let depth_stencil = PipelineDepthStencilStateCreateInfo {
+        s_type: ST_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        depth_test_enable: 0,
+        depth_write_enable: 0,
+        depth_compare_op: 0,
+        depth_bounds_test_enable: 0,
+        stencil_test_enable: 0,
+        front: stencil_off,
+        back: stencil_off,
+        min_depth_bounds: 0.0,
+        max_depth_bounds: 1.0,
+    };
+    let blend_attachment = PipelineColorBlendAttachmentState {
+        blend_enable: 0,
+        src_color_blend_factor: 0,
+        dst_color_blend_factor: 0,
+        color_blend_op: 0,
+        src_alpha_blend_factor: 0,
+        dst_alpha_blend_factor: 0,
+        alpha_blend_op: 0,
+        color_write_mask: VK_COLOR_COMPONENT_ALL,
+    };
+    let color_blend = PipelineColorBlendStateCreateInfo {
+        s_type: ST_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        logic_op_enable: 0,
+        logic_op: 0,
+        attachment_count: 1,
+        p_attachments: &blend_attachment,
+        blend_constants: [0.0; 4],
+    };
+    let pipeline_info = GraphicsPipelineCreateInfo {
+        s_type: ST_GRAPHICS_PIPELINE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        stage_count: 2,
+        p_stages: stages.as_ptr(),
+        p_vertex_input_state: &vertex_input,
+        p_input_assembly_state: &input_assembly,
+        p_tessellation_state: std::ptr::null(),
+        p_viewport_state: &viewport_state,
+        p_rasterization_state: &rasterization,
+        p_multisample_state: &multisample,
+        p_depth_stencil_state: &depth_stencil,
+        p_color_blend_state: &color_blend,
+        p_dynamic_state: std::ptr::null(),
+        layout: h.pipeline_layout,
+        render_pass: h.render_pass,
+        subpass: 0,
+        base_pipeline_handle: 0,
+        base_pipeline_index: -1,
+    };
+    let r = vkCreateGraphicsPipelines(
+        device,
+        0,
+        1,
+        &pipeline_info,
+        std::ptr::null(),
+        &mut h.pipeline,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at(
+            "vkCreateGraphicsPipelines(lit draw)",
+            r,
+        ));
+    }
+    submit_plan(
+        dev,
+        h,
+        width,
+        height,
+        vertex_buffer,
+        (vertex_bytes.len() / stride as usize) as u32,
+        &sets[..],
+        &sampler_images[..],
+    )
+}
+
+unsafe fn image_barrier(
+    cmd: VkHandle,
+    image: VkHandle,
+    layers: u32,
+    aspect: u32,
+    old_layout: u32,
+    new_layout: u32,
+    src_stage: u32,
+    dst_stage: u32,
+    src_access: u32,
+    dst_access: u32,
+) {
+    let barrier = ImageMemoryBarrier {
+        s_type: ST_IMAGE_MEMORY_BARRIER,
+        p_next: std::ptr::null(),
+        src_access_mask: src_access,
+        dst_access_mask: dst_access,
+        old_layout,
+        new_layout,
+        src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        image,
+        subresource_range: ImageSubresourceRange {
+            aspect_mask: aspect,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: layers,
+        },
+    };
+    vkCmdPipelineBarrier(
+        cmd,
+        src_stage,
+        dst_stage,
+        0,
+        0,
+        std::ptr::null(),
+        0,
+        std::ptr::null(),
+        1,
+        &barrier,
+    );
+}
+
+unsafe fn submit_plan(
+    dev: &FogDevice,
+    h: &mut LitHandles,
+    width: u32,
+    height: u32,
+    vertex_buffer: VkHandle,
+    vertex_count: u32,
+    sets: &[VkHandle],
+    sampler_images: &[(VkHandle, SamplerImageShape, [f32; 4])],
+) -> Result<Vec<u8>, ProbeOutcome> {
+    let device = dev.device;
+    let pool_info = CommandPoolCreateInfo {
+        s_type: ST_COMMAND_POOL_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        queue_family_index: dev.family,
+    };
+    let r = vkCreateCommandPool(
+        device,
+        &pool_info,
+        std::ptr::null(),
+        &mut h.command_pool,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateCommandPool(lit draw)", r));
+    }
+    let alloc_info = CommandBufferAllocateInfo {
+        s_type: ST_COMMAND_BUFFER_ALLOCATE_INFO,
+        p_next: std::ptr::null(),
+        command_pool: h.command_pool,
+        level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        command_buffer_count: 1,
+    };
+    let mut cmd: VkHandle = 0;
+    let r = vkAllocateCommandBuffers(device, &alloc_info, &mut cmd);
+    if r != VK_SUCCESS {
+        return Err(err_at(
+            "vkAllocateCommandBuffers(lit draw)",
+            r,
+        ));
+    }
+    let begin_info = CommandBufferBeginInfo {
+        s_type: ST_COMMAND_BUFFER_BEGIN_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        p_inheritance_info: std::ptr::null(),
+    };
+    let r = vkBeginCommandBuffer(cmd, &begin_info);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkBeginCommandBuffer(lit draw)", r));
+    }
+    // Sampler images: undefined -> transfer-dst clear ->
+    // shader-read, all layers (cube faces included).
+    // Shadow forms clear depth 1.0 (far plane: every
+    // comparison ref <= 1.0 reads lit) with the depth
+    // aspect, never a colour clear on a D32 image.
+    let mut i = 0usize;
+    while i < sampler_images.len() {
+        let (image, shape, color) = sampler_images[i];
+        image_barrier(
+            cmd,
+            image,
+            shape.layers,
+            shape.aspect,
+            VK_IMAGE_LAYOUT_UNDEFINED,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_PIPELINE_STAGE_TOP_OF_PIPE,
+            VK_PIPELINE_STAGE_TRANSFER,
+            0,
+            VK_ACCESS_TRANSFER_WRITE,
+        );
+        let range = ImageSubresourceRange {
+            aspect_mask: shape.aspect,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: shape.layers,
+        };
+        if shape.shadow {
+            // VkClearDepthStencilValue {depth, stencil}.
+            let clear_depth: [f32; 2] = [1.0, 0.0];
+            vkCmdClearDepthStencilImage(
+                cmd,
+                image,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                clear_depth.as_ptr() as *const u8,
+                1,
+                &range,
+            );
+        } else {
+            vkCmdClearColorImage(
+                cmd,
+                image,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                color.as_ptr(),
+                1,
+                &range,
+            );
+        }
+        image_barrier(
+            cmd,
+            image,
+            shape.layers,
+            shape.aspect,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_PIPELINE_STAGE_TRANSFER,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER
+                | VK_PIPELINE_STAGE_VERTEX_SHADER,
+            VK_ACCESS_TRANSFER_WRITE,
+            VK_ACCESS_SHADER_READ,
+        );
+        i += 1;
+    }
+    let pass_begin = RenderPassBeginInfo {
+        s_type: ST_RENDER_PASS_BEGIN_INFO,
+        p_next: std::ptr::null(),
+        render_pass: h.render_pass,
+        framebuffer: h.framebuffer,
+        render_area: Rect2D {
+            offset: Offset2D { x: 0, y: 0 },
+            extent: Extent2D { width, height },
+        },
+        clear_value_count: 1,
+        p_clear_values: CLEAR_RGBA.as_ptr(),
+    };
+    vkCmdBeginRenderPass(
+        cmd,
+        &pass_begin,
+        VK_SUBPASS_CONTENTS_INLINE,
+    );
+    vkCmdBindPipeline(
+        cmd,
+        VK_PIPELINE_BIND_POINT_GRAPHICS,
+        h.pipeline,
+    );
+    vkCmdBindDescriptorSets(
+        cmd,
+        VK_PIPELINE_BIND_POINT_GRAPHICS,
+        h.pipeline_layout,
+        0,
+        sets.len() as u32,
+        sets.as_ptr(),
+        0,
+        std::ptr::null(),
+    );
+    let vertex_offset = 0u64;
+    vkCmdBindVertexBuffers(cmd, 0, 1, &vertex_buffer, &vertex_offset);
+    vkCmdDraw(cmd, vertex_count, 1, 0, 0);
+    vkCmdEndRenderPass(cmd);
+    image_barrier(
+        cmd,
+        h.image,
+        1,
+        VK_IMAGE_ASPECT_COLOR,
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
+        VK_PIPELINE_STAGE_TRANSFER,
+        VK_ACCESS_COLOR_ATTACHMENT_WRITE,
+        VK_ACCESS_TRANSFER_READ,
+    );
+    let region = BufferImageCopy {
+        buffer_offset: 0,
+        buffer_row_length: 0,
+        buffer_image_height: 0,
+        image_subresource: ImageSubresourceLayers {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+        image_offset: Offset3D { x: 0, y: 0, z: 0 },
+        image_extent: Extent3D { width, height, depth: 1 },
+    };
+    vkCmdCopyImageToBuffer(
+        cmd,
+        h.image,
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        h.readback,
+        1,
+        &region,
+    );
+    let r = vkEndCommandBuffer(cmd);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkEndCommandBuffer(lit draw)", r));
+    }
+    let fence_info = FenceCreateInfo {
+        s_type: ST_FENCE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+    };
+    let mut fence: VkHandle = 0;
+    let r = vkCreateFence(
+        device,
+        &fence_info,
+        std::ptr::null(),
+        &mut fence,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateFence(lit draw)", r));
+    }
+    let submit = SubmitInfo {
+        s_type: ST_SUBMIT_INFO,
+        p_next: std::ptr::null(),
+        wait_semaphore_count: 0,
+        p_wait_semaphores: std::ptr::null(),
+        p_wait_dst_stage_mask: std::ptr::null(),
+        command_buffer_count: 1,
+        p_command_buffers: &cmd,
+        signal_semaphore_count: 0,
+        p_signal_semaphores: std::ptr::null(),
+    };
+    let r = vkQueueSubmit(dev.queue, 1, &submit, fence);
+    if r != VK_SUCCESS {
+        vkDestroyFence(device, fence, std::ptr::null());
+        return Err(err_at("vkQueueSubmit(lit draw)", r));
+    }
+    let r = vkWaitForFences(device, 1, &fence, 1, 10_000_000_000);
+    vkDestroyFence(device, fence, std::ptr::null());
+    if r != VK_SUCCESS {
+        return Err(err_at("vkWaitForFences(lit draw)", r));
+    }
+    let byte_len = (width as usize) * (height as usize) * 4;
+    let mut mapped: *mut u8 = std::ptr::null_mut();
+    let r = vkMapMemory(
+        device,
+        h.readback_memory,
+        0,
+        VK_WHOLE_SIZE,
+        0,
+        &mut mapped,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkMapMemory(lit draw)", r));
+    }
+    let mut pixels: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < byte_len {
+        pixels.push(*mapped.add(i));
+        i += 1;
+    }
+    vkUnmapMemory(device, h.readback_memory);
+    Ok(pixels)
+}

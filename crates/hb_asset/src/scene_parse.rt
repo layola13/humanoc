@@ -1,0 +1,773 @@
+// Scene archive parse half + codec helpers. Split from scene.rt for
+// the 1000-line file cap (AGENTS.md); same impl, same codec.
+
+use crate::error::AssetError;
+use crate::handle::AssetPath;
+use crate::metadata::{Checksum, TopologyVersion};
+use crate::params::ParamValue;
+use crate::scene::{
+    AssetRefRecord, ComponentDescriptor, ComponentRecord, FieldDescriptor,
+    FieldRecord, SceneArchive, SceneEntity, SceneEntityId, SCENE_SCHEMA,
+};
+use crate::util;
+
+impl SceneArchive {
+    pub fn parse(raw: &str) -> Result<SceneArchive, AssetError> {
+        // Split off and verify the trailing checksum first.
+        let mut lines: Vec<&str> = Vec::new();
+        let mut start = 0usize;
+        let bytes = raw.as_bytes();
+        let mut i = 0usize;
+        while i < raw.len() {
+            match bytes.get(i) {
+                Some(b'\n') => {
+                    lines.push(raw.get(start..i).unwrap_or(""));
+                    start = i + 1;
+                }
+                Some(b'\r') => {
+                    return Err(crate::error::err_malformed(
+                        "scene archive",
+                        "CR line endings are not accepted",
+                    ));
+                }
+                _ => {}
+            }
+            i = i + 1;
+        }
+        if start != raw.len() {
+            return Err(crate::error::err_malformed(
+                "scene archive",
+                "last line has no trailing newline",
+            ));
+        }
+        if lines.len() < 3 {
+            return Err(crate::error::err_malformed(
+                "scene archive",
+                "too few lines",
+            ));
+        }
+        let checksum_line = match lines.get(lines.len() - 1) {
+            Some(l) => *l,
+            None => "",
+        };
+        let declared = match strip_prefix(checksum_line, "checksum ") {
+            Some(rest) => Checksum::parse(rest)?,
+            None => {
+                return Err(crate::error::err_malformed(
+                    "scene archive",
+                    "last line must be the checksum",
+                ));
+            }
+        };
+        // Bytes covered by the checksum: everything before its line.
+        let covered_len = raw.len() - checksum_line.len() - 1;
+        let covered = raw.get(0..covered_len).unwrap_or("");
+        declared.verify(covered.as_bytes(), "scene archive")?;
+
+        match lines.get(0) {
+            Some(first) => {
+                if *first != SCENE_SCHEMA {
+                    let mut s = util::text("scene schema ");
+                    s.push_str(first);
+                    s.push_str(" != ");
+                    s.push_str(SCENE_SCHEMA);
+                    return Err(AssetError::VersionMismatch(s));
+                }
+            }
+            None => {
+                return Err(crate::error::err_malformed(
+                    "scene archive",
+                    "empty",
+                ));
+            }
+        }
+
+        let mut archive = SceneArchive::new("");
+        let mut seen_params_schema = false;
+        let mut seen_topology = false;
+        let mut seen_character = false;
+        let mut seen_end = false;
+        let mut seen_body = false;
+
+        let mut li = 1usize;
+        while li + 1 < lines.len() {
+            let line = match lines.get(li) {
+                Some(l) => *l,
+                None => break,
+            };
+            li = li + 1;
+            if seen_end {
+                return Err(crate::error::err_malformed(
+                    "scene archive",
+                    "content after end",
+                ));
+            }
+            let words = split_words(line);
+            let keyword = match words.get(0) {
+                Some(w) => *w,
+                None => {
+                    return Err(crate::error::err_malformed(
+                        "scene archive",
+                        "empty line",
+                    ));
+                }
+            };
+            // Headers must precede the body (canonical form).
+            match keyword {
+                "params-schema" | "topology" | "character" | "end" => {}
+                _ => seen_body = true,
+            }
+            match keyword {
+                "params-schema" => {
+                    if seen_body || seen_params_schema || words.len() != 2 {
+                        return Err(bad_line(line));
+                    }
+                    seen_params_schema = true;
+                    archive.params_schema =
+                        util::text(word(&words, 1, line)?);
+                }
+                "topology" => {
+                    if seen_body || seen_topology || words.len() != 2 {
+                        return Err(bad_line(line));
+                    }
+                    seen_topology = true;
+                    archive.topology =
+                        TopologyVersion::parse(word(&words, 1, line)?)?;
+                }
+                "character" => {
+                    if seen_body || seen_character || words.len() != 2 {
+                        return Err(bad_line(line));
+                    }
+                    seen_character = true;
+                    archive.character_name = unescape(word(&words, 1, line)?)?;
+                }
+                "entity" => {
+                    // entity <index> <generation> parent <p|none> name <name>
+                    if words.len() != 7
+                        || word(&words, 3, line)? != "parent"
+                        || word(&words, 5, line)? != "name"
+                    {
+                        return Err(bad_line(line));
+                    }
+                    let index = parse_u32(word(&words, 1, line)?, line)?;
+                    let generation = parse_u32(word(&words, 2, line)?, line)?;
+                    let parent = parse_parent(word(&words, 4, line)?, line)?;
+                    let name = unescape(word(&words, 6, line)?)?;
+                    for existing in archive.entities.iter() {
+                        if existing.id == SceneEntityId::new(index, generation) {
+                            return Err(crate::error::err_duplicate(
+                                "entity in scene",
+                                name.as_str(),
+                            ));
+                        }
+                    }
+                    archive.entities.push(SceneEntity {
+                        id: SceneEntityId::new(index, generation),
+                        name,
+                        parent,
+                        components: Vec::new(),
+                    });
+                }
+                "component" => {
+                    if words.len() != 3 {
+                        return Err(bad_line(line));
+                    }
+                    let id = parse_entity_id(word(&words, 1, line)?, line)?;
+                    let name = unescape(word(&words, 2, line)?)?;
+                    let at = entity_index(&archive, id, line)?;
+                    match archive.entities.get_mut(at) {
+                        Some(entity) => {
+                            for existing in entity.components.iter() {
+                                if existing.name.as_str() == name.as_str() {
+                                    return Err(crate::error::err_duplicate(
+                                        "component on entity",
+                                        name.as_str(),
+                                    ));
+                                }
+                            }
+                            entity.components.push(ComponentRecord {
+                                name,
+                                fields: Vec::new(),
+                            });
+                        }
+                        None => return Err(bad_line(line)),
+                    }
+                }
+                "field" => {
+                    if words.len() != 5 {
+                        return Err(bad_line(line));
+                    }
+                    let id = parse_entity_id(word(&words, 1, line)?, line)?;
+                    let component = unescape(word(&words, 2, line)?)?;
+                    let field = unescape(word(&words, 3, line)?)?;
+                    let value = parse_value(word(&words, 4, line)?, line)?;
+                    let at = entity_index(&archive, id, line)?;
+                    let mut placed = false;
+                    let mut duplicate_field = false;
+                    match archive.entities.get_mut(at) {
+                        Some(entity) => {
+                            for comp in entity.components.iter_mut() {
+                                if comp.name.as_str() == component.as_str() {
+                                    for existing in comp.fields.iter() {
+                                        if existing.name.as_str()
+                                            == field.as_str()
+                                        {
+                                            duplicate_field = true;
+                                        }
+                                    }
+                                    if !duplicate_field {
+                                        comp.fields.push(FieldRecord {
+                                            name: field.clone(),
+                                            value: value.clone(),
+                                        });
+                                    }
+                                    placed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                    if duplicate_field {
+                        return Err(crate::error::err_duplicate(
+                            "component field",
+                            field.as_str(),
+                        ));
+                    }
+                    if !placed {
+                        let mut s = util::text("field for undeclared component ");
+                        s.push_str(component.as_str());
+                        return Err(AssetError::Malformed(s));
+                    }
+                }
+                "param" => {
+                    if words.len() != 3 {
+                        return Err(bad_line(line));
+                    }
+                    let id = unescape(word(&words, 1, line)?)?;
+                    let value = parse_value(word(&words, 2, line)?, line)?;
+                    archive.params.push((id, value));
+                }
+                "morph" => {
+                    if words.len() != 3 {
+                        return Err(bad_line(line));
+                    }
+                    let name = unescape(word(&words, 1, line)?)?;
+                    match parse_value(word(&words, 2, line)?, line)? {
+                        ParamValue::F32(w) => {
+                            archive.morph_weights.push((name, w));
+                        }
+                        _ => return Err(bad_line(line)),
+                    }
+                }
+                "asset" => {
+                    // asset <slot> <type> <path> checksum <sum|none>
+                    if words.len() != 6 || word(&words, 4, line)? != "checksum" {
+                        return Err(bad_line(line));
+                    }
+                    let slot = unescape(word(&words, 1, line)?)?;
+                    let type_name = unescape(word(&words, 2, line)?)?;
+                    let path_text = unescape(word(&words, 3, line)?)?;
+                    let path = AssetPath::parse(path_text.as_str())?;
+                    let sum_text = word(&words, 5, line)?;
+                    let checksum = if sum_text == "none" {
+                        None
+                    } else {
+                        Some(Checksum::parse(sum_text)?)
+                    };
+                    archive.asset_refs.push(AssetRefRecord {
+                        slot,
+                        type_name,
+                        path,
+                        checksum,
+                    });
+                }
+                "end" => {
+                    if words.len() != 1 {
+                        return Err(bad_line(line));
+                    }
+                    seen_end = true;
+                }
+                other => {
+                    let mut s = util::text("unknown scene keyword: ");
+                    s.push_str(other);
+                    return Err(AssetError::UnknownId(s));
+                }
+            }
+        }
+        if !seen_params_schema || !seen_topology || !seen_character || !seen_end {
+            return Err(crate::error::err_malformed(
+                "scene archive",
+                "missing required header/end line",
+            ));
+        }
+        Ok(archive)
+    }
+}
+
+
+pub fn lookup_component<'a>(
+    table: &'a [ComponentDescriptor],
+    name: &str,
+) -> Option<&'a ComponentDescriptor> {
+    let mut i = 0;
+    while i < table.len() {
+        match table.get(i) {
+            Some(d) => {
+                if d.name == name {
+                    return Some(d);
+                }
+            }
+            None => {}
+        }
+        i = i + 1;
+    }
+    None
+}
+
+pub fn lookup_field<'a>(
+    component: &'a ComponentDescriptor,
+    name: &str,
+) -> Option<&'a FieldDescriptor> {
+    let mut i = 0;
+    while i < component.fields.len() {
+        match component.fields.get(i) {
+            Some(d) => {
+                if d.name == name {
+                    return Some(d);
+                }
+            }
+            None => {}
+        }
+        i = i + 1;
+    }
+    None
+}
+
+// --- codec helpers -------------------------------------------------
+
+pub(crate) fn bad_line(line: &str) -> AssetError {
+    let mut s = util::text("bad scene line: ");
+    s.push_str(line);
+    AssetError::Malformed(s)
+}
+
+fn word<'a>(
+    words: &Vec<&'a str>,
+    at: usize,
+    line: &str,
+) -> Result<&'a str, AssetError> {
+    match words.get(at) {
+        Some(w) => Ok(*w),
+        None => Err(bad_line(line)),
+    }
+}
+
+pub(crate) fn split_words(line: &str) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec::new();
+    let bytes = line.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i <= line.len() {
+        let sep = if i == line.len() {
+            true
+        } else {
+            match bytes.get(i) {
+                Some(b' ') => true,
+                _ => false,
+            }
+        };
+        if sep {
+            if i > start {
+                out.push(line.get(start..i).unwrap_or(""));
+            } else if i == start && i != line.len() {
+                // Empty word (double space / leading space): surface
+                // it as an empty token so arity checks fail loudly.
+                out.push("");
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn strip_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() < prefix.len() {
+        return None;
+    }
+    match s.get(0..prefix.len()) {
+        Some(head) => {
+            if head == prefix {
+                s.get(prefix.len()..s.len())
+            } else {
+                None
+            }
+        }
+        None => None,
+    }
+}
+
+pub(crate) fn parse_u32(s: &str, line: &str) -> Result<u32, AssetError> {
+    match util::parse_u64(s) {
+        Some(v) => {
+            if v > 4294967295u64 {
+                Err(bad_line(line))
+            } else {
+                Ok(v as u32)
+            }
+        }
+        None => Err(bad_line(line)),
+    }
+}
+
+pub(crate) fn parse_parent(s: &str, line: &str) -> Result<Option<SceneEntityId>, AssetError> {
+    if s == "none" {
+        return Ok(None);
+    }
+    let bytes = s.as_bytes();
+    let mut colon: Option<usize> = None;
+    let mut i = 0;
+    while i < s.len() {
+        match bytes.get(i) {
+            Some(b':') => colon = Some(i),
+            _ => {}
+        }
+        i = i + 1;
+    }
+    match colon {
+        Some(at) => {
+            let index = parse_u32(s.get(0..at).unwrap_or(""), line)?;
+            let generation =
+                parse_u32(s.get(at + 1..s.len()).unwrap_or(""), line)?;
+            Ok(Some(SceneEntityId::new(index, generation)))
+        }
+        None => Err(bad_line(line)),
+    }
+}
+
+pub(crate) fn parse_entity_id(
+    s: &str,
+    line: &str,
+) -> Result<SceneEntityId, AssetError> {
+    match parse_parent(s, line)? {
+        Some(id) => Ok(id),
+        None => Err(bad_line(line)),
+    }
+}
+
+pub(crate) fn entity_index(
+    archive: &SceneArchive,
+    id: SceneEntityId,
+    line: &str,
+) -> Result<usize, AssetError> {
+    let mut i = 0;
+    while i < archive.entities.len() {
+        match archive.entities.get(i) {
+            Some(e) => {
+                if e.id == id {
+                    return Ok(i);
+                }
+            }
+            None => {}
+        }
+        i = i + 1;
+    }
+    Err(bad_line(line))
+}
+
+pub(crate) fn sort_components(components: &mut Vec<ComponentRecord>) {
+    let mut i = 1;
+    while i < components.len() {
+        let mut j = i;
+        while j > 0 {
+            let swap = match (components.get(j - 1), components.get(j)) {
+                (Some(a), Some(b)) => a.name.as_str() > b.name.as_str(),
+                _ => false,
+            };
+            if swap {
+                components.swap(j - 1, j);
+                j = j - 1;
+            } else {
+                break;
+            }
+        }
+        i = i + 1;
+    }
+}
+
+pub(crate) fn sort_fields(fields: &mut Vec<FieldRecord>) {
+    let mut i = 1;
+    while i < fields.len() {
+        let mut j = i;
+        while j > 0 {
+            let swap = match (fields.get(j - 1), fields.get(j)) {
+                (Some(a), Some(b)) => a.name.as_str() > b.name.as_str(),
+                _ => false,
+            };
+            if swap {
+                fields.swap(j - 1, j);
+                j = j - 1;
+            } else {
+                break;
+            }
+        }
+        i = i + 1;
+    }
+}
+
+/// Percent-escape every byte outside [A-Za-z0-9._/-]. Empty text is
+/// written as `%00` sentinel-free form: a lone `%` is invalid escape,
+/// so empty is encoded as `-` only when the caller allows it; here
+/// empty stays empty and arity checks catch it where required.
+pub(crate) fn escape(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        let plain = (b >= b'a' && b <= b'z')
+            || (b >= b'A' && b <= b'Z')
+            || (b >= b'0' && b <= b'9')
+            || b == b'.'
+            || b == b'_'
+            || b == b'-'
+            || b == b'/';
+        if plain {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            let hi = b >> 4;
+            let lo = b & 0xf;
+            out.push(hex_digit(hi));
+            out.push(hex_digit(lo));
+        }
+    }
+    if out.is_empty() {
+        // Keep word arity: empty text encodes as %00 and decodes back
+        // to empty only in unescape's special case below.
+        out.push_str("%00");
+    }
+    out
+}
+
+pub(crate) fn hex_digit(nib: u8) -> char {
+    if nib < 10 {
+        (b'0' + nib) as char
+    } else {
+        (b'a' + (nib - 10)) as char
+    }
+}
+
+pub(crate) fn unescape(s: &str) -> Result<String, AssetError> {
+    if s == "%00" {
+        return Ok(String::new());
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    let raw = s.as_bytes();
+    let mut i = 0usize;
+    while i < s.len() {
+        match raw.get(i) {
+            Some(b'%') => {
+                let hi = match raw.get(i + 1) {
+                    Some(c) => hex_value(*c),
+                    None => None,
+                };
+                let lo = match raw.get(i + 2) {
+                    Some(c) => hex_value(*c),
+                    None => None,
+                };
+                match (hi, lo) {
+                    (Some(h), Some(l)) => {
+                        let byte = (h << 4) | l;
+                        if byte == 0 {
+                            return Err(crate::error::err_malformed(
+                                "scene escape",
+                                "embedded NUL",
+                            ));
+                        }
+                        bytes.push(byte);
+                        i = i + 3;
+                    }
+                    _ => {
+                        return Err(crate::error::err_malformed(
+                            "scene escape",
+                            "bad % escape",
+                        ));
+                    }
+                }
+            }
+            Some(b) => {
+                bytes.push(*b);
+                i = i + 1;
+            }
+            None => break,
+        }
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(text),
+        Err(_) => Err(crate::error::err_malformed(
+            "scene escape",
+            "not valid UTF-8",
+        )),
+    }
+}
+
+pub(crate) fn hex_value(b: u8) -> Option<u8> {
+    if b >= b'0' && b <= b'9' {
+        Some(b - b'0')
+    } else if b >= b'a' && b <= b'f' {
+        Some(b - b'a' + 10)
+    } else if b >= b'A' && b <= b'F' {
+        Some(b - b'A' + 10)
+    } else {
+        None
+    }
+}
+
+/// `kind:value` with the value part escaped for text/asset kinds.
+pub(crate) fn archive_value(value: &ParamValue) -> String {
+    match value {
+        ParamValue::Text(s) => {
+            let mut out = util::text("text:");
+            out.push_str(escape(s.as_str()).as_str());
+            out
+        }
+        ParamValue::AssetRef(s) => {
+            let mut out = util::text("asset:");
+            out.push_str(escape(s.as_str()).as_str());
+            out
+        }
+        other => other.to_archive_text(),
+    }
+}
+
+pub(crate) fn parse_value(s: &str, line: &str) -> Result<ParamValue, AssetError> {
+    let bytes = s.as_bytes();
+    let mut colon: Option<usize> = None;
+    let mut i = 0;
+    while i < s.len() {
+        match bytes.get(i) {
+            Some(b':') => {
+                colon = Some(i);
+                break;
+            }
+            _ => {}
+        }
+        i = i + 1;
+    }
+    let at = match colon {
+        Some(at) => at,
+        None => return Err(bad_line(line)),
+    };
+    let kind = s.get(0..at).unwrap_or("");
+    let rest = s.get(at + 1..s.len()).unwrap_or("");
+    match kind {
+        "f32" => {
+            if rest.len() != 8 {
+                return Err(bad_line(line));
+            }
+            match util::parse_hex64(rest) {
+                Some(bits) => Ok(ParamValue::F32(f32::from_bits(bits as u32))),
+                None => Err(bad_line(line)),
+            }
+        }
+        "i64" => match util::parse_i64(rest) {
+            Some(v) => Ok(ParamValue::I64(v)),
+            None => Err(bad_line(line)),
+        },
+        "bool" => match rest {
+            "true" => Ok(ParamValue::Bool(true)),
+            "false" => Ok(ParamValue::Bool(false)),
+            _ => Err(bad_line(line)),
+        },
+        "text" => Ok(ParamValue::Text(unescape(rest)?)),
+        "asset" => Ok(ParamValue::AssetRef(unescape(rest)?)),
+        other => {
+            let mut msg = util::text("unknown value kind: ");
+            msg.push_str(other);
+            Err(AssetError::UnknownId(msg))
+        }
+    }
+}
+
+pub(crate) fn sort_entities(entities: &mut Vec<SceneEntity>) {
+    // Insertion sort: archives are part trees, not bulk data, and
+    // determinism matters more than asymptotics here.
+    let mut i = 1;
+    while i < entities.len() {
+        let mut j = i;
+        while j > 0 {
+            let swap = match (entities.get(j - 1), entities.get(j)) {
+                (Some(a), Some(b)) => {
+                    (a.id.index, a.id.generation) > (b.id.index, b.id.generation)
+                }
+                _ => false,
+            };
+            if swap {
+                entities.swap(j - 1, j);
+                j = j - 1;
+            } else {
+                break;
+            }
+        }
+        i = i + 1;
+    }
+}
+
+pub(crate) fn sort_pairs(pairs: &mut Vec<(String, ParamValue)>) {
+    let mut i = 1;
+    while i < pairs.len() {
+        let mut j = i;
+        while j > 0 {
+            let swap = match (pairs.get(j - 1), pairs.get(j)) {
+                (Some(a), Some(b)) => a.0.as_str() > b.0.as_str(),
+                _ => false,
+            };
+            if swap {
+                pairs.swap(j - 1, j);
+                j = j - 1;
+            } else {
+                break;
+            }
+        }
+        i = i + 1;
+    }
+}
+
+pub(crate) fn sort_morphs(morphs: &mut Vec<(String, f32)>) {
+    let mut i = 1;
+    while i < morphs.len() {
+        let mut j = i;
+        while j > 0 {
+            let swap = match (morphs.get(j - 1), morphs.get(j)) {
+                (Some(a), Some(b)) => a.0.as_str() > b.0.as_str(),
+                _ => false,
+            };
+            if swap {
+                morphs.swap(j - 1, j);
+                j = j - 1;
+            } else {
+                break;
+            }
+        }
+        i = i + 1;
+    }
+}
+
+pub(crate) fn sort_refs(refs: &mut Vec<AssetRefRecord>) {
+    let mut i = 1;
+    while i < refs.len() {
+        let mut j = i;
+        while j > 0 {
+            let swap = match (refs.get(j - 1), refs.get(j)) {
+                (Some(a), Some(b)) => a.slot.as_str() > b.slot.as_str(),
+                _ => false,
+            };
+            if swap {
+                refs.swap(j - 1, j);
+                j = j - 1;
+            } else {
+                break;
+            }
+        }
+        i = i + 1;
+    }
+}

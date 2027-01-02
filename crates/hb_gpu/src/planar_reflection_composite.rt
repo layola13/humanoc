@@ -1,0 +1,983 @@
+// hb_gpu::planar_reflection_composite — GPU composite
+// pass of the PlayCanvas-form planar reflection
+// (line4, 2026-12-31; contract in
+// planar_reflection.rt): main / mask / main-HDR /
+// planarReflectionMap (RGBA16F, full mip chain,
+// linear+mipmap-linear sampler at the gloss lod)
+// sampled textures, five-binding descriptor, fullscreen
+// pipeline over planar_reflection_spirv, submitted
+// twice with the rerun byte-identical gate
+// (determinism / no noise). bob traced remains the
+// sole acceptance truth.
+
+use crate::fog_depth::{
+    buffer_write, create_color_render_pass, create_fog_image,
+    create_framebuffer, create_nearest_sampler,
+    create_pass_pipeline, create_pipeline_layout,
+    image_write, submit_pass, DescriptorImageInfo, FogImage,
+    PassDescriptor, PassSubmit, SamplerCreateInfo,
+};
+use crate::fog_pipeline::rewrite_uniform;
+use crate::fog_spirv::FOG_VERTEX_SPIRV;
+use crate::fog_upsample_pipeline::upload_upsample_image;
+use crate::geometry::{
+    upload_host_buffer, DescriptorBufferInfo,
+    DescriptorPoolCreateInfo, DescriptorPoolSize,
+    DescriptorSetAllocateInfo, DescriptorSetLayoutBinding,
+    DescriptorSetLayoutCreateInfo, GeometryOutcome,
+    HostBuffer, WriteDescriptorSet,
+};
+use crate::pipeline::err_at;
+use crate::planar_reflection::{
+    main_hdr_f16_bytes, mip_level_f16_bytes,
+    FloorPlanarMaterial, HdrMipChain, REFL_BINDING_MAIN,
+    REFL_BINDING_MAIN_HDR, REFL_BINDING_MAP,
+    REFL_BINDING_MASK, REFL_BINDING_UNIFORM,
+};
+use crate::planar_reflection_spirv::REFL_FRAGMENT_SPIRV;
+use crate::probe::ProbeOutcome;
+use crate::resources::{allocate, create_shader_module};
+use crate::sys::*;
+
+const VK_FILTER_LINEAR: u32 = 1;
+const VK_SAMPLER_MIPMAP_MODE_LINEAR: u32 = 1;
+
+fn map_geometry<T>(
+    r: Result<T, GeometryOutcome>,
+) -> Result<T, ProbeOutcome> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(GeometryOutcome::Blocked(reason)) => {
+            Err(ProbeOutcome::Blocked(reason))
+        }
+        Err(GeometryOutcome::Err(reason)) => {
+            Err(ProbeOutcome::Err(reason))
+        }
+        Err(GeometryOutcome::Ok(_)) => Err(ProbeOutcome::Err(
+            String::from(
+                "planar reflection: geometry outcome misuse",
+            ),
+        )),
+    }
+}
+
+/// Composite-pass handles; zero = not created yet,
+/// destroy() runs on every path.
+#[derive(Drop)]
+pub struct ReflectionComposite {
+    main_img: FogImage,
+    mask_img: FogImage,
+    main_hdr_img: FogImage,
+    map_img: FogImage,
+    color_img: FogImage,
+    nearest_sampler: VkHandle,
+    map_sampler: VkHandle,
+    descriptor: PassDescriptor,
+    layout: VkHandle,
+    vertex_module: VkHandle,
+    fragment_module: VkHandle,
+    render_pass: VkHandle,
+    framebuffer: VkHandle,
+    pipeline: VkHandle,
+    readback_buffer: VkHandle,
+    readback_memory: VkHandle,
+}
+
+fn empty_image() -> FogImage {
+    FogImage { image: 0, memory: 0, view: 0 }
+}
+
+impl ReflectionComposite {
+    pub fn new() -> ReflectionComposite {
+        ReflectionComposite {
+            main_img: empty_image(),
+            mask_img: empty_image(),
+            main_hdr_img: empty_image(),
+            map_img: empty_image(),
+            color_img: empty_image(),
+            nearest_sampler: 0,
+            map_sampler: 0,
+            descriptor: PassDescriptor {
+                layout: 0,
+                pool: 0,
+                set: 0,
+            },
+            layout: 0,
+            vertex_module: 0,
+            fragment_module: 0,
+            render_pass: 0,
+            framebuffer: 0,
+            pipeline: 0,
+            readback_buffer: 0,
+            readback_memory: 0,
+        }
+    }
+
+    pub unsafe fn destroy(&self, device: VkHandle) {
+        if self.pipeline != 0 {
+            vkDestroyPipeline(device, self.pipeline, std::ptr::null());
+        }
+        if self.framebuffer != 0 {
+            vkDestroyFramebuffer(
+                device,
+                self.framebuffer,
+                std::ptr::null(),
+            );
+        }
+        if self.render_pass != 0 {
+            vkDestroyRenderPass(
+                device,
+                self.render_pass,
+                std::ptr::null(),
+            );
+        }
+        if self.layout != 0 {
+            vkDestroyPipelineLayout(
+                device,
+                self.layout,
+                std::ptr::null(),
+            );
+        }
+        if self.fragment_module != 0 {
+            vkDestroyShaderModule(
+                device,
+                self.fragment_module,
+                std::ptr::null(),
+            );
+        }
+        if self.vertex_module != 0 {
+            vkDestroyShaderModule(
+                device,
+                self.vertex_module,
+                std::ptr::null(),
+            );
+        }
+        self.descriptor.destroy(device);
+        if self.map_sampler != 0 {
+            vkDestroySampler(
+                device,
+                self.map_sampler,
+                std::ptr::null(),
+            );
+        }
+        if self.nearest_sampler != 0 {
+            vkDestroySampler(
+                device,
+                self.nearest_sampler,
+                std::ptr::null(),
+            );
+        }
+        if self.readback_buffer != 0 {
+            vkDestroyBuffer(
+                device,
+                self.readback_buffer,
+                std::ptr::null(),
+            );
+        }
+        if self.readback_memory != 0 {
+            vkFreeMemory(
+                device,
+                self.readback_memory,
+                std::ptr::null(),
+            );
+        }
+        self.main_img.destroy(device);
+        self.mask_img.destroy(device);
+        self.main_hdr_img.destroy(device);
+        self.map_img.destroy(device);
+        self.color_img.destroy(device);
+    }
+}
+
+/// Linear sampler with linear mipmap mode over the
+/// whole chain: the gloss lod interpolates between mip
+/// levels (trilinear), matching the CPU mirror.
+unsafe fn create_map_sampler(
+    device: VkHandle,
+    mip_levels: u32,
+) -> Result<VkHandle, ProbeOutcome> {
+    let info = SamplerCreateInfo {
+        s_type: ST_SAMPLER_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        mag_filter: VK_FILTER_LINEAR,
+        min_filter: VK_FILTER_LINEAR,
+        mipmap_mode: VK_SAMPLER_MIPMAP_MODE_LINEAR,
+        address_mode_u: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        address_mode_v: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        address_mode_w: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        mip_lod_bias: 0.0,
+        anisotropy_enable: 0,
+        max_anisotropy: 1.0,
+        compare_enable: 0,
+        compare_op: 0,
+        min_lod: 0.0,
+        max_lod: mip_levels as f32,
+        border_color: VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+        unnormalized_coordinates: 0,
+    };
+    let mut sampler: VkHandle = 0;
+    let r = vkCreateSampler(
+        device,
+        &info as *const SamplerCreateInfo as *const u8,
+        std::ptr::null(),
+        &mut sampler,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at(
+            "vkCreateSampler(planar reflection map)",
+            r,
+        ));
+    }
+    Ok(sampler)
+}
+
+/// RGBA16F sampled image with a full mip chain
+/// (create_fog_image is single-level; the map needs
+/// levels for the gloss lod).
+unsafe fn create_hdr_mip_image(
+    device: VkHandle,
+    type_flags: &[u32],
+    width: u32,
+    height: u32,
+    mip_levels: u32,
+) -> Result<FogImage, ProbeOutcome> {
+    let info = ImageCreateInfo {
+        s_type: ST_IMAGE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        image_type: VK_IMAGE_TYPE_2D,
+        format: VK_FORMAT_R16G16B16A16_SFLOAT,
+        extent: Extent3D { width, height, depth: 1 },
+        mip_levels,
+        array_layers: 1,
+        samples: VK_SAMPLE_COUNT_1,
+        tiling: VK_IMAGE_TILING_OPTIMAL,
+        usage: VK_IMAGE_USAGE_SAMPLED
+            | VK_IMAGE_USAGE_TRANSFER_DST,
+        sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+        queue_family_index_count: 0,
+        p_queue_family_indices: std::ptr::null(),
+        initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    let mut image: VkHandle = 0;
+    let r = vkCreateImage(device, &info, std::ptr::null(), &mut image);
+    if r != VK_SUCCESS {
+        return Err(err_at(
+            "vkCreateImage(planar reflection map)",
+            r,
+        ));
+    }
+    let mut req = MemoryRequirements {
+        size: 0,
+        alignment: 0,
+        memory_type_bits: 0,
+    };
+    vkGetImageMemoryRequirements(device, image, &mut req);
+    let memory = match allocate(
+        device,
+        type_flags,
+        &req,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL,
+        0,
+        "planar reflection map",
+    ) {
+        Ok(m) => m,
+        Err(e) => {
+            vkDestroyImage(device, image, std::ptr::null());
+            return Err(e);
+        }
+    };
+    let r = vkBindImageMemory(device, image, memory, 0);
+    if r != VK_SUCCESS {
+        vkFreeMemory(device, memory, std::ptr::null());
+        vkDestroyImage(device, image, std::ptr::null());
+        return Err(err_at(
+            "vkBindImageMemory(planar reflection map)",
+            r,
+        ));
+    }
+    let view_info = ImageViewCreateInfo {
+        s_type: ST_IMAGE_VIEW_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        image,
+        view_type: VK_IMAGE_VIEW_TYPE_2D,
+        format: VK_FORMAT_R16G16B16A16_SFLOAT,
+        components: ComponentMapping {
+            r: VK_COMPONENT_SWIZZLE_IDENTITY,
+            g: VK_COMPONENT_SWIZZLE_IDENTITY,
+            b: VK_COMPONENT_SWIZZLE_IDENTITY,
+            a: VK_COMPONENT_SWIZZLE_IDENTITY,
+        },
+        subresource_range: ImageSubresourceRange {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR,
+            base_mip_level: 0,
+            level_count: mip_levels,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+    };
+    let mut view: VkHandle = 0;
+    let r = vkCreateImageView(
+        device,
+        &view_info,
+        std::ptr::null(),
+        &mut view,
+    );
+    if r != VK_SUCCESS {
+        vkFreeMemory(device, memory, std::ptr::null());
+        vkDestroyImage(device, image, std::ptr::null());
+        return Err(err_at(
+            "vkCreateImageView(planar reflection map)",
+            r,
+        ));
+    }
+    Ok(FogImage { image, memory, view })
+}
+
+fn mip_barrier(
+    image: VkHandle,
+    level: u32,
+    src_access: u32,
+    dst_access: u32,
+    old_layout: u32,
+    new_layout: u32,
+) -> ImageMemoryBarrier {
+    ImageMemoryBarrier {
+        s_type: ST_IMAGE_MEMORY_BARRIER,
+        p_next: std::ptr::null(),
+        src_access_mask: src_access,
+        dst_access_mask: dst_access,
+        old_layout,
+        new_layout,
+        src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        image,
+        subresource_range: ImageSubresourceRange {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR,
+            base_mip_level: level,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+    }
+}
+
+/// Upload one mip level from staging and leave that
+/// level shader-read-only. One-shot command buffer per
+/// level (fog upload form).
+unsafe fn upload_mip_level(
+    device: VkHandle,
+    queue: VkHandle,
+    family: u32,
+    staging: &HostBuffer,
+    image: &FogImage,
+    level: u32,
+    width: u32,
+    height: u32,
+) -> Result<(), ProbeOutcome> {
+    let pool_info = CommandPoolCreateInfo {
+        s_type: ST_COMMAND_POOL_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        queue_family_index: family,
+    };
+    let mut pool: VkHandle = 0;
+    let r = vkCreateCommandPool(
+        device,
+        &pool_info,
+        std::ptr::null(),
+        &mut pool,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at(
+            "vkCreateCommandPool(planar reflection mip)",
+            r,
+        ));
+    }
+    let alloc_info = CommandBufferAllocateInfo {
+        s_type: ST_COMMAND_BUFFER_ALLOCATE_INFO,
+        p_next: std::ptr::null(),
+        command_pool: pool,
+        level: 0,
+        command_buffer_count: 1,
+    };
+    let mut cmd: VkHandle = 0;
+    let r = vkAllocateCommandBuffers(
+        device,
+        &alloc_info,
+        &mut cmd,
+    );
+    if r != VK_SUCCESS {
+        vkDestroyCommandPool(device, pool, std::ptr::null());
+        return Err(err_at(
+            "vkAllocateCommandBuffers(planar reflection mip)",
+            r,
+        ));
+    }
+    let begin_info = CommandBufferBeginInfo {
+        s_type: ST_COMMAND_BUFFER_BEGIN_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        p_inheritance_info: std::ptr::null(),
+    };
+    let r = vkBeginCommandBuffer(cmd, &begin_info);
+    if r != VK_SUCCESS {
+        vkDestroyCommandPool(device, pool, std::ptr::null());
+        return Err(err_at(
+            "vkBeginCommandBuffer(planar reflection mip)",
+            r,
+        ));
+    }
+    let to_dst = mip_barrier(
+        image.image,
+        level,
+        0,
+        VK_ACCESS_TRANSFER_WRITE,
+        VK_IMAGE_LAYOUT_UNDEFINED,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    );
+    vkCmdPipelineBarrier(
+        cmd,
+        VK_PIPELINE_STAGE_TOP_OF_PIPE,
+        VK_PIPELINE_STAGE_TRANSFER,
+        0,
+        0,
+        std::ptr::null(),
+        0,
+        std::ptr::null(),
+        1,
+        &to_dst,
+    );
+    let region = BufferImageCopy {
+        buffer_offset: 0,
+        buffer_row_length: 0,
+        buffer_image_height: 0,
+        image_subresource: ImageSubresourceLayers {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR,
+            mip_level: level,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+        image_offset: Offset3D { x: 0, y: 0, z: 0 },
+        image_extent: Extent3D { width, height, depth: 1 },
+    };
+    vkCmdCopyBufferToImage(
+        cmd,
+        staging.buffer,
+        image.image,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        1,
+        &region,
+    );
+    let to_read = mip_barrier(
+        image.image,
+        level,
+        VK_ACCESS_TRANSFER_WRITE,
+        VK_ACCESS_SHADER_READ,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    );
+    vkCmdPipelineBarrier(
+        cmd,
+        VK_PIPELINE_STAGE_TRANSFER,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER,
+        0,
+        0,
+        std::ptr::null(),
+        0,
+        std::ptr::null(),
+        1,
+        &to_read,
+    );
+    let r = vkEndCommandBuffer(cmd);
+    if r != VK_SUCCESS {
+        vkDestroyCommandPool(device, pool, std::ptr::null());
+        return Err(err_at(
+            "vkEndCommandBuffer(planar reflection mip)",
+            r,
+        ));
+    }
+    let submit = SubmitInfo {
+        s_type: ST_SUBMIT_INFO,
+        p_next: std::ptr::null(),
+        wait_semaphore_count: 0,
+        p_wait_semaphores: std::ptr::null(),
+        p_wait_dst_stage_mask: std::ptr::null(),
+        command_buffer_count: 1,
+        p_command_buffers: &cmd,
+        signal_semaphore_count: 0,
+        p_signal_semaphores: std::ptr::null(),
+    };
+    let fence_info = FenceCreateInfo {
+        s_type: ST_FENCE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+    };
+    let mut fence: VkHandle = 0;
+    let r = vkCreateFence(
+        device,
+        &fence_info,
+        std::ptr::null(),
+        &mut fence,
+    );
+    if r != VK_SUCCESS {
+        vkDestroyCommandPool(device, pool, std::ptr::null());
+        return Err(err_at(
+            "vkCreateFence(planar reflection mip)",
+            r,
+        ));
+    }
+    let r = vkQueueSubmit(queue, 1, &submit, fence);
+    if r != VK_SUCCESS {
+        vkDestroyFence(device, fence, std::ptr::null());
+        vkDestroyCommandPool(device, pool, std::ptr::null());
+        return Err(err_at(
+            "vkQueueSubmit(planar reflection mip)",
+            r,
+        ));
+    }
+    let r = vkWaitForFences(
+        device,
+        1,
+        &fence,
+        1,
+        0xffffffffffffffff,
+    );
+    vkDestroyFence(device, fence, std::ptr::null());
+    vkDestroyCommandPool(device, pool, std::ptr::null());
+    if r != VK_SUCCESS {
+        return Err(err_at(
+            "vkWaitForFences(planar reflection mip)",
+            r,
+        ));
+    }
+    Ok(())
+}
+
+/// Five-binding descriptor (fog pass descriptor caps at
+/// four; same shape, fixed arrays of five).
+unsafe fn create_reflection_descriptor(
+    device: VkHandle,
+    bindings: &[(u32, u32, u32)],
+    writes: &[WriteDescriptorSet],
+) -> Result<PassDescriptor, ProbeOutcome> {
+    let empty_binding = DescriptorSetLayoutBinding {
+        binding: 0,
+        descriptor_type: 0,
+        descriptor_count: 0,
+        stage_flags: 0,
+        p_immutable_samplers: std::ptr::null(),
+    };
+    let mut layout_bindings = [empty_binding; 5];
+    let mut i = 0usize;
+    while i < bindings.len() {
+        layout_bindings[i] = DescriptorSetLayoutBinding {
+            binding: bindings[i].0,
+            descriptor_type: bindings[i].1,
+            descriptor_count: 1,
+            stage_flags: bindings[i].2,
+            p_immutable_samplers: std::ptr::null(),
+        };
+        i += 1;
+    }
+    let layout_info = DescriptorSetLayoutCreateInfo {
+        s_type: ST_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        binding_count: bindings.len() as u32,
+        p_bindings: layout_bindings.as_ptr(),
+    };
+    let mut layout: VkHandle = 0;
+    let r = vkCreateDescriptorSetLayout(
+        device,
+        &layout_info as *const DescriptorSetLayoutCreateInfo
+            as *const u8,
+        std::ptr::null(),
+        &mut layout,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at(
+            "vkCreateDescriptorSetLayout(planar reflection)",
+            r,
+        ));
+    }
+    let pool_sizes = [
+        DescriptorPoolSize {
+            descriptor_type: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            descriptor_count: 1,
+        },
+        DescriptorPoolSize {
+            descriptor_type:
+                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            descriptor_count: 4,
+        },
+    ];
+    let pool_info = DescriptorPoolCreateInfo {
+        s_type: ST_DESCRIPTOR_POOL_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        max_sets: 1,
+        pool_size_count: 2,
+        p_pool_sizes: pool_sizes.as_ptr(),
+    };
+    let mut pool: VkHandle = 0;
+    let r = vkCreateDescriptorPool(
+        device,
+        &pool_info as *const DescriptorPoolCreateInfo as *const u8,
+        std::ptr::null(),
+        &mut pool,
+    );
+    if r != VK_SUCCESS {
+        vkDestroyDescriptorSetLayout(
+            device,
+            layout,
+            std::ptr::null(),
+        );
+        return Err(err_at(
+            "vkCreateDescriptorPool(planar reflection)",
+            r,
+        ));
+    }
+    let alloc_info = DescriptorSetAllocateInfo {
+        s_type: ST_DESCRIPTOR_SET_ALLOCATE_INFO,
+        p_next: std::ptr::null(),
+        descriptor_pool: pool,
+        descriptor_set_count: 1,
+        p_set_layouts: &layout,
+    };
+    let mut set: VkHandle = 0;
+    let r = vkAllocateDescriptorSets(
+        device,
+        &alloc_info as *const DescriptorSetAllocateInfo
+            as *const u8,
+        &mut set,
+    );
+    if r != VK_SUCCESS {
+        vkDestroyDescriptorPool(device, pool, std::ptr::null());
+        vkDestroyDescriptorSetLayout(
+            device,
+            layout,
+            std::ptr::null(),
+        );
+        return Err(err_at(
+            "vkAllocateDescriptorSets(planar reflection)",
+            r,
+        ));
+    }
+    let mut patched = [writes[0]; 5];
+    i = 0;
+    while i < writes.len() {
+        let mut w = writes[i];
+        w.dst_set = set;
+        patched[i] = w;
+        i += 1;
+    }
+    vkUpdateDescriptorSets(
+        device,
+        writes.len() as u32,
+        patched.as_ptr() as *const WriteDescriptorSet
+            as *const u8,
+        0,
+        std::ptr::null(),
+    );
+    Ok(PassDescriptor { layout, pool, set })
+}
+
+pub unsafe fn composite_inner(
+    device: VkHandle,
+    queue: VkHandle,
+    family: u32,
+    type_flags: &[u32],
+    chain: &mut ReflectionComposite,
+    uniform: &HostBuffer,
+    staging: &HostBuffer,
+    main_pixels: &[u8],
+    mask: &[u8],
+    map_chain: &HdrMipChain,
+    material: &FloorPlanarMaterial,
+    exposure_stops: f32,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, ProbeOutcome> {
+    let sampled = VK_IMAGE_USAGE_SAMPLED | VK_IMAGE_USAGE_TRANSFER_DST;
+    chain.main_img = create_fog_image(
+        device,
+        type_flags,
+        VK_FORMAT_R8G8B8A8_UNORM,
+        sampled,
+        VK_IMAGE_ASPECT_COLOR,
+        width,
+        height,
+        "planar reflection main",
+    )?;
+    chain.mask_img = create_fog_image(
+        device,
+        type_flags,
+        VK_FORMAT_R8G8B8A8_UNORM,
+        sampled,
+        VK_IMAGE_ASPECT_COLOR,
+        width,
+        height,
+        "planar reflection mask",
+    )?;
+    chain.main_hdr_img = create_fog_image(
+        device,
+        type_flags,
+        VK_FORMAT_R16G16B16A16_SFLOAT,
+        sampled,
+        VK_IMAGE_ASPECT_COLOR,
+        width,
+        height,
+        "planar reflection main hdr",
+    )?;
+    chain.map_img = create_hdr_mip_image(
+        device,
+        type_flags,
+        material.map_width,
+        material.map_height,
+        material.map_mip_levels,
+    )?;
+    chain.color_img = create_fog_image(
+        device,
+        type_flags,
+        VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT | VK_IMAGE_USAGE_TRANSFER_SRC,
+        VK_IMAGE_ASPECT_COLOR,
+        width,
+        height,
+        "planar reflection colour out",
+    )?;
+    rewrite_uniform(device, staging, main_pixels)?;
+    upload_upsample_image(
+        device,
+        queue,
+        family,
+        staging,
+        &chain.main_img,
+        width,
+        height,
+        VK_IMAGE_LAYOUT_UNDEFINED,
+    )?;
+    rewrite_uniform(device, staging, mask)?;
+    upload_upsample_image(
+        device,
+        queue,
+        family,
+        staging,
+        &chain.mask_img,
+        width,
+        height,
+        VK_IMAGE_LAYOUT_UNDEFINED,
+    )?;
+    rewrite_uniform(
+        device,
+        staging,
+        &main_hdr_f16_bytes(main_pixels, exposure_stops),
+    )?;
+    upload_upsample_image(
+        device,
+        queue,
+        family,
+        staging,
+        &chain.main_hdr_img,
+        width,
+        height,
+        VK_IMAGE_LAYOUT_UNDEFINED,
+    )?;
+    let mut level = 0usize;
+    while level < map_chain.levels.len() {
+        let (lw, lh, _) = map_chain.levels[level];
+        rewrite_uniform(
+            device,
+            staging,
+            &mip_level_f16_bytes(map_chain, level),
+        )?;
+        upload_mip_level(
+            device,
+            queue,
+            family,
+            staging,
+            &chain.map_img,
+            level as u32,
+            lw,
+            lh,
+        )?;
+        level += 1;
+    }
+    let readback_len = (width * height * 4) as usize;
+    let readback = map_geometry(upload_host_buffer(
+        device,
+        type_flags,
+        VK_BUFFER_USAGE_TRANSFER_DST,
+        &vec![0u8; readback_len],
+        "planar reflection readback buffer",
+    ))?;
+    chain.readback_buffer = readback.buffer;
+    chain.readback_memory = readback.memory;
+    chain.nearest_sampler = create_nearest_sampler(device)?;
+    chain.map_sampler =
+        create_map_sampler(device, material.map_mip_levels)?;
+    let bindings = [
+        (
+            REFL_BINDING_UNIFORM,
+            VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            VK_SHADER_STAGE_FRAGMENT,
+        ),
+        (
+            REFL_BINDING_MAIN,
+            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            VK_SHADER_STAGE_FRAGMENT,
+        ),
+        (
+            REFL_BINDING_MAP,
+            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            VK_SHADER_STAGE_FRAGMENT,
+        ),
+        (
+            REFL_BINDING_MASK,
+            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            VK_SHADER_STAGE_FRAGMENT,
+        ),
+        (
+            REFL_BINDING_MAIN_HDR,
+            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            VK_SHADER_STAGE_FRAGMENT,
+        ),
+    ];
+    let buffer_info = DescriptorBufferInfo {
+        buffer: uniform.buffer,
+        offset: 0,
+        range: uniform.size,
+    };
+    let main_info = DescriptorImageInfo {
+        sampler: chain.nearest_sampler,
+        image_view: chain.main_img.view,
+        image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
+    let map_info = DescriptorImageInfo {
+        sampler: chain.map_sampler,
+        image_view: chain.map_img.view,
+        image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
+    let mask_info = DescriptorImageInfo {
+        sampler: chain.nearest_sampler,
+        image_view: chain.mask_img.view,
+        image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
+    let main_hdr_info = DescriptorImageInfo {
+        sampler: chain.nearest_sampler,
+        image_view: chain.main_hdr_img.view,
+        image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
+    let writes = [
+        buffer_write(REFL_BINDING_UNIFORM, &buffer_info),
+        image_write(REFL_BINDING_MAIN, &main_info),
+        image_write(REFL_BINDING_MAP, &map_info),
+        image_write(REFL_BINDING_MASK, &mask_info),
+        image_write(REFL_BINDING_MAIN_HDR, &main_hdr_info),
+    ];
+    chain.descriptor =
+        create_reflection_descriptor(device, &bindings, &writes)?;
+    chain.layout =
+        create_pipeline_layout(device, chain.descriptor.layout)?;
+    chain.vertex_module = create_shader_module(
+        device,
+        FOG_VERTEX_SPIRV,
+        "vkCreateShaderModule(planar reflection fullscreen)",
+    )?;
+    chain.fragment_module = create_shader_module(
+        device,
+        REFL_FRAGMENT_SPIRV,
+        "vkCreateShaderModule(planar reflection composite)",
+    )?;
+    chain.render_pass = create_color_render_pass(
+        device,
+        VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    )?;
+    chain.framebuffer = create_framebuffer(
+        device,
+        chain.render_pass,
+        &[chain.color_img.view],
+        width,
+        height,
+    )?;
+    chain.pipeline = create_pass_pipeline(
+        device,
+        chain.vertex_module,
+        chain.fragment_module,
+        chain.layout,
+        chain.render_pass,
+        width,
+        height,
+        1,
+        false,
+        false,
+    )?;
+    let mut first: Vec<u8> = Vec::new();
+    let mut run = 0usize;
+    while run < 2 {
+        let submit = PassSubmit {
+            render_pass: chain.render_pass,
+            framebuffer: chain.framebuffer,
+            pipeline: chain.pipeline,
+            layout: chain.layout,
+            set: chain.descriptor.set,
+            vertex_buffer: 0,
+            vertex_count: 3,
+            clear: [
+                0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                0.0, 0.0, 0.0,
+            ],
+            clear_count: 1,
+            copy_image: chain.color_img.image,
+        };
+        let pixels = match submit_pass(
+            device,
+            queue,
+            family,
+            &submit,
+            width,
+            height,
+            chain.readback_buffer,
+            chain.readback_memory,
+        )? {
+            Some(p) => p,
+            None => {
+                return Err(ProbeOutcome::Err(String::from(
+                    "planar reflection composite produced no \
+                     readback pixels (bug)",
+                )));
+            }
+        };
+        if run == 0 {
+            first = pixels;
+        } else {
+            if pixels != first {
+                let mut diff = 0usize;
+                let mut i = 0usize;
+                while i < pixels.len() {
+                    if pixels[i] != first[i] {
+                        diff += 1;
+                    }
+                    i += 1;
+                }
+                return Err(ProbeOutcome::Err(format!(
+                    "planar reflection composite rerun \
+                     differs in {} of {} bytes \
+                     (nondeterminism / noise)",
+                    diff,
+                    pixels.len()
+                )));
+            }
+            println!(
+                "gpu: planar reflection composite rerun \
+                 byte-identical (deterministic, no noise)"
+            );
+        }
+        run += 1;
+    }
+    Ok(first)
+}

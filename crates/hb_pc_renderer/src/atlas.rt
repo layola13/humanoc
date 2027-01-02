@@ -1,0 +1,478 @@
+// PlayCanvas light texture atlas slot organisation, copied from
+// playcanvas/engine (MIT) src/scene/lighting/light-texture-atlas.js
+// at c76b6ff. One atlas geometry serves both the shadow atlas and
+// the cookie atlas (same slot rects, different textures).
+//
+// Copied exactly: subdivide() (automatic split = ceil(sqrt(n))
+// equal grid; explicit atlasSplit with optional second level;
+// slots sorted descending by size = floor(rect.w * 1024)),
+// collectLights() filtering (visible this frame, shadow needs
+// shadowsEnabled && castShadows, cookie needs cookiesEnabled &&
+// cookie; sorted by maxScreenSize descending), the two-pass slot
+// assignment in update() (pass 1 preserves a same-size slot the
+// light already owns at the same atlas version, pass 2 fills the
+// rest in order), omni cube faces in a 3x3 sub-grid with offsets
+// [(0,0),(0,1),(1,0),(1,1),(2,0),(2,1)], and the spot scissor
+// inset of 4/atlasResolution on each side.
+// Deviation, registered: lights beyond the slot count are
+// reported in `dropped` (upstream silently leaves them
+// unallocated); duplicate light ids are a loud error.
+
+use crate::error::{check_finite, PcError, PcResult};
+use crate::lighting::LightingParams;
+
+/// Normalised atlas rect (x, y, w, h), upstream Vec4.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AtlasRect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AtlasSlot {
+    pub rect: AtlasRect,
+    /// floor(rect.w * 1024), upstream Slot.size.
+    pub size: i64,
+}
+
+fn slot_of(rect: AtlasRect) -> AtlasSlot {
+    AtlasSlot { rect, size: (rect.w * 1024.0).floor() as i64 }
+}
+
+/// ceil(sqrt(n)) for n >= 1 without float sqrt edge cases.
+fn ceil_sqrt(n: i64) -> i64 {
+    let mut g = 1i64;
+    while g * g < n {
+        g += 1;
+    }
+    g
+}
+
+/// subdivide(): slot rects for `num_lights` atlas users.
+/// Explicit split: split[0] top grid; entry 1 + i*split[0] + j
+/// > 1 subdivides cell (i, j) again. Missing entries = no
+/// second level. Result sorted descending by slot size (stable
+/// for equal sizes, matching JS sort stability).
+pub fn subdivide(num_lights: i64, atlas_split: Option<&Vec<i64>>) -> PcResult<Vec<AtlasSlot>> {
+    if num_lights < 0 {
+        return Err(PcError::new("subdivide num_lights negative"));
+    }
+    let mut split: Vec<i64> = Vec::new();
+    match atlas_split {
+        Some(s) => {
+            if s.is_empty() || s[0] < 1 {
+                return Err(PcError::new("atlas_split[0] must be >= 1"));
+            }
+            let mut i = 0;
+            while i < s.len() {
+                split.push(s[i]);
+                i += 1;
+            }
+        }
+        None => {
+            // automatic: equal squares; 0 lights still yields the
+            // single placeholder slot upstream allocates.
+            split.push(if num_lights <= 1 { 1 } else { ceil_sqrt(num_lights) });
+        }
+    }
+    let mut slots: Vec<AtlasSlot> = Vec::new();
+    let split_count = split[0];
+    if split_count > 1 {
+        let inv = 1.0 / split_count as f64;
+        let mut i = 0i64;
+        while i < split_count {
+            let mut j = 0i64;
+            while j < split_count {
+                let rect = AtlasRect {
+                    x: i as f64 * inv,
+                    y: j as f64 * inv,
+                    w: inv,
+                    h: inv,
+                };
+                let idx = (1 + i * split_count + j) as usize;
+                let next = if idx < split.len() { split[idx] } else { 0 };
+                if next > 1 {
+                    let inv_next = inv / next as f64;
+                    let mut x = 0i64;
+                    while x < next {
+                        let mut y = 0i64;
+                        while y < next {
+                            slots.push(slot_of(AtlasRect {
+                                x: rect.x + x as f64 * inv_next,
+                                y: rect.y + y as f64 * inv_next,
+                                w: inv_next,
+                                h: inv_next,
+                            }));
+                            y += 1;
+                        }
+                        x += 1;
+                    }
+                } else {
+                    slots.push(slot_of(rect));
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+    } else {
+        slots.push(slot_of(AtlasRect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }));
+    }
+    // Stable descending sort by size (insertion sort; slot counts
+    // are bounded by light counts).
+    let mut a = 1;
+    while a < slots.len() {
+        let mut b = a;
+        while b > 0 && slots[b - 1].size < slots[b].size {
+            let tmp = slots[b - 1];
+            slots[b - 1] = slots[b];
+            slots[b] = tmp;
+            b -= 1;
+        }
+        a += 1;
+    }
+    Ok(slots)
+}
+
+/// One local (omni/spot) light as the atlas sees it.
+#[derive(Clone, Copy, Debug)]
+pub struct AtlasLight {
+    pub id: i64,
+    pub visible_this_frame: bool,
+    pub cast_shadows: bool,
+    pub has_cookie: bool,
+    /// Largest screen size over cameras this frame; slot order key.
+    pub max_screen_size: f64,
+    /// Slot owned last frame and the atlas version it was taken at.
+    pub prev_slot: Option<usize>,
+    pub prev_version: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AtlasAssignment {
+    pub light_id: i64,
+    pub slot_index: usize,
+    pub rect: AtlasRect,
+    /// True when the slot content must be re-rendered (new slot);
+    /// false for a preserved same-size slot.
+    pub reassigned: bool,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct AtlasResult {
+    pub slots: Vec<AtlasSlot>,
+    pub assignments: Vec<AtlasAssignment>,
+    pub needs_shadow_atlas: bool,
+    pub needs_cookie_atlas: bool,
+    /// Atlas users that got no slot (upstream: silently skipped).
+    pub dropped: Vec<i64>,
+}
+
+/// collectLights() + update() assignment. `version` is the atlas
+/// version (bumped upstream whenever slot configuration or atlas
+/// texture changes); preservation only applies at equal version.
+pub fn assign_atlas(
+    lights: &Vec<AtlasLight>,
+    params: &LightingParams,
+    version: u64,
+) -> PcResult<AtlasResult> {
+    let mut seen: Vec<i64> = Vec::new();
+    let mut users: Vec<AtlasLight> = Vec::new();
+    let mut needs_shadow = false;
+    let mut needs_cookie = false;
+    let mut i = 0;
+    while i < lights.len() {
+        let l = lights[i];
+        check_finite("max_screen_size", l.max_screen_size)?;
+        let mut dup = false;
+        let mut k = 0;
+        while k < seen.len() {
+            if seen[k] == l.id {
+                dup = true;
+            }
+            k += 1;
+        }
+        if dup {
+            return Err(PcError::new("duplicate atlas light id"));
+        }
+        seen.push(l.id);
+        if params.cookies_enabled || params.shadows_enabled {
+            if l.visible_this_frame {
+                let light_shadow = params.shadows_enabled && l.cast_shadows;
+                let light_cookie = params.cookies_enabled && l.has_cookie;
+                needs_shadow = needs_shadow || light_shadow;
+                needs_cookie = needs_cookie || light_cookie;
+                if light_shadow || light_cookie {
+                    users.push(l);
+                }
+            }
+        }
+        i += 1;
+    }
+    // Sort users by maxScreenSize descending (stable).
+    let mut a = 1;
+    while a < users.len() {
+        let mut b = a;
+        while b > 0 && users[b - 1].max_screen_size < users[b].max_screen_size {
+            let tmp = users[b - 1];
+            users[b - 1] = users[b];
+            users[b] = tmp;
+            b -= 1;
+        }
+        a += 1;
+    }
+    let slots = if needs_shadow || needs_cookie {
+        subdivide(users.len() as i64, params.atlas_split.as_ref())?
+    } else {
+        Vec::new()
+    };
+    let assign_count = if users.len() < slots.len() { users.len() } else { slots.len() };
+    let mut slot_used: Vec<bool> = Vec::new();
+    let mut slot_light: Vec<i64> = Vec::new();
+    let mut s = 0;
+    while s < slots.len() {
+        slot_used.push(false);
+        slot_light.push(-1);
+        s += 1;
+    }
+    // Which slot each user index got, and whether it was preserved.
+    let mut got: Vec<Option<usize>> = Vec::new();
+    let mut preserved: Vec<bool> = Vec::new();
+    let mut u = 0;
+    while u < users.len() {
+        got.push(None);
+        preserved.push(false);
+        u += 1;
+    }
+    // Previous owner per slot, from prev_slot claims at this version.
+    let mut prev_owner: Vec<i64> = Vec::new();
+    let mut s2 = 0;
+    while s2 < slots.len() {
+        prev_owner.push(-1);
+        s2 += 1;
+    }
+    let mut u2 = 0;
+    while u2 < users.len() {
+        if users[u2].prev_version == version {
+            if let Some(ps) = users[u2].prev_slot {
+                if ps < slots.len() {
+                    prev_owner[ps] = users[u2].id;
+                }
+            }
+        }
+        u2 += 1;
+    }
+    // Pass 1: preserve same-size previously owned slots. Upstream
+    // only preserves for castShadows lights (cookie-only lights
+    // re-take a slot every frame); copied as-is.
+    let mut i1 = 0;
+    while i1 < assign_count {
+        let l = users[i1];
+        if l.cast_shadows && l.prev_version == version {
+            if let Some(ps) = l.prev_slot {
+                if ps < slots.len() && prev_owner[ps] == l.id
+                    && slots[ps].size == slots[i1].size && !slot_used[ps]
+                {
+                    slot_used[ps] = true;
+                    slot_light[ps] = l.id;
+                    got[i1] = Some(ps);
+                    preserved[i1] = true;
+                }
+            }
+        }
+        i1 += 1;
+    }
+    // Pass 2: fill unassigned users from the first free slots.
+    let mut assignments: Vec<AtlasAssignment> = Vec::new();
+    let mut dropped: Vec<i64> = Vec::new();
+    let mut i2 = 0;
+    while i2 < users.len() {
+        if i2 >= assign_count {
+            dropped.push(users[i2].id);
+            i2 += 1;
+            continue;
+        }
+        if got[i2].is_none() {
+            let mut free = 0usize;
+            while free < slots.len() && slot_used[free] {
+                free += 1;
+            }
+            if free >= slots.len() {
+                dropped.push(users[i2].id);
+                i2 += 1;
+                continue;
+            }
+            slot_used[free] = true;
+            slot_light[free] = users[i2].id;
+            got[i2] = Some(free);
+        }
+        let idx = got[i2].unwrap();
+        assignments.push(AtlasAssignment {
+            light_id: users[i2].id,
+            slot_index: idx,
+            rect: slots[idx].rect,
+            reassigned: !preserved[i2],
+        });
+        i2 += 1;
+    }
+    Ok(AtlasResult {
+        slots,
+        assignments,
+        needs_shadow_atlas: needs_shadow,
+        needs_cookie_atlas: needs_cookie,
+        dropped,
+    })
+}
+
+/// Omni cube face rect inside a slot: 3x3 sub-grid, face offsets
+/// [(0,0),(0,1),(1,0),(1,1),(2,0),(2,1)] (setupSlot).
+pub fn cube_face_rect(slot: AtlasRect, face: i64) -> PcResult<AtlasRect> {
+    let offsets = [(0.0f64, 0.0f64), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0), (2.0, 0.0), (2.0, 1.0)];
+    if face < 0 || face > 5 {
+        return Err(PcError::new("cube face out of [0,5]"));
+    }
+    let small = slot.w / 3.0;
+    let o = offsets[face as usize];
+    Ok(AtlasRect {
+        x: slot.x + small * o.0,
+        y: slot.y + small * o.1,
+        w: small,
+        h: small,
+    })
+}
+
+/// Spot viewport inset: scissorVec = 4/resolution on each side
+/// (leave a gap so PCF does not sample the neighbouring tile).
+pub fn spot_viewport_rect(slot: AtlasRect, atlas_resolution: i64) -> PcResult<AtlasRect> {
+    if atlas_resolution < 32 {
+        return Err(PcError::new("atlas resolution below 32"));
+    }
+    let inset = 4.0 / atlas_resolution as f64;
+    Ok(AtlasRect {
+        x: slot.x + inset,
+        y: slot.y + inset,
+        w: slot.w - 2.0 * inset,
+        h: slot.h - 2.0 * inset,
+    })
+}
+
+/// shadowEdgePixels: extra pixels rendered past the required
+/// shadow camera angle (one more than the filter reaches).
+pub const SHADOW_EDGE_PIXELS: i64 = 3;
+
+fn light(id: i64, size: f64, cast: bool, cookie: bool) -> AtlasLight {
+    AtlasLight {
+        id,
+        visible_this_frame: true,
+        cast_shadows: cast,
+        has_cookie: cookie,
+        max_screen_size: size,
+        prev_slot: None,
+        prev_version: 0,
+    }
+}
+
+pub fn selftest() -> PcResult<usize> {
+    let mut passed = 0usize;
+    // Automatic split: 5 lights -> 3x3 grid of 9 equal slots.
+    let slots = subdivide(5, None)?;
+    if slots.len() != 9 || slots[0].size != 341 {
+        return Err(PcError::new("selftest: auto subdivide wrong"));
+    }
+    let one = subdivide(1, None)?;
+    if one.len() != 1 || one[0].rect.w != 1.0 || one[0].size != 1024 {
+        return Err(PcError::new("selftest: single slot wrong"));
+    }
+    passed += 1;
+    // Explicit split [2, 2,0,0,0]: one cell subdivides into 4,
+    // total 3 big + 4 small, big first after descending sort.
+    let mut split: Vec<i64> = Vec::new();
+    split.push(2);
+    split.push(2);
+    split.push(0);
+    split.push(0);
+    split.push(0);
+    let slots2 = subdivide(7, Some(&split))?;
+    if slots2.len() != 7 || slots2[0].size != 512 || slots2[6].size != 256 {
+        return Err(PcError::new("selftest: explicit subdivide wrong"));
+    }
+    passed += 1;
+    // Assignment order = maxScreenSize descending; invisible and
+    // non-casting (shadows on, cookies off) lights are excluded.
+    let params = LightingParams::new(true, 8192)?;
+    let mut lights: Vec<AtlasLight> = Vec::new();
+    lights.push(light(1, 0.2, true, false));
+    lights.push(light(2, 0.9, true, false));
+    lights.push(light(3, 0.5, false, true));
+    let mut hidden = light(4, 1.0, true, false);
+    hidden.visible_this_frame = false;
+    lights.push(hidden);
+    let r = assign_atlas(&lights, &params, 1)?;
+    if r.assignments.len() != 2 || r.assignments[0].light_id != 2
+        || r.assignments[1].light_id != 1 || !r.needs_shadow_atlas
+        || r.needs_cookie_atlas || !r.dropped.is_empty()
+    {
+        return Err(PcError::new("selftest: atlas assignment wrong"));
+    }
+    passed += 1;
+    // Preservation: same version + same size keeps the slot and
+    // reports reassigned=false; version bump forces reassignment.
+    let mut lights2: Vec<AtlasLight> = Vec::new();
+    let mut a = light(1, 0.2, true, false);
+    a.prev_slot = Some(r.assignments[1].slot_index);
+    a.prev_version = 1;
+    let mut b = light(2, 0.9, true, false);
+    b.prev_slot = Some(r.assignments[0].slot_index);
+    b.prev_version = 1;
+    lights2.push(a);
+    lights2.push(b);
+    let r2 = assign_atlas(&lights2, &params, 1)?;
+    if r2.assignments[0].reassigned || r2.assignments[1].reassigned
+        || r2.assignments[0].slot_index != r.assignments[0].slot_index
+    {
+        return Err(PcError::new("selftest: slot preservation wrong"));
+    }
+    let r3 = assign_atlas(&lights2, &params, 2)?;
+    if !r3.assignments[0].reassigned {
+        return Err(PcError::new("selftest: version bump must reassign"));
+    }
+    passed += 1;
+    // Overflow is reported, not silent: explicit 1-slot split,
+    // 2 users -> 1 assigned, 1 dropped.
+    let mut p2 = LightingParams::new(true, 8192)?;
+    let mut s1: Vec<i64> = Vec::new();
+    s1.push(1);
+    p2.set_atlas_split(Some(s1))?;
+    let r4 = assign_atlas(&lights2, &p2, 1)?;
+    if r4.assignments.len() != 1 || r4.dropped.len() != 1 {
+        return Err(PcError::new("selftest: atlas overflow not reported"));
+    }
+    passed += 1;
+    // Cube face + spot inset geometry.
+    let face = cube_face_rect(AtlasRect { x: 0.0, y: 0.0, w: 0.9, h: 0.9 }, 5)?;
+    if face.x < 0.599 || face.x > 0.601 || face.y < 0.299 || face.y > 0.301
+        || cube_face_rect(face, 6).is_ok()
+    {
+        return Err(PcError::new("selftest: cube face rect wrong"));
+    }
+    let vp = spot_viewport_rect(AtlasRect { x: 0.0, y: 0.0, w: 0.5, h: 0.5 }, 2048)?;
+    if vp.x <= 0.0 || vp.w >= 0.5 || spot_viewport_rect(vp, 16).is_ok() {
+        return Err(PcError::new("selftest: spot viewport inset wrong"));
+    }
+    passed += 1;
+    // Negative: duplicate ids, NaN screen size.
+    let mut dup: Vec<AtlasLight> = Vec::new();
+    dup.push(light(1, 0.1, true, false));
+    dup.push(light(1, 0.2, true, false));
+    let mut nan_lights: Vec<AtlasLight> = Vec::new();
+    nan_lights.push(light(9, f64::NAN, true, false));
+    if assign_atlas(&dup, &params, 1).is_ok()
+        || assign_atlas(&nan_lights, &params, 1).is_ok()
+        || subdivide(-1, None).is_ok()
+    {
+        return Err(PcError::new("selftest: atlas negative probe accepted"));
+    }
+    passed += 1;
+    Ok(passed)
+}

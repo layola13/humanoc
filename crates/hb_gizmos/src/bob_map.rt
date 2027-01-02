@@ -1,0 +1,263 @@
+// Gizmo -> bob lowering. Bob has no line/overlay primitive: it
+// path-traces solid geometry (.pipe / eval --fast). A gizmo segment
+// therefore lowers to a thin `tube([(x,y,z),(x,y,z)], r=...)` solid
+// (bob pipe(ro,ri,h) is a hollow axis-aligned pipe, NOT a segment;
+// tube is the segment primitive) with a mat() material —
+// APPROXIMATE by construction: width is world-space, no depth
+// bias, no dotted/dashed style, no joints, gradient end color and
+// linear->sRGB conversion are flagged in `blocked`, not faked.
+// plan_lines are typed data for hb_plugins_bob pipe_writer (only
+// .pipe writer, AGENTS.md); line shape verified against the real
+// bob binary (eval --fast --json). Overlay/preview raster
+// consumption (hb_render Overlay phase) reads the buffer directly
+// and does not need this lowering.
+
+use hb_math::vec3::Vec3;
+
+use crate::buffer::{GizmoBuffer, LinearRgba};
+use crate::config::{GizmoConfig, GizmoLineStyle};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BobSegment {
+    pub start: Vec3,
+    pub end: Vec3,
+    /// Tube radius in world units (line width / 2 when perspective,
+    /// else caller-supplied world width / 2 — see `lower`).
+    pub radius: f32,
+    /// Start color; gradient end color is lost in bob lowering
+    /// (single material per tube) and flagged via `gradient_lost`.
+    pub color: LinearRgba,
+    pub gradient_lost: bool,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct BobLowering {
+    pub segments: Vec<BobSegment>,
+    /// True when config features bob cannot express were present
+    /// (dotted/dashed style, depth bias, non-solid joints).
+    pub style_lost: bool,
+    pub gradients_lost: usize,
+}
+
+/// Lower list segments + expanded strips. `world_width` is used when
+/// the config line is screen-space (perspective=false): bob has no
+/// screen space, so the caller must pick a world width explicitly —
+/// passing a non-positive/non-finite width refuses the whole lowering
+/// (None) rather than guessing.
+pub fn lower(
+    buffer: &GizmoBuffer,
+    config: GizmoConfig,
+    world_width: f32,
+) -> Option<BobLowering> {
+    if !config.validate() || !buffer.validate() {
+        return None;
+    }
+    let width = if config.line.perspective {
+        config.line.width
+    } else {
+        world_width
+    };
+    if !width.is_finite() || width <= 0.0 {
+        return None;
+    }
+    let mut all = GizmoBuffer::new();
+    all.append(buffer);
+    buffer.expand_strips(&mut all);
+
+    let style_lost = match config.line.style {
+        GizmoLineStyle::Solid => false,
+        _ => true,
+    } || config.depth_bias != 0.0;
+
+    let mut segments: Vec<BobSegment> = Vec::new();
+    let mut gradients_lost = 0usize;
+    let mut i = 0usize;
+    while i + 1 < all.list_positions.len() {
+        let start_color = all.list_colors[i];
+        let end_color = all.list_colors[i + 1];
+        let gradient_lost = start_color != end_color;
+        if gradient_lost {
+            gradients_lost += 1;
+        }
+        segments.push(BobSegment {
+            start: all.list_positions[i],
+            end: all.list_positions[i + 1],
+            radius: width * 0.5,
+            color: start_color,
+            gradient_lost,
+        });
+        i += 2;
+    }
+    Some(BobLowering { segments, style_lost, gradients_lost })
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct BobPlanLines {
+    pub plan_lines: Vec<String>,
+    pub blocked: Vec<&'static str>,
+}
+
+fn fmt_num(v: f32) -> Option<String> {
+    let v = v as f64;
+    if !v.is_finite() || v > 1.0e12 || v < -1.0e12 {
+        return None;
+    }
+    let mut out = String::new();
+    let neg = v < 0.0;
+    let a = if neg { -v } else { v };
+    let scaled = (a * 1000000.0 + 0.5) as u64;
+    if scaled == 0 {
+        out.push_str("0");
+        return Some(out);
+    }
+    if neg {
+        out.push_str("-");
+    }
+    push_u64(&mut out, scaled / 1000000);
+    let frac = scaled % 1000000;
+    if frac != 0 {
+        out.push_str(".");
+        let mut digits = [0u8; 6];
+        let mut f = frac;
+        let mut i = 6;
+        while i > 0 {
+            i -= 1;
+            digits[i] = b'0' + (f % 10) as u8;
+            f /= 10;
+        }
+        let mut last = 6;
+        while last > 0 && digits[last - 1] == b'0' {
+            last -= 1;
+        }
+        let mut k = 0;
+        while k < last {
+            out.push(digits[k] as char);
+            k += 1;
+        }
+    }
+    Some(out)
+}
+
+fn push_u64(out: &mut String, mut v: u64) {
+    if v == 0 {
+        out.push_str("0");
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut n = 0;
+    while v > 0 {
+        buf[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        out.push(buf[n] as char);
+    }
+}
+
+fn point(v: Vec3) -> Option<String> {
+    let mut out = String::new();
+    out.push_str("(");
+    out.push_str(fmt_num(v.x)?.as_str());
+    out.push_str(", ");
+    out.push_str(fmt_num(v.y)?.as_str());
+    out.push_str(", ");
+    out.push_str(fmt_num(v.z)?.as_str());
+    out.push_str(")");
+    Some(out)
+}
+
+fn is_identifier(name: &str) -> bool {
+    let b = name.as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    let first = b[0];
+    if !(first == b'_' || (first >= b'a' && first <= b'z')) {
+        return false;
+    }
+    let mut i = 1;
+    while i < b.len() {
+        let c = b[i];
+        if !(c == b'_' || (c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9')) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Render a lowering as bob plan lines:
+/// `<prefix>_<i> = tube([start, end], r=radius) | mat("gizmo",
+/// color=(r, g, b)[, alpha=a])`. Zero-length segments refuse the
+/// whole plan (None) instead of emitting a degenerate tube.
+/// Colors are LinearRgba clamped to 0..1; bob mat color is sRGB,
+/// so non-trivial channels are flagged approximate in `blocked`
+/// (exact conversion is hb_color's, not a gizmos dependency).
+pub fn plan_lines(lowering: &BobLowering, prefix: &str) -> Option<BobPlanLines> {
+    if !is_identifier(prefix) {
+        return None;
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut color_approx = false;
+    let mut i = 0usize;
+    while i < lowering.segments.len() {
+        let seg = &lowering.segments[i];
+        if !seg.start.is_finite() || !seg.end.is_finite()
+            || !seg.radius.is_finite() || seg.radius <= 0.0
+            || !seg.color.is_finite()
+        {
+            return None;
+        }
+        if seg.start.sub(seg.end).length_squared() == 0.0 {
+            return None;
+        }
+        let channels = [seg.color.red, seg.color.green, seg.color.blue];
+        let mut c = 0;
+        while c < 3 {
+            if channels[c] > 0.0 && channels[c] < 1.0 {
+                color_approx = true;
+            }
+            c += 1;
+        }
+        let mut line = String::new();
+        line.push_str(prefix);
+        line.push_str("_");
+        push_u64(&mut line, i as u64);
+        line.push_str(" = tube([");
+        line.push_str(point(seg.start)?.as_str());
+        line.push_str(", ");
+        line.push_str(point(seg.end)?.as_str());
+        line.push_str("], r=");
+        line.push_str(fmt_num(seg.radius)?.as_str());
+        line.push_str(") | mat(\"gizmo\", color=(");
+        line.push_str(fmt_num(seg.color.red.max(0.0).min(1.0))?.as_str());
+        line.push_str(", ");
+        line.push_str(fmt_num(seg.color.green.max(0.0).min(1.0))?.as_str());
+        line.push_str(", ");
+        line.push_str(fmt_num(seg.color.blue.max(0.0).min(1.0))?.as_str());
+        line.push_str(")");
+        if seg.color.alpha < 1.0 {
+            if seg.color.alpha < 0.0 {
+                return None;
+            }
+            line.push_str(", alpha=");
+            line.push_str(fmt_num(seg.color.alpha)?.as_str());
+        }
+        line.push_str(")");
+        lines.push(line);
+        i += 1;
+    }
+    let mut blocked: Vec<&'static str> = Vec::new();
+    if lowering.gradients_lost > 0 {
+        blocked.push("gradient_end_color (single mat per tube)");
+    }
+    if lowering.style_lost {
+        blocked.push("line_style_depth_bias_joints (bob tube has none)");
+    }
+    if color_approx {
+        blocked.push("linear_to_srgb_color (clamped linear values emitted; hb_color owns conversion)");
+    }
+    Some(BobPlanLines { plan_lines: lines, blocked })
+}

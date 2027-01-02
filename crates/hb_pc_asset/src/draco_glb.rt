@@ -1,0 +1,908 @@
+// Draco GLB -> plain GLB transcoding for the bob path
+// (KHR_draco_mesh_compression wiring, docs/PC_DRACO.md).
+// Consumes decode_draco_mesh per primitive, binds
+// attributes by the extension's unique-id map (never by
+// slot order), bakes the full node transform chain plus
+// an optional upstream entity transform into
+// POSITION/NORMAL/TANGENT bytes (the hdr/dof baked
+// form: bob part loading is per named node, node
+// transforms stripped), and emits a flat GLB: one node
+// + one single-primitive mesh per source primitive
+// instance, named draco_prim_<i> in scene traversal
+// order. Materials/textures/samplers are copied
+// verbatim; image bytes relocate into the new BIN
+// (mime kept: EXT_texture_webp images stay webp here,
+// the example gen transcodes them to PNG via ffmpeg,
+// cf. playcanvas_depth_of_field). Exact-duplicate
+// triangles (sorted position triples, bit-exact) are
+// degenerated in place and counted: bob verify
+// fail-closes on doubled faces (cf. ink/taa dedup).
+//
+// Loud blocked, never proxied: a primitive without the
+// Draco extension, non-triangle mode, morph targets,
+// skin/animation/camera/light nodes, external image
+// uri, multi-buffer GLB, decoded attributes the
+// primitive does not declare. Accessor count mismatch
+// against the decoded point/index count is counted in
+// the report, not fatal (car-concept carries 16 prims
+// whose accessor counts exceed the decoded points;
+// wiring uses the decoded geometry, PC_DRACO.md).
+
+use crate::draco::decode_draco_mesh;
+use crate::draco_glb_write::{
+    jf64, jnum, jobj, jstr, pair, write_json, BinWriter,
+};
+use crate::error::{str_of, PcAssetError, PcAssetResult};
+use crate::gltf_glb::split_glb;
+use crate::gltf_json::{parse_json_str, Json};
+
+/// Upstream entity transform in glTF Y-up space,
+/// applied outermost: translate * rotateY * scale.
+#[derive(Clone, Copy, Debug)]
+pub struct DracoGlbTransform {
+    pub scale: (f64, f64, f64),
+    pub rotate_y_deg: f64,
+    pub translate: (f64, f64, f64),
+}
+
+impl DracoGlbTransform {
+    pub fn identity() -> DracoGlbTransform {
+        DracoGlbTransform {
+            scale: (1.0, 1.0, 1.0),
+            rotate_y_deg: 0.0,
+            translate: (0.0, 0.0, 0.0),
+        }
+    }
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct DracoPrimStat {
+    /// Output node/mesh name, draco_prim_<i>.
+    pub name: String,
+    /// Source node name ("" when unnamed).
+    pub node_name: String,
+    pub material: Option<usize>,
+    pub points: usize,
+    pub indices: usize,
+    /// Transformed POSITION bounds, glTF Y-up.
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+    pub deduped_tris: usize,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct DracoGlbReport {
+    pub prims: Vec<DracoPrimStat>,
+    pub points: usize,
+    pub indices: usize,
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+    pub deduped_tris: usize,
+    /// Prims whose declared accessor counts differ from
+    /// the decoded counts (decoded geometry wins).
+    pub accessor_mismatch_prims: usize,
+}
+
+fn err(msg: &str) -> PcAssetError {
+    PcAssetError::named("draco glb transcode", msg)
+}
+
+fn err_at(what: &str, name: &str) -> PcAssetError {
+    let mut s = str_of(what);
+    s.push_str(": ");
+    s.push_str(name);
+    PcAssetError::named("draco glb transcode", s.as_str())
+}
+
+// ---- JSON access helpers ----
+
+fn arr_of<'a>(v: Option<&'a Json>, what: &str)
+    -> PcAssetResult<&'a Vec<Json>>
+{
+    match v {
+        Some(Json::Arr(items)) => Ok(items),
+        _ => Err(err_at("missing or not an array", what)),
+    }
+}
+
+fn opt_arr<'a>(v: Option<&'a Json>) -> Vec<&'a Json> {
+    match v {
+        Some(Json::Arr(items)) => {
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < items.len() {
+                out.push(&items[i]);
+                i += 1;
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn num_of(v: Option<&Json>, what: &str) -> PcAssetResult<f64> {
+    match v {
+        Some(Json::Num(n)) => Ok(*n),
+        _ => Err(err_at("missing or not a number", what)),
+    }
+}
+
+fn count_of(v: Option<&Json>, what: &str) -> PcAssetResult<usize> {
+    let n = num_of(v, what)?;
+    if n < 0.0 || n != n.floor() || n > 1.0e9 {
+        return Err(err_at("not a non-negative integer", what));
+    }
+    Ok(n as usize)
+}
+
+fn str_field(v: &Json, key: &str) -> String {
+    match v.get(key) {
+        Some(Json::Str(s)) => s.clone(),
+        _ => String::new(),
+    }
+}
+
+// ---- 4x4 column-major matrices (glTF convention) ----
+
+type Mat4 = [f64; 16];
+
+fn mat_identity() -> Mat4 {
+    let mut m = [0.0; 16];
+    m[0] = 1.0;
+    m[5] = 1.0;
+    m[10] = 1.0;
+    m[15] = 1.0;
+    m
+}
+
+fn mat_mul(a: &Mat4, b: &Mat4) -> Mat4 {
+    let mut m = [0.0; 16];
+    let mut col = 0;
+    while col < 4 {
+        let mut row = 0;
+        while row < 4 {
+            let mut s = 0.0;
+            let mut k = 0;
+            while k < 4 {
+                s += a[k * 4 + row] * b[col * 4 + k];
+                k += 1;
+            }
+            m[col * 4 + row] = s;
+            row += 1;
+        }
+        col += 1;
+    }
+    m
+}
+
+fn mat_point(m: &Mat4, x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    (
+        m[0] * x + m[4] * y + m[8] * z + m[12],
+        m[1] * x + m[5] * y + m[9] * z + m[13],
+        m[2] * x + m[6] * y + m[10] * z + m[14],
+    )
+}
+
+/// Inverse-transpose of the upper 3x3 (cofactor / det),
+/// plus the determinant sign for winding flips.
+fn normal_matrix(m: &Mat4) -> ([f64; 9], f64) {
+    // rows of the upper 3x3
+    let a = m[0];
+    let b = m[4];
+    let c = m[8];
+    let d = m[1];
+    let e = m[5];
+    let f = m[9];
+    let g = m[2];
+    let h = m[6];
+    let i = m[10];
+    let cof = [
+        e * i - f * h,
+        -(d * i - f * g),
+        d * h - e * g,
+        -(b * i - c * h),
+        a * i - c * g,
+        -(a * h - b * g),
+        b * f - c * e,
+        -(a * f - c * d),
+        a * e - b * d,
+    ];
+    let det = a * cof[0] + b * cof[3] + c * cof[6];
+    let mut out = [0.0; 9];
+    if det != 0.0 {
+        let mut k = 0;
+        while k < 9 {
+            out[k] = cof[k] / det;
+            k += 1;
+        }
+    }
+    (out, det)
+}
+
+fn mat_dir(nm: &[f64; 9], x: f64, y: f64, z: f64)
+    -> (f64, f64, f64)
+{
+    // nm is row-major inverse-transpose
+    let vx = nm[0] * x + nm[1] * y + nm[2] * z;
+    let vy = nm[3] * x + nm[4] * y + nm[5] * z;
+    let vz = nm[6] * x + nm[7] * y + nm[8] * z;
+    let l = (vx * vx + vy * vy + vz * vz).sqrt();
+    if l > 0.0 {
+        (vx / l, vy / l, vz / l)
+    } else {
+        (vx, vy, vz)
+    }
+}
+
+fn node_matrix(node: &Json) -> PcAssetResult<Mat4> {
+    if let Some(Json::Arr(items)) = node.get("matrix") {
+        if items.len() != 16 {
+            return Err(err("node matrix must have 16 numbers"));
+        }
+        let mut m = [0.0; 16];
+        let mut i = 0;
+        while i < 16 {
+            m[i] = num_of(Some(&items[i]), "node matrix")?;
+            i += 1;
+        }
+        return Ok(m);
+    }
+    let t = vec3_field(node, "translation", (0.0, 0.0, 0.0))?;
+    let s = vec3_field(node, "scale", (1.0, 1.0, 1.0))?;
+    let (qx, qy, qz, qw) = match node.get("rotation") {
+        Some(Json::Arr(items)) if items.len() == 4 => (
+            num_of(Some(&items[0]), "node rotation")?,
+            num_of(Some(&items[1]), "node rotation")?,
+            num_of(Some(&items[2]), "node rotation")?,
+            num_of(Some(&items[3]), "node rotation")?,
+        ),
+        Some(_) => return Err(err("node rotation must be a quat")),
+        None => (0.0, 0.0, 0.0, 1.0),
+    };
+    let mut m = mat_identity();
+    // R * S columns, then translation
+    m[0] = (1.0 - 2.0 * (qy * qy + qz * qz)) * s.0;
+    m[1] = 2.0 * (qx * qy + qz * qw) * s.0;
+    m[2] = 2.0 * (qx * qz - qy * qw) * s.0;
+    m[4] = 2.0 * (qx * qy - qz * qw) * s.1;
+    m[5] = (1.0 - 2.0 * (qx * qx + qz * qz)) * s.1;
+    m[6] = 2.0 * (qy * qz + qx * qw) * s.1;
+    m[8] = 2.0 * (qx * qz + qy * qw) * s.2;
+    m[9] = 2.0 * (qy * qz - qx * qw) * s.2;
+    m[10] = (1.0 - 2.0 * (qx * qx + qy * qy)) * s.2;
+    m[12] = t.0;
+    m[13] = t.1;
+    m[14] = t.2;
+    Ok(m)
+}
+
+fn vec3_field(
+    node: &Json,
+    key: &str,
+    default: (f64, f64, f64),
+) -> PcAssetResult<(f64, f64, f64)> {
+    match node.get(key) {
+        Some(Json::Arr(items)) if items.len() == 3 => Ok((
+            num_of(Some(&items[0]), key)?,
+            num_of(Some(&items[1]), key)?,
+            num_of(Some(&items[2]), key)?,
+        )),
+        Some(_) => Err(err_at("node field must be vec3", key)),
+        None => Ok(default),
+    }
+}
+
+fn entity_matrix(xf: &DracoGlbTransform) -> Mat4 {
+    let a = xf.rotate_y_deg * core::f64::consts::PI / 180.0;
+    let (ca, sa) = (a.cos(), a.sin());
+    let mut m = mat_identity();
+    m[0] = ca * xf.scale.0;
+    m[2] = -sa * xf.scale.0;
+    m[5] = xf.scale.1;
+    m[8] = sa * xf.scale.2;
+    m[10] = ca * xf.scale.2;
+    m[12] = xf.translate.0;
+    m[13] = xf.translate.1;
+    m[14] = xf.translate.2;
+    m
+}
+
+// ---- transcode ----
+
+#[derive(Drop)]
+struct Ctx<'a> {
+    bin: &'a Vec<u8>,
+    views: &'a Vec<Json>,
+    accessors: &'a Vec<Json>,
+    meshes: &'a Vec<Json>,
+    nodes: &'a Vec<Json>,
+    materials: Vec<&'a Json>,
+    writer: BinWriter,
+    out_nodes: Vec<Json>,
+    out_meshes: Vec<Json>,
+    stats: Vec<DracoPrimStat>,
+    mismatch_prims: usize,
+}
+
+fn view_slice<'a>(
+    bin: &'a Vec<u8>,
+    views: &Vec<Json>,
+    index: usize,
+    what: &str,
+) -> PcAssetResult<&'a [u8]> {
+    if index >= views.len() {
+        return Err(err_at("bufferView index out of range", what));
+    }
+    let view = &views[index];
+    if count_of(view.get("buffer"), "bufferView.buffer")? != 0 {
+        return Err(err("multi-buffer GLB blocked on draco path"));
+    }
+    let off = match view.get("byteOffset") {
+        Some(v) => count_of(Some(v), "bufferView.byteOffset")?,
+        None => 0,
+    };
+    let len = count_of(view.get("byteLength"), "bufferView.byteLength")?;
+    if off + len > bin.len() {
+        return Err(err_at("bufferView overruns BIN", what));
+    }
+    Ok(&bin[off..off + len])
+}
+
+fn accessor_count(
+    accessors: &Vec<Json>,
+    index: usize,
+) -> PcAssetResult<usize> {
+    if index >= accessors.len() {
+        return Err(err("accessor index out of range"));
+    }
+    count_of(accessors[index].get("count"), "accessor.count")
+}
+
+fn emit_prim(
+    ctx: &mut Ctx,
+    node_name: &str,
+    mesh_index: usize,
+    prim: &Json,
+    world: &Mat4,
+) -> PcAssetResult<()> {
+    let ext = match prim.get("extensions") {
+        Some(e) => e.get("KHR_draco_mesh_compression"),
+        None => None,
+    };
+    let ext = match ext {
+        Some(e) => e,
+        None => {
+            return Err(err_at(
+                "draco blocked: primitive without \
+                 KHR_draco_mesh_compression in mesh",
+                &format!("{}", mesh_index),
+            ))
+        }
+    };
+    if let Some(mode) = prim.get("mode") {
+        if count_of(Some(mode), "primitive.mode")? != 4 {
+            return Err(err("draco blocked: non-triangle primitive mode"));
+        }
+    }
+    if prim.get("targets").is_some() {
+        return Err(err("draco blocked: morph targets"));
+    }
+    let view_index = count_of(ext.get("bufferView"), "draco.bufferView")?;
+    let data = view_slice(ctx.bin, ctx.views, view_index, "draco stream")?;
+    let decoded = decode_draco_mesh(data)?;
+    let declared = match prim.get("attributes") {
+        Some(Json::Obj(pairs)) => pairs.clone(),
+        _ => return Err(err("primitive attributes missing")),
+    };
+    let draco_attrs = match ext.get("attributes") {
+        Some(Json::Obj(pairs)) => pairs.clone(),
+        _ => return Err(err("draco attributes map missing")),
+    };
+    if draco_attrs.len() != declared.len() {
+        return Err(err(
+            "draco blocked: decoded attribute set differs \
+             from declared primitive attributes",
+        ));
+    }
+    let (nm, det) = normal_matrix(world);
+    let mut attr_pairs: Vec<(String, Json)> = Vec::new();
+    let mut bounds: Option<([f64; 3], [f64; 3])> = None;
+    let mut positions: Vec<f32> = Vec::new();
+    let mut mismatch = false;
+    let mut ai = 0;
+    while ai < declared.len() {
+        let name = declared[ai].0.clone();
+        let accessor_index =
+            count_of(Some(&declared[ai].1), "attribute accessor")?;
+        if accessor_count(ctx.accessors, accessor_index)?
+            != decoded.num_points
+        {
+            mismatch = true;
+        }
+        let mut uid: Option<u32> = None;
+        let mut di = 0;
+        while di < draco_attrs.len() {
+            if draco_attrs[di].0 == name {
+                uid = Some(
+                    count_of(Some(&draco_attrs[di].1), "draco unique id")?
+                        as u32,
+                );
+            }
+            di += 1;
+        }
+        let uid = match uid {
+            Some(u) => u,
+            None => {
+                return Err(err_at(
+                    "draco attributes map lacks declared attribute",
+                    name.as_str(),
+                ))
+            }
+        };
+        let attr = match decoded.attribute_by_unique_id(uid) {
+            Some(a) => a,
+            None => {
+                return Err(err_at(
+                    "decoded mesh lacks unique id for attribute",
+                    name.as_str(),
+                ))
+            }
+        };
+        if attr.num_components < 1 || attr.num_components > 4 {
+            return Err(err_at("attribute components out of range",
+                name.as_str()));
+        }
+        let mut values: Vec<f32> = Vec::new();
+        if name == "POSITION" {
+            if attr.num_components != 3 {
+                return Err(err("POSITION must be VEC3"));
+            }
+            let mut min = [f64::MAX; 3];
+            let mut max = [f64::MIN; 3];
+            let mut p = 0;
+            while p < decoded.num_points {
+                let (x, y, z) = mat_point(
+                    world,
+                    attr.values[p * 3] as f64,
+                    attr.values[p * 3 + 1] as f64,
+                    attr.values[p * 3 + 2] as f64,
+                );
+                values.push(x as f32);
+                values.push(y as f32);
+                values.push(z as f32);
+                let pt = [x, y, z];
+                let mut k = 0;
+                while k < 3 {
+                    if pt[k] < min[k] {
+                        min[k] = pt[k];
+                    }
+                    if pt[k] > max[k] {
+                        max[k] = pt[k];
+                    }
+                    k += 1;
+                }
+                p += 1;
+            }
+            bounds = Some((min, max));
+            positions = values.clone();
+        } else if name == "NORMAL" {
+            if attr.num_components != 3 {
+                return Err(err("NORMAL must be VEC3"));
+            }
+            let mut p = 0;
+            while p < decoded.num_points {
+                let (x, y, z) = mat_dir(
+                    &nm,
+                    attr.values[p * 3] as f64,
+                    attr.values[p * 3 + 1] as f64,
+                    attr.values[p * 3 + 2] as f64,
+                );
+                values.push(x as f32);
+                values.push(y as f32);
+                values.push(z as f32);
+                p += 1;
+            }
+        } else if name == "TANGENT" {
+            if attr.num_components != 4 {
+                return Err(err("TANGENT must be VEC4"));
+            }
+            let wsign = if det < 0.0 { -1.0 } else { 1.0 };
+            let mut p = 0;
+            while p < decoded.num_points {
+                let (x, y, z) = mat_dir(
+                    &nm,
+                    attr.values[p * 4] as f64,
+                    attr.values[p * 4 + 1] as f64,
+                    attr.values[p * 4 + 2] as f64,
+                );
+                values.push(x as f32);
+                values.push(y as f32);
+                values.push(z as f32);
+                values.push((attr.values[p * 4 + 3] as f64 * wsign) as f32);
+                p += 1;
+            }
+        } else {
+            values = attr.values.clone();
+        }
+        let minmax = if name == "POSITION" { bounds } else { None };
+        let acc = ctx.writer.add_f32_accessor(
+            &values,
+            attr.num_components,
+            minmax,
+        );
+        attr_pairs.push((name, jnum(acc)));
+        ai += 1;
+    }
+    let (min, max) = match bounds {
+        Some(b) => b,
+        None => return Err(err("primitive has no POSITION")),
+    };
+    if let Some(idx) = prim.get("indices") {
+        let accessor_index = count_of(Some(idx), "indices accessor")?;
+        if accessor_count(ctx.accessors, accessor_index)?
+            != decoded.indices.len()
+        {
+            mismatch = true;
+        }
+    }
+    let mut indices = decoded.indices.clone();
+    if det < 0.0 {
+        let mut t = 0;
+        while t + 2 < indices.len() {
+            let tmp = indices[t + 1];
+            indices[t + 1] = indices[t + 2];
+            indices[t + 2] = tmp;
+            t += 3;
+        }
+    }
+    // Degenerate exact-duplicate triangles (bob verify).
+    let mut keys: Vec<([u32; 9], usize)> = Vec::new();
+    let mut t = 0;
+    while t + 2 < indices.len() {
+        let mut triples: [[u32; 3]; 3] = [[0; 3]; 3];
+        let mut k = 0;
+        while k < 3 {
+            let p = indices[t + k] as usize * 3;
+            triples[k] = [
+                positions[p].to_bits(),
+                positions[p + 1].to_bits(),
+                positions[p + 2].to_bits(),
+            ];
+            k += 1;
+        }
+        triples.sort();
+        keys.push((
+            [
+                triples[0][0], triples[0][1], triples[0][2],
+                triples[1][0], triples[1][1], triples[1][2],
+                triples[2][0], triples[2][1], triples[2][2],
+            ],
+            t / 3,
+        ));
+        t += 3;
+    }
+    keys.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut deduped = 0usize;
+    let mut ki = 1;
+    while ki < keys.len() {
+        if keys[ki].0 == keys[ki - 1].0 {
+            let at = keys[ki].1 * 3;
+            indices[at] = 0;
+            indices[at + 1] = 0;
+            indices[at + 2] = 0;
+            deduped += 1;
+        }
+        ki += 1;
+    }
+    let index_acc = ctx.writer.add_index_accessor(&indices);
+    let material = match prim.get("material") {
+        Some(v) => {
+            let m = count_of(Some(v), "primitive.material")?;
+            if m >= ctx.materials.len() {
+                return Err(err("material index out of range"));
+            }
+            Some(m)
+        }
+        None => None,
+    };
+    let mut prim_pairs = vec![
+        pair("attributes", Json::Obj(attr_pairs)),
+        pair("indices", jnum(index_acc)),
+        pair("mode", jnum(4)),
+    ];
+    if let Some(m) = material {
+        prim_pairs.push(pair("material", jnum(m)));
+    }
+    let name = format!("draco_prim_{}", ctx.stats.len());
+    ctx.out_meshes.push(jobj(vec![
+        pair("name", jstr(name.as_str())),
+        pair("primitives", Json::Arr(vec![jobj(prim_pairs)])),
+    ]));
+    ctx.out_nodes.push(jobj(vec![
+        pair("name", jstr(name.as_str())),
+        pair("mesh", jnum(ctx.out_meshes.len() - 1)),
+    ]));
+    if mismatch {
+        ctx.mismatch_prims += 1;
+    }
+    ctx.stats.push(DracoPrimStat {
+        name,
+        node_name: str_of(node_name),
+        material,
+        points: decoded.num_points,
+        indices: decoded.indices.len(),
+        min,
+        max,
+        deduped_tris: deduped,
+    });
+    Ok(())
+}
+
+fn walk_node(
+    ctx: &mut Ctx,
+    index: usize,
+    parent: &Mat4,
+    stack: &mut Vec<usize>,
+) -> PcAssetResult<()> {
+    if index >= ctx.nodes.len() {
+        return Err(err("node index out of range"));
+    }
+    let mut si = 0;
+    while si < stack.len() {
+        if stack[si] == index {
+            return Err(err("node graph cycle"));
+        }
+        si += 1;
+    }
+    if stack.len() > 128 {
+        return Err(err("node graph too deep"));
+    }
+    let node = ctx.nodes[index].clone();
+    for key in ["skin", "camera"] {
+        if node.get(key).is_some() {
+            return Err(err_at("draco blocked: node carries", key));
+        }
+    }
+    if let Some(ext) = node.get("extensions") {
+        if ext.get("KHR_lights_punctual").is_some() {
+            return Err(err("draco blocked: light node"));
+        }
+    }
+    let world = mat_mul(parent, &node_matrix(&node)?);
+    if let Some(mesh_v) = node.get("mesh") {
+        let mesh_index = count_of(Some(mesh_v), "node.mesh")?;
+        if mesh_index >= ctx.meshes.len() {
+            return Err(err("mesh index out of range"));
+        }
+        let prims = arr_of(
+            ctx.meshes[mesh_index].get("primitives"),
+            "mesh.primitives",
+        )?
+        .clone();
+        let node_name = str_field(&node, "name");
+        let mut pi = 0;
+        while pi < prims.len() {
+            emit_prim(ctx, node_name.as_str(), mesh_index,
+                &prims[pi], &world)?;
+            pi += 1;
+        }
+    }
+    stack.push(index);
+    let children = opt_arr(node.get("children"));
+    let mut ci = 0;
+    while ci < children.len() {
+        let child = count_of(Some(children[ci]), "node.children")?;
+        walk_node(ctx, child, &world, stack)?;
+        ci += 1;
+    }
+    stack.pop();
+    Ok(())
+}
+
+fn filtered_extensions(
+    root: &Json,
+    key: &str,
+) -> Option<Json> {
+    let mut out: Vec<Json> = Vec::new();
+    for item in opt_arr(root.get(key)) {
+        if let Json::Str(s) = item {
+            if s.as_str() != "KHR_draco_mesh_compression" {
+                out.push(Json::Str(s.clone()));
+            }
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(Json::Arr(out))
+    }
+}
+
+/// Transcode a Draco-required GLB into a plain flat GLB
+/// bob can load, baking node chain + entity transform.
+pub fn transcode_draco_glb(
+    data: &[u8],
+    xf: &DracoGlbTransform,
+) -> PcAssetResult<(Vec<u8>, DracoGlbReport)> {
+    let chunks = split_glb(data)?;
+    if !chunks.has_bin {
+        return Err(err("draco GLB has no BIN chunk"));
+    }
+    let root = parse_json_str(chunks.json.as_str())?;
+    let buffers = arr_of(root.get("buffers"), "buffers")?;
+    if buffers.len() != 1 || buffers[0].get("uri").is_some() {
+        return Err(err("draco blocked: not a single embedded buffer"));
+    }
+    if root.get("animations").is_some() {
+        return Err(err("draco blocked: animations"));
+    }
+    if root.get("skins").is_some() {
+        return Err(err("draco blocked: skins"));
+    }
+    let views = arr_of(root.get("bufferViews"), "bufferViews")?.clone();
+    let accessors = arr_of(root.get("accessors"), "accessors")?.clone();
+    let meshes = arr_of(root.get("meshes"), "meshes")?.clone();
+    let nodes = arr_of(root.get("nodes"), "nodes")?.clone();
+    let scenes = arr_of(root.get("scenes"), "scenes")?;
+    let scene_index = match root.get("scene") {
+        Some(v) => count_of(Some(v), "scene")?,
+        None => 0,
+    };
+    if scene_index >= scenes.len() {
+        return Err(err("scene index out of range"));
+    }
+    let roots = opt_arr(scenes[scene_index].get("nodes"));
+    if roots.is_empty() {
+        return Err(err("scene has no root nodes"));
+    }
+    let materials = opt_arr(root.get("materials"));
+    let mut ctx = Ctx {
+        bin: &chunks.bin,
+        views: &views,
+        accessors: &accessors,
+        meshes: &meshes,
+        nodes: &nodes,
+        materials: materials.clone(),
+        writer: BinWriter::new(),
+        out_nodes: Vec::new(),
+        out_meshes: Vec::new(),
+        stats: Vec::new(),
+        mismatch_prims: 0,
+    };
+    // Images first: bytes relocate, mime/name kept.
+    let mut out_images: Vec<Json> = Vec::new();
+    for image in opt_arr(root.get("images")) {
+        if image.get("uri").is_some() {
+            return Err(err("draco blocked: external image uri"));
+        }
+        let view_index =
+            count_of(image.get("bufferView"), "image.bufferView")?;
+        let bytes = view_slice(&chunks.bin, &views, view_index, "image")?
+            .to_vec();
+        let new_view = ctx.writer.add_view(bytes.as_slice());
+        let mut pairs: Vec<(String, Json)> = Vec::new();
+        if let Json::Obj(fields) = image {
+            let mut fi = 0;
+            while fi < fields.len() {
+                if fields[fi].0.as_str() != "bufferView" {
+                    pairs.push(fields[fi].clone());
+                }
+                fi += 1;
+            }
+        }
+        pairs.push(pair("bufferView", jnum(new_view)));
+        out_images.push(jobj(pairs));
+    }
+    let entity = entity_matrix(xf);
+    let mut stack: Vec<usize> = Vec::new();
+    let mut ri = 0;
+    while ri < roots.len() {
+        let index = count_of(Some(roots[ri]), "scene.nodes")?;
+        walk_node(&mut ctx, index, &entity, &mut stack)?;
+        ri += 1;
+    }
+    if ctx.stats.is_empty() {
+        return Err(err("scene contains no mesh primitives"));
+    }
+    ctx.writer.pad4();
+    let bin_len = ctx.writer.bin.len();
+    let mut root_pairs: Vec<(String, Json)> = vec![
+        pair("asset", jobj(vec![
+            pair("version", jstr("2.0")),
+            pair("generator",
+                jstr("humanoc hb_pc_asset draco_glb transcode")),
+        ])),
+        pair("scene", jnum(0)),
+    ];
+    let mut scene_nodes: Vec<Json> = Vec::new();
+    let mut ni = 0;
+    while ni < ctx.out_nodes.len() {
+        scene_nodes.push(jnum(ni));
+        ni += 1;
+    }
+    root_pairs.push(pair("scenes", Json::Arr(vec![jobj(vec![
+        pair("nodes", Json::Arr(scene_nodes)),
+    ])])));
+    root_pairs.push(pair("nodes", Json::Arr(ctx.out_nodes.clone())));
+    root_pairs.push(pair("meshes", Json::Arr(ctx.out_meshes.clone())));
+    if !materials.is_empty() {
+        let mut mats: Vec<Json> = Vec::new();
+        let mut mi = 0;
+        while mi < materials.len() {
+            mats.push(materials[mi].clone());
+            mi += 1;
+        }
+        root_pairs.push(pair("materials", Json::Arr(mats)));
+    }
+    for key in ["textures", "samplers"] {
+        let items = opt_arr(root.get(key));
+        if !items.is_empty() {
+            let mut cloned: Vec<Json> = Vec::new();
+            let mut ii = 0;
+            while ii < items.len() {
+                cloned.push(items[ii].clone());
+                ii += 1;
+            }
+            root_pairs.push(pair(key, Json::Arr(cloned)));
+        }
+    }
+    if !out_images.is_empty() {
+        root_pairs.push(pair("images", Json::Arr(out_images)));
+    }
+    root_pairs.push(pair("accessors",
+        Json::Arr(ctx.writer.accessors.clone())));
+    root_pairs.push(pair("bufferViews",
+        Json::Arr(ctx.writer.views.clone())));
+    root_pairs.push(pair("buffers", Json::Arr(vec![jobj(vec![
+        pair("byteLength", jnum(bin_len)),
+    ])])));
+    if let Some(used) = filtered_extensions(&root, "extensionsUsed") {
+        root_pairs.push(pair("extensionsUsed", used));
+    }
+    if let Some(req) = filtered_extensions(&root, "extensionsRequired") {
+        root_pairs.push(pair("extensionsRequired", req));
+    }
+    let mut json = String::new();
+    write_json(&mut json, &jobj(root_pairs));
+    while json.len() % 4 != 0 {
+        json.push(' ');
+    }
+    let total = 12 + 8 + json.len() + 8 + bin_len;
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(b"glTF");
+    out.extend_from_slice(&(2u32).to_le_bytes());
+    out.extend_from_slice(&(total as u32).to_le_bytes());
+    out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"JSON");
+    out.extend_from_slice(json.as_bytes());
+    out.extend_from_slice(&(bin_len as u32).to_le_bytes());
+    out.extend_from_slice(&[b'B', b'I', b'N', 0]);
+    out.extend_from_slice(ctx.writer.bin.as_slice());
+    let mut report = DracoGlbReport {
+        prims: ctx.stats.clone(),
+        points: 0,
+        indices: 0,
+        min: [f64::MAX; 3],
+        max: [f64::MIN; 3],
+        deduped_tris: 0,
+        accessor_mismatch_prims: ctx.mismatch_prims,
+    };
+    let mut si = 0;
+    while si < report.prims.len() {
+        report.points += report.prims[si].points;
+        report.indices += report.prims[si].indices;
+        report.deduped_tris += report.prims[si].deduped_tris;
+        let mut k = 0;
+        while k < 3 {
+            if report.prims[si].min[k] < report.min[k] {
+                report.min[k] = report.prims[si].min[k];
+            }
+            if report.prims[si].max[k] > report.max[k] {
+                report.max[k] = report.prims[si].max[k];
+            }
+            k += 1;
+        }
+        si += 1;
+    }
+    Ok((out, report))
+}

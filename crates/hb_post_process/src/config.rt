@@ -1,0 +1,247 @@
+// One camera's post-process configuration, assembled from the
+// copied surfaces (bloom / fxaa / taa), with the cross-checks
+// bevy spreads across plugins, and strict lowering onto bob's
+// render(...) argument list from hb_core_pipeline::bob_map.
+//
+// Cross-checks:
+// - Bloom requires HDR (bloom.rt).
+// - TAA requires Msaa::Off (taa.rt).
+// - FXAA + TAA together is legal in bevy (TAA early, FXAA after
+//   tonemapping) and stays legal here; bob lowering still
+//   refuses because neither has a bob counterpart.
+// - Motion blur lowers to render(shutter=) approximately;
+//   DOF / effect stack present forms refuse (blocked in their
+//   modules). SMAA / CAS / auto exposure have no fields here:
+//   config not copied yet (passes.rt registers the slots).
+
+use hb_core_pipeline::bob_map::BobRenderSpec;
+use hb_core_pipeline::error::{str_of, PipelineError, PipelineResult};
+use hb_core_pipeline::msaa::Msaa;
+
+use crate::bloom::Bloom;
+use crate::dof::DepthOfField;
+use crate::effect_stack::EffectStack;
+use crate::fxaa::Fxaa;
+use crate::motion_blur::MotionBlur;
+use crate::taa::TemporalAntiAliasing;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PostProcessConfig {
+    pub hdr: bool,
+    pub bloom: Option<Bloom>,
+    pub fxaa: Option<Fxaa>,
+    pub taa: Option<TemporalAntiAliasing>,
+    pub motion_blur: Option<MotionBlur>,
+    pub depth_of_field: Option<DepthOfField>,
+    pub effect_stack: EffectStack,
+}
+
+impl PostProcessConfig {
+    /// No post effects: the only config that lowers to bob
+    /// exactly as-is.
+    pub fn none() -> PostProcessConfig {
+        PostProcessConfig {
+            hdr: false,
+            bloom: Option::None,
+            fxaa: Option::None,
+            taa: Option::None,
+            motion_blur: Option::None,
+            depth_of_field: Option::None,
+            effect_stack: EffectStack::none(),
+        }
+    }
+
+    pub fn validate(&self, msaa: Msaa) -> PipelineResult<()> {
+        if let Some(bloom) = &self.bloom {
+            bloom.validate(self.hdr)?;
+        }
+        if let Some(taa) = &self.taa {
+            taa.validate(msaa)?;
+        }
+        if let Some(mb) = &self.motion_blur {
+            mb.validate()?;
+        }
+        if let Some(dof) = &self.depth_of_field {
+            dof.validate()?;
+        }
+        self.effect_stack.validate()?;
+        Ok(())
+    }
+
+    /// Strict bob lowering: starts from the core render spec's
+    /// argument list and appends calibrated bloom=<k> (bloom.rt) when bloom is
+    /// authored. Refuses (loudly, naming the blocker) on enabled
+    /// FXAA, present TAA, blocked bloom fields, or anything the
+    /// core spec itself refuses (MSAA, dither, unmapped
+    /// tonemapping, bad size/spp).
+    pub fn bob_render_args(
+        &self,
+        spec: &BobRenderSpec,
+    ) -> PipelineResult<Vec<String>> {
+        self.validate(spec.msaa)?;
+        if let Some(fxaa) = &self.fxaa {
+            fxaa.require_bob()?;
+        }
+        if let Some(taa) = &self.taa {
+            taa.require_bob()?;
+        }
+        if let Some(dof) = &self.depth_of_field {
+            dof.require_bob()?;
+        }
+        self.effect_stack.require_bob()?;
+        let mut args = spec.render_args()?;
+        if let Some(bloom) = &self.bloom {
+            let report = bloom.require_bob_bloom(self.hdr)?;
+            let mut arg = str_of("bloom=");
+            arg.push_str(fmt_unit(report.value)?.as_str());
+            args.push(arg);
+        }
+        if let Some(mb) = &self.motion_blur {
+            if let Some(shutter) = mb.bob_shutter()? {
+                let mut arg = str_of("shutter=");
+                arg.push_str(fmt_unit(shutter)?.as_str());
+                args.push(arg);
+            }
+        }
+        Ok(args)
+    }
+}
+
+/// Format a [0,1] scalar for render(bloom=...): up to 6 decimal
+/// places, trailing zeros trimmed, no exponent. Values that do
+/// not survive the round-trip at 1e-6 are refused rather than
+/// silently rounded into a different authored strength.
+pub fn fmt_unit(v: f64) -> PipelineResult<String> {
+    if !v.is_finite() || v < 0.0 || v > 1.0 {
+        return Err(PipelineError::new("fmt_unit: value out of [0,1]"));
+    }
+    let scaled = (v * 1000000.0 + 0.5) as u64;
+    let back = (scaled as f64) / 1000000.0;
+    let diff = if back > v { back - v } else { v - back };
+    if diff > 0.0000005 {
+        return Err(PipelineError::new(
+            "fmt_unit: value needs more than 6 decimal places"));
+    }
+    if scaled == 0 {
+        return Ok(str_of("0"));
+    }
+    if scaled == 1000000 {
+        return Ok(str_of("1"));
+    }
+    let mut frac: Vec<u8> = Vec::new();
+    let mut rest = scaled;
+    let mut i = 0;
+    while i < 6 {
+        frac.push((b'0' + (rest % 10) as u8) as u8);
+        rest = rest / 10;
+        i += 1;
+    }
+    // frac is least-significant first; emit reversed, trimming
+    // trailing zeros of the decimal expansion.
+    let mut out = str_of("0.");
+    // Lowest non-zero digit position: decimal trailing zeros sit
+    // at the low indices and are trimmed.
+    let mut last = 0usize;
+    i = 0;
+    while i < 6 {
+        if frac[i] != b'0' {
+            last = i;
+            break;
+        }
+        i += 1;
+    }
+    i = 6;
+    while i > last {
+        i -= 1;
+        out.push(frac[i] as char);
+    }
+    Ok(out)
+}
+
+pub fn selftest() -> PipelineResult<usize> {
+    let mut passed = 0usize;
+
+    // fmt_unit exact spellings and refusals.
+    if fmt_unit(0.0)?.as_str() != "0"
+        || fmt_unit(1.0)?.as_str() != "1"
+        || fmt_unit(0.15)?.as_str() != "0.15"
+        || fmt_unit(0.05)?.as_str() != "0.05"
+        || fmt_unit(0.5)?.as_str() != "0.5"
+        || fmt_unit(1.5).is_ok()
+        || fmt_unit(f64::NAN).is_ok()
+    {
+        return Err(PipelineError::new("selftest: fmt_unit wrong"));
+    }
+    passed += 1;
+
+    // Empty config lowers to the core args untouched.
+    let spec = BobRenderSpec::smoke_defaults();
+    let args = PostProcessConfig::none().bob_render_args(&spec)?;
+    if args.len() != 3 || args[2].as_str() != "tonemap=none" {
+        return Err(PipelineError::new("selftest: empty post config wrong"));
+    }
+    passed += 1;
+
+    // NATURAL bloom on HDR appends calibrated bloom=0.3.
+    let mut cfg = PostProcessConfig::none();
+    cfg.hdr = true;
+    cfg.bloom = Some(Bloom::NATURAL);
+    let args = cfg.bob_render_args(&spec)?;
+    if args.len() != 4 || args[3].as_str() != "bloom=0.3" {
+        return Err(PipelineError::new("selftest: bloom bob arg wrong"));
+    }
+    passed += 1;
+
+    // Negative probes: bloom without HDR, OLD_SCHOOL blocked
+    // fields, enabled FXAA, present TAA, TAA+MSAA -- all refuse,
+    // none silently drops.
+    cfg.hdr = false;
+    if cfg.bob_render_args(&spec).is_ok() {
+        return Err(PipelineError::new("selftest: bloom without HDR lowered"));
+    }
+    cfg.hdr = true;
+    cfg.bloom = Some(Bloom::OLD_SCHOOL);
+    if cfg.bob_render_args(&spec).is_ok() {
+        return Err(PipelineError::new("selftest: OLD_SCHOOL bloom lowered"));
+    }
+    cfg = PostProcessConfig::none();
+    cfg.fxaa = Some(Fxaa::defaults());
+    if cfg.bob_render_args(&spec).is_ok() {
+        return Err(PipelineError::new("selftest: FXAA lowered to bob"));
+    }
+    cfg.fxaa = Some(Fxaa::disabled());
+    if cfg.bob_render_args(&spec).is_err() {
+        return Err(PipelineError::new("selftest: disabled FXAA refused"));
+    }
+    cfg = PostProcessConfig::none();
+    cfg.taa = Some(TemporalAntiAliasing::defaults());
+    if cfg.bob_render_args(&spec).is_ok() {
+        return Err(PipelineError::new("selftest: TAA lowered to bob"));
+    }
+    let mut msaa_spec = BobRenderSpec::smoke_defaults();
+    msaa_spec.msaa = Msaa::Sample4;
+    if cfg.validate(msaa_spec.msaa).is_ok() {
+        return Err(PipelineError::new("selftest: TAA+MSAA validated"));
+    }
+    passed += 1;
+
+    // Motion blur appends shutter=; DOF and vignette refuse.
+    cfg = PostProcessConfig::none();
+    cfg.motion_blur = Some(MotionBlur::defaults());
+    let args = cfg.bob_render_args(&spec)?;
+    if args.len() != 4 || args[3].as_str() != "shutter=0.5" {
+        return Err(PipelineError::new("selftest: shutter bob arg wrong"));
+    }
+    cfg.depth_of_field = Some(DepthOfField::defaults());
+    if cfg.bob_render_args(&spec).is_ok() {
+        return Err(PipelineError::new("selftest: DOF lowered in config"));
+    }
+    cfg = PostProcessConfig::none();
+    cfg.effect_stack.vignette = Some(crate::effect_stack::Vignette::defaults());
+    if cfg.bob_render_args(&spec).is_ok() {
+        return Err(PipelineError::new("selftest: vignette lowered in config"));
+    }
+    passed += 1;
+
+    Ok(passed)
+}

@@ -1,0 +1,719 @@
+// hb_gpu scene-package consumption (line 5, 2026-12-31):
+// GpuScenePackage + part GLBs -> upload-ready GPU data.
+//   mesh        real GLB geometry (scene_glb, node world
+//               transform already baked there), visible parts
+//               only, package TRS applied on top (world =
+//               package ∘ node, Euler XYZ degrees
+//               in the Y-up frame, same matrix convention as
+//               hb_render gpu_scene euler_matrix), normals
+//               inverse-transpose corrected, mirrored package
+//               scale (odd negative components, det < 0)
+//               flips triangle winding so front faces stay
+//               front under backface culling (line 8; the
+//               node-level flip is in scene_glb, so a double
+//               mirror flips twice back to the source order),
+//               merged into one
+//               geometry::Mesh with per-part draw ranges;
+//               vertex colour = material baseColor verbatim.
+//               Invisible parts are counted, never uploaded.
+//   material    uniform array (below); metallic/roughness
+//               null packs value 0 WITH stated flag 0 -- the
+//               shader must branch on the flag, no default
+//               is invented here. preset name is carried in
+//               the draw report, not packed (no shader face
+//               for preset strings; registered).
+//   light       uniform array, at/look/power/size/color
+//               verbatim; direction = normalize(look-at)
+//               derived for aim kinds, zero + has_look=0 for
+//               point. No 998 calibration applied here: the
+//               shared calibration constant has no code home
+//               yet (docs/GPU_EVAL.md 2.3), so power stays
+//               package units and the fragment line applies
+//               calibration once, registered.
+//   camera      selected view's camera verbatim Y-up into
+//               GpuCamera (NOT from_extract: that converts
+//               Z-up and would double-convert), aspect from
+//               the view, MVP uniform via camera.rt. near/far
+//               and ortho half-height are camera.rt's
+//               registered defaults (package carries none).
+//   environment FogEnvironmentInput verbatim + resolve_fog_
+//               pass plan; scene uniform carries every field
+//               with stated flags. Fog march uniform is NOT
+//               packed here: fog_pass camera/height axis is
+//               the Z-up convention while this world is Y-up,
+//               and fog lights need the 998 calibration +
+//               a volumetric subset rule the package does
+//               not state (>8 lights must not truncate).
+//               Both registered residuals, plan still fed.
+// Bounds/center are report data: transformed GLB bbox vs
+// package bounds delta is computed per draw (bounds are not
+// guaranteed GLB-derived in Extract, so a delta is reported,
+// never a loud failure and never silently "corrected").
+// Upload goes through geometry::run_buffer_upload (host-
+// visible, byte-readback-verified, depth + MVP descriptor).
+// No draw/frame is claimed: vertex-input pipeline + fragment
+// light/material/environment consumption is the pipeline
+// line's integration. bob is the sole acceptance truth.
+
+use crate::camera::{GpuCamera, Mat4, DEFAULT_FAR, DEFAULT_NEAR};
+use crate::hdr_present::srgb_to_linear;
+use crate::fog_pass::{
+    resolve_fog_pass, FogEnvironmentInput, FogPassPlan, FogPresentation,
+};
+use crate::geometry::{
+    append_mesh, run_buffer_upload, DrawRange, GeometryOutcome, Mesh, Vertex,
+};
+use crate::scene_glb::GlbMesh;
+use crate::scene_package::{
+    GpuScenePackage, SceneEnvironment, SceneMaterial,
+    MAX_SCENE_LIGHTS,
+};
+
+/// Registered material uniform cap on DISTINCT parameter
+/// sets (identical materials dedup to one slot, name
+/// aside -- car 118 parts share one gltf-white set);
+/// overflow refuses loudly, never truncates. 512 covers
+/// the widest example census shape (mesh_ray_cast ~259
+/// distinct); uniform is then 33936B, past the Vulkan
+/// guaranteed 16K maxUniformBufferRange -- SwiftShader/
+/// lavapipe (64K) verified, a 16K-limit device fails
+/// descriptor creation loudly (registered residual;
+/// PlayCanvas per-material uniforms are the cap-free
+/// form, not yet this backend's shape).
+pub const MAX_SCENE_MATERIALS: usize = 512;
+// Scene uniform layout, std140 all-vec4 (offsets pinned in
+// scene_selftest readback probes):
+//   0   counts   light_count, material_count, draw_count, frame_id
+//   16  clear    clear rgb, 1
+//   32  env0     fog_sigma|0, sigma_stated, fog_height|0, height_stated
+//   48  env1     background rgb|0, background_stated
+//   64  env2     bg_strength|0, stated, exposure|0, exposure_stated
+//   80  env3     bloom|0, bloom_stated, env_intensity|0,
+//                env_mode (0 unstated = env IBL default
+//                intensity 1 useSkybox-on, 1 stated,
+//                2 stated + box projection; env_ibl.rt;
+//                stated package env packs resolved here,
+//                wholly unstated stays 0/0 mode 0)
+//   96  lights   16 x 64B: at+kind, dir+has_look,
+//                color+power, size vec4 by kind: spot
+//                radius+angleDeg|0+blend|0+cone_stated, area
+//                size+sizeY|size (square-stated)+aspect+1
+//                (both panel extents verbatim; shader rect
+//                term uses size*sizeY, aspect registered
+//                for strip broadening), point/sun size+0+0+0
+//   1120 materials 512 x 64B distinct sets: base+alpha,
+//                alpha_mode+cutoff+double_sided+0,
+//                metallic|0+stated, roughness|0+stated,
+//                emissive rgb (sRGB-decoded) + resolved
+//                strength (0 unstated; emissive alone
+//                strength 1, emission alone glows base)
+//   33888 envIbl0 intensity_resolved, intensity_stated,
+//                kind_code resolved (1 procedural-studio
+//                default/2 atlas), use_env
+//   33904 envIbl1 box centre xyz (package Y-up)|0, box_stated
+//   33920 envIbl2 box half extents xyz|0, env_active
+// Env IBL slots append after materials so every existing
+// offset (lights/materials/env0-3) is unchanged; a shader
+// block that does not declare them yet simply does not read
+// the tail. intensity_resolved already folds the gate
+// rules (scene_env): use_env=false = exactly 0, unstated
+// intensity = PlayCanvas default 1, unstated kind =
+// procedural-studio. The
+// atlas file itself rides in ConsumedScene.environment for
+// the texture-binding section; it has no uniform face.
+pub const SCENE_UNIFORM_BYTES: usize = 1120 + 512 * 64 + 48;
+pub const OFF_COUNTS: usize = 0;
+pub const OFF_CLEAR: usize = 16;
+pub const OFF_ENV: usize = 32;
+pub const OFF_LIGHTS: usize = 96;
+pub const SCENE_LIGHT_BYTES: usize = 64;
+pub const OFF_MATERIALS: usize = 1120;
+pub const SCENE_MATERIAL_BYTES: usize = 64;
+pub const OFF_ENV_IBL: usize = 1120 + 512 * 64;
+
+#[derive(Drop, Clone, Debug)]
+pub struct SceneDraw {
+    pub part_name: String,
+    pub material_name: String,
+    /// Dedup uniform slot (material_slots), push-constant
+    /// index into materials[]; not the package index.
+    pub material_index: usize,
+    pub range: DrawRange,
+    pub cast_shadow: bool,
+    pub lod: u32,
+    /// Transformed GLB bbox vs package bounds, max abs delta
+    /// per component (report only, see header).
+    pub bounds_delta: f64,
+    /// GLB mesh instances read for this part and whether a
+    /// non-identity node world transform was baked in
+    /// (scene_glb report data, surfaced in probe output).
+    pub node_instances: usize,
+    pub node_transform_applied: bool,
+    pub unconsumed_attributes: Vec<String>,
+}
+
+#[derive(Drop)]
+pub struct ConsumedScene {
+    pub frame_id: u64,
+    pub view_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub clear_color: (f64, f64, f64),
+    pub camera: GpuCamera,
+    pub mesh: Mesh,
+    pub draws: Vec<SceneDraw>,
+    pub invisible_parts: usize,
+    pub mvp_uniform: Vec<u8>,
+    pub scene_uniform: Vec<u8>,
+    pub environment: SceneEnvironment,
+    pub fog_plan: FogPassPlan,
+    pub light_count: usize,
+    pub material_count: usize,
+}
+
+fn err(msg: &str) -> String {
+    format!("gpu scene consume: {}", msg)
+}
+
+fn euler_matrix(deg: (f64, f64, f64)) -> [[f64; 3]; 3] {
+    // Same convention as hb_render gpu_scene::euler_matrix
+    // (XYZ Euler degrees), applied in the package Y-up frame.
+    let r = std::f64::consts::PI / 180.0;
+    let (rx, ry, rz) = (deg.0 * r, deg.1 * r, deg.2 * r);
+    let (sx, cx) = (rx.sin(), rx.cos());
+    let (sy, cy) = (ry.sin(), ry.cos());
+    let (sz, cz) = (rz.sin(), rz.cos());
+    [[cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx],
+     [sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx],
+     [-sy, cy * sx, cy * cx]]
+}
+
+fn apply(m: &[[f64; 3]; 3], v: (f64, f64, f64)) -> (f64, f64, f64) {
+    (m[0][0] * v.0 + m[0][1] * v.1 + m[0][2] * v.2,
+     m[1][0] * v.0 + m[1][1] * v.1 + m[1][2] * v.2,
+     m[2][0] * v.0 + m[2][1] * v.1 + m[2][2] * v.2)
+}
+
+fn put_f32(buf: &mut [u8], offset: usize, v: f32) {
+    let bytes = v.to_le_bytes();
+    let mut i = 0usize;
+    while i < 4 {
+        buf[offset + i] = bytes[i];
+        i += 1;
+    }
+}
+
+fn put_vec4(buf: &mut [u8], offset: usize, v: [f32; 4]) {
+    let mut i = 0usize;
+    while i < 4 {
+        put_f32(buf, offset + i * 4, v[i]);
+        i += 1;
+    }
+}
+
+pub fn read_f32(buf: &[u8], offset: usize) -> f32 {
+    f32::from_le_bytes([buf[offset], buf[offset + 1],
+        buf[offset + 2], buf[offset + 3]])
+}
+
+/// Uniform slot per package material: identical
+/// parameter sets (every field but name, preset
+/// included) share the first occurrence's slot, in
+/// first-occurrence order. Draw material_index and the
+/// counts material_count are slot-space, not package
+/// index-space.
+pub fn material_slots(package: &GpuScenePackage) -> Vec<usize> {
+    let mut slots: Vec<usize> = Vec::new();
+    let mut reps: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i < package.materials.len() {
+        let m = &package.materials[i];
+        let mut slot: Option<usize> = None;
+        let mut j = 0;
+        while j < reps.len() {
+            let e: &SceneMaterial = &package.materials[reps[j]];
+            if e.preset.as_str() == m.preset.as_str()
+                && e.base_color == m.base_color
+                && e.alpha == m.alpha
+                && e.alpha_mode == m.alpha_mode
+                && e.alpha_cutoff == m.alpha_cutoff
+                && e.metallic == m.metallic
+                && e.roughness == m.roughness
+                && e.emissive == m.emissive
+                && e.emission == m.emission
+                && e.double_sided == m.double_sided
+            {
+                slot = Some(j);
+                break;
+            }
+            j += 1;
+        }
+        match slot {
+            Some(s) => slots.push(s),
+            None => {
+                slots.push(reps.len());
+                reps.push(i);
+            }
+        }
+        i += 1;
+    }
+    slots
+}
+
+fn opt(v: Option<f64>) -> (f32, f32) {
+    match v {
+        Some(n) => (n as f32, 1.0),
+        None => (0.0, 0.0),
+    }
+}
+
+/// Pack lights/materials/environment/clear/counts. Every
+/// package field lands exactly once; unstated = 0 + flag 0.
+/// Colour triplets (clear/background/light/material base)
+/// are sRGB in the package (LIGHT_CALIBRATION: bob inputs
+/// are sRGB triplets) and are decoded to linear here, once,
+/// so the fragment shades linear HDR and hdr_present
+/// encodes back at present. Alpha/power/scalars verbatim.
+pub fn pack_scene_uniform(
+    package: &GpuScenePackage,
+    clear_color: (f64, f64, f64),
+    draw_count: usize,
+) -> Result<Vec<u8>, String> {
+    if package.lights.len() > MAX_SCENE_LIGHTS {
+        return Err(err("lights exceed uniform array cap 16"));
+    }
+    let slots = material_slots(package);
+    let mut distinct = 0usize;
+    let mut s = 0;
+    while s < slots.len() {
+        if slots[s] >= distinct {
+            distinct = slots[s] + 1;
+        }
+        s += 1;
+    }
+    if distinct > MAX_SCENE_MATERIALS {
+        return Err(err(
+            "distinct materials exceed uniform array cap 512; \
+             refusing to truncate"));
+    }
+    let mut buf = vec![0u8; SCENE_UNIFORM_BYTES];
+    put_vec4(&mut buf, OFF_COUNTS, [
+        package.lights.len() as f32,
+        distinct as f32,
+        draw_count as f32,
+        package.frame_id as f32,
+    ]);
+    put_vec4(&mut buf, OFF_CLEAR, [
+        srgb_to_linear(clear_color.0 as f32),
+        srgb_to_linear(clear_color.1 as f32),
+        srgb_to_linear(clear_color.2 as f32), 1.0,
+    ]);
+    let env = &package.environment;
+    let (sigma, sigma_stated) = opt(env.fog_sigma);
+    let (height, height_stated) = opt(env.fog_height);
+    put_vec4(&mut buf, OFF_ENV, [sigma, sigma_stated, height,
+        height_stated]);
+    let (bg, bg_stated) = match env.background {
+        Some(c) => ([
+            srgb_to_linear(c.0 as f32), srgb_to_linear(c.1 as f32),
+            srgb_to_linear(c.2 as f32)], 1.0f32),
+        None => ([0.0, 0.0, 0.0], 0.0f32),
+    };
+    put_vec4(&mut buf, OFF_ENV + 16, [bg[0], bg[1], bg[2], bg_stated]);
+    let (strength, strength_stated) = opt(env.background_strength);
+    let (exposure, exposure_stated) = opt(env.exposure);
+    put_vec4(&mut buf, OFF_ENV + 32, [strength, strength_stated,
+        exposure, exposure_stated]);
+    let (bloom, bloom_stated) = opt(env.bloom);
+    // env3.zw is the line3 env_ibl shader face (intensity +
+    // mode 0 unstated-default-1 / 1 stated / 2 stated+box):
+    // a stated env face (or explicit use_env=false) packs
+    // its resolved intensity here so the fragment consumes
+    // the package declaration, never a probe flag; a wholly
+    // unstated env stays 0/0 = mode 0 default studio at 1.
+    // Box mode still samples the registered studio box in
+    // the shader; the package box rides the tail slots
+    // below for the box-sampling section (registered).
+    let (env3_intensity, env3_mode) =
+        if env.env_ibl_stated() || !env.use_env {
+            (env.env_intensity_resolved() as f32,
+             if env.env_box_center.is_some() { 2.0 } else { 1.0 })
+        } else {
+            (0.0, 0.0)
+        };
+    put_vec4(&mut buf, OFF_ENV + 48,
+        [bloom, bloom_stated, env3_intensity, env3_mode]);
+    // Env IBL tail slots (layout above): resolved intensity
+    // folds gate/source/default-1, stated flags stay honest.
+    let (_intensity, intensity_stated) = opt(env.env_intensity);
+    put_vec4(&mut buf, OFF_ENV_IBL, [
+        env.env_intensity_resolved() as f32, intensity_stated,
+        env.env_kind_resolved().code() as f32,
+        if env.use_env { 1.0 } else { 0.0 },
+    ]);
+    let (center, box_stated) = match env.env_box_center {
+        Some(c) => ([c.0 as f32, c.1 as f32, c.2 as f32], 1.0f32),
+        None => ([0.0, 0.0, 0.0], 0.0f32),
+    };
+    put_vec4(&mut buf, OFF_ENV_IBL + 16,
+        [center[0], center[1], center[2], box_stated]);
+    let half = match env.env_box_half_extents {
+        Some(h) => [h.0 as f32, h.1 as f32, h.2 as f32],
+        None => [0.0, 0.0, 0.0],
+    };
+    put_vec4(&mut buf, OFF_ENV_IBL + 32, [
+        half[0], half[1], half[2],
+        if env.env_ibl_active() { 1.0 } else { 0.0 },
+    ]);
+
+    let mut i = 0;
+    while i < package.lights.len() {
+        let l = &package.lights[i];
+        let base = OFF_LIGHTS + i * SCENE_LIGHT_BYTES;
+        put_vec4(&mut buf, base, [l.at.0 as f32, l.at.1 as f32,
+            l.at.2 as f32, l.kind.code() as f32]);
+        let (dir, has_look) = match l.look {
+            Some(look) => {
+                let d = (look.0 - l.at.0, look.1 - l.at.1,
+                    look.2 - l.at.2);
+                let len = (d.0 * d.0 + d.1 * d.1 + d.2 * d.2).sqrt();
+                if !(len > 0.0) {
+                    return Err(err(
+                        "light look == at (no aim direction)"));
+                }
+                ([(d.0 / len) as f32, (d.1 / len) as f32,
+                  (d.2 / len) as f32], 1.0f32)
+            }
+            None => ([0.0, 0.0, 0.0], 0.0f32),
+        };
+        put_vec4(&mut buf, base + 16, [dir[0], dir[1], dir[2],
+            has_look]);
+        put_vec4(&mut buf, base + 32, [
+            srgb_to_linear(l.color.0 as f32),
+            srgb_to_linear(l.color.1 as f32),
+            srgb_to_linear(l.color.2 as f32), l.power as f32]);
+        let (angle, cone_stated) = opt(l.angle_deg);
+        let (blend, _blend_stated) = opt(l.blend);
+        // Area panel: both extents verbatim in the uniform
+        // (size, sizeY; square-stated sizeY absent resolves
+        // to size), aspect = long/short extent, flag 1.
+        // The fragment rect term consumes size*sizeY (the
+        // equal-area product the old sqrt(size*sizeY) side
+        // squared to), so calibrated frames do not move;
+        // aspect is carried for strip broadening (panel
+        // axes are not in the package, registered).
+        let size_vec = if l.kind.code() == 0 {
+            let h = match l.size_y {
+                Some(v) => v,
+                None => l.size,
+            };
+            let aspect = if l.size > 0.0 && h > 0.0 {
+                if l.size >= h { l.size / h } else { h / l.size }
+            } else {
+                1.0
+            };
+            [l.size as f32, h as f32, aspect as f32, 1.0]
+        } else {
+            [l.size as f32, angle, blend, cone_stated]
+        };
+        put_vec4(&mut buf, base + 48, size_vec);
+        i += 1;
+    }
+
+    i = 0;
+    let mut packed_slots = 0usize;
+    while i < package.materials.len() {
+        // Only first occurrences pack; duplicates share
+        // the slot (material_slots first-occurrence order
+        // makes reps exactly slots == packed count).
+        if slots[i] != packed_slots {
+            i += 1;
+            continue;
+        }
+        packed_slots += 1;
+        let m = &package.materials[i];
+        let base = OFF_MATERIALS + slots[i] * SCENE_MATERIAL_BYTES;
+        put_vec4(&mut buf, base, [
+            srgb_to_linear(m.base_color.0 as f32),
+            srgb_to_linear(m.base_color.1 as f32),
+            srgb_to_linear(m.base_color.2 as f32),
+            m.alpha as f32]);
+        put_vec4(&mut buf, base + 16, [m.alpha_mode.code() as f32,
+            m.alpha_cutoff as f32,
+            if m.double_sided { 1.0 } else { 0.0 }, 0.0]);
+        let (metallic, metallic_stated) = opt(m.metallic);
+        let (roughness, roughness_stated) = opt(m.roughness);
+        put_vec4(&mut buf, base + 32, [metallic, metallic_stated,
+            roughness, roughness_stated]);
+        // Emissive vec4 (shader m.emissive.rgb * .w, added
+        // pre-fog; package_verify mirrors): stated colour
+        // sRGB-decoded like base, strength resolved --
+        // emission stated verbatim, emissive alone = 1
+        // (PlayCanvas emissiveIntensity default, bob
+        // default strength), emission alone glows the
+        // base colour (hb_pbr bob_pipe semantics), both
+        // unstated = exact 0 (no invented glow).
+        let glow = match (m.emissive, m.emission) {
+            (Some(e), s) => [srgb_to_linear(e.0 as f32),
+                srgb_to_linear(e.1 as f32),
+                srgb_to_linear(e.2 as f32),
+                match s { Some(v) => v as f32, None => 1.0 }],
+            (None, Some(s)) => [
+                srgb_to_linear(m.base_color.0 as f32),
+                srgb_to_linear(m.base_color.1 as f32),
+                srgb_to_linear(m.base_color.2 as f32), s as f32],
+            (None, None) => [0.0, 0.0, 0.0, 0.0],
+        };
+        put_vec4(&mut buf, base + 48, glow);
+        i += 1;
+    }
+    Ok(buf)
+}
+
+/// Environment verbatim into the fog contract mirror.
+pub fn fog_environment(env: &SceneEnvironment) -> FogEnvironmentInput {
+    FogEnvironmentInput {
+        fog_sigma: env.fog_sigma,
+        fog_height: env.fog_height,
+        background: env.background,
+        background_strength: env.background_strength,
+        exposure: env.exposure,
+        bloom: env.bloom,
+    }
+}
+
+/// Consume one package. `glb_for` supplies GLB bytes per part
+/// file (probe_main reads beside scene.json; selftest feeds
+/// constructed bytes) -- a missing/unreadable part is the
+/// caller's loud error, never a bounds proxy here.
+/// `view_name` None selects views[0].
+pub fn consume_scene<F>(
+    package: &GpuScenePackage,
+    view_name: Option<&str>,
+    mut glb_for: F,
+) -> Result<ConsumedScene, String>
+where
+    F: FnMut(&str) -> Result<Vec<u8>, String> + Drop,
+{
+    let view = match view_name {
+        Some(name) => {
+            let mut found = None;
+            let mut i = 0;
+            while i < package.views.len() {
+                if package.views[i].name.as_str() == name {
+                    found = Some(&package.views[i]);
+                }
+                i += 1;
+            }
+            match found {
+                Some(v) => v,
+                None => return Err(format!(
+                    "gpu scene consume: unknown view {}", name)),
+            }
+        }
+        None => &package.views[0],
+    };
+    let cam = match package.camera(view.camera.as_str()) {
+        Some(c) => c,
+        None => return Err(err("view camera missing (gate breach)")),
+    };
+    // Package values are already GPU Y-up: construct directly.
+    let camera = GpuCamera {
+        eye: cam.at,
+        target: cam.look,
+        fov_deg: cam.fov_deg,
+        near: DEFAULT_NEAR,
+        far: DEFAULT_FAR,
+        ortho: cam.ortho,
+        ortho_half_height: 1.0,
+    };
+    camera.validate()?;
+    let aspect = view.width as f64 / view.height as f64;
+    let mvp_uniform = camera.uniform_bytes(aspect, &Mat4::identity())?;
+
+    let slots = material_slots(package);
+    let mut distinct_materials = 0usize;
+    let mut s = 0;
+    while s < slots.len() {
+        if slots[s] >= distinct_materials {
+            distinct_materials = slots[s] + 1;
+        }
+        s += 1;
+    }
+    let mut mesh = Mesh { vertices: Vec::new(), indices: Vec::new() };
+    let mut draws: Vec<SceneDraw> = Vec::new();
+    let mut invisible_parts = 0usize;
+    let mut p = 0;
+    while p < package.parts.len() {
+        let part = &package.parts[p];
+        if !part.visible {
+            invisible_parts += 1;
+            p += 1;
+            continue;
+        }
+        let package_index = match package
+            .material_index(part.material.as_str())
+        {
+            Some(i) => i,
+            None => return Err(err(
+                "part material missing (gate breach)")),
+        };
+        // Draw index is the dedup uniform slot.
+        let material_index = slots[package_index];
+        let material = &package.materials[package_index];
+        let bytes = glb_for(part.file.as_str())?;
+        let glb: GlbMesh = crate::scene_glb::parse_glb_node(
+            &bytes,
+            match &part.node {
+                Some(n) => Some(n.as_str()),
+                None => None,
+            })?;
+        let rot = euler_matrix(part.rotation_deg);
+        let mut part_mesh = Mesh {
+            vertices: Vec::new(), indices: Vec::new(),
+        };
+        let mut bbox_min = (f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        let mut bbox_max = (f64::NEG_INFINITY, f64::NEG_INFINITY,
+            f64::NEG_INFINITY);
+        let mut v = 0;
+        while v < glb.positions.len() {
+            let pos = glb.positions[v];
+            let scaled = (pos[0] as f64 * part.scale.0,
+                pos[1] as f64 * part.scale.1,
+                pos[2] as f64 * part.scale.2);
+            let rotated = apply(&rot, scaled);
+            let world = (rotated.0 + part.translation.0,
+                rotated.1 + part.translation.1,
+                rotated.2 + part.translation.2);
+            if world.0 < bbox_min.0 { bbox_min.0 = world.0; }
+            if world.1 < bbox_min.1 { bbox_min.1 = world.1; }
+            if world.2 < bbox_min.2 { bbox_min.2 = world.2; }
+            if world.0 > bbox_max.0 { bbox_max.0 = world.0; }
+            if world.1 > bbox_max.1 { bbox_max.1 = world.1; }
+            if world.2 > bbox_max.2 { bbox_max.2 = world.2; }
+            // Inverse-transpose for diagonal scale + rotation:
+            // R * (n / scale), renormalised. A zero-length GLB
+            // normal fails mesh.validate below, loudly.
+            let n = glb.normals[v];
+            let inv = (n[0] as f64 / part.scale.0,
+                n[1] as f64 / part.scale.1,
+                n[2] as f64 / part.scale.2);
+            let rn = apply(&rot, inv);
+            let len = (rn.0 * rn.0 + rn.1 * rn.1 + rn.2 * rn.2).sqrt();
+            let normal = if len > 0.0 {
+                [(rn.0 / len) as f32, (rn.1 / len) as f32,
+                 (rn.2 / len) as f32]
+            } else {
+                [0.0, 0.0, 0.0]
+            };
+            part_mesh.vertices.push(Vertex {
+                position: [world.0 as f32, world.1 as f32,
+                    world.2 as f32],
+                normal,
+                color: [material.base_color.0 as f32,
+                    material.base_color.1 as f32,
+                    material.base_color.2 as f32],
+            });
+            v += 1;
+        }
+        // Mirrored package scale flips winding (header).
+        // Sign parity, not the product: tiny components
+        // would underflow the product to a signless zero.
+        let neg_x = part.scale.0 < 0.0;
+        let neg_y = part.scale.1 < 0.0;
+        let neg_z = part.scale.2 < 0.0;
+        let mirrored = (neg_x != neg_y) != neg_z;
+        let mut t = 0;
+        while t < glb.indices.len() {
+            if mirrored {
+                part_mesh.indices.push(glb.indices[t]);
+                part_mesh.indices.push(glb.indices[t + 2]);
+                part_mesh.indices.push(glb.indices[t + 1]);
+            } else {
+                part_mesh.indices.push(glb.indices[t]);
+                part_mesh.indices.push(glb.indices[t + 1]);
+                part_mesh.indices.push(glb.indices[t + 2]);
+            }
+            t += 3;
+        }
+        part_mesh.validate().map_err(|e| format!(
+            "gpu scene consume: part {}: {}", part.name, e))?;
+        let range = append_mesh(&mut mesh, &part_mesh);
+        let mut bounds_delta = 0.0f64;
+        let deltas = [
+            (bbox_min.0 - part.bounds_min.0).abs(),
+            (bbox_min.1 - part.bounds_min.1).abs(),
+            (bbox_min.2 - part.bounds_min.2).abs(),
+            (bbox_max.0 - part.bounds_max.0).abs(),
+            (bbox_max.1 - part.bounds_max.1).abs(),
+            (bbox_max.2 - part.bounds_max.2).abs(),
+        ];
+        let mut d = 0;
+        while d < 6 {
+            if deltas[d] > bounds_delta {
+                bounds_delta = deltas[d];
+            }
+            d += 1;
+        }
+        draws.push(SceneDraw {
+            part_name: part.name.clone(),
+            material_name: part.material.clone(),
+            material_index,
+            range,
+            cast_shadow: part.cast_shadow,
+            lod: part.lod,
+            bounds_delta,
+            node_instances: glb.node_instances,
+            node_transform_applied: glb.node_transform_applied,
+            unconsumed_attributes: glb.unconsumed_attributes.clone(),
+        });
+        p += 1;
+    }
+    if draws.is_empty() {
+        return Err(err("no visible parts consumed"));
+    }
+    mesh.validate()?;
+
+    let scene_uniform = pack_scene_uniform(
+        package, view.clear_color, draws.len())?;
+    let fog_plan = resolve_fog_pass(
+        &fog_environment(&package.environment),
+        &FogPresentation::defaults(),
+        view.width,
+        view.height,
+    ).map_err(|e| format!("gpu scene consume: {}", e.msg))?;
+
+    Ok(ConsumedScene {
+        frame_id: package.frame_id,
+        view_name: view.name.clone(),
+        width: view.width,
+        height: view.height,
+        clear_color: view.clear_color,
+        camera,
+        mesh,
+        draws,
+        invisible_parts,
+        mvp_uniform,
+        scene_uniform,
+        environment: package.environment.clone(),
+        fog_plan,
+        light_count: package.lights.len(),
+        material_count: distinct_materials,
+    })
+}
+
+/// Upload a consumed scene to the device (byte-verified).
+/// Blocked (no ICD) is GeometryOutcome::Blocked, exit 3 at
+/// the entry; no frame is produced or claimed.
+pub fn upload_consumed(scene: &ConsumedScene) -> GeometryOutcome {
+    run_buffer_upload(
+        scene.width,
+        scene.height,
+        scene.mesh.vertices.len(),
+        scene.mesh.indices.len(),
+        &scene.mesh.vertex_bytes(),
+        &scene.mesh.index_bytes(),
+        &scene.mvp_uniform,
+        &scene.scene_uniform,
+    )
+}

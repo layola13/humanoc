@@ -1,0 +1,1000 @@
+// hb_cli — Rattle IO layer for line 8. Rattle std has no subprocess
+// API (verified P3: std::process is exit/id/ExitCode only), so bob is
+// spawned by the OCaml driver tools/humanoc.ml (AGENTS.md helper
+// language), never from here. The driver is pure process/file glue;
+// every semantic decision stays in Rattle through this internal
+// stdin protocol:
+//
+//   doctor-check  stdin: `bob version` output, a `#hb-spec-all`
+//                 marker line, then `bob spec all` in full.
+//                 stdout: version, topics, `doctor ok`.
+//   spec-argv     [--bob PATH] [topic]; stdout: the bob argv to
+//                 exec, one element per line (topic validated here).
+//   build-pipe    stdin: .humanoc project text. stdout: `#hb-part
+//                 <name> <source_file>` manifest comment lines,
+//                 `#hb-asset <file>` lines for texture picture
+//                 files the driver must stage beside the .pipe,
+//                 plus one `#hb-lights <n>` line, then the .pipe
+//                 from pipe_writer (the only .pipe writer).
+//   verify-check  stdin: manifest lines (`#hb-part ...`,
+//                 `#hb-lights <n>`, `#hb-written <file>`), a
+//                 `#hb-bob-json` marker line, then `bob eval --json`
+//                 output in full. stdout: `verify ok ...`. The
+//                 lights count and written file are checked against
+//                 bob's own report, so light()/render wiring that
+//                 never reached bob cannot pass.
+//
+// Direct doctor/spec/build/render fail loudly pointing at the
+// driver: a fake success here would hide that nothing ran.
+// Editor/Batch are declared but fail loudly until hb_app lands.
+//
+// solve-human / bake-box / groom-bake are direct commands, no
+// driver: Rattle std does have filesystem IO (std::fs::read/
+// write, probed 2026-12-30), so the hb_domain macro solver reads
+// the mpfb2 CC0 data tree itself and bakes GLB parts
+// (solve_human.rt + inflate.rt for the .target.gz corners +
+// glb_bake.rt), and groom-bake consumes hb_plugins_hair groom/
+// strand_mesh the same way (groom_bake.rt). Only subprocess
+// spawning is missing, and these paths need none.
+// clothing-fit / clothing-bake likewise (clothing.rt +
+// clothing_fitfile.rt + clothing_index.rt): mhclo fit on one
+// solved body, transfer-bake onto another, GLB parts out.
+
+mod args;
+mod clothing;
+mod clothing_fitfile;
+mod clothing_index;
+mod draco_cmd;
+mod geometry_cmd;
+mod glb_bounds;
+mod gltf_normalize;
+mod gpu_scene_export;
+mod glb_bake;
+mod groom_bake;
+mod inflate;
+mod mcp;
+mod playcanvas;
+mod playcanvas_skin;
+mod skin_morph;
+mod skin_weights;
+mod solve_human; mod webgpu;
+
+use hb_plugins_bob::automation::Grant;
+use hb_plugins_bob::bob_cli;
+use hb_plugins_bob::bob_json;
+use hb_plugins_bob::project;
+use hb_plugins_bob::snapshot::{MountError, MountResult};
+use hb_plugins_bob::BobCorePlugin;
+
+fn say(s: &str) {
+    use std::io::Write;
+    let _ = std::io::stdout().write_all(s.as_bytes());
+    let _ = std::io::stdout().write_all(b"\n");
+}
+
+fn say_raw(s: &str) {
+    use std::io::Write;
+    let _ = std::io::stdout().write_all(s.as_bytes());
+    let _ = std::io::stdout().flush();
+}
+
+fn fail(s: &str) -> ! {
+    use std::io::Write;
+    let _ = std::io::stderr().write_all(s.as_bytes());
+    let _ = std::io::stderr().write_all(b"\n");
+    std::process::exit(1)
+}
+
+fn read_stdin() -> String {
+    use std::io::BufRead;
+    let stdin = std::io::stdin();
+    let mut out = String::new();
+    for line in stdin.lock().lines() {
+        match line {
+            Ok(l) => {
+                out.push_str(l.as_str());
+                out.push_str("\n");
+            }
+            Err(_) => fail("reading stdin failed"),
+        }
+    }
+    out
+}
+
+/// Split stdin at an exact marker line; both halves must be present
+/// and non-empty, or the driver fed us the wrong thing.
+fn split_marker(text: &str, marker: &str) -> MountResult<(String, String)> {
+    let lines = project::split_lines(text);
+    let mut before = String::new();
+    let mut after = String::new();
+    let mut seen = false;
+    let mut i = 0;
+    while i < lines.len() {
+        if !seen && lines[i].as_str() == marker {
+            seen = true;
+        } else if seen {
+            after.push_str(lines[i].as_str());
+            after.push_str("\n");
+        } else {
+            before.push_str(lines[i].as_str());
+            before.push_str("\n");
+        }
+        i += 1;
+    }
+    if !seen {
+        return Err(MountError::named("stdin missing marker line", marker));
+    }
+    if before.is_empty() || after.is_empty() {
+        return Err(MountError::named("stdin half empty around marker", marker));
+    }
+    Ok((before, after))
+}
+
+fn doctor_check() -> MountResult<()> {
+    let text = read_stdin();
+    let (version, spec) = split_marker(text.as_str(), "#hb-spec-all")?;
+    // `bob version` prints "bob X.Y.Z" then the project URL. Parse
+    // the first line exactly; drift from the tested version warns,
+    // an unrecognisable version output fails.
+    let vlines = project::split_lines(version.as_str());
+    let mut first = "";
+    let mut i = 0;
+    while i < vlines.len() {
+        if !vlines[i].is_empty() {
+            first = vlines[i].as_str();
+            break;
+        }
+        i += 1;
+    }
+    if !first.starts_with("bob ") || first.len() <= 4 {
+        return Err(MountError::named("unrecognised bob version output", first));
+    }
+    let fb = first.as_bytes();
+    let found = String::from_utf8_lossy(&fb[4..fb.len()]).into_owned();
+    let plugin = BobCorePlugin::new("bob");
+    say(first);
+    if found.as_str() != plugin.tested_bob_version {
+        let mut line = String::new();
+        line.push_str("warning: bob version ");
+        line.push_str(found.as_str());
+        line.push_str(" differs from tested ");
+        line.push_str(plugin.tested_bob_version);
+        line.push_str("; spec drift check follows");
+        say(line.as_str());
+    }
+    bob_cli::check_capabilities(spec.as_str())?;
+    let topics = bob_cli::parse_spec_topics(spec.as_str());
+    // spec all must carry every topic; a missing one is drift, not a
+    // shorter capability list to silently accept.
+    let mut ti = 0;
+    while ti < bob_cli::SPEC_TOPICS.len() {
+        let want = bob_cli::SPEC_TOPICS[ti];
+        if want != "all" {
+            let mut found_topic = false;
+            let mut tj = 0;
+            while tj < topics.len() {
+                if topics[tj].as_str() == want {
+                    found_topic = true;
+                }
+                tj += 1;
+            }
+            if !found_topic {
+                return Err(MountError::named("bob spec missing topic", want));
+            }
+        }
+        ti += 1;
+    }
+    let mut line = String::new();
+    line.push_str("bob spec topics:");
+    let mut k = 0;
+    while k < topics.len() {
+        line.push_str(" ");
+        line.push_str(topics[k].as_str());
+        k += 1;
+    }
+    say(line.as_str());
+    say("doctor ok");
+    Ok(())
+}
+
+fn spec_argv_cmd(cli: &args::Cli) -> MountResult<()> {
+    let topic = match &cli.spec_topic {
+        Some(t) => Some(t.as_str()),
+        None => None,
+    };
+    let argv = bob_cli::spec_argv(cli.bob_path.as_str(), topic)?;
+    let mut i = 0;
+    while i < argv.len() {
+        say(argv[i].as_str());
+        i += 1;
+    }
+    Ok(())
+}
+
+fn build_pipe() -> MountResult<()> {
+    let text = read_stdin();
+    let snap = project::parse_project(text.as_str())?;
+    // Manifest header: the driver copies each source file from the
+    // project directory into staging under the same relative name.
+    // Comment lines, so the staging mount.pipe is still plain bob.
+    let mut out = String::new();
+    let mut i = 0;
+    while i < snap.parts.len() {
+        // "#hb-part <name> <file>[ gltf]": the @node selector is
+        // pipe-level, the staged file is the bare glTF; the gltf
+        // token tells verify-check this part is a declared glTF
+        // node (watertight/pieces checks do not apply, see
+        // bob_json::verify_report_gltf).
+        let (source_file, _) =
+            project::split_gltf_node(snap.parts[i].source_file.as_str());
+        out.push_str("#hb-part ");
+        out.push_str(snap.parts[i].name.as_str());
+        out.push_str(" ");
+        out.push_str(source_file.as_str());
+        if snap.parts[i].material.preset.as_str() == "gltf" {
+            out.push_str(" gltf");
+        }
+        // Declared exact component count (components= project
+        // line): verify-check requires bob pieces == n; never
+        // together with gltf (snapshot validate refuses).
+        if let Some(n) = snap.parts[i].declared_components {
+            out.push_str(" components=");
+            out.push_str(n.to_string().as_str());
+        }
+        out.push_str("\n");
+        i += 1;
+    }
+    // Texture picture files (mat texture=/rough_tex=/bump_tex=/
+    // normal_tex=) must sit beside the .pipe in staging like
+    // part meshes; the driver copies each #hb-asset file from
+    // the project directory under the same relative name.
+    // Deduped: parts may share one picture.
+    let mut assets: Vec<String> = Vec::new();
+    // Declared sidecars (project asset= lines: glTF .bin and
+    // texture pictures) stage the same way, deduped below.
+    let mut si0 = 0;
+    while si0 < snap.assets.len() {
+        assets.push(snap.assets[si0].clone());
+        si0 += 1;
+    }
+    let mut ai = 0;
+    while ai < snap.parts.len() {
+        let m = &snap.parts[ai].material;
+        let files: [&Option<String>; 4] =
+            [&m.texture, &m.rough_tex, &m.bump_tex, &m.normal_tex];
+        let mut fi = 0;
+        while fi < files.len() {
+            if let Some(f) = files[fi] {
+                let mut seen = false;
+                let mut si = 0;
+                while si < assets.len() {
+                    if assets[si] == *f {
+                        seen = true;
+                    }
+                    si += 1;
+                }
+                if !seen {
+                    assets.push(f.clone());
+                }
+            }
+            fi += 1;
+        }
+        ai += 1;
+    }
+    let mut aj = 0;
+    while aj < assets.len() {
+        out.push_str("#hb-asset ");
+        out.push_str(assets[aj].as_str());
+        out.push_str("\n");
+        aj += 1;
+    }
+    out.push_str("#hb-lights ");
+    out.push_str(snap.lights.len().to_string().as_str());
+    out.push_str("\n");
+    out.push_str(hb_plugins_bob::pipe_writer::render_pipe(&snap)?.as_str());
+    say_raw(out.as_str());
+    Ok(())
+}
+
+fn verify_check() -> MountResult<()> {
+    let text = read_stdin();
+    let (manifest, json) = split_marker(text.as_str(), "#hb-bob-json")?;
+    let lines = project::split_lines(manifest.as_str());
+    let mut expected: Vec<String> = Vec::new();
+    let mut gltf_parts: Vec<String> = Vec::new();
+    let mut declared: Vec<(String, u64)> = Vec::new();
+    let mut expected_lights: Option<u64> = None;
+    let mut expected_written: Option<String> = None;
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].as_str();
+        if !line.is_empty() {
+            let lb = line.as_bytes();
+            if line.starts_with("#hb-lights ") {
+                if expected_lights.is_some() {
+                    return Err(MountError::new("duplicate #hb-lights manifest line"));
+                }
+                let rest = String::from_utf8_lossy(&lb[11..lb.len()]).into_owned();
+                let rb = rest.as_bytes();
+                let mut v: u64 = 0;
+                let mut j = 0;
+                if rb.is_empty() {
+                    return Err(MountError::named("bad manifest line", line));
+                }
+                while j < rb.len() {
+                    if rb[j] < b'0' || rb[j] > b'9' {
+                        return Err(MountError::named("bad manifest line", line));
+                    }
+                    v = v * 10 + (rb[j] - b'0') as u64;
+                    j += 1;
+                }
+                expected_lights = Some(v);
+            } else if line.starts_with("#hb-written ") {
+                if expected_written.is_some() {
+                    return Err(MountError::new("duplicate #hb-written manifest line"));
+                }
+                let rest = String::from_utf8_lossy(&lb[12..lb.len()]).into_owned();
+                let rb = rest.as_bytes();
+                let mut bad = rb.is_empty();
+                let mut j = 0;
+                while j < rb.len() {
+                    if rb[j] == b' ' || rb[j] == b'/' {
+                        bad = true;
+                    }
+                    j += 1;
+                }
+                if bad {
+                    return Err(MountError::named("bad manifest line", line));
+                }
+                expected_written = Some(rest);
+            } else if line.starts_with("#hb-asset ") {
+                // Staged texture picture, not a bob part: shape
+                // checked (one relative token), never expected
+                // in the bob report.
+                let rest = String::from_utf8_lossy(&lb[10..lb.len()]).into_owned();
+                let rb = rest.as_bytes();
+                let mut bad = rb.is_empty() || rest.starts_with('/');
+                let mut j = 0;
+                while j < rb.len() {
+                    if rb[j] == b' ' {
+                        bad = true;
+                    }
+                    if rb[j] == b'.' && j + 1 < rb.len() && rb[j + 1] == b'.' {
+                        bad = true;
+                    }
+                    j += 1;
+                }
+                if bad {
+                    return Err(MountError::named("bad manifest line", line));
+                }
+            } else if line.starts_with("#hb-part ") {
+                // "#hb-part <name> <source_file>": name is the token
+                // between the prefix and the next space.
+                let rest = String::from_utf8_lossy(&lb[9..lb.len()]).into_owned();
+                let b = rest.as_bytes();
+                let mut sp = b.len();
+                let mut j = 0;
+                while j < b.len() {
+                    if b[j] == b' ' {
+                        sp = j;
+                        break;
+                    }
+                    j += 1;
+                }
+                if sp == 0 || sp == b.len() || sp + 1 >= b.len() {
+                    return Err(MountError::named("bad manifest line", line));
+                }
+                let part_name =
+                    String::from_utf8_lossy(&b[0..sp]).into_owned();
+                // Optional trailing token: " gltf" (declared glTF
+                // node part) or " components=<n>=2.." (declared
+                // exact pieces); both together or anything else
+                // trailing is a typo, fail closed.
+                let tail =
+                    String::from_utf8_lossy(&b[sp + 1..b.len()]).into_owned();
+                if tail.ends_with(" gltf") {
+                    if tail.contains(" components=") {
+                        return Err(MountError::named(
+                            "bad manifest line", line));
+                    }
+                    gltf_parts.push(part_name.clone());
+                } else if tail.contains(" components=") {
+                    let tb = tail.as_bytes();
+                    let mut split = tb.len();
+                    let mut tj = 0;
+                    while tj < tb.len() {
+                        if tb[tj] == b' ' { split = tj; break; }
+                        tj += 1;
+                    }
+                    let token = String::from_utf8_lossy(
+                        &tb[split + 1..tb.len()]).into_owned();
+                    if !token.starts_with("components=") {
+                        return Err(MountError::named(
+                            "bad manifest line", line));
+                    }
+                    let digits = String::from_utf8_lossy(
+                        &token.as_bytes()[11..token.len()]).into_owned();
+                    let db = digits.as_bytes();
+                    let mut n: u64 = 0;
+                    let mut dj = 0;
+                    if db.is_empty() {
+                        return Err(MountError::named(
+                            "bad manifest line", line));
+                    }
+                    while dj < db.len() {
+                        if db[dj] < b'0' || db[dj] > b'9' {
+                            return Err(MountError::named(
+                                "bad manifest line", line));
+                        }
+                        let d = (db[dj] - b'0') as u64;
+                        if n > (u64::MAX - d) / 10 {
+                            return Err(MountError::named(
+                                "bad manifest line", line));
+                        }
+                        n = n * 10 + d;
+                        dj += 1;
+                    }
+                    if n < 2 {
+                        return Err(MountError::named(
+                            "bad manifest line", line));
+                    }
+                    declared.push((part_name.clone(), n));
+                } else {
+                    let tb = tail.as_bytes();
+                    let mut tj = 0;
+                    while tj < tb.len() {
+                        if tb[tj] == b' ' {
+                            return Err(MountError::named(
+                                "bad manifest line", line));
+                        }
+                        tj += 1;
+                    }
+                }
+                expected.push(part_name);
+            } else {
+                return Err(MountError::named("bad manifest line", line));
+            }
+        }
+        i += 1;
+    }
+    let report = bob_json::parse_report(json.as_str())?;
+    let checked =
+        bob_json::verify_report_declared(
+            &expected, &gltf_parts, &declared, &report)?;
+    let written_ref = match &expected_written {
+        Some(w) => Some(w.as_str()),
+        None => None,
+    };
+    bob_json::verify_scene(expected_lights, written_ref, &report)?;
+    let mut line = String::new();
+    line.push_str("verify ok (");
+    line.push_str(checked.to_string().as_str());
+    line.push_str(" parts, ");
+    line.push_str(match expected_lights {
+        Some(n) => n,
+        None => 0,
+    }.to_string().as_str());
+    line.push_str(" lights)");
+    say(line.as_str());
+    Ok(())
+}
+
+/// playcanvas-project: stdin .humanoc project, --out DIR. Writes a
+/// runnable PlayCanvas project (index.html + main.js + README.md +
+/// one GLB per part) from the same snapshot the bob pipe uses.
+fn playcanvas_project_cmd(cli: &args::Cli) -> MountResult<()> {
+    let text = read_stdin();
+    let snap = project::parse_project(text.as_str())?;
+    let out_dir = match &cli.out_dir {
+        Some(v) => v.as_str(),
+        None => return Err(MountError::new("playcanvas-project needs --out DIR")),
+    };
+    let mut title = String::new();
+    title.push_str("humanoc example ");
+    title.push_str(snap.params_hash.as_str());
+    let written = playcanvas::write_project(&snap, out_dir, title.as_str(), text.as_str())?;
+    say(format!("playcanvas project ok: {} files -> {}", written, out_dir).as_str());
+    Ok(())
+}
+
+/// webgpu-export: stdin .humanoc project, --out DIR. Writes
+/// scene.json + shaders.json + README-WEBGPU.md + part GLBs (WGSL
+/// files are copied by the OCaml driver from webgpu/shaders/).
+/// Export only: the JS host gap is printed here and again by the
+/// driver, which exits non-zero; nothing is rendered (webgpu.rt).
+fn webgpu_export_cmd(cli: &args::Cli) -> MountResult<()> {
+    let text = read_stdin();
+    let snap = project::parse_project(text.as_str())?;
+    let out_dir = match &cli.out_dir {
+        Some(v) => v.as_str(),
+        None => return Err(MountError::new("webgpu-export needs --out DIR")),
+    };
+    let written = webgpu::write_export(&snap, out_dir)?;
+    say(format!("webgpu export ok: {} files -> {} (scene.json, shaders.json, README-WEBGPU.md, part GLBs)", written, out_dir).as_str());
+    say(format!("webgpu BLOCKED: {}", webgpu::HOST_GAP).as_str());
+    Ok(())
+}
+
+/// gpu-scene-export: stdin .humanoc project, --out FILE.json
+/// [--size WxH]. Writes the humanoc-gpu-scene/2 package (part
+/// GLBs beside it), gate-validated on write and read-back
+/// (gpu_scene_export.rt). Driver runs this with cwd = project
+/// dir; nothing is rendered, bob stays acceptance truth.
+fn gpu_scene_export_cmd(cli: &args::Cli) -> MountResult<()> {
+    let text = read_stdin();
+    let snap = project::parse_project(text.as_str())?;
+    let out_path = match &cli.out_dir {
+        Some(v) => v.as_str(),
+        None => return Err(MountError::new(
+            "gpu-scene-export needs --out FILE.json")),
+    };
+    let (width, height) = match cli.render_size {
+        Some((w, h)) => (w, h),
+        None => (854, 480),
+    };
+    let (entities, notes) = gpu_scene_export::write_package(
+        &snap, width, height, out_path)?;
+    let mut i = 0;
+    while i < notes.len() {
+        say(format!("gpu-scene note: {}", notes[i]).as_str());
+        i += 1;
+    }
+    say(format!(
+        "gpu-scene ok: {} -> {} ({} entities, consumer gate passed \
+         on write + read-back, part GLBs beside it)",
+        hb_render::GPU_SCENE_FORMAT, out_path, entities).as_str());
+    Ok(())
+}
+
+fn run_mcp() {
+    use std::io::BufRead;
+    let stdin = std::io::stdin();
+    let mut lines = stdin.lock().lines();
+    loop {
+        match lines.next() {
+            None => break,
+            Some(Err(_)) => break,
+            Some(Ok(line)) => {
+                if line.is_empty() {
+                    continue;
+                }
+                // Grant is fixed at pairing time; stdio local server
+                // starts ReadOnly until the editor pairs it (P2).
+                let response = mcp::handle_line(line.as_str(), Grant::ReadOnly);
+                if !response.is_empty() {
+                    say(response.as_str());
+                }
+            }
+        }
+    }
+}
+
+fn run_selftest() {
+    // Every crate's selftests, wired: counts printed per crate,
+    // first failure is loud (name + message), never skipped.
+    macro_rules! run_count {
+        ($name:literal, $call:expr) => {
+            match $call {
+                Ok(n) => {
+                    let mut line = String::new();
+                    line.push_str("selftest ");
+                    line.push_str($name);
+                    line.push_str(": ");
+                    line.push_str(n.to_string().as_str());
+                    say(line.as_str());
+                }
+                Err(e) => {
+                    let mut line = String::new();
+                    line.push_str("selftest ");
+                    line.push_str($name);
+                    line.push_str(" FAILED: ");
+                    line.push_str(e);
+                    fail(line.as_str());
+                }
+            }
+        };
+    }
+    run_count!("hb_ecs", hb_ecs::selftest::run_selftests());
+    run_count!("hb_math", hb_math::selftest());
+    run_count!("hb_anim", hb_anim::selftest());
+    run_count!("hb_domain", hb_domain::selftest::run_all());
+    run_count!("hb_tools", hb_tools::selftest::run_all());
+    {
+        let failures = hb_plugins_eye::selftest::run();
+        if failures == 0 {
+            say("selftest hb_plugins_eye: ok (0 failures)");
+        } else {
+            fail(format!("selftest hb_plugins_eye FAILED: {} failures", failures).as_str());
+        }
+    }
+    run_count!("hb_plugins_hair", hb_plugins_hair::selftest());
+    run_count!("hb_plugins_face", hb_plugins_face::selftest());
+    run_count!("hb_plugins_clothing", hb_plugins_clothing::selftest());
+    run_count!("hb_plugins_material", hb_plugins_material::selftest());
+    match hb_app::selftest::run_selftests() {
+        Ok(n) => {
+            let mut line = String::new();
+            line.push_str("selftest hb_app: ");
+            line.push_str(n.to_string().as_str());
+            say(line.as_str());
+        }
+        Err(e) => fail(format!("selftest hb_app FAILED: {:?}", e).as_str()),
+    }
+    match hb_asset::selftest::run_all() {
+        Ok(n) => {
+            let mut line = String::new();
+            line.push_str("selftest hb_asset: ");
+            line.push_str(n.to_string().as_str());
+            say(line.as_str());
+        }
+        Err(e) => fail(format!("selftest hb_asset FAILED: {:?}", e).as_str()),
+    }
+    match hb_plugins_bob::selftest() {
+        Ok(()) => say("selftest hb_plugins_bob: ok"),
+        Err(e) => fail(e.message.as_str()),
+    }
+    match hb_render::selftest() {
+        Ok(n) => {
+            let mut line = String::new();
+            line.push_str("selftest hb_render: ");
+            line.push_str(n.to_string().as_str());
+            say(line.as_str());
+        }
+        Err(e) => fail(format!("selftest hb_render FAILED: {:?}", e).as_str()),
+    }
+    macro_rules! run_dbg {
+        ($name:literal, $call:expr) => {
+            match $call {
+                Ok(n) => {
+                    let mut line = String::new();
+                    line.push_str("selftest ");
+                    line.push_str($name);
+                    line.push_str(": ");
+                    line.push_str(n.to_string().as_str());
+                    say(line.as_str());
+                }
+                Err(e) => fail(
+                    format!("selftest {} FAILED: {:?}", $name, e).as_str(),
+                ),
+            }
+        };
+    }
+    run_dbg!("hb_camera", hb_camera::selftest());
+    run_dbg!("hb_light", hb_light::selftest());
+    run_dbg!("hb_mesh", hb_mesh::selftest());
+    run_dbg!("hb_material", hb_material::selftest());
+    run_dbg!("hb_pbr", hb_pbr::selftest());
+    run_dbg!("hb_core_pipeline", hb_core_pipeline::selftest());
+    run_dbg!("hb_post_process", hb_post_process::selftest());
+    run_dbg!("hb_volumetric_fog", hb_volumetric_fog::selftest());
+    run_dbg!("hb_scene", hb_scene::selftest::run_all());
+    run_dbg!("hb_gltf", hb_gltf::selftest::run_all());
+    run_dbg!("hb_image", hb_image::selftest::run_all());
+    run_dbg!("hb_color", hb_color::selftest::run_all());
+    run_dbg!("hb_shader", hb_shader::selftest::run_all());
+    run_count!("hb_shape", hb_shape::selftest());
+    run_count!("hb_gizmos", hb_gizmos::selftest());
+    run_count!("hb_picking", hb_picking::selftest());
+    run_dbg!("hb_audio", hb_audio::selftest());
+    run_dbg!("hb_input", hb_input::selftest());
+    run_count!("hb_geometry", hb_geometry::selftest());
+    run_dbg!("hb_diagnostic", hb_diagnostic::selftest());
+    run_dbg!("hb_log", hb_log::selftest());
+    run_dbg!("hb_tasks", hb_tasks::selftest::selftest());
+    // PlayCanvas compat crates (docs/PC_*.md): &str-error crates
+    // via run_count, Debug-error crates via run_dbg, same loud
+    // first-failure contract as every crate above.
+    run_count!("hb_pc_core", hb_pc_core::selftest::run_all());
+    run_dbg!("hb_pc_graphics", hb_pc_graphics::selftest::run_all());
+    run_dbg!("hb_pc_material", hb_pc_material::selftest());
+    run_dbg!("hb_pc_renderer", hb_pc_renderer::selftest());
+    run_count!("hb_pc_framework", hb_pc_framework::selftest());
+    run_dbg!("hb_pc_asset", hb_pc_asset::selftest::run_all());
+    run_dbg!("hb_pc_post", hb_pc_post::selftest());
+    run_dbg!("hb_pc_extras", hb_pc_extras::selftest());
+    run_dbg!("hb_pc_scene_ext", hb_pc_scene_ext::selftest());
+    run_dbg!("hb_pc_spirv", hb_pc_spirv::selftest());
+    macro_rules! run_unit {
+        ($call:expr) => {
+            match $call {
+                Ok(()) => {}
+                Err(e) => fail(e.as_str()),
+            }
+        };
+    }
+    macro_rules! run_unit_msg {
+        ($call:expr) => {
+            match $call {
+                Ok(()) => {}
+                Err(e) => fail(e.message.as_str()),
+            }
+        };
+    }
+    run_unit!(args::selftest());
+    run_unit!(draco_cmd::selftest());
+    run_unit!(inflate::selftest());
+    run_unit!(glb_bake::selftest());
+    run_unit!(solve_human::selftest());
+    run_unit!(skin_morph::selftest());
+    run_unit!(skin_weights::selftest());
+    run_unit!(groom_bake::selftest());
+    run_unit!(clothing_index::selftest());
+    run_unit!(clothing::selftest());
+    run_unit_msg!(playcanvas::selftest());
+    run_unit_msg!(playcanvas_skin::selftest());
+    run_unit_msg!(webgpu::selftest());
+    run_unit_msg!(gpu_scene_export::selftest());
+    run_unit_msg!(gltf_normalize::selftest());
+    match mcp::selftest() {
+        Ok(()) => say("selftest: ok"),
+        Err(e) => fail(e.as_str()),
+    }
+}
+
+fn solve_human_cmd(cli: &args::Cli) -> MountResult<()> {
+    // args::parse already enforced --data/--out presence.
+    let data_dir = match &cli.data_dir {
+        Some(d) => d.as_str(),
+        None => return Err(MountError::new("solve-human needs --data DIR")),
+    };
+    let out_path = match &cli.out_dir {
+        Some(o) => o.as_str(),
+        None => return Err(MountError::new("solve-human needs --out PART.glb")),
+    };
+    let params = match &cli.params {
+        Some(p) => Some(p.as_str()),
+        None => None,
+    };
+    let offset_x = match cli.offset_x {
+        Some(v) => v,
+        None => 0.0,
+    };
+    let label = match &cli.label {
+        Some(l) => l.as_str(),
+        None => "human",
+    };
+    let morph = match &cli.morph {
+        Some(m) => Some(m.as_str()),
+        None => None,
+    };
+    let skin_out = match &cli.skin_out {
+        Some(s) => Some(s.as_str()),
+        None => None,
+    };
+    let skin_tone = match &cli.skin_tone {
+        Some(s) => Some(s.as_str()),
+        None => None,
+    };
+    match solve_human::solve_human(
+        data_dir, params, morph, offset_x, label, out_path,
+        cli.uv, skin_out, skin_tone,
+    ) {
+        Ok(stats) => {
+            say(stats.as_str());
+            Ok(())
+        }
+        Err(e) => Err(MountError::new(e.as_str())),
+    }
+}
+
+fn groom_bake_cmd(cli: &args::Cli) -> MountResult<()> {
+    // args::parse already enforced --out presence.
+    let out_path = match &cli.out_dir {
+        Some(o) => o.as_str(),
+        None => return Err(MountError::new("groom-bake needs --out PART.glb")),
+    };
+    let params = match &cli.params {
+        Some(p) => Some(p.as_str()),
+        None => None,
+    };
+    let offset_x = match cli.offset_x {
+        Some(v) => v,
+        None => 0.0,
+    };
+    let label = match &cli.label {
+        Some(l) => l.as_str(),
+        None => "hair",
+    };
+    let bust_prefix = match &cli.bust_prefix {
+        Some(b) => Some(b.as_str()),
+        None => None,
+    };
+    match groom_bake::groom_bake(
+        params, offset_x, label, cli.radius_mm, bust_prefix, out_path,
+    ) {
+        Ok(stats) => {
+            say(stats.as_str());
+            Ok(())
+        }
+        Err(e) => Err(MountError::new(e.as_str())),
+    }
+}
+
+fn clothing_fit_cmd(cli: &args::Cli) -> MountResult<()> {
+    // args::parse already enforced --data/--out presence.
+    let data_dir = match &cli.data_dir {
+        Some(d) => d.as_str(),
+        None => return Err(MountError::new("clothing-fit needs --data DIR")),
+    };
+    let out_path = match &cli.out_dir {
+        Some(o) => o.as_str(),
+        None => return Err(MountError::new("clothing-fit needs --out FIT")),
+    };
+    let params = match &cli.params {
+        Some(p) => Some(p.as_str()),
+        None => None,
+    };
+    let ease = match cli.ease {
+        Some(v) => v as f64,
+        None => 0.004,
+    };
+    match clothing::clothing_fit(data_dir, params, ease, out_path) {
+        Ok(stats) => {
+            say(stats.as_str());
+            Ok(())
+        }
+        Err(e) => Err(MountError::new(e.as_str())),
+    }
+}
+
+fn clothing_bake_cmd(cli: &args::Cli) -> MountResult<()> {
+    // args::parse already enforced --data/--fit/--out/--garment-out.
+    let data_dir = match &cli.data_dir {
+        Some(d) => d.as_str(),
+        None => return Err(MountError::new("clothing-bake needs --data DIR")),
+    };
+    let fit_path = match &cli.fit_path {
+        Some(f) => f.as_str(),
+        None => return Err(MountError::new("clothing-bake needs --fit FIT")),
+    };
+    let body_out = match &cli.out_dir {
+        Some(o) => o.as_str(),
+        None => return Err(MountError::new("clothing-bake needs --out BODY.glb")),
+    };
+    let garment_out = match &cli.garment_out {
+        Some(g) => g.as_str(),
+        None => {
+            return Err(MountError::new(
+                "clothing-bake needs --garment-out GARMENT.glb",
+            ))
+        }
+    };
+    let params = match &cli.params {
+        Some(p) => Some(p.as_str()),
+        None => None,
+    };
+    let offset_x = match cli.offset_x {
+        Some(v) => v as f64,
+        None => 0.0,
+    };
+    let label = match &cli.label {
+        Some(l) => l.as_str(),
+        None => "body",
+    };
+    match clothing::clothing_bake(
+        data_dir,
+        fit_path,
+        params,
+        offset_x,
+        label,
+        cli.expect_widen,
+        body_out,
+        garment_out,
+    ) {
+        Ok(stats) => {
+            say(stats.as_str());
+            Ok(())
+        }
+        Err(e) => Err(MountError::new(e.as_str())),
+    }
+}
+
+fn bake_box_cmd(cli: &args::Cli) -> MountResult<()> {
+    let out_path = match &cli.out_dir {
+        Some(o) => o.as_str(),
+        None => return Err(MountError::new("bake-box needs --out PART.glb")),
+    };
+    let centre = match &cli.box_center {
+        Some(c) => c.as_str(),
+        None => return Err(MountError::new("bake-box needs --center x,y,z")),
+    };
+    let size = match &cli.box_size {
+        Some(s) => s.as_str(),
+        None => return Err(MountError::new("bake-box needs --box-size x,y,z")),
+    };
+    let rot_deg = match cli.rot_deg {
+        Some(v) => v,
+        None => 0.0,
+    };
+    match solve_human::bake_box(centre, size, rot_deg, out_path) {
+        Ok(stats) => {
+            say(stats.as_str());
+            Ok(())
+        }
+        Err(e) => Err(MountError::new(e.as_str())),
+    }
+}
+
+fn say_or_err(result: Result<String, String>) -> MountResult<()> {
+    match result {
+        Ok(stats) => { say(stats.as_str()); Ok(()) }
+        Err(e) => Err(MountError::new(e.as_str())),
+    }
+}
+
+#[unconfined]
+fn main() {
+    let mut argv: Vec<String> = Vec::new();
+    let mut first = true;
+    for a in std::env::args() {
+        if first {
+            first = false;
+        } else {
+            argv.push(a);
+        }
+    }
+    let cli = match args::parse(&argv) {
+        Ok(c) => c,
+        Err(e) => fail(e.as_str()),
+    };
+    if cli.selftest || cli.command.as_str() == "selftest" {
+        run_selftest();
+        return;
+    }
+    let result = match cli.command.as_str() {
+        "doctor-check" => doctor_check(),
+        "spec-argv" => spec_argv_cmd(&cli),
+        "build-pipe" => build_pipe(),
+        "verify-check" => verify_check(),
+        "solve-human" => solve_human_cmd(&cli),
+        "morph-audit" => match &cli.data_dir {
+            Some(d) => match skin_morph::morph_audit(d.as_str()) {
+                Ok(report) => {
+                    say(report.as_str());
+                    Ok(())
+                }
+                Err(e) => Err(MountError::new(e.as_str())),
+            },
+            None => Err(MountError::new("morph-audit needs --data DIR")),
+        },
+        "skin-weights" => match (&cli.data_dir, &cli.out_dir) {
+            (Some(d), Some(o)) => {
+                match skin_weights::skin_weights_cmd(d.as_str(), o.as_str()) {
+                    Ok(stats) => {
+                        say(stats.as_str());
+                        Ok(())
+                    }
+                    Err(e) => Err(MountError::new(e.as_str())),
+                }
+            }
+            _ => Err(MountError::new(
+                "skin-weights needs --data DIR --out BODY.skin.json")),
+        },
+        "bake-box" => bake_box_cmd(&cli),
+        "groom-bake" => groom_bake_cmd(&cli),
+        "clothing-fit" => clothing_fit_cmd(&cli),
+        "clothing-bake" => clothing_bake_cmd(&cli),
+        "geometry" => say_or_err(geometry_cmd::run(&cli)),
+        "draco-transcode" => say_or_err(draco_cmd::run(&cli)),
+        "playcanvas-project" => playcanvas_project_cmd(&cli),
+        "webgpu-export" => webgpu_export_cmd(&cli),
+        "gpu-scene-export" => gpu_scene_export_cmd(&cli),
+        "render" if cli.render_webgpu => Err(MountError::new(
+            "render --webgpu BLOCKED (NO-GO): export via the OCaml driver (ocaml tools/humanoc.ml render --project X.humanoc --webgpu --out DIR); JS host missing, nothing renders, no bob fallback (docs/WEBGPU.md)")),
+        "mcp" => {
+            run_mcp();
+            Ok(())
+        }
+        "doctor" | "spec" | "build" | "render" => Err(MountError::new(
+            "Rattle std cannot spawn bob; run via the OCaml driver: ocaml tools/humanoc.ml <doctor|spec|build|render> ...")),
+        "editor" => Err(MountError::new(
+            "editor: framework skeleton ready (Selection/Inspector/UndoRedo); GUI runner waiting on hb_app")),
+        "batch" => Err(MountError::new(
+            "batch: waiting on hb_app assembly; variants will reuse the build pipeline")),
+        _ => Err(MountError::new(args::USAGE)),
+    };
+    match result {
+        Ok(()) => {}
+        Err(e) => fail(e.message.as_str()),
+    }
+}

@@ -1,0 +1,237 @@
+// Scalar keyframe tracks: the curve carrier for human-curves/1 channels.
+// Semantics from bevy_curve (cores.rs UnevenCore, adaptors.rs repeat/
+// ping-pong/reverse) and bevy_animation animation_curves.rs
+// (Stepped/Linear/Cubic keyframe curves), reduced to scalar channels named
+// by parameter namespace (PLAN 5.4). Bone/transform curves stay in bob
+// clips(); morph/expression/viseme/gaze scalars live here.
+// No reflection: channels are named strings resolved by the registry
+// (lines 2/3), never by type introspection.
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Interp {
+    /// Hold previous key until the next key time (bevy SteppedKeyframeCurve).
+    Stepped,
+    Linear,
+    /// Cubic Hermite with per-key in/out tangents (bevy CubicKeyframeCurve,
+    /// glTF CUBICSPLINE shape: tangent * segment duration in evaluation).
+    Cubic,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Keyframe {
+    pub time: f32,
+    pub value: f32,
+    pub tangent_in: f32,
+    pub tangent_out: f32,
+}
+
+pub fn key(time: f32, value: f32) -> Keyframe {
+    Keyframe { time, value, tangent_in: 0.0, tangent_out: 0.0 }
+}
+
+pub fn key_cubic(time: f32, value: f32, tangent_in: f32, tangent_out: f32) -> Keyframe {
+    Keyframe { time, value, tangent_in, tangent_out }
+}
+
+/// How time outside [0, duration] maps back. This is the
+/// animation-player shape (bevy RepeatAnimation: seek wraps modulo
+/// clip duration, so t == duration maps to 0), NOT bevy_curve's
+/// RepeatCurve adaptor (which yields the end value at exact
+/// multiples) nor PingPongCurve (a single mirror, not periodic).
+/// Reclassified in P2; the player shape is what layer evaluation
+/// needs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Repeat {
+    /// Clamp to ends; player stops at duration (RepeatAnimation::Never).
+    Once,
+    /// Wrap modulo duration (RepeatAnimation::Forever).
+    Loop,
+    /// Forward then backward, period 2*duration.
+    PingPong,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub enum CurveError {
+    EmptyTrack,
+    EmptyChannelName,
+    NonFinite,
+    NegativeTime,
+    /// Key times must be strictly increasing; duplicates are ambiguous
+    /// (which value wins?) so they fail loudly instead of picking one.
+    TimesNotIncreasing,
+    DuplicateChannel,
+    DuplicateLayer,
+    UnknownBlendMode,
+    BadSchema,
+    BadFps,
+    WeightOutOfRange,
+    /// A stepped/cubic track reached human-curves/1 emission
+    /// without bake_track: emitting its keys as linear pairs would
+    /// silently change the curve.
+    UnbakedTrack,
+    /// A layer field human-curves/1 cannot represent (repeat,
+    /// phase, mask) would be silently dropped by emission.
+    UnrepresentableLayer,
+    /// An empty mask prefix matches every channel (starts_with("")
+    /// is always true) and would silently mute the whole layer.
+    EmptyMaskPrefix,
+    /// bake_track would produce an unreasonable key count
+    /// (huge duration x fps); refused instead of allocating.
+    BakeTooLarge,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct Track {
+    pub channel: String,
+    pub interp: Interp,
+    pub keys: Vec<Keyframe>,
+}
+
+impl Track {
+    pub fn new(channel: String, interp: Interp, keys: Vec<Keyframe>) -> Track {
+        Track { channel, interp, keys }
+    }
+
+    pub fn constant(channel: String, value: f32) -> Track {
+        let mut keys: Vec<Keyframe> = Vec::new();
+        keys.push(key(0.0, value));
+        Track { channel, interp: Interp::Stepped, keys }
+    }
+
+    pub fn validate(&self) -> Result<(), CurveError> {
+        if self.channel.is_empty() {
+            return Err(CurveError::EmptyChannelName);
+        }
+        if self.keys.is_empty() {
+            return Err(CurveError::EmptyTrack);
+        }
+        let mut prev: Option<f32> = None;
+        for k in self.keys.iter() {
+            if !k.time.is_finite()
+                || !k.value.is_finite()
+                || !k.tangent_in.is_finite()
+                || !k.tangent_out.is_finite()
+            {
+                return Err(CurveError::NonFinite);
+            }
+            if k.time < 0.0 {
+                return Err(CurveError::NegativeTime);
+            }
+            if let Some(p) = prev {
+                if k.time <= p {
+                    return Err(CurveError::TimesNotIncreasing);
+                }
+            }
+            prev = Some(k.time);
+        }
+        Ok(())
+    }
+
+    pub fn duration(&self) -> f32 {
+        match self.keys.last() {
+            Some(k) => k.time,
+            None => 0.0,
+        }
+    }
+
+    /// Sample at time t (seconds, already repeat-mapped by caller or via
+    /// sample_repeat). Outside the key range the end values hold.
+    /// Assumes validate() passed; empty track returns 0.0 only if caller
+    /// skipped validation, which layer evaluation never does.
+    pub fn sample(&self, t: f32) -> f32 {
+        if t != t {
+            // NaN propagates in every interp mode; the segment
+            // search below would otherwise return a stepped value.
+            return t;
+        }
+        let n = self.keys.len();
+        if n == 0 {
+            return 0.0;
+        }
+        let first = self.keys[0];
+        if t <= first.time || n == 1 {
+            return first.value;
+        }
+        let last = self.keys[n - 1];
+        if t >= last.time {
+            return last.value;
+        }
+        // Binary search for segment [i, i+1] containing t (uneven core).
+        let mut lo = 0usize;
+        let mut hi = n - 1;
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if self.keys[mid].time <= t {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let a = self.keys[lo];
+        let b = self.keys[hi];
+        let span = b.time - a.time;
+        let u = (t - a.time) / span;
+        match self.interp {
+            Interp::Stepped => a.value,
+            Interp::Linear => a.value + (b.value - a.value) * u,
+            Interp::Cubic => {
+                let u2 = u * u;
+                let u3 = u2 * u;
+                let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+                let h10 = u3 - 2.0 * u2 + u;
+                let h01 = -2.0 * u3 + 3.0 * u2;
+                let h11 = u3 - u2;
+                h00 * a.value
+                    + h10 * span * a.tangent_out
+                    + h01 * b.value
+                    + h11 * span * b.tangent_in
+            }
+        }
+    }
+
+    pub fn sample_repeat(&self, t: f32, repeat: Repeat) -> f32 {
+        self.sample(map_time(t, self.duration(), repeat))
+    }
+}
+
+/// Map an arbitrary time into [0, duration] under a repeat mode.
+/// Negative t: Once clamps to 0; Loop/PingPong wrap (euclidean), so
+/// phase-offset layers can start before zero deterministically.
+pub fn map_time(t: f32, duration: f32, repeat: Repeat) -> f32 {
+    if t != t {
+        // NaN propagates in every mode; Once clamping through
+        // f32::max/min would otherwise turn it into `duration`.
+        return t;
+    }
+    if duration != duration || duration < 0.0 || duration == f32::INFINITY {
+        // Invalid duration is loud NaN, not a silent 0. A zero
+        // duration (single key at t=0) legitimately maps to 0.
+        return (duration - duration) / (duration - duration);
+    }
+    if duration == 0.0 {
+        return 0.0;
+    }
+    match repeat {
+        Repeat::Once => t.max(0.0).min(duration),
+        Repeat::Loop => {
+            let wrapped = t % duration;
+            if wrapped < 0.0 {
+                wrapped + duration
+            } else {
+                wrapped
+            }
+        }
+        Repeat::PingPong => {
+            let period = duration * 2.0;
+            let mut wrapped = t % period;
+            if wrapped < 0.0 {
+                wrapped += period;
+            }
+            if wrapped <= duration {
+                wrapped
+            } else {
+                period - wrapped
+            }
+        }
+    }
+}

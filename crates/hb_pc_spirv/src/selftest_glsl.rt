@@ -1,0 +1,421 @@
+// Selftests for the GLSL subset lowering (glsl_lower.rt):
+// the lit-minimal shape lowers end to end and validates,
+// everything outside the subset is loud blocked naming the
+// construct, and type errors are loud errors (not blocked,
+// not silently accepted). SwiftShader load evidence for the
+// lowered pair is probe.ml's job; here the structural
+// validator + disassembly pin the word stream shape.
+
+use crate::blocked::ShaderStage;
+use crate::disasm::disassemble;
+use crate::error::SpirvResult;
+use crate::glsl_lower::{compile_glsl_to_spirv, lower_glsl_subset};
+use crate::opcodes::ExecutionModel;
+use crate::selftest::{check, expect_blocked, expect_err};
+use crate::validate::validate_module;
+
+fn contains(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + n.len() <= h.len() {
+        let mut j = 0usize;
+        let mut same = true;
+        while j < n.len() {
+            if h[i + j] != n[j] {
+                same = false;
+            }
+            j += 1;
+        }
+        if same {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn blocked_named(
+    source: &str,
+    stage: ShaderStage,
+    construct: &str,
+    what: &str,
+) -> SpirvResult<()> {
+    match compile_glsl_to_spirv(source, stage) {
+        Ok(_) => Err(crate::error::SpirvError::named(
+            "selftest expected blocked",
+            what,
+        )),
+        Err(e) => {
+            check(e.blocked, what)?;
+            check(contains(e.message.as_str(), construct), what)
+        }
+    }
+}
+
+pub fn run_glsl() -> SpirvResult<usize> {
+    let mut n = 0usize;
+    let frag = ShaderStage::Fragment;
+    let vert = ShaderStage::Vertex;
+
+    // Solid fragment through GLSL text: constants, vector
+    // construction, builtin output at location 0.
+    {
+        let lowered = lower_glsl_subset(
+            "#version 300 es\nprecision highp float;\n\
+             void main() { gl_FragColor = vec4(1.0, 0.25, 0.1, 1.0); }",
+            frag,
+        )?;
+        let info = validate_module(&lowered.words[..])?;
+        check(
+            info.entry_points[0].0 == ExecutionModel::Fragment.code(),
+            "glsl frag entry model",
+        )?; n += 1;
+        check(lowered.outputs == 1, "glsl frag one output")?; n += 1;
+        check(lowered.auto_locations == 0, "gl_FragColor location pinned")?;
+        n += 1;
+        let dis = disassemble(&lowered.words[..])?;
+        check(contains(dis.as_str(), "Location 0"), "glsl frag location 0")?;
+        n += 1;
+        check(
+            contains(dis.as_str(), "OpCompositeConstruct"),
+            "glsl frag vector construct",
+        )?; n += 1;
+        check(
+            contains(dis.as_str(), "OriginUpperLeft"),
+            "glsl frag origin mode",
+        )?; n += 1;
+        // Determinism.
+        let again = compile_glsl_to_spirv(
+            "#version 300 es\nprecision highp float;\n\
+             void main() { gl_FragColor = vec4(1.0, 0.25, 0.1, 1.0); }",
+            frag,
+        )?;
+        check(again == lowered.words, "glsl lowering deterministic")?;
+        n += 1;
+    }
+
+    // PlayCanvas device-chunk shape: layout out + gl_FragColor
+    // alias define, swizzle assignment + compound assignment
+    // (the lit tail shape: gl_FragColor.rgb = ...; .a = ...).
+    {
+        let lowered = lower_glsl_subset(
+            "#version 300 es\n\
+             layout(location = 0) out highp vec4 pcFragColor0;\n\
+             #define gl_FragColor pcFragColor0\n\
+             layout(location = 0) in vec4 vColor;\n\
+             void main() {\n\
+                 gl_FragColor.rgb = vColor.rgb * 0.5 + vec3(0.5);\n\
+                 gl_FragColor.a = 1.0;\n\
+                 gl_FragColor.rgb += vec3(0.125);\n\
+             }",
+            frag,
+        )?;
+        validate_module(&lowered.words[..])?; n += 1;
+        check(
+            lowered.inputs == 1 && lowered.outputs == 1,
+            "pc alias interface counts",
+        )?; n += 1;
+        let dis = disassemble(&lowered.words[..])?;
+        check(contains(dis.as_str(), "OpVectorTimesScalar"), "vec*scalar opcode")?;
+        n += 1;
+        check(contains(dis.as_str(), "OpCompositeInsert"), "swizzle assign insert")?;
+        n += 1;
+        check(contains(dis.as_str(), "OpLoad"), "varying load")?; n += 1;
+        check(contains(dis.as_str(), "OpStore"), "output store")?; n += 1;
+    }
+
+    // Vertex: attribute/varying legacy spellings, gl_Position
+    // construction from a vec3 input, auto-locations counted.
+    {
+        let lowered = lower_glsl_subset(
+            "attribute vec3 vertex_position;\n\
+             varying vec2 vUv0;\n\
+             attribute vec2 vertex_texCoord0;\n\
+             void main() {\n\
+                 vUv0 = vertex_texCoord0;\n\
+                 gl_Position = vec4(vertex_position, 1.0);\n\
+             }",
+            vert,
+        )?;
+        validate_module(&lowered.words[..])?; n += 1;
+        check(lowered.inputs == 2 && lowered.outputs == 1, "legacy interface")?;
+        n += 1;
+        check(lowered.auto_locations == 3, "auto locations counted")?;
+        n += 1;
+        let dis = disassemble(&lowered.words[..])?;
+        check(contains(dis.as_str(), "BuiltIn Position"), "gl_Position builtin")?;
+        n += 1;
+    }
+
+    // Constants, locals, arithmetic, ternary, comparisons,
+    // logical ops, implicit conversion, splat/truncate,
+    // swizzle shuffle, index read/write, nested scope.
+    {
+        let lowered = lower_glsl_subset(
+            "const float kScale = 0.5;\n\
+             const vec3 kTint = vec3(1.0, 0.5, 0.25);\n\
+             layout(location = 0) out vec4 pcFragColor0;\n\
+             void main() {\n\
+                 float a = 1;\n\
+                 int i = 3;\n\
+                 float b = a + float(i) * kScale;\n\
+                 vec4 v = vec4(kTint, b);\n\
+                 vec3 w = vec3(v);\n\
+                 vec2 s = w.yx;\n\
+                 float pick = b > 1.0 && i == 3 ? s.x : s.y;\n\
+                 v[3] = pick;\n\
+                 v.rgb = w * vec3(2.0);\n\
+                 { float a = 9.0; v.a += a * 0.0; }\n\
+                 pcFragColor0 = v;\n\
+             }",
+            frag,
+        )?;
+        validate_module(&lowered.words[..])?; n += 1;
+        let dis = disassemble(&lowered.words[..])?;
+        check(contains(dis.as_str(), "OpSelect"), "ternary select")?; n += 1;
+        check(contains(dis.as_str(), "OpVectorShuffle"), "swizzle shuffle")?;
+        n += 1;
+        check(contains(dis.as_str(), "OpConvertSToF"), "int to float convert")?;
+        n += 1;
+        check(
+            contains(dis.as_str(), "OpVectorInsertDynamic"),
+            "index assignment",
+        )?; n += 1;
+    }
+
+    // Integer/uint/bool paths, bitwise + shift, flat input,
+    // discard, gl_VertexID ternary vertex (probe pair shape).
+    {
+        let lowered = lower_glsl_subset(
+            "layout(location = 0) flat in int vId;\n\
+             layout(location = 0) out vec4 pcFragColor0;\n\
+             void main() {\n\
+                 uint u = uint(vId) << 1u;\n\
+                 int m = (vId & 3) | 4;\n\
+                 bool keep = u != 0u && m > 0;\n\
+                 if_keep: pcFragColor0 = keep ? vec4(1.0) : vec4(0.0);\n\
+             }",
+            frag,
+        );
+        // Labels are not GLSL: this must fail loud, not lower.
+        match lowered {
+            Ok(_) => {
+                return Err(crate::error::SpirvError::new(
+                    "selftest expected failure: label syntax loud",
+                ));
+            }
+            Err(_) => {}
+        }
+        n += 1;
+    }
+    {
+        let lowered = lower_glsl_subset(
+            "layout(location = 0) flat in int vId;\n\
+             layout(location = 0) out vec4 pcFragColor0;\n\
+             void main() {\n\
+                 uint u = uint(vId) << 1u;\n\
+                 int m = (vId & 3) | 4;\n\
+                 bool keep = u != 0u && m > 0;\n\
+                 pcFragColor0 = keep ? vec4(1.0) : vec4(0.0);\n\
+             }",
+            frag,
+        )?;
+        validate_module(&lowered.words[..])?; n += 1;
+        let dis = disassemble(&lowered.words[..])?;
+        check(contains(dis.as_str(), "Flat"), "flat int input")?; n += 1;
+        check(contains(dis.as_str(), "OpShiftLeftLogical"), "shift opcode")?;
+        n += 1;
+    }
+    {
+        let lowered = lower_glsl_subset(
+            "layout(location = 0) out vec4 vColor;\n\
+             void main() {\n\
+                 vec2 p = gl_VertexID == 0 ? vec2(-1.0, -1.0)\n\
+                     : (gl_VertexID == 1 ? vec2(3.0, -1.0)\n\
+                        : vec2(-1.0, 3.0));\n\
+                 gl_Position = vec4(p, 0.0, 1.0);\n\
+                 vColor = vec4(1.0);\n\
+             }",
+            vert,
+        )?;
+        validate_module(&lowered.words[..])?; n += 1;
+        let dis = disassemble(&lowered.words[..])?;
+        check(
+            contains(dis.as_str(), "BuiltIn VertexIndex"),
+            "gl_VertexID builtin",
+        )?; n += 1;
+    }
+    {
+        let lowered = lower_glsl_subset(
+            "void main() { discard; }",
+            frag,
+        )?;
+        validate_module(&lowered.words[..])?; n += 1;
+        let dis = disassemble(&lowered.words[..])?;
+        check(contains(dis.as_str(), "OpKill"), "discard kill")?; n += 1;
+    }
+    // Empty main lowers (no output written is legal GLSL).
+    {
+        let words = compile_glsl_to_spirv("void main() {}", frag)?;
+        validate_module(&words[..])?; n += 1;
+    }
+
+    // Blocked constructs, each named in the error.
+    // Uniforms/matrices lower now (selftest_uniform.rt);
+    // buffer blocks and std430 uniforms stay blocked.
+    blocked_named(
+        "layout(std430) buffer Data { float x; } data;\nvoid main() {}",
+        frag, "buffer block", "buffer block blocked named",
+    )?; n += 1;
+    blocked_named(
+        "layout(std430) uniform Data { float x; } data;\nvoid main() {}",
+        frag, "std430", "std430 uniform blocked named",
+    )?; n += 1;
+    // Math builtins lower now (selftest_glsl_math.rt);
+    // the modf out-parameter form stays blocked named.
+    blocked_named(
+        "layout(location = 0) in vec3 n;\n\
+         void main() { float i; gl_FragColor = vec4(modf(n.x, i)); }",
+        frag, "modf", "builtin call blocked named",
+    )?; n += 1;
+    blocked_named(
+        "uniform sampler2DMS tex;\nvoid main() {}",
+        frag, "sampler2DMS", "ms sampler blocked named",
+    )?; n += 1;
+    // if/for/user functions/++ lower now (selftest_glsl_ctrl.rt);
+    // switch stays loud blocked by name.
+    blocked_named(
+        "void main() { switch (1) { case 1: break; } }",
+        frag, "switch", "switch blocked",
+    )?; n += 1;
+    // Structs lower now (selftest_struct.rt); a struct
+    // loose uniform stays loud blocked by name.
+    blocked_named(
+        "struct Light { vec3 color; };\n\
+         uniform Light light;\nvoid main() {}",
+        frag, "struct loose uniform 'light'", "struct uniform blocked",
+    )?; n += 1;
+    // Local arrays lower now (selftest_array.rt); an
+    // interface array stays loud blocked by name.
+    blocked_named(
+        "layout(location = 0) in vec4 v[2];\nvoid main() {}",
+        frag, "array interface variable 'v'",
+        "interface array blocked",
+    )?; n += 1;
+    blocked_named(
+        "#extension GL_OES_standard_derivatives : enable\nvoid main() {}",
+        frag, "extension", "extension directive blocked",
+    )?; n += 1;
+    blocked_named(
+        "#define FOO 1.0\nvoid main() {}",
+        frag, "define", "define directive blocked",
+    )?; n += 1;
+    // Float f suffix (1.0f in the PlayCanvas shadow PCF
+    // chunks) lowers; int-form 1f and double 1.0ff loud.
+    {
+        let lowered = lower_glsl_subset(
+            "void main() { gl_FragColor = vec4(1.0f, 0.25F, 1e-1f, 1.0); }",
+            frag,
+        )?;
+        check(
+            validate_module(&lowered.words[..]).is_ok(),
+            "float f suffix lowers",
+        )?; n += 1;
+    }
+    expect_err(
+        compile_glsl_to_spirv(
+            "void main() { gl_FragColor = vec4(1f); }", frag,
+        ),
+        "int f suffix loud",
+    )?; n += 1;
+    expect_err(
+        compile_glsl_to_spirv(
+            "void main() { gl_FragColor = vec4(1.0ff); }", frag,
+        ),
+        "double f suffix loud",
+    )?; n += 1;
+    blocked_named(
+        "void main() {}",
+        ShaderStage::Compute, "compute", "compute stage blocked",
+    )?; n += 1;
+    blocked_named(
+        "uniform sampler2D tex;\n\
+         void main() { gl_FragColor = textureOffset(tex, vec2(0.0), ivec2(1)); }",
+        frag, "textureOffset", "texture offset blocked named",
+    )?; n += 1;
+
+    // Type/scope errors: loud, not blocked, not accepted.
+    expect_err(
+        compile_glsl_to_spirv(
+            "void main() { vec3 v = vec4(1.0); }", frag,
+        ),
+        "vec4 into vec3 loud",
+    )?; n += 1;
+    expect_err(
+        compile_glsl_to_spirv(
+            "layout(location = 0) in vec4 v;\n\
+             void main() { v = vec4(1.0); }",
+            frag,
+        ),
+        "write to input loud",
+    )?; n += 1;
+    expect_err(
+        compile_glsl_to_spirv(
+            "void main() { gl_FragColor = vec4(nope); }", frag,
+        ),
+        "unknown identifier loud",
+    )?; n += 1;
+    expect_err(
+        compile_glsl_to_spirv(
+            "layout(location = 0) out vec4 a;\n\
+             layout(location = 0) out vec4 b;\n\
+             void main() { a = vec4(1.0); b = vec4(0.0); }",
+            frag,
+        ),
+        "duplicate location loud",
+    )?; n += 1;
+    expect_err(
+        compile_glsl_to_spirv(
+            "void main() { vec2 v = vec2(1.0); float x = v.z; }",
+            frag,
+        ),
+        "swizzle out of range loud",
+    )?; n += 1;
+    expect_err(
+        compile_glsl_to_spirv(
+            "void main() { vec4 v = vec4(1.0); v.xr = vec2(0.0); }",
+            frag,
+        ),
+        "mixed swizzle sets loud",
+    )?; n += 1;
+    expect_err(
+        compile_glsl_to_spirv(
+            "layout(location = 0) in float x;\n\
+             void main() { const float c = x; gl_FragColor = vec4(c); }",
+            frag,
+        ),
+        "const from input loud",
+    )?; n += 1;
+    expect_err(
+        compile_glsl_to_spirv(
+            "void main() { float x = 1.0 float y = 2.0; }", frag,
+        ),
+        "missing semicolon loud",
+    )?; n += 1;
+    expect_blocked(
+        compile_glsl_to_spirv(
+            "void main() { gl_Position = vec4(0.0); }", frag,
+        ),
+        "gl_Position in fragment blocked",
+    )?; n += 1;
+    expect_err(
+        compile_glsl_to_spirv("void main() { float x = 1e999; }", frag),
+        "float overflow loud",
+    )?; n += 1;
+
+    Ok(n)
+}

@@ -1,0 +1,361 @@
+// VertexBuffer / IndexBuffer (vertex-buffer.js, index-buffer.js):
+// CPU-side storage + upload state machine. There is no GPU upload
+// behind unlock() yet: it validates the PlayCanvas range rules,
+// records the pending upload and reports executed=false. Claiming
+// the bytes reached a GPU would be fake; the real upload is the
+// hb_gpu wiring item in backend.rt's blocked registry.
+//
+// Deviations (docs/PC_GRAPHICS.md): invalid unlock ranges and
+// wrong-size setData are loud errors here; upstream debug-asserts
+// and silently ignores / returns false.
+
+use crate::constants::{BufferUsage, IndexFormat};
+use crate::error::{GraphicsError, GraphicsResult};
+use crate::vertex_format::VertexFormat;
+
+#[derive(Drop, Clone, Copy, Debug, PartialEq)]
+pub struct UploadRecord {
+    pub byte_offset: usize,
+    pub byte_length: usize,
+    // First upload always covers the whole buffer upstream.
+    pub first_upload: bool,
+    // Always false until a real backend executes the upload.
+    pub executed: bool,
+}
+
+fn validate_unlock_range(
+    num_bytes: usize,
+    byte_offset: Option<usize>,
+    byte_length: Option<usize>,
+) -> GraphicsResult<Option<(usize, usize)>> {
+    if byte_offset.is_none() && byte_length.is_none() {
+        return Ok(Some((0, num_bytes)));
+    }
+    let offset = match byte_offset {
+        Some(v) => v,
+        None => 0,
+    };
+    let length = match byte_length {
+        Some(v) => v,
+        None => {
+            if offset > num_bytes {
+                return Err(GraphicsError::new(
+                    "buffer unlock offset past end of buffer",
+                ));
+            }
+            num_bytes - offset
+        }
+    };
+    let full_range = offset == 0 && length == num_bytes;
+    if offset % 4 != 0 {
+        return Err(GraphicsError::new(
+            "buffer unlock offset must be a multiple of 4",
+        ));
+    }
+    if !full_range && length % 4 != 0 {
+        return Err(GraphicsError::new(
+            "partial buffer unlock length must be a multiple of 4",
+        ));
+    }
+    if offset + length > num_bytes {
+        return Err(GraphicsError::new(
+            "buffer unlock range past end of buffer",
+        ));
+    }
+    if length == 0 {
+        // Zero-length unlock does nothing, even before first upload.
+        return Ok(None);
+    }
+    Ok(Some((offset, length)))
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct VertexBuffer {
+    pub id: u64,
+    pub format: VertexFormat,
+    pub num_vertices: usize,
+    pub usage: BufferUsage,
+    pub storage: Vec<u8>,
+    pub num_bytes: usize,
+    pub uploads: Vec<UploadRecord>,
+    pub destroyed: bool,
+    pub context_lost: bool,
+}
+
+impl VertexBuffer {
+    pub fn new(
+        id: u64,
+        format: VertexFormat,
+        num_vertices: usize,
+        usage: BufferUsage,
+    ) -> GraphicsResult<VertexBuffer> {
+        if num_vertices == 0 {
+            return Err(GraphicsError::new(
+                "VertexBuffer numVertices must be > 0",
+            ));
+        }
+        if !format.interleaved && format.vertex_count != num_vertices {
+            return Err(GraphicsError::new(
+                "non-interleaved VertexFormat vertexCount must match \
+                 VertexBuffer numVertices",
+            ));
+        }
+        let num_bytes = if format.vertices_byte_size > 0 {
+            format.vertices_byte_size
+        } else {
+            format.size * num_vertices
+        };
+        let mut storage: Vec<u8> = Vec::new();
+        storage.resize(num_bytes, 0);
+        Ok(VertexBuffer {
+            id: id,
+            format: format,
+            num_vertices: num_vertices,
+            usage: usage,
+            storage: storage,
+            num_bytes: num_bytes,
+            uploads: Vec::new(),
+            destroyed: false,
+            context_lost: false,
+        })
+    }
+
+    fn check_live(&self) -> GraphicsResult<()> {
+        if self.destroyed {
+            return Err(GraphicsError::new("VertexBuffer used after destroy"));
+        }
+        Ok(())
+    }
+
+    // lock(): CPU storage. Writing through lock_mut then unlock()
+    // is the PlayCanvas flow.
+    pub fn lock(&self) -> GraphicsResult<&[u8]> {
+        self.check_live()?;
+        Ok(&self.storage)
+    }
+
+    pub fn lock_mut(&mut self) -> GraphicsResult<&mut [u8]> {
+        self.check_live()?;
+        Ok(&mut self.storage)
+    }
+
+    pub fn unlock(
+        &mut self,
+        byte_offset: Option<usize>,
+        byte_length: Option<usize>,
+    ) -> GraphicsResult<Option<UploadRecord>> {
+        self.check_live()?;
+        let range =
+            validate_unlock_range(self.num_bytes, byte_offset, byte_length)?;
+        match range {
+            None => Ok(None),
+            Some((offset, length)) => {
+                let record = UploadRecord {
+                    byte_offset: offset,
+                    byte_length: length,
+                    first_upload: self.uploads.is_empty(),
+                    executed: false,
+                };
+                self.uploads.push(record);
+                Ok(Some(record))
+            }
+        }
+    }
+
+    // setData: exact-size replacement + full unlock.
+    pub fn set_data(&mut self, data: &[u8]) -> GraphicsResult<()> {
+        self.check_live()?;
+        if data.len() != self.num_bytes {
+            return Err(GraphicsError::named(
+                "VertexBuffer setData wrong size",
+                format!("expected {} got {}", self.num_bytes, data.len())
+                    .as_str(),
+            ));
+        }
+        self.storage.copy_from_slice(data);
+        self.unlock(None, None)?;
+        Ok(())
+    }
+
+    pub fn lose_context(&mut self) {
+        self.context_lost = true;
+    }
+
+    // restoreContext re-uploads the whole CPU storage upstream.
+    pub fn restore_context(&mut self) -> GraphicsResult<()> {
+        self.context_lost = false;
+        self.unlock(None, None)?;
+        Ok(())
+    }
+
+    pub fn destroy(&mut self) {
+        self.destroyed = true;
+        self.storage.clear();
+    }
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct IndexBuffer {
+    pub id: u64,
+    pub format: IndexFormat,
+    pub num_indices: usize,
+    pub usage: BufferUsage,
+    pub storage: Vec<u8>,
+    pub num_bytes: usize,
+    pub uploads: Vec<UploadRecord>,
+    pub destroyed: bool,
+    pub context_lost: bool,
+}
+
+impl IndexBuffer {
+    pub fn new(
+        id: u64,
+        format: IndexFormat,
+        num_indices: usize,
+        usage: BufferUsage,
+    ) -> GraphicsResult<IndexBuffer> {
+        if num_indices == 0 {
+            return Err(GraphicsError::new(
+                "IndexBuffer numIndices must be > 0",
+            ));
+        }
+        let num_bytes = num_indices * format.byte_size();
+        let mut storage: Vec<u8> = Vec::new();
+        storage.resize(num_bytes, 0);
+        Ok(IndexBuffer {
+            id: id,
+            format: format,
+            num_indices: num_indices,
+            usage: usage,
+            storage: storage,
+            num_bytes: num_bytes,
+            uploads: Vec::new(),
+            destroyed: false,
+            context_lost: false,
+        })
+    }
+
+    fn check_live(&self) -> GraphicsResult<()> {
+        if self.destroyed {
+            return Err(GraphicsError::new("IndexBuffer used after destroy"));
+        }
+        Ok(())
+    }
+
+    pub fn lock(&self) -> GraphicsResult<&[u8]> {
+        self.check_live()?;
+        Ok(&self.storage)
+    }
+
+    pub fn lock_mut(&mut self) -> GraphicsResult<&mut [u8]> {
+        self.check_live()?;
+        Ok(&mut self.storage)
+    }
+
+    pub fn unlock(
+        &mut self,
+        byte_offset: Option<usize>,
+        byte_length: Option<usize>,
+    ) -> GraphicsResult<Option<UploadRecord>> {
+        self.check_live()?;
+        let range =
+            validate_unlock_range(self.num_bytes, byte_offset, byte_length)?;
+        match range {
+            None => Ok(None),
+            Some((offset, length)) => {
+                let record = UploadRecord {
+                    byte_offset: offset,
+                    byte_length: length,
+                    first_upload: self.uploads.is_empty(),
+                    executed: false,
+                };
+                self.uploads.push(record);
+                Ok(Some(record))
+            }
+        }
+    }
+
+    pub fn set_data(&mut self, data: &[u8]) -> GraphicsResult<()> {
+        self.check_live()?;
+        if data.len() != self.num_bytes {
+            return Err(GraphicsError::named(
+                "IndexBuffer setData wrong size",
+                format!("expected {} got {}", self.num_bytes, data.len())
+                    .as_str(),
+            ));
+        }
+        self.storage.copy_from_slice(data);
+        self.unlock(None, None)?;
+        Ok(())
+    }
+
+    // writeData: typed indices encoded little-endian into storage.
+    // Values past the format maximum are loud (upstream typed-array
+    // assignment silently truncates).
+    pub fn write_data(&mut self, indices: &[u32]) -> GraphicsResult<()> {
+        self.check_live()?;
+        if indices.len() > self.num_indices {
+            return Err(GraphicsError::new(
+                "IndexBuffer writeData count past numIndices",
+            ));
+        }
+        let byte_size = self.format.byte_size();
+        let max = self.format.max_index();
+        let mut i = 0;
+        while i < indices.len() {
+            if indices[i] as u64 > max {
+                return Err(GraphicsError::named(
+                    "index value past format maximum",
+                    format!("{}", indices[i]).as_str(),
+                ));
+            }
+            let base = i * byte_size;
+            let mut b = 0;
+            while b < byte_size {
+                self.storage[base + b] =
+                    ((indices[i] >> (8 * b)) & 0xFF) as u8;
+                b += 1;
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    pub fn read_data(&self, out: &mut [u32]) -> GraphicsResult<usize> {
+        self.check_live()?;
+        let count = if out.len() < self.num_indices {
+            out.len()
+        } else {
+            self.num_indices
+        };
+        let byte_size = self.format.byte_size();
+        let mut i = 0;
+        while i < count {
+            let base = i * byte_size;
+            let mut value: u32 = 0;
+            let mut b = 0;
+            while b < byte_size {
+                value |= (self.storage[base + b] as u32) << (8 * b);
+                b += 1;
+            }
+            out[i] = value;
+            i += 1;
+        }
+        Ok(count)
+    }
+
+    pub fn lose_context(&mut self) {
+        self.context_lost = true;
+    }
+
+    pub fn restore_context(&mut self) -> GraphicsResult<()> {
+        self.context_lost = false;
+        self.unlock(None, None)?;
+        Ok(())
+    }
+
+    pub fn destroy(&mut self) {
+        self.destroyed = true;
+        self.storage.clear();
+    }
+}

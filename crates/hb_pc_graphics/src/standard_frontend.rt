@@ -1,0 +1,747 @@
+// Standard-material frontend assembly (line1): the
+// declaration/code + fragment defines ShaderGeneratorStandard
+// supplies to LitShader, transcribed from refs/playcanvas
+// (MIT) scene/shader-lib/programs/standard.js
+// (prepareFragmentDefines + _addMapDefines +
+// _getUvSourceExpression + the createShaderDefinition map
+// gating + generateFragmentShader(stdDeclarationPS body,
+// stdFrontEndPS body, lightingUv)).
+//
+// Before this module the lit assembly only took a caller
+// frontend: the rich variant (clearcoat/sheen/iridescence/
+// metalness/anisotropy/normals/heights/ao/ssao/skin +
+// spot-shadow-cookie + omni, hb_gpu spirv_lit_gate census)
+// stopped lowering at dAnisotropy, a global only
+// stdDeclarationPS declares (under LIT_GGX_SPECULAR) and
+// anisotropyPS assigns. apply_standard_frontend wires the
+// real transcribed stdDeclarationPS/stdFrontEndPS bodies
+// (chunk_bodies_std_frontend.rt, WGSL twins in
+// chunk_bodies_wgsl_standard_frontend.rt) into
+// LitAssemblyOptions.frontend_decl/frontend_code as
+// #include lines -- upstream passes the chunk bodies
+// directly, the include expands to the same body through
+// preprocessor.rt and names the chunks in the plan closure
+// -- and computes the STD_* fragment defines into
+// frontend_defines, so the assembled program is the whole
+// standard frontend + lit backend text.
+//
+// Scope, honestly: this is the standard.js generator face.
+// The material-side option derivation
+// (standard-material-options-builder.js: which maps exist,
+// tint flags from material properties, encodings) stays
+// with the material line; callers supply map presence /
+// channel / uv / identifier / tint here, with the builder's
+// constant tint defaults (gloss/ior/refraction/thickness/
+// iridescence tint on) as StandardFrontendOptions defaults.
+// Texture sampler aliasing follows _addMapDefines exactly:
+// same identifier shares the first map's sampler and gets
+// no STD_*_TEXTURE_ALLOCATE; a caller sampler_name (the
+// instance-lightmap shape) always allocates. Assembly is
+// text: executed/validated stay false on the program, and
+// lowering verdicts come from compile_lit_program /
+// Shader.compile, never from this module. bob traced
+// remains the sole acceptance truth.
+
+use crate::constants::ShaderLanguage;
+use crate::error::{str_of, GraphicsError, GraphicsResult};
+use crate::lit_options::{
+    is_identifier, LitAssemblyOptions,
+};
+use crate::shader_chunks::ShaderChunkCollection;
+
+pub const STANDARD_FRONTEND_DECL: &str =
+    "#include \"stdDeclarationPS\"\n";
+pub const STANDARD_FRONTEND_CODE: &str =
+    "#include \"stdFrontEndPS\"\n";
+
+// Map property table, X-macro single source: (options
+// property base name, STD_ caps infix, chunk _addMapDefines
+// reads for the {STD_*_TEXTURE_NAME} presence check), in
+// createShaderDefinition call order. Caps is propName
+// uppercased upstream; spelled out because Rattle has no
+// case folding in const context and the names must match
+// the transcribed chunk bodies byte for byte.
+macro_rules! standard_maps {
+    ($(($prop:literal, $caps:literal, $chunk:literal)),*
+     $(,)?) => {
+        pub const STANDARD_MAPS: &[(&str, &str, &str)] =
+            &[$(($prop, $caps, $chunk)),*];
+    };
+}
+
+standard_maps!(
+    ("height", "HEIGHT", "parallaxPS"),
+    ("opacity", "OPACITY", "opacityPS"),
+    ("normalDetail", "NORMALDETAIL", "normalMapPS"),
+    ("normal", "NORMAL", "normalMapPS"),
+    ("diffuseDetail", "DIFFUSEDETAIL", "diffusePS"),
+    ("diffuse", "DIFFUSE", "diffusePS"),
+    ("diffuseTransmission", "DIFFUSETRANSMISSION",
+        "diffuseTransmissionPS"),
+    ("diffuseTransmissionColor", "DIFFUSETRANSMISSIONCOLOR",
+        "diffuseTransmissionColorPS"),
+    ("refraction", "REFRACTION", "transmissionPS"),
+    ("thickness", "THICKNESS", "thicknessPS"),
+    ("ior", "IOR", "iorPS"),
+    ("iridescence", "IRIDESCENCE", "iridescencePS"),
+    ("iridescenceThickness", "IRIDESCENCETHICKNESS",
+        "iridescenceThicknessPS"),
+    ("sheen", "SHEEN", "sheenPS"),
+    ("sheenGloss", "SHEENGLOSS", "sheenGlossPS"),
+    ("metalness", "METALNESS", "metalnessPS"),
+    ("specularityFactor", "SPECULARITYFACTOR",
+        "specularityFactorPS"),
+    ("specular", "SPECULAR", "specularPS"),
+    ("gloss", "GLOSS", "glossPS"),
+    ("aoDetail", "AODETAIL", "aoPS"),
+    ("ao", "AO", "aoPS"),
+    ("emissive", "EMISSIVE", "emissivePS"),
+    ("clearCoat", "CLEARCOAT", "clearCoatPS"),
+    ("clearCoatGloss", "CLEARCOATGLOSS", "clearCoatGlossPS"),
+    ("clearCoatNormal", "CLEARCOATNORMAL",
+        "clearCoatNormalPS"),
+    ("anisotropy", "ANISOTROPY", "anisotropyPS"),
+    ("light", "LIGHT", "lightmapPS")
+);
+
+fn map_row(prop: &str) -> Option<(&'static str, &'static str)> {
+    let mut i = 0;
+    while i < STANDARD_MAPS.len() {
+        if STANDARD_MAPS[i].0 == prop {
+            return Some((STANDARD_MAPS[i].1, STANDARD_MAPS[i].2));
+        }
+        i += 1;
+    }
+    None
+}
+
+// One texture-map property (standard.js _addMapDefines
+// inputs: options.<prop>Map / MapUv / MapTransform /
+// MapChannel / MapIdentifier / <prop>VertexColor(+Channel) /
+// <prop>Mode / <prop>Tint / <prop>Invert, plus the encoding
+// decode function name ChunkUtils.decodeFunc would return
+// and the caller sampler override). Defaults are the
+// constant-only map: no texture, no vertex colour, uv0.
+#[derive(Drop, Clone, Debug)]
+pub struct StandardMapOptions {
+    pub prop: String,
+    pub texture: bool,
+    pub uv: u32,
+    // map transform id; 0 = unmodified uv varying
+    pub transform: u32,
+    // texture channel swizzle ("rgb", "g", ...); empty =
+    // chunk injects no channel (normal-map shape)
+    pub channel: String,
+    // texture identity for sampler aliasing; empty = the
+    // prop name (never aliases another map)
+    pub identifier: String,
+    pub vertex_color: bool,
+    pub vertex_channel: String,
+    // detail mode name; empty = none
+    pub detail_mode: String,
+    pub tint: bool,
+    pub invert: bool,
+    // decode function name; empty = no encoding supplied
+    pub decode: String,
+    // caller-owned sampler name; empty = texture_<prop>Map
+    pub sampler_name: String,
+}
+
+impl StandardMapOptions {
+    pub fn new(prop: &str) -> StandardMapOptions {
+        StandardMapOptions {
+            prop: str_of(prop),
+            texture: false,
+            uv: 0,
+            transform: 0,
+            channel: str_of(""),
+            identifier: str_of(""),
+            vertex_color: false,
+            vertex_channel: str_of(""),
+            detail_mode: str_of(""),
+            tint: false,
+            invert: false,
+            decode: str_of(""),
+            sampler_name: str_of(""),
+        }
+    }
+    pub fn textured(prop: &str, channel: &str)
+        -> StandardMapOptions
+    {
+        let mut map = StandardMapOptions::new(prop);
+        map.texture = true;
+        map.channel = str_of(channel);
+        map
+    }
+}
+
+// StandardMaterialOptions subset prepareFragmentDefines /
+// createShaderDefinition read, plus the builder tint
+// defaults. Map presence itself is per-map above; the
+// booleans here are the generator-level gates
+// (options.lightMap, options.heightMap, ...).
+#[derive(Drop, Clone, Debug)]
+pub struct StandardFrontendOptions {
+    pub light_map: bool,
+    pub light_vertex_color: bool,
+    pub dir_light_map: bool,
+    pub height_map: bool,
+    // parallaxNames value: OFFSET / OCCLUSION
+    pub parallax_mode: String,
+    pub parallax_self_shadow: bool,
+    pub use_specular_color: bool,
+    pub ao_map: bool,
+    pub ao_vertex_color: bool,
+    pub use_ao: bool,
+    pub diffuse_detail: bool,
+    pub ao_detail: bool,
+    // builder tint defaults (options-builder: glossTint /
+    // iorTint / refractionTint / thicknessTint /
+    // iridescenceTint always true, metalnessTint =
+    // useMetalness, specularityFactorTint gated); a map
+    // entry's own tint ORs with these
+    pub metalness_tint: bool,
+    pub gloss_tint: bool,
+    pub ior_tint: bool,
+    pub refraction_tint: bool,
+    pub thickness_tint: bool,
+    pub iridescence_tint: bool,
+    pub specularity_factor_tint: bool,
+    pub maps: Vec<StandardMapOptions>,
+}
+
+impl StandardFrontendOptions {
+    pub fn new() -> StandardFrontendOptions {
+        StandardFrontendOptions {
+            light_map: false,
+            light_vertex_color: false,
+            dir_light_map: false,
+            height_map: false,
+            parallax_mode: str_of("OFFSET"),
+            parallax_self_shadow: false,
+            use_specular_color: false,
+            ao_map: false,
+            ao_vertex_color: false,
+            use_ao: false,
+            diffuse_detail: false,
+            ao_detail: false,
+            metalness_tint: false,
+            gloss_tint: true,
+            ior_tint: true,
+            refraction_tint: true,
+            thickness_tint: true,
+            iridescence_tint: true,
+            specularity_factor_tint: false,
+            maps: Vec::new(),
+        }
+    }
+    fn map_for(&self, prop: &str) -> Option<&StandardMapOptions> {
+        let mut i = 0;
+        while i < self.maps.len() {
+            if self.maps[i].prop.as_str() == prop {
+                return Some(&self.maps[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+    fn tint_for(&self, prop: &str) -> bool {
+        let entry = match self.map_for(prop) {
+            Some(map) => map.tint,
+            None => false,
+        };
+        let builder = match prop {
+            "metalness" => self.metalness_tint,
+            "gloss" => self.gloss_tint,
+            "ior" => self.ior_tint,
+            "refraction" => self.refraction_tint,
+            "thickness" => self.thickness_tint,
+            "iridescence" => self.iridescence_tint,
+            "specularityFactor" => {
+                self.specularity_factor_tint
+            }
+            _ => false,
+        };
+        entry || builder
+    }
+}
+
+fn is_channel(s: &str) -> bool {
+    if s == "" {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b != b'r' && b != b'g' && b != b'b' && b != b'a' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+impl StandardFrontendOptions {
+    pub fn validate(&self) -> GraphicsResult<()> {
+        if self.parallax_mode != "OFFSET"
+            && self.parallax_mode != "OCCLUSION"
+        {
+            return Err(GraphicsError::named(
+                "unknown parallax mode",
+                self.parallax_mode.as_str(),
+            ));
+        }
+        let mut i = 0;
+        while i < self.maps.len() {
+            let map = &self.maps[i];
+            if map_row(map.prop.as_str()).is_none() {
+                return Err(GraphicsError::named(
+                    "unknown standard map property",
+                    map.prop.as_str(),
+                ));
+            }
+            let mut j = i + 1;
+            while j < self.maps.len() {
+                if self.maps[j].prop == map.prop {
+                    return Err(GraphicsError::named(
+                        "duplicate standard map property",
+                        map.prop.as_str(),
+                    ));
+                }
+                j += 1;
+            }
+            if map.uv > 7 {
+                return Err(GraphicsError::named(
+                    "standard map uv set out of range",
+                    map.prop.as_str(),
+                ));
+            }
+            if map.channel != "" && !is_channel(map.channel.as_str())
+            {
+                return Err(GraphicsError::named(
+                    "invalid standard map channel",
+                    map.channel.as_str(),
+                ));
+            }
+            if map.vertex_color
+                && !is_channel(map.vertex_channel.as_str())
+            {
+                return Err(GraphicsError::named(
+                    "invalid standard map vertex channel",
+                    map.vertex_channel.as_str(),
+                ));
+            }
+            if map.detail_mode != ""
+                && !is_identifier(map.detail_mode.as_str())
+            {
+                return Err(GraphicsError::named(
+                    "invalid standard map detail mode",
+                    map.detail_mode.as_str(),
+                ));
+            }
+            if map.decode != ""
+                && !is_identifier(map.decode.as_str())
+            {
+                return Err(GraphicsError::named(
+                    "invalid standard map decode function",
+                    map.decode.as_str(),
+                ));
+            }
+            if map.sampler_name != ""
+                && !is_identifier(map.sampler_name.as_str())
+            {
+                return Err(GraphicsError::named(
+                    "invalid standard map sampler name",
+                    map.sampler_name.as_str(),
+                ));
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+}
+
+fn set_define(
+    defines: &mut Vec<(String, String)>,
+    condition: bool,
+    name: &str,
+    value: &str,
+) {
+    if !condition {
+        return;
+    }
+    let mut i = 0;
+    while i < defines.len() {
+        if defines[i].0.as_str() == name {
+            defines[i].1 = str_of(value);
+            return;
+        }
+        i += 1;
+    }
+    defines.push((str_of(name), str_of(value)));
+}
+
+// _getUvSourceExpression: nine-sliced uv on the forward
+// pass, else vUv<channel> (unmodified) or
+// vUV<channel>_<transformId>, plus the parallax offset for
+// every map except the height map itself.
+fn uv_expression(
+    options: &LitAssemblyOptions,
+    std: &StandardFrontendOptions,
+    map: &StandardMapOptions,
+    allow_parallax_offset: bool,
+) -> String {
+    let forward = options.pass.is_forward();
+    if forward
+        && (options.nine_sliced_mode == "SLICED"
+            || options.nine_sliced_mode == "TILED")
+    {
+        return str_of("nineSlicedUv");
+    }
+    let mut expression = if map.transform == 0 {
+        format!("vUv{}", map.uv)
+    } else {
+        format!("vUV{}_{}", map.uv, map.transform)
+    };
+    if forward
+        && allow_parallax_offset
+        && std.height_map
+        && map.prop.as_str() != "height"
+    {
+        expression.push_str(" + dUvOffset");
+    }
+    expression
+}
+
+// _addMapDefines for one gated map property. `mapping` is
+// the texture-identifier -> sampler-name alias table in
+// first-allocation order.
+fn add_map_defines(
+    options: &LitAssemblyOptions,
+    std: &StandardFrontendOptions,
+    prop: &str,
+    collection: &ShaderChunkCollection,
+    mapping: &mut Vec<(String, String)>,
+    defines: &mut Vec<(String, String)>,
+) -> GraphicsResult<()> {
+    let (caps, chunk) = match map_row(prop) {
+        Some(row) => row,
+        None => {
+            return Err(GraphicsError::named(
+                "unknown standard map property",
+                prop,
+            ));
+        }
+    };
+    let owned;
+    let map = match std.map_for(prop) {
+        Some(map) => map,
+        None => {
+            owned = StandardMapOptions::new(prop);
+            &owned
+        }
+    };
+    if map.texture {
+        set_define(defines, true,
+            format!("STD_{}_TEXTURE", caps).as_str(), "");
+        let uv = uv_expression(options, std, map, true);
+        set_define(defines, true,
+            format!("{{STD_{}_TEXTURE_UV}}", caps).as_str(),
+            uv.as_str());
+        if map.channel != "" {
+            set_define(defines, true,
+                format!("{{STD_{}_TEXTURE_CHANNEL}}", caps)
+                    .as_str(),
+                map.channel.as_str());
+        }
+        let texture_id =
+            format!("{{STD_{}_TEXTURE_NAME}}", caps);
+        let chunk_code = collection.get(chunk)?;
+        if chunk_code.contains(texture_id.as_str()) {
+            let name = if map.sampler_name != "" {
+                // caller-owned sampler: always allocates,
+                // takes no part in aliasing
+                set_define(defines, true,
+                    format!("STD_{}_TEXTURE_ALLOCATE", caps)
+                        .as_str(),
+                    "");
+                map.sampler_name.clone()
+            } else {
+                let identifier = if map.identifier != "" {
+                    map.identifier.clone()
+                } else {
+                    str_of(prop)
+                };
+                let mut alias: Option<String> = None;
+                let mut i = 0;
+                while i < mapping.len() {
+                    if mapping[i].0 == identifier {
+                        alias = Some(mapping[i].1.clone());
+                    }
+                    i += 1;
+                }
+                match alias {
+                    Some(name) => name,
+                    None => {
+                        let name =
+                            format!("texture_{}Map", prop);
+                        mapping.push((identifier, name.clone()));
+                        set_define(defines, true,
+                            format!(
+                                "STD_{}_TEXTURE_ALLOCATE",
+                                caps
+                            )
+                            .as_str(),
+                            "");
+                        name
+                    }
+                }
+            };
+            set_define(defines, true, texture_id.as_str(),
+                name.as_str());
+        }
+        if map.decode != "" {
+            // alpha channel ignores the encoding upstream
+            let decode = if map.channel.as_str() == "aaa" {
+                "passThrough"
+            } else {
+                map.decode.as_str()
+            };
+            set_define(defines, true,
+                format!("{{STD_{}_TEXTURE_DECODE}}", caps)
+                    .as_str(),
+                decode);
+        }
+    }
+    if map.vertex_color {
+        set_define(defines, true,
+            format!("STD_{}_VERTEX", caps).as_str(), "");
+        set_define(defines, true,
+            format!("{{STD_{}_VERTEX_CHANNEL}}", caps).as_str(),
+            map.vertex_channel.as_str());
+    }
+    if map.detail_mode != "" {
+        set_define(defines, true,
+            format!("{{STD_{}_DETAILMODE}}", caps).as_str(),
+            map.detail_mode.as_str());
+    }
+    if std.tint_for(prop) {
+        set_define(defines, true,
+            format!("STD_{}_CONSTANT", caps).as_str(), "");
+    }
+    if map.invert {
+        set_define(defines, true,
+            format!("STD_{}_INVERT", caps).as_str(), "");
+    }
+    Ok(())
+}
+
+// The map properties createShaderDefinition feeds to
+// _addMapDefines for these options, in upstream call order.
+fn gated_maps(
+    options: &LitAssemblyOptions,
+    std: &StandardFrontendOptions,
+) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    if !options.pass.is_forward() {
+        if options.alpha_test
+            || options.opacity_shadow_dither != "NONE"
+        {
+            out.push("opacity");
+        }
+        return out;
+    }
+    let lighting = options.lights.len() > 0
+        || options.dir_light_map
+        || options.clustered_lighting;
+    let reflections = options.reflection_source != "NONE";
+    let needs_normal = (lighting
+        || reflections
+        || options.use_refraction
+        || options.use_specular
+        || options.ambient_sh
+        || options.use_heights
+        || options.enable_ggx_specular
+        || options.clustered_lighting
+        || options.use_clear_coat_normals)
+        && !options.pass.is_shadow();
+    if std.height_map {
+        out.push("height");
+    }
+    if options.blend_type != "NONE"
+        || options.alpha_test
+        || options.alpha_to_coverage
+        || options.opacity_dither != "NONE"
+    {
+        out.push("opacity");
+    }
+    if needs_normal {
+        out.push("normalDetail");
+        out.push("normal");
+    }
+    if std.diffuse_detail {
+        out.push("diffuseDetail");
+    }
+    out.push("diffuse");
+    if options.use_diffuse_transmission {
+        out.push("diffuseTransmission");
+        out.push("diffuseTransmissionColor");
+    }
+    if options.use_refraction {
+        out.push("refraction");
+        out.push("thickness");
+        if !options.use_metalness {
+            out.push("ior");
+        }
+    }
+    if options.use_iridescence {
+        out.push("iridescence");
+        out.push("iridescenceThickness");
+    }
+    if (lighting && options.use_specular)
+        || reflections
+        || options.use_refraction
+    {
+        if options.use_sheen {
+            out.push("sheen");
+            out.push("sheenGloss");
+        }
+        if options.use_metalness {
+            out.push("metalness");
+            out.push("ior");
+        }
+        if options.use_specularity_factor {
+            out.push("specularityFactor");
+        }
+        if std.use_specular_color {
+            out.push("specular");
+        }
+        out.push("gloss");
+    }
+    if std.ao_detail {
+        out.push("aoDetail");
+    }
+    if std.ao_map || std.ao_vertex_color || std.use_ao {
+        out.push("ao");
+    }
+    out.push("emissive");
+    if options.use_clear_coat {
+        out.push("clearCoat");
+        out.push("clearCoatGloss");
+        out.push("clearCoatNormal");
+    }
+    if options.enable_ggx_specular {
+        out.push("anisotropy");
+    }
+    if std.light_map || std.light_vertex_color {
+        out.push("light");
+    }
+    out
+}
+
+// prepareFragmentDefines + gated _addMapDefines, in
+// upstream order (prepare first, then maps).
+pub fn standard_frontend_defines(
+    options: &LitAssemblyOptions,
+    std: &StandardFrontendOptions,
+) -> GraphicsResult<Vec<(String, String)>> {
+    options.validate()?;
+    std.validate()?;
+    let mut defines: Vec<(String, String)> = Vec::new();
+    set_define(&mut defines, std.light_map, "STD_LIGHTMAP", "");
+    set_define(&mut defines, std.light_vertex_color,
+        "STD_LIGHT_VERTEX_COLOR", "");
+    set_define(&mut defines,
+        std.dir_light_map && options.use_specular,
+        "STD_LIGHTMAP_DIR", "");
+    set_define(&mut defines, std.height_map,
+        "STD_HEIGHT_MAP", "");
+    set_define(&mut defines, true, "STD_PARALLAX",
+        std.parallax_mode.as_str());
+    set_define(&mut defines, std.parallax_self_shadow,
+        "STD_PARALLAX_SELF_SHADOW", "");
+    set_define(&mut defines, std.use_specular_color,
+        "STD_SPECULAR_COLOR", "");
+    set_define(&mut defines,
+        std.use_specular_color
+            && (options.use_specular || options.use_refraction),
+        "STD_SPECULAR_CONSTANT", "");
+    set_define(&mut defines,
+        std.ao_map || std.ao_vertex_color || std.use_ao,
+        "STD_AO", "");
+    let dither = if options.pass.is_forward() {
+        options.opacity_dither.as_str()
+    } else {
+        options.opacity_shadow_dither.as_str()
+    };
+    set_define(&mut defines, true, "STD_OPACITY_DITHER", dither);
+
+    let collection_name = match options.language {
+        ShaderLanguage::Glsl => "shaderChunksGLSL",
+        ShaderLanguage::Wgsl => "shaderChunksWGSL",
+    };
+    let collection =
+        ShaderChunkCollection::builtin(collection_name)?;
+    let mut mapping: Vec<(String, String)> = Vec::new();
+    let gated = gated_maps(options, std);
+    let mut i = 0;
+    while i < gated.len() {
+        add_map_defines(
+            options, std, gated[i], &collection,
+            &mut mapping, &mut defines,
+        )?;
+        i += 1;
+    }
+    Ok(defines)
+}
+
+// Wire the standard frontend into lit assembly options:
+// declaration/code includes + frontend defines + the
+// lightingUv derivation (normal/clearCoatNormal/height map
+// uv without parallax offset, only when tangents are
+// absent and the caller left lighting_uv empty).
+pub fn apply_standard_frontend(
+    options: &mut LitAssemblyOptions,
+    std: &StandardFrontendOptions,
+) -> GraphicsResult<()> {
+    let defines = standard_frontend_defines(options, std)?;
+    options.frontend_decl =
+        Some(str_of(STANDARD_FRONTEND_DECL));
+    options.frontend_code =
+        Some(str_of(STANDARD_FRONTEND_CODE));
+    options.frontend_defines = defines;
+    if options.lighting_uv == ""
+        && options.pass.is_forward()
+        && !options.has_tangents
+    {
+        // baseName preference upstream: normalMap, then
+        // clearCoatNormalMap, then heightMap
+        let candidates = ["normal", "clearCoatNormal", "height"];
+        let mut i = 0;
+        while i < candidates.len() {
+            let present = match std.map_for(candidates[i]) {
+                Some(map) => map.texture,
+                None => {
+                    candidates[i] == "height" && std.height_map
+                }
+            };
+            if present {
+                let owned;
+                let map = match std.map_for(candidates[i]) {
+                    Some(map) => map,
+                    None => {
+                        owned =
+                            StandardMapOptions::new(candidates[i]);
+                        &owned
+                    }
+                };
+                options.lighting_uv =
+                    uv_expression(options, std, map, false);
+                break;
+            }
+            i += 1;
+        }
+    }
+    Ok(())
+}

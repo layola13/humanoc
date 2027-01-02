@@ -1,0 +1,509 @@
+// hb_gpu::env_ibl — global environment IBL for the fast
+// package fragment (line3, 2026-12-31): every material
+// eats the environment by default (PlayCanvas useSkybox
+// semantics: material.useSkybox defaults true and the
+// scene skybox lights all of them), scaled by
+// env_intensity (PlayCanvas skyboxIntensity shape).
+// There is no env atlas asset in the package yet
+// (PLAYCANVAS_EVAL: env-atlas has no project key), so the
+// environment is a procedural studio sampled by
+// direction: two overhead softbox panels (warm key /
+// cool fill), a dim back rim panel, two long strip
+// lights along Z, a horizon band and a dark floor /
+// ceiling gradient background. Roughness widens the
+// panel/strip lobes and dims their peak (prefiltered-mip
+// approximation: lobe sharpness 1/(0.015+0.55*r^2),
+// peak 1/(1+2.4*r), reflection direction bent toward
+// the normal by 0.55*r^2, the dominant-direction
+// approximation); diffuse irradiance is the same studio
+// blurred hard (broad panel lobes, registered weights),
+// so specular and diffuse agree on where the light is.
+//
+// Term (package_shader header is the contract; the
+// SPIR-V block and package_verify::shade_package_pixel
+// mirror this module formula-for-formula):
+//   R = 2*max(dot(n,view),0)*n - view
+//   Rd = normalize(mix(R, n, 0.55*rough^2))
+//   Rd = box ? box_project(Rd, world) : Rd
+//   F0 = mix(vec3(0.04), base, metal)
+//   F = F0 + (max(vec3(1-rough), F0) - F0)
+//       * pow(1 - max(dot(n,view),0), 5)   (Karis Fmax)
+//   spec = studio_env(Rd, rough) * F
+//   diff = base * (1 - metal) * studio_irradiance(n)
+//   col += (spec + diff) * env_intensity
+// metal/rough are the effective values the caller
+// resolves (metal = stated metallic when the PBR pair
+// is stated, else 0 dielectric; rough = stated
+// roughness, else ENV_ROUGH_UNSTATED). Radiance scale
+// is the package linear scale (area-light irradiance
+// reads ~10), so panels peak ~12, not ~1: at
+// env_intensity 1 a grazing dielectric picks up a
+// visible strip/panel streak and an up-facing diffuse
+// surface ~0.9 irradiance, while a front-facing
+// diffuse surface reads ~0.2 (dark studio, not a wash).
+//
+// Uniform face: scene uniform env3.zw (free slots
+// beside bloom) = env_intensity + mode. Mode 0 =
+// unstated: intensity defaults 1 (useSkybox on, no
+// box). Mode 1 = stated intensity. Mode 2 = stated
+// intensity + box projection (PlayCanvas
+// boxProjection shape): box centre/half read from the
+// uniform tail envIbl1/2 (scene_env data plane,
+// package-declared box e.g. car roomBox) when
+// box_stated, else the registered studio box below
+// (probe --env-box on an unstated package). Intensity
+// 0 is env off, the A/B control. scene_consume packs
+// a stated package env face into env3.zw resolved
+// (welcome 0.25 / car 2.6+box once the exporter carries
+// the declaration; wholly unstated stays mode 0); the
+// probe flags write stated values into its uniform
+// copy, package_verify's env-boost mutation proves
+// consumption.
+//
+// Residuals (registered, not faked): procedural studio
+// is not the upstream env atlas (atlas kind stated in
+// a package still samples the studio here until the
+// atlas texture-binding section lands; welcome 0.25 /
+// car 2.6 intensity anchors are atlas-scale, our
+// studio radiance is calibrated to the package light
+// scale at intensity 1); no occlusion/AO on the env
+// term (SSAO composite not yet joined); no
+// per-material useSkybox=false face in the package
+// (all materials eat env, the PlayCanvas default);
+// exporter EnvDecl wiring is the data-plane line's
+// residual, so shipped packages still read mode 0
+// until it lands. bob traced remains the sole
+// acceptance truth; this term only shapes the fast
+// frame, never preview/ledger/verify.
+
+use crate::scene_consume::OFF_ENV;
+
+/// Roughness used when the material states none
+/// (registered presentation default, rough diffuse).
+pub const ENV_ROUGH_UNSTATED: f32 = 0.85;
+/// Default env_intensity when unstated (useSkybox on).
+pub const ENV_INTENSITY_DEFAULT: f32 = 1.0;
+/// env3.w mode values (header).
+pub const ENV_MODE_UNSTATED: f32 = 0.0;
+pub const ENV_MODE_STATED: f32 = 1.0;
+pub const ENV_MODE_BOX: f32 = 2.0;
+/// Studio box for box projection (world, Y-up).
+pub const ENV_BOX_CENTER: [f32; 3] = [0.0, 1.2, 0.0];
+pub const ENV_BOX_HALF: [f32; 3] = [7.0, 3.2, 7.0];
+
+/// Softbox panel directions (unit) and radiance.
+pub const ENV_PANEL1_DIR: [f32; 3] = [-0.4993, 0.7789, 0.3795];
+pub const ENV_PANEL1_COL: [f32; 3] = [12.0, 11.04, 9.6];
+pub const ENV_PANEL2_DIR: [f32; 3] = [0.5877, 0.7498, -0.3040];
+pub const ENV_PANEL2_COL: [f32; 3] = [8.2, 9.0, 10.0];
+pub const ENV_PANEL3_DIR: [f32; 3] = [0.0, 0.2501, -0.9703];
+pub const ENV_PANEL3_COL: [f32; 3] = [2.2, 2.5, 3.0];
+/// Strip lights along Z at |dir.x| = ENV_STRIP_X.
+pub const ENV_STRIP_X: f32 = 0.42;
+pub const ENV_STRIP_COL: [f32; 3] = [8.0, 7.6, 7.04];
+/// Dark background gradient + horizon band.
+pub const ENV_FLOOR_COL: [f32; 3] = [0.05, 0.045, 0.04];
+pub const ENV_CEIL_COL: [f32; 3] = [0.32, 0.34, 0.38];
+pub const ENV_HORIZON_COL: [f32; 3] = [0.18, 0.19, 0.21];
+/// Diffuse irradiance broad-lobe weights (header).
+pub const ENV_IRR_PANEL_W: f32 = 0.045;
+pub const ENV_IRR_STRIP_W: f32 = 0.03;
+
+fn maxf(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+fn clampf(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+fn absf(v: f32) -> f32 {
+    if v < 0.0 { -v } else { v }
+}
+
+fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = clampf((x - a) / (b - a), 0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn normalize(v: [f32; 3]) -> [f32; 3] {
+    let len = dot(v, v).sqrt();
+    let inv = 1.0 / maxf(len, 0.000001);
+    [v[0] * inv, v[1] * inv, v[2] * inv]
+}
+
+fn gradient(dir_y: f32) -> [f32; 3] {
+    let t = smoothstep(-0.6, 0.9, dir_y);
+    [
+        ENV_FLOOR_COL[0]
+            + (ENV_CEIL_COL[0] - ENV_FLOOR_COL[0]) * t,
+        ENV_FLOOR_COL[1]
+            + (ENV_CEIL_COL[1] - ENV_FLOOR_COL[1]) * t,
+        ENV_FLOOR_COL[2]
+            + (ENV_CEIL_COL[2] - ENV_FLOOR_COL[2]) * t,
+    ]
+}
+
+fn strip_factor(dir: [f32; 3], rough: f32) -> f32 {
+    let w = 0.10 + 0.45 * rough;
+    let d = absf(absf(dir[0]) - ENV_STRIP_X);
+    let s = maxf(1.0 - d / w, 0.0);
+    s * s * smoothstep(0.05, 0.45, dir[1])
+        / (1.0 + 2.0 * rough)
+}
+
+/// Procedural studio radiance in `dir` (unit) at
+/// roughness `rough` (prefilter approximation, header).
+pub fn studio_env(dir: [f32; 3], rough: f32) -> [f32; 3] {
+    let sharp = 1.0 / (0.015 + 0.55 * rough * rough);
+    let peak = 1.0 / (1.0 + 2.4 * rough);
+    let mut col = gradient(dir[1]);
+    let horizon = maxf(1.0 - absf(dir[1]), 0.0).powf(6.0);
+    let lobe1 = maxf(dot(dir, ENV_PANEL1_DIR), 0.0).powf(sharp);
+    let lobe2 = maxf(dot(dir, ENV_PANEL2_DIR), 0.0).powf(sharp);
+    let lobe3 = maxf(dot(dir, ENV_PANEL3_DIR), 0.0).powf(sharp);
+    let strip = strip_factor(dir, rough);
+    let mut c = 0;
+    while c < 3 {
+        col[c] += horizon * ENV_HORIZON_COL[c]
+            + peak
+                * (lobe1 * ENV_PANEL1_COL[c]
+                    + lobe2 * ENV_PANEL2_COL[c]
+                    + lobe3 * ENV_PANEL3_COL[c])
+            + strip * ENV_STRIP_COL[c];
+        c += 1;
+    }
+    col
+}
+
+/// Diffuse irradiance of the same studio along `n`
+/// (hard-blurred form, header weights).
+pub fn studio_irradiance(n: [f32; 3]) -> [f32; 3] {
+    let mut col = gradient(n[1]);
+    let d1 = maxf(dot(n, ENV_PANEL1_DIR), 0.0);
+    let d2 = maxf(dot(n, ENV_PANEL2_DIR), 0.0);
+    let d3 = maxf(dot(n, ENV_PANEL3_DIR), 0.0);
+    let strip = strip_factor(n, 1.0);
+    let mut c = 0;
+    while c < 3 {
+        col[c] += ENV_IRR_PANEL_W
+            * (d1 * d1 * ENV_PANEL1_COL[c]
+                + d2 * d2 * ENV_PANEL2_COL[c]
+                + d3 * d3 * ENV_PANEL3_COL[c])
+            + ENV_IRR_STRIP_W * strip * ENV_STRIP_COL[c];
+        c += 1;
+    }
+    col
+}
+
+/// Box-projected reflection direction: intersect the
+/// ray world+dir with the box (package-declared centre/
+/// half from the uniform tail when stated, else the
+/// registered studio box) and sample the env from the
+/// box centre toward the hit (PlayCanvas boxProjection
+/// shape; car roomBox centre [0,2.5,0] half [9,2.5,11]).
+/// Epsilon on the direction keeps axis-parallel rays
+/// finite; CPU mirror and SPIR-V block share it.
+pub fn box_project(
+    dir: [f32; 3],
+    world: [f32; 3],
+    center: [f32; 3],
+    half: [f32; 3],
+) -> [f32; 3] {
+    let mut t = 1000000.0f32;
+    let mut c = 0;
+    while c < 3 {
+        let d = dir[c] + 0.00001;
+        let t1 = (center[c] - half[c] - world[c]) / d;
+        let t2 = (center[c] + half[c] - world[c]) / d;
+        let tmax = maxf(t1, t2);
+        if tmax < t {
+            t = tmax;
+        }
+        c += 1;
+    }
+    normalize([
+        world[0] + dir[0] * t - center[0],
+        world[1] + dir[1] * t - center[1],
+        world[2] + dir[2] * t - center[2],
+    ])
+}
+
+/// Full env IBL term (header formula). `metal`/`rough`
+/// are effective values; roughness is clamped to
+/// [0.03, 1], metal to [0, 1].
+pub fn env_ibl_term(
+    n: [f32; 3],
+    view: [f32; 3],
+    world: [f32; 3],
+    base: [f32; 3],
+    metal_in: f32,
+    rough_in: f32,
+    intensity: f32,
+    box_proj: bool,
+    box_center: [f32; 3],
+    box_half: [f32; 3],
+) -> [f32; 3] {
+    let metal = clampf(metal_in, 0.0, 1.0);
+    let rough = clampf(rough_in, 0.03, 1.0);
+    let ndv = clampf(dot(n, view), 0.0, 1.0);
+    let r = [
+        2.0 * ndv * n[0] - view[0],
+        2.0 * ndv * n[1] - view[1],
+        2.0 * ndv * n[2] - view[2],
+    ];
+    let bend = 0.55 * rough * rough;
+    let rd = normalize([
+        r[0] + (n[0] - r[0]) * bend,
+        r[1] + (n[1] - r[1]) * bend,
+        r[2] + (n[2] - r[2]) * bend,
+    ]);
+    let rd = if box_proj {
+        box_project(rd, world, box_center, box_half)
+    } else {
+        rd
+    };
+    let spec_rad = studio_env(rd, rough);
+    let irr = studio_irradiance(n);
+    let ft = 1.0 - ndv;
+    let fres_pow = ft * ft * ft * ft * ft;
+    let mut out = [0.0f32; 3];
+    let mut c = 0;
+    while c < 3 {
+        let f0 = 0.04 + (base[c] - 0.04) * metal;
+        let fmax = maxf(1.0 - rough, f0);
+        let fres = f0 + (fmax - f0) * fres_pow;
+        out[c] = (spec_rad[c] * fres
+            + base[c] * (1.0 - metal) * irr[c])
+            * intensity;
+        c += 1;
+    }
+    out
+}
+
+/// Effective env_intensity from env3.zw (header modes).
+pub fn env_intensity_of(z: f32, mode: f32) -> f32 {
+    if mode > 0.5 {
+        z
+    } else {
+        ENV_INTENSITY_DEFAULT
+    }
+}
+
+/// Box projection enabled by env3.w mode.
+pub fn env_box_of(mode: f32) -> bool {
+    mode > 1.5
+}
+
+/// Write stated env_intensity (+ optional box) into a
+/// scene-uniform copy at env3.zw (OFF_ENV+48+8/+12).
+pub fn set_env_in_uniform(
+    buf: &mut [u8],
+    intensity: f32,
+    box_proj: bool,
+) {
+    let mode = if box_proj {
+        ENV_MODE_BOX
+    } else {
+        ENV_MODE_STATED
+    };
+    let mut put = |off: usize, v: f32| {
+        let bytes = v.to_le_bytes();
+        let mut i = 0;
+        while i < 4 {
+            buf[off + i] = bytes[i];
+            i += 1;
+        }
+    };
+    put(OFF_ENV + 48 + 8, intensity);
+    put(OFF_ENV + 48 + 12, mode);
+}
+
+fn check(ok: bool, what: &str) -> Result<(), String> {
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("hb_gpu env ibl selftest failed: {}", what))
+    }
+}
+
+fn near(a: f32, b: f32, eps: f32) -> bool {
+    absf(a - b) < eps
+}
+
+pub fn selftest() -> Result<usize, String> {
+    let mut n = 0usize;
+
+    // Uniform face decode: unstated defaults on
+    // (useSkybox), stated 0 is off, mode 2 is box.
+    check(
+        env_intensity_of(0.0, ENV_MODE_UNSTATED) == 1.0
+            && env_intensity_of(0.0, ENV_MODE_STATED) == 0.0
+            && env_intensity_of(2.6, ENV_MODE_STATED) == 2.6
+            && !env_box_of(ENV_MODE_UNSTATED)
+            && !env_box_of(ENV_MODE_STATED)
+            && env_box_of(ENV_MODE_BOX),
+        "env3.zw mode/intensity decode",
+    )?;
+    n += 1;
+
+    // Panel direction reads panel radiance, opposite
+    // reads dark background (studio shape, not ambient).
+    let at_panel = studio_env(ENV_PANEL1_DIR, 0.05);
+    let away = studio_env([0.4993, -0.7789, -0.3795], 0.05);
+    check(
+        at_panel[0] > 8.0 && away[0] < 0.2,
+        "softbox panel vs dark background",
+    )?;
+    n += 1;
+
+    // Roughness prefilter: peak dims and the lobe
+    // widens (off-axis sample rises with roughness).
+    let sharp_peak = studio_env(ENV_PANEL1_DIR, 0.05)[0];
+    let rough_peak = studio_env(ENV_PANEL1_DIR, 0.9)[0];
+    let off_axis = normalize([-0.1, 0.9, 0.1]);
+    // Peak dims (strip widening at the panel direction
+    // offsets part of it: 11.94 -> 6.20 measured).
+    check(
+        rough_peak < sharp_peak * 0.65
+            && studio_env(off_axis, 0.9)[0]
+                > studio_env(off_axis, 0.05)[0],
+        "roughness widens/dims panel lobe",
+    )?;
+    n += 1;
+
+    // Strip lights: overhead side direction beats the
+    // overhead centre at equal height.
+    let on_strip = normalize([0.42, 0.85, 0.31]);
+    let off_strip = normalize([0.0, 0.85, 0.53]);
+    check(
+        studio_env(on_strip, 0.1)[0]
+            > studio_env(off_strip, 0.1)[0] + 1.0,
+        "strip light lobe",
+    )?;
+    n += 1;
+
+    // Irradiance: up > front > down, front stays dark
+    // studio (no ambient wash).
+    let irr_up = studio_irradiance([0.0, 1.0, 0.0])[0];
+    let irr_front = studio_irradiance([0.0, 0.0, 1.0])[0];
+    let irr_down = studio_irradiance([0.0, -1.0, 0.0])[0];
+    check(
+        irr_up > 0.6 && irr_up > irr_front
+            && irr_front > irr_down && irr_front < 0.45
+            && irr_down < 0.1,
+        "irradiance up/front/down ordering",
+    )?;
+    n += 1;
+
+    // Fresnel: grazing dielectric term far above the
+    // head-on term for the same panel reflection.
+    let base = [0.5, 0.5, 0.5];
+    let head_on = env_ibl_term(
+        [0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0],
+        base, 0.0, 0.1, 1.0, false, ENV_BOX_CENTER, ENV_BOX_HALF,
+    );
+    let grazing = env_ibl_term(
+        [0.0, 1.0, 0.0], normalize([0.0, 0.08, 1.0]),
+        [0.0, 0.0, 0.0], base, 0.0, 0.1, 1.0, false, ENV_BOX_CENTER, ENV_BOX_HALF,
+    );
+    check(
+        grazing[0] > head_on[0],
+        "fresnel grazing above head-on",
+    )?;
+    n += 1;
+
+    // Metalness: metal tints specular by base and
+    // kills diffuse; dielectric diffuse follows base.
+    let metal_red = env_ibl_term(
+        [0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0],
+        [0.8, 0.05, 0.05], 1.0, 0.15, 1.0, false, ENV_BOX_CENTER, ENV_BOX_HALF,
+    );
+    let diel_red = env_ibl_term(
+        [0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0],
+        [0.8, 0.05, 0.05], 0.0, 0.15, 1.0, false, ENV_BOX_CENTER, ENV_BOX_HALF,
+    );
+    check(
+        metal_red[0] > metal_red[1] * 3.0
+            && diel_red[0] > 0.0,
+        "metal tint / dielectric diffuse",
+    )?;
+    n += 1;
+
+    // Intensity: 0 is exactly off, scaling is linear.
+    let off = env_ibl_term(
+        [0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0],
+        base, 0.0, 0.3, 0.0, false, ENV_BOX_CENTER, ENV_BOX_HALF,
+    );
+    let one = env_ibl_term(
+        [0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0],
+        base, 0.0, 0.3, 1.0, false, ENV_BOX_CENTER, ENV_BOX_HALF,
+    );
+    let two = env_ibl_term(
+        [0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0],
+        base, 0.0, 0.3, 2.0, false, ENV_BOX_CENTER, ENV_BOX_HALF,
+    );
+    check(
+        off == [0.0, 0.0, 0.0]
+            && near(two[0], one[0] * 2.0, 1e-5)
+            && one[0] > 0.0,
+        "env_intensity off/linear scale",
+    )?;
+    n += 1;
+
+    // Box projection: off-centre world point bends the
+    // sample direction, centre ray stays put, and the
+    // projected direction stays unit.
+    let dir = normalize([0.3, 0.8, 0.2]);
+    let bent = box_project(
+        dir, [4.0, 0.0, 0.0], ENV_BOX_CENTER, ENV_BOX_HALF,
+    );
+    let centred = box_project(
+        [0.0, 1.0, 0.0], ENV_BOX_CENTER,
+        ENV_BOX_CENTER, ENV_BOX_HALF,
+    );
+    // Package box (car roomBox) bends differently from
+    // the registered studio box at the same point.
+    let room = box_project(
+        dir, [4.0, 0.0, 0.0],
+        [0.0, 2.5, 0.0], [9.0, 2.5, 11.0],
+    );
+    check(
+        absf(bent[0] - dir[0]) > 0.05
+            && near(dot(bent, bent), 1.0, 1e-4)
+            && near(centred[1], 1.0, 1e-4)
+            && absf(room[1] - bent[1]) > 0.02,
+        "box projection bend/unit/centre",
+    )?;
+    n += 1;
+
+    // Uniform write lands at env3.zw only.
+    let mut buf = vec![0u8; crate::scene_consume::SCENE_UNIFORM_BYTES];
+    set_env_in_uniform(&mut buf, 0.25, true);
+    let z = f32::from_le_bytes([
+        buf[OFF_ENV + 56], buf[OFF_ENV + 57],
+        buf[OFF_ENV + 58], buf[OFF_ENV + 59],
+    ]);
+    let w = f32::from_le_bytes([
+        buf[OFF_ENV + 60], buf[OFF_ENV + 61],
+        buf[OFF_ENV + 62], buf[OFF_ENV + 63],
+    ]);
+    check(
+        z == 0.25 && w == ENV_MODE_BOX
+            && buf[OFF_ENV + 48] == 0,
+        "set_env_in_uniform env3.zw",
+    )?;
+    n += 1;
+
+    Ok(n)
+}

@@ -1,0 +1,228 @@
+// Gizmo vertex storage (bevy_gizmos gizmos.rs GizmoBuffer /
+// GizmoStorage semantics): two topologies, line-list (segment pairs)
+// and line-strip (connected vertices, NaN-separated in bevy's render
+// upload; here strips are stored as explicit segment pairs on flush
+// so no NaN sentinel ever enters the data — see `push_strip`).
+// Colors are linear RGBA f32 (bevy LinearRgba). Immediate-mode:
+// the buffer is cleared per frame by the caller (bevy Clear marker
+// types become the explicit `clear` call; retained gizmos are not
+// copied, see track doc).
+
+use hb_math::vec3::Vec3;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LinearRgba {
+    pub red: f32,
+    pub green: f32,
+    pub blue: f32,
+    pub alpha: f32,
+}
+
+impl LinearRgba {
+    pub const WHITE: LinearRgba = LinearRgba { red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0 };
+    pub const RED: LinearRgba = LinearRgba { red: 1.0, green: 0.0, blue: 0.0, alpha: 1.0 };
+    pub const GREEN: LinearRgba = LinearRgba { red: 0.0, green: 1.0, blue: 0.0, alpha: 1.0 };
+    pub const BLUE: LinearRgba = LinearRgba { red: 0.0, green: 0.0, blue: 1.0, alpha: 1.0 };
+    pub const YELLOW: LinearRgba = LinearRgba { red: 1.0, green: 1.0, blue: 0.0, alpha: 1.0 };
+    pub const CYAN: LinearRgba = LinearRgba { red: 0.0, green: 1.0, blue: 1.0, alpha: 1.0 };
+    pub const MAGENTA: LinearRgba = LinearRgba { red: 1.0, green: 0.0, blue: 1.0, alpha: 1.0 };
+
+    pub fn is_finite(self) -> bool {
+        self.red.is_finite()
+            && self.green.is_finite()
+            && self.blue.is_finite()
+            && self.alpha.is_finite()
+    }
+    pub fn lerp(self, other: LinearRgba, t: f32) -> LinearRgba {
+        LinearRgba {
+            red: self.red + (other.red - self.red) * t,
+            green: self.green + (other.green - self.green) * t,
+            blue: self.blue + (other.blue - self.blue) * t,
+            alpha: self.alpha + (other.alpha - self.alpha) * t,
+        }
+    }
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct GizmoBuffer {
+    pub enabled: bool,
+    pub list_positions: Vec<Vec3>,
+    pub list_colors: Vec<LinearRgba>,
+    pub strip_positions: Vec<Vec3>,
+    pub strip_colors: Vec<LinearRgba>,
+    /// Segments refused for non-finite input since last clear.
+    /// Counted, never silently dropped (iron rule).
+    pub rejected: usize,
+    strip_lengths: Vec<usize>,
+}
+
+impl GizmoBuffer {
+    pub fn new() -> GizmoBuffer {
+        GizmoBuffer {
+            enabled: true,
+            list_positions: Vec::new(),
+            list_colors: Vec::new(),
+            strip_positions: Vec::new(),
+            strip_colors: Vec::new(),
+            rejected: 0,
+            strip_lengths: Vec::new(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.list_positions.clear();
+        self.list_colors.clear();
+        self.strip_positions.clear();
+        self.strip_colors.clear();
+        self.rejected = 0;
+        self.strip_lengths.clear();
+    }
+
+    pub fn segment_count(&self) -> usize {
+        self.list_positions.len() / 2
+    }
+
+    /// One line-list segment with per-endpoint colors (gradient).
+    /// Disabled buffer is a no-op returning true (bevy: gizmos drawn
+    /// into a disabled config are discarded). Non-finite input is
+    /// refused: returns false and bumps `rejected`.
+    pub fn push_segment(
+        &mut self,
+        start: Vec3,
+        end: Vec3,
+        start_color: LinearRgba,
+        end_color: LinearRgba,
+    ) -> bool {
+        if !self.enabled {
+            return true;
+        }
+        if !start.is_finite()
+            || !end.is_finite()
+            || !start_color.is_finite()
+            || !end_color.is_finite()
+        {
+            self.rejected += 1;
+            return false;
+        }
+        self.list_positions.push(start);
+        self.list_positions.push(end);
+        self.list_colors.push(start_color);
+        self.list_colors.push(end_color);
+        true
+    }
+
+    /// Connected strip; stored in strip arrays as bevy does.
+    /// Fewer than 2 points is refused (bevy silently draws nothing).
+    pub fn push_strip(&mut self, points: &[Vec3], colors: &[LinearRgba]) -> bool {
+        if !self.enabled {
+            return true;
+        }
+        if points.len() < 2 || points.len() != colors.len() {
+            self.rejected += 1;
+            return false;
+        }
+        let mut i = 0usize;
+        while i < points.len() {
+            if !points[i].is_finite() || !colors[i].is_finite() {
+                self.rejected += 1;
+                return false;
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < points.len() {
+            self.strip_positions.push(points[i]);
+            self.strip_colors.push(colors[i]);
+            i += 1;
+        }
+        // Strip separator: bevy inserts a NaN vertex between strips in
+        // the render buffer. We keep an explicit break marker instead:
+        // a repeated last point with alpha 0 is NOT used; strips are
+        // expanded to segments by `expand_strips`, which needs strip
+        // boundaries — recorded in `strip_breaks` via segment counts.
+        self.strip_breaks_push(points.len());
+        true
+    }
+
+    fn strip_breaks_push(&mut self, _len: usize) {
+        // Boundary bookkeeping lives in strip_lengths (below) to keep
+        // the public bevy-shaped arrays clean.
+        self.strip_lengths.push(_len);
+    }
+
+    pub fn strip_lengths(&self) -> &[usize] {
+        &self.strip_lengths
+    }
+
+    /// Expand strips into line-list segments appended to `out`
+    /// (the form bob lowering and CPU inspection consume).
+    pub fn expand_strips(&self, out: &mut GizmoBuffer) {
+        let mut offset = 0usize;
+        let mut s = 0usize;
+        while s < self.strip_lengths.len() {
+            let len = self.strip_lengths[s];
+            let mut i = 0usize;
+            while i + 1 < len {
+                out.push_segment(
+                    self.strip_positions[offset + i],
+                    self.strip_positions[offset + i + 1],
+                    self.strip_colors[offset + i],
+                    self.strip_colors[offset + i + 1],
+                );
+                i += 1;
+            }
+            offset += len;
+            s += 1;
+        }
+    }
+
+    /// Bevy `append_storage`: merge another buffer into this one.
+    pub fn append(&mut self, other: &GizmoBuffer) {
+        let mut i = 0usize;
+        while i < other.list_positions.len() {
+            self.list_positions.push(other.list_positions[i]);
+            self.list_colors.push(other.list_colors[i]);
+            i += 1;
+        }
+        i = 0;
+        while i < other.strip_positions.len() {
+            self.strip_positions.push(other.strip_positions[i]);
+            self.strip_colors.push(other.strip_colors[i]);
+            i += 1;
+        }
+        i = 0;
+        while i < other.strip_lengths.len() {
+            self.strip_lengths.push(other.strip_lengths[i]);
+            i += 1;
+        }
+        self.rejected += other.rejected;
+    }
+
+    /// Invariant check: positions/colors paired, strip lengths sum
+    /// to strip vertex count, everything finite.
+    pub fn validate(&self) -> bool {
+        if self.list_positions.len() != self.list_colors.len()
+            || self.list_positions.len() % 2 != 0
+            || self.strip_positions.len() != self.strip_colors.len()
+        {
+            return false;
+        }
+        let mut sum = 0usize;
+        let mut i = 0usize;
+        while i < self.strip_lengths.len() {
+            sum += self.strip_lengths[i];
+            i += 1;
+        }
+        if sum != self.strip_positions.len() {
+            return false;
+        }
+        i = 0;
+        while i < self.list_positions.len() {
+            if !self.list_positions[i].is_finite() || !self.list_colors[i].is_finite() {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+}

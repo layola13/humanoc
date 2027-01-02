@@ -1,0 +1,1268 @@
+// hb_example_host: the Rattle example entry form (P0 flagship slice).
+//
+// Why this crate exists: the 256 migrated Bevy examples were, until
+// now, a committed .humanoc project + an OCaml gen.ml each — zero
+// Rattle example source, so examples bypassed HumanApp/ECS entirely
+// (audit 2026-12-30). This host is the shared example-side layer an
+// example .rt consumes so the example itself reads like the Bevy
+// original: spawn Entity+Component bundles in a Startup system,
+// drive them from Update/Extract systems, Extract to a
+// humanoc-project/1 text (and, through hb_plugins_bob::pipe_writer,
+// the .pipe bob consumes). Geometry stays in gen.ml-baked GLB parts
+// (AGENTS.md: GLB default, generated meshes never committed); the
+// scene composition — which parts, materials, lights, camera —
+// moves into Rattle.
+//
+// The host holds no parallel scene data structure: ExampleScene
+// (scene.rt) is typed columns (ExampleColumns, one
+// hb_ecs::TypedColumn<T> per清单 component) bound to the World
+// inside a HumanApp (presence/ticks/registry authority), with
+//清单 rows dual-registered into that app. Spawning goes through
+// hb_ecs Bundle (validate-then-insert as a unit, presence+value
+// together), fetching through TypedQuery/TypedQuery2 and the
+// hb_app Query parameter (presence without a value is a loud
+// ColumnValueMissing), mutation through get_mut_changed (Bevy Mut
+// tick marking). Host-owned presentation state is spawn_order +
+// Extract layout, neither component data nor presence.
+//
+// Registered crates gaps (see docs/EXAMPLES_RATTLE.md ledger):
+//  G1 closed crates-side: hb_ecs components!/resources!/
+//     messages! are #[macro_export] with $crate paths, so any
+//     crate can declare清单 cross-crate. The清单 below is still
+//     written out by hand from the one COMPONENTS table because
+//     its structs rely on Clone/Copy derives the macro does not
+//     emit; converting it is a registered follow-up, not faked.
+//     Storage/query/bundle are hb_ecs typed columns either way.
+//  G2 closed crates-side, host shim shrunk to minimum: HumanApp
+//     owns the World and hb_app params inject Query/Res/Commands.
+//     ExampleScene methods take &mut HumanApp explicitly; the
+//     legacy free-function API keeps one process-global
+//     (HumanApp, ExampleScene) pair (see shim below) because
+//     SystemFn has no captures and migrated examples call
+//     host::spawn_* from systems.
+//  G3 .humanoc/pipe_writer has no per-part transform: part geometry
+//     is baked in bob space by gen.ml. Transform3 exists so example
+//     code can state placement, and Extract rejects a non-zero
+//     transform loudly instead of silently dropping it.
+//  G4 AppError has no generic system-failure variant; system_error
+//     below uses InvalidClock{detail} (the hb_app selftest
+//     precedent) with an "example system:" prefix.
+//
+// Iron rules honoured: all Rattle, no reflection (explicit清单),
+// every file/function far under 1000 lines, bob untouched (only
+// hb_plugins_bob text APIs are consumed), GLB parts, generated
+// .humanoc/.pipe/video land in build/ and are never committed,
+// compiled --unproved by examples_rattle/build_example.ml.
+
+pub mod app_bound;
+pub mod columns;
+pub mod extract;
+pub mod overrides;
+pub mod scene;
+pub mod selftest;
+
+use hb_app::error::AppError;
+use hb_app::HumanApp;
+use hb_ecs::bundle::{Bundle, BundleValue};
+use hb_ecs::component::{Component, StorageType};
+use hb_ecs::entity::Entity;
+use hb_ecs::macros::TypedComponentColumn;
+use hb_ecs::query::QuerySpec;
+use hb_ecs::tick::Tick;
+use hb_ecs::typed_query::TypedQuery;
+use std::sync::Mutex;
+
+pub use extract::{extract_pipe, extract_project, ProjectMeta};
+pub use columns::ExampleColumns;
+pub use scene::ExampleScene;
+pub use overrides::{
+    extract_layout, set_extract_layout, set_extract_layout_in,
+    spawn_declared_components, spawn_fur, spawn_mat_override,
+    spawn_mat_override_full, spawn_mat_override_full_in,
+    spawn_mat_override_in, spawn_mat_override_sheen,
+    spawn_part_transform, spawn_part_transform_in,
+    spawn_texture_override, spawn_texture_override_in, LAYOUT_BUCKETS,
+};
+pub use app_bound::{
+    attach_area_light, attach_camera, attach_part, attach_part_boned,
+    attach_part_gltf, attach_spot_light, set_background_with_strength_in,
+    set_bloom_in, set_exposure_in, set_fog_in, set_ground_in,
+    spawn_area_light_in, spawn_camera_in, spawn_part_in_app,
+    spawn_spot_light_in,
+};
+pub use selftest::selftest;
+
+// ---- Component清单 (single source; ids 500+, clear of kernel
+// builtins <16, hb_ecs fixture 100s and domain allocations) ----
+
+pub const MESH_PART_ID: u32 = 500;
+pub const MATERIAL_ID: u32 = 501;
+pub const TRANSFORM3_ID: u32 = 502;
+pub const CAMERA3D_ID: u32 = 503;
+pub const POINT_LIGHT_ID: u32 = 504;
+pub const AREA_LIGHT_ID: u32 = 505;
+pub const SUN_LIGHT_ID: u32 = 506;
+pub const SPOT_LIGHT_ID: u32 = 507;
+pub const SCENE_SETTINGS_ID: u32 = 508;
+pub const RIG_BONE_ID: u32 = 509;
+pub const RIG_CLIP_ID: u32 = 510;
+pub const RIG_CLIP_POSE_ID: u32 = 511;
+pub const MATERIAL_OVERRIDE_ID: u32 = 512;
+pub const TEXTURE_OVERRIDE_ID: u32 = 513;
+pub const FUR_COAT_ID: u32 = 514;
+pub const RIG_POSE_ID: u32 = 515;
+pub const PART_TRANSFORM_ID: u32 = 516;
+
+/// (id, name) rows: registration, Doctor names and Extract all read
+/// this table; a component not listed here does not exist.
+pub const COMPONENTS: &[(u32, &str)] = &[
+    (MESH_PART_ID, "MeshPart"),
+    (MATERIAL_ID, "Material"),
+    (TRANSFORM3_ID, "Transform3"),
+    (CAMERA3D_ID, "Camera3d"),
+    (POINT_LIGHT_ID, "PointLight"),
+    (AREA_LIGHT_ID, "AreaLight"),
+    (SUN_LIGHT_ID, "SunLight"),
+    (SPOT_LIGHT_ID, "SpotLight"),
+    (SCENE_SETTINGS_ID, "SceneSettings"),
+    (RIG_BONE_ID, "RigBone"),
+    (RIG_CLIP_ID, "RigClip"),
+    (RIG_CLIP_POSE_ID, "RigClipPose"),
+    (MATERIAL_OVERRIDE_ID, "MaterialOverride"),
+    (TEXTURE_OVERRIDE_ID, "TextureOverride"),
+    (FUR_COAT_ID, "FurCoat"),
+    (RIG_POSE_ID, "RigPose"),
+    (PART_TRANSFORM_ID, "PartTransform"),
+];
+
+/// A baked GLB part (Bevy Mesh3d handle analogue): name is the
+/// .humanoc part name, file the GLB beside the extracted project.
+#[derive(Drop, Clone)]
+pub struct MeshPart {
+    pub name: String,
+    pub file: String,
+    /// Rig bone binding (project part=...:bone tail, '+'-joined
+    /// for multi-bone skinning); empty = unbound (rig=none part).
+    pub bone: String,
+    /// Part group tail (project part=...:bone:group, human_full
+    /// body/head/... grouping); empty = no group tail. Grouped
+    /// unbound parts carry bone "-" in the project text.
+    pub group: String,
+    /// Declared exact component count (project components=
+    /// <part>:<n>); 0 = undeclared (Verify pieces == 1).
+    pub declared_components: u64,
+}
+
+/// Bevy StandardMaterial analogue lowered to a bob mat() preset +
+/// base colour (the .humanoc part= preset:r,g,b tail).
+#[derive(Drop, Clone)]
+pub struct Material {
+    pub preset: String,
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+}
+
+/// Placement in bob space (z-up). Extract requires zero until the
+/// project format grows a per-part transform (gap G3): geometry is
+/// baked at its final position by gen.ml, exactly as the committed
+/// .humanoc examples already assume.
+#[derive(Drop, Clone, Copy)]
+pub struct Transform3 {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+/// Bevy Camera3d: eye, look-at, vertical fov degrees, bob space.
+#[derive(Drop, Clone, Copy)]
+pub struct Camera3d {
+    pub at: (f64, f64, f64),
+    pub look: (f64, f64, f64),
+    pub fov: f64,
+}
+
+/// Bevy PointLight: position, colour, bob watts, source radius.
+#[derive(Drop, Clone, Copy)]
+pub struct PointLight {
+    pub at: (f64, f64, f64),
+    pub color: (f64, f64, f64),
+    pub power: f64,
+    pub radius: f64,
+}
+
+/// Area panel light (Cornell ceiling shape): at, facing look,
+/// colour, watts, panel size across/up in metres.
+#[derive(Drop, Clone, Copy)]
+pub struct AreaLight {
+    pub at: (f64, f64, f64),
+    pub look: (f64, f64, f64),
+    pub color: (f64, f64, f64),
+    pub power: f64,
+    pub size: (f64, f64),
+}
+
+/// Bevy DirectionalLight analogue: direction, colour, bob strength.
+#[derive(Drop, Clone, Copy)]
+pub struct SunLight {
+    pub dir: (f64, f64, f64),
+    pub color: (f64, f64, f64),
+    pub power: f64,
+}
+
+/// Bevy SpotLight analogue.
+#[derive(Drop, Clone, Copy)]
+pub struct SpotLight {
+    pub at: (f64, f64, f64),
+    pub look: (f64, f64, f64),
+    pub color: (f64, f64, f64),
+    pub power: f64,
+    pub radius: f64,
+    pub angle: f64,
+    pub blend: f64,
+}
+
+/// Scene-wide render settings on a singleton entity. bloom < 0
+/// omits the bloom= key (bob auto stands); background/ground/fog
+/// None omit background=/ground=/fog= (bob defaults stand).
+/// fog is (density, height): extinction sigma per metre in
+/// [0,1], optional scale height in metres (rho(z) =
+/// amount*exp(-z/height)), the project fog=density[:height] key.
+#[derive(Drop, Clone)]
+pub struct SceneSettings {
+    pub bloom: f64,
+    /// (r, g, b, strength): strength None = background=r,g,b,
+    /// Some(s) = background=r,g,b:s (bob background strength).
+    pub background: Option<(f64, f64, f64, Option<f64>)>,
+    pub ground: Option<bool>,
+    pub fog: Option<(f64, Option<f64>)>,
+    /// Project exposure= / shutter= / lens= keys (bob render
+    /// knobs); None omits the key.
+    pub exposure: Option<f64>,
+    /// Project tonemap=aces|filmic|agx|none key (bob render
+    /// tonemap=); None omits the key (bob default stands).
+    pub tonemap: Option<String>,
+    /// Global environment declaration, project
+    /// environment=atlas:intensity[:cx,cy,cz:hx,hy,hz] key:
+    /// (env-atlas name, skyboxIntensity, optional box-projection
+    /// room box centre + half extents in bob z-up metres).
+    /// PlayCanvas env-atlas IBL has no bob face yet, so this is
+    /// the single declared source the fast/GPU env pass reads
+    /// (never shader-hardcoded); bob traced keeps its registered
+    /// area-fill compensation. None omits the key.
+    pub environment: Option<(
+        String,
+        f64,
+        Option<((f64, f64, f64), (f64, f64, f64))>,
+    )>,
+    pub shutter: Option<f64>,
+    pub lens: Option<f64>,
+    /// Project height= key (rig height, metres) and bounces=
+    /// render knob (bob path-trace bounce cap 0..64); None
+    /// omits the key (project defaults stand).
+    pub height: Option<f64>,
+    pub bounces: Option<u32>,
+    /// Project aperture= / focus= keys (bob depth-of-field:
+    /// aperture f-number scale, focus distance metres);
+    /// None omits the key.
+    pub aperture: Option<f64>,
+    pub focus: Option<f64>,
+    /// Project asset= sidecar files (glTF .bin / texture
+    /// pictures staged beside the .pipe); empty omits the key.
+    pub assets: Vec<String>,
+}
+
+/// One rig bone (project bone=name:parent:head:tail; parent
+      /// "-" = root). Presence of any RigBone makes Extract emit
+      /// rig=custom; clips/poses/ part bindings reference bones
+      /// by name and are validated at Extract, loudly.
+#[derive(Drop, Clone)]
+pub struct RigBone {
+    pub name: String,
+    pub parent: String,
+    pub head: (f64, f64, f64),
+    pub tail: (f64, f64, f64),
+}
+
+/// One animation clip (project clip=name + clipdecl=name:secs,
+      /// emitted as the adjacent pair the committed files carry).
+      /// selected=false is a declared-but-not-selected clip
+      /// (clipdecl only, multi-clip examples: animated_mesh_
+      /// control / animation_masks declare walk/idle/survey
+      /// beside the selected run).
+#[derive(Drop, Clone)]
+pub struct RigClip {
+    pub name: String,
+    pub seconds: f64,
+    pub selected: bool,
+}
+
+/// One clip pose key (project clippose=clip:bone:from:to,
+      /// Euler-degree triples the pipe_writer lowers to pose()).
+#[derive(Drop, Clone)]
+pub struct RigClipPose {
+    pub clip: String,
+    pub bone: String,
+    pub from: (f64, f64, f64),
+    pub to: (f64, f64, f64),
+}
+
+/// One static rig pose (project pose=bone:rx,ry,rz Euler
+/// degrees, human_rig/human_full rest-pose tweak). Distinct
+/// from RigClipPose: no clip, applies to the rest pose.
+#[derive(Drop, Clone)]
+pub struct RigPose {
+    pub bone: String,
+    pub rot: (f64, f64, f64),
+}
+
+/// Per-part material override (project mat=part;key=value;...).
+/// Typed fields, not a spec string: only the keys the example
+/// sets are emitted, in the declared presentation order
+/// (committed files disagree on field order: metallic before
+/// roughness in some, alpha/clearcoat/roughness/metallic in
+/// eye/face; order is presentation, values stay typed). The
+/// part must exist (validated at Extract).
+#[derive(Drop, Clone)]
+pub struct MaterialOverride {
+    pub part: String,
+    pub order: Vec<String>,
+    pub alpha: Option<f64>,
+    pub clearcoat: Option<f64>,
+    pub metallic: Option<f64>,
+    pub roughness: Option<f64>,
+    pub emissive: Option<(f64, f64, f64)>,
+    pub emission: Option<f64>,
+    pub sheen: Option<f64>,
+    pub subsurface: Option<f64>,
+    pub sss_radius: Option<f64>,
+}
+
+/// Per-part fur coat (project fur=part;key=value;... or bare
+/// fur=part for bob fur() defaults). Typed fields mirroring
+/// the project fur keys; emitted in declared presentation
+/// order, spawn order inside the part bucket. The part must
+/// exist (validated at Extract).
+#[derive(Drop, Clone)]
+pub struct FurCoat {
+    pub part: String,
+    pub order: Vec<String>,
+    pub length: Option<f64>,
+    pub density: Option<f64>,
+    pub thick: Option<f64>,
+    pub lift: Option<f64>,
+    pub clump: Option<f64>,
+    pub curl: Option<f64>,
+    pub jitter: Option<f64>,
+    pub lie: Option<(f64, f64, f64)>,
+    pub color: Option<(f64, f64, f64)>,
+    pub tip: Option<(f64, f64, f64)>,
+}
+
+/// Per-part texture maps (project texture=part;file=...).
+/// Typed fields, not a spec string: only set keys are
+/// emitted, in file/rough/bump/normal/tscale/uv order; at
+/// least one picture file is required (spawn-enforced) and
+/// the part must exist (validated at Extract).
+/// Per-part placement (project transform=part;pos=..;rot=..;
+/// scale=.., bob scale()|rot()|translate chain). Typed fields;
+/// only set keys emitted, in pos/rot/scale order; at least one
+/// must be set (spawn-enforced), part validated at Extract.
+#[derive(Drop, Clone)]
+pub struct PartTransform {
+    pub part: String,
+    pub pos: Option<(f64, f64, f64)>,
+    pub rot: Option<(f64, f64, f64)>,
+    pub scale: Option<(f64, f64, f64)>,
+}
+
+#[derive(Drop, Clone)]
+pub struct TextureOverride {
+    pub part: String,
+    pub file: Option<String>,
+    pub rough: Option<String>,
+    pub bump: Option<String>,
+    pub normal: Option<String>,
+    pub tscale: Option<f64>,
+    pub uv: Option<bool>,
+}
+
+macro_rules! component_impl {
+    ($name:ident, $id:expr, $label:literal) => {
+        impl Component for $name {
+            fn component_id() -> u32 {
+                $id
+            }
+            fn component_name() -> &'static str {
+                $label
+            }
+            fn storage_type() -> StorageType {
+                StorageType::Table
+            }
+        }
+    };
+}
+
+component_impl!(MeshPart, MESH_PART_ID, "MeshPart");
+component_impl!(Material, MATERIAL_ID, "Material");
+component_impl!(Transform3, TRANSFORM3_ID, "Transform3");
+component_impl!(Camera3d, CAMERA3D_ID, "Camera3d");
+component_impl!(PointLight, POINT_LIGHT_ID, "PointLight");
+component_impl!(AreaLight, AREA_LIGHT_ID, "AreaLight");
+component_impl!(SunLight, SUN_LIGHT_ID, "SunLight");
+component_impl!(SpotLight, SPOT_LIGHT_ID, "SpotLight");
+component_impl!(SceneSettings, SCENE_SETTINGS_ID, "SceneSettings");
+component_impl!(RigBone, RIG_BONE_ID, "RigBone");
+component_impl!(RigClip, RIG_CLIP_ID, "RigClip");
+component_impl!(RigClipPose, RIG_CLIP_POSE_ID, "RigClipPose");
+component_impl!(MaterialOverride, MATERIAL_OVERRIDE_ID, "MaterialOverride");
+component_impl!(TextureOverride, TEXTURE_OVERRIDE_ID, "TextureOverride");
+component_impl!(FurCoat, FUR_COAT_ID, "FurCoat");
+component_impl!(RigPose, RIG_POSE_ID, "RigPose");
+component_impl!(PartTransform, PART_TRANSFORM_ID, "PartTransform");
+
+// ---- Typed columns: hb_ecs storage,清单-shaped ----
+
+/// Closed value enum over the清单, the BundleValue a Bundle
+/// carries (same shape the components! macro generates in-crate).
+#[derive(Drop)]
+pub enum ExampleValue {
+    MeshPart(MeshPart),
+    Material(Material),
+    Transform3(Transform3),
+    Camera3d(Camera3d),
+    PointLight(PointLight),
+    AreaLight(AreaLight),
+    SunLight(SunLight),
+    SpotLight(SpotLight),
+    SceneSettings(SceneSettings),
+    RigBone(RigBone),
+    RigClip(RigClip),
+    RigClipPose(RigClipPose),
+    MaterialOverride(MaterialOverride),
+    TextureOverride(TextureOverride),
+    FurCoat(FurCoat),
+    RigPose(RigPose),
+    PartTransform(PartTransform),
+}
+
+impl BundleValue for ExampleValue {
+    fn bundle_component_id(&self) -> u32 {
+        match self {
+            ExampleValue::MeshPart(_) => MESH_PART_ID,
+            ExampleValue::Material(_) => MATERIAL_ID,
+            ExampleValue::Transform3(_) => TRANSFORM3_ID,
+            ExampleValue::Camera3d(_) => CAMERA3D_ID,
+            ExampleValue::PointLight(_) => POINT_LIGHT_ID,
+            ExampleValue::AreaLight(_) => AREA_LIGHT_ID,
+            ExampleValue::SunLight(_) => SUN_LIGHT_ID,
+            ExampleValue::SpotLight(_) => SPOT_LIGHT_ID,
+            ExampleValue::SceneSettings(_) => SCENE_SETTINGS_ID,
+            ExampleValue::RigBone(_) => RIG_BONE_ID,
+            ExampleValue::RigClip(_) => RIG_CLIP_ID,
+            ExampleValue::RigClipPose(_) => RIG_CLIP_POSE_ID,
+            ExampleValue::MaterialOverride(_) => MATERIAL_OVERRIDE_ID,
+            ExampleValue::TextureOverride(_) => TEXTURE_OVERRIDE_ID,
+            ExampleValue::FurCoat(_) => FUR_COAT_ID,
+            ExampleValue::RigPose(_) => RIG_POSE_ID,
+            ExampleValue::PartTransform(_) => PART_TRANSFORM_ID,
+        }
+    }
+}
+
+// ---- Process-global (HumanApp, ExampleScene) shim (G2 residual) ----
+//
+// The scene itself is app-bound (scene.rt ExampleScene over a
+// HumanApp-owned World + typed columns, dual registration, Query
+// parameter census). This static is the minimum compatibility
+// shim for the legacy free-function API: SystemFn is
+// fn(&mut HumanApp) with no captures and the migrated examples
+// call host::spawn_*/set_*/extract_* from systems, so the pair
+// they operate on must be reachable without a handle. It holds a
+// real HumanApp (whose World is the scene's structure authority)
+// plus the ExampleScene columns — no parallel World, no second
+// registry. New code owns its own HumanApp + ExampleScene and
+// never touches this. One example app per process, exactly the
+// Bevy example shape; a second init is a loud error, never a
+// reset. `static mut` is unsupported by Rattle (probe-verified);
+// Mutex<Option<..>> is the shim.
+
+static EXAMPLE_SCENE: Mutex<Option<(HumanApp, ExampleScene)>> = Mutex::new(None);
+
+/// Create the example HumanApp + ExampleScene and dual-register
+/// the清单 into the app's World. A second init in one process is
+/// a loud error, never a reset.
+pub fn init_example() -> Result<(), String> {
+    let mut slot = EXAMPLE_SCENE.lock();
+    if slot.is_some() {
+        return Err(String::from(
+            "hb_example_host: init_example called twice in one process",
+        ));
+    }
+    let mut app = HumanApp::new();
+    let scene = ExampleScene::new();
+    scene
+        .register(&mut app, "hb_example_host")
+        .map_err(|e| format!("hb_example_host: register清单: {}", e.describe()))?;
+    *slot = Some((app, scene));
+    Ok(())
+}
+
+/// Dual-register every清单 descriptor row into the caller's
+/// HumanApp (World registry + host conflict registry, batch
+/// pre-checked): duplicate registration across plugins/examples
+/// fails loudly, and the caller's World truly carries the rows,
+/// not name-only declarations.
+pub fn register_with_app(app: &mut HumanApp, owner: &str) -> Result<(), AppError> {
+    app.register_component_infos(&scene::component_infos(), owner)
+}
+
+/// Map a host error into the AppError a system must return (gap G4).
+pub fn system_error(detail: String) -> AppError {
+    // Loud: headless runner reports only an exit code, so the
+    // detail must reach stderr or failures are undebuggable.
+    eprintln!("hb_example_host: {}", detail);
+    let mut message = String::from("example system: ");
+    message.push_str(detail.as_str());
+    AppError::InvalidClock { detail: message }
+}
+
+/// Run f against the process-global (HumanApp, ExampleScene)
+/// pair. Loud error before init_example, never a fresh scene.
+pub fn with_scene<R: Drop>(
+    f: impl FnOnce(&mut HumanApp, &mut ExampleScene) -> Result<R, String> + Drop,
+) -> Result<R, String> {
+    let mut slot = EXAMPLE_SCENE.lock();
+    match slot.as_mut() {
+        Some((app, scene)) => f(app, scene),
+        None => Err(String::from(
+            "hb_example_host: init_example() not called before spawn/extract",
+        )),
+    }
+}
+
+pub fn check_token(what: &str, value: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value.contains(':')
+        || value.contains('=')
+        || value.contains('\n')
+        || value.contains("..")
+        || value.contains('\\')
+    {
+        return Err(format!(
+            "hb_example_host: {} '{}' is not a valid project token",
+            what, value
+        ));
+    }
+    Ok(())
+}
+
+pub fn bundle_of(value: ExampleValue) -> Bundle<ExampleValue> {
+    let mut bundle = Bundle::new();
+    bundle.push(value);
+    bundle
+}
+
+/// Spawn a part Entity: MeshPart + Material + identity Transform3
+/// as one Bundle, the Bevy (Mesh3d, MeshMaterial3d, Transform)
+/// bundle analogue. Duplicate part names fail loudly here, not at
+/// bob verify time.
+pub fn spawn_part(
+    name: &str,
+    file: &str,
+    preset: &str,
+    color: (f64, f64, f64),
+) -> Result<Entity, String> {
+    with_scene(|app, scene| {
+        spawn_part_in(app, scene, name, file, preset, color, "", "", None)
+    })
+}
+
+/// App-bound part spawn/attach core (shared World): the
+/// free-function API delegates here through the global
+/// shim, app_bound::*_in calls it directly on a
+/// caller-owned (HumanApp, ExampleScene) pair. `attach`
+/// Some(entity) puts MeshPart+Material+Transform3 onto
+/// that existing shared-World entity instead of spawning.
+pub(crate) fn spawn_part_in(
+    app: &mut HumanApp,
+    scene: &mut ExampleScene,
+    name: &str,
+    file: &str,
+    preset: &str,
+    color: (f64, f64, f64),
+    bone: &str,
+    group: &str,
+    attach: Option<Entity>,
+) -> Result<Entity, String> {
+    check_token("part name", name)?;
+    if !group.is_empty() {
+        check_token("part group", group)?;
+    }
+    check_token("part file", file)?;
+    if !preset.is_empty() {
+        check_token("material preset", preset)?;
+    }
+    {
+        let parts: TypedQuery<MeshPart> =
+            TypedQuery::new(QuerySpec::since(app.world(), Tick::ZERO));
+        let existing = parts
+            .entities(app.world(), &scene.columns)
+            .map_err(|e| format!("hb_example_host: part query: {:?}", e))?;
+        let mut i = 0;
+        while i < existing.len() {
+            let part: Option<&MeshPart> = scene.columns.get_typed(existing[i]);
+            if let Some(part) = part {
+                if part.name.as_str() == name {
+                    return Err(format!(
+                        "hb_example_host: duplicate part name '{}'",
+                        name
+                    ));
+                }
+            }
+            i = i + 1;
+        }
+        let mut bundle = Bundle::new();
+        bundle.push(ExampleValue::MeshPart(MeshPart {
+            name: String::from(name),
+            file: String::from(file),
+            bone: String::from(bone),
+            group: String::from(group),
+            declared_components: 0,
+        }));
+        bundle.push(ExampleValue::Material(Material {
+            preset: String::from(preset),
+            r: color.0,
+            g: color.1,
+            b: color.2,
+        }));
+        bundle.push(ExampleValue::Transform3(Transform3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        }));
+        match attach {
+            Some(entity) => scene.attach_bundle(app, entity, bundle),
+            None => scene.spawn_bundle(app, bundle),
+        }
+    }
+}
+
+/// State a part's placement. Non-zero is recorded faithfully and
+/// rejected at Extract (gap G3), never silently dropped. Mutation
+/// goes through get_mut_changed so Changed<Transform3> sees it.
+pub fn set_transform(entity: Entity, x: f64, y: f64, z: f64) -> Result<(), String> {
+    with_scene(|app, scene| {
+        let transform: Option<&mut Transform3> = scene
+            .columns
+            .get_mut_changed(app.world_mut(), entity)
+            .map_err(|e| format!("hb_example_host: set_transform: {:?}", e))?;
+        match transform {
+            Some(transform) => {
+                transform.x = x;
+                transform.y = y;
+                transform.z = z;
+                Ok(())
+            }
+            None => Err(String::from(
+                "hb_example_host: set_transform on entity without Transform3",
+            )),
+        }
+    })
+}
+
+pub fn spawn_camera(
+    at: (f64, f64, f64),
+    look: (f64, f64, f64),
+    fov: f64,
+) -> Result<Entity, String> {
+    with_scene(|app, scene| scene.spawn_bundle(app, bundle_of(ExampleValue::Camera3d(Camera3d {
+        at,
+        look,
+        fov,
+    }))))
+}
+
+pub fn spawn_point_light(
+    at: (f64, f64, f64),
+    color: (f64, f64, f64),
+    power: f64,
+    radius: f64,
+) -> Result<Entity, String> {
+    with_scene(|app, scene| {
+        scene.spawn_bundle(app, bundle_of(ExampleValue::PointLight(PointLight {
+            at,
+            color,
+            power,
+            radius,
+        })))
+    })
+}
+
+pub fn spawn_area_light(
+    at: (f64, f64, f64),
+    look: (f64, f64, f64),
+    color: (f64, f64, f64),
+    power: f64,
+    size: (f64, f64),
+) -> Result<Entity, String> {
+    with_scene(|app, scene| {
+        scene.spawn_bundle(app, bundle_of(ExampleValue::AreaLight(AreaLight {
+            at,
+            look,
+            color,
+            power,
+            size,
+        })))
+    })
+}
+
+pub fn spawn_sun_light(
+    dir: (f64, f64, f64),
+    color: (f64, f64, f64),
+    power: f64,
+) -> Result<Entity, String> {
+    with_scene(|app, scene| {
+        scene.spawn_bundle(app, bundle_of(ExampleValue::SunLight(SunLight {
+            dir,
+            color,
+            power,
+        })))
+    })
+}
+
+pub fn spawn_spot_light(light: SpotLight) -> Result<Entity, String> {
+    with_scene(|app, scene| scene.spawn_bundle(app, bundle_of(ExampleValue::SpotLight(light))))
+}
+
+fn settings_entity(app: &mut HumanApp, scene: &mut ExampleScene) -> Result<Entity, String> {
+    let settings: TypedQuery<SceneSettings> =
+        TypedQuery::new(QuerySpec::since(app.world(), Tick::ZERO));
+    let found = settings
+        .entities(app.world(), &scene.columns)
+        .map_err(|e| format!("hb_example_host: settings query: {:?}", e))?;
+    if found.len() > 1 {
+        return Err(format!(
+            "hb_example_host: {} SceneSettings entities, expected a singleton",
+            found.len()
+        ));
+    }
+    if found.len() == 1 {
+        return Ok(found[0]);
+    }
+    scene.spawn_bundle(app, bundle_of(ExampleValue::SceneSettings(SceneSettings {
+        bloom: -1.0,
+        background: None,
+        ground: None,
+        fog: None,
+        exposure: None,
+        tonemap: None,
+        environment: None,
+        shutter: None,
+        lens: None,
+        height: None,
+        bounces: None,
+        aperture: None,
+        focus: None,
+        assets: Vec::new(),
+    })))
+}
+
+/// Mutate the singleton SceneSettings (spawning it on first use)
+/// through get_mut_changed, so Changed<SceneSettings> sees it.
+pub(crate) fn mutate_settings_in(
+    app: &mut HumanApp,
+    scene: &mut ExampleScene,
+    what: &str,
+    apply: impl FnOnce(&mut SceneSettings) + Drop,
+) -> Result<(), String> {
+    let entity = settings_entity(app, scene)?;
+    let settings: Option<&mut SceneSettings> = scene.columns
+        .get_mut_changed(app.world_mut(), entity)
+        .map_err(|e| format!("hb_example_host: {}: {:?}", what, e))?;
+    match settings {
+        Some(settings) => { apply(settings); Ok(()) }
+        None => Err(String::from("hb_example_host: SceneSettings value missing after spawn")),
+    }
+}
+
+fn mutate_settings(what: &str, apply: impl FnOnce(&mut SceneSettings) + Drop) -> Result<(), String> {
+    with_scene(|app, scene| mutate_settings_in(app, scene, what, apply))
+}
+
+/// Bevy Bloom component analogue: intensity in [0,1] lowers to the
+/// project bloom= key (hb_post_process mapping, bob render bloom=).
+pub fn set_bloom(intensity: f64) -> Result<(), String> {
+    mutate_settings("set_bloom", |s| s.bloom = intensity)
+}
+
+/// Bevy ClearColor analogue: project background= key.
+pub fn set_background(color: (f64, f64, f64)) -> Result<(), String> {
+    mutate_settings("set_background", |s| {
+        s.background = Some((color.0, color.1, color.2, None))
+    })
+}
+
+/// set_background with bob background strength:
+/// project background=r,g,b:strength key.
+pub fn set_background_with_strength(
+    color: (f64, f64, f64),
+    strength: f64,
+) -> Result<(), String> {
+    mutate_settings("set_background_with_strength", |s| {
+        s.background = Some((color.0, color.1, color.2, Some(strength)))
+    })
+}
+
+/// Project exposure= key (bob exposure multiplier).
+pub fn set_exposure(value: f64) -> Result<(), String> {
+    mutate_settings("set_exposure", |s| s.exposure = Some(value))
+}
+
+/// Project tonemap= key; name validated loud here and again
+/// by parse_project at Extract (aces|filmic|agx|none).
+pub fn set_tonemap(name: &str) -> Result<(), String> {
+    with_scene(|app, scene| set_tonemap_in(app, scene, name))
+}
+
+pub fn set_tonemap_in(
+    app: &mut HumanApp,
+    scene: &mut ExampleScene,
+    name: &str,
+) -> Result<(), String> {
+    match name {
+        "aces" | "filmic" | "agx" | "none" => {}
+        other => {
+            return Err(format!(
+                "hb_example_host: bad tonemap '{}' (want aces|filmic|agx|none)",
+                other
+            ));
+        }
+    }
+    let owned = String::from(name);
+    mutate_settings_in(app, scene, "set_tonemap", |s| s.tonemap = Some(owned))
+}
+
+/// Global environment declaration (project environment= key):
+/// env-atlas name + skyboxIntensity + optional box-projection
+/// room box (centre, half extents; bob z-up metres, half
+/// extents > 0). Validated loud here and again by
+/// parse_project at Extract; intensity in (0,100] (PlayCanvas
+/// welcome 0.25, car 2.6). No bob face yet: traced renders
+/// keep the registered area-fill compensation, the fast/GPU
+/// env pass consumes this declaration instead of hardcoding
+/// atlas/intensity/box in a shader.
+pub fn set_environment(
+    atlas: &str,
+    intensity: f64,
+    room_box: Option<((f64, f64, f64), (f64, f64, f64))>,
+) -> Result<(), String> {
+    with_scene(|app, scene| {
+        set_environment_in(app, scene, atlas, intensity, room_box)
+    })
+}
+
+pub fn set_environment_in(
+    app: &mut HumanApp,
+    scene: &mut ExampleScene,
+    atlas: &str,
+    intensity: f64,
+    room_box: Option<((f64, f64, f64), (f64, f64, f64))>,
+) -> Result<(), String> {
+    let bytes = atlas.as_bytes();
+    let mut name_ok = !bytes.is_empty()
+        && (bytes[0] == b'_' || (bytes[0] >= b'a' && bytes[0] <= b'z'));
+    let mut i = 1;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if !(c == b'_' || (c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9')) {
+            name_ok = false;
+        }
+        i = i + 1;
+    }
+    if !name_ok {
+        return Err(format!(
+            "hb_example_host: bad environment atlas '{}' (want [a-z_][a-z0-9_]*)",
+            atlas
+        ));
+    }
+    if !(intensity > 0.0 && intensity <= 100.0) {
+        return Err(format!(
+            "hb_example_host: bad environment intensity {} (want (0,100])",
+            intensity
+        ));
+    }
+    if let Some((center, half)) = room_box {
+        let finite = center.0.is_finite() && center.1.is_finite()
+            && center.2.is_finite();
+        let half_ok = half.0 > 0.0 && half.0 <= 1000.0
+            && half.1 > 0.0 && half.1 <= 1000.0
+            && half.2 > 0.0 && half.2 <= 1000.0;
+        if !finite || !half_ok {
+            return Err(String::from(
+                "hb_example_host: bad environment room box \
+                 (centre finite, half extents in (0,1000])",
+            ));
+        }
+    }
+    let owned = String::from(atlas);
+    mutate_settings_in(app, scene, "set_environment", |s| {
+        s.environment = Some((owned, intensity, room_box))
+    })
+}
+
+/// Project shutter= key (motion-blur shutter fraction).
+pub fn set_shutter(value: f64) -> Result<(), String> {
+    mutate_settings("set_shutter", |s| s.shutter = Some(value))
+}
+
+/// Project lens= key (bob lens distortion amount).
+pub fn set_lens(value: f64) -> Result<(), String> {
+    mutate_settings("set_lens", |s| s.lens = Some(value))
+}
+
+/// Project height= key (rig height in metres; range enforced
+/// by parse_project at Extract).
+pub fn set_height(value: f64) -> Result<(), String> {
+    mutate_settings("set_height", |s| s.height = Some(value))
+}
+
+/// Project bounces= key (bob bounce cap; 0..64 enforced by
+/// parse_project at Extract).
+pub fn set_bounces(value: u32) -> Result<(), String> {
+    mutate_settings("set_bounces", |s| s.bounces = Some(value))
+}
+
+/// Project aperture= key (bob depth-of-field aperture;
+/// range enforced by parse_project at Extract).
+pub fn set_aperture(value: f64) -> Result<(), String> {
+    mutate_settings("set_aperture", |s| s.aperture = Some(value))
+}
+
+/// Project focus= key (bob depth-of-field focus distance,
+/// metres; range enforced by parse_project at Extract).
+pub fn set_focus(value: f64) -> Result<(), String> {
+    mutate_settings("set_focus", |s| s.focus = Some(value))
+}
+
+/// Bob ground plane on/off: project ground=true|false key. Upstream
+/// examples with clear colour only (no plane) call set_ground(false).
+pub fn set_ground(enabled: bool) -> Result<(), String> {
+    mutate_settings("set_ground", |s| s.ground = Some(enabled))
+}
+
+/// Bevy DistanceFog analogue lowered to bob volumetric fog:
+/// project fog=density key (extinction sigma per metre in
+/// [0,1], 0 = explicitly no fog; range enforced by
+/// parse_project at Extract). Calibrated conversions and the
+/// background= fog-colour compensation: docs/FOG_CALIBRATION.md
+/// (Exponential density = amount; Linear midpoint-matched).
+pub fn set_fog(density: f64) -> Result<(), String> {
+    mutate_settings("set_fog", |s| s.fog = Some((density, None)))
+}
+
+/// set_fog with a scale height: project fog=density:height
+/// key (rho(z)=amount*exp(-z/height); height in metres,
+/// (0,1000] enforced at Extract).
+pub fn set_fog_with_height(density: f64, height: f64) -> Result<(), String> {
+    mutate_settings("set_fog_with_height", |s| {
+        s.fog = Some((density, Some(height)))
+    })
+}
+
+
+/// Spawn a part bound to rig bone(s): bone is one bone name or a
+/// '+'-joined list (multi-bone skinning, morph_targets form).
+/// Extract validates every named bone exists; an unbound part in
+/// a rigged scene is fine (static part beside the rig).
+pub fn spawn_part_boned(
+    name: &str,
+    file: &str,
+    preset: &str,
+    color: (f64, f64, f64),
+    bone: &str,
+) -> Result<Entity, String> {
+    if bone.is_empty() {
+        return Err(String::from(
+            "hb_example_host: spawn_part_boned with empty bone (use spawn_part)",
+        ));
+    }
+    for one in bone.split('+') {
+        check_token("part bone", one)?;
+    }
+    with_scene(|app, scene| {
+        spawn_part_in(app, scene, name, file, preset, color, bone, "", None)
+    })
+}
+
+/// Spawn a grouped part (project part=...:bone:group): bone is
+/// one bone name, a '+'-joined list, or "-" for a grouped
+/// unbound part (human_full body/head grouping). Group must be
+/// non-empty; Extract validates named bones exist.
+pub fn spawn_part_grouped(
+    name: &str,
+    file: &str,
+    preset: &str,
+    color: (f64, f64, f64),
+    bone: &str,
+    group: &str,
+) -> Result<Entity, String> {
+    check_token("part group", group)?;
+    if bone.is_empty() {
+        return Err(String::from(
+            "hb_example_host: spawn_part_grouped with empty bone (use \"-\" for unbound)",
+        ));
+    }
+    if bone != "-" {
+        for one in bone.split('+') {
+            check_token("part bone", one)?;
+        }
+    }
+    with_scene(|app, scene| {
+        spawn_part_in(app, scene, name, file, preset, color, bone, group, None)
+    })
+}
+
+/// Declare a sidecar asset file (project asset= line): a glTF
+/// .bin buffer or texture picture a loose .gltf part references
+/// by relative URI, staged beside the .pipe by the driver.
+/// Duplicates fail loudly (the project parser rejects them too).
+pub fn declare_asset(file: &str) -> Result<(), String> {
+    check_token("asset file", file)?;
+    let owned = String::from(file);
+    mutate_settings("declare_asset", |s| {
+        let mut seen = false;
+        let mut i = 0;
+        while i < s.assets.len() {
+            if s.assets[i] == owned {
+                seen = true;
+            }
+            i += 1;
+        }
+        if !seen {
+            s.assets.push(owned);
+        }
+    })
+}
+
+/// Spawn one node of a real glTF asset, keeping the node's own
+/// material and pictures: lowers to part=name:file@node:gltf:
+/// 1,1,1, which pipe_writer emits as bob load(file, part=node)
+/// with NO mat() override (a mat() override or a plain
+/// multi-material load() drops the pictures -- the 2026-12-30
+/// GLB audit finding). Sidecars (.bin/textures) must be
+/// declare_asset()-ed so they stage beside the .pipe.
+pub fn spawn_part_gltf(
+    name: &str,
+    file: &str,
+    node: &str,
+) -> Result<Entity, String> {
+    check_token("gltf node", node)?;
+    let selector = format!("{}@{}", file, node);
+    with_scene(|app, scene| {
+        spawn_part_in(
+            app, scene, name, selector.as_str(), "gltf", (1.0, 1.0, 1.0), "", "", None,
+        )
+    })
+}
+
+/// spawn_part_gltf bound to rig bone(s), same node/material
+/// semantics; bind() chains after load(part=) in the pipe.
+pub fn spawn_part_gltf_boned(
+    name: &str,
+    file: &str,
+    node: &str,
+    bone: &str,
+) -> Result<Entity, String> {
+    check_token("gltf node", node)?;
+    if bone.is_empty() {
+        return Err(String::from(
+            "hb_example_host: spawn_part_gltf_boned with empty bone (use spawn_part_gltf)",
+        ));
+    }
+    for one in bone.split('+') {
+        check_token("part bone", one)?;
+    }
+    let selector = format!("{}@{}", file, node);
+    with_scene(|app, scene| {
+        spawn_part_in(
+            app, scene, name, selector.as_str(), "gltf", (1.0, 1.0, 1.0), bone, "", None,
+        )
+    })
+}
+
+/// Spawn one static rig pose Entity (project pose=bone:rot).
+/// Bone existence is validated at Extract, loudly.
+pub fn spawn_pose(
+    bone: &str,
+    rot: (f64, f64, f64),
+) -> Result<Entity, String> {
+    check_token("pose bone", bone)?;
+    with_scene(|app, scene| {
+        scene.spawn_bundle(app, bundle_of(ExampleValue::RigPose(RigPose {
+            bone: String::from(bone),
+            rot,
+        })))
+    })
+}
+
+/// Spawn one rig bone Entity. Duplicate bone names fail here;
+/// parent existence is validated at Extract (bones may be
+/// declared in any order, committed files are parent-first).
+pub fn spawn_bone(
+    name: &str,
+    parent: &str,
+    head: (f64, f64, f64),
+    tail: (f64, f64, f64),
+) -> Result<Entity, String> {
+    with_scene(|app, scene| {
+        spawn_bone_in(app, scene, name, parent, head, tail)
+    })
+}
+
+pub fn spawn_bone_in(
+    app: &mut HumanApp,
+    scene: &mut ExampleScene,
+    name: &str,
+    parent: &str,
+    head: (f64, f64, f64),
+    tail: (f64, f64, f64),
+) -> Result<Entity, String> {
+    check_token("bone name", name)?;
+    if parent != "-" {
+        check_token("bone parent", parent)?;
+    }
+    {
+        let bones: TypedQuery<RigBone> =
+            TypedQuery::new(QuerySpec::since(app.world(), Tick::ZERO));
+        let existing = bones
+            .entities(app.world(), &scene.columns)
+            .map_err(|e| format!("hb_example_host: bone query: {:?}", e))?;
+        let mut i = 0;
+        while i < existing.len() {
+            let bone: Option<&RigBone> = scene.columns.get_typed(existing[i]);
+            if let Some(bone) = bone {
+                if bone.name.as_str() == name {
+                    return Err(format!(
+                        "hb_example_host: duplicate bone name '{}'",
+                        name
+                    ));
+                }
+            }
+            i = i + 1;
+        }
+        scene.spawn_bundle(app, bundle_of(ExampleValue::RigBone(RigBone {
+            name: String::from(name),
+            parent: String::from(parent),
+            head,
+            tail,
+        })))
+    }
+}
+
+/// Spawn one animation clip Entity (clip= + clipdecl= pair).
+pub fn spawn_clip(name: &str, seconds: f64) -> Result<Entity, String> {
+    with_scene(|app, scene| {
+        spawn_clip_selected_in(app, scene, name, seconds, true)
+    })
+}
+
+pub fn spawn_clip_in(
+    app: &mut HumanApp,
+    scene: &mut ExampleScene,
+    name: &str,
+    seconds: f64,
+) -> Result<Entity, String> {
+    spawn_clip_selected_in(app, scene, name, seconds, true)
+}
+
+/// Spawn one declared-but-not-selected clip Entity
+/// (clipdecl= only; clippose may still reference it).
+pub fn spawn_clip_decl(
+    name: &str,
+    seconds: f64,
+) -> Result<Entity, String> {
+    with_scene(|app, scene| {
+        spawn_clip_selected_in(app, scene, name, seconds, false)
+    })
+}
+
+pub(crate) fn spawn_clip_selected_in(
+    app: &mut HumanApp,
+    scene: &mut ExampleScene,
+    name: &str,
+    seconds: f64,
+    selected: bool,
+) -> Result<Entity, String> {
+    check_token("clip name", name)?;
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return Err(format!(
+            "hb_example_host: clip '{}' seconds must be positive finite",
+            name
+        ));
+    }
+    {
+        let clips: TypedQuery<RigClip> =
+            TypedQuery::new(QuerySpec::since(app.world(), Tick::ZERO));
+        let existing = clips
+            .entities(app.world(), &scene.columns)
+            .map_err(|e| format!("hb_example_host: clip query: {:?}", e))?;
+        let mut i = 0;
+        while i < existing.len() {
+            let clip: Option<&RigClip> = scene.columns.get_typed(existing[i]);
+            if let Some(clip) = clip {
+                if clip.name.as_str() == name {
+                    return Err(format!(
+                        "hb_example_host: duplicate clip name '{}'",
+                        name
+                    ));
+                }
+            }
+            i = i + 1;
+        }
+        scene.spawn_bundle(app, bundle_of(ExampleValue::RigClip(RigClip {
+            name: String::from(name),
+            seconds,
+            selected,
+        })))
+    }
+}
+
+/// Spawn one clip pose key Entity. Clip/bone references are
+/// validated at Extract, loudly, never dropped.
+pub fn spawn_clip_pose(
+    clip: &str,
+    bone: &str,
+    from: (f64, f64, f64),
+    to: (f64, f64, f64),
+) -> Result<Entity, String> {
+    with_scene(|app, scene| {
+        spawn_clip_pose_in(app, scene, clip, bone, from, to)
+    })
+}
+
+pub fn spawn_clip_pose_in(
+    app: &mut HumanApp,
+    scene: &mut ExampleScene,
+    clip: &str,
+    bone: &str,
+    from: (f64, f64, f64),
+    to: (f64, f64, f64),
+) -> Result<Entity, String> {
+    check_token("clippose clip", clip)?;
+    check_token("clippose bone", bone)?;
+    {
+        scene.spawn_bundle(app, bundle_of(ExampleValue::RigClipPose(RigClipPose {
+            clip: String::from(clip),
+            bone: String::from(bone),
+            from,
+            to,
+        })))
+    }
+}
+
+/// One-line census for example logs / Doctor-style evidence,
+/// via the hb_app Query parameter (scene.rt stats).
+pub fn stats() -> Result<String, String> {
+    with_scene(|app, scene| scene.stats(app))
+}

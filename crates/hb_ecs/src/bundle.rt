@@ -1,0 +1,523 @@
+// Bundles and typed deferred commands, transcribed from bevy_ecs
+// `bundle/mod.rs` + `system/commands/mod.rs`.
+//
+// A Bevy `Bundle` is a static set of component values inserted /
+// removed / spawned as a unit; a bundle may contain each component
+// at most once (Bevy panics otherwise) and there is intentionally
+// no query matching "has this bundle". Here the set is plain data:
+// `Bundle<V>` over the清单-generated closed value enum `V`
+// (`ComponentValue`), stored through the `ComponentStore` trait the
+//清单 macro implements for its `ComponentColumns`. Nested Bevy
+// bundles flatten via `Bundle::extend`. No reflection, no type
+// erasure: values keep their清单 types end to end.
+//
+// Failure is a value, raised before mutation wherever the kernel
+// can know in advance: duplicate component in the bundle, unknown
+// or reserved component id, and dead target entity are all checked
+// for the whole bundle before the first insert, so those failures
+// insert nothing. (An observer reaction failing mid-insert can
+// still leave earlier components inserted; that partial state is
+// visible in the World, never hidden.)
+//
+// `TypedCommands<V>` is the deferred half: it owns the raw
+// `Commands` queue plus the staging vec the raw queue's payload
+// slots point into, so `spawn_bundle` / `insert_bundle` /
+// `insert_value` stage real typed values and `apply` moves them
+// into the columns itself — callers no longer hand-interpret the
+// `ApplyReport` to sync columns (the desync-prone seam the raw
+// slot channel left open). Apply order, partial-failure tail
+// retention and reserved spawn handles are exactly `Commands`
+// semantics; only the applied prefix is column-synced, and staging
+// slots keep their indices across a failed apply so the retained
+// tail stays valid. Before applying anything, the queue's Insert
+// slots are checked against staging (slot present, component id
+// matches): a mismatch is a loud error with the queue untouched,
+// never a value synced into the wrong component.
+
+use crate::commands::{Command, Commands};
+use crate::component::{Component, FIRST_USER_COMPONENT_ID};
+use crate::entity::Entity;
+use crate::error::{EcsError, EcsResult};
+use crate::world::World;
+
+/// One typed component value that can ride in a bundle. Implemented
+/// by the清单 macro for its closed `ComponentValue` enum.
+pub trait BundleValue: Drop {
+    fn bundle_component_id(&self) -> u32;
+}
+
+/// The typed column store a bundle inserts into. Implemented by the
+///清单 macro for its `ComponentColumns`; the methods are the exact
+/// column operations bundle/commands sync needs, nothing more.
+pub trait ComponentStore {
+    type Value: BundleValue;
+
+    /// Insert World presence and column value together.
+    fn store_insert(
+        &mut self,
+        world: &mut World,
+        entity: Entity,
+        value: Self::Value,
+    ) -> EcsResult<bool>;
+    /// Sync only the column value into presence that already exists
+    /// (Commands apply path; must not re-fire observers/ticks).
+    fn store_set(
+        &mut self,
+        world: &World,
+        entity: Entity,
+        value: Self::Value,
+    ) -> EcsResult<bool>;
+    /// Drop the column value without touching presence (despawn /
+    /// remove sync, where presence is already gone).
+    fn store_take(&mut self, entity: Entity, component: u32) -> Option<Self::Value>;
+    /// Drop every column value for an entity; returns dropped ids.
+    fn store_clear_entity(&mut self, entity: Entity) -> Vec<u32>;
+    fn store_contains(&self, entity: Entity, component: u32) -> bool;
+}
+
+/// A static set of component values, Bevy `Bundle` direction.
+/// Construct with `Bundle::new()`, `push` values (or `extend` with
+/// another bundle to flatten a nested bundle), then `spawn` /
+/// `insert_into` / `remove_from`. The empty bundle is Bevy's `()`
+/// bundle: spawning it yields an empty entity.
+#[derive(Drop)]
+pub struct Bundle<V> {
+    values: Vec<V>,
+}
+
+impl<V: BundleValue> Bundle<V> {
+    pub fn new() -> Bundle<V> {
+        Bundle { values: Vec::new() }
+    }
+
+    pub fn push(&mut self, value: V) {
+        self.values.push(value);
+    }
+
+    /// Flatten another bundle into this one (nested bundle).
+    /// Duplicate components across the two are caught at
+    /// validate/insert time, like duplicates within one bundle.
+    pub fn extend(&mut self, other: Bundle<V>) {
+        let mut rest = other.values;
+        while !rest.is_empty() {
+            let value = rest.remove(0);
+            self.values.push(value);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    pub fn component_ids(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < self.values.len() {
+            if let Some(value) = self.values.get(i) {
+                out.push(value.bundle_component_id());
+            }
+            i = i.saturating_add(1);
+        }
+        out
+    }
+
+    /// Whole-bundle precheck, run before any mutation: every id is
+    /// a registered user component and no component appears twice.
+    pub fn validate(&self, world: &World) -> EcsResult<()> {
+        validate_ids(world, &self.component_ids())
+    }
+
+    /// Insert every value onto an existing entity, replacing values
+    /// already present (Bevy bundle insert overwrites). Returns how
+    /// many components were newly added (not replacements).
+    pub fn insert_into<S: ComponentStore<Value = V>>(
+        self,
+        world: &mut World,
+        columns: &mut S,
+        entity: Entity,
+    ) -> EcsResult<usize> {
+        self.validate(world)?;
+        if !world.is_alive(entity) {
+            return Err(EcsError::EntityNotAlive {
+                index: entity.index(),
+                generation: entity.generation(),
+            });
+        }
+        let mut added = 0usize;
+        let mut rest = self.values;
+        while !rest.is_empty() {
+            let value = rest.remove(0);
+            if !columns.store_insert(world, entity, value)? {
+                added = added.saturating_add(1);
+            }
+        }
+        Ok(added)
+    }
+
+    /// Spawn a new entity carrying exactly this bundle.
+    pub fn spawn<S: ComponentStore<Value = V>>(
+        self,
+        world: &mut World,
+        columns: &mut S,
+    ) -> EcsResult<Entity> {
+        self.validate(world)?;
+        let entity = world.spawn_empty();
+        match self.insert_into(world, columns, entity) {
+            Ok(_) => Ok(entity),
+            Err(error) => {
+                // Never leak a half-built entity from a failed spawn:
+                // despawn it and drop any values already synced.
+                let _ = world.despawn(entity);
+                columns.store_clear_entity(entity);
+                Err(error)
+            }
+        }
+    }
+
+    /// Remove this bundle's components from an entity (Bevy bundle
+    /// removal): presence and values go together, absent components
+    /// are skipped. Returns the component ids actually removed, in
+    /// bundle order. The bundle's own values are dropped unused —
+    /// removal needs only the component set, as in Bevy
+    /// `remove::<Bundle>()` naming the type, not values.
+    pub fn remove_from<S: ComponentStore<Value = V>>(
+        self,
+        world: &mut World,
+        columns: &mut S,
+        entity: Entity,
+    ) -> EcsResult<Vec<u32>> {
+        self.validate(world)?;
+        if !world.is_alive(entity) {
+            return Err(EcsError::EntityNotAlive {
+                index: entity.index(),
+                generation: entity.generation(),
+            });
+        }
+        let ids = self.component_ids();
+        let mut removed = Vec::new();
+        let mut i = 0usize;
+        while i < ids.len() {
+            if let Some(component) = ids.get(i) {
+                if world.remove_component(entity, *component)? {
+                    columns.store_take(entity, *component);
+                    removed.push(*component);
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        Ok(removed)
+    }
+}
+
+/// Spawn a batch of bundles (Bevy `spawn_batch`): every bundle is
+/// validated before the first entity is spawned, so a bad bundle
+/// anywhere in the batch spawns nothing.
+pub fn spawn_batch<V: BundleValue, S: ComponentStore<Value = V>>(
+    world: &mut World,
+    columns: &mut S,
+    bundles: Vec<Bundle<V>>,
+) -> EcsResult<Vec<Entity>> {
+    let mut i = 0usize;
+    while i < bundles.len() {
+        if let Some(bundle) = bundles.get(i) {
+            bundle.validate(world)?;
+        }
+        i = i.saturating_add(1);
+    }
+    let mut out = Vec::new();
+    let mut rest = bundles;
+    while !rest.is_empty() {
+        let bundle = rest.remove(0);
+        out.push(bundle.spawn(world, columns)?);
+    }
+    Ok(out)
+}
+
+fn validate_ids(world: &World, ids: &Vec<u32>) -> EcsResult<()> {
+    let mut i = 0usize;
+    while i < ids.len() {
+        if let Some(component) = ids.get(i) {
+            if *component < FIRST_USER_COMPONENT_ID {
+                return Err(EcsError::ReservedComponentId(*component));
+            }
+            if !world.registry().has_component(*component) {
+                return Err(EcsError::UnknownComponentId(*component));
+            }
+            let mut j = i.saturating_add(1);
+            while j < ids.len() {
+                if ids.get(j) == Some(component) {
+                    return Err(EcsError::DuplicateComponentInBundle(*component));
+                }
+                j = j.saturating_add(1);
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    Ok(())
+}
+
+/// Deferred typed structural change: raw `Commands` + typed staging.
+/// See the module header for the apply/sync contract.
+#[derive(Drop)]
+pub struct TypedCommands<V> {
+    commands: Commands,
+    staging: Vec<Option<V>>,
+}
+
+impl<V: BundleValue> TypedCommands<V> {
+    pub fn new() -> TypedCommands<V> {
+        TypedCommands {
+            commands: Commands::new(),
+            staging: Vec::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.commands.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.commands.is_empty()
+    }
+
+    /// The raw queue, for inspection and for commands with no typed
+    /// payload (resources/messages still ride raw payload slots —
+    /// their staging stays caller-owned, registered in the ledger).
+    pub fn commands(&self) -> &Commands {
+        &self.commands
+    }
+
+    pub fn commands_mut(&mut self) -> &mut Commands {
+        &mut self.commands
+    }
+
+    fn stage(&mut self, value: V) -> u32 {
+        let slot = self.staging.len();
+        if slot > (u32::MAX as usize) {
+            panic!("hb_ecs: typed commands staging slot space exhausted");
+        }
+        self.staging.push(Some(value));
+        slot as u32
+    }
+
+    /// Reserve + enqueue a spawn; the handle is usable by later
+    /// commands in this queue before apply (Bevy reservation).
+    pub fn spawn_empty(&mut self, world: &mut World) -> Entity {
+        self.commands.spawn(world)
+    }
+
+    /// Enqueue spawning an entity carrying `bundle`. The bundle is
+    /// validated now (fail fast at enqueue, not at the sync point);
+    /// on error nothing is enqueued and no handle is reserved.
+    pub fn spawn_bundle(
+        &mut self,
+        world: &mut World,
+        bundle: Bundle<V>,
+    ) -> EcsResult<Entity> {
+        bundle.validate(world)?;
+        let entity = self.commands.spawn(world);
+        self.enqueue_bundle(entity, bundle);
+        Ok(entity)
+    }
+
+    /// Enqueue inserting `bundle` onto an existing (or reserved in
+    /// this queue) entity. Validated at enqueue like `spawn_bundle`.
+    pub fn insert_bundle(
+        &mut self,
+        world: &World,
+        entity: Entity,
+        bundle: Bundle<V>,
+    ) -> EcsResult<()> {
+        bundle.validate(world)?;
+        self.enqueue_bundle(entity, bundle);
+        Ok(())
+    }
+
+    fn enqueue_bundle(&mut self, entity: Entity, bundle: Bundle<V>) {
+        let mut rest = bundle.values;
+        while !rest.is_empty() {
+            let value = rest.remove(0);
+            let component = value.bundle_component_id();
+            let slot = self.stage(value);
+            self.commands.insert(entity, component, slot);
+        }
+    }
+
+    /// Enqueue inserting one typed value.
+    pub fn insert_value(&mut self, entity: Entity, value: V) {
+        let component = value.bundle_component_id();
+        let slot = self.stage(value);
+        self.commands.insert(entity, component, slot);
+    }
+
+    pub fn remove(&mut self, entity: Entity, component: u32) {
+        self.commands.remove(entity, component);
+    }
+
+    pub fn remove_typed<T: Component>(&mut self, entity: Entity) {
+        self.commands.remove(entity, T::component_id());
+    }
+
+    pub fn despawn(&mut self, entity: Entity) {
+        self.commands.despawn(entity);
+    }
+
+    pub fn despawn_recursive(&mut self, entity: Entity) {
+        self.commands.despawn_recursive(entity);
+    }
+
+    pub fn set_parent(&mut self, child: Entity, parent: Option<Entity>) {
+        self.commands.set_parent(child, parent);
+    }
+
+    pub fn mark_dirty(&mut self, entity: Entity, reason: u32, propagate: bool) {
+        self.commands.mark_dirty(entity, reason, propagate);
+    }
+
+    /// Drop the queue without applying: reserved spawn handles are
+    /// released back to the World (raw `Commands::clear` semantics)
+    /// and staged values are dropped.
+    pub fn clear(&mut self, world: &mut World) -> EcsResult<usize> {
+        let released = self.commands.clear(world);
+        self.staging.clear();
+        released
+    }
+
+    /// Apply at a sync point and sync the columns for the applied
+    /// prefix: Insert moves its staged value into the column,
+    /// Remove/Despawn drop the column values presence lost.
+    /// A staging/queue mismatch (only possible via raw
+    /// `commands_mut` inserts) fails before anything is applied,
+    /// with the queue and staging untouched. On a mid-queue apply
+    /// failure the report carries the error, the unapplied tail and
+    /// its staging stay queued, and the applied prefix is synced.
+    pub fn apply<S: ComponentStore<Value = V>>(
+        &mut self,
+        world: &mut World,
+        columns: &mut S,
+    ) -> crate::commands::ApplyReport {
+        if let Err(error) = self.validate_staging() {
+            return crate::commands::ApplyReport {
+                applied: Vec::new(),
+                error: Some(error),
+            };
+        }
+        let report = self.commands.apply(world);
+        let mut sync_error: Option<EcsError> = None;
+        let mut i = 0usize;
+        while i < report.applied.len() {
+            if let Some(applied) = report.applied.get(i) {
+                if let Err(error) = self.sync_applied(world, columns, applied) {
+                    if sync_error.is_none() {
+                        sync_error = Some(error);
+                    }
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        if self.commands.is_empty() {
+            self.staging.clear();
+        }
+        match sync_error {
+            Some(error) if report.error.is_none() => crate::commands::ApplyReport {
+                applied: report.applied,
+                error: Some(error),
+            },
+            _ => report,
+        }
+    }
+
+    fn validate_staging(&self) -> EcsResult<()> {
+        let queue = self.commands.queue_snapshot();
+        let mut i = 0usize;
+        while i < queue.len() {
+            if let Some(Command::Insert {
+                component,
+                payload_slot,
+                ..
+            }) = queue.get(i)
+            {
+                let staged = match self.staging.get(*payload_slot as usize) {
+                    Some(Some(value)) => Some(value.bundle_component_id()),
+                    _ => None,
+                };
+                match staged {
+                    Some(id) if id == *component => {}
+                    _ => {
+                        return Err(EcsError::ColumnValueMissing {
+                            entity_index: 0,
+                            component: *component,
+                        });
+                    }
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    fn sync_applied<S: ComponentStore<Value = V>>(
+        &mut self,
+        world: &World,
+        columns: &mut S,
+        applied: &crate::commands::AppliedCommand,
+    ) -> EcsResult<()> {
+        match applied.command {
+            Command::Insert {
+                entity,
+                component,
+                payload_slot,
+            } => {
+                let value = match self.staging.get_mut(payload_slot as usize) {
+                    Some(place) => std::mem::replace(place, None),
+                    None => None,
+                };
+                match value {
+                    Some(value) => {
+                        columns.store_set(world, entity, value)?;
+                        Ok(())
+                    }
+                    None => Err(EcsError::ColumnValueMissing {
+                        entity_index: entity.index(),
+                        component,
+                    }),
+                }
+            }
+            Command::Remove { entity, .. } => {
+                let mut i = 0usize;
+                while i < applied.removed_components.len() {
+                    if let Some(component) = applied.removed_components.get(i) {
+                        columns.store_take(entity, *component);
+                    }
+                    i = i.saturating_add(1);
+                }
+                Ok(())
+            }
+            Command::Despawn { entity } => {
+                let mut i = 0usize;
+                while i < applied.removed_components.len() {
+                    if let Some(component) = applied.removed_components.get(i) {
+                        columns.store_take(entity, *component);
+                    }
+                    i = i.saturating_add(1);
+                }
+                Ok(())
+            }
+            Command::DespawnRecursive { .. } => {
+                let mut i = 0usize;
+                while i < applied.despawned_entities.len() {
+                    if let Some(entity) = applied.despawned_entities.get(i) {
+                        columns.store_clear_entity(*entity);
+                    }
+                    i = i.saturating_add(1);
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}

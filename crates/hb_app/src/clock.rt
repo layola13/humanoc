@@ -1,0 +1,654 @@
+// Line 2: Clock / FixedUpdate timing, transcribed from bevy_time semantics.
+//
+// Source mapping (bevy_time/src/): time.rs Time<T> (delta/elapsed/wrap),
+// virt.rs Time<Virtual> (pause, relative speed, max delta), real.rs
+// Time<Real> (wall clock), fixed.rs Time<Fixed> (timestep, overstep
+// accumulate/discard, overstep fraction), timer.rs Timer, stopwatch.rs
+// Stopwatch, common_conditions.rs (on_timer style gates).
+//
+// Adaptations for HumanBuild (PLAN iron rule 7, determinism first):
+// - All durations are integer microseconds (u64). No float accumulation
+//   drift; the same input sequence replays byte-identically.
+// - The host never reads a wall clock itself. The CLI layer (the only IO
+//   layer) feeds real deltas in; confined modules stay pure. This is the
+//   bevy_time TimeUpdateStrategy::ManualDuration idea made the only mode.
+// - Invalid values (zero timestep, negative speed, delta beyond the
+//   declared maximum handled by clamping only where Bevy clamps) fail
+//   loudly instead of being silently repaired.
+//
+// Clock ownership ruling (task C, pinned): this file is the SOLE
+// authoritative clock of the whole workspace. It alone accumulates
+// frame delta into fixed steps (FixedClock overstep), alone counts
+// steps/discards, and alone converts time units (microseconds ->
+// seconds, in FixedStepBatch / Clock::*_secs_f64). Dynamics crates
+// (hb_anim fixed.rt) hold NO accumulator and NO second time base:
+// they consume the FixedStepBatch handed out here (step count, step
+// time, dt, alpha as plain values) and only integrate. Any other
+// accumulator anywhere is a ruling violation, not a local choice.
+
+use crate::error::AppError;
+
+/// Microseconds in one second; the single time unit of hb_app.
+pub const MICROS_PER_SECOND: u64 = 1_000_000;
+
+/// Bevy Time<Fixed> default timestep is 64 Hz (15625 us). Kept as the
+/// default so FixedUpdate dynamics (eye motion, blink, breath) start from
+/// the same cadence Bevy users expect; plugins may reconfigure it before
+/// the first run, never mid-run (enforced by HumanApp).
+pub const DEFAULT_FIXED_TIMESTEP_MICROS: u64 = 15_625;
+
+/// Bevy Time<Virtual> default max delta is 250 ms: a long hitch is clamped
+/// so one frame cannot fast-forward dynamics unboundedly.
+pub const DEFAULT_MAX_DELTA_MICROS: u64 = 250_000;
+
+/// Upper bound on fixed steps consumed in one update. Bevy's
+/// run_fixed_main_schedule loops while overstep >= timestep with no cap;
+/// HumanBuild caps it and reports the discarded remainder, because an
+/// unbounded catch-up loop in a headless build is a hang, not a feature.
+/// Discarding is visible: `discarded_micros` accumulates for Doctor.
+pub const MAX_FIXED_STEPS_PER_UPDATE: u32 = 8;
+
+/// Generic clock state, the Time<T> core: last delta, total elapsed,
+/// and a wrap period for elapsed_wrapped (Bevy wraps at one hour by
+/// default to keep f32 seconds precise; with u64 micros wrapping is only
+/// a display convenience, default one hour to match).
+#[derive(Clone, Copy)]
+pub struct Clock {
+    delta_micros: u64,
+    elapsed_micros: u64,
+    wrap_period_micros: u64,
+}
+
+impl Clock {
+    pub fn new() -> Clock {
+        Clock {
+            delta_micros: 0,
+            elapsed_micros: 0,
+            wrap_period_micros: 3_600 * MICROS_PER_SECOND,
+        }
+    }
+
+    /// Advance by `delta` (bevy_time Time::advance_by). Saturating add:
+    /// elapsed never wraps silently at u64 scale in practice, and
+    /// saturation is preferable to a panic in a long editor session.
+    pub fn advance_by(&mut self, delta_micros: u64) {
+        self.delta_micros = delta_micros;
+        self.elapsed_micros = self.elapsed_micros.saturating_add(delta_micros);
+    }
+
+    /// Advance to an absolute elapsed reading (Time::advance_to).
+    /// Moving backwards is a loud error: replay determinism depends on
+    /// monotonic time, and a backwards jump means a broken time source.
+    pub fn advance_to(&mut self, elapsed_micros: u64) -> Result<(), AppError> {
+        if elapsed_micros < self.elapsed_micros {
+            return Err(AppError::InvalidClock {
+                detail: String::from("advance_to moved time backwards"),
+            });
+        }
+        self.delta_micros = elapsed_micros - self.elapsed_micros;
+        self.elapsed_micros = elapsed_micros;
+        Ok(())
+    }
+
+    pub fn delta_micros(&self) -> u64 {
+        self.delta_micros
+    }
+
+    pub fn elapsed_micros(&self) -> u64 {
+        self.elapsed_micros
+    }
+
+    pub fn delta_secs_f64(&self) -> f64 {
+        (self.delta_micros as f64) / (MICROS_PER_SECOND as f64)
+    }
+
+    pub fn elapsed_secs_f64(&self) -> f64 {
+        (self.elapsed_micros as f64) / (MICROS_PER_SECOND as f64)
+    }
+
+    pub fn set_wrap_period_micros(&mut self, period: u64) -> Result<(), AppError> {
+        if period == 0 {
+            return Err(AppError::InvalidClock {
+                detail: String::from("wrap period must be positive"),
+            });
+        }
+        self.wrap_period_micros = period;
+        Ok(())
+    }
+
+    pub fn elapsed_wrapped_micros(&self) -> u64 {
+        self.elapsed_micros % self.wrap_period_micros
+    }
+}
+
+/// Virtual clock (bevy_time virt.rs): pause, relative speed, max-delta
+/// clamp. Effective speed is zero while paused; `was_paused` records the
+/// previous frame so systems can distinguish "just paused" from "paused".
+#[derive(Clone, Copy)]
+pub struct VirtualClock {
+    pub clock: Clock,
+    max_delta_micros: u64,
+    /// Speed ratio in thousandths (1000 = real time) to stay integral.
+    relative_speed_milli: u32,
+    paused: bool,
+    was_paused: bool,
+}
+
+impl VirtualClock {
+    pub fn new() -> VirtualClock {
+        VirtualClock {
+            clock: Clock::new(),
+            max_delta_micros: DEFAULT_MAX_DELTA_MICROS,
+            relative_speed_milli: 1000,
+            paused: false,
+            was_paused: false,
+        }
+    }
+
+    pub fn set_max_delta_micros(&mut self, max_delta: u64) -> Result<(), AppError> {
+        if max_delta == 0 {
+            return Err(AppError::InvalidClock {
+                detail: String::from("max delta must be positive"),
+            });
+        }
+        self.max_delta_micros = max_delta;
+        Ok(())
+    }
+
+    pub fn max_delta_micros(&self) -> u64 {
+        self.max_delta_micros
+    }
+
+    /// Speed ratio in thousandths. Zero is allowed only via pause();
+    /// a zero ratio here would be a silent freeze, so it fails loudly.
+    /// Upper bound 100x guards against unit mistakes (seconds vs micros).
+    pub fn set_relative_speed_milli(&mut self, milli: u32) -> Result<(), AppError> {
+        if milli == 0 || milli > 100_000 {
+            return Err(AppError::InvalidClock {
+                detail: String::from("relative speed milli must be in 1..=100000"),
+            });
+        }
+        self.relative_speed_milli = milli;
+        Ok(())
+    }
+
+    pub fn relative_speed_milli(&self) -> u32 {
+        self.relative_speed_milli
+    }
+
+    pub fn effective_speed_milli(&self) -> u32 {
+        if self.paused {
+            0
+        } else {
+            self.relative_speed_milli
+        }
+    }
+
+    pub fn pause(&mut self) {
+        self.paused = true;
+    }
+
+    pub fn unpause(&mut self) {
+        self.paused = false;
+    }
+
+    pub fn toggle(&mut self) {
+        self.paused = !self.paused;
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    pub fn was_paused(&self) -> bool {
+        self.was_paused
+    }
+
+    /// Feed one real delta; returns the virtual delta actually applied.
+    /// Order matches bevy_time advance_with_raw_delta (P2 scan fix;
+    /// P1 clamped first, which let speed > 1 exceed max_delta):
+    /// scale by relative speed FIRST, then clamp the scaled delta to
+    /// max delta; zero while paused.
+    pub fn advance(&mut self, real_delta_micros: u64) -> u64 {
+        self.was_paused = self.paused;
+        if self.paused {
+            self.clock.advance_by(0);
+            return 0;
+        }
+        let scaled = (real_delta_micros as u128)
+            * (self.relative_speed_milli as u128)
+            / 1000;
+        let delta = if scaled > (self.max_delta_micros as u128) {
+            self.max_delta_micros
+        } else {
+            scaled as u64
+        };
+        self.clock.advance_by(delta);
+        delta
+    }
+}
+
+/// One update's worth of fixed steps, handed from the authoritative
+/// clock to dynamics consumers (hb_anim and the plugin systems that
+/// drive it). Plain data, no behaviour beyond reading step times:
+/// the consumer runs `steps` integrations, the k-th (0-based) at
+/// absolute step index `first_step_index + k`, i.e. step time
+/// `(first_step_index + k) * timestep_micros` — the first step ever
+/// is t=0, matching the retired hb_anim accumulator's begin_step().
+/// All microsecond->second conversion lives here and nowhere else.
+#[derive(Clone, Copy)]
+pub struct FixedStepBatch {
+    /// FixedUpdate runs to execute for this update (0..=cap).
+    pub steps: u32,
+    pub timestep_micros: u64,
+    /// Absolute index of this batch's first step (total steps consumed
+    /// before this batch). Batches tile the step line with no gaps:
+    /// next.first_step_index == this.first_step_index + this.steps,
+    /// even when excess overstep was discarded by the cap (discarded
+    /// time never becomes steps, so step time can lag virtual time;
+    /// the lag is accounted in FixedClock::discarded_micros).
+    pub first_step_index: u64,
+    /// Sub-timestep remainder after consumption, for alpha.
+    pub overstep_micros: u64,
+}
+
+impl FixedStepBatch {
+    /// The batch before the first update: no steps, default cadence.
+    pub fn empty(timestep_micros: u64) -> FixedStepBatch {
+        FixedStepBatch {
+            steps: 0,
+            timestep_micros,
+            first_step_index: 0,
+            overstep_micros: 0,
+        }
+    }
+
+    pub fn step_index(&self, ordinal: u32) -> u64 {
+        self.first_step_index.saturating_add(ordinal as u64)
+    }
+
+    /// Exact integer step time; the value dynamics replay against.
+    pub fn step_time_micros(&self, ordinal: u32) -> u64 {
+        self.step_index(ordinal).saturating_mul(self.timestep_micros)
+    }
+
+    /// Step time in seconds, converted once from the exact integer
+    /// (never accumulated in float).
+    pub fn step_time_seconds(&self, ordinal: u32) -> f64 {
+        (self.step_time_micros(ordinal) as f64) / (MICROS_PER_SECOND as f64)
+    }
+
+    pub fn dt_seconds(&self) -> f64 {
+        (self.timestep_micros as f64) / (MICROS_PER_SECOND as f64)
+    }
+
+    /// Interpolation alpha in [0,1): remainder / timestep
+    /// (bevy_time overstep_fraction). Render-side blending only;
+    /// dynamics never consume alpha.
+    pub fn alpha(&self) -> f64 {
+        if self.timestep_micros == 0 {
+            return 0.0;
+        }
+        (self.overstep_micros as f64) / (self.timestep_micros as f64)
+    }
+}
+
+/// Fixed clock (bevy_time fixed.rs): a fixed timestep plus overstep
+/// accumulation. Each update, virtual delta is accumulated and whole
+/// timesteps are consumed by FixedUpdate runs; the remainder carries.
+/// This is the only fixed-step accumulator in the workspace (see the
+/// ownership ruling in the file header).
+#[derive(Clone, Copy)]
+pub struct FixedClock {
+    pub clock: Clock,
+    timestep_micros: u64,
+    overstep_micros: u64,
+    /// Total overstep thrown away by the per-update step cap. Visible in
+    /// Doctor; never silently dropped (iron rule 6, observation class).
+    discarded_micros: u64,
+    total_steps: u64,
+}
+
+impl FixedClock {
+    pub fn from_timestep_micros(timestep: u64) -> Result<FixedClock, AppError> {
+        if timestep == 0 {
+            return Err(AppError::InvalidClock {
+                detail: String::from("fixed timestep must be positive"),
+            });
+        }
+        Ok(FixedClock {
+            clock: Clock::new(),
+            timestep_micros: timestep,
+            overstep_micros: 0,
+            discarded_micros: 0,
+            total_steps: 0,
+        })
+    }
+
+    pub fn from_hz(hz: u64) -> Result<FixedClock, AppError> {
+        if hz == 0 || hz > MICROS_PER_SECOND {
+            return Err(AppError::InvalidClock {
+                detail: String::from("fixed hz must be in 1..=1000000"),
+            });
+        }
+        FixedClock::from_timestep_micros(MICROS_PER_SECOND / hz)
+    }
+
+    pub fn timestep_micros(&self) -> u64 {
+        self.timestep_micros
+    }
+
+    pub fn set_timestep_micros(&mut self, timestep: u64) -> Result<(), AppError> {
+        if timestep == 0 {
+            return Err(AppError::InvalidClock {
+                detail: String::from("fixed timestep must be positive"),
+            });
+        }
+        self.timestep_micros = timestep;
+        Ok(())
+    }
+
+    pub fn overstep_micros(&self) -> u64 {
+        self.overstep_micros
+    }
+
+    pub fn discarded_micros(&self) -> u64 {
+        self.discarded_micros
+    }
+
+    pub fn total_steps(&self) -> u64 {
+        self.total_steps
+    }
+
+    /// Fraction of a timestep accumulated, for interpolation
+    /// (bevy_time overstep_fraction). Display only; dynamics never read
+    /// it. Delegates to FixedStepBatch::alpha so the fraction formula
+    /// exists exactly once.
+    pub fn overstep_fraction(&self) -> f64 {
+        FixedStepBatch {
+            steps: 0,
+            timestep_micros: self.timestep_micros,
+            first_step_index: self.total_steps,
+            overstep_micros: self.overstep_micros,
+        }
+        .alpha()
+    }
+
+    pub fn accumulate_overstep(&mut self, delta_micros: u64) {
+        self.overstep_micros = self.overstep_micros.saturating_add(delta_micros);
+    }
+
+    pub fn discard_overstep(&mut self, discard_micros: u64) {
+        if discard_micros >= self.overstep_micros {
+            self.discarded_micros = self
+                .discarded_micros
+                .saturating_add(self.overstep_micros);
+            self.overstep_micros = 0;
+        } else {
+            self.discarded_micros = self.discarded_micros.saturating_add(discard_micros);
+            self.overstep_micros = self.overstep_micros - discard_micros;
+        }
+    }
+
+    /// Consume whole timesteps for this update, capped at
+    /// MAX_FIXED_STEPS_PER_UPDATE, and hand the result to dynamics as
+    /// a FixedStepBatch. Each consumed step advances the fixed clock
+    /// by exactly one timestep (its delta is the timestep). Excess
+    /// beyond the cap is discarded and accounted, not carried forever
+    /// (spiral-of-death guard); the sub-timestep remainder carries.
+    pub fn consume_batch(&mut self) -> FixedStepBatch {
+        let first_step_index = self.total_steps;
+        let mut steps: u32 = 0;
+        while self.overstep_micros >= self.timestep_micros
+            && steps < MAX_FIXED_STEPS_PER_UPDATE
+        {
+            self.overstep_micros = self.overstep_micros - self.timestep_micros;
+            self.clock.advance_by(self.timestep_micros);
+            self.total_steps = self.total_steps.saturating_add(1);
+            steps = steps + 1;
+        }
+        if self.overstep_micros >= self.timestep_micros {
+            let excess = self.overstep_micros - (self.overstep_micros % self.timestep_micros);
+            self.discard_overstep(excess);
+        }
+        FixedStepBatch {
+            steps,
+            timestep_micros: self.timestep_micros,
+            first_step_index,
+            overstep_micros: self.overstep_micros,
+        }
+    }
+
+    /// Step count only, for callers that do not drive dynamics.
+    /// Same consumption as consume_batch; not a second path.
+    pub fn consume_steps(&mut self) -> u32 {
+        self.consume_batch().steps
+    }
+}
+
+/// The three clocks HumanApp owns, mirroring bevy_time's resources
+/// Time<Real> / Time<Virtual> / Time<Fixed> plus the generic Time.
+/// Real is fed by the CLI layer only; nothing here reads a wall clock.
+#[derive(Clone, Copy)]
+pub struct Clocks {
+    pub real: Clock,
+    pub virtual_clock: VirtualClock,
+    pub fixed: FixedClock,
+}
+
+impl Clocks {
+    pub fn new() -> Clocks {
+        // Default timestep is a nonzero constant; construction cannot fail.
+        let fixed = match FixedClock::from_timestep_micros(DEFAULT_FIXED_TIMESTEP_MICROS) {
+            Ok(f) => f,
+            Err(_) => FixedClock {
+                clock: Clock::new(),
+                timestep_micros: DEFAULT_FIXED_TIMESTEP_MICROS,
+                overstep_micros: 0,
+                discarded_micros: 0,
+                total_steps: 0,
+            },
+        };
+        Clocks {
+            real: Clock::new(),
+            virtual_clock: VirtualClock::new(),
+            fixed,
+        }
+    }
+
+    /// One host update tick: real delta in, fixed-step batch out.
+    /// The batch is the only time information dynamics ever receive:
+    /// how many FixedUpdate runs, at what step times, with what dt.
+    pub fn tick(&mut self, real_delta_micros: u64) -> FixedStepBatch {
+        self.real.advance_by(real_delta_micros);
+        let virtual_delta = self.virtual_clock.advance(real_delta_micros);
+        self.fixed.accumulate_overstep(virtual_delta);
+        self.fixed.consume_batch()
+    }
+}
+
+/// Timer (bevy_time timer.rs): one-shot or repeating, ticked manually.
+/// `just_finished` is true only on the tick that crosses the duration;
+/// repeating timers carry the remainder (Bevy semantics) so cadence
+/// does not drift.
+#[derive(Clone, Copy, PartialEq)]
+pub enum TimerMode {
+    Once,
+    Repeating,
+}
+
+#[derive(Clone, Copy)]
+pub struct Timer {
+    duration_micros: u64,
+    elapsed_micros: u64,
+    mode: TimerMode,
+    finished: bool,
+    just_finished: bool,
+    paused: bool,
+    times_finished_this_tick: u32,
+}
+
+impl Timer {
+    pub fn new(duration_micros: u64, mode: TimerMode) -> Result<Timer, AppError> {
+        if duration_micros == 0 {
+            return Err(AppError::InvalidClock {
+                detail: String::from("timer duration must be positive"),
+            });
+        }
+        Ok(Timer {
+            duration_micros,
+            elapsed_micros: 0,
+            mode,
+            finished: false,
+            just_finished: false,
+            paused: false,
+            times_finished_this_tick: 0,
+        })
+    }
+
+    pub fn tick(&mut self, delta_micros: u64) {
+        self.just_finished = false;
+        self.times_finished_this_tick = 0;
+        // Bevy: a repeating timer is finished only on the tick it
+        // elapses (including clearing while paused); P1 left finished
+        // set forever after the first elapse (P2 scan fix).
+        if self.mode == TimerMode::Repeating {
+            self.finished = false;
+        }
+        if self.paused {
+            return;
+        }
+        if self.mode == TimerMode::Once && self.finished {
+            return;
+        }
+        self.elapsed_micros = self.elapsed_micros.saturating_add(delta_micros);
+        if self.elapsed_micros >= self.duration_micros {
+            self.just_finished = true;
+            self.finished = true;
+            match self.mode {
+                TimerMode::Once => {
+                    self.times_finished_this_tick = 1;
+                    self.elapsed_micros = self.duration_micros;
+                }
+                TimerMode::Repeating => {
+                    let count = self.elapsed_micros / self.duration_micros;
+                    self.times_finished_this_tick = count as u32;
+                    self.elapsed_micros = self.elapsed_micros % self.duration_micros;
+                }
+            }
+        }
+    }
+
+    pub fn finished(&self) -> bool {
+        self.finished
+    }
+
+    pub fn just_finished(&self) -> bool {
+        self.just_finished
+    }
+
+    pub fn times_finished_this_tick(&self) -> u32 {
+        self.times_finished_this_tick
+    }
+
+    pub fn elapsed_micros(&self) -> u64 {
+        self.elapsed_micros
+    }
+
+    pub fn remaining_micros(&self) -> u64 {
+        if self.elapsed_micros >= self.duration_micros {
+            0
+        } else {
+            self.duration_micros - self.elapsed_micros
+        }
+    }
+
+    pub fn fraction(&self) -> f64 {
+        (self.elapsed_micros as f64) / (self.duration_micros as f64)
+    }
+
+    pub fn pause(&mut self) {
+        self.paused = true;
+    }
+
+    pub fn unpause(&mut self) {
+        self.paused = false;
+    }
+
+    pub fn reset(&mut self) {
+        self.elapsed_micros = 0;
+        self.finished = false;
+        self.just_finished = false;
+        self.times_finished_this_tick = 0;
+    }
+}
+
+/// Stopwatch (bevy_time stopwatch.rs): counts up, pausable, resettable.
+#[derive(Clone, Copy)]
+pub struct Stopwatch {
+    elapsed_micros: u64,
+    paused: bool,
+}
+
+impl Stopwatch {
+    pub fn new() -> Stopwatch {
+        Stopwatch { elapsed_micros: 0, paused: false }
+    }
+
+    pub fn tick(&mut self, delta_micros: u64) {
+        if !self.paused {
+            self.elapsed_micros = self.elapsed_micros.saturating_add(delta_micros);
+        }
+    }
+
+    pub fn elapsed_micros(&self) -> u64 {
+        self.elapsed_micros
+    }
+
+    pub fn pause(&mut self) {
+        self.paused = true;
+    }
+
+    pub fn unpause(&mut self) {
+        self.paused = false;
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    pub fn reset(&mut self) {
+        self.elapsed_micros = 0;
+    }
+}
+
+/// Run-condition gate in the spirit of bevy_time common_conditions
+/// (on_timer): returns true at most once per interval of accumulated
+/// delta. Used as a system run_if predicate by the executor; the gate
+/// itself is plain data, no closure capture, no reflection.
+#[derive(Clone, Copy)]
+pub struct IntervalGate {
+    interval_micros: u64,
+    accumulated_micros: u64,
+}
+
+impl IntervalGate {
+    pub fn new(interval_micros: u64) -> Result<IntervalGate, AppError> {
+        if interval_micros == 0 {
+            return Err(AppError::InvalidClock {
+                detail: String::from("interval gate must be positive"),
+            });
+        }
+        Ok(IntervalGate { interval_micros, accumulated_micros: 0 })
+    }
+
+    pub fn tick(&mut self, delta_micros: u64) -> bool {
+        self.accumulated_micros = self.accumulated_micros.saturating_add(delta_micros);
+        if self.accumulated_micros >= self.interval_micros {
+            self.accumulated_micros = self.accumulated_micros % self.interval_micros;
+            true
+        } else {
+            false
+        }
+    }
+}

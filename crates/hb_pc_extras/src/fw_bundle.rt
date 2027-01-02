@@ -1,0 +1,415 @@
+// hb_pc_extras fw_bundle — PlayCanvas framework/bundle
+// (bundle.js 128 + bundle-registry.js 367 lines) semantic
+// copy of the CPU registry logic: Bundle file index with
+// add-once + loaded latch + event log, BundleRegistry
+// asset/bundle/url indexing, font multi-map url expansion,
+// file-request queue resolution (loaded / loading / error /
+// removed paths), list/hasUrl/urlIsLoadedOrLoading/loadUrl
+// decision. Asset ids are u32, file data is byte vectors,
+// callbacks become queued request ids resolved into an
+// outcome log. Residual: EventHandler wiring to a live
+// AssetRegistry and BundleHandler fetch/parse (handlers
+// module) not copied; no network. bob traced sole
+// acceptance.
+
+use crate::errors::{pc_err, PcExtrasResult};
+
+pub const BUNDLE_EVENT_ADD: &str = "add";
+pub const BUNDLE_EVENT_LOAD: &str = "load";
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct Bundle {
+    pub files: Vec<(String, Vec<u8>)>,
+    pub loaded: bool,
+    pub events: Vec<&'static str>,
+}
+
+impl Bundle {
+    pub fn new() -> Bundle {
+        Bundle { files: Vec::new(), loaded: false, events: Vec::new() }
+    }
+
+    /// addFile: duplicate url is a no-op (no event).
+    pub fn add_file(&mut self, url: &str, data: Vec<u8>) -> bool {
+        if self.has(url) {
+            return false;
+        }
+        self.files.push((url.to_string(), data));
+        self.events.push(BUNDLE_EVENT_ADD);
+        true
+    }
+
+    pub fn has(&self, url: &str) -> bool {
+        self.files.iter().any(|(u, _)| u == url)
+    }
+
+    pub fn get(&self, url: &str) -> Option<&Vec<u8>> {
+        self.files.iter().find(|(u, _)| u == url).map(|(_, d)| d)
+    }
+
+    pub fn destroy(&mut self) {
+        self.files.clear();
+    }
+
+    /// loaded setter: only false->true latches, fires once;
+    /// setting false or re-setting true is a no-op.
+    pub fn set_loaded(&mut self, value: bool) -> bool {
+        if !value || self.loaded {
+            return false;
+        }
+        self.loaded = true;
+        self.events.push(BUNDLE_EVENT_LOAD);
+        true
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct BundleAsset {
+    pub id: u32,
+    pub asset_ids: Vec<u32>,
+    pub loaded: bool,
+    pub loading: bool,
+    pub resource: Option<Bundle>,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct PlainAsset {
+    pub id: u32,
+    pub kind: &'static str,
+    pub file_url: Option<String>,
+    pub font_map_count: usize,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub enum LoadOutcome {
+    Data(Vec<u8>),
+    Error(String),
+    Queued,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct BundleRegistry {
+    pub bundles: Vec<BundleAsset>,
+    pub assets: Vec<PlainAsset>,
+    /// asset id -> bundle ids (insertion order, set semantics)
+    pub asset_to_bundles: Vec<(u32, Vec<u32>)>,
+    /// url -> bundle ids (shared set upstream)
+    pub urls_to_bundles: Vec<(String, Vec<u32>)>,
+    /// url -> queued request ids
+    pub file_requests: Vec<(String, Vec<u32>)>,
+    pub outcomes: Vec<(u32, LoadOutcome)>,
+}
+
+impl BundleRegistry {
+    pub fn new() -> BundleRegistry {
+        BundleRegistry {
+            bundles: Vec::new(),
+            assets: Vec::new(),
+            asset_to_bundles: Vec::new(),
+            urls_to_bundles: Vec::new(),
+            file_requests: Vec::new(),
+            outcomes: Vec::new(),
+        }
+    }
+
+    fn bundles_for_asset(&self, asset_id: u32) -> Option<&Vec<u32>> {
+        self.asset_to_bundles
+            .iter()
+            .find(|(id, _)| *id == asset_id)
+            .map(|(_, b)| b)
+    }
+
+    /// _getAssetFileUrls: strip query; font expands maps
+    /// url.png, url1.png, ... (replace '.png' first hit).
+    pub fn asset_file_urls(asset: &PlainAsset) -> Option<Vec<String>> {
+        let raw = asset.file_url.as_ref()?;
+        let url = raw.split('?').next().unwrap_or("").to_string();
+        let mut urls = vec![url.clone()];
+        if asset.kind == "font" {
+            for i in 1..asset.font_map_count {
+                urls.push(url.replacen(".png", &format!("{}.png", i), 1));
+            }
+        }
+        Some(urls)
+    }
+
+    fn index_asset_file_urls(&mut self, asset_id: u32) {
+        let asset = match self.assets.iter().find(|a| a.id == asset_id) {
+            Some(a) => a.clone(),
+            None => return,
+        };
+        let urls = match Self::asset_file_urls(&asset) {
+            Some(u) => u,
+            None => return,
+        };
+        let bundle_ids = match self.bundles_for_asset(asset_id) {
+            Some(b) => b.clone(),
+            None => return,
+        };
+        for url in urls {
+            match self.urls_to_bundles.iter_mut().find(|(u, _)| *u == url) {
+                Some((_, b)) => *b = bundle_ids.clone(),
+                None => self.urls_to_bundles.push((url, bundle_ids.clone())),
+            }
+        }
+    }
+
+    fn index_asset_in_bundle(&mut self, asset_id: u32, bundle_id: u32) {
+        match self.asset_to_bundles.iter_mut().find(|(id, _)| *id == asset_id) {
+            Some((_, set)) => {
+                if !set.contains(&bundle_id) {
+                    set.push(bundle_id);
+                }
+            }
+            None => self.asset_to_bundles.push((asset_id, vec![bundle_id])),
+        }
+        if self.assets.iter().any(|a| a.id == asset_id) {
+            self.index_asset_file_urls(asset_id);
+        }
+    }
+
+    /// _onAssetAdd for a bundle asset.
+    pub fn add_bundle_asset(&mut self, bundle: BundleAsset) {
+        let asset_ids = bundle.asset_ids.clone();
+        let bundle_id = bundle.id;
+        self.bundles.push(bundle);
+        for asset_id in asset_ids {
+            self.index_asset_in_bundle(asset_id, bundle_id);
+        }
+    }
+
+    /// _onAssetAdd for a non-bundle asset: index urls only
+    /// if some bundle already references it.
+    pub fn add_plain_asset(&mut self, asset: PlainAsset) {
+        let id = asset.id;
+        self.assets.push(asset);
+        if self.bundles_for_asset(id).is_some() {
+            self.index_asset_file_urls(id);
+        }
+    }
+
+    pub fn list(&self) -> Vec<u32> {
+        self.bundles.iter().map(|b| b.id).collect()
+    }
+
+    pub fn list_bundles_for_asset(&self, asset_id: u32) -> Option<Vec<u32>> {
+        self.bundles_for_asset(asset_id).cloned()
+    }
+
+    pub fn has_url(&self, url: &str) -> bool {
+        self.urls_to_bundles.iter().any(|(u, _)| u == url)
+    }
+
+    fn find_loaded_or_loading(&self, url: &str) -> Option<u32> {
+        let bundle_ids = self
+            .urls_to_bundles
+            .iter()
+            .find(|(u, _)| u == url)
+            .map(|(_, b)| b)?;
+        let mut candidate = None;
+        for id in bundle_ids {
+            if let Some(bundle) = self.bundles.iter().find(|b| b.id == *id) {
+                if bundle.loaded && bundle.resource.is_some() {
+                    return Some(bundle.id);
+                } else if bundle.loading {
+                    candidate = Some(bundle.id);
+                }
+            }
+        }
+        candidate
+    }
+
+    pub fn url_is_loaded_or_loading(&self, url: &str) -> bool {
+        self.find_loaded_or_loading(url).is_some()
+    }
+
+    fn decode_url(url: &str) -> String {
+        // decodeURIComponent subset: %XX hex bytes as chars.
+        let bytes = url.as_bytes();
+        let mut out = String::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v as char);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+        out
+    }
+
+    /// loadUrl: immediate data/error when a loaded bundle
+    /// decides, else queue the request id.
+    pub fn load_url(&mut self, url: &str, request_id: u32) -> LoadOutcome {
+        let bundle_id = match self.find_loaded_or_loading(url) {
+            Some(id) => id,
+            None => {
+                let outcome = LoadOutcome::Error(format!("URL {} not found in any bundles", url));
+                self.outcomes.push((request_id, outcome.clone()));
+                return outcome;
+            }
+        };
+        let bundle = self.bundles.iter().find(|b| b.id == bundle_id).unwrap().clone();
+        if bundle.loaded {
+            if let Some(resource) = &bundle.resource {
+                let decoded = Self::decode_url(url);
+                if resource.has(&decoded) {
+                    let outcome = LoadOutcome::Data(resource.get(&decoded).unwrap().clone());
+                    self.outcomes.push((request_id, outcome.clone()));
+                    return outcome;
+                } else if resource.loaded {
+                    let outcome = LoadOutcome::Error(format!(
+                        "Bundle {} does not contain URL {}",
+                        bundle.id, url
+                    ));
+                    self.outcomes.push((request_id, outcome.clone()));
+                    return outcome;
+                }
+            }
+        }
+        match self.file_requests.iter_mut().find(|(u, _)| u == url) {
+            Some((_, reqs)) => reqs.push(request_id),
+            None => self.file_requests.push((url.to_string(), vec![request_id])),
+        }
+        LoadOutcome::Queued
+    }
+
+    /// _onBundleLoadStart 'add' hook: a file arriving in the
+    /// bundle resource resolves queued requests for its url.
+    pub fn on_bundle_file_added(&mut self, url: &str, data: Vec<u8>) {
+        if let Some(pos) = self.file_requests.iter().position(|(u, _)| u == url) {
+            let (_, reqs) = self.file_requests.remove(pos);
+            for id in reqs {
+                self.outcomes.push((id, LoadOutcome::Data(data.clone())));
+            }
+        }
+    }
+
+    /// _onBundleLoad: resolve queued requests whose url maps
+    /// to this bundle; missing+loaded -> error, missing+
+    /// not-loaded -> stay queued.
+    pub fn on_bundle_load(&mut self, bundle_id: u32) -> PcExtrasResult<()> {
+        let bundle = self
+            .bundles
+            .iter()
+            .find(|b| b.id == bundle_id)
+            .cloned()
+            .ok_or_else(|| pc_err("BundleRegistry: unknown bundle"))?;
+        if bundle.resource.is_none() {
+            self.on_bundle_error(&format!("Bundle {} failed to load", bundle_id));
+            return Ok(());
+        }
+        let resource = bundle.resource.unwrap();
+        let mut i = 0;
+        while i < self.file_requests.len() {
+            let (url, reqs) = self.file_requests[i].clone();
+            let mapped = self
+                .urls_to_bundles
+                .iter()
+                .find(|(u, _)| *u == url)
+                .map(|(_, b)| b.contains(&bundle_id))
+                .unwrap_or(false);
+            if !mapped {
+                i += 1;
+                continue;
+            }
+            let decoded = Self::decode_url(&url);
+            let outcome = if resource.has(&decoded) {
+                Some(LoadOutcome::Data(resource.get(&decoded).unwrap().clone()))
+            } else if resource.loaded {
+                Some(LoadOutcome::Error(format!(
+                    "Bundle {} does not contain URL {}",
+                    bundle_id, url
+                )))
+            } else {
+                None
+            };
+            match outcome {
+                Some(o) => {
+                    self.file_requests.remove(i);
+                    for id in reqs {
+                        self.outcomes.push((id, o.clone()));
+                    }
+                }
+                None => i += 1,
+            }
+        }
+        Ok(())
+    }
+
+    /// _onBundleError: fail queued requests with no other
+    /// loaded/loading bundle for their url.
+    pub fn on_bundle_error(&mut self, err: &str) {
+        let mut i = 0;
+        while i < self.file_requests.len() {
+            let url = self.file_requests[i].0.clone();
+            if self.find_loaded_or_loading(&url).is_none() {
+                let (_, reqs) = self.file_requests.remove(i);
+                for id in reqs {
+                    self.outcomes.push((id, LoadOutcome::Error(err.to_string())));
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// _onAssetRemove bundle path: unindex, drop url mappings
+    /// whose set emptied, error queued requests.
+    pub fn remove_bundle_asset(&mut self, bundle_id: u32) {
+        let bundle = match self.bundles.iter().position(|b| b.id == bundle_id) {
+            Some(pos) => self.bundles.remove(pos),
+            None => return,
+        };
+        for asset_id in bundle.asset_ids.iter() {
+            let emptied = match self
+                .asset_to_bundles
+                .iter_mut()
+                .find(|(id, _)| id == asset_id)
+            {
+                Some((_, set)) => {
+                    set.retain(|id| *id != bundle_id);
+                    set.is_empty()
+                }
+                None => false,
+            };
+            if emptied {
+                self.asset_to_bundles.retain(|(id, _)| id != asset_id);
+                // upstream deletes url entries pointing at the
+                // same (now empty) set object
+                self.urls_to_bundles.retain(|(_, set)| {
+                    !(set.len() == 1 && set[0] == bundle_id)
+                });
+            }
+        }
+        self.on_bundle_error(&format!("Bundle {} was removed", bundle_id));
+    }
+
+    /// _onAssetRemove plain path.
+    pub fn remove_plain_asset(&mut self, asset_id: u32) {
+        if self.bundles_for_asset(asset_id).is_none() {
+            self.assets.retain(|a| a.id != asset_id);
+            return;
+        }
+        self.asset_to_bundles.retain(|(id, _)| *id != asset_id);
+        if let Some(asset) = self.assets.iter().find(|a| a.id == asset_id).cloned() {
+            if let Some(urls) = Self::asset_file_urls(&asset) {
+                self.urls_to_bundles.retain(|(u, _)| !urls.contains(u));
+            }
+        }
+        self.assets.retain(|a| a.id != asset_id);
+    }
+
+    pub fn destroy(&mut self) {
+        self.bundles.clear();
+        self.assets.clear();
+        self.asset_to_bundles.clear();
+        self.urls_to_bundles.clear();
+        self.file_requests.clear();
+    }
+}

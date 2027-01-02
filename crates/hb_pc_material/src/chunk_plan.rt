@@ -1,0 +1,425 @@
+// Shader chunk consumption plan (line 4): from typed
+// values (values.rt) through the existing options.rt
+// derivation + env.rt resolution to an ordered list of
+// chunk NAMES the lit shader would consume. This is a
+// generation plan only: no chunk body is read, assembled
+// or compiled here, and `executed` is always false --
+// chunk bodies/execution belong to the graphics/fast
+// lines, bob traced remains sole acceptance. Every name
+// emitted is validated against the chunks.rt registry at
+// plan time, so plan and registry cannot drift silently.
+//
+// Order follows the forward-pass front-end sequence in
+// refs/playcanvas (MIT) shader-lib/programs/standard.js
+// createShaderDefinition (opacity -> diffuse ->
+// transmission -> refraction -> iridescence -> sheen/
+// metalness/specularity/specular/gloss -> emissive ->
+// clearcoat -> anisotropy), then the lit back-end pieces
+// standard.js hands to LitShader (ambient/env/reflection/
+// fresnel/specular-light/combine/output). It is the plan's
+// consumption order, not a claim about upstream include
+// expansion order inside lit-shader.js.
+
+use crate::chunks::chunk_by_name;
+use crate::env::{
+    resolve_env, AmbientSource, EnvResolution, ReflectionSource,
+    SceneEnv,
+};
+use crate::error::PcMaterialResult;
+use crate::options::{
+    derive_options, opacity_map_considered, DerivedOptions,
+    BLEND_NONE,
+};
+use crate::values::{StandardMaterialValues, CUBEPROJ_BOX};
+
+/// Ordered chunk-name plan for one material state.
+#[derive(Drop, Clone, Debug)]
+pub struct ChunkPlan {
+    pub options: DerivedOptions,
+    pub env: EnvResolution,
+    pub chunks: Vec<&'static str>,
+    /// Always false: planning is not compilation/execution.
+    pub executed: bool,
+}
+
+impl ChunkPlan {
+    pub fn contains(&self, name: &str) -> bool {
+        let mut i = 0usize;
+        while i < self.chunks.len() {
+            if self.chunks[i] == name {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+    /// Position in plan order, or -1 when absent.
+    pub fn index_of(&self, name: &str) -> i32 {
+        let mut i = 0usize;
+        while i < self.chunks.len() {
+            if self.chunks[i] == name {
+                return i as i32;
+            }
+            i += 1;
+        }
+        -1
+    }
+}
+
+fn push(plan: &mut Vec<&'static str>, name: &'static str) {
+    let mut i = 0usize;
+    while i < plan.len() {
+        if plan[i] == name {
+            return;
+        }
+        i += 1;
+    }
+    plan.push(name);
+}
+
+/// Build the plan. `scene` is the scene env presence the
+/// material resolves against (env.rt); skyboxIntensity is
+/// a uniform and never changes the chunk list.
+pub fn plan_chunks(
+    values: &StandardMaterialValues,
+    scene: SceneEnv,
+) -> PcMaterialResult<ChunkPlan> {
+    let state = values.to_material_state();
+    let env = resolve_env(values.to_material_env(), scene);
+    let options = derive_options(state, env.reflection);
+    let mut chunks: Vec<&'static str> = Vec::new();
+
+    // standard front-end declarations always present
+    push(&mut chunks, "stdDeclarationPS");
+    push(&mut chunks, "stdFrontEndPS");
+
+    // opacity: only considered with blend/alphaTest/A2C/
+    // dither (options.rt early-out); alpha test chunk when
+    // the derived option is on
+    if opacity_map_considered(state) {
+        push(&mut chunks, "opacityPS");
+    }
+    if options.alpha_test {
+        push(&mut chunks, "alphaTestPS");
+    }
+
+    // diffuse always (constant colour path included)
+    push(&mut chunks, "diffusePS");
+
+    if options.use_diffuse_transmission {
+        push(&mut chunks, "diffuseTransmissionPS");
+        push(&mut chunks, "diffuseTransmissionColorPS");
+    }
+    if options.use_refraction {
+        push(&mut chunks, "transmissionPS");
+        push(&mut chunks, "thicknessPS");
+        if !state.use_metalness {
+            push(&mut chunks, "iorPS");
+        }
+    }
+    if options.use_iridescence {
+        push(&mut chunks, "iridescencePS");
+        push(&mut chunks, "iridescenceThicknessPS");
+    }
+
+    // specularity/gloss block: upstream also enters it for
+    // reflections or refraction, not only useSpecular
+    let spec_block = options.use_specular
+        || env.reflection != ReflectionSource::None
+        || options.use_refraction;
+    if spec_block {
+        if options.use_sheen {
+            push(&mut chunks, "sheenPS");
+            push(&mut chunks, "sheenGlossPS");
+        }
+        if state.use_metalness {
+            push(&mut chunks, "metalnessPS");
+            push(&mut chunks, "iorPS");
+        }
+        if options.use_specularity_factor {
+            push(&mut chunks, "specularityFactorPS");
+        }
+        if options.use_specular_color {
+            push(&mut chunks, "specularPS");
+        }
+        push(&mut chunks, "glossPS");
+    }
+
+    // emission always (constant path included)
+    push(&mut chunks, "emissivePS");
+
+    if options.use_clear_coat {
+        push(&mut chunks, "clearCoatPS");
+        push(&mut chunks, "clearCoatGlossPS");
+        if options.use_clear_coat_normals {
+            push(&mut chunks, "clearCoatNormalPS");
+        }
+        if env.reflection != ReflectionSource::None {
+            push(&mut chunks, "reflectionCCPS");
+        }
+    }
+    // upstream adds anisotropy defines whenever GGX is on,
+    // even at zero intensity (map may enable it)
+    if state.enable_ggx_specular {
+        push(&mut chunks, "anisotropyPS");
+    }
+
+    // lit back-end: ambient + environment + reflection
+    push(&mut chunks, "ambientPS");
+    let env_atlas_used = env.ambient == AmbientSource::EnvAtlas
+        || env.reflection == ReflectionSource::EnvAtlas
+        || env.reflection == ReflectionSource::EnvAtlasHQ;
+    if env_atlas_used {
+        push(&mut chunks, "envAtlasPS");
+    }
+    if env.reflection != ReflectionSource::None
+        || env.ambient == AmbientSource::EnvAtlas
+    {
+        push(&mut chunks, "envProcPS");
+    }
+    match env.reflection {
+        ReflectionSource::None => {}
+        ReflectionSource::EnvAtlas => {
+            push(&mut chunks, "reflectionEnvPS")
+        }
+        ReflectionSource::EnvAtlasHQ => {
+            push(&mut chunks, "reflectionEnvHQPS")
+        }
+        ReflectionSource::CubeMap => {
+            push(&mut chunks, "reflectionCubePS")
+        }
+        ReflectionSource::SphereMap => {
+            push(&mut chunks, "reflectionSpherePS")
+        }
+        ReflectionSource::Planar => {
+            push(&mut chunks, "reflectionPlanarPS")
+        }
+    }
+    // box projection only bites with an env reflection to
+    // project; projection flag alone emits nothing
+    if values.cube_map_projection() == CUBEPROJ_BOX
+        && env.reflection != ReflectionSource::None
+        && env.reflection != ReflectionSource::Planar
+    {
+        push(&mut chunks, "cubeMapProjectPS");
+    }
+    if env.use_cube_map_rotation {
+        push(&mut chunks, "cubeMapRotatePS");
+    }
+
+    if options.use_specular {
+        push(&mut chunks, "fresnelSchlickPS");
+        if state.enable_ggx_specular {
+            push(&mut chunks, "lightSpecularGGXPS");
+        } else {
+            push(&mut chunks, "lightSpecularBlinnPS");
+        }
+    }
+    push(&mut chunks, "combinePS");
+    push(&mut chunks, "outputPS");
+
+    // registry validation: unknown name = loud drift
+    let mut i = 0usize;
+    while i < chunks.len() {
+        chunk_by_name(chunks[i])?;
+        i += 1;
+    }
+    let _ = BLEND_NONE;
+    Ok(ChunkPlan {
+        options,
+        env,
+        chunks,
+        executed: false,
+    })
+}
+
+fn expect(cond: bool, what: &str) -> PcMaterialResult<()> {
+    if cond {
+        Ok(())
+    } else {
+        Err(crate::error::PcMaterialError::named(
+            "selftest: chunk_plan", what,
+        ))
+    }
+}
+
+pub fn selftest() -> PcMaterialResult<usize> {
+    use crate::options::BLEND_NORMAL;
+    use crate::values::EnvTex;
+    let mut passed = 0usize;
+    let scene_none = SceneEnv {
+        env_atlas: false,
+        skybox: false,
+        skybox_rotation_include: false,
+    };
+    let scene_env = SceneEnv {
+        env_atlas: true,
+        skybox: true,
+        skybox_rotation_include: false,
+    };
+    // defaults, no env: diffuse/emissive/ambient only --
+    // no specular, clearcoat, metalness, opacity, env
+    let m = StandardMaterialValues::defaults();
+    let p = plan_chunks(&m, scene_none)?;
+    expect(!p.executed && !p.options.use_specular
+        && p.contains("diffusePS") && p.contains("emissivePS")
+        && p.contains("ambientPS") && p.contains("combinePS")
+        && !p.contains("clearCoatPS") && !p.contains("metalnessPS")
+        && !p.contains("opacityPS") && !p.contains("glossPS")
+        && !p.contains("envAtlasPS")
+        && !p.contains("reflectionEnvPS")
+        && p.index_of("stdDeclarationPS") == 0
+        && p.index_of("diffusePS") < p.index_of("emissivePS")
+        && p.index_of("emissivePS") < p.index_of("combinePS")
+        && p.index_of("combinePS") < p.index_of("outputPS"),
+        "default plan")?;
+    passed += 1;
+    // welcome body: clearCoat 0.6 / clearCoatGloss 0.9 /
+    // gloss 0.75 / diffuseVertexColor, scene env atlas
+    let mut m = StandardMaterialValues::defaults();
+    m.set_clear_coat(0.6)?;
+    m.set_clear_coat_gloss(0.9)?;
+    m.set_gloss(0.75)?;
+    m.set_diffuse_vertex_color(true);
+    let p = plan_chunks(&m, scene_env)?;
+    expect(p.options.use_clear_coat && p.options.use_specular
+        && p.contains("clearCoatPS")
+        && p.contains("clearCoatGlossPS")
+        && p.contains("reflectionCCPS")
+        && p.contains("glossPS") && p.contains("specularPS")
+        && p.contains("fresnelSchlickPS")
+        && p.contains("envAtlasPS") && p.contains("envProcPS")
+        && p.contains("reflectionEnvHQPS")
+        && p.env.skybox_intensity_applies
+        && p.index_of("glossPS") < p.index_of("emissivePS")
+        && p.index_of("emissivePS") < p.index_of("clearCoatPS")
+        && p.index_of("clearCoatPS")
+            < p.index_of("reflectionEnvHQPS"),
+        "welcome body plan")?;
+    // clearcoat off again: chunks leave with the option
+    m.set_clear_coat(0.0)?;
+    let p = plan_chunks(&m, scene_env)?;
+    expect(!p.options.use_clear_coat
+        && !p.contains("clearCoatPS")
+        && !p.contains("reflectionCCPS"), "clearcoat off plan")?;
+    passed += 1;
+    // car glass: BLEND_NORMAL + opacity 0.35 + depthWrite
+    // false + opacityFadesSpecular false -> opacity chunk;
+    // opaque default above had none (early-out agreement)
+    let mut m = StandardMaterialValues::defaults();
+    m.set_blend_type(BLEND_NORMAL)?;
+    m.set_opacity(0.35)?;
+    m.set_depth_write(false);
+    m.set_opacity_fades_specular(false);
+    let p = plan_chunks(&m, scene_none)?;
+    expect(p.contains("opacityPS")
+        && p.index_of("opacityPS") < p.index_of("diffusePS"),
+        "car glass plan")?;
+    passed += 1;
+    // car paint/floor: useMetalness + metalness 0.85 +
+    // box projection over scene env -> metalness/ior/box
+    let mut m = StandardMaterialValues::defaults();
+    m.set_use_metalness(true);
+    m.set_metalness(0.85)?;
+    m.set_cube_map_projection(CUBEPROJ_BOX)?;
+    m.set_cube_map_projection_box(Some(crate::values::EnvBox {
+        center: [0.0, 2.5, 0.0],
+        half_extents: [9.0, 2.5, 11.0],
+    }))?;
+    let p = plan_chunks(&m, scene_env)?;
+    expect(p.options.use_specular && p.options.metalness_tint
+        && p.contains("metalnessPS") && p.contains("iorPS")
+        && p.contains("cubeMapProjectPS")
+        && !p.contains("specularPS"),
+        "car metalness+box plan")?;
+    // box flag without any env reflection emits no chunk
+    let p = plan_chunks(&m, scene_none)?;
+    expect(!p.contains("cubeMapProjectPS")
+        && p.env.reflection == ReflectionSource::None,
+        "box without env")?;
+    passed += 1;
+    // planar: reflectionPlanarPS, cube refraction blocked
+    // (options agreement), no cubeMapProject under planar
+    let mut m = StandardMaterialValues::defaults();
+    m.set_planar_reflection_map(EnvTex {
+        present: true,
+        encoding: 0,
+    });
+    m.set_refraction(1.0)?;
+    m.set_cube_map_projection(CUBEPROJ_BOX)?;
+    let p = plan_chunks(&m, scene_env)?;
+    expect(p.env.reflection == ReflectionSource::Planar
+        && !p.options.use_refraction
+        && p.contains("reflectionPlanarPS")
+        && !p.contains("transmissionPS")
+        && !p.contains("cubeMapProjectPS"), "planar plan")?;
+    m.set_use_dynamic_refraction(true);
+    let p = plan_chunks(&m, scene_env)?;
+    expect(p.options.use_refraction && p.contains("transmissionPS")
+        && p.contains("thicknessPS"), "planar+dynamic plan")?;
+    passed += 1;
+    // negative clearCoat asymmetry survives into the plan:
+    // layer chunks present, specular block absent (no env)
+    let mut m = StandardMaterialValues::defaults();
+    m.set_clear_coat(-0.5)?;
+    let p = plan_chunks(&m, scene_none)?;
+    expect(p.options.use_clear_coat && !p.options.use_specular
+        && p.contains("clearCoatPS") && !p.contains("glossPS")
+        && !p.contains("reflectionCCPS"),
+        "negative clearCoat plan")?;
+    // alphaTest + GGX anisotropy chunk gates
+    let mut m = StandardMaterialValues::defaults();
+    m.set_alpha_test(0.5)?;
+    m.set_enable_ggx_specular(true);
+    let p = plan_chunks(&m, scene_none)?;
+    expect(p.contains("alphaTestPS") && p.contains("opacityPS")
+        && p.contains("anisotropyPS")
+        && p.contains("lightSpecularGGXPS"), "alphaTest/GGX plan")?;
+    passed += 1;
+    // plan/options consistency sweep: every conditional
+    // chunk present iff its option is on, across states
+    let mut states: Vec<StandardMaterialValues> = Vec::new();
+    states.push(StandardMaterialValues::defaults());
+    let mut a = StandardMaterialValues::defaults();
+    a.set_clear_coat(0.6)?;
+    a.set_use_metalness(true);
+    states.push(a);
+    let mut b = StandardMaterialValues::defaults();
+    b.set_use_iridescence(true);
+    b.set_iridescence(1.0)?;
+    b.set_diffuse_transmission(0.5)?;
+    b.set_use_sheen(true);
+    b.set_enable_ggx_specular(true);
+    states.push(b);
+    let mut i = 0usize;
+    while i < states.len() {
+        let p = plan_chunks(&states[i], scene_env)?;
+        expect(p.contains("clearCoatPS") == p.options.use_clear_coat
+            && p.contains("metalnessPS")
+                == states[i].use_metalness()
+            && p.contains("iridescencePS")
+                == p.options.use_iridescence
+            && p.contains("diffuseTransmissionPS")
+                == p.options.use_diffuse_transmission
+            && p.contains("sheenPS")
+                == (p.options.use_sheen
+                    && (p.options.use_specular
+                        || p.env.reflection
+                            != ReflectionSource::None
+                        || p.options.use_refraction))
+            && p.contains("alphaTestPS") == p.options.alpha_test
+            && !p.executed, "plan/options consistency")?;
+        // no duplicates, all names registered (plan already
+        // validates; re-check count via index_of round-trip)
+        let mut j = 0usize;
+        while j < p.chunks.len() {
+            expect(p.index_of(p.chunks[j]) == j as i32,
+                "plan duplicate-free")?;
+            chunk_by_name(p.chunks[j])?;
+            j += 1;
+        }
+        i += 1;
+    }
+    passed += 1;
+    Ok(passed)
+}

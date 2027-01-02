@@ -1,0 +1,1126 @@
+// hb_gpu::fog_package — scene-package geometry feeds the fog march
+// (line1, 2026-12-31): pure lowering + readback criteria, no Vulkan.
+// fog_package_frame.rt owns the passes: package draw (MRT L_surf +
+// R32F linear depth) -> march sampling that depth at set0/binding1,
+// truncating at the true surface -> composite L = L_surf*T + L_ins.
+// Probe frame (--fog) remains the synthetic closed-form gate.
+//
+// Coordinates: package Y-up, march height reads point.z (Z-up), so
+// camera/lights rotate Y-up -> Z-up by (x,-z,y); height = package Y
+// exactly, screen rays/forward depth rotation-invariant, depth
+// texture truncates the march pixel-for-pixel. No axis approximation.
+//
+// Light lowering (registered, package_shader constants): march
+// colour*intensity = colour*power*SUN_ATTEN (998*3.19e-4)*exposure;
+// phase carries 1/(4pi), point/spot land on POINT_ATTEN scale.
+// Audit (line4): vs physical S = phase*E (E_sun 0.998*power,
+// E_point 0.998*power/(4pi d^2)) this is pi low for sun, 4x high
+// for point/spot — a registered 4pi local boost (PlayCanvas
+// localIntensity precedent; no bob bounces/tonemap here, physical
+// scale would erase the spot plume). Kinds: sun->directional,
+// point->point, spot->spot v2 cone (inner angle*(1-blend); zero
+// blend widens inner to angle*0.999, march smoothstep needs
+// cos_inner > cos_outer), area->point (size/facing dropped).
+// >FOG_MAX_LIGHTS refuses loudly. Shadow atlas producer-clear,
+// package lights shadow-disabled (per-light VPs not derived):
+// occluders do not shadow fog (residual); tap proven in probe.
+//
+// Shaft audit (line4): washout is not steps/sigma/albedo/g.
+// Visibility 1 everywhere => L_ins = albedo*intensity*
+// (1-exp(-sigma d))*S, same S shaft/valley, ratio exactly 1 for
+// any global sigma/albedo/g/steps/intensity (selftest negative
+// probe). volumetric_fog (sigma 0.08, albedo 0.5, g 0.5, sun 55,
+// spot 150, bg 0.035, exposure 0.2): tau 0.8/T 0.449 at 10 m,
+// phase 0.0635 at cos ~0.29, S_sun 1.276, uniform L_sun 0.351
+// (90B; measured lights delta 108.7B with spot/point/ambient),
+// spot cone ~0.040 at 4 m. g 0.6 scales phase 0.79x (pure gain);
+// steps 32 (ds 0.31 m at 10 m) telescopes for uniform S, pricing
+// only shadow-sheet sampling once shadow lands. Calibration
+// bounds the floor via intensity (uniform-only: hand SPIR-V/
+// GLSL/WGSL already consume sigma_albedo_g_intensity.w, no shader
+// change/inconsistency); true separation needs per-light shadow
+// VPs (residual, other line), then shaft/valley > 4 (probe).
+//
+// Exposure (HDR chain, line2): geometry-pass uniform clears
+// only analytic-fog flag (fog applied once, by march);
+// L_surf is linear HDR in RGBA16F, march sources carry no
+// exposure, composite-present applies exp2(exposure)*trim
+// exactly once to L_surf*T+L_ins, then ACES + sRGB
+// (hdr_present). Light/ambient colours sRGB-decoded to
+// linear here. Bloom unconsumed (residual).
+//
+// Verification: four readbacks — sigma=0 composite (= L_surf),
+// lights-off sigma_low/high (one verbatim, other x3 or /3 probe
+// mutation), lights-on at package sigma. Lights-off source is
+// constant ambient: L_ins = albedo*intensity*(1-T)*ambient
+// telescopes over steps, closed form needs only T from depth
+// (tau integral, height falloff included); dual-sigma gate 2.5
+// bytes/channel. Truncation: foreground pixels with predicted
+// separation > 6B must sit on truncated form (>= 4B and >= half
+// predicted); unmeasurable package fails loudly, no proof claim.
+// bob sole acceptance truth; GPU frames never preview/ledger.
+
+use crate::fog_package_shadow::{
+    resolve_package_shadow, PackageShadowConfig, PackageShadowPlan,
+};
+use crate::fog_pass::{pack_march_uniform_atlas, resolve_fog_pass,
+    FogCameraInput, FogLightInput, FogPassPlan, FogPresentation,
+    FOG_MAX_LIGHTS};
+use crate::hdr_present::{exposure_factor, present_byte,
+    srgb_to_linear, unpresent_byte};
+use crate::package_shader::SUN_ATTEN;
+use crate::scene_consume::{fog_environment, ConsumedScene, OFF_ENV};
+use crate::scene_package::{GpuScenePackage, SceneLightKind};
+
+#[derive(Drop)]
+pub struct PackageFog {
+    pub plan_low: FogPassPlan,
+    pub plan_high: FogPassPlan,
+    /// Package sigma verbatim; equals plan_low.sigma unless
+    /// sigma > 1/3, where it equals plan_high.sigma.
+    pub sigma_scene: f32,
+    pub scene_is_high: bool,
+    /// March camera in the Z-up fog frame.
+    pub cam: FogCameraInput,
+    pub lights: Vec<FogLightInput>,
+    /// Per-light shadow plan feeding march binding2.
+    pub shadow: PackageShadowPlan,
+    /// Y-up forward for the geometry push block.
+    pub forward_yup: [f32; 3],
+    /// Stated exposure stops (0 unstated); applied exactly
+    /// once at composite-present, never in march sources.
+    pub exposure_stops: f32,
+}
+
+fn sub(a: (f64, f64, f64), b: (f64, f64, f64)) -> (f64, f64, f64) {
+    (a.0 - b.0, a.1 - b.1, a.2 - b.2)
+}
+
+fn cross(a: (f64, f64, f64), b: (f64, f64, f64)) -> (f64, f64, f64) {
+    (
+        a.1 * b.2 - a.2 * b.1,
+        a.2 * b.0 - a.0 * b.2,
+        a.0 * b.1 - a.1 * b.0,
+    )
+}
+
+fn norm(a: (f64, f64, f64)) -> (f64, f64, f64) {
+    let len = (a.0 * a.0 + a.1 * a.1 + a.2 * a.2).sqrt();
+    if len > 0.0 {
+        (a.0 / len, a.1 / len, a.2 / len)
+    } else {
+        (0.0, 0.0, 0.0)
+    }
+}
+
+/// Y-up -> Z-up rotation (x, -z, y), camera.rt inverse map.
+fn to_zup(v: (f64, f64, f64)) -> [f32; 3] {
+    [v.0 as f32, (-v.2) as f32, v.1 as f32]
+}
+
+fn presentation() -> FogPresentation {
+    // 32 steps + jitter off: deterministic readback, half-res.
+    // Steps/HG sweeps (docs/FAST_FOG_FIX.md section 8):
+    // 64/128 steps and g 0.3/0.6 leave peak/valley at
+    // 6.69/6.74 -- neither separates; albedo/g stay 0.5/0.5
+    // Bevy anchor, separation is the calibration below.
+    let mut p = FogPresentation::defaults();
+    p.steps = 32;
+    p.jitter = false;
+    p
+}
+
+/// Shaft budget at d_ref = min(1/sigma, max_distance)
+/// (tau 1, 1-T 0.632) before composite, calibrated on
+/// the bob preview ruler (docs/FAST_FOG_FIX.md section 8:
+/// peak/valley 6.685 -> 7.751, bob 9.760; remaining
+/// valley gap is unshadowed surface, not gain). Clamps:
+/// no boost past 1.4, no crush below 0.02.
+pub const SHAFT_TARGET_L: f32 = 0.46;
+/// Per-light volumetric coefficients (FAST_FOG_FIX
+/// sections 2.2/4.2/8: directional vs local gain are
+/// separate surfaces; local lights on the 4pi boost
+/// scale flood the valleys unscaled). Sun stays 1.0.
+pub const LOCAL_OMNI_COEFF: f32 = 0.2;
+pub const LOCAL_SPOT_COEFF: f32 = 0.5;
+pub const CALIBRATED_INTENSITY_MIN: f32 = 0.02;
+pub const CALIBRATED_INTENSITY_MAX: f32 = 1.4;
+
+fn hg_phase(cos_theta: f32, g: f32) -> f32 {
+    let c = if cos_theta > 1.0 { 1.0 }
+        else if cos_theta < -1.0 { -1.0 } else { cos_theta };
+    let denom = 1.0 + g * g - 2.0 * g * c;
+    0.07957747 * (1.0 - g * g) / (denom * denom.sqrt())
+}
+
+/// Uniform-source closed form (max channel):
+/// L = albedo*intensity*(1-exp(-sigma d))*S; steps absent
+/// (segment integration telescopes at any step count).
+pub fn predicted_inscatter(albedo: f32, intensity: f32,
+    sigma: f32, distance: f32, source: f32) -> f32 {
+    albedo * intensity * (1.0 - (-(sigma * distance)).exp()) * source
+}
+
+/// Deterministic gain putting predicted unoccluded L at
+/// d_ref on target_l, clamped; doubling source halves
+/// gain inside the clamps. target_l is presentation-
+/// aware at the call site: SHAFT_TARGET_L is the
+/// presented shaft budget, so linear target divides by
+/// exposure_factor(stops) (trim included) -- without it
+/// the trim crushes calibrated inscatter a second time
+/// (shafts presented mean 4.8 vs bob traced 53).
+pub fn calibrate_intensity(albedo: f32, sigma: f32,
+    max_distance: f32, source: f32, target_l: f32) -> f32 {
+    if !(albedo > 0.0 && sigma > 0.0 && source > 0.0
+        && target_l > 0.0) {
+        return CALIBRATED_INTENSITY_MAX;
+    }
+    let d_ref = if 1.0 / sigma < max_distance { 1.0 / sigma }
+        else { max_distance };
+    let uncal = predicted_inscatter(albedo, 1.0, sigma, d_ref, source);
+    if !(uncal > 0.0) { return CALIBRATED_INTENSITY_MAX; }
+    let gain = target_l / uncal;
+    if gain > CALIBRATED_INTENSITY_MAX { CALIBRATED_INTENSITY_MAX }
+    else if gain < CALIBRATED_INTENSITY_MIN { CALIBRATED_INTENSITY_MIN }
+    else { gain }
+}
+
+/// Predicted S (max channel) along the view ray, visibility
+/// 1: ambient + lights (HG, 1/d^2, spot cone), mirroring
+/// march source. Sampled at 13 points t = d_ref*k/16
+/// (k = 4..=16), median taken: a single d_ref point misses
+/// narrow spot cones aimed at the subject (shafts warm
+/// spot 5.8deg: cone covers the shell at t~0.46*d_ref but
+/// not the d_ref point, so gain clamped to max and the
+/// frame washed to mean 159 vs bob traced 53), while the
+/// max is hijacked by a near spot's peak source at the
+/// subject (shafts blue spot 17500 at 3.6m: S~105 at the
+/// origin sample, gain clamped to min 0.02, presented
+/// mean 4.5). Median is the typical ray source; shadow
+/// visibility stays 1 (registered). Sun/ambient terms are
+/// t-invariant, so wide-cone/sun scenes keep their
+/// calibration; near-camera samples (k<4) excluded so a
+/// point light beside the camera cannot dominate.
+pub fn predicted_source(plan: &FogPassPlan,
+    cam: &FogCameraInput, lights: &[FogLightInput]) -> f32 {
+    let d_ref = if 1.0 / plan.sigma < plan.presentation.max_distance
+        { 1.0 / plan.sigma } else { plan.presentation.max_distance };
+    let mut samples: [f32; 13] = [0.0; 13];
+    let mut k = 4u32;
+    while k <= 16 {
+        let t = d_ref * (k as f32) / 16.0;
+        samples[(k - 4) as usize] =
+            predicted_source_at(plan, cam, lights, t);
+        k += 1;
+    }
+    // Insertion sort, median = samples[6].
+    let mut i = 1usize;
+    while i < 13 {
+        let v = samples[i];
+        let mut j = i;
+        while j > 0 && samples[j - 1] > v {
+            samples[j] = samples[j - 1];
+            j -= 1;
+        }
+        samples[j] = v;
+        i += 1;
+    }
+    samples[6]
+}
+
+fn predicted_source_at(plan: &FogPassPlan,
+    cam: &FogCameraInput, lights: &[FogLightInput],
+    t: f32) -> f32 {
+    let point = [cam.position[0] + cam.forward[0] * t,
+        cam.position[1] + cam.forward[1] * t,
+        cam.position[2] + cam.forward[2] * t];
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let mut source = [plan.ambient_color[0] * plan.ambient_intensity,
+        plan.ambient_color[1] * plan.ambient_intensity,
+        plan.ambient_color[2] * plan.ambient_intensity];
+    let g = plan.presentation.anisotropy_g;
+    let mut li = 0usize;
+    while li < lights.len() {
+        let l = lights[li];
+        if l.volumetric {
+            let mut factor = 0.0f32;
+            if l.kind == 0 {
+                factor = hg_phase(dot(cam.forward, l.pos_or_dir), g);
+            } else {
+                let to_light = [l.pos_or_dir[0] - point[0],
+                    l.pos_or_dir[1] - point[1], l.pos_or_dir[2] - point[2]];
+                let d2 = dot(to_light, to_light);
+                if d2 > 1e-6 {
+                    let d = d2.sqrt();
+                    factor = hg_phase(dot(cam.forward, to_light) / d, g) / d2;
+                    if l.kind == 2 {
+                        let cos_cone = -dot(l.direction, to_light) / d;
+                        let t = (cos_cone - l.cos_outer)
+                            / (l.cos_inner - l.cos_outer);
+                        let tc = if t < 0.0 { 0.0 }
+                            else if t > 1.0 { 1.0 } else { t };
+                        factor *= tc * tc * (3.0 - 2.0 * tc);
+                    }
+                }
+            }
+            let mut i = 0usize;
+            while i < 3 { source[i] += l.color_times_intensity[i] * factor; i += 1; }
+        }
+        li += 1;
+    }
+    let mut peak = source[0];
+    if source[1] > peak { peak = source[1]; }
+    if source[2] > peak { peak = source[2]; }
+    peak
+}
+
+/// Lower one package to march inputs; refuses loudly:
+/// no/zero sigma, ortho camera, >8 lights.
+pub fn resolve_package_fog(package: &GpuScenePackage,
+    consumed: &ConsumedScene, width: u32, height: u32)
+    -> Result<PackageFog, String> {
+    let sigma = match package.environment.fog_sigma {
+        Some(s) if s > 0.0 => s,
+        _ => {
+            return Err(String::from(
+                "gpu package fog: package states no fog sigma \
+                 > 0; refusing to invent fog or claim a frame",
+            ))
+        }
+    };
+    if consumed.camera.ortho {
+        return Err(String::from(
+            "gpu package fog: ortho camera; march ray \
+             reconstruction is perspective, registered refusal",
+        ));
+    }
+    if package.lights.len() > FOG_MAX_LIGHTS {
+        return Err(format!(
+            "gpu package fog: {} lights exceed march cap {}; \
+             refusing to truncate the volumetric subset",
+            package.lights.len(),
+            FOG_MAX_LIGHTS
+        ));
+    }
+    let (sigma_low, sigma_high, scene_is_high) = if sigma * 3.0 <= 1.0 {
+        (sigma, sigma * 3.0, false)
+    } else {
+        (sigma / 3.0, sigma, true)
+    };
+    let exposure_stops =
+        package.environment.exposure.unwrap_or(0.0) as f32;
+    let pres = presentation();
+    let mut plans: Vec<FogPassPlan> = Vec::new();
+    for s in [sigma_low, sigma_high] {
+        let mut env = fog_environment(&package.environment);
+        env.fog_sigma = Some(s);
+        let mut plan = resolve_fog_pass(&env, &pres, width, height)
+            .map_err(|e| format!("gpu package fog: {}", e.msg))?;
+        if !plan.enabled {
+            return Err(String::from(
+                "gpu package fog: plan disabled at stated sigma (bug)",
+            ));
+        }
+        // Ambient colour is an sRGB triplet; march works
+        // linear HDR, exposure only at present (header).
+        let mut c = 0;
+        while c < 3 {
+            plan.ambient_color[c] =
+                srgb_to_linear(plan.ambient_color[c]);
+            c += 1;
+        }
+        // Ambient stated-only (HEAD semantics kept):
+        // unstated background strength = zero march
+        // ambient; stated keeps linear ambient, no
+        // exposure carry in march (present applies it).
+        if package.environment.background_strength.is_none() {
+            plan.ambient_intensity = 0.0;
+        }
+        plans.push(plan);
+    }
+    let mut plan_low = plans[0];
+    let mut plan_high = plans[1];
+
+    let eye = consumed.camera.eye;
+    let forward = norm(sub(consumed.camera.target, eye));
+    let mut right = cross(forward, (0.0, 1.0, 0.0));
+    if right.0 * right.0 + right.1 * right.1 + right.2 * right.2
+        < 1.0e-12
+    {
+        right = cross(forward, (0.0, 0.0, 1.0));
+    }
+    let right = norm(right);
+    let up = cross(right, forward);
+    let cam = FogCameraInput {
+        position: to_zup(eye),
+        right: to_zup(right),
+        up: to_zup(up),
+        forward: to_zup(forward),
+        tan_half_fov: (consumed.camera.fov_deg
+            * crate::camera::PI
+            / 360.0)
+            .tan() as f32,
+        aspect: plan_low.fog_width as f32 / plan_low.fog_height as f32,
+    };
+
+    let mut lights: Vec<FogLightInput> = Vec::new();
+    let mut i = 0;
+    while i < package.lights.len() {
+        let l = &package.lights[i];
+        let scale = l.power as f32 * SUN_ATTEN;
+        let color = [
+            srgb_to_linear(l.color.0 as f32) * scale,
+            srgb_to_linear(l.color.1 as f32) * scale,
+            srgb_to_linear(l.color.2 as f32) * scale,
+        ];
+        let aim = match l.look {
+            Some(look) => norm(sub(look, l.at)),
+            None => (0.0, 0.0, 0.0),
+        };
+        let light = match l.kind {
+            SceneLightKind::Sun => FogLightInput {
+                kind: 0,
+                pos_or_dir: to_zup((-aim.0, -aim.1, -aim.2)),
+                direction: [0.0, 0.0, 0.0],
+                cos_inner: 1.0,
+                cos_outer: -1.0,
+                color_times_intensity: color,
+                volumetric: true,
+            },
+            SceneLightKind::Point | SceneLightKind::Area => {
+                FogLightInput {
+                    kind: 1,
+                    pos_or_dir: to_zup(l.at),
+                    direction: [0.0, 0.0, 0.0],
+                    cos_inner: 1.0,
+                    cos_outer: -1.0,
+                    color_times_intensity: [color[0] * LOCAL_OMNI_COEFF,
+                        color[1] * LOCAL_OMNI_COEFF,
+                        color[2] * LOCAL_OMNI_COEFF],
+                    volumetric: true,
+                }
+            }
+            SceneLightKind::Spot => {
+                let angle = match l.angle_deg {
+                    Some(a) if a > 0.0 && a < 180.0 => a,
+                    _ => {
+                        return Err(format!(
+                            "gpu package fog: spot {} angle \
+                             unstated/out of (0,180) (gate breach)",
+                            l.name
+                        ))
+                    }
+                };
+                let blend = l.blend.unwrap_or(0.0);
+                let inner = if blend > 0.0 {
+                    angle * (1.0 - blend)
+                } else {
+                    angle * 0.999
+                };
+                let rad = crate::camera::PI / 180.0;
+                FogLightInput {
+                    kind: 2,
+                    pos_or_dir: to_zup(l.at),
+                    direction: to_zup(aim),
+                    cos_inner: (inner * rad).cos() as f32,
+                    cos_outer: (angle * rad).cos() as f32,
+                    color_times_intensity: [color[0] * LOCAL_SPOT_COEFF,
+                        color[1] * LOCAL_SPOT_COEFF,
+                        color[2] * LOCAL_SPOT_COEFF],
+                    volumetric: true,
+                }
+            }
+        };
+        lights.push(light);
+        i += 1;
+    }
+
+    // Calibrate at scene sigma, same gain both probe plans
+    // (dual-sigma form then differs only by (1-T)).
+    let scene_plan = if scene_is_high { plan_high } else { plan_low };
+    let source = predicted_source(&scene_plan, &cam, &lights[..]);
+    let target_l = SHAFT_TARGET_L / exposure_factor(exposure_stops);
+    let intensity = calibrate_intensity(scene_plan.presentation.albedo,
+        scene_plan.sigma, scene_plan.presentation.max_distance, source,
+        target_l);
+    plan_low.presentation.intensity = intensity;
+    plan_high.presentation.intensity = intensity;
+    let mut shadow_config = PackageShadowConfig::defaults();
+    shadow_config.atlas_width = 2048;
+    shadow_config.atlas_height = 1024;
+    let shadow = resolve_package_shadow(package, &shadow_config)?;
+
+    Ok(PackageFog {
+        plan_low,
+        plan_high,
+        sigma_scene: sigma as f32,
+        scene_is_high,
+        cam,
+        lights,
+        shadow,
+        forward_yup: [
+            forward.0 as f32,
+            forward.1 as f32,
+            forward.2 as f32,
+        ],
+        exposure_stops,
+    })
+}
+
+/// March uniform for one plan. lights_on=false is the
+/// closed-form probe mutation (ambient-only source);
+/// sigma_zero patches the sigma float to 0 after packing
+/// (shader early-out T=1/L_ins=0, composite identity =
+/// L_surf readback). Both registered probe mutations, the
+/// scene frame itself is lights-on at the package sigma.
+pub fn march_uniform(
+    fog: &PackageFog,
+    plan: &FogPassPlan,
+    lights_on: bool,
+    sigma_zero: bool,
+) -> Result<Vec<u8>, String> {
+    let identity: [f32; 16] = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    let lights: &[FogLightInput] = if lights_on {
+        &fog.lights[..]
+    } else {
+        &[]
+    };
+    let mut atlas = fog.shadow.atlas;
+    if !lights_on {
+        // Heads and appendix entries together: validate
+        // requires enabled slots exactly where owned.
+        let mut i = 0;
+        while i < atlas.lights.len() {
+            atlas.lights[i].enabled = false;
+            atlas.slots[i].enabled = false;
+            i += 1;
+        }
+    }
+    let mut bytes = pack_march_uniform_atlas(
+        plan, &fog.cam, lights, 0, &identity, &atlas)
+        .map_err(|e| format!("gpu package fog: {}", e.msg))?;
+    if sigma_zero {
+        let mut i = 0;
+        while i < 4 {
+            bytes[i] = 0;
+            i += 1;
+        }
+    }
+    Ok(bytes)
+}
+
+/// Scene-uniform copy for the geometry pass: analytic-fog
+/// stated flag cleared (header); every other byte
+/// verbatim, so L_surf shading is package_shader's.
+pub fn scene_uniform_for_fog(consumed: &ConsumedScene) -> Vec<u8> {
+    let mut bytes = consumed.scene_uniform.clone();
+    // env0 @OFF_ENV: sigma, sigma_stated, height, stated.
+    for off in [OFF_ENV + 4] {
+        let mut i = 0;
+        while i < 4 {
+            bytes[off + i] = 0;
+            i += 1;
+        }
+    }
+    bytes
+}
+
+/// MRT push block: uint material @0, vec4 camera @16,
+/// vec4 forward @32 (package_fog_shader.rt).
+pub fn push_bytes(
+    material_index: usize,
+    camera_yup: (f64, f64, f64),
+    forward_yup: [f32; 3],
+) -> [u8; 48] {
+    let mut out = [0u8; 48];
+    let idx = (material_index as u32).to_le_bytes();
+    let mut i = 0;
+    while i < 4 {
+        out[i] = idx[i];
+        i += 1;
+    }
+    let cam = [
+        camera_yup.0 as f32,
+        camera_yup.1 as f32,
+        camera_yup.2 as f32,
+        1.0,
+    ];
+    let fwd = [forward_yup[0], forward_yup[1], forward_yup[2], 0.0];
+    i = 0;
+    while i < 4 {
+        let b = cam[i].to_le_bytes();
+        let f = fwd[i].to_le_bytes();
+        let mut j = 0;
+        while j < 4 {
+            out[16 + i * 4 + j] = b[j];
+            out[32 + i * 4 + j] = f[j];
+            j += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PackageFogReport {
+    pub err_low: [f32; 3],
+    pub err_high: [f32; 3],
+    pub foreground_pixels: usize,
+    pub sky_pixels: usize,
+    pub foreground_depth_mean: f32,
+    /// Pixels where truncation is measurable (predicted
+    /// separation > 6 bytes) and their mean predicted /
+    /// actual separation, bytes, max channel.
+    pub truncation_pixels: usize,
+    pub truncation_predicted: f32,
+    pub truncation_sep: f32,
+    /// Mean abs channel delta, lights-on scene frame vs
+    /// lights-off at the same sigma, bytes.
+    pub lights_delta: f32,
+}
+
+/// Closed-form presented composite bytes (lights off) at
+/// one pixel: surf presented bytes from the sigma=0
+/// readback inverted to linear HDR (unpresent_byte), T
+/// from the tau integral to the given forward depth
+/// (march dist rule: min(depth / max(dot(dir,forward),
+/// 1e-4), max_distance)), linear composite presented
+/// (exposure once -> ACES -> sRGB).
+pub fn expected_bytes(
+    plan: &FogPassPlan,
+    cam: &FogCameraInput,
+    width: u32,
+    height: u32,
+    px: u32,
+    py: u32,
+    forward_depth: f32,
+    surf: [u8; 3],
+    exposure_stops: f32,
+) -> [f32; 3] {
+    let u = (px as f32 + 0.5) / width as f32;
+    let v = (py as f32 + 0.5) / height as f32;
+    let ndcx = u * 2.0 - 1.0;
+    let ndcy = 1.0 - v * 2.0;
+    let mut dir = [0.0f32; 3];
+    let mut i = 0usize;
+    while i < 3 {
+        dir[i] = cam.forward[i]
+            + cam.right[i] * ndcx * cam.aspect * cam.tan_half_fov
+            + cam.up[i] * ndcy * cam.tan_half_fov;
+        i += 1;
+    }
+    let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+    dir = [dir[0] / len, dir[1] / len, dir[2] / len];
+    let fwd_dot = dir[0] * cam.forward[0]
+        + dir[1] * cam.forward[1]
+        + dir[2] * cam.forward[2];
+    let denom = if fwd_dot > 1e-4 { fwd_dot } else { 1e-4 };
+    let scene_dist = forward_depth / denom;
+    let max_dist = plan.presentation.max_distance;
+    let dist = if scene_dist < max_dist {
+        scene_dist
+    } else {
+        max_dist
+    };
+    // tau = integral_0^dist sigma*exp(-falloff*(z0+dz*s)) ds
+    // (height_base 0 on the Extract path, density_at form).
+    let z0 = cam.position[2];
+    let dz = dir[2];
+    let tau = if plan.height_falloff == 0.0 {
+        plan.sigma * dist
+    } else if dz.abs() < 1e-6 {
+        plan.sigma * (-plan.height_falloff * z0).exp() * dist
+    } else {
+        plan.sigma
+            * ((-plan.height_falloff * z0).exp()
+                - (-plan.height_falloff * (z0 + dz * dist)).exp())
+            / (plan.height_falloff * dz)
+    };
+    let t = (-tau).exp();
+    let albedo = plan.presentation.albedo;
+    let mut out = [0.0f32; 3];
+    let mut c = 0usize;
+    while c < 3 {
+        let ambient = plan.ambient_color[c] * plan.ambient_intensity;
+        // albedo*intensity*tint*(1-T)*S (calibrated gain),
+        // linear HDR composite, presented once.
+        let v = albedo * plan.presentation.intensity
+            * plan.presentation.tint[c] * (1.0 - t) * ambient
+            + t * unpresent_byte(surf[c], exposure_stops);
+        out[c] = present_byte(v, exposure_stops) as f32;
+        c += 1;
+    }
+    out
+}
+
+fn depth_at(depth: &[u8], idx: usize) -> f32 {
+    f32::from_le_bytes([
+        depth[idx * 4],
+        depth[idx * 4 + 1],
+        depth[idx * 4 + 2],
+        depth[idx * 4 + 3],
+    ])
+}
+
+/// Judge the four readbacks (header). All frames fog-buffer
+/// size; depth is the R32F texture copy (4B/pixel).
+pub fn verify_package_fog(
+    fog: &PackageFog,
+    surf: &[u8],
+    depth: &[u8],
+    low_off: &[u8],
+    high_off: &[u8],
+    scene_on: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<PackageFogReport, String> {
+    let pixels = (width as usize) * (height as usize);
+    let want = pixels * 4;
+    if width < 32
+        || height < 32
+        || surf.len() != want
+        || depth.len() != want
+        || low_off.len() != want
+        || high_off.len() != want
+        || scene_on.len() != want
+    {
+        return Err(format!(
+            "gpu package fog verify: size {}x{} lens \
+             {}/{}/{}/{}/{} want {}",
+            width,
+            height,
+            surf.len(),
+            depth.len(),
+            low_off.len(),
+            high_off.len(),
+            scene_on.len(),
+            want
+        ));
+    }
+    let max_dist = fog.plan_low.presentation.max_distance;
+    let mut err_low = [0.0f32; 3];
+    let mut err_high = [0.0f32; 3];
+    let mut foreground = 0usize;
+    let mut sky = 0usize;
+    let mut fg_depth_sum = 0.0f32;
+    let mut trunc_n = 0usize;
+    let mut trunc_pred = 0.0f32;
+    let mut trunc_sep = 0.0f32;
+    let mut lights_delta = 0.0f32;
+    let scene_off = if fog.scene_is_high { high_off } else { low_off };
+    let mut idx = 0usize;
+    while idx < pixels {
+        let d = depth_at(depth, idx);
+        if !(d.is_finite() && d > 0.0 && d <= max_dist + 0.01) {
+            return Err(format!(
+                "gpu package fog verify: depth[{}]={} outside \
+                 (0, {}] (linear-depth texture not written?)",
+                idx, d, max_dist
+            ));
+        }
+        let px = (idx as u32) % width;
+        let py = (idx as u32) / width;
+        let surf_rgb = [
+            surf[idx * 4],
+            surf[idx * 4 + 1],
+            surf[idx * 4 + 2],
+        ];
+        let want_low = expected_bytes(
+            &fog.plan_low, &fog.cam, width, height, px, py, d,
+            surf_rgb, fog.exposure_stops,
+        );
+        let want_high = expected_bytes(
+            &fog.plan_high, &fog.cam, width, height, px, py, d,
+            surf_rgb, fog.exposure_stops,
+        );
+        let mut c = 0usize;
+        while c < 3 {
+            let dl = low_off[idx * 4 + c] as f32 - want_low[c];
+            err_low[c] += if dl < 0.0 { -dl } else { dl };
+            let dh = high_off[idx * 4 + c] as f32 - want_high[c];
+            err_high[c] += if dh < 0.0 { -dh } else { dh };
+            let dd = scene_on[idx * 4 + c] as f32
+                - scene_off[idx * 4 + c] as f32;
+            lights_delta += if dd < 0.0 { -dd } else { dd };
+            c += 1;
+        }
+        if d >= max_dist * 0.999 {
+            sky += 1;
+        } else if d < max_dist * 0.5 {
+            foreground += 1;
+            fg_depth_sum += d;
+            // Truncation probe at high sigma: actual must
+            // sit on the truncated form, far from the
+            // untruncated (sky-depth) form.
+            let want_untrunc = expected_bytes(
+                &fog.plan_high,
+                &fog.cam,
+                width,
+                height,
+                px,
+                py,
+                max_dist,
+                surf_rgb,
+                fog.exposure_stops,
+            );
+            let mut pred = 0.0f32;
+            let mut sep = 0.0f32;
+            let mut c = 0usize;
+            while c < 3 {
+                let p = want_high[c] - want_untrunc[c];
+                let p = if p < 0.0 { -p } else { p };
+                if p > pred {
+                    pred = p;
+                }
+                let a_trunc =
+                    high_off[idx * 4 + c] as f32 - want_high[c];
+                let a_untrunc =
+                    high_off[idx * 4 + c] as f32 - want_untrunc[c];
+                let s = (if a_untrunc < 0.0 {
+                    -a_untrunc
+                } else {
+                    a_untrunc
+                }) - (if a_trunc < 0.0 { -a_trunc } else { a_trunc });
+                if s > sep {
+                    sep = s;
+                }
+                c += 1;
+            }
+            if pred > 6.0 {
+                trunc_n += 1;
+                trunc_pred += pred;
+                trunc_sep += sep;
+            }
+        }
+        idx += 1;
+    }
+    let n = pixels as f32;
+    let report = PackageFogReport {
+        err_low: [err_low[0] / n, err_low[1] / n, err_low[2] / n],
+        err_high: [
+            err_high[0] / n,
+            err_high[1] / n,
+            err_high[2] / n,
+        ],
+        foreground_pixels: foreground,
+        sky_pixels: sky,
+        foreground_depth_mean: if foreground > 0 {
+            fg_depth_sum / foreground as f32
+        } else {
+            0.0
+        },
+        truncation_pixels: trunc_n,
+        truncation_predicted: if trunc_n > 0 {
+            trunc_pred / trunc_n as f32
+        } else {
+            0.0
+        },
+        truncation_sep: if trunc_n > 0 {
+            trunc_sep / trunc_n as f32
+        } else {
+            0.0
+        },
+        lights_delta: lights_delta / (n * 3.0),
+    };
+    let mut c = 0usize;
+    while c < 3 {
+        if !(report.err_low[c] <= 2.5) || !(report.err_high[c] <= 2.5) {
+            return Err(format!(
+                "gpu package fog verify: dual-sigma closed-form \
+                 err_low=({:.2},{:.2},{:.2}) \
+                 err_high=({:.2},{:.2},{:.2}) bytes, gate 2.5 \
+                 (sigma mapping or depth truncation off?)",
+                report.err_low[0],
+                report.err_low[1],
+                report.err_low[2],
+                report.err_high[0],
+                report.err_high[1],
+                report.err_high[2]
+            ));
+        }
+        c += 1;
+    }
+    if report.foreground_pixels == 0 {
+        return Err(String::from(
+            "gpu package fog verify: no foreground pixels \
+             (depth < max_distance/2); package geometry did \
+             not write linear depth, refusing to claim proof",
+        ));
+    }
+    if report.truncation_pixels < 64 {
+        return Err(format!(
+            "gpu package fog verify: only {} pixels with \
+             predicted truncation separation > 6 bytes; \
+             occlusion truncation not measurable on this \
+             package, refusing to claim proof",
+            report.truncation_pixels
+        ));
+    }
+    if !(report.truncation_sep >= 4.0
+        && report.truncation_sep >= report.truncation_predicted * 0.5)
+    {
+        return Err(format!(
+            "gpu package fog verify: truncation separation \
+             {:.1} bytes vs predicted {:.1} (fog penetrating \
+             package foreground?)",
+            report.truncation_sep, report.truncation_predicted
+        ));
+    }
+    if !fog.lights.is_empty() && !(report.lights_delta > 0.01) {
+        return Err(format!(
+            "gpu package fog verify: lights-on vs lights-off \
+             mean delta {:.3} bytes; light inscatter not \
+             measurable, refusing to claim proof",
+            report.lights_delta
+        ));
+    }
+    Ok(report)
+}
+
+/// Pure selftest (no device): lowering pins on the sample
+/// package + synthetic verify frames with negative probes
+/// (swapped sigmas / untruncated high frame must fail).
+pub fn selftest() -> Result<usize, String> {
+    fn check(ok: bool, what: &str) -> Result<(), String> {
+        if ok {
+            Ok(())
+        } else {
+            Err(format!("hb_gpu package fog selftest failed: {}", what))
+        }
+    }
+    let mut n = 0usize;
+    check(
+        crate::shader::validate_spirv(
+            crate::package_fog_shader::PACKAGE_FOG_FRAGMENT_SPIRV,
+            "package fog fragment",
+        )
+        .is_ok(),
+        "package fog fragment spirv",
+    )?;
+    n += 1;
+    check(
+        crate::package_fog_shader::PACKAGE_FOG_FRAGMENT_SPIRV.len()
+            == 3833
+            && crate::package_fog_shader::PACKAGE_FOG_PUSH_BYTES == 48
+            && crate::package_fog_shader::PACKAGE_FOG_DEPTH_LOCATION == 1,
+        "package fog spirv/push/location pins",
+    )?;
+    n += 1;
+    let package = crate::scene_package::parse_gpu_scene_json(
+        crate::scene_selftest::sample_package_json().as_str(),
+    )?;
+    let consumed = crate::scene_consume::consume_scene(
+        &package,
+        None,
+        |_file| Ok(crate::scene_selftest::sample_glb()),
+    )?;
+    let fog = resolve_package_fog(&package, &consumed, 854, 480)?;
+    check(
+        (fog.sigma_scene - 0.08).abs() < 1e-6
+            && (fog.plan_low.sigma - 0.08).abs() < 1e-6
+            && (fog.plan_high.sigma - 0.24).abs() < 1e-6
+            && !fog.scene_is_high,
+        "dual sigma from package sigma verbatim",
+    )?;
+    n += 1;
+    // Z-up rotation: cam height is package Y (eye y=1.8),
+    // forward z is package forward Y component.
+    check(
+        (fog.cam.position[2] - 1.8).abs() < 1e-6
+            && (fog.cam.forward[2] - fog.forward_yup[1]).abs() < 1e-6
+            && (fog.cam.forward[1] + fog.forward_yup[2]).abs() < 1e-6,
+        "march camera rotated Y-up to Z-up",
+    )?;
+    n += 1;
+    check(
+        fog.lights.len() == 3
+            && fog.lights[0].kind == 1
+            && fog.lights[1].kind == 1
+            && fog.lights[2].kind == 0,
+        "area->point, point, sun->dir light lowering",
+    )?;
+    n += 1;
+    let uniform = march_uniform(&fog, &fog.plan_low, true, false)?;
+    check(
+        uniform.len() == crate::fog_pass::MARCH_SHADOW_UNIFORM_BYTES
+            && (crate::fog_pass::read_f32(&uniform, 0) - 0.08).abs()
+                < 1e-6,
+        "march uniform sigma verbatim",
+    )?;
+    n += 1;
+    let uniform0 = march_uniform(&fog, &fog.plan_low, false, true)?;
+    check(
+        crate::fog_pass::read_f32(&uniform0, 0) == 0.0
+            && crate::fog_pass::read_f32(
+                &uniform0,
+                crate::fog_pass::OFF_LIGHT_COUNT,
+            ) == 0.0,
+        "sigma0/lights-off probe uniform",
+    )?;
+    n += 1;
+    let scene_bytes = scene_uniform_for_fog(&consumed);
+    check(
+        crate::scene_consume::read_f32(&scene_bytes, OFF_ENV + 4) == 0.0
+            && crate::scene_consume::read_f32(&scene_bytes, OFF_ENV)
+                == crate::scene_consume::read_f32(
+                    &consumed.scene_uniform,
+                    OFF_ENV,
+                ),
+        "analytic fog flag cleared, sigma byte verbatim",
+    )?;
+    n += 1;
+    let push = push_bytes(1, consumed.camera.eye, fog.forward_yup);
+    check(
+        push[0] == 1
+            && (crate::scene_consume::read_f32(&push, 32)
+                - fog.forward_yup[0])
+                .abs()
+                < 1e-6,
+        "MRT push material/forward offsets",
+    )?;
+    n += 1;
+    // Synthetic verify: left half foreground depth 4, right
+    // half sky; frames from the closed form itself.
+    let (w, h) = (128u32, 96u32);
+    let pixels = (w * h) as usize;
+    let mut surf: Vec<u8> = Vec::new();
+    let mut depth: Vec<u8> = Vec::new();
+    let mut low: Vec<u8> = Vec::new();
+    let mut high: Vec<u8> = Vec::new();
+    let mut high_untrunc: Vec<u8> = Vec::new();
+    let max_dist = fog.plan_low.presentation.max_distance;
+    let mut idx = 0usize;
+    while idx < pixels {
+        let px = (idx as u32) % w;
+        let py = (idx as u32) / w;
+        let d = if px < w / 2 { 4.0f32 } else { max_dist };
+        let rgb = [41u8, 33, 26];
+        surf.extend_from_slice(&[41, 33, 26, 255]);
+        depth.extend_from_slice(&d.to_le_bytes());
+        let el = expected_bytes(
+            &fog.plan_low, &fog.cam, w, h, px, py, d, rgb,
+            fog.exposure_stops,
+        );
+        let eh = expected_bytes(
+            &fog.plan_high, &fog.cam, w, h, px, py, d, rgb,
+            fog.exposure_stops,
+        );
+        let eu = expected_bytes(
+            &fog.plan_high, &fog.cam, w, h, px, py, max_dist, rgb,
+            fog.exposure_stops,
+        );
+        low.extend_from_slice(&[
+            el[0] as u8, el[1] as u8, el[2] as u8, 255,
+        ]);
+        high.extend_from_slice(&[
+            eh[0] as u8, eh[1] as u8, eh[2] as u8, 255,
+        ]);
+        high_untrunc.extend_from_slice(&[
+            eu[0] as u8, eu[1] as u8, eu[2] as u8, 255,
+        ]);
+        idx += 1;
+    }
+    // Lights-on scene frame: brighten low frame uniformly
+    // (delta probe only; closed form judges lights-off).
+    let mut scene_on = low.clone();
+    let mut i = 0usize;
+    while i < pixels {
+        let mut c = 0usize;
+        while c < 3 {
+            let v = scene_on[i * 4 + c] as u32 + 20;
+            scene_on[i * 4 + c] = if v > 255 { 255 } else { v as u8 };
+            c += 1;
+        }
+        i += 1;
+    }
+    let rep = verify_package_fog(
+        &fog, &surf, &depth, &low, &high, &scene_on, w, h,
+    )?;
+    check(
+        rep.err_low[2] <= 2.5
+            && rep.err_high[2] <= 2.5
+            && rep.foreground_pixels == pixels / 2
+            && rep.truncation_sep >= 4.0,
+        "synthetic dual-sigma/truncation verify",
+    )?;
+    n += 1;
+    check(
+        verify_package_fog(
+            &fog, &surf, &depth, &high, &low, &scene_on, w, h,
+        )
+        .is_err(),
+        "swapped sigmas rejected",
+    )?;
+    n += 1;
+    check(
+        verify_package_fog(
+            &fog,
+            &surf,
+            &depth,
+            &low,
+            &high_untrunc,
+            &scene_on,
+            w,
+            h,
+        )
+        .is_err(),
+        "untruncated fog rejected",
+    )?;
+    n += 1;
+    // Shaft calibration + negative probes (header audit).
+    // Reference source S_sun 1.276 + ambient 0.040 = 1.316.
+    let s_ref = 1.316f32;
+    let gain = calibrate_intensity(0.5, 0.08, 100.0, s_ref, SHAFT_TARGET_L);
+    check((gain - 1.11).abs() < 0.04, "calibrated gain 1.11")?; n += 1;
+    let shaft = predicted_inscatter(0.5, gain, 0.08, 10.0, s_ref);
+    check(shaft > 0.28 && shaft < 0.45, "shaft L in budget")?; n += 1;
+    // Negative: unshadowed valley = shaft (ratio exactly 1
+    // at any gain/albedo/sigma; params cannot separate).
+    check(shaft == predicted_inscatter(0.5, gain, 0.08, 10.0, s_ref),
+        "unshadowed separation ratio 1")?; n += 1;
+    // Shadowed valley (ambient only): shaft/valley > 4.
+    check(shaft / predicted_inscatter(0.5, gain, 0.08, 10.0, 0.040) > 4.0,
+        "shadowed shaft/valley > 4")?; n += 1;
+    check((calibrate_intensity(0.5, 0.08, 100.0, s_ref * 2.0, SHAFT_TARGET_L)
+            - gain * 0.5).abs() < 0.003
+        && calibrate_intensity(0.5, 0.08, 100.0, 0.001, SHAFT_TARGET_L) == 1.4
+        && calibrate_intensity(0.5, 0.08, 100.0, 1000.0, SHAFT_TARGET_L) == 0.02
+        && calibrate_intensity(0.5, 0.08, 100.0, 0.0, SHAFT_TARGET_L) == 1.4,
+        "calibration halving/clamps")?; n += 1;
+    check(fog.plan_low.presentation.intensity
+            == fog.plan_high.presentation.intensity
+        && fog.plan_low.presentation.intensity > 0.0
+        && fog.plan_low.presentation.intensity <= 1.4
+        && fog.plan_low.presentation.steps == 32
+        && fog.plan_low.presentation.albedo == 0.5
+        && fog.plan_low.presentation.anisotropy_g == 0.5,
+        "calibrated intensity/dial pins")?; n += 1;
+    // Ambient stated-only + local coeffs (line4 calibration):
+    // fixture states backgroundStrength 0.5, so ambient is
+    // kept; unstating it must zero the march ambient exactly
+    // (background is clear colour, not fog ambient), and the
+    // local coefficients stay at their registered values.
+    check(fog.plan_low.ambient_intensity > 0.0
+        && LOCAL_OMNI_COEFF == 0.2 && LOCAL_SPOT_COEFF == 0.5,
+        "stated ambient kept, local coeff pins")?; n += 1;
+    let mut no_ambient = package.clone();
+    no_ambient.environment.background_strength = None;
+    let fog_no_ambient =
+        resolve_package_fog(&no_ambient, &consumed, 854, 480)?;
+    check(fog_no_ambient.plan_low.ambient_intensity == 0.0
+        && fog_no_ambient.plan_high.ambient_intensity == 0.0,
+        "unstated background strength = zero march ambient")?;
+    n += 1;
+    // No-sigma package refuses loudly.
+    let mut no_fog = package.clone();
+    no_fog.environment.fog_sigma = None;
+    check(
+        resolve_package_fog(&no_fog, &consumed, 854, 480).is_err(),
+        "no-sigma package refused",
+    )?;
+    n += 1;
+    Ok(n)
+}

@@ -1,0 +1,523 @@
+// CPU math for the hb_pc_renderer execution-plan layer: Vec3 as a
+// tuple and Mat4 as column-major [f64; 16], matching the data
+// layout of playcanvas/engine (MIT) c76b6ff core/math/mat4.js
+// (mul2(a, b) = a * b, b applied first; transformPoint does NOT
+// divide by w upstream, so the dividing variant is named apart).
+// The crate stays dependency-free (core/std only in tools/build.ml),
+// so this small surface is local instead of importing hb_pc_core.
+//
+// Everything here is plain CPU evaluation: shadow cascade fitting,
+// env-atlas bake planning, planar mirror/oblique matrices and
+// lighting uniform packing build on it. No GPU execution is
+// implied; bob traced remains the sole acceptance render.
+
+use crate::error::{check_finite3, PcError, PcResult};
+
+pub type Vec3 = (f64, f64, f64);
+pub type Mat4 = [f64; 16];
+/// Axis-aligned box (min, max), upstream BoundingBox getMin/getMax.
+pub type Aabb = (Vec3, Vec3);
+
+pub const DEG_TO_RAD: f64 = 0.017453292519943295;
+pub const RAD_TO_DEG: f64 = 57.29577951308232;
+
+pub fn v_add(a: Vec3, b: Vec3) -> Vec3 {
+    (a.0 + b.0, a.1 + b.1, a.2 + b.2)
+}
+
+pub fn v_sub(a: Vec3, b: Vec3) -> Vec3 {
+    (a.0 - b.0, a.1 - b.1, a.2 - b.2)
+}
+
+pub fn v_scale(a: Vec3, s: f64) -> Vec3 {
+    (a.0 * s, a.1 * s, a.2 * s)
+}
+
+pub fn v_dot(a: Vec3, b: Vec3) -> f64 {
+    a.0 * b.0 + a.1 * b.1 + a.2 * b.2
+}
+
+pub fn v_cross(a: Vec3, b: Vec3) -> Vec3 {
+    (
+        a.1 * b.2 - a.2 * b.1,
+        a.2 * b.0 - a.0 * b.2,
+        a.0 * b.1 - a.1 * b.0,
+    )
+}
+
+pub fn v_len(a: Vec3) -> f64 {
+    v_dot(a, a).sqrt()
+}
+
+pub fn v_norm(what: &str, a: Vec3) -> PcResult<Vec3> {
+    check_finite3(what, a)?;
+    let l = v_len(a);
+    if l <= 0.0 {
+        return Err(PcError::named("zero-length vector", what));
+    }
+    Ok(v_scale(a, 1.0 / l))
+}
+
+/// Camera/light basis gate: right, up, forward must be orthonormal
+/// and right-handed as a camera (right x up = -forward, camera
+/// looks down local -Z). A mirrored basis (planar reflection)
+/// fails here on purpose; planar code validates its own way.
+pub fn check_camera_basis(
+    what: &str,
+    right: Vec3,
+    up: Vec3,
+    forward: Vec3,
+) -> PcResult<()> {
+    check_finite3(what, right)?;
+    check_finite3(what, up)?;
+    check_finite3(what, forward)?;
+    let tol = 1e-6;
+    if (v_len(right) - 1.0).abs() > tol || (v_len(up) - 1.0).abs() > tol
+        || (v_len(forward) - 1.0).abs() > tol
+        || v_dot(right, up).abs() > tol
+        || v_dot(right, forward).abs() > tol
+        || v_dot(up, forward).abs() > tol
+        || (v_dot(v_cross(right, up), forward) + 1.0).abs() > tol
+    {
+        return Err(PcError::named("basis not orthonormal camera basis", what));
+    }
+    Ok(())
+}
+
+pub fn mat_identity() -> Mat4 {
+    [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0,
+    ]
+}
+
+/// a * b (column-major): b is applied to points first.
+pub fn mat_mul(a: &Mat4, b: &Mat4) -> Mat4 {
+    let mut out = [0.0f64; 16];
+    let mut col = 0usize;
+    while col < 4 {
+        let mut row = 0usize;
+        while row < 4 {
+            let mut acc = 0.0;
+            let mut k = 0usize;
+            while k < 4 {
+                acc += a[k * 4 + row] * b[col * 4 + k];
+                k += 1;
+            }
+            out[col * 4 + row] = acc;
+            row += 1;
+        }
+        col += 1;
+    }
+    out
+}
+
+/// Upstream Mat4.transformPoint: affine part only, no w divide.
+pub fn mat_transform_point(m: &Mat4, p: Vec3) -> Vec3 {
+    (
+        p.0 * m[0] + p.1 * m[4] + p.2 * m[8] + m[12],
+        p.0 * m[1] + p.1 * m[5] + p.2 * m[9] + m[13],
+        p.0 * m[2] + p.1 * m[6] + p.2 * m[10] + m[14],
+    )
+}
+
+/// Full homogeneous transform with w divide (projective sampling:
+/// planar reflection UV, shadow-map UV probes). w = 0 is loud.
+pub fn mat_transform_point_w(m: &Mat4, p: Vec3) -> PcResult<Vec3> {
+    let w = p.0 * m[3] + p.1 * m[7] + p.2 * m[11] + m[15];
+    if w == 0.0 || !w.is_finite() {
+        return Err(PcError::new("homogeneous w is zero or non-finite"));
+    }
+    let q = mat_transform_point(m, p);
+    Ok((q.0 / w, q.1 / w, q.2 / w))
+}
+
+pub fn mat_transform_vector(m: &Mat4, v: Vec3) -> Vec3 {
+    (
+        v.0 * m[0] + v.1 * m[4] + v.2 * m[8],
+        v.0 * m[1] + v.1 * m[5] + v.2 * m[9],
+        v.0 * m[2] + v.1 * m[6] + v.2 * m[10],
+    )
+}
+
+/// Mat4.setOrtho, copied formula.
+pub fn mat_ortho(
+    left: f64,
+    right: f64,
+    bottom: f64,
+    top: f64,
+    near: f64,
+    far: f64,
+) -> PcResult<Mat4> {
+    if right == left || top == bottom || far == near {
+        return Err(PcError::new("ortho frustum has a zero extent"));
+    }
+    let mut m = [0.0f64; 16];
+    m[0] = 2.0 / (right - left);
+    m[5] = 2.0 / (top - bottom);
+    m[10] = -2.0 / (far - near);
+    m[12] = -(right + left) / (right - left);
+    m[13] = -(top + bottom) / (top - bottom);
+    m[14] = -(far + near) / (far - near);
+    m[15] = 1.0;
+    Ok(m)
+}
+
+/// Mat4.setFrustum, copied formula.
+pub fn mat_frustum(
+    left: f64,
+    right: f64,
+    bottom: f64,
+    top: f64,
+    znear: f64,
+    zfar: f64,
+) -> PcResult<Mat4> {
+    if right == left || top == bottom || zfar == znear || znear <= 0.0 {
+        return Err(PcError::new("perspective frustum is degenerate"));
+    }
+    let temp1 = 2.0 * znear;
+    let temp2 = right - left;
+    let temp3 = top - bottom;
+    let temp4 = zfar - znear;
+    let mut m = [0.0f64; 16];
+    m[0] = temp1 / temp2;
+    m[5] = temp1 / temp3;
+    m[8] = (right + left) / temp2;
+    m[9] = (top + bottom) / temp3;
+    m[10] = (-zfar - znear) / temp4;
+    m[11] = -1.0;
+    m[14] = (-temp1 * zfar) / temp4;
+    Ok(m)
+}
+
+/// Mat4.setPerspective via _getPerspectiveHalfSize + setFrustum;
+/// Camera projection offsets (data[8]/data[9]) are applied by the
+/// caller-visible offset parameters, as Camera._evaluateProjection
+/// Matrix does.
+pub fn mat_perspective(
+    fov_deg: f64,
+    aspect: f64,
+    near: f64,
+    far: f64,
+    horizontal_fov: bool,
+    offset: (f64, f64),
+) -> PcResult<Mat4> {
+    if !(fov_deg > 0.0 && fov_deg < 180.0) || aspect <= 0.0 || near <= 0.0
+        || far <= near || !offset.0.is_finite() || !offset.1.is_finite()
+    {
+        return Err(PcError::new("perspective camera parameters invalid"));
+    }
+    let t = (fov_deg * DEG_TO_RAD * 0.5).tan();
+    let (hx, hy) = if horizontal_fov {
+        let x = near * t;
+        (x, x / aspect)
+    } else {
+        let y = near * t;
+        (y * aspect, y)
+    };
+    let mut m = mat_frustum(-hx, hx, -hy, hy, near, far)?;
+    m[8] = offset.0;
+    m[9] = offset.1;
+    Ok(m)
+}
+
+/// Mat4.setViewport: NDC -> normalised texture viewport rect.
+pub fn mat_viewport(x: f64, y: f64, width: f64, height: f64) -> Mat4 {
+    let mut m = [0.0f64; 16];
+    m[0] = width * 0.5;
+    m[5] = height * 0.5;
+    m[10] = 0.5;
+    m[12] = x + width * 0.5;
+    m[13] = y + height * 0.5;
+    m[14] = 0.5;
+    m[15] = 1.0;
+    m
+}
+
+/// View matrix for a camera at pos with the given basis: rows are
+/// right / up / -forward dotted with (p - pos).
+pub fn mat_view(right: Vec3, up: Vec3, forward: Vec3, pos: Vec3) -> Mat4 {
+    let mut m = [0.0f64; 16];
+    m[0] = right.0;
+    m[1] = up.0;
+    m[2] = -forward.0;
+    m[4] = right.1;
+    m[5] = up.1;
+    m[6] = -forward.1;
+    m[8] = right.2;
+    m[9] = up.2;
+    m[10] = -forward.2;
+    m[12] = -v_dot(right, pos);
+    m[13] = -v_dot(up, pos);
+    m[14] = v_dot(forward, pos);
+    m[15] = 1.0;
+    m
+}
+
+/// Mat4.setReflection: mirror across plane normal . x = distance
+/// (normal must be unit length; checked). Sign note: upstream
+/// setReflection takes the plane constant of normal . x + d = 0,
+/// so its translation is -2*d*normal; here distance is the
+/// signed offset normal . x = distance (same convention as
+/// reflect_point), translation +2*distance*normal.
+pub fn mat_reflection(normal: Vec3, distance: f64) -> PcResult<Mat4> {
+    let n = v_norm("reflection plane normal", normal)?;
+    if !distance.is_finite() {
+        return Err(PcError::new("reflection plane distance non-finite"));
+    }
+    let (a, b, c) = n;
+    let mut m = [0.0f64; 16];
+    m[0] = 1.0 - 2.0 * a * a;
+    m[1] = -2.0 * a * b;
+    m[2] = -2.0 * a * c;
+    m[4] = -2.0 * a * b;
+    m[5] = 1.0 - 2.0 * b * b;
+    m[6] = -2.0 * b * c;
+    m[8] = -2.0 * a * c;
+    m[9] = -2.0 * b * c;
+    m[10] = 1.0 - 2.0 * c * c;
+    m[12] = 2.0 * a * distance;
+    m[13] = 2.0 * b * distance;
+    m[14] = 2.0 * c * distance;
+    m[15] = 1.0;
+    Ok(m)
+}
+
+pub fn reflect_point(p: Vec3, normal: Vec3, distance: f64) -> PcResult<Vec3> {
+    let n = v_norm("reflection plane normal", normal)?;
+    check_finite3("reflect point", p)?;
+    Ok(v_sub(p, v_scale(n, 2.0 * (v_dot(n, p) - distance))))
+}
+
+pub fn reflect_vector(v: Vec3, normal: Vec3) -> PcResult<Vec3> {
+    let n = v_norm("reflection plane normal", normal)?;
+    check_finite3("reflect vector", v)?;
+    Ok(v_sub(v, v_scale(n, 2.0 * v_dot(n, v))))
+}
+
+/// Camera.getFrustumCorners in camera-local space, upstream corner
+/// order (near quad then far quad), perspective form. Ortho form
+/// is frustum_corners_ortho_local.
+pub fn frustum_corners_local(
+    fov_deg: f64,
+    aspect: f64,
+    near: f64,
+    far: f64,
+    horizontal_fov: bool,
+    offset: (f64, f64),
+) -> PcResult<Vec<Vec3>> {
+    if !(fov_deg > 0.0 && fov_deg < 180.0) || aspect <= 0.0 || near <= 0.0
+        || far <= near
+    {
+        return Err(PcError::new("frustum corner parameters invalid"));
+    }
+    let t = (fov_deg * DEG_TO_RAD * 0.5).tan();
+    let half = |d: f64| -> (f64, f64) {
+        if horizontal_fov {
+            let x = d * t;
+            (x, x / aspect)
+        } else {
+            let y = d * t;
+            (y * aspect, y)
+        }
+    };
+    let (nx, ny) = half(near);
+    let (fx, fy) = half(far);
+    Ok(corners_from_half(nx, ny, near, fx, fy, far, offset))
+}
+
+pub fn frustum_corners_ortho_local(
+    ortho_height: f64,
+    aspect: f64,
+    near: f64,
+    far: f64,
+    offset: (f64, f64),
+) -> PcResult<Vec<Vec3>> {
+    if ortho_height <= 0.0 || aspect <= 0.0 || far <= near {
+        return Err(PcError::new("ortho frustum corner parameters invalid"));
+    }
+    let y = ortho_height;
+    let x = y * aspect;
+    Ok(corners_from_half(x, y, near, x, y, far, offset))
+}
+
+fn corners_from_half(
+    nx: f64,
+    ny: f64,
+    near: f64,
+    fx: f64,
+    fy: f64,
+    far: f64,
+    offset: (f64, f64),
+) -> Vec<Vec3> {
+    let ncx = offset.0 * nx;
+    let ncy = offset.1 * ny;
+    let fcx = offset.0 * fx;
+    let fcy = offset.1 * fy;
+    vec![
+        (ncx + nx, ncy - ny, -near),
+        (ncx + nx, ncy + ny, -near),
+        (ncx - nx, ncy + ny, -near),
+        (ncx - nx, ncy - ny, -near),
+        (fcx + fx, fcy - fy, -far),
+        (fcx + fx, fcy + fy, -far),
+        (fcx - fx, fcy + fy, -far),
+        (fcx - fx, fcy - fy, -far),
+    ]
+}
+
+/// Local frustum corners to world: pos + right*x + up*y - forward*z
+/// (local z is -near/-far, so -forward*z moves along forward).
+pub fn corners_to_world(
+    local: &Vec<Vec3>,
+    right: Vec3,
+    up: Vec3,
+    forward: Vec3,
+    pos: Vec3,
+) -> Vec<Vec3> {
+    let mut out: Vec<Vec3> = Vec::new();
+    let mut i = 0;
+    while i < local.len() {
+        let p = local[i];
+        out.push(v_add(
+            pos,
+            v_add(
+                v_scale(right, p.0),
+                v_add(v_scale(up, p.1), v_scale(forward, -p.2)),
+            ),
+        ));
+        i += 1;
+    }
+    out
+}
+
+pub fn check_aabb(what: &str, aabb: Aabb) -> PcResult<()> {
+    check_finite3(what, aabb.0)?;
+    check_finite3(what, aabb.1)?;
+    if aabb.0.0 > aabb.1.0 || aabb.0.1 > aabb.1.1 || aabb.0.2 > aabb.1.2 {
+        return Err(PcError::named("inverted AABB", what));
+    }
+    Ok(())
+}
+
+pub fn aabb_union(a: Aabb, b: Aabb) -> Aabb {
+    (
+        (a.0.0.min(b.0.0), a.0.1.min(b.0.1), a.0.2.min(b.0.2)),
+        (a.1.0.max(b.1.0), a.1.1.max(b.1.1), a.1.2.max(b.1.2)),
+    )
+}
+
+pub fn aabb_center_half(aabb: Aabb) -> (Vec3, Vec3) {
+    let center = v_scale(v_add(aabb.0, aabb.1), 0.5);
+    let half = v_scale(v_sub(aabb.1, aabb.0), 0.5);
+    (center, half)
+}
+
+/// projectExtent(axis, halfExtents) from shadow-renderer-
+/// directional: half extent of a box projected on a unit axis.
+pub fn project_extent(axis: Vec3, half_extents: Vec3) -> f64 {
+    axis.0.abs() * half_extents.0 + axis.1.abs() * half_extents.1
+        + axis.2.abs() * half_extents.2
+}
+
+/// getDepthRange: min/max view-space z of the 8 AABB corners.
+pub fn depth_range(view: &Mat4, aabb: Aabb) -> (f64, f64) {
+    let mut minz = 9999999999.0f64;
+    let mut maxz = -9999999999.0f64;
+    let mut i = 0;
+    while i < 8 {
+        let p = (
+            if i & 1 == 0 { aabb.0.0 } else { aabb.1.0 },
+            if i & 2 == 0 { aabb.0.1 } else { aabb.1.1 },
+            if i & 4 == 0 { aabb.0.2 } else { aabb.1.2 },
+        );
+        let z = mat_transform_point(view, p).2;
+        if z < minz {
+            minz = z;
+        }
+        if z > maxz {
+            maxz = z;
+        }
+        i += 1;
+    }
+    (minz, maxz)
+}
+
+fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-9
+}
+
+pub fn selftest() -> PcResult<usize> {
+    let mut passed = 0usize;
+    // identity / mul order: translate then scale vs scale then translate
+    let mut t = mat_identity();
+    t[12] = 10.0;
+    let mut s = mat_identity();
+    s[0] = 2.0;
+    let p = mat_transform_point(&mat_mul(&s, &t), (1.0, 0.0, 0.0));
+    let q = mat_transform_point(&mat_mul(&t, &s), (1.0, 0.0, 0.0));
+    if p != (22.0, 0.0, 0.0) || q != (12.0, 0.0, 0.0) {
+        return Err(PcError::new("selftest: mat_mul order wrong"));
+    }
+    passed += 1;
+    // view matrix: camera at origin looking along -Z (forward
+    // (0,0,-1)); a point 5 ahead lands at view z=-5.
+    let view = mat_view(
+        (1.0, 0.0, 0.0),
+        (0.0, 1.0, 0.0),
+        (0.0, 0.0, -1.0),
+        (0.0, 0.0, 0.0),
+    );
+    if mat_transform_point(&view, (1.0, 2.0, -5.0)) != (1.0, 2.0, -5.0) {
+        return Err(PcError::new("selftest: mat_view wrong"));
+    }
+    // ortho + viewport: shadow UV of centre is viewport centre
+    let proj = mat_ortho(-2.0, 2.0, -2.0, 2.0, 0.01, 10.0)?;
+    let shadow = mat_mul(&mat_viewport(0.0, 0.5, 0.5, 0.5), &proj);
+    let uv = mat_transform_point_w(&shadow, (0.0, 0.0, -5.0))?;
+    if !close(uv.0, 0.25) || !close(uv.1, 0.75) {
+        return Err(PcError::new("selftest: ortho/viewport UV wrong"));
+    }
+    passed += 1;
+    // perspective: near plane centre z_ndc=-1, far +1
+    let persp = mat_perspective(90.0, 1.0, 1.0, 11.0, false, (0.0, 0.0))?;
+    let zn = mat_transform_point_w(&persp, (0.0, 0.0, -1.0))?.2;
+    let zf = mat_transform_point_w(&persp, (0.0, 0.0, -11.0))?.2;
+    if !close(zn, -1.0) || !close(zf, 1.0) {
+        return Err(PcError::new("selftest: perspective depth wrong"));
+    }
+    passed += 1;
+    // reflection across y=0.12 (car platform plane): point above
+    // mirrors below, plane point fixed, matrix agrees.
+    let rp = reflect_point((1.0, 2.12, 3.0), (0.0, 1.0, 0.0), 0.12)?;
+    let rm = mat_reflection((0.0, 1.0, 0.0), 0.12)?;
+    let rq = mat_transform_point(&rm, (1.0, 2.12, 3.0));
+    if !close(rp.1, -1.88) || !close(rq.1, rp.1)
+        || reflect_point((0.0, 0.12, 0.0), (0.0, 1.0, 0.0), 0.12)?.1 != 0.12
+    {
+        return Err(PcError::new("selftest: reflection wrong"));
+    }
+    passed += 1;
+    // frustum corners: fov 90 aspect 2 near 1 far 10
+    let corners = frustum_corners_local(90.0, 2.0, 1.0, 10.0, false, (0.0, 0.0))?;
+    if corners.len() != 8
+        || !close(corners[0].0, 2.0) || !close(corners[0].1, -1.0)
+        || !close(corners[6].0, -20.0) || !close(corners[6].2, -10.0)
+    {
+        return Err(PcError::new("selftest: frustum corners wrong"));
+    }
+    passed += 1;
+    // negative probes
+    if check_camera_basis("b", (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+        .is_ok()
+        || v_norm("z", (0.0, 0.0, 0.0)).is_ok()
+        || mat_ortho(1.0, 1.0, -1.0, 1.0, 0.0, 1.0).is_ok()
+        || mat_perspective(190.0, 1.0, 1.0, 10.0, false, (0.0, 0.0)).is_ok()
+        || check_aabb("a", ((1.0, 0.0, 0.0), (0.0, 1.0, 1.0))).is_ok()
+        || mat_transform_point_w(&[0.0f64; 16], (0.0, 0.0, 0.0)).is_ok()
+    {
+        return Err(PcError::new("selftest: exec_math accepted bad input"));
+    }
+    passed += 1;
+    Ok(passed)
+}

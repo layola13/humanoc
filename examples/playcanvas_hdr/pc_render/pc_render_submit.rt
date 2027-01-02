@@ -1,0 +1,272 @@
+// playcanvas_hdr pc-render command submission:
+// texture uploads, render pass with per-draw descriptor
+// sets, readback (split from pc_render_device.rt for the
+// 1000-line rule).
+
+use hb_gpu::fog_device::FogDevice;
+use hb_gpu::pipeline::err_at;
+use hb_gpu::probe::ProbeOutcome;
+use hb_gpu::sys::*;
+
+use crate::pc_render_device::DrawGpu;
+use crate::pc_render_handles::{
+    image_barrier, image_barrier_layers, Handles,
+};
+
+const CLEAR: [f32; 4] = [0.192, 0.224, 0.288, 1.0];
+
+pub unsafe fn submit(
+    dev: &FogDevice,
+    h: &mut Handles,
+    width: u32,
+    height: u32,
+    uploads: &[(VkHandle, VkHandle, u32, u32, u32)],
+    draw_gpus: &[DrawGpu],
+) -> Result<Vec<u8>, ProbeOutcome> {
+    let device = dev.device;
+    let pool_info = CommandPoolCreateInfo {
+        s_type: ST_COMMAND_POOL_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        queue_family_index: dev.family,
+    };
+    let r = vkCreateCommandPool(
+        device,
+        &pool_info,
+        std::ptr::null(),
+        &mut h.command_pool,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateCommandPool(pc-render)", r));
+    }
+    let alloc_info = CommandBufferAllocateInfo {
+        s_type: ST_COMMAND_BUFFER_ALLOCATE_INFO,
+        p_next: std::ptr::null(),
+        command_pool: h.command_pool,
+        level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        command_buffer_count: 1,
+    };
+    let mut cmd: VkHandle = 0;
+    let r = vkAllocateCommandBuffers(device, &alloc_info, &mut cmd);
+    if r != VK_SUCCESS {
+        return Err(err_at(
+            "vkAllocateCommandBuffers(pc-render)",
+            r,
+        ));
+    }
+    let begin_info = CommandBufferBeginInfo {
+        s_type: ST_COMMAND_BUFFER_BEGIN_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        p_inheritance_info: std::ptr::null(),
+    };
+    let r = vkBeginCommandBuffer(cmd, &begin_info);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkBeginCommandBuffer(pc-render)", r));
+    }
+    // Texture uploads: undefined -> transfer-dst -> copy ->
+    // shader-read.
+    let mut u = 0usize;
+    while u < uploads.len() {
+        let (staging, image, w, hh, layers) = uploads[u];
+        image_barrier_layers(
+            cmd,
+            image,
+            layers,
+            VK_IMAGE_LAYOUT_UNDEFINED,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_PIPELINE_STAGE_TOP_OF_PIPE,
+            VK_PIPELINE_STAGE_TRANSFER,
+            0,
+            VK_ACCESS_TRANSFER_WRITE,
+        );
+        let mut layer = 0u32;
+        while layer < layers {
+            let region = BufferImageCopy {
+                buffer_offset: 0,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+                image_subresource: ImageSubresourceLayers {
+                    aspect_mask: VK_IMAGE_ASPECT_COLOR,
+                    mip_level: 0,
+                    base_array_layer: layer,
+                    layer_count: 1,
+                },
+                image_offset: Offset3D { x: 0, y: 0, z: 0 },
+                image_extent: Extent3D {
+                    width: w,
+                    height: hh,
+                    depth: 1,
+                },
+            };
+            vkCmdCopyBufferToImage(
+                cmd,
+                staging,
+                image,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                1,
+                &region,
+            );
+            layer += 1;
+        }
+        image_barrier_layers(
+            cmd,
+            image,
+            layers,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_PIPELINE_STAGE_TRANSFER,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER,
+            VK_ACCESS_TRANSFER_WRITE,
+            VK_ACCESS_SHADER_READ,
+        );
+        u += 1;
+    }
+    // Clear values: colour then depth (f32 depth + u32
+    // stencil packed as two f32 slots).
+    let clear_values: [f32; 8] = [
+        CLEAR[0], CLEAR[1], CLEAR[2], CLEAR[3], 1.0, 0.0, 0.0, 0.0,
+    ];
+    let pass_begin = RenderPassBeginInfo {
+        s_type: ST_RENDER_PASS_BEGIN_INFO,
+        p_next: std::ptr::null(),
+        render_pass: h.render_pass,
+        framebuffer: h.framebuffer,
+        render_area: Rect2D {
+            offset: Offset2D { x: 0, y: 0 },
+            extent: Extent2D { width, height },
+        },
+        clear_value_count: 2,
+        p_clear_values: clear_values.as_ptr(),
+    };
+    vkCmdBeginRenderPass(
+        cmd,
+        &pass_begin,
+        VK_SUBPASS_CONTENTS_INLINE,
+    );
+    vkCmdBindPipeline(
+        cmd,
+        VK_PIPELINE_BIND_POINT_GRAPHICS,
+        h.pipeline,
+    );
+    let mut d = 0usize;
+    while d < draw_gpus.len() {
+        let draw = &draw_gpus[d];
+        vkCmdBindDescriptorSets(
+            cmd,
+            VK_PIPELINE_BIND_POINT_GRAPHICS,
+            h.pipeline_layout,
+            0,
+            draw.sets.len() as u32,
+            draw.sets.as_ptr(),
+            0,
+            std::ptr::null(),
+        );
+        let vertex_offset = 0u64;
+        vkCmdBindVertexBuffers(
+            cmd,
+            0,
+            1,
+            &draw.vertex_buffer,
+            &vertex_offset,
+        );
+        vkCmdDraw(cmd, draw.vertex_count, 1, 0, 0);
+        d += 1;
+    }
+    vkCmdEndRenderPass(cmd);
+    image_barrier(
+        cmd,
+        h.image,
+        VK_IMAGE_ASPECT_COLOR,
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
+        VK_PIPELINE_STAGE_TRANSFER,
+        VK_ACCESS_COLOR_ATTACHMENT_WRITE,
+        VK_ACCESS_TRANSFER_READ,
+    );
+    let region = BufferImageCopy {
+        buffer_offset: 0,
+        buffer_row_length: 0,
+        buffer_image_height: 0,
+        image_subresource: ImageSubresourceLayers {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+        image_offset: Offset3D { x: 0, y: 0, z: 0 },
+        image_extent: Extent3D { width, height, depth: 1 },
+    };
+    vkCmdCopyImageToBuffer(
+        cmd,
+        h.image,
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        h.readback,
+        1,
+        &region,
+    );
+    let r = vkEndCommandBuffer(cmd);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkEndCommandBuffer(pc-render)", r));
+    }
+    let fence_info = FenceCreateInfo {
+        s_type: ST_FENCE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+    };
+    let mut fence: VkHandle = 0;
+    let r = vkCreateFence(
+        device,
+        &fence_info,
+        std::ptr::null(),
+        &mut fence,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateFence(pc-render)", r));
+    }
+    let submit_info = SubmitInfo {
+        s_type: ST_SUBMIT_INFO,
+        p_next: std::ptr::null(),
+        wait_semaphore_count: 0,
+        p_wait_semaphores: std::ptr::null(),
+        p_wait_dst_stage_mask: std::ptr::null(),
+        command_buffer_count: 1,
+        p_command_buffers: &cmd,
+        signal_semaphore_count: 0,
+        p_signal_semaphores: std::ptr::null(),
+    };
+    println!("phase submitted draws={}", draw_gpus.len());
+    let r = vkQueueSubmit(dev.queue, 1, &submit_info, fence);
+    if r != VK_SUCCESS {
+        vkDestroyFence(device, fence, std::ptr::null());
+        return Err(err_at("vkQueueSubmit(pc-render)", r));
+    }
+    let r = vkWaitForFences(device, 1, &fence, 1, 60_000_000_000);
+    vkDestroyFence(device, fence, std::ptr::null());
+    if r != VK_SUCCESS {
+        return Err(err_at("vkWaitForFences(pc-render)", r));
+    }
+    println!("phase drawn");
+    let byte_len = (width as usize) * (height as usize) * 4;
+    let mut mapped: *mut u8 = std::ptr::null_mut();
+    let r = vkMapMemory(
+        device,
+        h.readback_memory,
+        0,
+        VK_WHOLE_SIZE,
+        0,
+        &mut mapped,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkMapMemory(pc-render readback)", r));
+    }
+    let mut pixels = vec![0u8; byte_len];
+    std::ptr::copy_nonoverlapping(
+        mapped,
+        pixels.as_mut_ptr(),
+        byte_len,
+    );
+    vkUnmapMemory(device, h.readback_memory);
+    Ok(pixels)
+}

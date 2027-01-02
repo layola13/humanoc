@@ -1,0 +1,393 @@
+// mhclo-style garment fitting: bind each garment vertex to the body
+// surface once, then re-pose it for free.
+//
+// Organisation learned from humanoit clothing/fitted.js +
+// fitted-grip.js (nearest shell point, barycentric corners) and
+// wardrobe/ease.js (fabric allowance bounded by nearby body surfaces),
+// reimplemented in the classic MakeHuman .mhclo shape:
+//
+//   anchor = { body triangle, barycentric weights, offset }
+//   offset is stored in the triangle's local frame (tangent, bitangent,
+//   normal), so a garment vertex follows body morphs and posing rigidly
+//   with its patch of skin, keeping its stand-off distance.
+//
+// No fixed topology indices and no assets: the body mesh is supplied by
+// the caller (hb_domain / mpfb base), garment meshes likewise.
+
+use hb_math::scalar::{rl, v3, vf, Real, V3};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tri {
+    pub a: u32,
+    pub b: u32,
+    pub c: u32,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct BodyMesh {
+    pub verts: Vec<V3>,
+    pub tris: Vec<Tri>,
+}
+
+/// Barycentric weights on one body triangle; u+v+w == 1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bary {
+    pub u: Real,
+    pub v: Real,
+    pub w: Real,
+}
+
+/// One garment vertex bound to the body (one .mhclo vertex record).
+#[derive(Clone, Copy, Debug)]
+pub struct Anchor {
+    pub tri: u32,
+    pub bary: Bary,
+    /// Offset from the surface point, in the triangle frame
+    /// (tangent, bitangent, normal); z is the stand-off / ease distance.
+    pub offset: V3,
+    /// Distance from the garment vertex to the body at bind time.
+    pub bind_distance: Real,
+}
+
+/// A fitted garment: anchors plus the body vertices hidden underneath
+/// (the .mhclo delete-verts list), so skin does not poke through.
+#[derive(Drop, Clone, Debug)]
+pub struct FittedGarment {
+    pub anchors: Vec<Anchor>,
+    pub delete_verts: Vec<u32>,
+    /// Extra normal ease applied on top of each anchor offset, metres.
+    pub ease: Real,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FitError {
+    EmptyBody,
+    EmptyGarment,
+    NonFiniteVertex,
+    DegenerateTriangle,
+    AnchorOutOfRange,
+    BarycentricInvalid,
+    DeleteVertOutOfRange,
+    DuplicateDeleteVert,
+    BadEase,
+}
+
+fn vert(body: &BodyMesh, i: u32) -> Result<V3, FitError> {
+    match body.verts.get(i as usize) {
+        Some(p) => Ok(*p),
+        None => Err(FitError::AnchorOutOfRange),
+    }
+}
+
+/// Local frame of a triangle: tangent along a->b, normal, bitangent.
+#[derive(Drop)]
+pub struct Frame {
+    pub tangent: V3,
+    pub bitangent: V3,
+    pub normal: V3,
+}
+
+pub fn tri_frame(a: V3, b: V3, c: V3) -> Result<Frame, FitError> {
+    let ab = b.sub(a);
+    let ac = c.sub(a);
+    let n = ab.cross(ac);
+    if n.len2().0 <= 1e-18 {
+        return Err(FitError::DegenerateTriangle);
+    }
+    let normal = n.norm();
+    let tangent = ab.norm();
+    let bitangent = normal.cross(tangent);
+    Ok(Frame { tangent, bitangent, normal })
+}
+
+impl Frame {
+    /// World offset -> frame coordinates.
+    pub fn to_local(&self, d: V3) -> V3 {
+        v3(d.dot(self.tangent), d.dot(self.bitangent), d.dot(self.normal))
+    }
+    /// Frame coordinates -> world offset.
+    pub fn to_world(&self, d: V3) -> V3 {
+        self.tangent
+            .mul(d.x)
+            .add(self.bitangent.mul(d.y))
+            .add(self.normal.mul(d.z))
+    }
+}
+
+/// Closest point on triangle abc to p, with barycentric weights
+/// (Ericson, Real-Time Collision Detection, 5.1.5).
+pub fn closest_on_tri(p: V3, a: V3, b: V3, c: V3) -> (V3, Bary) {
+    let ab = b.sub(a);
+    let ac = c.sub(a);
+    let ap = p.sub(a);
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1.0 <= 0.0 && d2.0 <= 0.0 {
+        return (a, Bary { u: rl(1.0), v: rl(0.0), w: rl(0.0) });
+    }
+    let bp = p.sub(b);
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3.0 >= 0.0 && d4.0 <= d3.0 {
+        return (b, Bary { u: rl(0.0), v: rl(1.0), w: rl(0.0) });
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc.0 <= 0.0 && d1.0 >= 0.0 && d3.0 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return (a.add(ab.mul(v)), Bary { u: rl(1.0) - v, v, w: rl(0.0) });
+    }
+    let cp = p.sub(c);
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6.0 >= 0.0 && d5.0 <= d6.0 {
+        return (c, Bary { u: rl(0.0), v: rl(0.0), w: rl(1.0) });
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb.0 <= 0.0 && d2.0 >= 0.0 && d6.0 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return (a.add(ac.mul(w)), Bary { u: rl(1.0) - w, v: rl(0.0), w });
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va.0 <= 0.0 && (d4 - d3).0 >= 0.0 && (d5 - d6).0 >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        let bc = c.sub(b);
+        return (b.add(bc.mul(w)), Bary { u: rl(0.0), v: rl(1.0) - w, w });
+    }
+    let denom = rl(1.0) / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    (
+        a.add(ab.mul(v)).add(ac.mul(w)),
+        Bary { u: rl(1.0) - v - w, v, w },
+    )
+}
+
+/// Clamp + renormalise barycentric weights, the enrichPick rule
+/// (fitted-grip.js): reject when the smallest weight is below -1e-4,
+/// clamp each weight to 0..1, divide by the manhattan length (the
+/// clamped sum). Stored anchors are authored / imported data rather
+/// than a fresh getBarycoord (which guarantees u+v+w == 1), so gross
+/// deviation is a loud error, not silently repaired: non-finite
+/// weights, a weight below -1e-4, or |sum - 1| > 1e-4 all fail.
+/// Only the epsilon-scale overshoot enrichPick itself produces is
+/// clamped away. No explicit upper bound is needed: min >= -1e-4
+/// plus sum ~= 1 already bounds every weight to <= 1 + 3e-4.
+pub fn normalize_bary(bary: Bary) -> Result<Bary, FitError> {
+    let eps = rl(1e-4);
+    if !bary.u.is_finite() || !bary.v.is_finite() || !bary.w.is_finite() {
+        return Err(FitError::BarycentricInvalid);
+    }
+    let sum = bary.u + bary.v + bary.w;
+    if bary.u.0 < -eps.0
+        || bary.v.0 < -eps.0
+        || bary.w.0 < -eps.0
+        || (sum - rl(1.0)).abs().0 > eps.0
+    {
+        return Err(FitError::BarycentricInvalid);
+    }
+    let u = bary.u.max(rl(0.0)).min(rl(1.0));
+    let v = bary.v.max(rl(0.0)).min(rl(1.0));
+    let w = bary.w.max(rl(0.0)).min(rl(1.0));
+    let manhattan = u + v + w;
+    if !manhattan.is_finite() || manhattan.0 <= 0.0 {
+        return Err(FitError::BarycentricInvalid);
+    }
+    Ok(Bary { u: u / manhattan, v: v / manhattan, w: w / manhattan })
+}
+
+/// Bind one garment vertex to the nearest body triangle.
+/// Brute force by design at this layer; a spatial grid (wardrobe/ease.js
+/// uses a hashed grid for contact limits) is a P2 optimisation and must
+/// not change results, only speed.
+pub fn fit_anchor(body: &BodyMesh, p: V3) -> Result<Anchor, FitError> {
+    if body.tris.is_empty() || body.verts.is_empty() {
+        return Err(FitError::EmptyBody);
+    }
+    if !p.is_finite() {
+        return Err(FitError::NonFiniteVertex);
+    }
+    let mut best: Option<Anchor> = None;
+    let mut best_d2 = rl(f64::INFINITY);
+    for (i, t) in body.tris.iter().enumerate() {
+        let a = vert(body, t.a)?;
+        let b = vert(body, t.b)?;
+        let c = vert(body, t.c)?;
+        if !a.is_finite() || !b.is_finite() || !c.is_finite() {
+            return Err(FitError::NonFiniteVertex);
+        }
+        let (q, bary) = closest_on_tri(p, a, b, c);
+        let d2 = p.sub(q).len2();
+        if !d2.is_finite() {
+            return Err(FitError::NonFiniteVertex);
+        }
+        if d2.0 < best_d2.0 {
+            let frame = tri_frame(a, b, c)?;
+            best_d2 = d2;
+            best = Some(Anchor {
+                tri: i as u32,
+                bary: normalize_bary(bary)?,
+                offset: frame.to_local(p.sub(q)),
+                bind_distance: d2.sqrt(),
+            });
+        }
+    }
+    match best {
+        Some(anchor) => Ok(anchor),
+        None => Err(FitError::EmptyBody),
+    }
+}
+
+/// Delete-verts validation shared by fit_garment and delete_mask, so
+/// a hand-built FittedGarment cannot bypass what fit_garment checks:
+/// every index in range, no duplicates (a duplicate is authored-data
+/// corruption, not an idempotent no-op).
+fn validate_delete_verts(body: &BodyMesh, delete_verts: &[u32]) -> Result<(), FitError> {
+    for (i, d) in delete_verts.iter().enumerate() {
+        if (*d as usize) >= body.verts.len() {
+            return Err(FitError::DeleteVertOutOfRange);
+        }
+        for other in delete_verts.iter().skip(i + 1) {
+            if other == d {
+                return Err(FitError::DuplicateDeleteVert);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Bind a whole garment mesh; delete_verts are validated, not computed
+/// (which skin to hide is authored data, as in .mhclo).
+pub fn fit_garment(
+    body: &BodyMesh,
+    garment_verts: &[V3],
+    delete_verts: Vec<u32>,
+    ease: Real,
+) -> Result<FittedGarment, FitError> {
+    if garment_verts.is_empty() {
+        return Err(FitError::EmptyGarment);
+    }
+    if !ease.is_finite() {
+        return Err(FitError::BadEase);
+    }
+    validate_delete_verts(body, &delete_verts)?;
+    let mut anchors: Vec<Anchor> = Vec::new();
+    for p in garment_verts.iter() {
+        anchors.push(fit_anchor(body, *p)?);
+    }
+    Ok(FittedGarment { anchors, delete_verts, ease })
+}
+
+pub fn validate_anchor(body: &BodyMesh, anchor: &Anchor) -> Result<(), FitError> {
+    if (anchor.tri as usize) >= body.tris.len() {
+        return Err(FitError::AnchorOutOfRange);
+    }
+    normalize_bary(anchor.bary)?;
+    if !anchor.offset.is_finite()
+        || !anchor.bind_distance.is_finite()
+        || anchor.bind_distance.0 < 0.0
+    {
+        return Err(FitError::BarycentricInvalid);
+    }
+    Ok(())
+}
+
+/// Re-pose one anchored vertex on a (morphed / posed) body with the
+/// same topology as the bind body. Topology change and gross
+/// barycentric corruption are loud errors via validate_anchor; only
+/// epsilon-scale weight overshoot is clamped + renormalised
+/// (normalize_bary, the enrichPick rule).
+pub fn apply_anchor(body: &BodyMesh, anchor: &Anchor, ease: Real) -> Result<V3, FitError> {
+    if !ease.is_finite() {
+        return Err(FitError::BadEase);
+    }
+    validate_anchor(body, anchor)?;
+    let t = match body.tris.get(anchor.tri as usize) {
+        Some(t) => *t,
+        None => return Err(FitError::AnchorOutOfRange),
+    };
+    let a = vert(body, t.a)?;
+    let b = vert(body, t.b)?;
+    let c = vert(body, t.c)?;
+    if !a.is_finite() || !b.is_finite() || !c.is_finite() {
+        return Err(FitError::NonFiniteVertex);
+    }
+    // Clamp + renormalise before use (enrichPick rule), never the raw
+    // stored weights: an epsilon-overshoot anchor lands on the patch,
+    // not epsilon outside it. validate_anchor above already proved
+    // this cannot fail.
+    let bary = normalize_bary(anchor.bary)?;
+    let surface = a.mul(bary.u).add(b.mul(bary.v)).add(c.mul(bary.w));
+    let frame = tri_frame(a, b, c)?;
+    let offset = v3(anchor.offset.x, anchor.offset.y, anchor.offset.z + ease);
+    Ok(surface.add(frame.to_world(offset)))
+}
+
+/// Re-pose a whole garment. Guards mirror fit_garment so a hand-built
+/// FittedGarment cannot smuggle in what fitting would have rejected:
+/// empty anchors, non-finite ease (checked up front, not only when an
+/// anchor happens to be applied), and an empty body. The delete-verts
+/// list is not consumed here; delete_mask validates it.
+pub fn apply_garment(body: &BodyMesh, garment: &FittedGarment) -> Result<Vec<V3>, FitError> {
+    if garment.anchors.is_empty() {
+        return Err(FitError::EmptyGarment);
+    }
+    if !garment.ease.is_finite() {
+        return Err(FitError::BadEase);
+    }
+    if body.tris.is_empty() || body.verts.is_empty() {
+        return Err(FitError::EmptyBody);
+    }
+    let mut out: Vec<V3> = Vec::new();
+    for anchor in garment.anchors.iter() {
+        out.push(apply_anchor(body, anchor, garment.ease)?);
+    }
+    Ok(out)
+}
+
+/// Boolean mask of body vertices hidden under the garment.
+/// Same delete-verts validation as fit_garment: out-of-range and
+/// duplicate indices are loud errors, not silently folded into the
+/// mask.
+pub fn delete_mask(body: &BodyMesh, garment: &FittedGarment) -> Result<Vec<bool>, FitError> {
+    validate_delete_verts(body, &garment.delete_verts)?;
+    let mut mask: Vec<bool> = Vec::new();
+    for _ in 0..body.verts.len() {
+        mask.push(false);
+    }
+    for d in garment.delete_verts.iter() {
+        match mask.get_mut(*d as usize) {
+            Some(slot) => *slot = true,
+            None => return Err(FitError::DeleteVertOutOfRange),
+        }
+    }
+    Ok(mask)
+}
+
+/// Ease room from wardrobe/ease.js contactLimit, exact scalar rule:
+/// room = max(0.00016, 0.32*gap + 6*max(0, d2 - gap^2)), metres.
+/// `gap` is half the projected separation of two opposing surfaces,
+/// `d2` their squared distance; the second term keeps allowance when
+/// surfaces are offset sideways. The source's 0.055 initial cap and
+/// one-ring pressure propagation are field operations, deferred with
+/// the contact solver (track ledger), not part of this scalar rule.
+/// Non-finite inputs propagate as NaN; callers validate (BadEase).
+pub fn ease_room(gap: Real, d2: Real) -> Real {
+    let sideways = d2 - gap * gap;
+    let extra = if sideways.0 > 0.0 { rl(6.0) * sideways } else { rl(0.0) };
+    let room = rl(0.32) * gap + extra;
+    if room.0 < 0.00016 {
+        rl(0.00016)
+    } else {
+        room
+    }
+}
+
+/// Head-on special case (d2 <= gap^2): at most 0.32 of the gap, with
+/// the 0.16 mm floor so cloth never collapses onto skin.
+pub fn ease_limit(gap: Real) -> Real {
+    ease_room(gap, gap * gap)
+}
+
+pub fn origin() -> V3 {
+    vf(0.0, 0.0, 0.0)
+}

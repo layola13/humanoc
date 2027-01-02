@@ -1,0 +1,459 @@
+// hb_pc_extras renderers — PlayCanvas extras/renderers
+// (outline 545 + texture 450 + shaders 259 + wide-line 396
+// + wide-line-renderer 1027 + wire 944 = 3629 lines)
+// semantic subface: WideLine data model with upstream
+// validation (RangeError -> loud PcExtrasError), cap/join/
+// dash defaults, segment counting; WideLineRenderer
+// defaults + instance layout (30 floats, ATTR8..15) +
+// capacity/segment plan; TextureRenderer channel selection
+// + draw eligibility rules; OutlineRenderer plan constants;
+// WireRenderer NDC corners/frustum edges. Residual: all
+// GPU submission, shader bodies, outline extend/blend
+// passes, texture quad pools and wire immediate allocation
+// BLOCKED/not transcribed. PlanarRenderer is in upstream
+// scripts/esm (not in local ref) — not this module.
+// bob traced sole acceptance.
+
+use crate::errors::{blocked, pc_err, PcExtrasResult};
+
+pub const LINECAP_BUTT: u32 = 0;
+pub const LINECAP_SQUARE: u32 = 1;
+pub const LINECAP_ROUND: u32 = 2;
+pub const LINEJOIN_MITER: u32 = 0;
+pub const LINEJOIN_BEVEL: u32 = 1;
+pub const LINEJOIN_ROUND: u32 = 2;
+pub const LINEWIDTH_SCREEN: u32 = 0;
+pub const LINEWIDTH_WORLD: u32 = 1;
+pub const FLOATS_PER_INSTANCE: usize = 30;
+pub const ROUND_SEGMENTS: usize = 16;
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct WideLine {
+    pub positions: Vec<f64>,
+    /// Either 3 floats (single Color) or pointCount*3.
+    pub colors: Vec<f64>,
+    /// Either 1 float (scalar width) or pointCount.
+    pub widths: Vec<f64>,
+    pub join: u32,
+    pub cap: u32,
+    pub closed: bool,
+    pub dash_length: f64,
+    pub gap_length: f64,
+    pub dash_offset: f64,
+    pub changed_count: usize,
+}
+
+fn validate_style(value: u32, max: u32, msg: &'static str) -> PcExtrasResult<()> {
+    if value > max {
+        Err(pc_err(msg))
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_number(value: f64, min: f64, msg: &'static str) -> PcExtrasResult<()> {
+    if !value.is_finite() || value < min {
+        Err(pc_err(msg))
+    } else {
+        Ok(())
+    }
+}
+
+impl WideLine {
+    pub fn new() -> WideLine {
+        WideLine {
+            positions: Vec::new(),
+            colors: vec![1.0, 1.0, 1.0],
+            widths: vec![1.0],
+            join: LINEJOIN_MITER,
+            cap: LINECAP_BUTT,
+            closed: false,
+            dash_length: 0.0,
+            gap_length: 0.0,
+            dash_offset: 0.0,
+            changed_count: 0,
+        }
+    }
+
+    pub fn point_count(&self) -> usize {
+        self.positions.len() / 3
+    }
+
+    fn validate_positions(positions: &[f64], expected: usize) -> PcExtrasResult<usize> {
+        if positions.len() % 3 != 0 || positions.len() < 6 {
+            return Err(pc_err("positions must contain packed xyz values for at least two points"));
+        }
+        let count = positions.len() / 3;
+        if expected != 0 && count != expected {
+            return Err(pc_err("positions must contain exactly the current point count * 3 values"));
+        }
+        Ok(count)
+    }
+
+    /// set(positions, colors=WHITE, widths=1): colors None =
+    /// single white, Some len 3 = single color, else per
+    /// point; widths None = scalar 1 via set_scalar_width.
+    pub fn set(
+        &mut self,
+        positions: Vec<f64>,
+        colors: Option<Vec<f64>>,
+        widths: Option<Vec<f64>>,
+    ) -> PcExtrasResult<()> {
+        let count = Self::validate_positions(&positions, 0)?;
+        let colors = match colors {
+            None => vec![1.0, 1.0, 1.0],
+            Some(c) => {
+                if c.len() != 3 && c.len() != count * 3 {
+                    return Err(pc_err("colors must contain exactly pointCount * 3 values (or one rgb)"));
+                }
+                c
+            }
+        };
+        let widths = match widths {
+            None => vec![1.0],
+            Some(w) => {
+                if w.len() != 1 && w.len() != count {
+                    return Err(pc_err("widths must contain exactly pointCount values (or one scalar)"));
+                }
+                for v in w.iter() {
+                    validate_number(*v, 0.0, "width must be finite >= 0")?;
+                }
+                w
+            }
+        };
+        self.positions = positions;
+        self.colors = colors;
+        self.widths = widths;
+        self.changed_count += 1;
+        Ok(())
+    }
+
+    pub fn set_positions(&mut self, positions: Vec<f64>) -> PcExtrasResult<()> {
+        Self::validate_positions(&positions, self.point_count())?;
+        self.positions = positions;
+        self.changed_count += 1;
+        Ok(())
+    }
+
+    pub fn set_join(&mut self, value: u32) -> PcExtrasResult<()> {
+        validate_style(value, LINEJOIN_ROUND, "join must be an integer between 0 and 2")?;
+        if self.join != value {
+            self.join = value;
+            self.changed_count += 1;
+        }
+        Ok(())
+    }
+
+    pub fn set_cap(&mut self, value: u32) -> PcExtrasResult<()> {
+        validate_style(value, LINECAP_ROUND, "cap must be an integer between 0 and 2")?;
+        if self.cap != value {
+            self.cap = value;
+            self.changed_count += 1;
+        }
+        Ok(())
+    }
+
+    pub fn set_closed(&mut self, value: bool) {
+        if self.closed != value {
+            self.closed = value;
+            self.changed_count += 1;
+        }
+    }
+
+    pub fn set_dash_length(&mut self, value: f64) -> PcExtrasResult<()> {
+        validate_number(value, 0.0, "dashLength must be finite >= 0")?;
+        if self.dash_length != value {
+            self.dash_length = value;
+            self.changed_count += 1;
+        }
+        Ok(())
+    }
+
+    pub fn set_gap_length(&mut self, value: f64) -> PcExtrasResult<()> {
+        validate_number(value, 0.0, "gapLength must be finite >= 0")?;
+        if self.gap_length != value {
+            self.gap_length = value;
+            self.changed_count += 1;
+        }
+        Ok(())
+    }
+
+    pub fn set_dash_offset(&mut self, value: f64) -> PcExtrasResult<()> {
+        if !value.is_finite() {
+            return Err(pc_err("dashOffset must be a finite number"));
+        }
+        if self.dash_offset != value {
+            self.dash_offset = value;
+            self.changed_count += 1;
+        }
+        Ok(())
+    }
+
+    /// Segment instances: open polyline points-1, closed
+    /// points (wrap segment). Dash does not change the
+    /// instance count upstream (shader-side discard).
+    pub fn segment_count(&self) -> usize {
+        let n = self.point_count();
+        if n < 2 {
+            0
+        } else if self.closed {
+            n
+        } else {
+            n - 1
+        }
+    }
+
+    pub fn color_at(&self, point: usize) -> [f64; 3] {
+        if self.colors.len() == 3 {
+            [self.colors[0], self.colors[1], self.colors[2]]
+        } else {
+            let i = point * 3;
+            [self.colors[i], self.colors[i + 1], self.colors[i + 2]]
+        }
+    }
+
+    pub fn width_at(&self, point: usize) -> f64 {
+        if self.widths.len() == 1 {
+            self.widths[0]
+        } else {
+            self.widths[point]
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WideLineRendererState {
+    pub depth_test: bool,
+    pub depth_write: bool,
+    pub enabled: bool,
+    pub width_units: u32,
+    pub capacity: usize,
+    pub segment_count: usize,
+    pub dirty: bool,
+    pub destroyed: bool,
+    pub has_immediate_layer: bool,
+}
+
+impl WideLineRendererState {
+    pub fn new(has_immediate_layer: bool) -> PcExtrasResult<WideLineRendererState> {
+        if !has_immediate_layer {
+            return Err(pc_err("WideLineRenderer requires an Immediate layer"));
+        }
+        Ok(WideLineRendererState {
+            depth_test: true,
+            depth_write: true,
+            enabled: true,
+            width_units: LINEWIDTH_SCREEN,
+            capacity: 0,
+            segment_count: 0,
+            dirty: true,
+            destroyed: false,
+            has_immediate_layer,
+        })
+    }
+
+    pub fn set_width_units(&mut self, value: u32) -> PcExtrasResult<()> {
+        if value > LINEWIDTH_WORLD {
+            return Err(pc_err("widthUnits must be LINEWIDTH_SCREEN or LINEWIDTH_WORLD"));
+        }
+        if self.width_units != value {
+            self.width_units = value;
+            self.dirty = true;
+        }
+        Ok(())
+    }
+
+    /// Instance buffer plan: capacity grows to fit required
+    /// segments (exact-fit plan; upstream reallocates the
+    /// vertex buffer at the required capacity).
+    pub fn plan_segments(&mut self, required: usize) -> usize {
+        if required > self.capacity {
+            self.capacity = required;
+        }
+        self.segment_count = required;
+        self.dirty = false;
+        self.capacity * FLOATS_PER_INSTANCE
+    }
+}
+
+/// Instance attribute layout ATTR8..ATTR15 component counts
+/// (4,4,4,4,3,3,4,4) summing to FLOATS_PER_INSTANCE.
+pub const WIDE_LINE_INSTANCE_LAYOUT: &[(&str, usize)] = &[
+    ("instance_prevWidth", 4),
+    ("instance_startWidth", 4),
+    ("instance_endDistance", 4),
+    ("instance_nextDistance", 4),
+    ("instance_startColor", 3),
+    ("instance_endColor", 3),
+    ("instance_style", 4),
+    ("instance_dashFlags", 4),
+];
+
+/// TextureRenderer.channels: exactly 3 chars from rgba;
+/// invalid is warn+no-op upstream -> returns false here.
+pub fn texture_channel_indices(channels: &str) -> Option<[i32; 3]> {
+    let bytes = channels.as_bytes();
+    if bytes.len() != 3 {
+        return None;
+    }
+    let mut out = [0i32; 3];
+    for i in 0..3 {
+        out[i] = match bytes[i] {
+            b'r' => 0,
+            b'g' => 1,
+            b'b' => 2,
+            b'a' => 3,
+            _ => return None,
+        };
+    }
+    Some(out)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextureDrawEligibility {
+    pub same_device: bool,
+    pub volume: bool,
+    pub array_length: u32,
+    pub samples: u32,
+    pub integer_format: bool,
+    pub depth_format: bool,
+    pub single_channel_format: bool,
+}
+
+/// draw() guard + decoded/single-channel decision upstream:
+/// decoded = channels rgb && !singleChannel; channelIndices
+/// rgb ? [0,0,0] : parsed. Returns (decoded, indices).
+pub fn texture_draw_decision(
+    e: &TextureDrawEligibility,
+    channels: &str,
+) -> PcExtrasResult<(bool, [i32; 3])> {
+    if !e.same_device || e.volume || e.array_length > 0 || e.samples > 1 || e.integer_format {
+        return Err(pc_err("TextureRenderer.draw requires a non-multisampled 2D or cubemap color or depth texture from the same graphics device"));
+    }
+    let indices = texture_channel_indices(channels)
+        .ok_or_else(|| pc_err("TextureRenderer.channels must contain exactly three characters from r, g, b and a"))?;
+    let decoded = channels == "rgb" && !e.single_channel_format;
+    let used = if channels == "rgb" { [0, 0, 0] } else { indices };
+    Ok((decoded, used))
+}
+
+/// OutlineRenderer plan facts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OutlinePlan {
+    pub default_layer_name: &'static str,
+    pub camera_name: &'static str,
+    pub priority: i32,
+    pub clear_color: [f64; 4],
+    pub shader_pass: &'static str,
+    pub outline_texture_name: &'static str,
+    pub temp_texture_name: &'static str,
+    pub extend_pass_name: &'static str,
+}
+
+pub fn outline_plan(priority: Option<i32>) -> OutlinePlan {
+    OutlinePlan {
+        default_layer_name: "Immediate",
+        camera_name: "OutlineCamera",
+        priority: priority.unwrap_or(-1),
+        clear_color: [0.0, 0.0, 0.0, 0.0],
+        shader_pass: "pcOutline",
+        outline_texture_name: "OutlineTexture",
+        temp_texture_name: "OutlineTempTexture",
+        extend_pass_name: "OutlineExpand",
+    }
+}
+
+/// WireRenderer frustum corners/edges (NDC cube).
+pub const WIRE_NDC_CORNERS: &[[f64; 3]] = &[
+    [-1.0, -1.0, -1.0], [1.0, -1.0, -1.0], [1.0, 1.0, -1.0], [-1.0, 1.0, -1.0],
+    [-1.0, -1.0, 1.0], [1.0, -1.0, 1.0], [1.0, 1.0, 1.0], [-1.0, 1.0, 1.0],
+];
+pub const WIRE_FRUSTUM_EDGES: &[(usize, usize)] = &[
+    (0, 1), (1, 2), (2, 3), (3, 0),
+    (4, 5), (5, 6), (6, 7), (7, 4),
+    (0, 4), (1, 5), (2, 6), (3, 7),
+];
+
+pub fn renderers_draw() -> PcExtrasResult<()> {
+    Err(blocked("extras/renderers GPU submission (outline/texture/wide-line/wire)"))
+}
+
+/// WireRenderer state defaults: color white, layer null
+/// (default draw layer), depthTest true, segments 20,
+/// transform null. _steps = max(3, floor(segments)).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WireState {
+    pub color: [f64; 4],
+    pub has_layer: bool,
+    pub depth_test: bool,
+    pub segments: f64,
+    pub has_transform: bool,
+}
+
+impl WireState {
+    pub fn defaults() -> WireState {
+        WireState {
+            color: [1.0, 1.0, 1.0, 1.0],
+            has_layer: false,
+            depth_test: true,
+            segments: 20.0,
+            has_transform: false,
+        }
+    }
+    pub fn steps(&self) -> usize {
+        (self.segments.floor() as i64).max(3) as usize
+    }
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn normalize(v: [f64; 3]) -> PcExtrasResult<[f64; 3]> {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if !(len > 0.0) || !len.is_finite() {
+        return Err(pc_err("WireRenderer.buildBasis: direction must be normalized non-zero"));
+    }
+    Ok([v[0] / len, v[1] / len, v[2] / len])
+}
+
+/// buildBasis(dir): seed axis x if |dir.x| < 0.5 else y;
+/// v = normalize(cross(dir, seed)), u = normalize(cross(v, dir)).
+pub fn wire_build_basis(dir: [f64; 3]) -> PcExtrasResult<([f64; 3], [f64; 3])> {
+    let seed = if dir[0].abs() < 0.5 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    let v = normalize(cross(dir, seed))?;
+    let u = normalize(cross(v, dir))?;
+    Ok((u, v))
+}
+
+/// circle(center, normal, radius) point plan: steps points
+/// on the basis circle (segment submission BLOCKED).
+pub fn wire_circle_points(
+    center: [f64; 3],
+    normal: [f64; 3],
+    radius: f64,
+    segments: f64,
+) -> PcExtrasResult<Vec<[f64; 3]>> {
+    if !radius.is_finite() || radius < 0.0 {
+        return Err(pc_err("WireRenderer.circle: radius must be finite >= 0"));
+    }
+    let state = WireState { segments, ..WireState::defaults() };
+    let steps = state.steps();
+    let dir = normalize(normal)?;
+    let (u, v) = wire_build_basis(dir)?;
+    let mut out = Vec::new();
+    for i in 0..steps {
+        let a = (i as f64) * 2.0 * std::f64::consts::PI / steps as f64;
+        let (c, s) = (a.cos() * radius, a.sin() * radius);
+        out.push([
+            center[0] + u[0] * c + v[0] * s,
+            center[1] + u[1] * c + v[1] * s,
+            center[2] + u[2] * c + v[2] * s,
+        ]);
+    }
+    Ok(out)
+}

@@ -1,0 +1,670 @@
+// scene/batching (4 files / 1202 lines upstream): BatchGroup,
+// Batch, BatchManager, SkinBatchInstance. Semantic
+// reimplementation (MIT reference): group registry/dirty
+// tracking, batchable filtering, prepare() grouping splits,
+// merged vertex/index counting, index remapping, static
+// position/normal transforms, dynamic bone-index stream and
+// skin palette transpose are real logic. Residual: Mesh /
+// MeshInstance / layer GPU objects and vertex-stream upload
+// are execution (blocked); descriptors below carry the fields
+// prepare/create read. Removed APIs fail loud.
+
+use crate::common::{pc_ext_err, PcExtResult};
+
+pub const LAYERID_WORLD: i64 = 0;
+pub const MAX_DYNAMIC_INSTANCES: usize = 1024;
+pub const MAX_BATCH_VERTICES: u64 = 0xffff_ffff;
+pub const TRI_FAN_INDICES: [u32; 6] = [0, 1, 3, 2, 3, 1];
+pub const TRI_STRIP_INDICES: [u32; 6] = [0, 1, 3, 0, 3, 2];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchObjectType {
+    Model,
+    Element,
+    Sprite,
+    Render,
+}
+
+impl BatchObjectType {
+    pub fn name(&self) -> &'static str {
+        match self {
+            BatchObjectType::Model => "model",
+            BatchObjectType::Element => "element",
+            BatchObjectType::Sprite => "sprite",
+            BatchObjectType::Render => "render",
+        }
+    }
+}
+
+/// BatchGroup: layers default [LAYERID_WORLD], ui/sprite flags
+/// start false, per-type node lists empty.
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct BatchGroup {
+    pub id: i64,
+    pub name: String,
+    pub dynamic: bool,
+    pub max_aabb_size: f64,
+    pub layers: Vec<i64>,
+    pub ui: bool,
+    pub sprite: bool,
+    pub model_nodes: Vec<u64>,
+    pub element_nodes: Vec<u64>,
+    pub sprite_nodes: Vec<u64>,
+    pub render_nodes: Vec<u64>,
+}
+
+impl BatchGroup {
+    pub fn new(
+        id: i64,
+        name: String,
+        dynamic: bool,
+        max_aabb_size: f64,
+        layers: Option<Vec<i64>>,
+    ) -> BatchGroup {
+        BatchGroup {
+            id,
+            name,
+            dynamic,
+            max_aabb_size,
+            layers: layers.unwrap_or_else(|| vec![LAYERID_WORLD]),
+            ui: false,
+            sprite: false,
+            model_nodes: Vec::new(),
+            element_nodes: Vec::new(),
+            sprite_nodes: Vec::new(),
+            render_nodes: Vec::new(),
+        }
+    }
+
+    fn nodes_mut(&mut self, t: BatchObjectType) -> &mut Vec<u64> {
+        match t {
+            BatchObjectType::Model => &mut self.model_nodes,
+            BatchObjectType::Element => &mut self.element_nodes,
+            BatchObjectType::Sprite => &mut self.sprite_nodes,
+            BatchObjectType::Render => &mut self.render_nodes,
+        }
+    }
+}
+
+/// A batch record (orig instances by id + merged AABB).
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct Batch {
+    pub orig_instance_ids: Vec<u64>,
+    pub dynamic: bool,
+    pub batch_group_id: i64,
+    pub aabb_min: [f64; 3],
+    pub aabb_max: [f64; 3],
+    pub has_mesh_instance: bool,
+}
+
+impl Batch {
+    /// Batch#model was removed upstream: loud, no replacement.
+    pub fn model_removed(&self) -> PcExtResult<()> {
+        Err(pc_ext_err(
+            "hb_pc_scene_ext batching: Batch#model removed, use meshInstance",
+        ))
+    }
+}
+
+/// Union of instance AABBs (Batch.updateBoundingBox); empty
+/// input fails loud instead of upstream [0] undefined crash.
+pub fn union_aabb(
+    boxes: &[([f64; 3], [f64; 3])],
+) -> PcExtResult<([f64; 3], [f64; 3])> {
+    if boxes.is_empty() {
+        return Err(pc_ext_err(
+            "hb_pc_scene_ext batching: empty batch AABB",
+        ));
+    }
+    let mut min = boxes[0].0;
+    let mut max = boxes[0].1;
+    for (lo, hi) in &boxes[1..] {
+        for i in 0..3 {
+            if lo[i] < min[i] {
+                min[i] = lo[i];
+            }
+            if hi[i] > max[i] {
+                max[i] = hi[i];
+            }
+        }
+    }
+    Ok((min, max))
+}
+
+/// BatchManager registry state.
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct BatchManager {
+    pub groups: Vec<BatchGroup>,
+    pub group_counter: i64,
+    pub batches: Vec<Batch>,
+    pub dirty_groups: Vec<i64>,
+}
+
+impl BatchManager {
+    pub fn new() -> BatchManager {
+        BatchManager {
+            groups: Vec::new(),
+            group_counter: 0,
+            batches: Vec::new(),
+            dirty_groups: Vec::new(),
+        }
+    }
+
+    /// addGroup: auto id from counter when not given; duplicate
+    /// id is an error returning None upstream, loud here.
+    pub fn add_group(
+        &mut self,
+        name: String,
+        dynamic: bool,
+        max_aabb_size: f64,
+        id: Option<i64>,
+        layers: Option<Vec<i64>>,
+    ) -> PcExtResult<i64> {
+        let id = match id {
+            Some(v) => v,
+            None => {
+                let v = self.group_counter;
+                self.group_counter += 1;
+                v
+            }
+        };
+        if self.groups.iter().any(|g| g.id == id) {
+            return Err(pc_ext_err(
+                "hb_pc_scene_ext batching: batch group id already exists",
+            ));
+        }
+        self.groups
+            .push(BatchGroup::new(id, name, dynamic, max_aabb_size, layers));
+        Ok(id)
+    }
+
+    /// removeGroup: drop its batches and the group; missing id
+    /// errors loud. (Clearing component batchGroupIds in the
+    /// hierarchy is host-side; see cleared_batch_group_id.)
+    pub fn remove_group(&mut self, id: i64) -> PcExtResult<usize> {
+        if !self.groups.iter().any(|g| g.id == id) {
+            return Err(pc_ext_err(
+                "hb_pc_scene_ext batching: batch group doesn't exist",
+            ));
+        }
+        let before = self.batches.len();
+        self.batches.retain(|b| b.batch_group_id != id);
+        self.groups.retain(|g| g.id != id);
+        Ok(before - self.batches.len())
+    }
+
+    pub fn mark_group_dirty(&mut self, id: i64) {
+        if !self.dirty_groups.contains(&id) {
+            self.dirty_groups.push(id);
+        }
+    }
+
+    pub fn get_group_by_name(&self, name: &str) -> Option<&BatchGroup> {
+        self.groups.iter().find(|g| g.name == name)
+    }
+
+    pub fn get_group_by_id(&self, id: i64) -> Option<&BatchGroup> {
+        self.groups.iter().find(|g| g.id == id)
+    }
+
+    pub fn get_batches(&self, batch_group_id: i64) -> Vec<&Batch> {
+        self.batches
+            .iter()
+            .filter(|b| b.batch_group_id == batch_group_id)
+            .collect()
+    }
+
+    /// insert: dedupe node, mark dirty only on actual insert;
+    /// unknown group loud (upstream assert + skip).
+    pub fn insert(
+        &mut self,
+        t: BatchObjectType,
+        group_id: i64,
+        node: u64,
+    ) -> PcExtResult<bool> {
+        let idx = match self.groups.iter().position(|g| g.id == group_id) {
+            Some(i) => i,
+            None => {
+                return Err(pc_ext_err(
+                    "hb_pc_scene_ext batching: invalid batch insertion group",
+                ))
+            }
+        };
+        if self.groups[idx].nodes_mut(t).contains(&node) {
+            return Ok(false);
+        }
+        self.groups[idx].nodes_mut(t).push(node);
+        self.mark_group_dirty(group_id);
+        Ok(true)
+    }
+
+    pub fn remove(
+        &mut self,
+        t: BatchObjectType,
+        group_id: i64,
+        node: u64,
+    ) -> PcExtResult<bool> {
+        let idx = match self.groups.iter().position(|g| g.id == group_id) {
+            Some(i) => i,
+            None => {
+                return Err(pc_ext_err(
+                    "hb_pc_scene_ext batching: invalid batch removal group",
+                ))
+            }
+        };
+        let nodes = self.groups[idx].nodes_mut(t);
+        match nodes.iter().position(|n| *n == node) {
+            Some(p) => {
+                nodes.remove(p);
+                self.mark_group_dirty(group_id);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// updateAll plan: regenerate dirty groups (then clear the
+    /// dirty list, generate() semantics), and dynamic batches
+    /// needing AABB refresh. Returns (groups, dynamic batches).
+    pub fn update_all_plan(&mut self) -> (Vec<i64>, usize) {
+        let dirty = std::mem::take(&mut self.dirty_groups);
+        let dynamic = self.batches.iter().filter(|b| b.dynamic).count();
+        (dirty, dynamic)
+    }
+
+    /// BatchManager#clone was removed upstream: loud.
+    pub fn clone_removed(&self) -> PcExtResult<()> {
+        Err(pc_ext_err(
+            "hb_pc_scene_ext batching: BatchManager#clone removed, no replacement",
+        ))
+    }
+}
+
+/// _removeModelsFromBatchGroup component rule: a component
+/// pointing at the removed group resets to -1; disabled
+/// subtrees are not traversed upstream (host applies).
+pub fn cleared_batch_group_id(current: i64, removed: i64) -> i64 {
+    if current == removed {
+        -1
+    } else {
+        current
+    }
+}
+
+/// Descriptor carrying every field prepare/create read from a
+/// MeshInstance. Identity fields are caller ids (material,
+/// shader defs); parameters are name -> float data (None data
+/// mirrors a param without .data array upstream).
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct BatchInstanceDesc {
+    pub id: u64,
+    pub material_id: u64,
+    pub layer: i64,
+    pub shader_defs_id: u64,
+    pub parameters: Vec<(String, Option<Vec<f64>>)>,
+    pub stencil: Option<(i64, i64)>, // func, zpass
+    pub scale_sign: f64,
+    pub cast_shadows: bool,
+    pub shadow_cascade_mask: u32,
+    pub vertex_format_hash: u64,
+    pub indexed: bool,
+    pub vertex_count: u64,
+    pub aabb_min: [f64; 3],
+    pub aabb_max: [f64; 3],
+    pub draw_order: i64,
+    pub visible: bool,
+    pub primitive_type: PrimitiveType,
+    pub primitive_count: u64,
+    pub has_skin: bool,
+    pub has_morph: bool,
+    pub clipped: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrimitiveType {
+    Triangles,
+    TriFan,
+    TriStrip,
+}
+
+/// _filterBatchableInstances: any skin/morph/clipped instance
+/// excludes the whole entity; mixed sets warn upstream.
+pub fn filter_batchable(
+    descs: &[BatchInstanceDesc],
+) -> (bool, bool) {
+    let mut unsupported = false;
+    let mut supported = false;
+    for d in descs {
+        if d.has_skin || d.has_morph || d.clipped {
+            unsupported = true;
+        } else {
+            supported = true;
+        }
+    }
+    // (batchable, warn_mixed)
+    (!unsupported, unsupported && supported)
+}
+
+fn params_identical(
+    a: Option<&Vec<f64>>,
+    b: Option<&Vec<f64>>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn equal_param_sets(
+    a: &[(String, Option<Vec<f64>>)],
+    b: &[(String, Option<Vec<f64>>)],
+) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for (name, param) in a {
+        let other = b
+            .iter()
+            .find(|(n, _)| n == name)
+            .and_then(|(_, p)| p.as_ref());
+        if !params_identical(param.as_ref(), other) {
+            return false;
+        }
+    }
+    true
+}
+
+fn aabb_intersects(
+    a: ([f64; 3], [f64; 3]),
+    b: ([f64; 3], [f64; 3]),
+) -> bool {
+    (0..3).all(|i| a.0[i] <= b.1[i] && b.0[i] <= a.1[i])
+}
+
+/// BatchManager.prepare: greedy grouping with upstream split
+/// rules in upstream order (dynamic instance cap, material/
+/// layer/format/indexed/defs/vertex-count, AABB half size,
+/// stencil, scale sign, shadow flags, parameters, translucent
+/// overlap). Returns groups of indices into `descs`.
+/// Translucent input is first sorted by drawOrder (stable).
+pub fn prepare(
+    descs: &[BatchInstanceDesc],
+    dynamic: bool,
+    max_aabb_size: f64,
+    translucent: bool,
+) -> Vec<Vec<usize>> {
+    if descs.is_empty() {
+        return Vec::new();
+    }
+    let half_max = max_aabb_size * 0.5;
+    let mut left_a: Vec<usize> = (0..descs.len()).collect();
+    if translucent {
+        left_a.sort_by(|x, y| {
+            descs[*x]
+                .draw_order
+                .cmp(&descs[*y].draw_order)
+        });
+    }
+    let mut lists: Vec<Vec<usize>> = Vec::new();
+    while !left_a.is_empty() {
+        let head = &descs[left_a[0]];
+        let mut list: Vec<usize> = vec![left_a[0]];
+        let mut left_b: Vec<usize> = Vec::new();
+        let mut vert_count = head.vertex_count;
+        let mut aabb = (head.aabb_min, head.aabb_max);
+        let mut skip_aabb: Option<([f64; 3], [f64; 3])> = None;
+        let mut i = 1usize;
+        while i < left_a.len() {
+            let mi = &descs[left_a[i]];
+            if dynamic && list.len() >= MAX_DYNAMIC_INSTANCES {
+                left_b.extend_from_slice(&left_a[i..]);
+                break;
+            }
+            let mut skip = false;
+            if head.material_id != mi.material_id
+                || head.layer != mi.layer
+                || head.vertex_format_hash != mi.vertex_format_hash
+                || head.indexed != mi.indexed
+                || head.shader_defs_id != mi.shader_defs_id
+                || vert_count + mi.vertex_count > MAX_BATCH_VERTICES
+            {
+                skip = true;
+            }
+            if !skip {
+                let test = union_aabb(&[aabb, (mi.aabb_min, mi.aabb_max)])
+                    .unwrap();
+                let half = [
+                    (test.1[0] - test.0[0]) * 0.5,
+                    (test.1[1] - test.0[1]) * 0.5,
+                    (test.1[2] - test.0[2]) * 0.5,
+                ];
+                if half[0] > half_max
+                    || half[1] > half_max
+                    || half[2] > half_max
+                {
+                    skip = true;
+                }
+            }
+            if !skip {
+                if let Some(stencil) = head.stencil {
+                    match mi.stencil {
+                        Some(sf)
+                            if sf.0 == stencil.0 && sf.1 == stencil.1 => {}
+                        _ => skip = true,
+                    }
+                }
+            }
+            if !skip && head.scale_sign != mi.scale_sign {
+                skip = true;
+            }
+            if !skip
+                && (head.cast_shadows != mi.cast_shadows
+                    || head.shadow_cascade_mask
+                        != mi.shadow_cascade_mask)
+            {
+                skip = true;
+            }
+            if !skip && !equal_param_sets(&head.parameters, &mi.parameters)
+            {
+                skip = true;
+            }
+            if !skip
+                && translucent
+                && mi.draw_order != head.draw_order
+            {
+                if let Some(sa) = skip_aabb {
+                    if aabb_intersects(sa, (mi.aabb_min, mi.aabb_max)) {
+                        skip = true;
+                    }
+                }
+            }
+            if skip {
+                if translucent {
+                    skip_aabb = Some(match skip_aabb {
+                        None => (mi.aabb_min, mi.aabb_max),
+                        Some(sa) => union_aabb(&[
+                            sa,
+                            (mi.aabb_min, mi.aabb_max),
+                        ])
+                        .unwrap(),
+                    });
+                }
+                left_b.push(left_a[i]);
+            } else {
+                aabb = union_aabb(&[aabb, (mi.aabb_min, mi.aabb_max)])
+                    .unwrap();
+                vert_count += mi.vertex_count;
+                list.push(left_a[i]);
+            }
+            i += 1;
+        }
+        lists.push(list);
+        left_a = left_b;
+    }
+    lists
+}
+
+/// collectBatchedMeshData counts: visible instances only;
+/// indexed adds primitive count, non-indexed fan/strip quad
+/// adds 6. Returns (verts, indices, any_visible).
+pub fn collect_counts(
+    descs: &[BatchInstanceDesc],
+) -> (u64, u64, bool) {
+    let mut verts = 0u64;
+    let mut indices = 0u64;
+    let mut any = false;
+    for d in descs {
+        if !d.visible {
+            continue;
+        }
+        any = true;
+        verts += d.vertex_count;
+        if d.indexed {
+            indices += d.primitive_count;
+        } else if d.primitive_type != PrimitiveType::Triangles
+            && d.primitive_count == 4
+        {
+            indices += 6;
+        }
+    }
+    (verts, indices, any)
+}
+
+/// Index array width: Uint16 up to 0xffff verts, else Uint32.
+pub fn index_is_u32(batch_num_verts: u64) -> bool {
+    batch_num_verts > 0xffff
+}
+
+/// Merged index buffer for one batch: per visible instance,
+/// source indices (or fan/strip quad table) offset by
+/// baseVertex + running vertex offset. Non-indexed non-quad
+/// fan/strip contributes nothing (upstream continue, note it
+/// also skips the vertex-offset advance — pinned via
+/// `skipped` count returned alongside).
+pub fn merge_indices(
+    parts: &[(bool, PrimitiveType, u64, &[u32], u32, u64)],
+) -> (Vec<u32>, usize) {
+    // (visible, type, prim_count, src_indices, base_vertex, num_verts)
+    let mut out = Vec::new();
+    let mut vertices_offset: u64 = 0;
+    let mut skipped = 0usize;
+    for (visible, ptype, prim_count, src, base_vertex, num_verts) in parts
+    {
+        if !visible {
+            continue;
+        }
+        let table: &[u32];
+        let fan;
+        let strip;
+        if *ptype == PrimitiveType::Triangles || !src.is_empty() {
+            table = src;
+        } else if *prim_count == 4 {
+            fan = TRI_FAN_INDICES;
+            strip = TRI_STRIP_INDICES;
+            table = if *ptype == PrimitiveType::TriFan {
+                &fan
+            } else {
+                &strip
+            };
+        } else {
+            skipped += 1;
+            continue;
+        }
+        for idx in table {
+            out.push(idx + base_vertex + vertices_offset as u32);
+        }
+        vertices_offset += num_verts;
+    }
+    (out, skipped)
+}
+
+/// Dynamic batch bone-index stream: every vertex of instance i
+/// gets blend index i (visible instances only upstream loop
+/// order — caller passes visible vertex counts in order).
+pub fn bone_index_stream(visible_vertex_counts: &[u64]) -> Vec<f64> {
+    let mut out = Vec::new();
+    for (i, count) in visible_vertex_counts.iter().enumerate() {
+        for _ in 0..*count {
+            out.push(i as f64);
+        }
+    }
+    out
+}
+
+/// Static batch position transform (column-major Mat4,
+/// transformVector form used upstream).
+pub fn transform_position(m: [f64; 16], p: [f64; 3]) -> [f64; 3] {
+    [
+        p[0] * m[0] + p[1] * m[4] + p[2] * m[8] + m[12],
+        p[0] * m[1] + p[1] * m[5] + p[2] * m[9] + m[13],
+        p[0] * m[2] + p[1] * m[6] + p[2] * m[10] + m[14],
+    ]
+}
+
+/// Static batch normal/tangent transform: inverse-transpose of
+/// the upper 3x3 (= cofactor matrix / determinant). Singular
+/// matrix fails loud.
+pub fn transform_normal(
+    m: [f64; 16],
+    n: [f64; 3],
+) -> PcExtResult<[f64; 3]> {
+    // rows of A (column-major storage)
+    let a = [
+        [m[0], m[4], m[8]],
+        [m[1], m[5], m[9]],
+        [m[2], m[6], m[10]],
+    ];
+    let cof = [
+        [
+            a[1][1] * a[2][2] - a[1][2] * a[2][1],
+            -(a[1][0] * a[2][2] - a[1][2] * a[2][0]),
+            a[1][0] * a[2][1] - a[1][1] * a[2][0],
+        ],
+        [
+            -(a[0][1] * a[2][2] - a[0][2] * a[2][1]),
+            a[0][0] * a[2][2] - a[0][2] * a[2][0],
+            -(a[0][0] * a[2][1] - a[0][1] * a[2][0]),
+        ],
+        [
+            a[0][1] * a[1][2] - a[0][2] * a[1][1],
+            -(a[0][0] * a[1][2] - a[0][2] * a[1][0]),
+            a[0][0] * a[1][1] - a[0][1] * a[1][0],
+        ],
+    ];
+    let det = a[0][0] * cof[0][0] + a[0][1] * cof[0][1] + a[0][2] * cof[0][2];
+    if det == 0.0 {
+        return Err(pc_ext_err(
+            "hb_pc_scene_ext batching: singular normal matrix",
+        ));
+    }
+    // (A^-1)^T = cof(A)/det, applied as rows dot n
+    Ok([
+        (cof[0][0] * n[0] + cof[0][1] * n[1] + cof[0][2] * n[2]) / det,
+        (cof[1][0] * n[0] + cof[1][1] * n[1] + cof[1][2] * n[2]) / det,
+        (cof[2][0] * n[0] + cof[2][1] * n[1] + cof[2][2] * n[2]) / det,
+    ])
+}
+
+/// SkinBatchInstance.updateMatrixPalette: each bone world
+/// Mat4 (column-major) transposed into 4x3 palette rows.
+/// updateMatrices is an upstream no-op (pinned by absence).
+pub fn skin_palette(world_matrices: &[[f64; 16]]) -> Vec<f64> {
+    let mut mp = vec![0.0; world_matrices.len() * 12];
+    for (i, pe) in world_matrices.iter().enumerate() {
+        let base = i * 12;
+        mp[base] = pe[0];
+        mp[base + 1] = pe[4];
+        mp[base + 2] = pe[8];
+        mp[base + 3] = pe[12];
+        mp[base + 4] = pe[1];
+        mp[base + 5] = pe[5];
+        mp[base + 6] = pe[9];
+        mp[base + 7] = pe[13];
+        mp[base + 8] = pe[2];
+        mp[base + 9] = pe[6];
+        mp[base + 10] = pe[10];
+        mp[base + 11] = pe[14];
+    }
+    mp
+}

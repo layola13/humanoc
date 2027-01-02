@@ -1,0 +1,606 @@
+// GLSL subset lowering: user struct types (the clustered
+// lighting wall: ClusterLightData & friends in
+// clusteredLight.js, VogelDiskData in shadowSoft.js,
+// Coords in ltc.js, Splat* in gsplat). A struct type is a
+// registry entry on the Lowerer; GlslType carries its
+// index (glsl_type.rt struct_idx). SPIR-V shape is the
+// plain composite one glslang emits for Function/Private
+// storage: OpTypeStruct (+ OpName/OpMemberName), locals /
+// parameters / returns as whole composite values,
+// construction OpCompositeConstruct, member read
+// OpCompositeExtract, member write load + OpCompositeInsert
+// + store through the lvalue splice (glsl_ctrl.rt).
+//
+// Subset: members are scalar/vector/matrix/bool or an
+// earlier-declared struct (nested by value). Loud blocked
+// by name + line, never approximated: array members,
+// sampler/opaque members (parse_type names them), struct
+// interface (in/out) variables, struct loose uniforms and
+// uniform/push block members (std140 struct layout is a
+// separate face), arrays of structs, struct Private-global
+// constant initializers. Struct names are translation-unit
+// scoped in the subset (a struct declared in a function
+// body registers globally; shadowing/redefinition is a
+// loud error, registered residual).
+
+use crate::builder::Id;
+use crate::error::SpirvResult;
+use crate::glsl_lex::TokKind;
+use crate::glsl_lower::{
+    blocked_type_name, type_of_name, Base, GlslType, Lowerer, Value,
+};
+use crate::opcodes::Opcode;
+
+#[derive(Drop, Clone, Debug)]
+pub(crate) struct StructMember {
+    pub(crate) name: String,
+    pub(crate) ty: GlslType,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub(crate) struct StructDef {
+    pub(crate) name: String,
+    pub(crate) members: Vec<StructMember>,
+    pub(crate) line: usize,
+    // OpTypeStruct id, 0 until first type_id() emission;
+    // cached so OpName/OpMemberName emit exactly once.
+    // Part of the branch-ternary snapshot (glsl_branch.rt):
+    // a trial parse must not leave a dangling cached id.
+    pub(crate) spirv_id: Id,
+}
+
+impl Lowerer {
+    pub(crate) fn struct_index(&self, name: &str) -> Option<usize> {
+        let mut i = 0usize;
+        while i < self.structs.len() {
+            if self.structs[i].name.as_str() == name {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub(crate) fn is_struct_name(&self, name: &str) -> bool {
+        self.struct_index(name).is_some()
+    }
+
+    // Declared-name spelling for diagnostics (GlslType::name
+    // alone only knows the registry index).
+    pub(crate) fn ty_name(&self, ty: GlslType) -> String {
+        if ty.is_struct() {
+            let core =
+                self.structs[ty.struct_idx as usize].name.clone();
+            if ty.array_len > 0 {
+                return format!("{}[{}]", core, ty.array_len);
+            }
+            return core;
+        }
+        ty.name()
+    }
+
+    // (member index, member type) or a loud error naming
+    // the struct and the missing member.
+    pub(crate) fn struct_member(
+        &self,
+        ty: GlslType,
+        member: &str,
+        line: usize,
+    ) -> SpirvResult<(u32, GlslType)> {
+        let def = &self.structs[ty.struct_idx as usize];
+        let mut i = 0usize;
+        while i < def.members.len() {
+            if def.members[i].name.as_str() == member {
+                return Ok((i as u32, def.members[i].ty));
+            }
+            i += 1;
+        }
+        Err(self.err_at(
+            line,
+            format!(
+                "struct '{}' has no member '{}'",
+                def.name, member
+            )
+            .as_str(),
+        ))
+    }
+
+    // `struct [Name] { members }` -- the `struct` keyword
+    // is current on entry; registers the type and returns
+    // it. Declarators after the closing brace belong to
+    // the caller (global/local declaration), as does the
+    // terminating ';' when there are none.
+    pub(crate) fn parse_struct_specifier(
+        &mut self,
+    ) -> SpirvResult<GlslType> {
+        let kw = self.bump();
+        let mut name = String::new();
+        if self.peek().kind == TokKind::Ident {
+            name = self.bump().text;
+        }
+        if !self.at_sym("{") {
+            // `struct Name x;` is C, not GLSL.
+            return Err(self.err_at(
+                kw.line,
+                format!(
+                    "'struct {}' without a member list is not GLSL (declare the type once, then use '{}' as the type)",
+                    name, name
+                )
+                .as_str(),
+            ));
+        }
+        if name.is_empty() {
+            // Anonymous struct: usable only through the
+            // declarators that follow; the synthesized name
+            // is internal and cannot be spelled in source
+            // (it contains characters the lexer splits).
+            name = format!("struct.anon.{}", self.structs.len());
+        }
+        if type_of_name(name.as_str()).is_some()
+            || blocked_type_name(name.as_str())
+        {
+            return Err(self.err_at(
+                kw.line,
+                format!(
+                    "struct name '{}' collides with a builtin type",
+                    name
+                )
+                .as_str(),
+            ));
+        }
+        if self.is_struct_name(name.as_str()) {
+            return Err(self.err_at(
+                kw.line,
+                format!(
+                    "struct '{}' redefined (struct names are translation-unit scoped in the subset)",
+                    name
+                )
+                .as_str(),
+            ));
+        }
+        if self.lookup(name.as_str()).is_some()
+            || self.has_user_function(name.as_str())
+        {
+            return Err(self.err_at(
+                kw.line,
+                format!(
+                    "struct name '{}' collides with a variable or function",
+                    name
+                )
+                .as_str(),
+            ));
+        }
+        self.expect_sym("{")?;
+        let mut members: Vec<StructMember> = Vec::new();
+        while !self.at_sym("}") {
+            if self.peek().kind == TokKind::Eof {
+                return Err(self.err_at(
+                    kw.line,
+                    format!("unterminated struct '{}'", name)
+                        .as_str(),
+                ));
+            }
+            // Precision qualifiers on members are accepted
+            // like everywhere else (f32 throughout).
+            loop {
+                let tok = self.peek();
+                if tok.kind == TokKind::Ident
+                    && (tok.text.as_str() == "highp"
+                        || tok.text.as_str() == "mediump"
+                        || tok.text.as_str() == "lowp")
+                {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            let head = self.peek();
+            if head.kind == TokKind::Ident
+                && head.text.as_str() == name.as_str()
+            {
+                return Err(self.err_at(
+                    head.line,
+                    format!(
+                        "struct '{}' contains itself by value (recursive struct)",
+                        name
+                    )
+                    .as_str(),
+                ));
+            }
+            if head.kind == TokKind::Ident
+                && head.text.as_str() == "struct"
+            {
+                return Err(self.blocked_at(
+                    head.line,
+                    format!(
+                        "nested struct specifier inside struct '{}' (declare the inner struct first, then use it as the member type)",
+                        name
+                    )
+                    .as_str(),
+                ));
+            }
+            let member_ty = self.parse_type()?;
+            if member_ty.base == Base::Void
+                && !member_ty.is_struct()
+            {
+                return Err(self.err_at(
+                    head.line,
+                    format!(
+                        "void member in struct '{}'",
+                        name
+                    )
+                    .as_str(),
+                ));
+            }
+            loop {
+                let member_tok = self.expect_name()?;
+                if self.at_sym("[") {
+                    return Err(self.blocked_at(
+                        member_tok.line,
+                        format!(
+                            "array member '{}.{}' (array members of structs do not lower; local arrays do, glsl_array.rt)",
+                            name, member_tok.text
+                        )
+                        .as_str(),
+                    ));
+                }
+                if member_tok.text.as_str() == name.as_str() {
+                    return Err(self.err_at(
+                        member_tok.line,
+                        format!(
+                            "member '{}' named as its struct '{}'",
+                            member_tok.text, name
+                        )
+                        .as_str(),
+                    ));
+                }
+                let mut dup = false;
+                let mut i = 0usize;
+                while i < members.len() {
+                    if members[i].name.as_str()
+                        == member_tok.text.as_str()
+                    {
+                        dup = true;
+                    }
+                    i += 1;
+                }
+                if dup {
+                    return Err(self.err_at(
+                        member_tok.line,
+                        format!(
+                            "duplicate member '{}' in struct '{}'",
+                            member_tok.text, name
+                        )
+                        .as_str(),
+                    ));
+                }
+                members.push(StructMember {
+                    name: member_tok.text.clone(),
+                    ty: member_ty,
+                });
+                if self.eat_sym(",") {
+                    continue;
+                }
+                break;
+            }
+            self.expect_sym(";")?;
+        }
+        self.bump();
+        if members.is_empty() {
+            return Err(self.err_at(
+                kw.line,
+                format!("struct '{}' has no members", name)
+                    .as_str(),
+            ));
+        }
+        self.structs.push(StructDef {
+            name,
+            members,
+            line: kw.line,
+            spirv_id: 0,
+        });
+        Ok(GlslType::struct_ty(
+            (self.structs.len() - 1) as i32,
+        ))
+    }
+
+    // OpTypeStruct for a registered struct (type_id arm).
+    pub(crate) fn struct_type_id(
+        &mut self,
+        ty: GlslType,
+    ) -> SpirvResult<Id> {
+        let idx = ty.struct_idx as usize;
+        if self.structs[idx].spirv_id != 0 {
+            return Ok(self.structs[idx].spirv_id);
+        }
+        let def = self.structs[idx].clone();
+        let mut member_ids: Vec<Id> = Vec::new();
+        let mut i = 0usize;
+        while i < def.members.len() {
+            member_ids.push(self.type_id(def.members[i].ty)?);
+            i += 1;
+        }
+        let id = self.b.type_struct(&member_ids[..])?;
+        self.b.name(id, def.name.as_str())?;
+        let mut m = 0usize;
+        while m < def.members.len() {
+            self.b.member_name(
+                id,
+                m as u32,
+                def.members[m].name.as_str(),
+            )?;
+            m += 1;
+        }
+        self.structs[idx].spirv_id = id;
+        Ok(id)
+    }
+
+    // `Name(arg, ...)` -- exact member count, each
+    // argument implicitly converted to the member type
+    // (GLSL struct-constructor rule, same as a call).
+    // The '(' is current on entry.
+    pub(crate) fn parse_struct_constructor(
+        &mut self,
+        ty: GlslType,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        let def = self.structs[ty.struct_idx as usize].clone();
+        self.expect_sym("(")?;
+        let mut args: Vec<Value> = Vec::new();
+        if !self.at_sym(")") {
+            loop {
+                args.push(self.parse_assign_expr()?);
+                if self.eat_sym(",") {
+                    continue;
+                }
+                break;
+            }
+        }
+        self.expect_sym(")")?;
+        if args.len() != def.members.len() {
+            return Err(self.err_at(
+                line,
+                format!(
+                    "struct '{}' constructor takes {} arguments (one per member), got {}",
+                    def.name,
+                    def.members.len(),
+                    args.len()
+                )
+                .as_str(),
+            ));
+        }
+        let mut ids: Vec<Id> = Vec::new();
+        let mut is_const = true;
+        let mut i = 0usize;
+        while i < args.len() {
+            is_const = is_const && args[i].is_const;
+            let converted = self.convert_implicit(
+                args[i],
+                def.members[i].ty,
+                line,
+            )?;
+            ids.push(converted.id);
+            i += 1;
+        }
+        let ty_id = self.type_id(ty)?;
+        let id = self.b.composite_construct(ty_id, &ids[..])?;
+        Ok(Value { id, ty, is_const })
+    }
+
+    // Member read on a struct value: OpCompositeExtract.
+    pub(crate) fn struct_extract(
+        &mut self,
+        value: Value,
+        member: &str,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        let (index, member_ty) =
+            self.struct_member(value.ty, member, line)?;
+        let ty_id = self.type_id(member_ty)?;
+        let id = self.b.composite_extract(
+            ty_id,
+            value.id,
+            &[index],
+        )?;
+        Ok(Value {
+            id,
+            ty: member_ty,
+            is_const: value.is_const,
+        })
+    }
+
+    // Member splice for the lvalue write path:
+    // OpCompositeInsert of the (already converted) part.
+    pub(crate) fn struct_insert(
+        &mut self,
+        whole: Value,
+        index: u32,
+        part: Value,
+    ) -> SpirvResult<Value> {
+        let ty_id = self.type_id(whole.ty)?;
+        let id = self.b.emit(
+            Opcode::CompositeInsert,
+            Some(ty_id),
+            &[part.id, whole.id, index],
+        )?;
+        Ok(Value { id, ty: whole.ty, is_const: false })
+    }
+
+    // Struct == / != : GLSL compares member-wise; the
+    // result is a scalar bool. Members recurse (nested
+    // structs, vectors, matrices via equality_op).
+    pub(crate) fn struct_equality(
+        &mut self,
+        op: &str,
+        left: Value,
+        right: Value,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        if left.ty != right.ty {
+            return Err(self.err_at(
+                line,
+                format!(
+                    "operator '{}' on {} and {} (struct equality needs the same struct type)",
+                    op,
+                    self.ty_name(left.ty),
+                    self.ty_name(right.ty)
+                )
+                .as_str(),
+            ));
+        }
+        let def =
+            self.structs[left.ty.struct_idx as usize].clone();
+        let bool_ty = GlslType::scalar(Base::Bool);
+        let bool_id = self.type_id(bool_ty)?;
+        let mut acc: Option<Value> = None;
+        let mut i = 0usize;
+        while i < def.members.len() {
+            let member = def.members[i].name.clone();
+            let a = self.struct_extract(left, member.as_str(), line)?;
+            let b =
+                self.struct_extract(right, member.as_str(), line)?;
+            let compared = self.equality_op("==", a, b, line)?;
+            acc = Some(match acc {
+                None => compared,
+                Some(prev) => {
+                    let id = self.b.binop(
+                        Opcode::LogicalAnd,
+                        bool_id,
+                        prev.id,
+                        compared.id,
+                    )?;
+                    Value {
+                        id,
+                        ty: bool_ty,
+                        is_const: prev.is_const
+                            && compared.is_const,
+                    }
+                }
+            });
+            i += 1;
+        }
+        let equal = acc.unwrap();
+        if op == "==" {
+            return Ok(equal);
+        }
+        let id =
+            self.b.unop(Opcode::LogicalNot, bool_id, equal.id)?;
+        Ok(Value { id, ty: bool_ty, is_const: equal.is_const })
+    }
+
+    // Ternary over structs: OpSelect takes no composite
+    // struct result in SPIR-V, so select member-wise and
+    // reconstruct (arms already evaluated; the branching
+    // form in glsl_branch.rt covers side-effecting arms
+    // through a temp variable instead).
+    pub(crate) fn struct_select(
+        &mut self,
+        cond: Value,
+        then_value: Value,
+        else_value: Value,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        let def = self.structs
+            [then_value.ty.struct_idx as usize]
+            .clone();
+        let mut ids: Vec<Id> = Vec::new();
+        let mut i = 0usize;
+        while i < def.members.len() {
+            let member = def.members[i].name.clone();
+            let a = self.struct_extract(
+                then_value,
+                member.as_str(),
+                line,
+            )?;
+            let b = self.struct_extract(
+                else_value,
+                member.as_str(),
+                line,
+            )?;
+            let picked = if a.ty.is_struct() {
+                self.struct_select(cond, a, b, line)?
+            } else if a.ty.is_matrix() {
+                // OpSelect takes no matrix result either:
+                // select per column.
+                self.matrix_select(cond, a, b, line)?
+            } else {
+                let ty_id = self.type_id(a.ty)?;
+                let id = self.b.select(ty_id, cond.id, a.id, b.id)?;
+                Value {
+                    id,
+                    ty: a.ty,
+                    is_const: cond.is_const
+                        && a.is_const
+                        && b.is_const,
+                }
+            };
+            ids.push(picked.id);
+            i += 1;
+        }
+        let ty_id = self.type_id(then_value.ty)?;
+        let id = self.b.composite_construct(ty_id, &ids[..])?;
+        Ok(Value {
+            id,
+            ty: then_value.ty,
+            is_const: cond.is_const
+                && then_value.is_const
+                && else_value.is_const,
+        })
+    }
+
+    pub(crate) fn matrix_select(
+        &mut self,
+        cond: Value,
+        then_value: Value,
+        else_value: Value,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        let col_ty = then_value.ty.column();
+        let col_id = self.type_id(col_ty)?;
+        let mut ids: Vec<Id> = Vec::new();
+        let mut c = 0u32;
+        while c < then_value.ty.cols {
+            let a = self.extract_comp(then_value, c)?;
+            let b = self.extract_comp(else_value, c)?;
+            let _ = line;
+            ids.push(self.b.select(col_id, cond.id, a.id, b.id)?);
+            c += 1;
+        }
+        let ty_id = self.type_id(then_value.ty)?;
+        let id = self.b.composite_construct(ty_id, &ids[..])?;
+        Ok(Value {
+            id,
+            ty: then_value.ty,
+            is_const: cond.is_const
+                && then_value.is_const
+                && else_value.is_const,
+        })
+    }
+
+    // Loud gate for the storage faces structs do not
+    // lower in (interface / uniform / push / block
+    // member): named, with the line, never approximated
+    // by flattening members into locations/offsets.
+    pub(crate) fn check_struct_storage(
+        &self,
+        ty: GlslType,
+        face: &str,
+        name: &str,
+        line: usize,
+    ) -> SpirvResult<()> {
+        if ty.is_struct() {
+            return Err(self.blocked_at(
+                line,
+                format!(
+                    "struct {} '{}' of type '{}' (struct {} lowering is not in the subset; structs lower as locals/parameters/returns/Private globals)",
+                    face,
+                    name,
+                    self.ty_name(ty),
+                    face
+                )
+                .as_str(),
+            ));
+        }
+        Ok(())
+    }
+}

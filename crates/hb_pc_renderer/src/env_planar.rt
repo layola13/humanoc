@@ -1,0 +1,450 @@
+// PlayCanvas environment-atlas + planar-reflection organisation,
+// copied from playcanvas/engine (MIT) at c76b6ff:
+//   src/scene/graphics/env-lighting.js  generateAtlas() layout
+//     (mip chain / GGX reflection levels / lambert ambient rect),
+//     generateSkyboxCubemap() and generateLightingSource() sizes
+//   src/scene/materials/standard-material-options-builder.js
+//     reflection/ambient source selection priority
+//   src/scene/materials/standard-material.js  planarReflectionMap
+//     + planarReflectionMatrix surface, cubeMapProjection box
+//   src/scene/constants.js  REFLECTIONSRC_*, CUBEPROJ_*
+//
+// Organisation only: no texture generation, no mirrored-camera
+// render. bob traced evaluates environment lighting and planar
+// reflection inside the whole-scene pass; the atlas bake and the
+// planar render target stay blocked/config-only, never reported
+// as running (docs/PC_RENDERER.md). What is copied is the layout
+// arithmetic and the source-selection priority a PlayCanvas-
+// shaped scene maps onto bob environment knobs with.
+//
+// Deviations, registered: planar map without its matrix, a
+// non-power-of-two or non-positive atlas size, and an inverted
+// projection box are loud errors (upstream silently renders
+// wrong / identity).
+
+use crate::error::{check_finite3, PcError, PcResult};
+
+/// constants.js REFLECTIONSRC_* values.
+pub const REFLECTIONSRC_NONE: &str = "none";
+pub const REFLECTIONSRC_ENVATLAS: &str = "envAtlas";
+pub const REFLECTIONSRC_ENVATLASHQ: &str = "envAtlasHQ";
+pub const REFLECTIONSRC_CUBEMAP: &str = "cubeMap";
+pub const REFLECTIONSRC_SPHEREMAP: &str = "sphereMap";
+pub const REFLECTIONSRC_PLANAR: &str = "planar";
+
+/// constants.js CUBEPROJ_*.
+pub const CUBEPROJ_NONE: i64 = 0;
+pub const CUBEPROJ_BOX: i64 = 1;
+
+/// EnvLighting defaults.
+pub const ENV_ATLAS_SIZE_DEFAULT: i64 = 512;
+pub const LIGHTING_SOURCE_SIZE_DEFAULT: i64 = 128;
+pub const REFLECTION_SAMPLES_DEFAULT: i64 = 1024;
+pub const AMBIENT_SAMPLES_DEFAULT: i64 = 2048;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AtlasRegionKind {
+    /// Sharp mip chain across the top half (numSamples 1).
+    MipChain,
+    /// GGX-prefiltered reflection level (i = 1..=6).
+    Reflection,
+    /// Lambert ambient rect.
+    Ambient,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AtlasRegion {
+    pub kind: AtlasRegionKind,
+    /// Level index: mip i, reflection i (1..=6), ambient 0.
+    pub level: i64,
+    /// Rect in atlas pixels (x, y, w, h).
+    pub rect: (f64, f64, f64, f64),
+    pub num_samples: i64,
+    /// Reflection only: max(1, 2048 >> (2*i)); else 0.
+    pub specular_power: i64,
+    /// seamPixels = size/512.
+    pub seam_pixels: f64,
+}
+
+fn check_atlas_size(size: i64) -> PcResult<f64> {
+    if size <= 0 || (size & (size - 1)) != 0 {
+        return Err(PcError::new("env atlas size must be a positive power of two"));
+    }
+    Ok(size as f64 / 512.0)
+}
+
+/// calcLevels(w) = 1 + floor(log2(w)) for power-of-two w.
+fn calc_levels(w: i64) -> i64 {
+    let mut levels = 1i64;
+    let mut v = w;
+    while v > 1 {
+        v >>= 1;
+        levels += 1;
+    }
+    levels
+}
+
+/// generateAtlas(source, {size, numReflectionSamples,
+/// numAmbientSamples}) region layout, in upstream emit order:
+/// mip chain (levels = calcLevels(256)-calcLevels(4) = 6 rects
+/// starting (0,0,512s,256s), each next offset by its width and
+/// halved), 6 GGX reflection levels starting (0,256s,256s,128s)
+/// stacking downward halving, then the lambert ambient rect
+/// (128s,384s,64s,32s). Sample counts 0 select upstream defaults
+/// (options?.x || default).
+pub fn env_atlas_layout(
+    size: i64,
+    reflection_samples: i64,
+    ambient_samples: i64,
+) -> PcResult<Vec<AtlasRegion>> {
+    let s = check_atlas_size(size)?;
+    if reflection_samples < 0 || ambient_samples < 0 {
+        return Err(PcError::new("env atlas sample counts must not be negative"));
+    }
+    let refl_samples = if reflection_samples == 0 {
+        REFLECTION_SAMPLES_DEFAULT
+    } else {
+        reflection_samples
+    };
+    let amb_samples = if ambient_samples == 0 {
+        AMBIENT_SAMPLES_DEFAULT
+    } else {
+        ambient_samples
+    };
+    let mut out: Vec<AtlasRegion> = Vec::new();
+    // mip chain
+    let levels = calc_levels(256) - calc_levels(4);
+    let mut rect = (0.0, 0.0, 512.0 * s, 256.0 * s);
+    let mut i = 0;
+    while i < levels {
+        out.push(AtlasRegion {
+            kind: AtlasRegionKind::MipChain,
+            level: i,
+            rect,
+            num_samples: 1,
+            specular_power: 0,
+            seam_pixels: s,
+        });
+        rect.0 += rect.2;
+        rect.1 += rect.2;
+        rect.2 = (rect.2 * 0.5).floor().max(1.0);
+        rect.3 = (rect.3 * 0.5).floor().max(1.0);
+        i += 1;
+    }
+    // GGX reflection levels
+    let mut rrect = (0.0, 256.0 * s, 256.0 * s, 128.0 * s);
+    let mut lvl = 1;
+    while lvl < 7 {
+        let power = 2048i64 >> (lvl * 2);
+        out.push(AtlasRegion {
+            kind: AtlasRegionKind::Reflection,
+            level: lvl,
+            rect: rrect,
+            num_samples: refl_samples,
+            specular_power: if power < 1 { 1 } else { power },
+            seam_pixels: s,
+        });
+        rrect.1 += rrect.3;
+        rrect.2 = (rrect.2 * 0.5).floor().max(1.0);
+        rrect.3 = (rrect.3 * 0.5).floor().max(1.0);
+        lvl += 1;
+    }
+    // lambert ambient
+    out.push(AtlasRegion {
+        kind: AtlasRegionKind::Ambient,
+        level: 0,
+        rect: (128.0 * s, 384.0 * s, 64.0 * s, 32.0 * s),
+        num_samples: amb_samples,
+        specular_power: 0,
+        seam_pixels: s,
+    });
+    Ok(out)
+}
+
+/// generateSkyboxCubemap(source, size): explicit size wins;
+/// automatic = source width for cubemap sources, width/4 for
+/// equirect. numSamples 1024 upstream.
+pub fn skybox_cubemap_size(
+    source_width: i64,
+    source_is_cubemap: bool,
+    requested: i64,
+) -> PcResult<i64> {
+    if source_width <= 0 || requested < 0 {
+        return Err(PcError::new("skybox cubemap size inputs must be positive"));
+    }
+    if requested > 0 {
+        return Ok(requested);
+    }
+    Ok(if source_is_cubemap {
+        source_width
+    } else {
+        source_width / 4
+    })
+}
+
+/// generateLightingSource size: options.size || 128; samples
+/// 1 when the source already has mipmaps, else 1024.
+pub fn lighting_source_params(requested: i64, source_has_mipmaps: bool) -> (i64, i64) {
+    let size = if requested == 0 {
+        LIGHTING_SOURCE_SIZE_DEFAULT
+    } else {
+        requested
+    };
+    (size, if source_has_mipmaps { 1 } else { 1024 })
+}
+
+/// Material + scene environment presence, for source selection.
+#[derive(Clone, Copy, Debug)]
+pub struct EnvPresence {
+    pub planar_reflection_map: bool,
+    pub env_atlas: bool,
+    pub cube_map: bool,
+    pub sphere_map: bool,
+    pub use_skybox: bool,
+    pub scene_env_atlas: bool,
+    pub scene_skybox: bool,
+    pub ambient_sh: bool,
+}
+
+pub fn no_env() -> EnvPresence {
+    EnvPresence {
+        planar_reflection_map: false,
+        env_atlas: false,
+        cube_map: false,
+        sphere_map: false,
+        use_skybox: true,
+        scene_env_atlas: false,
+        scene_skybox: false,
+        ambient_sh: false,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct EnvSources {
+    pub reflection_source: &'static str,
+    /// "ambientSH" | "envAtlas" | "none" (AMBIENTSRC_* roles;
+    /// only the selection, not encoding, is copied).
+    pub ambient_source: &'static str,
+    pub using_scene_env: bool,
+    /// Cube refraction needs a non-none, non-planar source:
+    /// a planar map holds only the mirrored scene.
+    pub use_cube_refraction: bool,
+}
+
+/// standard-material-options-builder selection, copied in order:
+/// planar > envAtlas+cubeMap (HQ) > envAtlas > cubeMap >
+/// sphereMap > scene envAtlas+skybox (HQ) > scene envAtlas >
+/// scene skybox > none. Scene env applies only when useSkybox
+/// and the material has no env texture of its own. Ambient:
+/// ambientSH wins; else material envAtlas, else scene envAtlas
+/// under the same useSceneEnv gate. Planar replaces reflections
+/// only -- ambient still comes from the environment.
+pub fn select_env_sources(env: &EnvPresence) -> EnvSources {
+    let use_scene_env = env.use_skybox && !env.env_atlas && !env.cube_map
+        && !env.sphere_map;
+    let mut using_scene_env = false;
+    let reflection_source = if env.planar_reflection_map {
+        REFLECTIONSRC_PLANAR
+    } else if env.env_atlas && env.cube_map {
+        REFLECTIONSRC_ENVATLASHQ
+    } else if env.env_atlas {
+        REFLECTIONSRC_ENVATLAS
+    } else if env.cube_map {
+        REFLECTIONSRC_CUBEMAP
+    } else if env.sphere_map {
+        REFLECTIONSRC_SPHEREMAP
+    } else if use_scene_env && env.scene_env_atlas && env.scene_skybox {
+        using_scene_env = true;
+        REFLECTIONSRC_ENVATLASHQ
+    } else if use_scene_env && env.scene_env_atlas {
+        using_scene_env = true;
+        REFLECTIONSRC_ENVATLAS
+    } else if use_scene_env && env.scene_skybox {
+        using_scene_env = true;
+        REFLECTIONSRC_CUBEMAP
+    } else {
+        REFLECTIONSRC_NONE
+    };
+    let ambient_source = if env.ambient_sh {
+        "ambientSH"
+    } else if env.env_atlas || (use_scene_env && env.scene_env_atlas) {
+        "envAtlas"
+    } else {
+        "none"
+    };
+    EnvSources {
+        reflection_source,
+        ambient_source,
+        using_scene_env,
+        use_cube_refraction: reflection_source != REFLECTIONSRC_NONE
+            && reflection_source != REFLECTIONSRC_PLANAR,
+    }
+}
+
+/// Planar reflection material surface: map + view-projection
+/// matrix of the mirrored camera are a pair; rougher surfaces
+/// sample smaller mipmaps, so mipmaps presence is part of the
+/// shader key (planarReflectionMipmaps uniform 1/0).
+#[derive(Clone, Copy, Debug)]
+pub struct PlanarReflection {
+    pub has_map: bool,
+    pub has_matrix: bool,
+    pub map_mipmaps: bool,
+}
+
+impl PlanarReflection {
+    pub fn validate(&self) -> PcResult<bool> {
+        if self.has_map && !self.has_matrix {
+            return Err(PcError::new(
+                "planarReflectionMap requires planarReflectionMatrix",
+            ));
+        }
+        Ok(self.has_map)
+    }
+
+    pub fn mipmaps_uniform(&self) -> i64 {
+        if self.has_map && self.map_mipmaps { 1 } else { 0 }
+    }
+}
+
+/// cubeMapProjection validation: NONE ignores the box; BOX needs
+/// a finite, non-inverted world AABB.
+pub fn check_cube_projection(
+    projection: i64,
+    box_min: (f64, f64, f64),
+    box_max: (f64, f64, f64),
+) -> PcResult<()> {
+    if projection == CUBEPROJ_NONE {
+        return Ok(());
+    }
+    if projection != CUBEPROJ_BOX {
+        return Err(PcError::new("unknown cubeMapProjection"));
+    }
+    check_finite3("cubeMapProjectionBox min", box_min)?;
+    check_finite3("cubeMapProjectionBox max", box_max)?;
+    if box_min.0 > box_max.0 || box_min.1 > box_max.1 || box_min.2 > box_max.2 {
+        return Err(PcError::new("cubeMapProjectionBox inverted"));
+    }
+    Ok(())
+}
+
+pub fn selftest() -> PcResult<usize> {
+    let mut passed = 0usize;
+    // atlas layout at default 512: 6 mip + 6 reflection + ambient
+    let layout = env_atlas_layout(512, 0, 0)?;
+    if layout.len() != 13 {
+        return Err(PcError::new("selftest: env atlas region count wrong"));
+    }
+    if layout[0].rect != (0.0, 0.0, 512.0, 256.0)
+        || layout[1].rect != (512.0, 512.0, 256.0, 128.0)
+        || layout[5].kind != AtlasRegionKind::MipChain
+    {
+        return Err(PcError::new("selftest: env atlas mip chain wrong"));
+    }
+    passed += 1;
+    // reflection levels: specular powers 512,128,32,8,2,1
+    let powers = [512i64, 128, 32, 8, 2, 1];
+    let mut i = 0;
+    while i < 6 {
+        let r = layout[6 + i];
+        if r.kind != AtlasRegionKind::Reflection || r.level != i as i64 + 1
+            || r.specular_power != powers[i] || r.num_samples != 1024
+        {
+            return Err(PcError::new("selftest: reflection levels wrong"));
+        }
+        i += 1;
+    }
+    if layout[6].rect != (0.0, 256.0, 256.0, 128.0)
+        || layout[7].rect != (0.0, 384.0, 128.0, 64.0)
+    {
+        return Err(PcError::new("selftest: reflection rects wrong"));
+    }
+    let amb = layout[12];
+    if amb.kind != AtlasRegionKind::Ambient
+        || amb.rect != (128.0, 384.0, 64.0, 32.0) || amb.num_samples != 2048
+    {
+        return Err(PcError::new("selftest: ambient rect wrong"));
+    }
+    passed += 1;
+    // scaled atlas + explicit samples; bad sizes loud
+    let small = env_atlas_layout(256, 64, 32)?;
+    if small[0].rect != (0.0, 0.0, 256.0, 128.0)
+        || small[12].rect != (64.0, 192.0, 32.0, 16.0)
+        || small[6].num_samples != 64 || small[12].num_samples != 32
+        || small[0].seam_pixels != 0.5
+    {
+        return Err(PcError::new("selftest: scaled env atlas wrong"));
+    }
+    if env_atlas_layout(0, 0, 0).is_ok() || env_atlas_layout(500, 0, 0).is_ok()
+        || env_atlas_layout(512, -1, 0).is_ok()
+    {
+        return Err(PcError::new("selftest: bad atlas inputs accepted"));
+    }
+    passed += 1;
+    // skybox / lighting source sizing
+    if skybox_cubemap_size(2048, false, 0)? != 512
+        || skybox_cubemap_size(512, true, 0)? != 512
+        || skybox_cubemap_size(2048, false, 256)? != 256
+        || skybox_cubemap_size(0, false, 0).is_ok()
+        || lighting_source_params(0, false) != (128, 1024)
+        || lighting_source_params(64, true) != (64, 1)
+    {
+        return Err(PcError::new("selftest: env source sizing wrong"));
+    }
+    passed += 1;
+    // source selection priority
+    let mut env = no_env();
+    if select_env_sources(&env).reflection_source != REFLECTIONSRC_NONE {
+        return Err(PcError::new("selftest: empty env not none"));
+    }
+    env.scene_env_atlas = true;
+    env.scene_skybox = true;
+    let s = select_env_sources(&env);
+    if s.reflection_source != REFLECTIONSRC_ENVATLASHQ || !s.using_scene_env
+        || s.ambient_source != "envAtlas" || !s.use_cube_refraction
+    {
+        return Err(PcError::new("selftest: scene env HQ selection wrong"));
+    }
+    env.cube_map = true;
+    let s2 = select_env_sources(&env);
+    if s2.reflection_source != REFLECTIONSRC_CUBEMAP || s2.using_scene_env
+        || s2.ambient_source != "none"
+    {
+        return Err(PcError::new("selftest: material cubeMap selection wrong"));
+    }
+    env.env_atlas = true;
+    if select_env_sources(&env).reflection_source != REFLECTIONSRC_ENVATLASHQ {
+        return Err(PcError::new("selftest: envAtlas+cubeMap not HQ"));
+    }
+    env.planar_reflection_map = true;
+    let s3 = select_env_sources(&env);
+    if s3.reflection_source != REFLECTIONSRC_PLANAR || s3.use_cube_refraction
+        || s3.ambient_source != "envAtlas"
+    {
+        return Err(PcError::new("selftest: planar selection wrong"));
+    }
+    env.ambient_sh = true;
+    if select_env_sources(&env).ambient_source != "ambientSH" {
+        return Err(PcError::new("selftest: ambientSH priority wrong"));
+    }
+    passed += 1;
+    // planar pair + cube projection validation
+    let planar = PlanarReflection { has_map: true, has_matrix: false, map_mipmaps: true };
+    if planar.validate().is_ok() {
+        return Err(PcError::new("selftest: planar map without matrix accepted"));
+    }
+    let planar2 = PlanarReflection { has_map: true, has_matrix: true, map_mipmaps: true };
+    if !planar2.validate()? || planar2.mipmaps_uniform() != 1 {
+        return Err(PcError::new("selftest: planar pair wrong"));
+    }
+    if check_cube_projection(CUBEPROJ_NONE, (1.0, 0.0, 0.0), (0.0, 0.0, 0.0)).is_err()
+        || check_cube_projection(CUBEPROJ_BOX, (-1.0, -1.0, -1.0), (1.0, 1.0, 1.0)).is_err()
+        || check_cube_projection(CUBEPROJ_BOX, (1.0, 0.0, 0.0), (0.0, 1.0, 1.0)).is_ok()
+        || check_cube_projection(9, (0.0, 0.0, 0.0), (1.0, 1.0, 1.0)).is_ok()
+        || check_cube_projection(CUBEPROJ_BOX, (f64::NAN, 0.0, 0.0), (1.0, 1.0, 1.0)).is_ok()
+    {
+        return Err(PcError::new("selftest: cube projection validation wrong"));
+    }
+    passed += 1;
+    Ok(passed)
+}

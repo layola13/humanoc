@@ -1,0 +1,590 @@
+// Rig/clip specifications (split from snapshot.rt at the 1000-line
+// file limit; snapshot re-exports these so existing paths stand).
+//
+// Bob spec @rig shapes carried here:
+//   skeleton("biped"|"bird"|"quadruped", size, NAME=(x,y,z) joint
+//     overrides, root=, names=)          -> RigSpec kind != "custom"
+//   skeleton([(name, head, tail, parent), ...]) with parents first,
+//     first parent 0, head 0 = parent's tail, x_l also makes x_r
+//                                         -> RigSpec kind == "custom"
+//   pose(rig, NAME=(rx,ry,rz), move=(x,y,z)); poses add up when
+//     chained pose(pose(...), ...)       -> RigSpec pose/pose_move
+//   clips("idle", wave=2.5, once=[...]) first in the script; own
+//     clips need their seconds and a pose branch
+//     p = pose(rig, ...) if clip == "wave" else cycle(rig, clip)
+//                                         -> ClipSpec + swings
+//   cycle(rig, "walk"|...) builtin clips exist only for the named
+//     skeleton kinds; a custom skeleton cycling a builtin is a bob
+//     error (probed), so validation rejects it here, loudly.
+//
+// A ClipPose swing is the minimal own-clip animation the project
+// format declares: the bone turn eases from `from` to `to` and back
+// over the clip's seconds (0.5-0.5*cos(2*pi*t/seconds)), so the
+// clip loops seamlessly. Explicit per-vertex skin weights have no
+// bob import surface (bind() computes automatic weights, or takes
+// a bone list); that stays blocked, never faked.
+
+use crate::snapshot::{is_identifier, MountError, MountResult};
+
+#[derive(Drop, Clone, Debug)]
+pub struct BoneSpec {
+    pub name: String,
+    /// None = the root bone (bob parent 0); exactly the first bone.
+    pub parent: Option<String>,
+    /// None = bob head 0, the parent's tail.
+    pub head: Option<(f64, f64, f64)>,
+    pub tail: (f64, f64, f64),
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct PoseTurn {
+    pub bone: String,
+    /// Degrees (rx, ry, rz) as in bob rot(), about the joint.
+    pub turn: (f64, f64, f64),
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct ClipPose {
+    pub bone: String,
+    pub from: (f64, f64, f64),
+    pub to: (f64, f64, f64),
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct RigSpec {
+    /// "biped" | "bird" | "quadruped" | "custom" (bob skeleton()).
+    pub kind: String,
+    /// Height (biped) / wingspan / shoulder height, metres. For a
+    /// custom skeleton the bones carry absolute metres and size is
+    /// the declared character height (camera framing); must be > 0.
+    pub size: f64,
+    /// Joint overrides NAME=(x,y,z); an _l entry also makes its _r
+    /// in bob. Named kinds only; custom bones carry their joints.
+    pub joint_overrides: Vec<(String, (f64, f64, f64))>,
+    /// Bone naming scheme: None, or "humanoid" | "mixamo" | "unreal".
+    pub names: Option<String>,
+    pub root_bone: bool,
+    /// Custom skeleton bones, parents first; empty for named kinds.
+    pub bones: Vec<BoneSpec>,
+    /// Static base pose, chained over the clip/pose result (bob
+    /// poses add up); empty = no base pose.
+    pub pose: Vec<PoseTurn>,
+    pub pose_move: Option<(f64, f64, f64)>,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct ClipSpec {
+    pub name: String,
+    /// Own clips need their seconds; bob built-ins (idle/walk/...)
+    /// may omit. An own clip's seconds also set the bob render
+    /// frame count (frames = seconds * fps, probed), so a project
+    /// rendering 150 frames at 30 fps declares a 5-second clip.
+    pub seconds: Option<f64>,
+    pub once: bool,
+    /// Own-clip bone swings; must be empty for builtin clips.
+    pub swings: Vec<ClipPose>,
+}
+
+/// Bob builtin cycle clips per named skeleton kind (spec @rig).
+pub const BIPED_CLIPS: &[&str] =
+    &["walk", "run", "idle", "jump", "turn", "wave", "attack"];
+pub const QUADRUPED_CLIPS: &[&str] = &["walk", "run", "idle"];
+pub const BIRD_CLIPS: &[&str] = &["flap", "glide"];
+
+/// Bob biped bones (spec @rig): centre bones plus _l/_r pairs.
+pub const BIPED_CENTRE_BONES: &[&str] =
+    &["hips", "spine", "chest", "neck", "head"];
+pub const BIPED_SIDED_BONES: &[&str] = &[
+    "shoulder", "arm", "forearm", "hand", "fingers",
+    "thigh", "shin", "foot", "toes",
+];
+pub const BIRD_CENTRE_BONES: &[&str] = &["body", "neck", "head", "tail"];
+pub const BIRD_SIDED_BONES: &[&str] =
+    &["wing", "forewing", "wingtip", "thigh", "shin", "foot"];
+
+/// Static pose turns are degrees; past a full turn is a typo in a
+/// declared pose (time-varying spin belongs in a clip swing).
+pub const MAX_POSE_DEGREES: f64 = 360.0;
+
+/// Rig/clip surfaces bob does not have, registered not faked.
+/// Each entry names the missing execution surface; the declared
+/// rig/clip/pose/bind shapes above are what actually runs.
+pub const RIG_BLOCKED: &[&str] = &[
+    "explicit_skin_weights (bob bind() computes automatic weights or takes a bone list; no per-vertex weight import surface, weights are never faked)",
+    "gltf_animation_import (bob load() imports no animation; re-author as clipdecl/clippose own clips or bob builtin cycles)",
+    "scalar_channel_to_bob (hb_anim morph/expression/viseme channels have no bob clips() surface; only bone swings and builtin cycles lower to the pipe)",
+    "quadruped_bone_names (not in bob's spec text; bone_exists does not second-guess them, bob itself fails loudly on a bad name)",
+];
+
+/// Evaluate one clip swing at clip-local time t: the turn eases
+/// from -> to -> from over the clip seconds with the exact
+/// factor pipe_writer emits, (0.5-0.5*cos(2*pi*t/seconds)), so
+/// t=0 and t=seconds give `from`, t=seconds/2 gives `to`, and
+/// the clip loops seamlessly. This is the numeric twin of the
+/// emitted pose expression (equivalence probe for hb_anim's
+/// scalar swing track and the human_rig wave). Non-finite or
+/// non-positive seconds / non-finite t fail loudly.
+pub fn swing_degrees_at(
+    swing: &ClipPose,
+    seconds: f64,
+    t: f64,
+) -> MountResult<(f64, f64, f64)> {
+    if !seconds.is_finite() || seconds <= 0.0 || !t.is_finite() {
+        return Err(MountError::named(
+            "swing time/seconds must be finite, seconds positive",
+            swing.bone.as_str(),
+        ));
+    }
+    check_turn(swing.bone.as_str(), swing.from)?;
+    check_turn(swing.bone.as_str(), swing.to)?;
+    let u = 0.5 - 0.5 * (2.0 * core::f64::consts::PI * t / seconds).cos();
+    Ok((
+        swing.from.0 + (swing.to.0 - swing.from.0) * u,
+        swing.from.1 + (swing.to.1 - swing.from.1) * u,
+        swing.from.2 + (swing.to.2 - swing.from.2) * u,
+    ))
+}
+
+fn in_table(table: &[&str], name: &str) -> bool {
+    let mut i = 0;
+    while i < table.len() {
+        if table[i] == name {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn sided_exists(centre: &[&str], sided: &[&str], name: &str) -> bool {
+    if in_table(centre, name) {
+        return true;
+    }
+    let b = name.as_bytes();
+    if b.len() > 2 && b[b.len() - 2] == b'_'
+        && (b[b.len() - 1] == b'l' || b[b.len() - 1] == b'r')
+    {
+        return in_table(sided, &name[0..b.len() - 2]);
+    }
+    false
+}
+
+/// Does this rig have a bone of that name (bind/pose/clippose
+/// target)? Custom: declared bones plus bob's _l -> _r mirror.
+/// Quadruped bone names are not in bob's spec text, so they are
+/// not second-guessed here (bob itself fails loudly on a bad one).
+pub fn bone_exists(rig: &RigSpec, name: &str) -> bool {
+    match rig.kind.as_str() {
+        "biped" => sided_exists(BIPED_CENTRE_BONES, BIPED_SIDED_BONES, name),
+        "bird" => sided_exists(BIRD_CENTRE_BONES, BIRD_SIDED_BONES, name),
+        "custom" => {
+            let mut i = 0;
+            while i < rig.bones.len() {
+                if rig.bones[i].name.as_str() == name {
+                    return true;
+                }
+                // bob: declaring x_l also makes x_r.
+                let declared = rig.bones[i].name.as_str();
+                let d = declared.as_bytes();
+                if d.len() > 2 && d[d.len() - 2] == b'_' && d[d.len() - 1] == b'l'
+                {
+                    let mut mirror = String::new();
+                    mirror.push_str(&declared[0..d.len() - 1]);
+                    mirror.push_str("r");
+                    if mirror.as_str() == name {
+                        return true;
+                    }
+                }
+                i += 1;
+            }
+            false
+        }
+        _ => true,
+    }
+}
+
+pub fn is_builtin_clip(kind: &str, name: &str) -> bool {
+    match kind {
+        "biped" => in_table(BIPED_CLIPS, name),
+        "quadruped" => in_table(QUADRUPED_CLIPS, name),
+        "bird" => in_table(BIRD_CLIPS, name),
+        _ => false,
+    }
+}
+
+fn check_finite3(what: &str, v: (f64, f64, f64)) -> MountResult<()> {
+    if v.0.is_finite() && v.1.is_finite() && v.2.is_finite() {
+        Ok(())
+    } else {
+        Err(MountError::named("non-finite coordinate", what))
+    }
+}
+
+fn check_turn(what: &str, v: (f64, f64, f64)) -> MountResult<()> {
+    check_finite3(what, v)?;
+    if v.0.abs() > MAX_POSE_DEGREES || v.1.abs() > MAX_POSE_DEGREES
+        || v.2.abs() > MAX_POSE_DEGREES
+    {
+        return Err(MountError::named("pose turn past 360 degrees", what));
+    }
+    Ok(())
+}
+
+fn check_pose_bone(rig: &RigSpec, bone: &str) -> MountResult<()> {
+    if !is_identifier(bone) {
+        return Err(MountError::named("pose bone is not an identifier", bone));
+    }
+    if !bone_exists(rig, bone) {
+        return Err(MountError::named("pose bone not in rig", bone));
+    }
+    Ok(())
+}
+
+/// Rig + clips validation, called from BuildSnapshot::validate.
+/// Bind-bone existence is checked there too (parts live there).
+pub fn validate_rig_and_clips(
+    rig: Option<&RigSpec>,
+    clips: &[ClipSpec],
+) -> MountResult<()> {
+    if rig.is_none() {
+        if !clips.is_empty() {
+            return Err(MountError::new("clips require a rig"));
+        }
+        return Ok(());
+    }
+    let rig = match rig {
+        Some(r) => r,
+        None => return Ok(()), // unreachable, checked above
+    };
+    let kind = rig.kind.as_str();
+    if kind != "biped" && kind != "bird" && kind != "quadruped"
+        && kind != "custom"
+    {
+        return Err(MountError::named("unknown skeleton kind", kind));
+    }
+    if !(rig.size > 0.0) || !rig.size.is_finite() {
+        return Err(MountError::new("skeleton size must be positive"));
+    }
+    if kind == "custom" {
+        if rig.bones.is_empty() {
+            return Err(MountError::new("custom rig declares no bones"));
+        }
+        if !rig.joint_overrides.is_empty() {
+            return Err(MountError::new(
+                "custom rig takes bone= lines, not joint overrides"));
+        }
+        if rig.names.is_some() {
+            return Err(MountError::new(
+                "custom rig bone names are declared, names= does not apply"));
+        }
+        let mut i = 0;
+        while i < rig.bones.len() {
+            let bone = &rig.bones[i];
+            if !is_identifier(bone.name.as_str()) {
+                return Err(MountError::named(
+                    "bone name is not an identifier", bone.name.as_str()));
+            }
+            let mut j = 0;
+            while j < i {
+                if rig.bones[j].name == bone.name {
+                    return Err(MountError::named(
+                        "duplicate bone", bone.name.as_str()));
+                }
+                j += 1;
+            }
+            match &bone.parent {
+                None => {
+                    if i != 0 {
+                        return Err(MountError::named(
+                            "only the first bone is the root", bone.name.as_str()));
+                    }
+                    if bone.head.is_none() {
+                        return Err(MountError::named(
+                            "root bone needs an explicit head", bone.name.as_str()));
+                    }
+                }
+                Some(parent) => {
+                    if i == 0 {
+                        return Err(MountError::named(
+                            "first bone must be the root (parent -)",
+                            bone.name.as_str()));
+                    }
+                    // Parents first (bob): the parent must be an
+                    // earlier declared bone, not a later one and
+                    // not only a mirrored _r.
+                    let mut found = false;
+                    let mut k = 0;
+                    while k < i {
+                        if rig.bones[k].name.as_str() == parent.as_str() {
+                            found = true;
+                        }
+                        k += 1;
+                    }
+                    if !found {
+                        return Err(MountError::named(
+                            "bone parent is not an earlier bone",
+                            bone.name.as_str()));
+                    }
+                }
+            }
+            if let Some(head) = bone.head {
+                check_finite3(bone.name.as_str(), head)?;
+                if head == bone.tail {
+                    return Err(MountError::named(
+                        "bone head == tail (zero length)", bone.name.as_str()));
+                }
+            }
+            check_finite3(bone.name.as_str(), bone.tail)?;
+            i += 1;
+        }
+    } else {
+        if !rig.bones.is_empty() {
+            return Err(MountError::new(
+                "bone= lines need rig=custom (named rigs take joint=)"));
+        }
+        let mut jo = 0;
+        while jo < rig.joint_overrides.len() {
+            let name = rig.joint_overrides[jo].0.as_str();
+            if !is_identifier(name) {
+                return Err(MountError::named(
+                    "joint override is not an identifier", name));
+            }
+            if !bone_exists(rig, name) {
+                return Err(MountError::named("joint not in rig", name));
+            }
+            check_finite3(name, rig.joint_overrides[jo].1)?;
+            let mut jo2 = jo + 1;
+            while jo2 < rig.joint_overrides.len() {
+                if rig.joint_overrides[jo2].0.as_str() == name {
+                    return Err(MountError::named("duplicate joint override", name));
+                }
+                jo2 += 1;
+            }
+            jo += 1;
+        }
+        if let Some(names) = &rig.names {
+            if names.as_str() != "humanoid" && names.as_str() != "mixamo"
+                && names.as_str() != "unreal"
+            {
+                return Err(MountError::named(
+                    "unknown bone naming scheme", names.as_str()));
+            }
+        }
+    }
+    // Static base pose: known bones, no duplicates, sane turns.
+    let mut p = 0;
+    while p < rig.pose.len() {
+        check_pose_bone(rig, rig.pose[p].bone.as_str())?;
+        check_turn(rig.pose[p].bone.as_str(), rig.pose[p].turn)?;
+        let mut p2 = p + 1;
+        while p2 < rig.pose.len() {
+            if rig.pose[p2].bone == rig.pose[p].bone {
+                return Err(MountError::named(
+                    "duplicate pose bone", rig.pose[p].bone.as_str()));
+            }
+            p2 += 1;
+        }
+        p += 1;
+    }
+    if let Some(m) = rig.pose_move {
+        check_finite3("pose_move", m)?;
+    }
+    let mut c = 0;
+    while c < clips.len() {
+        let clip = &clips[c];
+        if !is_identifier(clip.name.as_str()) {
+            return Err(MountError::named(
+                "clip name is not an identifier", clip.name.as_str()));
+        }
+        match clip.seconds {
+            Some(s) => {
+                if !(s > 0.0) || !s.is_finite() {
+                    return Err(MountError::named(
+                        "clip seconds must be positive", clip.name.as_str()));
+                }
+            }
+            None => {
+                if !clip.swings.is_empty() {
+                    return Err(MountError::named(
+                        "builtin clip takes no clippose swings",
+                        clip.name.as_str()));
+                }
+                if !is_builtin_clip(kind, clip.name.as_str()) {
+                    return Err(MountError::named(
+                        "clip is not a builtin for this rig (own clips need clipdecl=name:seconds)",
+                        clip.name.as_str()));
+                }
+            }
+        }
+        let mut s = 0;
+        while s < clip.swings.len() {
+            let swing = &clip.swings[s];
+            check_pose_bone(rig, swing.bone.as_str())?;
+            check_turn(swing.bone.as_str(), swing.from)?;
+            check_turn(swing.bone.as_str(), swing.to)?;
+            if swing.from == swing.to {
+                return Err(MountError::named(
+                    "clippose swing from == to (does not move)",
+                    swing.bone.as_str()));
+            }
+            let mut s2 = s + 1;
+            while s2 < clip.swings.len() {
+                if clip.swings[s2].bone == swing.bone {
+                    return Err(MountError::named(
+                        "duplicate clippose bone", swing.bone.as_str()));
+                }
+                s2 += 1;
+            }
+            s += 1;
+        }
+        let mut d = c + 1;
+        while d < clips.len() {
+            if clips[d].name == clip.name {
+                return Err(MountError::named("duplicate clip name", clip.name.as_str()));
+            }
+            d += 1;
+        }
+        c += 1;
+    }
+    Ok(())
+}
+
+fn s(text: &str) -> String {
+    let mut out = String::new();
+    out.push_str(text);
+    out
+}
+
+pub fn selftest() -> MountResult<()> {
+    let mut rig = RigSpec {
+        kind: s("custom"),
+        size: 1.65,
+        joint_overrides: Vec::new(),
+        names: None,
+        root_bone: false,
+        bones: vec![
+            BoneSpec {
+                name: s("hips"), parent: None,
+                head: Some((0.0, 0.0, 0.9)), tail: (0.0, 0.0, 1.0),
+            },
+            BoneSpec {
+                name: s("spine"), parent: Some(s("hips")),
+                head: None, tail: (0.0, 0.0, 1.3),
+            },
+            BoneSpec {
+                name: s("arm_l"), parent: Some(s("spine")),
+                head: Some((0.2, 0.0, 1.28)), tail: (0.5, 0.0, 1.28),
+            },
+        ],
+        pose: vec![PoseTurn { bone: s("arm_r"), turn: (0.0, 20.0, 0.0) }],
+        pose_move: None,
+    };
+    let clips = vec![ClipSpec {
+        name: s("wave"), seconds: Some(5.0), once: false,
+        swings: vec![ClipPose {
+            bone: s("arm_l"), from: (0.0, -20.0, 0.0), to: (0.0, -80.0, 0.0),
+        }],
+    }];
+    // Declared bones plus bob's _l -> _r mirror exist; others not.
+    if !bone_exists(&rig, "arm_l") || !bone_exists(&rig, "arm_r")
+        || bone_exists(&rig, "spleen")
+    {
+        return Err(MountError::new("selftest: custom bone_exists wrong"));
+    }
+    validate_rig_and_clips(Some(&rig), &clips)?;
+    // Bad rigs/clips all fail loudly: parent after child, second
+    // root, zero-length bone, pose on a missing bone, builtin clip
+    // on a custom rig, swing from == to, duplicate bone.
+    let mut bad = rig.clone();
+    bad.bones[1].parent = Some(s("arm_l"));
+    if validate_rig_and_clips(Some(&bad), &clips).is_ok() {
+        return Err(MountError::new("selftest: late parent accepted"));
+    }
+    let mut bad = rig.clone();
+    bad.bones[1].parent = None;
+    if validate_rig_and_clips(Some(&bad), &clips).is_ok() {
+        return Err(MountError::new("selftest: second root accepted"));
+    }
+    let mut bad = rig.clone();
+    bad.bones[2].tail = (0.2, 0.0, 1.28);
+    if validate_rig_and_clips(Some(&bad), &clips).is_ok() {
+        return Err(MountError::new("selftest: zero-length bone accepted"));
+    }
+    let mut bad = rig.clone();
+    bad.pose[0].bone = s("spleen");
+    if validate_rig_and_clips(Some(&bad), &clips).is_ok() {
+        return Err(MountError::new("selftest: pose on missing bone accepted"));
+    }
+    let builtin = vec![ClipSpec {
+        name: s("wave"), seconds: None, once: false, swings: Vec::new(),
+    }];
+    if validate_rig_and_clips(Some(&rig), &builtin).is_ok() {
+        return Err(MountError::new("selftest: builtin clip on custom rig accepted"));
+    }
+    let mut still = clips.clone();
+    still[0].swings[0].to = still[0].swings[0].from;
+    if validate_rig_and_clips(Some(&rig), &still).is_ok() {
+        return Err(MountError::new("selftest: still swing accepted"));
+    }
+    let mut bad = rig.clone();
+    bad.bones.push(bad.bones[1].clone());
+    if validate_rig_and_clips(Some(&bad), &clips).is_ok() {
+        return Err(MountError::new("selftest: duplicate bone accepted"));
+    }
+    // Biped: builtin clip + known joint validate; unknown joint,
+    // unknown clip and bone= lines on a named rig fail.
+    rig.kind = s("biped");
+    rig.bones = Vec::new();
+    rig.pose = Vec::new();
+    rig.joint_overrides = vec![(s("arm_l"), (0.2, 0.0, 1.28))];
+    let idle = vec![ClipSpec {
+        name: s("idle"), seconds: None, once: false, swings: Vec::new(),
+    }];
+    validate_rig_and_clips(Some(&rig), &idle)?;
+    rig.joint_overrides = vec![(s("spleen"), (0.0, 0.0, 1.0))];
+    if validate_rig_and_clips(Some(&rig), &idle).is_ok() {
+        return Err(MountError::new("selftest: unknown joint accepted"));
+    }
+    rig.joint_overrides = Vec::new();
+    let bogus = vec![ClipSpec {
+        name: s("bogus"), seconds: None, once: false, swings: Vec::new(),
+    }];
+    if validate_rig_and_clips(Some(&rig), &bogus).is_ok() {
+        return Err(MountError::new("selftest: unknown builtin clip accepted"));
+    }
+    // Wave swing evaluation (human_rig upperarm01_l shape):
+    // from at t=0 and t=seconds (seamless loop), to at the
+    // half, monotone easing between; bad seconds/t loud. This
+    // is the numeric twin of the pipe pose expression and of
+    // hb_anim's scalar swing track sample at the peak.
+    let wave_swing = ClipPose {
+        bone: s("upperarm01_l"),
+        from: (0.0, -10.0, 0.0),
+        to: (0.0, -75.0, 0.0),
+    };
+    let at_start = swing_degrees_at(&wave_swing, 5.0, 0.0)?;
+    let at_peak = swing_degrees_at(&wave_swing, 5.0, 2.5)?;
+    let at_end = swing_degrees_at(&wave_swing, 5.0, 5.0)?;
+    let at_quarter = swing_degrees_at(&wave_swing, 5.0, 1.25)?;
+    if (at_start.1 - -10.0).abs() > 1e-9
+        || (at_peak.1 - -75.0).abs() > 1e-9
+        || (at_end.1 - -10.0).abs() > 1e-9
+        || (at_quarter.1 - -42.5).abs() > 1e-9
+        || at_start.0 != 0.0 || at_peak.2 != 0.0
+    {
+        return Err(MountError::new("selftest: wave swing evaluation wrong"));
+    }
+    if swing_degrees_at(&wave_swing, 0.0, 0.0).is_ok()
+        || swing_degrees_at(&wave_swing, 5.0, f64::NAN).is_ok()
+        || swing_degrees_at(&wave_swing, f64::INFINITY, 0.0).is_ok()
+    {
+        return Err(MountError::new("selftest: bad swing time accepted"));
+    }
+    // Blocked surfaces are named, skin weights first.
+    if RIG_BLOCKED.len() != 4
+        || !RIG_BLOCKED[0].starts_with("explicit_skin_weights")
+    {
+        return Err(MountError::new("selftest: rig blocked list wrong"));
+    }
+    Ok(())
+}

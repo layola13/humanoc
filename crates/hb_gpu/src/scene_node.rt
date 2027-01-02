@@ -1,0 +1,545 @@
+// hb_gpu GLB node transforms (line 5, 2026-12-31): node
+// world-transform composition for scene_glb. Each node is
+// either a column-major matrix or T*R*S (translation,
+// unit-quaternion rotation, scale; glTF order, mutually
+// exclusive); an instance's world transform composes the
+// ancestor chain root->leaf. Malformed shapes -- wrong
+// array lengths, non-finite values, non-unit quaternion,
+// zero scale, matrix+TRS together, projective or singular
+// matrix, child cycles / shared children / out-of-range
+// children, skin/morph faces on a consumed node -- refuse
+// loudly instead of silently rendering a different mesh.
+// Selected-node form reads only that node's mesh with its
+// ancestor chain (children/sibling geometry not pulled
+// in, matching the producer's @node bounds; unrelated
+// nodes' transforms are not parsed). Whole-scene form
+// traverses the default scene and instances every mesh
+// node; nodes outside it are not consumed. No nodes at
+// all = every mesh at identity. bob remains the sole
+// acceptance truth.
+
+use crate::scene_package::Json;
+
+fn err(msg: &str) -> String {
+    format!("gpu scene glb: {}", msg)
+}
+
+fn err_at(what: &str, name: &str) -> String {
+    format!("gpu scene glb: {}: {}", what, name)
+}
+
+fn as_arr<'a>(v: Option<&'a Json>, what: &str)
+    -> Result<&'a Vec<Json>, String>
+{
+    match v {
+        Some(Json::Arr(items)) => Ok(items),
+        _ => Err(err_at("missing or not an array", what)),
+    }
+}
+
+fn as_num(v: Option<&Json>, what: &str) -> Result<f64, String> {
+    match v {
+        Some(Json::Num(n)) => Ok(*n),
+        _ => Err(err_at("missing or not a number", what)),
+    }
+}
+
+fn as_count(v: Option<&Json>, what: &str) -> Result<usize, String> {
+    let n = as_num(v, what)?;
+    if n < 0.0 || n != n.floor() || n > 1.0e9 {
+        return Err(err_at("not a non-negative integer", what));
+    }
+    Ok(n as usize)
+}
+
+fn opt_count(v: Option<&Json>, what: &str) -> Result<usize, String> {
+    match v {
+        None => Ok(0),
+        Some(_) => as_count(v, what),
+    }
+}
+
+/// Affine node world transform, f64: p' = m * p + t.
+#[derive(Drop, Clone, Copy)]
+pub struct Affine {
+    m: [[f64; 3]; 3],
+    t: [f64; 3],
+}
+
+impl Affine {
+    fn identity() -> Affine {
+        Affine {
+            m: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            t: [0.0, 0.0, 0.0],
+        }
+    }
+
+    /// self ∘ local (local applied first, then self).
+    fn compose(&self, local: &Affine) -> Affine {
+        let mut m = [[0.0f64; 3]; 3];
+        let mut t = [0.0f64; 3];
+        let mut i = 0;
+        while i < 3 {
+            let mut j = 0;
+            while j < 3 {
+                m[i][j] = self.m[i][0] * local.m[0][j]
+                    + self.m[i][1] * local.m[1][j]
+                    + self.m[i][2] * local.m[2][j];
+                j += 1;
+            }
+            t[i] = self.m[i][0] * local.t[0]
+                + self.m[i][1] * local.t[1]
+                + self.m[i][2] * local.t[2]
+                + self.t[i];
+            i += 1;
+        }
+        Affine { m, t }
+    }
+
+    pub fn apply(&self, p: [f32; 3]) -> [f64; 3] {
+        let v = [p[0] as f64, p[1] as f64, p[2] as f64];
+        [self.m[0][0] * v[0] + self.m[0][1] * v[1]
+             + self.m[0][2] * v[2] + self.t[0],
+         self.m[1][0] * v[0] + self.m[1][1] * v[1]
+             + self.m[1][2] * v[2] + self.t[1],
+         self.m[2][0] * v[0] + self.m[2][1] * v[1]
+             + self.m[2][2] * v[2] + self.t[2]]
+    }
+
+    pub fn det(&self) -> f64 {
+        let m = &self.m;
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    }
+
+    /// Inverse-transpose of m (= cofactor(m) / det) for
+    /// normals. Singular/non-finite refuses: a collapsed
+    /// node has no honest normal.
+    pub fn normal_matrix(&self) -> Result<[[f64; 3]; 3], String> {
+        let det = self.det();
+        if !det.is_finite() || det == 0.0 {
+            return Err(err(
+                "node transform is singular (zero determinant)"));
+        }
+        let m = &self.m;
+        let cof = [
+            [m[1][1] * m[2][2] - m[1][2] * m[2][1],
+             m[1][2] * m[2][0] - m[1][0] * m[2][2],
+             m[1][0] * m[2][1] - m[1][1] * m[2][0]],
+            [m[0][2] * m[2][1] - m[0][1] * m[2][2],
+             m[0][0] * m[2][2] - m[0][2] * m[2][0],
+             m[0][1] * m[2][0] - m[0][0] * m[2][1]],
+            [m[0][1] * m[1][2] - m[0][2] * m[1][1],
+             m[0][2] * m[1][0] - m[0][0] * m[1][2],
+             m[0][0] * m[1][1] - m[0][1] * m[1][0]],
+        ];
+        let mut out = [[0.0f64; 3]; 3];
+        let mut i = 0;
+        while i < 3 {
+            let mut j = 0;
+            while j < 3 {
+                out[i][j] = cof[i][j] / det;
+                if !out[i][j].is_finite() {
+                    return Err(err(
+                        "node transform normal matrix non-finite"));
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        Ok(out)
+    }
+
+    pub fn is_identity(&self) -> bool {
+        let id = Affine::identity();
+        self.m == id.m && self.t == id.t
+    }
+}
+
+/// Fixed-length finite number array (node TRS/matrix fields).
+fn num_array(v: &Json, len: usize, what: &str)
+    -> Result<Vec<f64>, String>
+{
+    let items = as_arr(Some(v), what)?;
+    if items.len() != len {
+        return Err(err_at("expected fixed-length number array", what));
+    }
+    let mut out: Vec<f64> = Vec::new();
+    let mut i = 0;
+    while i < len {
+        let n = as_num(Some(&items[i]), what)?;
+        if !n.is_finite() {
+            return Err(err_at("non-finite number", what));
+        }
+        out.push(n);
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn opt_vec3(node: &Json, key: &str, default: [f64; 3], what: &str)
+    -> Result<[f64; 3], String>
+{
+    match node.get(key) {
+        None => Ok(default),
+        Some(v) => {
+            let a = num_array(v, 3, what)?;
+            Ok([a[0], a[1], a[2]])
+        }
+    }
+}
+
+/// One node's local transform: matrix XOR translation/
+/// rotation/scale (glTF makes them mutually exclusive).
+/// Malformed shapes refuse loudly, never default silently.
+fn node_local_transform(node: &Json) -> Result<Affine, String> {
+    if let Some(mv) = node.get("matrix") {
+        if node.get("translation").is_some()
+            || node.get("rotation").is_some()
+            || node.get("scale").is_some()
+        {
+            return Err(err(
+                "node matrix and TRS both present (glTF forbids)"));
+        }
+        let a = num_array(mv, 16, "node.matrix")?;
+        // Column-major; last row must stay affine [0,0,0,1].
+        if a[3].abs() > 1.0e-6 || a[7].abs() > 1.0e-6
+            || a[11].abs() > 1.0e-6 || (a[15] - 1.0).abs() > 1.0e-6
+        {
+            return Err(err(
+                "node.matrix is projective (last row not 0,0,0,1)"));
+        }
+        return Ok(Affine {
+            m: [[a[0], a[4], a[8]],
+                [a[1], a[5], a[9]],
+                [a[2], a[6], a[10]]],
+            t: [a[12], a[13], a[14]],
+        });
+    }
+    let scale = opt_vec3(node, "scale", [1.0, 1.0, 1.0], "node.scale")?;
+    let mut c = 0;
+    while c < 3 {
+        if scale[c] == 0.0 {
+            return Err(err("node.scale has a zero component"));
+        }
+        c += 1;
+    }
+    let quat = match node.get("rotation") {
+        None => [0.0, 0.0, 0.0, 1.0],
+        Some(v) => {
+            let a = num_array(v, 4, "node.rotation")?;
+            [a[0], a[1], a[2], a[3]]
+        }
+    };
+    let norm = (quat[0] * quat[0] + quat[1] * quat[1]
+        + quat[2] * quat[2] + quat[3] * quat[3]).sqrt();
+    if !norm.is_finite() || (norm - 1.0).abs() > 1.0e-3 {
+        return Err(err("node.rotation quaternion is not unit"));
+    }
+    let (x, y, z, w) = (quat[0] / norm, quat[1] / norm,
+        quat[2] / norm, quat[3] / norm);
+    // Rotation matrix from unit quaternion (x,y,z,w), then
+    // m = R * diag(scale): scale first, glTF T*R*S order.
+    let r = [
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w),
+         2.0 * (x * z + y * w)],
+        [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z),
+         2.0 * (y * z - x * w)],
+        [2.0 * (x * z - y * w), 2.0 * (y * z + x * w),
+         1.0 - 2.0 * (x * x + y * y)],
+    ];
+    let mut m = [[0.0f64; 3]; 3];
+    let mut i = 0;
+    while i < 3 {
+        let mut j = 0;
+        while j < 3 {
+            m[i][j] = r[i][j] * scale[j];
+            j += 1;
+        }
+        i += 1;
+    }
+    Ok(Affine {
+        m,
+        t: opt_vec3(node, "translation", [0.0, 0.0, 0.0],
+            "node.translation")?,
+    })
+}
+
+/// Skin/morph faces on a consumed node refuse (root-level
+/// skins/animations already refuse in parse_glb_node).
+fn check_node_consumable(node: &Json) -> Result<(), String> {
+    if node.get("skin").is_some() {
+        return Err(err("node skin present: not consumed"));
+    }
+    if node.get("weights").is_some() {
+        return Err(err("node morph weights present: not consumed"));
+    }
+    Ok(())
+}
+
+#[derive(Drop)]
+pub struct NodeGraph {
+    parents: Vec<Option<usize>>,
+    children: Vec<Vec<usize>>,
+}
+
+/// Children structure for every node (needed to find the
+/// selected node's ancestors): indices in range, each node
+/// at most one parent, and no hierarchy cycle anywhere in
+/// the graph (line 8: a cycle disconnected from the scene
+/// roots / selected chain used to be silently ignored --
+/// the asset is malformed as a whole, like a shared child,
+/// so it refuses even when unrelated; only unrelated TRS
+/// *values* stay unparsed). TRS of unrelated nodes is NOT
+/// parsed here -- only consumed chains/traversals parse
+/// transforms.
+pub fn node_graph(nodes: &[Json]) -> Result<NodeGraph, String> {
+    let mut parents: Vec<Option<usize>> = Vec::new();
+    let mut children: Vec<Vec<usize>> = Vec::new();
+    let mut i = 0;
+    while i < nodes.len() {
+        if !matches!(nodes[i], Json::Obj(_)) {
+            return Err(err("node is not an object"));
+        }
+        parents.push(None);
+        children.push(Vec::new());
+        i += 1;
+    }
+    i = 0;
+    while i < nodes.len() {
+        if let Some(cv) = nodes[i].get("children") {
+            let items = as_arr(Some(cv), "node.children")?;
+            let mut k = 0;
+            while k < items.len() {
+                let child = as_count(Some(&items[k]), "node.children")?;
+                if child >= nodes.len() {
+                    return Err(err("node.children index out of range"));
+                }
+                if parents[child].is_some() {
+                    return Err(err(
+                        "node has multiple parents (not a tree)"));
+                }
+                parents[child] = Some(i);
+                children[i].push(child);
+                k += 1;
+            }
+        }
+        i += 1;
+    }
+    // Whole-graph cycle check: walk each node's parent
+    // chain, stamping the current walk. Reaching a node
+    // stamped by this walk is a cycle (incl. self-child);
+    // reaching a node stamped by an earlier walk is safe
+    // (that walk already proved its chain acyclic). This
+    // catches cycles no traversal/selected chain reaches.
+    let mut stamp: Vec<usize> = vec![0; nodes.len()];
+    i = 0;
+    while i < nodes.len() {
+        let mark = i + 1;
+        let mut at = i;
+        loop {
+            if stamp[at] == mark {
+                return Err(err("node hierarchy cycle"));
+            }
+            if stamp[at] != 0 {
+                break;
+            }
+            stamp[at] = mark;
+            match parents[at] {
+                Some(p) => at = p,
+                None => break,
+            }
+        }
+        i += 1;
+    }
+    Ok(NodeGraph { parents, children })
+}
+
+#[derive(Drop)]
+pub struct Instance {
+    pub mesh: usize,
+    pub world: Affine,
+}
+
+fn node_mesh(node: &Json, mesh_count: usize)
+    -> Result<Option<usize>, String>
+{
+    match node.get("mesh") {
+        None => Ok(None),
+        Some(v) => {
+            let m = as_count(Some(v), "node.mesh")?;
+            if m >= mesh_count {
+                return Err(err("node.mesh out of range"));
+            }
+            Ok(Some(m))
+        }
+    }
+}
+
+/// Selected node: unique name, must carry a mesh, world =
+/// ancestor chain composed root->leaf. Children geometry
+/// is not pulled in (producer @node bounds, same rule).
+pub fn selected_instance(
+    nodes: &[Json],
+    graph: &NodeGraph,
+    mesh_count: usize,
+    want: &str,
+) -> Result<Instance, String> {
+    let mut found: Option<usize> = None;
+    let mut i = 0;
+    while i < nodes.len() {
+        if let Some(Json::Str(name)) = nodes[i].get("name") {
+            if name.as_str() == want {
+                if found.is_some() {
+                    return Err(err_at("duplicate GLB node name", want));
+                }
+                found = Some(i);
+            }
+        }
+        i += 1;
+    }
+    let leaf = match found {
+        Some(v) => v,
+        None => return Err(err_at("GLB node not found", want)),
+    };
+    let mesh = match node_mesh(&nodes[leaf], mesh_count)? {
+        Some(m) => m,
+        None => return Err(err_at("GLB node has no mesh", want)),
+    };
+    // Leaf->root chain with cycle detection, then compose
+    // root->leaf.
+    let mut chain: Vec<usize> = Vec::new();
+    let mut seen: Vec<bool> = vec![false; nodes.len()];
+    let mut at = leaf;
+    loop {
+        if seen[at] {
+            return Err(err("node ancestor cycle"));
+        }
+        seen[at] = true;
+        chain.push(at);
+        match graph.parents[at] {
+            Some(p) => at = p,
+            None => break,
+        }
+    }
+    let mut world = Affine::identity();
+    let mut k = chain.len();
+    while k > 0 {
+        k -= 1;
+        check_node_consumable(&nodes[chain[k]])?;
+        world = world.compose(&node_local_transform(&nodes[chain[k]])?);
+    }
+    Ok(Instance { mesh, world })
+}
+
+/// Whole-scene traversal: every mesh node under the roots,
+/// instanced with its composed world transform.
+fn collect_instance(
+    nodes: &[Json],
+    graph: &NodeGraph,
+    mesh_count: usize,
+    idx: usize,
+    parent: &Affine,
+    depth: usize,
+    visited: &mut Vec<bool>,
+    out: &mut Vec<Instance>,
+) -> Result<(), String> {
+    if depth > 512 {
+        return Err(err("node hierarchy deeper than 512"));
+    }
+    if visited[idx] {
+        return Err(err("node visited twice (not a tree)"));
+    }
+    visited[idx] = true;
+    check_node_consumable(&nodes[idx])?;
+    let world = parent.compose(&node_local_transform(&nodes[idx])?);
+    if let Some(mesh) = node_mesh(&nodes[idx], mesh_count)? {
+        out.push(Instance { mesh, world });
+    }
+    let mut k = 0;
+    while k < graph.children[idx].len() {
+        let child = graph.children[idx][k];
+        collect_instance(nodes, graph, mesh_count, child,
+            &world, depth + 1, visited, out)?;
+        k += 1;
+    }
+    Ok(())
+}
+
+pub fn scene_instances(
+    root: &Json,
+    nodes: &[Json],
+    graph: &NodeGraph,
+    mesh_count: usize,
+) -> Result<Vec<Instance>, String> {
+    if nodes.is_empty() {
+        // Hand-made GLB without a node graph: every mesh at
+        // identity (no transform exists to drop).
+        let mut out: Vec<Instance> = Vec::new();
+        let mut m = 0;
+        while m < mesh_count {
+            out.push(Instance {
+                mesh: m, world: Affine::identity(),
+            });
+            m += 1;
+        }
+        return Ok(out);
+    }
+    let mut roots: Vec<usize> = Vec::new();
+    match root.get("scenes") {
+        Some(sv) => {
+            let scenes = as_arr(Some(sv), "scenes")?;
+            if scenes.is_empty() {
+                return Err(err("scenes is empty"));
+            }
+            let scene_idx = opt_count(root.get("scene"), "scene")?;
+            if scene_idx >= scenes.len() {
+                return Err(err("scene index out of range"));
+            }
+            let scene = &scenes[scene_idx];
+            if !matches!(scene, Json::Obj(_)) {
+                return Err(err("scene is not an object"));
+            }
+            let items = as_arr(scene.get("nodes"), "scene.nodes")?;
+            let mut k = 0;
+            while k < items.len() {
+                let idx = as_count(Some(&items[k]), "scene.nodes")?;
+                if idx >= nodes.len() {
+                    return Err(err("scene.nodes index out of range"));
+                }
+                if graph.parents[idx].is_some() {
+                    return Err(err(
+                        "scene root is also a child (not a tree)"));
+                }
+                roots.push(idx);
+                k += 1;
+            }
+        }
+        None => {
+            if root.get("scene").is_some() {
+                return Err(err("scene stated but scenes missing"));
+            }
+            let mut i = 0;
+            while i < nodes.len() {
+                if graph.parents[i].is_none() {
+                    roots.push(i);
+                }
+                i += 1;
+            }
+        }
+    }
+    if roots.is_empty() {
+        return Err(err("default scene has no root nodes"));
+    }
+    let mut visited: Vec<bool> = vec![false; nodes.len()];
+    let mut out: Vec<Instance> = Vec::new();
+    let mut k = 0;
+    while k < roots.len() {
+        collect_instance(nodes, graph, mesh_count, roots[k],
+            &Affine::identity(), 0, &mut visited, &mut out)?;
+        k += 1;
+    }
+    Ok(out)
+}
+

@@ -1,0 +1,763 @@
+// Procedural iris / sclera field generation, as pure scalar sampling.
+// The reference bakes a 768px eye tile (1024-column x 160-row stroma
+// atlas, 512px fibre field, 1024px sclera shell); here the same
+// algorithm constants drive per-sample functions and the bake target
+// (bob material / sidecar scalars) stays outside this crate.
+//
+// Geometry constants: globe diameter 26.18 mm, iris centre offset
+// (-0.37*side, -1.18) mm, nominal iris radius 6.04 mm at cornea
+// size 0.165. Fixed template vertex indices are not taken.
+
+use crate::eye_params::{ProceduralEyeParam, ProceduralEyeValues};
+use hb_math::scalar::{bell, lerp, rl, sat, smooth, Real, Rng, PI};
+
+pub const GLOBE_DIAMETER_MM: Real = rl(26.18);
+pub const IRIS_CENTRE_DX_MM: Real = rl(0.37);
+pub const IRIS_CENTRE_DY_MM: Real = rl(-1.18);
+pub const IRIS_RADIUS_MM: Real = rl(6.04);
+pub const EYE_TILE_PX: u32 = 768;
+pub const STROMA_COLUMNS: u32 = 1024;
+pub const STROMA_ROWS: u32 = 160;
+pub const FIBRE_FIELD_PX: u32 = 512;
+pub const SCLERA_SHELL_PX: u32 = 1024;
+pub const PALETTE_WIDTH_PX: u32 = 512;
+pub const PALETTE_HEIGHT_PX: u32 = 256;
+/// Per-side stroma seeds (left/right templates differ).
+pub const STROMA_SEED_LEFT: u32 = 80997;
+pub const STROMA_SEED_RIGHT: u32 = 7891;
+pub const SCLERA_SEED: u32 = 627491;
+
+/// Periodic value noise over (turn, radius): the reference table noise
+/// `n(a, count, r)` — `count` angular cells around the full turn,
+/// bilinear-smoothed, values in -1..1. P2: table is the reference
+/// 65,536 entries rebuilt from the same LCG stream (hb_math `Rng`
+/// constants match the reference `random(seed)`), and the angular
+/// index wraps modulo `count` before hashing, so turn 0 and turn 1
+/// sample identically (no nasal seam). The earlier 256-entry,
+/// unwrapped table broke both properties.
+#[derive(Drop)]
+pub struct StromaNoise {
+    table: Vec<Real>,
+}
+impl StromaNoise {
+    pub fn new(seed: u32) -> StromaNoise {
+        let mut rng = Rng::new(seed);
+        let mut table = vec![rl(0.0); 65536];
+        let mut i = 0;
+        while i < 65536 {
+            table[i] = rng.next_unit() * 2.0 - 1.0;
+            i += 1;
+        }
+        StromaNoise { table }
+    }
+    fn cell(&self, i: i64, count: i64, j: i64) -> Real {
+        // Reference strides 317 (angular, wrapped) and 1571
+        // (radial) decorrelate neighbouring cells of the flat table.
+        let wrapped = ((i % count) + count) % count;
+        let k = (j.wrapping_mul(1571).wrapping_add(wrapped.wrapping_mul(317)) & 65535) as usize;
+        self.table[k]
+    }
+    /// `turn` in 0..1 around the iris, `count` angular cells
+    /// (positive integer), `r` the radial coordinate in the same
+    /// cell units as the reference.
+    pub fn sample(&self, turn: Real, count: Real, r: Real) -> Real {
+        let x = turn * count;
+        let i = x.floor();
+        let j = r.floor();
+        let u = smooth(rl(0.0), rl(1.0), x - i);
+        let v = smooth(rl(0.0), rl(1.0), r - j);
+        let i0 = i.get() as i64;
+        let j0 = j.get() as i64;
+        let c = count.get() as i64;
+        let low = lerp(self.cell(i0, c, j0), self.cell(i0 + 1, c, j0), u);
+        let high = lerp(self.cell(i0, c, j0 + 1), self.cell(i0 + 1, c, j0 + 1), u);
+        lerp(low, high, v)
+    }
+}
+
+/// The nine stroma channels baked per (column, row) sample.
+#[derive(Clone, Copy, Debug)]
+pub struct StromaSample {
+    pub light: Real,
+    pub amber: Real,
+    pub relief: Real,
+    pub bundles: Real,
+    pub threads: Real,
+    pub fine: Real,
+    pub crypt: Real,
+    pub groove: Real,
+    pub grain: Real,
+}
+
+/// Stroma field at angular position `turn` (0..1) and radial ratio
+/// `r` (0 at pupil edge, 1 at limbus). Coefficients transcribed from
+/// the reference stroma synthesis: collarette position wobble, radial
+/// warp, crypt clefts, contraction-furrow grooves, fibre bundles.
+pub fn stroma(noise: &StromaNoise, turn: Real, r: Real) -> StromaSample {
+    let n = |count: f64, rad: Real| noise.sample(turn, rl(count), rad);
+    let collar = rl(0.285) + n(22.0, rl(5.0)) * 0.089 + n(52.0, rl(1.0)) * 0.064
+        + n(127.0, rl(4.0)) * 0.03;
+    let pigment = n(16.0, rl(15.0)) * 0.16 + n(40.0, rl(3.0)) * 0.08;
+    // Radial fibres wander as they run outward.
+    let q = turn + noise.sample(turn, rl(17.0), r * 3.0) * 0.004
+        + noise.sample(turn, rl(53.0), r * 6.0) * 0.0018
+        + noise.sample(turn, rl(116.0), r * 9.0) * 0.0007;
+    let nq = |count: f64, rad: Real| noise.sample(q, rl(count), rad);
+    let band = r - collar;
+    let cleft = smooth(
+        rl(0.09),
+        rl(0.76),
+        nq(66.0, r * 7.0) + nq(183.0, r * 19.0) * 0.18,
+    );
+    let crypt = cleft * (rl(0.25) + bell(band / 0.21) * 0.75);
+    let ridge = bell((band + nq(90.0, rl(1.0)) * 0.028) / 0.057);
+    let bundles = nq(89.0, r * 4.0) + nq(163.0, r * 6.0) * 0.5;
+    let threads = nq(318.0, r * 6.0) + nq(478.0, r * 11.0) * 0.56 + nq(380.0, r * 25.0) * 0.36;
+    let grain = nq(56.0, r * 5.0) + nq(112.0, r * 10.0) * 0.56 + nq(224.0, r * 20.0) * 0.31
+        + nq(448.0, r * 40.0) * 0.18;
+    let fine = noise.sample(turn, rl(641.0), r * 88.0);
+    let groove_phase = rl(54.0) * r + noise.sample(turn, rl(12.0), rl(4.0)) * 1.8
+        + noise.sample(turn, rl(60.0), r * 3.0);
+    let groove_cos = rl(0.5) + groove_phase.cos() * 0.5;
+    let groove = smooth(rl(0.4), rl(0.72), r)
+        * groove_cos * groove_cos * groove_cos * groove_cos * groove_cos;
+    // Channels 0..2 exactly as the reference stroma bake (P2:
+    // earlier coefficients were invented approximations).
+    StromaSample {
+        light: rl(0.97) + pigment + ridge * 0.24,
+        amber: sat(rl(0.42) - band * 0.88 + nq(31.0, r * 3.0) * 0.26 + bundles * 0.14),
+        relief: rl(0.44) + ridge * 0.28,
+        bundles,
+        threads,
+        fine,
+        crypt,
+        groove,
+        grain,
+    }
+}
+
+/// Shaded iris sample: stroma channels weighted by the procedural
+/// controls (reference weighting: fibres x0.02 of slider percent,
+/// fractal splits into threads/fine/grain, crypts and furrows darken).
+#[derive(Clone, Copy, Debug)]
+pub struct IrisShade {
+    pub luminance: Real,
+    pub relief: Real,
+    pub inner_mix: Real,
+    pub limbal_rim: Real,
+    pub pupil_edge: Real,
+    pub outer_fade: Real,
+}
+pub fn iris_shade(
+    sample: StromaSample,
+    controls: &ProceduralEyeValues,
+    radial_ratio: Real,
+    distance_ratio: Real,
+    pupil_ratio: Real,
+) -> IrisShade {
+    let fibres = controls.get(ProceduralEyeParam::Fibres) * 0.02;
+    let fractal = controls.get(ProceduralEyeParam::Fractal) * 0.02;
+    let bundles = sample.bundles * fibres;
+    let grain = sample.grain * (fractal - 1.0).max(rl(0.0));
+    let threads = sample.threads * fractal + grain;
+    let fine = sample.fine * fractal;
+    let crypt = sample.crypt * controls.get(ProceduralEyeParam::Crypts) * 0.02;
+    let groove = sample.groove * controls.get(ProceduralEyeParam::Furrows) * 0.02;
+    let light = (sample.light + bundles * 0.19 + threads * 0.155 + fine * 0.07
+        - crypt * 0.46 - groove * 0.17)
+        .max(rl(0.23));
+    let relief = sat(sample.relief + threads * 0.32 + bundles * 0.21 - crypt * 0.5);
+    let ring = controls.ratio(ProceduralEyeParam::LimbalRing);
+    let rim = smooth(rl(0.94) - ring * 0.24, rl(0.987), distance_ratio)
+        * (rl(0.29) + ring * 0.55);
+    IrisShade {
+        luminance: light * (rl(1.0) - bell(radial_ratio / 0.086) * 0.38) * (rl(1.0) - rim),
+        relief,
+        inner_mix: controls.ratio(ProceduralEyeParam::InnerMix)
+            * smooth(rl(0.65), rl(0.06), radial_ratio - sample.amber * 0.32),
+        limbal_rim: rim,
+        pupil_edge: smooth(pupil_ratio - 0.012, pupil_ratio + 0.022, distance_ratio),
+        outer_fade: rl(1.0) - smooth(rl(0.966), rl(1.072), distance_ratio),
+    }
+}
+
+/// Iris radius in mm from the procedural size slider, and from the
+/// four-layer cornea size (both anchored at 6.04 mm).
+pub fn iris_radius_procedural(controls: &ProceduralEyeValues) -> Real {
+    IRIS_RADIUS_MM * (rl(0.774) + controls.ratio(ProceduralEyeParam::IrisSize) * 0.452)
+}
+pub fn iris_radius_layered(cornea_size: Real) -> Real {
+    IRIS_RADIUS_MM * cornea_size / 0.165
+}
+
+/// Pupil opening ratio: authored opening, pulled toward the light
+/// response target (0.70 dilated in the dark, 0.09 constricted).
+pub fn pupil_opening(authored: Real, response: Real) -> Real {
+    lerp(
+        authored,
+        if response > rl(0.0) { rl(0.7) } else { rl(0.09) },
+        response.abs(),
+    )
+}
+/// Authored opening from the procedural pupil slider.
+pub fn pupil_authored(controls: &ProceduralEyeValues) -> Real {
+    rl(0.245) + controls.ratio(ProceduralEyeParam::PupilSize) * 0.43
+}
+/// Authored opening from four-layer dilation (atlas pupil boundary at
+/// r = 0.125, inverted so both modes share one response curve).
+pub fn pupil_authored_layered(dilation: Real) -> Real {
+    rl(1.0) - rl(0.75) / dilation
+}
+/// Light response amount: authored response scaled by how far the
+/// incident studio light sits from the reference (nocturne) rig.
+/// `energy` is incident light relative to that rig (>= 0); the
+/// factor `(1-e)/(1+0.5e)` ranges over (-2, 1], so the result is
+/// in (-2*amount, amount], NOT -1..1 (reference formula, P2
+/// comment fix; `pupil_opening` extrapolates past the target for
+/// |response| > 1 exactly as the reference lerp does).
+pub fn pupil_light_response(controls: &ProceduralEyeValues, energy: Real) -> Real {
+    let amount = controls.ratio(ProceduralEyeParam::PupilResponse);
+    amount * (rl(1.0) - energy) / (rl(1.0) + energy * 0.5)
+}
+
+/// Sclera vessel exposure at distance `d` mm from the iris centre:
+/// reach shrinks as the vessel-reach slider rises; fine and deep
+/// vessel layers subtract at different strengths.
+pub fn vessel_reach_mm(controls: &ProceduralEyeValues) -> Real {
+    rl(10.5) - controls.ratio(ProceduralEyeParam::VesselReach) * 5.35
+}
+pub fn vessel_exposure(controls: &ProceduralEyeValues, d_mm: Real) -> Real {
+    let reach = vessel_reach_mm(controls);
+    controls.ratio(ProceduralEyeParam::Veins)
+        * smooth(reach - 1.0, reach + 1.65, d_mm)
+}
+/// Vessel growth organisation: deep vessels are fewer, wider, straighter.
+#[derive(Clone, Copy, Debug)]
+pub struct VesselLayer {
+    pub count: u32,
+    pub width_min_mm: Real,
+    pub width_span_mm: Real,
+    pub sway: Real,
+    pub strength: Real,
+    pub subtract: [Real; 3],
+}
+pub const VESSEL_DEEP: VesselLayer = VesselLayer {
+    count: 21,
+    width_min_mm: rl(0.059),
+    width_span_mm: rl(0.031),
+    sway: rl(0.12),
+    strength: rl(65.0),
+    subtract: [rl(0.43), rl(0.94), rl(0.52)],
+};
+pub const VESSEL_FINE: VesselLayer = VesselLayer {
+    count: 48,
+    width_min_mm: rl(0.019),
+    width_span_mm: rl(0.024),
+    sway: rl(0.38),
+    strength: rl(174.0),
+    subtract: [rl(0.12), rl(0.90), rl(0.66)],
+};
+/// Vessel roots sit on a ring just outside the limbus.
+pub const VESSEL_ROOT_RADIUS_MM: [Real; 2] = [rl(11.75), rl(13.5)];
+pub const VESSEL_STEP_MM: Real = rl(0.032);
+
+/// Sclera shell tissue noise octaves (grid, gain) for the base,
+/// capillary web and fine grain fields of the 1024px shell.
+pub const SCLERA_TISSUE_OCTAVES: [(u32, Real); 4] =
+    [(12, rl(0.53)), (25, rl(0.29)), (61, rl(0.15)), (133, rl(0.09))];
+pub const SCLERA_WEB_OCTAVES: [(u32, Real); 3] =
+    [(53, rl(0.56)), (96, rl(0.32)), (159, rl(0.22))];
+pub const SCLERA_FINE_OCTAVES: [(u32, Real); 3] =
+    [(44, rl(0.26)), (115, rl(0.19)), (220, rl(0.12))];
+/// Sclera tint shading from skin luminance (linear RGB in).
+pub fn sclera_shade(skin_linear: [Real; 3]) -> Real {
+    let lum = skin_linear[0] * 0.21 + skin_linear[1] * 0.72 + skin_linear[2] * 0.07;
+    rl(0.82) + sat(lum).sqrt() * 0.12
+}
+/// Full sclera tint (reference `scleraTint` non-custom path):
+/// per channel `shade + 0.06 * sat(channel)` — the shade alone
+/// is not the tint (P2).
+pub fn sclera_tint(skin_linear: [Real; 3]) -> [Real; 3] {
+    let shade = sclera_shade(skin_linear);
+    [
+        shade + sat(skin_linear[0]) * 0.06,
+        shade + sat(skin_linear[1]) * 0.06,
+        shade + sat(skin_linear[2]) * 0.06,
+    ]
+}
+
+/// Globe UV for a point relative to the globe centre (mm): the
+/// reference unwraps from polar angle 0.75 rad so the iris disc maps
+/// without a seam through the visible cap. Inside the cap
+/// (angle <= 0.75, or `curved` false) the planar ratio is kept;
+/// outside, the tangent-matched curve spreads the outer vessels
+/// across the equator. A point on the axis beyond the cap maps to
+/// (1, 0.5) exactly as the reference. (P2: earlier formula
+/// invented a different mapping on both sides of the cap.)
+pub fn globe_uv(x_mm: Real, y_mm: Real, z_mm: Real, curved: bool) -> (Real, Real) {
+    let x = x_mm / GLOBE_DIAMETER_MM;
+    let y = y_mm / GLOBE_DIAMETER_MM;
+    let mut scale = rl(1.0);
+    if curved {
+        let z = z_mm / GLOBE_DIAMETER_MM;
+        let radial = (x * x + y * y).sqrt();
+        let angle = radial.atan2(z);
+        let start = rl(0.75);
+        if angle > start {
+            if radial == rl(0.0) {
+                return (rl(1.0), rl(0.5));
+            }
+            let radius = (radial * radial + z * z).sqrt();
+            let span = (rl(0.5) - radius * start.sin()).max(rl(0.001));
+            let t = angle - start;
+            let slope = radius * start.cos();
+            let rate = slope / span - rl(1.0) / (PI - start);
+            scale = (rl(0.5) - span + slope * t / (rl(1.0) + rate * t)) / radial;
+        }
+    }
+    (rl(0.5) + scale * x, rl(0.5) + scale * y)
+}
+
+// ---- P2 round 2: seed / rotation / radial organisation ----
+// Pattern seed 0 keeps the per-side template; a nonzero seed
+// re-rolls the stroma at `side_seed + seed*7919` (reference
+// `patternSeed` cache key). Rotation is a whole-column shift of
+// the 1024-column atlas, `round(1024*deg/360)`, not a continuous
+// turn: 0.1 degree is still column 0. The radial coordinate fed
+// to the stroma rows is remapped from the pupil opening,
+// `r = sat((d-pupil)/(1-pupil))`, and samples past d=1.09 (in
+// iris radii) are skipped entirely.
+pub fn stroma_seed(side_seed: u32, pattern_seed: u32) -> u32 {
+    if pattern_seed == 0 {
+        side_seed
+    } else {
+        side_seed.wrapping_add(pattern_seed.wrapping_mul(7919))
+    }
+}
+pub fn rotation_column(degrees: Real) -> u32 {
+    let cols = (rl(1024.0) * degrees / 360.0 + 0.5).floor().get() as i64;
+    (((cols % 1024) + 1024) as u32) % 1024
+}
+pub fn radial_ratio(distance_ratio: Real, pupil_ratio: Real) -> Real {
+    sat((distance_ratio - pupil_ratio) / (rl(1.0) - pupil_ratio))
+}
+pub const IRIS_SAMPLE_MAX_DISTANCE: Real = rl(1.09);
+
+/// Relief alpha encoding: the Relief slider scales the stroma
+/// relief around mid-grey, gated by pupil edge and outer fade.
+/// P2 round 2: `iris_shade` never consumed the Relief slider, so
+/// the control was registered but dead.
+pub fn relief_alpha(controls: &ProceduralEyeValues, shade: IrisShade) -> Real {
+    rl(128.0)
+        + rl(245.0) * controls.get(ProceduralEyeParam::Relief) * 0.02
+            * (shade.relief - 0.5) * shade.pupil_edge * shade.outer_fade
+}
+
+/// Final procedural iris RGB (0..255 scale, before byte clamp):
+/// pupil base [12,9,13] blended by pupil edge into the pigmented
+/// luminance, then faded to the sclera base by the outer fade.
+/// Channel coefficients differ per channel (amber warms R, cools
+/// B proportionally to the authored blue).
+pub fn iris_rgb(
+    shade: IrisShade, amber: Real, iris_colour: [Real; 3], inner_colour: [Real; 3],
+    sclera_base: [Real; 3],
+) -> [Real; 3] {
+    let mix = shade.inner_mix;
+    let lum = shade.luminance;
+    let rim = shade.limbal_rim;
+    let pigment = [
+        lum * (lerp(iris_colour[0], inner_colour[0], mix) * 0.89 + 9.0 + amber * 26.0)
+            + rim * 21.0,
+        lum * (lerp(iris_colour[1], inner_colour[1], mix) * 0.88 + 11.0 + amber * 9.0)
+            + rim * 24.0,
+        lum * (lerp(iris_colour[2], inner_colour[2], mix) * 0.85 + 17.0
+            - amber * iris_colour[2] * 0.28)
+            + rim * 28.0,
+    ];
+    let pupil_base = [rl(12.0), rl(9.0), rl(13.0)];
+    let mut out = [rl(0.0); 3];
+    let mut i = 0;
+    while i < 3 {
+        out[i] = lerp(
+            sclera_base[i],
+            lerp(pupil_base[i], pigment[i], shade.pupil_edge),
+            shade.outer_fade,
+        );
+        i += 1;
+    }
+    out
+}
+
+/// Sclera base tile colour at distance `d_mm` from the iris
+/// centre, before vessels: edge darkening from 6.4 to 13 mm plus
+/// a 0..5 grain term (caller supplies the grain draw).
+pub fn sclera_base_rgb(d_mm: Real, grain: Real) -> [Real; 3] {
+    let edge = smooth(rl(6.4), rl(13.0), d_mm);
+    let fine = grain * 5.0;
+    [
+        rl(205.0) - edge * 31.0 + fine,
+        rl(200.0) - edge * 49.0 + fine,
+        rl(199.0) - edge * 44.0 + fine,
+    ]
+}
+
+/// Vessel stroke taper/alpha along a branch: fade is 1 at the
+/// root, 0 at the tip; alpha also scales with width against the
+/// 0.025 mm reference width. Branches stop inside 6.21 mm and
+/// outside 14.5 mm from the iris centre.
+pub fn vessel_taper(fade: Real) -> Real {
+    (rl(0.46) + fade * 0.54) * smooth(rl(0.0), rl(0.24), fade)
+}
+pub fn vessel_alpha(strength: Real, width_mm: Real, fade: Real) -> Real {
+    strength * vessel_taper(fade) * (width_mm / 0.025).min(rl(1.0))
+}
+pub const VESSEL_MIN_DISTANCE_MM: Real = rl(6.21);
+pub const VESSEL_MAX_DISTANCE_MM: Real = rl(14.5);
+pub const VESSEL_ARC_DISTANCE_MM: Real = rl(6.75);
+
+/// Pupil response is gated on face fidelity in the reference:
+/// without it the authored opening stands regardless of light.
+/// With it, a layered dilation is re-derived from the responded
+/// opening, `0.75/(1-target)`, so the atlas pupil boundary
+/// (r=0.125) tracks the same response curve as procedural mode.
+pub fn pupil_light_response_gated(
+    controls: &ProceduralEyeValues, energy: Real, face_fidelity: bool,
+) -> Real {
+    if face_fidelity {
+        pupil_light_response(controls, energy)
+    } else {
+        rl(0.0)
+    }
+}
+pub fn dilation_for_opening(opening: Real) -> Real {
+    rl(0.75) / (rl(1.0) - opening)
+}
+
+/// Sclera tint gates: a custom tint wins verbatim; without face
+/// fidelity or a skin colour the tint is white; only then does
+/// the skin-derived shade apply. `sclera_tint` alone skipped
+/// both gates, tinting eyes the reference leaves white.
+pub fn sclera_tint_gated(
+    custom: Option<[Real; 3]>, skin_linear: Option<[Real; 3]>, face_fidelity: bool,
+) -> [Real; 3] {
+    if let Some(tint) = custom {
+        return tint;
+    }
+    if !face_fidelity {
+        return [rl(1.0), rl(1.0), rl(1.0)];
+    }
+    match skin_linear {
+        Some(skin) => sclera_tint(skin),
+        None => [rl(1.0), rl(1.0), rl(1.0)],
+    }
+}
+
+// ---- Iris palette (picker plane) ----
+// Seven pigment stops slate->brown along u, brightness along v,
+// chroma peaking mid-v, golden undertone near u=0.58. Returns
+// 0..255-scale RGB; u/v are the primary/secondary colour handles.
+pub const PALETTE_PIGMENTS: [[Real; 3]; 7] = [
+    [rl(-4.0), rl(0.0), rl(12.0)],
+    [rl(-9.0), rl(1.0), rl(14.0)],
+    [rl(-6.0), rl(2.0), rl(5.0)],
+    [rl(5.0), rl(2.0), rl(-14.0)],
+    [rl(14.0), rl(0.0), rl(-24.0)],
+    [rl(20.0), rl(-3.0), rl(-25.0)],
+    [rl(10.0), rl(-2.0), rl(-14.0)],
+];
+pub const PALETTE_AMBER: [Real; 3] = [rl(4.0), rl(1.0), rl(-18.0)];
+pub fn palette_sample(u: Real, v: Real) -> [Real; 3] {
+    let u = sat(u);
+    let v = sat(v);
+    let t = u * 6.0;
+    let j = t.floor().min(rl(5.0));
+    let mix = t - j;
+    let j0 = j.get() as usize;
+    let gold_base = (rl(1.0) - ((u - 0.58) / 0.25) * ((u - 0.58) / 0.25)).max(rl(0.0));
+    let gold = gold_base * gold_base;
+    let luma = rl(33.0) + v * 77.0 + u * v * 4.0;
+    let chroma = rl(0.5) + (PI * v).sin() * 0.55 + u * v * 0.25;
+    let warmth = gold * v * v;
+    let mut out = [rl(0.0); 3];
+    let mut k = 0;
+    while k < 3 {
+        let colour = lerp(PALETTE_PIGMENTS[j0][k], PALETTE_PIGMENTS[j0 + 1][k], mix);
+        out[k] = luma + chroma * colour + warmth * PALETTE_AMBER[k];
+        k += 1;
+    }
+    out
+}
+
+// ---- Fibre patterns (nine saved iris choices) ----
+// Seed, angular bundles, collar radius, cleft depth, furrows,
+// curl, contrast, in the reference order. Pattern artwork is
+// generated from these, so the table is algorithm, not asset.
+#[derive(Clone, Copy, Debug)]
+pub struct FibrePattern {
+    pub seed: u32,
+    pub bundles: Real,
+    pub collar: Real,
+    pub depth: Real,
+    pub furrows: Real,
+    pub curl: Real,
+    pub contrast: Real,
+}
+const fn fibre(
+    seed: u32, bundles: f64, collar: f64, depth: f64, furrows: f64, curl: f64,
+    contrast: f64,
+) -> FibrePattern {
+    FibrePattern {
+        seed,
+        bundles: rl(bundles),
+        collar: rl(collar),
+        depth: rl(depth),
+        furrows: rl(furrows),
+        curl: rl(curl),
+        contrast: rl(contrast),
+    }
+}
+pub const FIBRE_PATTERNS: [FibrePattern; 9] = [
+    fibre(803, 73.0, 0.53, 0.98, 0.62, 0.54, 1.00),
+    fibre(491, 98.0, 0.44, 0.76, 0.39, 0.81, 1.10),
+    fibre(207, 95.0, 0.56, 0.85, 0.84, 0.38, 0.89),
+    fibre(749, 133.0, 0.51, 0.54, 0.91, 0.32, 1.14),
+    fibre(983, 48.0, 0.54, 0.91, 0.58, 0.98, 1.05),
+    fibre(567, 111.0, 0.48, 0.94, 0.31, 0.21, 1.20),
+    fibre(193, 87.0, 0.52, 0.88, 0.75, 0.71, 0.95),
+    fibre(351, 27.0, 0.43, 0.26, 0.12, 0.17, 0.87),
+    fibre(637, 158.0, 0.47, 0.72, 0.88, 0.62, 0.92),
+];
+pub fn fibre_pattern(pattern: u32) -> Result<FibrePattern, hb_math::scalar::Invalid> {
+    if pattern >= 1 && pattern <= 9 {
+        Ok(FIBRE_PATTERNS[(pattern - 1) as usize])
+    } else {
+        Err(hb_math::scalar::Invalid::OutOfRange)
+    }
+}
+
+/// Fibre tissue noise: 32,768-entry table, azimuth wrapped before
+/// interpolation, radial stride 641 decorrelates rows.
+#[derive(Drop)]
+pub struct FibreNoise {
+    table: Vec<Real>,
+}
+impl FibreNoise {
+    pub fn new(seed: u32) -> FibreNoise {
+        let mut rng = Rng::new(seed);
+        let mut table = vec![rl(0.0); 32768];
+        let mut i = 0;
+        while i < 32768 {
+            table[i] = rng.next_unit() * 2.0 - 1.0;
+            i += 1;
+        }
+        FibreNoise { table }
+    }
+    pub fn sample(&self, turn: Real, count: Real, y: Real) -> Real {
+        let x = (turn + 2.0) * count;
+        let ix = x.floor();
+        let iy = y.floor();
+        let u = smooth(rl(0.0), rl(1.0), x - ix);
+        let v = smooth(rl(0.0), rl(1.0), y - iy);
+        let n = count.get() as i64;
+        let left = ((ix.get() as i64) % n + n) % n;
+        let right = if left + 1 == n { 0 } else { left + 1 };
+        let row = (iy.get() as i64).wrapping_mul(641);
+        let cell = |offset: i64| {
+            self.table[((row.wrapping_add(offset)) & 32767) as usize]
+        };
+        lerp(
+            lerp(cell(left), cell(right), u),
+            lerp(cell(left + 641), cell(right + 641), u),
+            v,
+        )
+    }
+}
+
+/// One fibre-field sample: [structure, occlusion, radial blend,
+/// height], each saturated 0..1 as baked. `turn` is azimuth in
+/// turns, `r` fraction of iris radius; the annulus gate
+/// (0.18..1.01) is the caller's, as in the reference fill.
+pub fn fibre_tissue(
+    noise: &FibreNoise, spec: FibrePattern, turn: Real, r: Real,
+) -> [Real; 4] {
+    let n = |count: Real, y: Real| noise.sample(turn, count, y);
+    let drift = n(rl(18.0), r * 4.0);
+    let phase = turn
+        + spec.curl
+            * (drift * 0.009 + n(rl(43.0), r * 7.0) * 0.003
+                + n(rl(135.0), r * 11.0) * 0.0011);
+    let np = |count: Real, y: Real| noise.sample(phase, count, y);
+    let ridge = spec.collar + np(rl(17.0), rl(9.0)) * 0.067
+        + np(rl(57.0), rl(8.0)) * 0.044
+        + np(rl(122.0), rl(9.0)) * 0.022;
+    let d = r - ridge - np(rl(210.0), r * 4.0) * 0.016;
+    let beam = np(spec.bundles, r * 5.0 + 11.0);
+    let stretch = r + beam * 0.089;
+    let thread = np(rl(233.0), r * 8.0 + 20.0) + np(rl(376.0), r * 11.0 + 33.0) * 0.55;
+    let grain = n(rl(479.0), r * 75.0 + 18.0);
+    let opening = np(rl(45.0), r * 7.0 + 21.0) + beam * 0.28 + thread * 0.1;
+    let pit = smooth(rl(0.06), rl(0.78), opening) * bell((d - 0.052) / 0.173);
+    let lip = bell((d + beam * 0.016 + thread * 0.007) / 0.022);
+    let gate = bell((stretch - 0.64) / 0.42);
+    let rim = smooth(rl(0.78), rl(1.0), r);
+    let fold = r * 58.0 + n(rl(13.0), rl(29.0)) * 1.7 + beam * 0.5;
+    let groove = smooth(rl(0.54), rl(0.73), r)
+        * bell((fold.cos() - 1.0) / 0.26) * spec.furrows;
+    let pigment = np(rl(23.0), r * 2.0 + 18.0);
+    let border = smooth(rl(-0.058), rl(0.105), d + thread * 0.043 + beam * 0.026);
+    let weave = np(rl(143.0), r * 15.0 + 17.0);
+    let twist = np(rl(197.0), r * 12.0 + 6.0);
+    let lace = bell((d + beam * 0.046 + weave * 0.018) / 0.022);
+    let filament = beam * 0.103
+        + (thread * 0.17 + grain * 0.105 + weave * 0.113 + twist * 0.105)
+            * (rl(0.41) + gate * 0.59) * spec.depth;
+    let body = filament + (lip * 0.25 + lace * 0.18 - pit * 0.28) * spec.depth
+        - groove * 0.098 + gate * 0.075 - 0.14;
+    [
+        sat(rl(0.461) + spec.contrast * (body * 0.74 + pigment * 0.054)
+            - rim * 0.076 + border * 0.055),
+        sat(rl(0.690) + body * 1.08 - rim * 0.32 + border * 0.062
+            - bell((r - 0.25) / 0.065) * 0.15),
+        sat(smooth(rl(0.20), rl(1.03), r) + pigment * 0.065 + body * 0.085),
+        sat(rl(0.5) + body * 1.42 - rim * 0.1),
+    ]
+}
+pub const FIBRE_SAMPLE_R_MIN: Real = rl(0.18);
+pub const FIBRE_SAMPLE_R_MAX: Real = rl(1.01);
+
+// ---- Atlas bake scalar organisation (shader mapped to scalars) ----
+// `circle(d,size,feather,mid)` is the soft disc every layer edge
+// uses; the pupil radial transform keeps the ring at r=0.5.
+pub fn atlas_circle(d: Real, size: Real, feather: Real, mid: Real) -> Real {
+    rl(1.0) - smooth(size - mid * feather, size + (rl(1.0) - mid) * feather, d)
+}
+pub fn atlas_pupil_radius(distance_ratio: Real, dilation: Real) -> Real {
+    rl(0.5) * (rl(1.0) - sat((rl(1.0) - distance_ratio) * dilation))
+}
+/// Limbal edge: legacy form centres on size+(1-ring); fidelity
+/// anchors the ring to the limbus with width mixing 0.035..0.26
+/// as ring size goes 0.6..0.85.
+pub fn atlas_limbal_edge(
+    r: Real, distance_ratio: Real, cornea_size: Real, ring_size: Real,
+    ring_softness: Real, fidelity: bool,
+) -> Real {
+    if fidelity {
+        let width = lerp(rl(0.035), rl(0.26), (ring_size - 0.6) / 0.25);
+        atlas_circle(distance_ratio, rl(1.0) - width, ring_softness * 2.0, rl(0.5))
+    } else {
+        atlas_circle(r, cornea_size + (rl(1.0) - ring_size), ring_softness, rl(0.5))
+    }
+}
+/// Pupil hole: legacy max of a fixed soft disc and the feather
+/// disc; fidelity keeps half-coverage radius fixed, feather
+/// mixing 0.005..0.062.
+pub fn atlas_pupil_hole(r: Real, feather: Real, fidelity: bool) -> Real {
+    if fidelity {
+        atlas_circle(r, rl(0.125), lerp(rl(0.005), rl(0.062), feather), rl(0.5))
+    } else {
+        atlas_circle(r, rl(0.125), rl(0.02), rl(0.5))
+            .max(feather * atlas_circle(r, rl(0.125), rl(0.055), rl(0.2)))
+    }
+}
+/// Vascular irritation ring: fidelity measures coverage inward
+/// from 0.5, legacy outward from the coverage value.
+pub fn atlas_irritation(distance_ratio: Real, coverage: Real, fidelity: bool) -> Real {
+    let centre = if fidelity { rl(0.5) - coverage } else { coverage };
+    rl(1.0) - atlas_circle(distance_ratio, centre, rl(0.15), rl(0.5))
+}
+/// Relief strength only honours the authored Relief under
+/// fidelity; otherwise the bake uses 1.
+pub fn atlas_relief_strength(relief: Real, fidelity: bool) -> Real {
+    if fidelity { relief } else { rl(1.0) }
+}
+
+// ---- Cornea optics scalars (bob material mapping) ----
+pub const CORNEA_ROUGHNESS: Real = rl(0.23);
+pub const IRIS_IOR_PROCEDURAL: Real = rl(1.336);
+pub const IRIS_IOR_CREATOR: Real = rl(1.41);
+pub fn iris_ior(creator: bool) -> Real {
+    if creator { IRIS_IOR_CREATOR } else { IRIS_IOR_PROCEDURAL }
+}
+/// Anterior chamber depth (mm) at radial ratio r: depth slider
+/// ratio scales 1.05..4.15, falling to zero at the limbus.
+pub fn chamber_depth_mm(depth_ratio: Real, r: Real) -> Real {
+    (rl(1.05) + depth_ratio * 3.1) * (rl(1.0) - r * r).max(rl(0.0))
+}
+pub fn corneal_mask(r: Real) -> Real {
+    rl(1.0) - smooth(rl(0.78), rl(1.12), r)
+}
+pub fn cornea_gloss(wetness_ratio: Real) -> Real {
+    lerp(rl(0.09), rl(1.55), wetness_ratio)
+}
+pub fn fresnel(cos_theta: Real) -> Real {
+    let f = rl(1.0) - sat(cos_theta);
+    rl(0.022) + f * f * f * f * f * 0.978
+}
+/// Portable (glTF) material scalars from wetness.
+pub fn portable_roughness(wetness_ratio: Real) -> Real {
+    lerp(rl(0.48), rl(0.3), wetness_ratio)
+}
+pub fn portable_clearcoat(wetness_ratio: Real) -> Real {
+    lerp(rl(0.12), rl(0.89), wetness_ratio)
+}
+pub fn portable_clearcoat_roughness(wetness_ratio: Real) -> Real {
+    lerp(rl(0.25), rl(0.06), wetness_ratio)
+}
+pub const PORTABLE_TRANSMISSION: Real = rl(0.12);
+pub const PORTABLE_NORMAL_SCALE: Real = rl(0.32);
+pub const PORTABLE_ATTENUATION_DISTANCE: Real = rl(0.004);
+pub const CORNEAL_MASK_PX: u32 = 128;
+/// Corneal transmission mask channels: R transmission (off the
+/// pupil, off the sclera past 0.86..1+spread), G chamber fill.
+pub fn corneal_transmission(r: Real, pupil: Real, spread: Real) -> Real {
+    smooth(pupil, pupil + 0.1, r) * (rl(1.0) - smooth(rl(0.86), rl(1.0) + spread, r))
+}
+pub fn corneal_chamber_fill(r: Real) -> Real {
+    sat(rl(1.0) - r * r)
+}
+
+// ---- Sclera shell composition + tear film ----
+/// Shell base/vein RGB (0..255 scale) from the tissue fields at
+/// one texel: shade and capillary are the noise fields, radius
+/// in mm, vein the tributary field value.
+pub fn sclera_shell_rgb(
+    shade: Real, capillary: Real, radius_mm: Real, vein: Real,
+) -> ([Real; 3], [Real; 3]) {
+    let d = radius_mm + shade * 1.25;
+    let depth = smooth(rl(5.7), rl(13.0), d) * 0.36
+        + smooth(rl(10.4), rl(14.7), d) * 0.64;
+    let network = rl(1.0) - smooth(rl(0.0), rl(0.32), capillary.abs());
+    let variation = shade * 6.0 + capillary * 4.0;
+    let vessel = smooth(rl(4.8), rl(7.2), radius_mm) * vein
+        * (rl(0.88) + shade * 0.66 + capillary * 0.55).max(rl(0.0));
+    let blush = network * 8.0 + vessel * 33.0 + shade * 12.0;
+    let congestion = network * 20.0 + vessel * 42.0 + shade * 15.0;
+    (
+        [
+            rl(190.0) + variation + depth * 6.0 + vessel * 2.0,
+            rl(190.0) + variation - depth * 45.0 - blush,
+            rl(186.0) + variation - depth * 50.0 - blush,
+        ],
+        [
+            rl(243.0) + variation - depth * 9.0 - vessel * 8.0,
+            rl(239.0) - depth * 14.0 - congestion,
+            rl(238.0) - depth * 14.0 - congestion,
+        ],
+    )
+}
+pub const SCLERA_SHELL_PX_PER_MM: Real = rl(1024.0 * 0.165 / 6.04);
+pub const TEAR_NORMAL_SEED: u32 = 19849;
+pub const TEAR_HEIGHT_OCTAVES: [(u32, Real); 4] =
+    [(6, rl(1.0)), (11, rl(0.66)), (26, rl(0.45)), (52, rl(0.24))];
+pub const TEAR_RIPPLE_OCTAVES: [(u32, Real); 3] =
+    [(27, rl(0.075)), (73, rl(0.016)), (126, rl(0.005))];
+/// Tear-film tangent normal encode from height neighbours:
+/// central differences scaled 5.4, z from unit length.
+pub fn tear_normal_encode(
+    left: Real, right: Real, up: Real, down: Real,
+) -> [Real; 3] {
+    let x = (left - right) * 5.4;
+    let y = (up - down) * 5.4;
+    let z = rl(127.5) / (rl(1.0) + x * x + y * y).sqrt();
+    [rl(127.5) + x * z, rl(127.5) + y * z, rl(127.5) + z]
+}

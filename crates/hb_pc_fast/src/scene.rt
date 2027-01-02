@@ -1,0 +1,913 @@
+// hb_pc_fast::scene — gpu-scene/2 package -> generic
+// pc-fast draws (2027-01-01). Geometry is the real
+// part GLBs beside scene.json (hb_gpu scene_glb, node
+// transforms baked there, package TRS applied here as
+// the model matrix: T * R(euler XYZ deg) * S, the
+// scene_consume convention). Camera/view/clear come
+// from the package view row; near/far are not in the
+// package, so they are derived from camera distance
+// to the parts' bounds sphere and printed (named
+// derivation, not invented scene data). Ortho uses
+// the registered half-height 1.0 (hb_gpu camera.rt:
+// Extract has no ortho extent). Invisible parts are
+// skipped and counted; degradations (double-sided
+// culling, blend pipeline state, env IBL, shadows,
+// unconsumed GLB attributes) are counted in the
+// report, never silent. bob traced remains the sole
+// acceptance truth.
+
+use hb_gpu::scene_glb::{
+    parse_glb_node, GlbAlphaMode, GlbMaterial,
+};
+use hb_gpu::scene_image::{decode_image, RgbaImage};
+use hb_gpu::scene_package::{
+    GpuScenePackage, SceneAlphaMode, SceneMaterial,
+};
+use hb_gpu::spirv_lit_link::{LinkedKind, LitLinkPlan};
+use hb_pc_render::device::{DrawItem, TextureUpload};
+use hb_pc_render::math::{self, Mat4};
+use hb_pc_spirv::Base;
+
+use crate::program::{
+    build_program, pack_uniform_block, AlphaClass,
+    DrawUniforms, ResolvedMaterial, TextureMode,
+};
+
+#[derive(Drop, Clone, Debug)]
+pub struct SceneReport {
+    pub draws: usize,
+    pub vertices: usize,
+    pub triangles: usize,
+    pub invisible_parts: usize,
+    pub double_sided_parts: usize,
+    pub blend_parts: usize,
+    pub shadow_lights: usize,
+    pub env_ibl_stated: bool,
+    pub unconsumed_attrs: Vec<String>,
+    // Texture line counts: textured draws split by
+    // sampling mode, GLB-material draws, and GLB
+    // material channels named unconsumed.
+    pub textured_draws: usize,
+    pub uv_draws: usize,
+    pub boxed_draws: usize,
+    pub glb_material_draws: usize,
+    pub unconsumed_material: Vec<String>,
+    /// Rig evaluation (rig.rt): bound parts rode their
+    /// bone; unbound parts in a rigged scene stayed
+    /// static (whole-pose skinning not executed).
+    pub rig_bound_parts: usize,
+    pub rig_unbound_static: usize,
+    /// Stated material channels the lit variant does not
+    /// execute yet, "material:channel", counted loud.
+    pub channels_unconsumed: Vec<String>,
+    /// Camera aperture/focus stated; thin-lens DOF post
+    /// not executed in pc-fast, counted loud.
+    pub dof_stated: bool,
+    pub near: f32,
+    pub far: f32,
+}
+
+pub(crate) fn euler_rows(deg: (f64, f64, f64)) -> [[f64; 3]; 3] {
+    // XYZ Euler degrees, same convention as hb_gpu
+    // scene_consume::euler_matrix / hb_render gpu_scene.
+    let r = std::f64::consts::PI / 180.0;
+    let (rx, ry, rz) = (deg.0 * r, deg.1 * r, deg.2 * r);
+    let (sx, cx) = (rx.sin(), rx.cos());
+    let (sy, cy) = (ry.sin(), ry.cos());
+    let (sz, cz) = (rz.sin(), rz.cos());
+    [
+        [cz * cy, cz * sy * sx - sz * cx,
+         cz * sy * cx + sz * sx],
+        [sz * cy, sz * sy * sx + cz * cx,
+         sz * sy * cx - cz * sx],
+        [-sy, cy * sx, cy * cx],
+    ]
+}
+
+fn model_matrix(
+    translation: (f64, f64, f64),
+    rotation_deg: (f64, f64, f64),
+    scale: (f64, f64, f64),
+) -> Mat4 {
+    let rot = euler_rows(rotation_deg);
+    let s = [scale.0, scale.1, scale.2];
+    let mut m = math::identity();
+    let mut c = 0usize;
+    while c < 3 {
+        let mut r = 0usize;
+        while r < 3 {
+            m[c * 4 + r] = (rot[r][c] * s[c]) as f32;
+            r += 1;
+        }
+        c += 1;
+    }
+    m[12] = translation.0 as f32;
+    m[13] = translation.1 as f32;
+    m[14] = translation.2 as f32;
+    m
+}
+
+fn attribute_format(
+    attr: &hb_pc_spirv::glsl_lower::InterfaceVar,
+) -> Result<u32, String> {
+    let base = match attr.ty.base {
+        Base::Float => 100u32,
+        Base::Int => 98,
+        Base::UInt => 99,
+        _ => {
+            return Err(format!(
+                "PCFAST-FAIL class=attribute '{}' base \
+                 {:?} has no vertex format",
+                attr.name, attr.ty.base
+            ));
+        }
+    };
+    match attr.ty.comps {
+        1 => Ok(base),
+        2 => Ok(base + 3),
+        3 => Ok(base + 6),
+        4 => Ok(base + 9),
+        _ => Err(format!(
+            "PCFAST-FAIL class=attribute '{}' comps {}",
+            attr.name, attr.ty.comps
+        )),
+    }
+}
+
+/// View-projection + eye + clear from the package's
+/// first view (the producer writes one main view;
+/// extra views are counted by the caller, the first
+/// is the fastpl frame, named).
+pub fn camera_face(
+    pkg: &GpuScenePackage,
+    width: u32,
+    height: u32,
+) -> Result<(Mat4, [f32; 3], [f32; 4], f32, f32), String> {
+    if pkg.views.is_empty() || pkg.cameras.is_empty() {
+        return Err(
+            "PCFAST-FAIL class=package no view/camera"
+                .to_string(),
+        );
+    }
+    let view = &pkg.views[0];
+    let cam = pkg.camera(view.camera.as_str()).ok_or_else(|| {
+        format!(
+            "PCFAST-FAIL class=package view camera '{}' \
+             missing (gate breach)",
+            view.camera
+        )
+    })?;
+    let eye = [
+        cam.at.0 as f32,
+        cam.at.1 as f32,
+        cam.at.2 as f32,
+    ];
+    let look = [
+        cam.look.0 as f32,
+        cam.look.1 as f32,
+        cam.look.2 as f32,
+    ];
+    // Bounds sphere over visible parts for near/far.
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    let mut i = 0usize;
+    while i < pkg.parts.len() {
+        let p = &pkg.parts[i];
+        if p.visible {
+            let bmin = [p.bounds_min.0, p.bounds_min.1,
+                        p.bounds_min.2];
+            let bmax = [p.bounds_max.0, p.bounds_max.1,
+                        p.bounds_max.2];
+            let mut a = 0usize;
+            while a < 3 {
+                if bmin[a] < lo[a] {
+                    lo[a] = bmin[a];
+                }
+                if bmax[a] > hi[a] {
+                    hi[a] = bmax[a];
+                }
+                a += 1;
+            }
+        }
+        i += 1;
+    }
+    let (near, far) = if lo[0].is_finite() {
+        let centre = [
+            (lo[0] + hi[0]) * 0.5,
+            (lo[1] + hi[1]) * 0.5,
+            (lo[2] + hi[2]) * 0.5,
+        ];
+        let diag = ((hi[0] - lo[0]).powi(2)
+            + (hi[1] - lo[1]).powi(2)
+            + (hi[2] - lo[2]).powi(2))
+        .sqrt();
+        let dist = ((cam.at.0 - centre[0]).powi(2)
+            + (cam.at.1 - centre[1]).powi(2)
+            + (cam.at.2 - centre[2]).powi(2))
+        .sqrt();
+        let far = (dist + diag).max(1.0);
+        let near = (far / 10000.0).max(0.001).min(far * 0.5);
+        (near as f32, far as f32)
+    } else {
+        (0.1, 1000.0)
+    };
+    let aspect = width as f32 / height as f32;
+    let proj = if cam.ortho {
+        // Registered half-height 1.0 (camera.rt).
+        let mut m = [0.0f32; 16];
+        m[0] = 1.0 / aspect;
+        m[5] = -1.0;
+        m[10] = 1.0 / (near - far);
+        m[14] = near / (near - far);
+        m[15] = 1.0;
+        m
+    } else {
+        math::perspective_vulkan(
+            cam.fov_deg as f32, aspect, near, far,
+        )
+    };
+    let view_m = math::look_at(eye, look);
+    let vp = math::mul(&proj, &view_m);
+    let clear = [
+        view.clear_color.0 as f32,
+        view.clear_color.1 as f32,
+        view.clear_color.2 as f32,
+        1.0,
+    ];
+    Ok((vp, eye, clear, near, far))
+}
+
+
+/// One primitive's resolved draw face.
+#[derive(Drop)]
+struct PrimFace {
+    class: AlphaClass,
+    mode: TextureMode,
+    material: ResolvedMaterial,
+    upload: Option<TextureUpload>,
+    /// UV transform (offset, scale, rotation rad)
+    /// applied to TEXCOORD_0 before packing.
+    uv_offset: [f32; 2],
+    uv_scale: [f32; 2],
+    uv_rotation: f32,
+}
+
+fn upload_of(
+    img: &RgbaImage,
+    wrap_s: u32,
+    wrap_t: u32,
+    nearest: bool,
+) -> TextureUpload {
+    TextureUpload {
+        width: img.width,
+        height: img.height,
+        rgba: img.rgba.clone(),
+        wrap_s,
+        wrap_t,
+        nearest,
+    }
+}
+
+/// GLB primitive material face (preset gltf: bob
+/// load() without mat() override, the GLB material
+/// is truth; no material index = glTF default).
+fn glb_face(
+    part_name: &str,
+    has_uv: bool,
+    mat: Option<&GlbMaterial>,
+    report: &mut SceneReport,
+) -> Result<PrimFace, String> {
+    report.glb_material_draws += 1;
+    let (class, material, upload, uv) = match mat {
+        None => (
+            AlphaClass::Opaque,
+            ResolvedMaterial {
+                diffuse_lin: [1.0, 1.0, 1.0],
+                opacity: 1.0,
+                alpha_test: 0.0,
+                roughness: 1.0,
+                metallic: 1.0,
+                emissive_lin: [0.0, 0.0, 0.0],
+                emissive_intensity: 0.0,
+                double_sided: false,
+                box_scale: 1.0,
+            },
+            None,
+            None,
+        ),
+        Some(g) => {
+            let mut i = 0usize;
+            while i < g.unconsumed.len() {
+                let name = &g.unconsumed[i];
+                if !report
+                    .unconsumed_material
+                    .contains(name)
+                {
+                    report
+                        .unconsumed_material
+                        .push(name.clone());
+                }
+                i += 1;
+            }
+            if g.double_sided {
+                report.double_sided_parts += 1;
+            }
+            let class = match g.alpha_mode {
+                GlbAlphaMode::Opaque => AlphaClass::Opaque,
+                GlbAlphaMode::Mask => AlphaClass::Mask,
+                GlbAlphaMode::Blend => AlphaClass::Blend,
+            };
+            let upload = match &g.base_color_image {
+                Some(img) => {
+                    if !has_uv {
+                        return Err(format!(
+                            "PCFAST-FAIL class=asset part \
+                             '{}' material '{}' has a \
+                             baseColorTexture but the \
+                             primitive states no \
+                             TEXCOORD_0; refusing to \
+                             sample (0,0)",
+                            part_name, g.name
+                        ));
+                    }
+                    Some(upload_of(
+                        img, g.wrap_s, g.wrap_t,
+                        g.filter_nearest,
+                    ))
+                }
+                None => None,
+            };
+            (
+                class,
+                ResolvedMaterial {
+                    // glTF factors are linear already.
+                    diffuse_lin: [
+                        g.base_color[0],
+                        g.base_color[1],
+                        g.base_color[2],
+                    ],
+                    opacity: g.base_color[3],
+                    alpha_test: match g.alpha_mode {
+                        GlbAlphaMode::Mask => {
+                            g.alpha_cutoff
+                        }
+                        _ => 0.0,
+                    },
+                    roughness: g.roughness,
+                    metallic: g.metallic,
+                    emissive_lin: g.emissive,
+                    emissive_intensity: 1.0,
+                    double_sided: g.double_sided,
+                    box_scale: 1.0,
+                },
+                upload,
+                g.uv_transform,
+            )
+        }
+    };
+    if class == AlphaClass::Blend {
+        report.blend_parts += 1;
+    }
+    let mode = if upload.is_some() {
+        TextureMode::Uv
+    } else {
+        TextureMode::None
+    };
+    let (uv_offset, uv_scale, uv_rotation) = match uv {
+        Some((offset, scale, rotation)) => {
+            (offset, scale, rotation)
+        }
+        None => ([0.0, 0.0], [1.0, 1.0], 0.0),
+    };
+    Ok(PrimFace {
+        class,
+        mode,
+        material,
+        upload,
+        uv_offset,
+        uv_scale,
+        uv_rotation,
+    })
+}
+
+/// Package material face (bob mat() override wins
+/// over the GLB default material). The picture is
+/// decoded beside the package, cached by file name.
+fn package_face(
+    part_name: &str,
+    has_uv: bool,
+    m: &SceneMaterial,
+    pkg_dir: &str,
+    cache: &mut Vec<(String, RgbaImage)>,
+    report: &mut SceneReport,
+) -> Result<PrimFace, String> {
+    if m.double_sided {
+        report.double_sided_parts += 1;
+    }
+    let class = AlphaClass::of(m.alpha_mode);
+    if class == AlphaClass::Blend {
+        report.blend_parts += 1;
+    }
+    let (mode, upload) = match &m.texture {
+        None => (TextureMode::None, None),
+        Some(file) => {
+            let mode = if m.texture_uv == Some(true) {
+                if !has_uv {
+                    return Err(format!(
+                        "PCFAST-FAIL class=asset part '{}' \
+                         texture '{}' states uv=true but \
+                         the primitive states no \
+                         TEXCOORD_0; refusing to sample \
+                         (0,0)",
+                        part_name, file
+                    ));
+                }
+                TextureMode::Uv
+            } else {
+                // Unstated/false: bob boxed
+                // world-space projection.
+                TextureMode::Boxed
+            };
+            let mut found: Option<RgbaImage> = None;
+            let mut i = 0usize;
+            while i < cache.len() {
+                if cache[i].0.as_str() == file.as_str() {
+                    found = Some(cache[i].1.clone());
+                }
+                i += 1;
+            }
+            let img = match found {
+                Some(img) => img,
+                None => {
+                    let path =
+                        format!("{}/{}", pkg_dir, file);
+                    let bytes =
+                        std::fs::read(path.as_str())
+                            .map_err(|e| {
+                                format!(
+                                    "PCFAST-FAIL \
+                                     class=asset read {}: {}",
+                                    path, e
+                                )
+                            })?;
+                    let mime =
+                        if file.ends_with(".png") {
+                            "image/png"
+                        } else if file.ends_with(".jpg")
+                            || file.ends_with(".jpeg")
+                        {
+                            "image/jpeg"
+                        } else {
+                            ""
+                        };
+                    let img = decode_image(
+                        &bytes[..], mime, file.as_str(),
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "PCFAST-FAIL class=asset \
+                             part '{}': {}",
+                            part_name, e
+                        )
+                    })?;
+                    cache.push((file.clone(), img.clone()));
+                    img
+                }
+            };
+            // Bob pictures tile: repeat wrap, linear.
+            (mode, Some(upload_of(&img, 10497, 10497, false)))
+        }
+    };
+    // UV tiling 1/tscale (playcanvas.rt precedent:
+    // diffuseMap.tiling = 1/tscale in both modes).
+    let tile = match m.texture_tscale {
+        Some(t) if t > 0.0 => (1.0 / t) as f32,
+        _ => 1.0,
+    };
+    Ok(PrimFace {
+        class,
+        mode,
+        material: ResolvedMaterial::from_package(
+            m,
+            mode != TextureMode::None,
+        ),
+        upload,
+        uv_offset: [0.0, 0.0],
+        uv_scale: [tile, tile],
+        uv_rotation: 0.0,
+    })
+}
+
+/// Pack every visible part into per-primitive
+/// DrawItems. Programs build on demand per
+/// (alpha class, texture mode) variant and append
+/// to [plans]/[variants] (GLB material classes are
+/// only known after reading the part GLBs).
+pub fn pack_draws(
+    pkg: &GpuScenePackage,
+    rig_eval: &crate::rig::RigEval,
+    pkg_dir: &str,
+    plans: &mut Vec<LitLinkPlan>,
+    variants: &mut Vec<(AlphaClass, TextureMode)>,
+    view_projection: Mat4,
+    eye: [f32; 3],
+    clear_rgb: [f32; 3],
+    near: f32,
+    far: f32,
+) -> Result<(Vec<DrawItem>, SceneReport), String> {
+    let mut draws: Vec<DrawItem> = Vec::new();
+    let mut report = SceneReport {
+        draws: 0,
+        vertices: 0,
+        triangles: 0,
+        invisible_parts: 0,
+        double_sided_parts: 0,
+        blend_parts: 0,
+        shadow_lights: pkg
+            .lights
+            .iter()
+            .filter(|l| l.shadow)
+            .count(),
+        env_ibl_stated: pkg.environment.env_ibl_stated(),
+        unconsumed_attrs: Vec::new(),
+        textured_draws: 0,
+        uv_draws: 0,
+        boxed_draws: 0,
+        glb_material_draws: 0,
+        unconsumed_material: Vec::new(),
+        rig_bound_parts: rig_eval.bound_parts,
+        rig_unbound_static: rig_eval.unbound_static,
+        channels_unconsumed: {
+            let mut out: Vec<String> = Vec::new();
+            let mut mi = 0usize;
+            while mi < pkg.materials.len() {
+                let names =
+                    pkg.materials[mi].channels.stated_names();
+                let mut ni = 0usize;
+                while ni < names.len() {
+                    out.push(format!(
+                        "{}:{}", pkg.materials[mi].name, names[ni]));
+                    ni += 1;
+                }
+                mi += 1;
+            }
+            out
+        },
+        dof_stated: {
+            let mut stated = false;
+            let mut ci = 0usize;
+            while ci < pkg.cameras.len() {
+                if pkg.cameras[ci].aperture.is_some()
+                    || pkg.cameras[ci].focus.is_some() {
+                    stated = true;
+                }
+                ci += 1;
+            }
+            stated
+        },
+        near,
+        far,
+    };
+    let mut picture_cache: Vec<(String, RgbaImage)> =
+        Vec::new();
+    let mut pi = 0usize;
+    while pi < pkg.parts.len() {
+        let part = &pkg.parts[pi];
+        pi += 1;
+        if !part.visible {
+            report.invisible_parts += 1;
+            continue;
+        }
+        let material = pkg
+            .material(part.material.as_str())
+            .ok_or_else(|| {
+                format!(
+                    "PCFAST-FAIL class=package part '{}' \
+                     material '{}' missing (gate breach)",
+                    part.name, part.material
+                )
+            })?;
+        let path = format!("{}/{}", pkg_dir, part.file);
+        let bytes = std::fs::read(path.as_str()).map_err(|e| {
+            format!(
+                "PCFAST-FAIL class=asset read {}: {}",
+                path, e
+            )
+        })?;
+        let mesh = parse_glb_node(
+            &bytes[..],
+            match &part.node {
+                Some(n) => Some(n.as_str()),
+                None => None,
+            },
+        )
+        .map_err(|e| {
+            format!(
+                "PCFAST-FAIL class=asset part '{}': {}",
+                part.name, e
+            )
+        })?;
+        if mesh.positions.len() != mesh.normals.len()
+            || mesh.indices.is_empty()
+            || mesh.positions.is_empty()
+            || mesh.uvs.len() != mesh.positions.len()
+            || mesh.primitives.is_empty()
+        {
+            return Err(format!(
+                "PCFAST-FAIL class=asset part '{}' \
+                 positions {} normals {} uvs {} \
+                 indices {} primitives {}",
+                part.name,
+                mesh.positions.len(),
+                mesh.normals.len(),
+                mesh.uvs.len(),
+                mesh.indices.len(),
+                mesh.primitives.len()
+            ));
+        }
+        let mut ai = 0usize;
+        while ai < mesh.unconsumed_attributes.len() {
+            let name = &mesh.unconsumed_attributes[ai];
+            if !report.unconsumed_attrs.contains(name) {
+                report.unconsumed_attrs.push(name.clone());
+            }
+            ai += 1;
+        }
+        report.vertices += mesh.positions.len();
+        report.triangles += mesh.indices.len() / 3;
+        // Mirrored package scale flips winding
+        // (scene_consume parity rule).
+        let mirrored = ((part.scale.0 < 0.0)
+            != (part.scale.1 < 0.0))
+            != (part.scale.2 < 0.0);
+        let mut index_bytes: Vec<u8> = Vec::new();
+        let mut t = 0usize;
+        while t + 2 < mesh.indices.len() {
+            let tri = if mirrored {
+                [mesh.indices[t], mesh.indices[t + 2],
+                 mesh.indices[t + 1]]
+            } else {
+                [mesh.indices[t], mesh.indices[t + 1],
+                 mesh.indices[t + 2]]
+            };
+            let mut k = 0usize;
+            while k < 3 {
+                index_bytes
+                    .extend_from_slice(&tri[k].to_le_bytes());
+                k += 1;
+            }
+            t += 3;
+        }
+        let part_model = model_matrix(
+            part.translation,
+            part.rotation_deg,
+            part.scale,
+        );
+        // Rig-bound parts ride their bone world (rig.rt
+        // evaluation at the stated sample time); normal
+        // is the model inverse-transpose so bone rotation
+        // is included.
+        let model = match rig_eval.part_world[pi - 1] {
+            Some(w) => math::mul(&w, &part_model),
+            None => part_model,
+        };
+        let normal = crate::rig::normal_from_model(&model);
+        let gltf_preset = material.preset.as_str() == "gltf";
+        let mut pri = 0usize;
+        while pri < mesh.primitives.len() {
+            let prim = &mesh.primitives[pri];
+            pri += 1;
+            let face = if gltf_preset {
+                glb_face(
+                    part.name.as_str(),
+                    prim.has_uv,
+                    match &prim.material {
+                        Some(g) => Some(g),
+                        None => None,
+                    },
+                    &mut report,
+                )?
+            } else {
+                package_face(
+                    part.name.as_str(),
+                    prim.has_uv,
+                    material,
+                    pkg_dir,
+                    &mut picture_cache,
+                    &mut report,
+                )?
+            };
+            match face.mode {
+                TextureMode::None => {}
+                TextureMode::Uv => {
+                    report.textured_draws += 1;
+                    report.uv_draws += 1;
+                }
+                TextureMode::Boxed => {
+                    report.textured_draws += 1;
+                    report.boxed_draws += 1;
+                }
+            }
+            // Program variant on demand.
+            let mut plan_index = usize::MAX;
+            let mut vi = 0usize;
+            while vi < variants.len() {
+                if variants[vi] == (face.class, face.mode) {
+                    plan_index = vi;
+                }
+                vi += 1;
+            }
+            if plan_index == usize::MAX {
+                let plan =
+                    build_program(pkg, face.class, face.mode)?;
+                plans.push(plan);
+                variants.push((face.class, face.mode));
+                plan_index = plans.len() - 1;
+            }
+            let plan = &plans[plan_index];
+            // Attribute slots in declaration order.
+            let mut slots: Vec<(u32, u32, u32)> = Vec::new();
+            let mut stride = 0u32;
+            let mut a = 0usize;
+            while a < plan.vertex_inputs.len() {
+                let attr = &plan.vertex_inputs[a];
+                slots.push((
+                    attr.location,
+                    attribute_format(attr)?,
+                    stride,
+                ));
+                stride += attr.ty.cols * attr.ty.comps * 4;
+                a += 1;
+            }
+            let (sin_r, cos_r) = face.uv_rotation.sin_cos();
+            let mut vertex_bytes: Vec<u8> = Vec::new();
+            let mut v = 0usize;
+            while v < mesh.positions.len() {
+                let pos = mesh.positions[v];
+                let normal_v = mesh.normals[v];
+                let raw_uv = mesh.uvs[v];
+                // KHR_texture_transform: offset +
+                // R(rotation) * (scale * uv).
+                let su = raw_uv[0] * face.uv_scale[0];
+                let sv = raw_uv[1] * face.uv_scale[1];
+                let uv = [
+                    face.uv_offset[0] + cos_r * su
+                        - sin_r * sv,
+                    face.uv_offset[1] + sin_r * su
+                        + cos_r * sv,
+                ];
+                let mut a = 0usize;
+                while a < plan.vertex_inputs.len() {
+                    let attr = &plan.vertex_inputs[a];
+                    let values: Vec<f32> =
+                        match attr.name.as_str() {
+                            "vertex_position" => {
+                                vec![pos[0], pos[1], pos[2],
+                                     1.0]
+                            }
+                            "vertex_normal" => {
+                                vec![normal_v[0],
+                                     normal_v[1],
+                                     normal_v[2]]
+                            }
+                            "vertex_texCoord0" => {
+                                vec![uv[0], uv[1]]
+                            }
+                            other => {
+                                return Err(format!(
+                                    "PCFAST-FAIL \
+                                     class=attribute '{}' \
+                                     has no registered \
+                                     package value; \
+                                     register it, never \
+                                     zero-feed silently",
+                                    other
+                                ));
+                            }
+                        };
+                    if values.len()
+                        != (attr.ty.cols * attr.ty.comps)
+                            as usize
+                    {
+                        return Err(format!(
+                            "PCFAST-FAIL class=attribute \
+                             '{}' {} values, want {}",
+                            attr.name,
+                            values.len(),
+                            attr.ty.cols * attr.ty.comps
+                        ));
+                    }
+                    let mut i = 0usize;
+                    while i < values.len() {
+                        vertex_bytes.extend_from_slice(
+                            &values[i]
+                                .to_bits()
+                                .to_le_bytes(),
+                        );
+                        i += 1;
+                    }
+                    a += 1;
+                }
+                v += 1;
+            }
+            let uniforms = DrawUniforms {
+                pkg,
+                material: &face.material,
+                view_projection,
+                model,
+                normal,
+                eye,
+                clear_rgb,
+            };
+            let mut uniform_bytes: Vec<Vec<u8>> = Vec::new();
+            let mut textures: Vec<Option<TextureUpload>> =
+                Vec::new();
+            let mut d = 0usize;
+            while d < plan.descriptors.len() {
+                let desc = &plan.descriptors[d];
+                match desc.kind {
+                    LinkedKind::UniformBuffer => {
+                        uniform_bytes.push(
+                            pack_uniform_block(
+                                &uniforms,
+                                desc.name.as_str(),
+                                desc.block_size,
+                                &desc.members[..],
+                            )?,
+                        );
+                        textures.push(None);
+                    }
+                    LinkedKind::CombinedSampler => {
+                        match desc.name.as_str() {
+                            // Env atlas: device cleared
+                            // compensation / true atlas
+                            // when bytes are passed.
+                            "scene_envAtlas"
+                            | "scene_skybox" => {
+                                textures.push(None);
+                            }
+                            // Diffuse + opacity maps
+                            // sample the same picture
+                            // (aliasing may keep two
+                            // sampler names).
+                            "texture_diffuseMap"
+                            | "texture_opacityMap" => {
+                                match &face.upload {
+                                    Some(up) => textures
+                                        .push(Some(
+                                            up.clone())),
+                                    None => {
+                                        return Err(format!(
+                                            "PCFAST-FAIL \
+                                             class=sampler \
+                                             part '{}' \
+                                             textured variant \
+                                             without an \
+                                             upload (pack \
+                                             bug)",
+                                            part.name
+                                        ));
+                                    }
+                                }
+                            }
+                            other => {
+                                return Err(format!(
+                                    "PCFAST-FAIL \
+                                     class=sampler \
+                                     descriptor '{}' in \
+                                     generic variant; no \
+                                     texture face, \
+                                     refusing to \
+                                     zero-feed",
+                                    other
+                                ));
+                            }
+                        }
+                        uniform_bytes.push(Vec::new());
+                    }
+                }
+                d += 1;
+            }
+            draws.push(DrawItem {
+                plan_index,
+                vertex_bytes,
+                stride,
+                slots,
+                index_bytes: index_bytes.clone(),
+                index_count: prim.index_count as u32,
+                first_index: prim.index_start as u32,
+                uniform_bytes,
+                textures,
+            });
+        }
+    }
+    report.draws = draws.len();
+    if draws.is_empty() {
+        return Err(
+            "PCFAST-FAIL class=package no visible parts \
+             to draw"
+                .to_string(),
+        );
+    }
+    Ok((draws, report))
+}

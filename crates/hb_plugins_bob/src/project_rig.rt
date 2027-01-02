@@ -1,0 +1,557 @@
+// Rig declaration keys of the `.humanoc` project file (bone /
+// joint / pose / pose_move / clipdecl / clippose), split from
+// project.rt for the 1000-line file limit. project.rt owns the
+// key table (PROJECT_KEYS) and dispatch; unknown keys fall
+// through to set(), which returns false for keys it does not own.
+//
+//   rig=custom                       (declared skeleton, bob
+//                                     skeleton([(name,head,tail,
+//                                     parent),...]))
+//   bone=hips:-:0,0,0.9:0,0,1.0     name:parent:head:tail,
+//                                     `-` parent = root (first
+//                                     bone only), `-` head =
+//                                     parent's tail; parents
+//                                     first, metres, Z up
+//   joint=arm_l:0.2,0,1.28           rig=biped joint override
+//                                     NAME=(x,y,z) (an _l joint
+//                                     also moves its _r in bob)
+//   pose=arm_l:0,-50,0               static base pose turn,
+//                                     degrees (rx,ry,rz); repeat
+//   pose_move=0,0,0.02               static base pose move
+//   clipdecl=wave:5                  own clip, seconds (bob
+//   clipdecl=bow:2:once              clips(name=seconds); the
+//                                     seconds set the render
+//                                     frame count, see ClipSpec)
+//   clippose=wave:arm_l:0,-20,0:0,-80,0
+//                                     own-clip bone swing, eased
+//                                     from -> to -> from over the
+//                                     clip seconds; repeat
+//   clip=wave                        selects a declared own clip
+//                                     or a bob builtin (biped:
+//                                     idle/walk/run/jump/turn/
+//                                     wave/attack); clip=none =
+//                                     static pose(rig, ...)
+//
+// rig=none takes none of these lines; bone= needs rig=custom,
+// joint= needs a named rig; a custom rig cannot cycle bob
+// builtin clips (bob rejects it, probed). Every mismatch fails
+// loudly here or in snapshot validation, never silently drops.
+
+use crate::bob_json::parse_f64_str;
+use crate::rig_spec::is_builtin_clip;
+use crate::snapshot::{
+    BoneSpec, ClipPose, ClipSpec, MountError, MountResult, PoseTurn, RigSpec,
+};
+
+pub const PROJECT_BONE_FORMAT: &str = "bone=name:parent|-:hx,hy,hz|-:tx,ty,tz";
+pub const PROJECT_JOINT_FORMAT: &str = "joint=name:x,y,z";
+pub const PROJECT_POSE_FORMAT: &str = "pose=bone:rx,ry,rz";
+pub const PROJECT_POSE_MOVE_FORMAT: &str = "pose_move=x,y,z";
+pub const PROJECT_CLIPDECL_FORMAT: &str = "clipdecl=name:seconds[:once]";
+pub const PROJECT_CLIPPOSE_FORMAT: &str =
+    "clippose=clip:bone:from_rx,ry,rz:to_rx,ry,rz";
+/// rig value meaning a declared custom skeleton (bone= lines).
+pub const RIG_CUSTOM: &str = "custom";
+
+#[derive(Drop, Clone, Debug)]
+pub struct ProjectRig {
+    pub bones: Vec<BoneSpec>,
+    pub joints: Vec<(String, (f64, f64, f64))>,
+    pub pose: Vec<PoseTurn>,
+    pub pose_move: Option<(f64, f64, f64)>,
+    pub clipdecls: Vec<ClipSpec>,
+    /// (clip name, swing) pairs, attached to clipdecls in assemble.
+    pub clipposes: Vec<(String, ClipPose)>,
+}
+
+impl ProjectRig {
+    pub fn new() -> ProjectRig {
+        ProjectRig {
+            bones: Vec::new(),
+            joints: Vec::new(),
+            pose: Vec::new(),
+            pose_move: None,
+            clipdecls: Vec::new(),
+            clipposes: Vec::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bones.is_empty() && self.joints.is_empty()
+            && self.pose.is_empty() && self.pose_move.is_none()
+            && self.clipdecls.is_empty() && self.clipposes.is_empty()
+    }
+
+    /// Consume one rig key; Ok(false) = not a rig key.
+    pub fn set(&mut self, key: &str, value: &str) -> MountResult<bool> {
+        match key {
+            "bone" => self.bones.push(parse_bone(value)?),
+            "joint" => self.joints.push(parse_joint(value)?),
+            "pose" => self.pose.push(parse_pose(value)?),
+            "pose_move" => {
+                if self.pose_move.is_some() {
+                    return Err(MountError::new(
+                        "duplicate project key: pose_move"));
+                }
+                self.pose_move = Some(triple(PROJECT_POSE_MOVE_FORMAT, value)?);
+            }
+            "clipdecl" => {
+                let decl = parse_clipdecl(value)?;
+                let mut i = 0;
+                while i < self.clipdecls.len() {
+                    if self.clipdecls[i].name == decl.name {
+                        return Err(MountError::named(
+                            "duplicate clipdecl", decl.name.as_str()));
+                    }
+                    i += 1;
+                }
+                self.clipdecls.push(decl);
+            }
+            "clippose" => self.clipposes.push(parse_clippose(value)?),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+
+fn find_sub(haystack: &str, needle: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return None;
+    }
+    let mut i = 0;
+    while i + n.len() <= h.len() {
+        let mut j = 0;
+        while j < n.len() && h[i + j] == n[j] {
+            j += 1;
+        }
+        if j == n.len() {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn trim(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut a = 0;
+    let mut z = b.len();
+    while a < z && (b[a] == b' ' || b[a] == b'\t' || b[a] == b'\r') {
+        a += 1;
+    }
+    while z > a && (b[z - 1] == b' ' || b[z - 1] == b'\t' || b[z - 1] == b'\r') {
+        z -= 1;
+    }
+    String::from_utf8_lossy(&b[a..z]).into_owned()
+}
+
+fn split_char(s: &str, sep: u8) -> Vec<String> {
+    let b = s.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == sep {
+            out.push(String::from_utf8_lossy(&b[start..i]).into_owned());
+            start = i + 1;
+        }
+        i += 1;
+    }
+    out.push(String::from_utf8_lossy(&b[start..b.len()]).into_owned());
+    out
+}
+
+fn num(what: &str, s: &str) -> MountResult<f64> {
+    match parse_f64_str(trim(s).as_str()) {
+        Some(v) => Ok(v),
+        None => Err(MountError::named(what, s)),
+    }
+}
+
+fn triple(what: &str, s: &str) -> MountResult<(f64, f64, f64)> {
+    let items = split_char(trim(s).as_str(), b',');
+    if items.len() != 3 {
+        return Err(MountError::named(what, s));
+    }
+    Ok((
+        num(what, items[0].as_str())?,
+        num(what, items[1].as_str())?,
+        num(what, items[2].as_str())?,
+    ))
+}
+
+fn parse_bone(value: &str) -> MountResult<BoneSpec> {
+    let fields = split_char(value, b':');
+    if fields.len() != 4 {
+        return Err(MountError::named(PROJECT_BONE_FORMAT, value));
+    }
+    let name = trim(fields[0].as_str());
+    let parent_field = trim(fields[1].as_str());
+    let head_field = trim(fields[2].as_str());
+    Ok(BoneSpec {
+        name,
+        parent: if parent_field.as_str() == "-" {
+            None
+        } else if parent_field.is_empty() {
+            return Err(MountError::named(PROJECT_BONE_FORMAT, value));
+        } else {
+            Some(parent_field)
+        },
+        head: if head_field.as_str() == "-" {
+            None
+        } else {
+            Some(triple("bad bone head (want hx,hy,hz or -)",
+                head_field.as_str())?)
+        },
+        tail: triple("bad bone tail (want tx,ty,tz)", fields[3].as_str())?,
+    })
+}
+
+fn parse_joint(value: &str) -> MountResult<(String, (f64, f64, f64))> {
+    let fields = split_char(value, b':');
+    if fields.len() != 2 {
+        return Err(MountError::named(PROJECT_JOINT_FORMAT, value));
+    }
+    Ok((trim(fields[0].as_str()),
+        triple("bad joint position (want x,y,z)", fields[1].as_str())?))
+}
+
+fn parse_pose(value: &str) -> MountResult<PoseTurn> {
+    let fields = split_char(value, b':');
+    if fields.len() != 2 {
+        return Err(MountError::named(PROJECT_POSE_FORMAT, value));
+    }
+    Ok(PoseTurn {
+        bone: trim(fields[0].as_str()),
+        turn: triple("bad pose turn (want rx,ry,rz)", fields[1].as_str())?,
+    })
+}
+
+fn parse_clipdecl(value: &str) -> MountResult<ClipSpec> {
+    let fields = split_char(value, b':');
+    if fields.len() < 2 || fields.len() > 3 {
+        return Err(MountError::named(PROJECT_CLIPDECL_FORMAT, value));
+    }
+    let once = if fields.len() == 3 {
+        if trim(fields[2].as_str()).as_str() != "once" {
+            return Err(MountError::named(PROJECT_CLIPDECL_FORMAT, value));
+        }
+        true
+    } else {
+        false
+    };
+    Ok(ClipSpec {
+        name: trim(fields[0].as_str()),
+        seconds: Some(num("bad clipdecl seconds", fields[1].as_str())?),
+        once,
+        swings: Vec::new(),
+    })
+}
+
+fn parse_clippose(value: &str) -> MountResult<(String, ClipPose)> {
+    let fields = split_char(value, b':');
+    if fields.len() != 4 {
+        return Err(MountError::named(PROJECT_CLIPPOSE_FORMAT, value));
+    }
+    Ok((
+        trim(fields[0].as_str()),
+        ClipPose {
+            bone: trim(fields[1].as_str()),
+            from: triple("bad clippose from turn", fields[2].as_str())?,
+            to: triple("bad clippose to turn", fields[3].as_str())?,
+        },
+    ))
+}
+
+fn is_declared(name: &str, decls: &[ClipSpec]) -> bool {
+    let mut d = 0;
+    while d < decls.len() {
+        if decls[d].name.as_str() == name {
+            return true;
+        }
+        d += 1;
+    }
+    false
+}
+
+/// Assemble the snapshot rig + clips from the rig= value, the
+/// declared height, the clip= selection (None = absent) and the
+/// collected rig lines. `pose_clip` is clip=none's spelling and
+/// `default_clip` the absent-clip builtin for named rigs.
+pub fn assemble(
+    rig_value: Option<&str>,
+    height: f64,
+    clip: Option<&str>,
+    pose_clip: &str,
+    default_clip: &str,
+    acc: ProjectRig,
+) -> MountResult<(Option<RigSpec>, Vec<ClipSpec>)> {
+    let kind = match rig_value {
+        Some(v) => v,
+        None => "biped",
+    };
+    if kind == "none" {
+        if !acc.is_empty() {
+            return Err(MountError::new(
+                "rig=none takes no bone/joint/pose/clipdecl lines"));
+        }
+        return Ok((None, Vec::new()));
+    }
+    if kind == RIG_CUSTOM {
+        if acc.bones.is_empty() {
+            return Err(MountError::new(
+                "rig=custom declares no bone= lines"));
+        }
+        if !acc.joints.is_empty() {
+            return Err(MountError::new(
+                "rig=custom takes bone= lines, not joint="));
+        }
+    } else if !acc.bones.is_empty() {
+        return Err(MountError::new(
+            "bone= lines need rig=custom (named rigs take joint=)"));
+    }
+    // Attach clippose swings to their clipdecl; a swing naming an
+    // undeclared clip is a typo, not a clip to invent.
+    let mut decls = acc.clipdecls;
+    let mut i = 0;
+    while i < acc.clipposes.len() {
+        let (clip_name, swing) = &acc.clipposes[i];
+        let mut found = false;
+        let mut d = 0;
+        while d < decls.len() {
+            if decls[d].name.as_str() == clip_name.as_str() {
+                decls[d].swings.push(swing.clone());
+                found = true;
+            }
+            d += 1;
+        }
+        if !found {
+            return Err(MountError::named(
+                "clippose for undeclared clip (no clipdecl)", clip_name.as_str()));
+        }
+        i += 1;
+    }
+    let mut clips: Vec<ClipSpec> = Vec::new();
+    match clip {
+        Some(c) if c == pose_clip => {
+            if !decls.is_empty() {
+                return Err(MountError::new(
+                    "clip=none (static pose) takes no clipdecl lines"));
+            }
+        }
+        Some(c) => {
+            if is_declared(c, decls.as_slice()) {
+                clips = decls;
+            } else if is_builtin_clip(kind, c) {
+                let mut name = String::new();
+                name.push_str(c);
+                clips.push(ClipSpec {
+                    name, seconds: None, once: false, swings: Vec::new(),
+                });
+                let mut d = 0;
+                while d < decls.len() {
+                    clips.push(decls[d].clone());
+                    d += 1;
+                }
+            } else if kind == RIG_CUSTOM {
+                return Err(MountError::named(
+                    "custom rig clip must be a declared clipdecl (bob builtin clips need a named rig)", c));
+            } else {
+                return Err(MountError::named(
+                    "unknown clip (not a bob builtin, no clipdecl)", c));
+            }
+        }
+        None => {
+            if !decls.is_empty() {
+                clips = decls;
+            } else if kind != RIG_CUSTOM {
+                let mut name = String::new();
+                name.push_str(default_clip);
+                clips.push(ClipSpec {
+                    name, seconds: None, once: false, swings: Vec::new(),
+                });
+            }
+        }
+    }
+    let mut kind_string = String::new();
+    kind_string.push_str(kind);
+    Ok((Some(RigSpec {
+        kind: kind_string,
+        size: height,
+        joint_overrides: acc.joints,
+        names: None,
+        root_bone: false,
+        bones: acc.bones,
+        pose: acc.pose,
+        pose_move: acc.pose_move,
+    }), clips))
+}
+
+pub fn selftest() -> MountResult<()> {
+    // The full custom shape parses and assembles: bones, base
+    // pose, own clip with a swing selected by clip=.
+    let mut acc = ProjectRig::new();
+    let lines: &[(&str, &str)] = &[
+        ("bone", "hips:-:0,0,0.9:0,0,1.0"),
+        ("bone", "spine:hips:-:0,0,1.3"),
+        ("bone", "arm_l:spine:0.2,0,1.28:0.5,0,1.28"),
+        ("pose", "arm_r:0,20,0"),
+        ("clipdecl", "wave:5"),
+        ("clippose", "wave:arm_l:0,-20,0:0,-80,0"),
+    ];
+    let mut i = 0;
+    while i < lines.len() {
+        if !acc.set(lines[i].0, lines[i].1)? {
+            return Err(MountError::new("selftest: rig key not consumed"));
+        }
+        i += 1;
+    }
+    if acc.set("bogus", "1")? {
+        return Err(MountError::new("selftest: bogus rig key consumed"));
+    }
+    let (rig, clips) = assemble(
+        Some(RIG_CUSTOM), 1.65, Some("wave"), "none", "idle", acc)?;
+    let rig = match rig {
+        Some(r) => r,
+        None => return Err(MountError::new("selftest: custom rig lost")),
+    };
+    if rig.bones.len() != 3 || rig.pose.len() != 1
+        || clips.len() != 1 || clips[0].swings.len() != 1
+        || clips[0].seconds != Some(5.0)
+    {
+        return Err(MountError::new("selftest: custom rig assemble wrong"));
+    }
+    crate::rig_spec::validate_rig_and_clips(Some(&rig), clips.as_slice())?;
+    // Bad shapes fail loudly at parse or assemble.
+    let mut bad = ProjectRig::new();
+    if bad.set("bone", "hips:0,0,0.9").is_ok()
+        || bad.set("bone", "hips:-:0,0:0,0,1").is_ok()
+        || bad.set("clipdecl", "wave:five").is_ok()
+        || bad.set("clipdecl", "wave:5:loop").is_ok()
+        || bad.set("clippose", "wave:arm_l:0,0,0").is_ok()
+        || bad.set("pose", "arm_l:0,0").is_ok()
+    {
+        return Err(MountError::new("selftest: bad rig line accepted"));
+    }
+    let mut orphan = ProjectRig::new();
+    orphan.set("bone", "hips:-:0,0,0.9:0,0,1.0")?;
+    orphan.set("clippose", "wave:hips:0,0,0:0,10,0")?;
+    if assemble(Some(RIG_CUSTOM), 1.65, None, "none", "idle", orphan).is_ok() {
+        return Err(MountError::new("selftest: orphan clippose accepted"));
+    }
+    let mut scene = ProjectRig::new();
+    scene.set("pose", "hips:0,10,0")?;
+    if assemble(Some("none"), 1.65, None, "none", "idle", scene).is_ok() {
+        return Err(MountError::new("selftest: rig lines under rig=none accepted"));
+    }
+    if assemble(Some(RIG_CUSTOM), 1.65, Some("idle"), "none", "idle",
+        ProjectRig::new()).is_ok()
+    {
+        return Err(MountError::new("selftest: custom rig without bones accepted"));
+    }
+    // Project level: the declared-rig shape parses end to end
+    // (mirrored _r bind/pose targets included), and every bad
+    // rig declaration fails loudly instead of being dropped.
+    let good = crate::project::parse_project(
+        "schema=humanoc-project/1\nrig=custom\nbone=hips:-:0,0,0.9:0,0,1\nbone=arm_l:hips:0.2,0,1.28:0.5,0,1.28\nclipdecl=wave:5\nclippose=wave:arm_l:0,-10,0:0,-75,0\npose=arm_r:0,-10,0\npart=arm:arm.glb::0.9,0.4,0.1:arm_r\n")?;
+    let good_ok = match &good.rig {
+        Some(r) => r.kind.as_str() == "custom" && r.bones.len() == 2
+            && r.pose.len() == 1,
+        None => false,
+    };
+    if !good_ok || good.clips.len() != 1 || good.clips[0].swings.len() != 1 {
+        return Err(MountError::new("selftest: custom project parse wrong"));
+    }
+    // Biped joint= override + own clip; explicit clip=idle
+    // keeps the builtin beside the declared clip.
+    let biped = crate::project::parse_project(
+        "schema=humanoc-project/1\nclip=idle\njoint=arm_l:0.2,0,1.28\nclipdecl=bow:2:once\nclippose=bow:spine:0,0,0:20,0,0\npart=body:body.glb:skin:0.5,0.5,0.5\n")?;
+    let biped_ok = match &biped.rig {
+        Some(r) => r.joint_overrides.len() == 1,
+        None => false,
+    };
+    if !biped_ok || biped.clips.len() != 2 || !biped.clips[1].once {
+        return Err(MountError::new("selftest: biped joint/clipdecl parse wrong"));
+    }
+    let bad_projects: &[&str] = &[
+        // bone= without rig=custom, joint= under rig=custom
+        "schema=humanoc-project/1\nbone=hips:-:0,0,0.9:0,0,1\npart=body:body.glb::0,0,0\n",
+        "schema=humanoc-project/1\nrig=custom\nbone=hips:-:0,0,0.9:0,0,1\njoint=hips:0,0,1\npart=body:body.glb::0,0,0\n",
+        // rig lines under rig=none
+        "schema=humanoc-project/1\nrig=none\npose=hips:0,10,0\npart=body:body.glb::0,0,0\n",
+        "schema=humanoc-project/1\nrig=none\nclipdecl=wave:5\npart=body:body.glb::0,0,0\n",
+        // custom rig: builtin clip, unknown clip, no bones
+        "schema=humanoc-project/1\nrig=custom\nbone=hips:-:0,0,0.9:0,0,1\nclip=idle\npart=body:body.glb::0,0,0\n",
+        "schema=humanoc-project/1\nrig=custom\nbone=hips:-:0,0,0.9:0,0,1\nclip=bogus\npart=body:body.glb::0,0,0\n",
+        "schema=humanoc-project/1\nrig=custom\npart=body:body.glb::0,0,0\n",
+        // parent not earlier, duplicate bone, zero-length bone
+        "schema=humanoc-project/1\nrig=custom\nbone=hips:-:0,0,0.9:0,0,1\nbone=arm_l:spine:0.2,0,1.28:0.5,0,1.28\npart=body:body.glb::0,0,0\n",
+        "schema=humanoc-project/1\nrig=custom\nbone=hips:-:0,0,0.9:0,0,1\nbone=hips:hips:-:0,0,1.3\npart=body:body.glb::0,0,0\n",
+        "schema=humanoc-project/1\nrig=custom\nbone=hips:-:0,0,0.9:0,0,0.9\npart=body:body.glb::0,0,0\n",
+        // pose/clippose/bind on a bone the rig does not have
+        "schema=humanoc-project/1\nrig=custom\nbone=hips:-:0,0,0.9:0,0,1\npose=spleen:0,10,0\npart=body:body.glb::0,0,0\n",
+        "schema=humanoc-project/1\npose=spleen:0,10,0\npart=body:body.glb::0,0,0\n",
+        "schema=humanoc-project/1\npart=body:body.glb::0,0,0:spleen\n",
+        // clippose without clipdecl, still swing, bad seconds
+        "schema=humanoc-project/1\nclippose=wave:arm_l:0,0,0:0,-40,0\npart=body:body.glb::0,0,0\n",
+        "schema=humanoc-project/1\nclipdecl=wave:5\nclippose=wave:arm_l:0,-10,0:0,-10,0\npart=body:body.glb::0,0,0\n",
+        "schema=humanoc-project/1\nclipdecl=wave:0\npart=body:body.glb::0,0,0\n",
+        "schema=humanoc-project/1\nclipdecl=wave:-2\npart=body:body.glb::0,0,0\n",
+        // clip=none with a clipdecl, unknown builtin clip name
+        "schema=humanoc-project/1\nclip=none\nclipdecl=wave:5\npart=body:body.glb::0,0,0\n",
+        "schema=humanoc-project/1\nclip=bogus\npart=body:body.glb::0,0,0\n",
+        // unknown joint on the biped rig
+        "schema=humanoc-project/1\njoint=spleen:0,0,1\npart=body:body.glb::0,0,0\n",
+    ];
+    let mut i = 0;
+    while i < bad_projects.len() {
+        if crate::project::parse_project(bad_projects[i]).is_ok() {
+            return Err(MountError::named(
+                "selftest: bad rig project accepted", bad_projects[i]));
+        }
+        i += 1;
+    }
+    // Wave equivalence probe: the human_rig declaration shape
+    // (custom skeleton, clipdecl wave:5, clippose swing, base
+    // pose on the mirrored arm) renders the exact clips() /
+    // skeleton / pose / bind lines hb_anim's ECS assembly lowers
+    // its AnimationPlayer active clip to (pinned identically in
+    // hb_anim bob_rig + assembly selftests), clips() first.
+    let wave = crate::project::parse_project(
+        "schema=humanoc-project/1\nrig=custom\nheight=1.62352\nbone=hips:-:0,0,0.9:0,0,1\nbone=arm_l:hips:0.2,0,1.28:0.5,0,1.28\nclip=wave\nclipdecl=wave:5\nclippose=wave:arm_l:0,-10,0:0,-75,0\npose=arm_r:0,-10,0\npart=arm:arm.glb::0.9,0.4,0.1:arm_l\n")?;
+    let wave_text = crate::pipe_writer::render_pipe(&wave)?;
+    let wave_lines: &[&str] = &[
+        "clips(wave=5)\n",
+        "rig = skeleton([(\"hips\", (0, 0, 0.9), (0, 0, 1), 0), (\"arm_l\", (0.2, 0, 1.28), (0.5, 0, 1.28), \"hips\")])\n",
+        "p = pose(rig, arm_l=(0, -10 + -65*(0.5-0.5*cos(2*pi*t/5)), 0)) if clip == \"wave\" else cycle(rig, clip)\n",
+        "p = pose(p, arm_r=(0, -10, 0))\n",
+        "arm = load(\"arm.glb\") | bind(p, \"arm_l\")",
+    ];
+    let mut wi = 0;
+    while wi < wave_lines.len() {
+        if !crate::bob_cli::contains(wave_text.as_str(), wave_lines[wi]) {
+            return Err(MountError::named(
+                "selftest: wave pipe line missing", wave_lines[wi]));
+        }
+        wi += 1;
+    }
+    // clips() is the first rig line in the script (bob @rig):
+    // it precedes the skeleton line.
+    let clips_at = find_sub(wave_text.as_str(), "clips(wave=5)");
+    let rig_at = find_sub(wave_text.as_str(), "rig = skeleton(");
+    match (clips_at, rig_at) {
+        (Some(c), Some(r)) => {
+            if c >= r {
+                return Err(MountError::new(
+                    "selftest: clips() not before skeleton"));
+            }
+        }
+        _ => {
+            return Err(MountError::new(
+                "selftest: wave clips/skeleton line missing"));
+        }
+    }
+    Ok(())
+}

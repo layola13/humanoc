@@ -1,0 +1,720 @@
+// GLSL subset lowering: uniform blocks + std140 layout
+// (split from glsl_lower.rt; same Lowerer).
+//
+// PlayCanvas lit GLSL declares loose uniforms
+// (`uniform mat4 matrix_model; uniform mat3 matrix_normal;
+// uniform vec4 mesh_color; ...`), which Vulkan SPIR-V
+// cannot carry as free variables: they are gathered, in
+// declaration order, into one synthesized std140 uniform
+// block `pcLooseUniforms` (DescriptorSet/Binding from
+// layout() when given, else deterministic auto-assignment,
+// counted in LoweredGlsl.uniform_blocks). Explicit blocks
+// lower as written:
+//
+//   layout(std140, binding = 1, set = 0) uniform Lights {
+//       vec4 color; float intensity; mat4 view;
+//       vec3 points[4]; layout(offset = 256) float tail;
+//   } lights;            // or no instance: members global
+//   layout(push_constant) uniform Push { mat4 mvp; } push;
+//
+// Member loads are OpAccessChain + OpLoad. bool/bvec
+// members are stored as uint/uvec in the block (Vulkan
+// forbids bool in uniform blocks) and converted on load.
+// std430 on a uniform block, buffer (SSBO) blocks, shared
+// globals, sampler/image members, nested struct members
+// and arrays of blocks stay loud blocked by name.
+// Shader.ready in hb_pc_graphics is untouched by this:
+// texture/builtin/control-flow walls still block full lit.
+
+use crate::error::{str_of, SpirvResult};
+use crate::glsl_lex::TokKind;
+use crate::glsl_lower::{
+    blocked_type_name, type_of_name, Base, GlslType, Lowerer,
+    PendingUniform, Quals, Storage, SymKind, Symbol,
+    UniformBlockLayout, UniformMemberLayout, Value,
+};
+use crate::opcodes::{Decoration, Opcode, StorageClass};
+
+#[derive(Drop, Clone, Debug)]
+pub(crate) struct BlockMember {
+    pub(crate) name: String,
+    pub(crate) ty: GlslType,
+    pub(crate) row_major: bool,
+    pub(crate) explicit_offset: i32,
+    pub(crate) line: usize,
+}
+
+fn round_up(v: u32, align: u32) -> u32 {
+    (v + align - 1) / align * align
+}
+
+// std140 (align, size, array_stride, matrix_stride) for one
+// member. Matrices are arrays of column vectors padded to
+// vec4 stride (row_major: arrays of row vectors); arrays
+// round the element stride up to a vec4.
+pub(crate) fn std140_shape(
+    ty: GlslType,
+    row_major: bool,
+) -> (u32, u32, u32, u32) {
+    if ty.is_array() {
+        let (_, elem_size, _, matrix_stride) =
+            std140_shape(ty.elem(), row_major);
+        let stride = round_up(elem_size, 16);
+        return (16, stride * ty.array_len, stride, matrix_stride);
+    }
+    if ty.cols >= 2 {
+        let vectors = if row_major { ty.comps } else { ty.cols };
+        return (16, vectors * 16, 0, 16);
+    }
+    match ty.comps {
+        1 => (4, 4, 0, 0),
+        2 => (8, 8, 0, 0),
+        3 => (16, 12, 0, 0),
+        _ => (16, 16, 0, 0),
+    }
+}
+
+// Type as stored in the block: bool -> uint (Vulkan rule).
+fn storage_ty(ty: GlslType) -> GlslType {
+    if ty.base == Base::Bool {
+        GlslType {
+            base: Base::UInt,
+            comps: ty.comps,
+            cols: ty.cols,
+            array_len: ty.array_len,
+            struct_idx: ty.struct_idx,
+        }
+    } else {
+        ty
+    }
+}
+
+impl Lowerer {
+    // Optional `[N]` array suffix; 0 = not an array.
+    // Unsized `[]` is loud blocked (runtime arrays are an
+    // SSBO shape, not a uniform-block shape).
+    pub(crate) fn parse_array_suffix(
+        &mut self,
+        name: &str,
+        line: usize,
+    ) -> SpirvResult<u32> {
+        if !self.at_sym("[") {
+            return Ok(0);
+        }
+        self.bump();
+        if self.at_sym("]") {
+            return Err(self.blocked_at(
+                line,
+                format!("unsized array '{}[]'", name).as_str(),
+            ));
+        }
+        let tok = self.bump();
+        if tok.kind != TokKind::IntLit || tok.ival <= 0 {
+            return Err(self.err_at(
+                tok.line,
+                format!(
+                    "array size of '{}' must be a positive integer literal",
+                    name
+                )
+                .as_str(),
+            ));
+        }
+        self.expect_sym("]")?;
+        if self.at_sym("[") {
+            return Err(self.blocked_at(
+                line,
+                format!("multi-dimensional array '{}'", name).as_str(),
+            ));
+        }
+        Ok(tok.ival as u32)
+    }
+
+    fn alloc_binding(
+        &mut self,
+        q: &Quals,
+        push: bool,
+        line: usize,
+        name: &str,
+    ) -> SpirvResult<(u32, u32, bool)> {
+        if push {
+            if q.binding >= 0 || q.set >= 0 {
+                return Err(self.err_at(
+                    line,
+                    "layout(binding/set) on a push_constant block",
+                ));
+            }
+            if self.push_block_seen {
+                return Err(self.err_at(
+                    line,
+                    "second push_constant block (Vulkan allows one)",
+                ));
+            }
+            self.push_block_seen = true;
+            return Ok((0, 0, false));
+        }
+        let set = if q.set >= 0 { q.set as u32 } else { 0 };
+        if q.binding >= 0 {
+            let binding = q.binding as u32;
+            let mut i = 0usize;
+            while i < self.used_bindings.len() {
+                if self.used_bindings[i] == (set, binding) {
+                    return Err(self.err_at(
+                        line,
+                        format!(
+                            "duplicate descriptor set {} binding {} ('{}')",
+                            set, binding, name
+                        )
+                        .as_str(),
+                    ));
+                }
+                i += 1;
+            }
+            self.used_bindings.push((set, binding));
+            Ok((set, binding, false))
+        } else {
+            let mut binding = 0u32;
+            loop {
+                let mut taken = false;
+                let mut i = 0usize;
+                while i < self.used_bindings.len() {
+                    if self.used_bindings[i] == (set, binding) {
+                        taken = true;
+                    }
+                    i += 1;
+                }
+                if !taken {
+                    break;
+                }
+                binding += 1;
+            }
+            self.used_bindings.push((set, binding));
+            Ok((set, binding, true))
+        }
+    }
+
+    // Create the block struct + variable + decorations,
+    // declare member symbols, record the layout. Members
+    // are named `instance.member`, or plain when the block
+    // has no instance (GLSL global-scope members) or is the
+    // synthesized loose-uniform block.
+    pub(crate) fn create_uniform_block(
+        &mut self,
+        block_name: &str,
+        instance: Option<&str>,
+        members: Vec<BlockMember>,
+        q: &Quals,
+        line: usize,
+    ) -> SpirvResult<()> {
+        if members.is_empty() {
+            return Err(self.err_at(
+                line,
+                format!("uniform block '{}' has no members", block_name)
+                    .as_str(),
+            ));
+        }
+        if q.std430 {
+            return Err(self.blocked_at(
+                line,
+                format!(
+                    "layout(std430) uniform block '{}' (Vulkan uniform blocks are std140; std430 is buffer-only)",
+                    block_name
+                )
+                .as_str(),
+            ));
+        }
+        let push = q.push_constant;
+        let display = match instance {
+            Some(inst) => str_of(inst),
+            None => str_of(block_name),
+        };
+        let (set, binding, auto_binding) =
+            self.alloc_binding(q, push, line, display.as_str())?;
+        // Layout pass: std140 offsets, explicit offsets
+        // checked for alignment and overlap.
+        let mut layouts: Vec<UniformMemberLayout> = Vec::new();
+        let mut member_type_ids: Vec<crate::builder::Id> = Vec::new();
+        let mut cursor = 0u32;
+        let mut i = 0usize;
+        while i < members.len() {
+            let m = &members[i];
+            let (align, size, array_stride, matrix_stride) =
+                std140_shape(m.ty, m.row_major);
+            let offset = if m.explicit_offset >= 0 {
+                let off = m.explicit_offset as u32;
+                if off % align != 0 {
+                    return Err(self.err_at(
+                        m.line,
+                        format!(
+                            "layout(offset = {}) on '{}' violates std140 alignment {}",
+                            off, m.name, align
+                        )
+                        .as_str(),
+                    ));
+                }
+                off
+            } else {
+                round_up(cursor, align)
+            };
+            let mut j = 0usize;
+            while j < layouts.len() {
+                let other = &layouts[j];
+                if offset < other.offset + other.size
+                    && other.offset < offset + size
+                {
+                    return Err(self.err_at(
+                        m.line,
+                        format!(
+                            "uniform member '{}' at offset {} overlaps '{}' at offset {}",
+                            m.name, offset, other.name, other.offset
+                        )
+                        .as_str(),
+                    ));
+                }
+                j += 1;
+            }
+            if offset + size > cursor {
+                cursor = offset + size;
+            }
+            layouts.push(UniformMemberLayout {
+                name: m.name.clone(),
+                ty: m.ty,
+                offset,
+                size,
+                array_stride,
+                matrix_stride,
+                row_major: m.row_major,
+            });
+            member_type_ids.push(self.type_id(storage_ty(m.ty))?);
+            i += 1;
+        }
+        let block_size = round_up(cursor, 16);
+        let struct_id = self.b.type_struct(&member_type_ids[..])?;
+        self.b.name(struct_id, block_name)?;
+        self.b.decorate(struct_id, Decoration::Block, &[])?;
+        let mut i = 0usize;
+        while i < members.len() {
+            let lay = &layouts[i];
+            self.b.member_name(struct_id, i as u32, lay.name.as_str())?;
+            self.b.member_decorate(
+                struct_id,
+                i as u32,
+                Decoration::Offset,
+                &[lay.offset],
+            )?;
+            if lay.matrix_stride > 0 {
+                self.b.member_decorate(
+                    struct_id,
+                    i as u32,
+                    Decoration::MatrixStride,
+                    &[lay.matrix_stride],
+                )?;
+                let major = if lay.row_major {
+                    Decoration::RowMajor
+                } else {
+                    Decoration::ColMajor
+                };
+                self.b.member_decorate(struct_id, i as u32, major, &[])?;
+            }
+            if lay.array_stride > 0 {
+                // ArrayStride decorates the array type, which
+                // is shared by every member of that type; the
+                // std140 stride is a function of the element
+                // type alone, so repeats agree.
+                let array_ty = member_type_ids[i];
+                self.b.decorate(
+                    array_ty,
+                    Decoration::ArrayStride,
+                    &[lay.array_stride],
+                )?;
+            }
+            i += 1;
+        }
+        let storage = if push {
+            StorageClass::PushConstant
+        } else {
+            StorageClass::Uniform
+        };
+        let ptr = self.b.type_pointer(storage, struct_id)?;
+        let var = self.b.global_variable(ptr, storage, None)?;
+        self.b.name(var, display.as_str())?;
+        if !push {
+            self.b.decorate(var, Decoration::DescriptorSet, &[set])?;
+            self.b.decorate(var, Decoration::Binding, &[binding])?;
+        }
+        if let Some(inst) = instance {
+            self.declare(Symbol {
+                name: str_of(inst),
+                ty: GlslType::scalar(Base::Void),
+                kind: SymKind::UniformBlock,
+                id: var,
+                writable: false,
+                scope: 0,
+                used: false,
+                location: -1,
+                member: -1,
+                block_var: var,
+            })?;
+        }
+        let kind = if push {
+            SymKind::PushMember
+        } else {
+            SymKind::UniformMember
+        };
+        let mut i = 0usize;
+        while i < members.len() {
+            let sym_name = match instance {
+                Some(inst) => format!("{}.{}", inst, members[i].name),
+                None => members[i].name.clone(),
+            };
+            // Loose uniforms already declared their symbol at
+            // parse time; patch it instead of redeclaring.
+            if instance.is_none() {
+                if let Some(idx) = self.lookup(sym_name.as_str()) {
+                    if self.syms[idx].kind == kind
+                        && self.syms[idx].block_var == 0
+                    {
+                        self.syms[idx].member = i as i32;
+                        self.syms[idx].block_var = var;
+                        self.syms[idx].id = var;
+                        i += 1;
+                        continue;
+                    }
+                }
+            }
+            self.declare(Symbol {
+                name: sym_name,
+                ty: members[i].ty,
+                kind,
+                id: var,
+                writable: false,
+                scope: 0,
+                used: false,
+                location: -1,
+                member: i as i32,
+                block_var: var,
+            })?;
+            i += 1;
+        }
+        self.uniform_blocks.push(UniformBlockLayout {
+            name: display,
+            set,
+            binding,
+            push_constant: push,
+            auto_binding,
+            size: block_size,
+            members: layouts,
+        });
+        Ok(())
+    }
+
+    // Gather loose uniforms into the synthesized block.
+    // Called before each function definition (and at the
+    // end) so helpers can load loose uniforms; a later
+    // batch forms pcLooseUniforms2, ... (glsl_func.rt).
+    pub(crate) fn finalize_loose_uniforms(
+        &mut self,
+    ) -> SpirvResult<()> {
+        if self.loose.is_empty() {
+            return Ok(());
+        }
+        let loose = std::mem::replace(&mut self.loose, Vec::new());
+        let mut members: Vec<BlockMember> = Vec::new();
+        let mut i = 0usize;
+        while i < loose.len() {
+            members.push(BlockMember {
+                name: loose[i].name.clone(),
+                ty: loose[i].ty,
+                row_major: loose[i].row_major,
+                explicit_offset: -1,
+                line: loose[i].line,
+            });
+            i += 1;
+        }
+        let q = Quals {
+            storage: Storage::Uniform,
+            location: -1,
+            flat: false,
+            noperspective: false,
+            centroid: false,
+            invariant: false,
+            binding: self.loose_binding,
+            set: self.loose_set,
+            offset: -1,
+            std140: true,
+            std430: false,
+            push_constant: false,
+            row_major: false,
+            column_major: false,
+        };
+        let line = loose[0].line;
+        self.loose_blocks += 1;
+        let name = if self.loose_blocks == 1 {
+            crate::error::str_of("pcLooseUniforms")
+        } else {
+            format!("pcLooseUniforms{}", self.loose_blocks)
+        };
+        self.create_uniform_block(
+            name.as_str(),
+            None,
+            members,
+            &q,
+            line,
+        )
+    }
+
+    // Load a uniform/push member, optionally with one extra
+    // index (array element or matrix column) folded into
+    // the access chain instead of loading the whole member.
+    pub(crate) fn load_uniform_member(
+        &mut self,
+        idx: usize,
+        extra_index: Option<Value>,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        let sym = self.syms[idx].clone();
+        self.syms[idx].used = true;
+        if sym.block_var == 0 || sym.member < 0 {
+            return Err(self.err_at(
+                line,
+                format!(
+                    "uniform '{}' used before its block was built",
+                    sym.name
+                )
+                .as_str(),
+            ));
+        }
+        let storage = if sym.kind == SymKind::PushMember {
+            StorageClass::PushConstant
+        } else {
+            StorageClass::Uniform
+        };
+        let mut result_ty = sym.ty;
+        if let Some(index) = extra_index {
+            if index.ty.comps != 1
+                || index.ty.cols >= 2
+                || (index.ty.base != Base::Int
+                    && index.ty.base != Base::UInt)
+            {
+                return Err(self.err_at(
+                    line,
+                    "uniform index must be a scalar int/uint",
+                ));
+            }
+            if sym.ty.is_array() {
+                result_ty = sym.ty.elem();
+            } else if sym.ty.is_matrix() {
+                result_ty = sym.ty.column();
+            } else {
+                return Err(self.err_at(
+                    line,
+                    format!("indexing non-array uniform '{}'", sym.name)
+                        .as_str(),
+                ));
+            }
+        } else if sym.ty.is_array() && sym.ty.base == Base::Bool {
+            return Err(self.err_at(
+                line,
+                format!(
+                    "bool uniform array '{}' must be indexed directly (stored as uint)",
+                    sym.name
+                )
+                .as_str(),
+            ));
+        }
+        let stored = storage_ty(result_ty);
+        let stored_id = self.type_id(stored)?;
+        let ptr = self.b.type_pointer(storage, stored_id)?;
+        let int_t = self.b.type_int(32, true)?;
+        let member_const =
+            self.b.constant_i32(int_t, sym.member)?;
+        let mut indices: Vec<crate::builder::Id> = vec![member_const];
+        if let Some(index) = extra_index {
+            indices.push(index.id);
+        }
+        let chain =
+            self.b.access_chain(ptr, sym.block_var, &indices[..])?;
+        let loaded = self.b.load(stored_id, chain)?;
+        if result_ty.base == Base::Bool {
+            // Stored uint -> bool (nonzero is true).
+            let zero_ty = GlslType::vec(Base::UInt, result_ty.comps);
+            let zero_id = self.type_id(GlslType::scalar(Base::UInt))?;
+            let zero_scalar = self.b.constant_u32(zero_id, 0)?;
+            let zero = if result_ty.comps == 1 {
+                zero_scalar
+            } else {
+                let mut ids: Vec<crate::builder::Id> = Vec::new();
+                let mut c = 0u32;
+                while c < result_ty.comps {
+                    ids.push(zero_scalar);
+                    c += 1;
+                }
+                let vec_id = self.type_id(zero_ty)?;
+                self.b.composite_construct(vec_id, &ids[..])?
+            };
+            let bool_id = self.type_id(result_ty)?;
+            let id = self.b.binop(
+                Opcode::INotEqual,
+                bool_id,
+                loaded,
+                zero,
+            )?;
+            return Ok(Value { id, ty: result_ty, is_const: false });
+        }
+        Ok(Value { id: loaded, ty: result_ty, is_const: false })
+    }
+
+    // `layout(...) uniform Block { members } [instance];`
+    // The block name token is current on entry.
+    pub(crate) fn parse_uniform_block(
+        &mut self,
+        q: &Quals,
+    ) -> SpirvResult<()> {
+        let name_tok = self.expect_name()?;
+        let block_name = name_tok.text.clone();
+        self.expect_sym("{")?;
+        let mut members: Vec<BlockMember> = Vec::new();
+        while !self.at_sym("}") {
+            if self.peek().kind == TokKind::Eof {
+                return Err(self.err_here("unterminated uniform block"));
+            }
+            let mq = self.parse_quals()?;
+            if mq.storage != Storage::None {
+                return Err(self.err_at(
+                    name_tok.line,
+                    "storage qualifier on a uniform block member",
+                ));
+            }
+            let tok = self.peek();
+            if tok.kind == TokKind::Ident
+                && blocked_type_name(tok.text.as_str())
+                && type_of_name(tok.text.as_str()).is_none()
+            {
+                return Err(self.blocked_at(
+                    tok.line,
+                    format!(
+                        "uniform block member type '{}' (opaque/struct members do not lower)",
+                        tok.text
+                    )
+                    .as_str(),
+                ));
+            }
+            let base_ty = self.parse_type()?;
+            loop {
+                let member_tok = self.expect_name()?;
+                // Struct block members need std140 struct
+                // layout + nested access chains: loud
+                // blocked by name (glsl_struct.rt).
+                self.check_struct_storage(
+                    base_ty,
+                    "uniform block member",
+                    member_tok.text.as_str(),
+                    member_tok.line,
+                )?;
+                let array_len = self.parse_array_suffix(
+                    member_tok.text.as_str(),
+                    member_tok.line,
+                )?;
+                let mut ty = base_ty;
+                ty.array_len = array_len;
+                let mut dup = false;
+                let mut i = 0usize;
+                while i < members.len() {
+                    if members[i].name == member_tok.text {
+                        dup = true;
+                    }
+                    i += 1;
+                }
+                if dup {
+                    return Err(self.err_at(
+                        member_tok.line,
+                        format!(
+                            "duplicate uniform block member '{}'",
+                            member_tok.text
+                        )
+                        .as_str(),
+                    ));
+                }
+                members.push(BlockMember {
+                    name: member_tok.text.clone(),
+                    ty,
+                    row_major: mq.row_major
+                        || (q.row_major && !mq.column_major),
+                    explicit_offset: mq.offset,
+                    line: member_tok.line,
+                });
+                if self.eat_sym(",") {
+                    continue;
+                }
+                break;
+            }
+            self.expect_sym(";")?;
+        }
+        self.bump();
+        let mut instance: Option<String> = None;
+        if self.peek().kind == TokKind::Ident {
+            let inst = self.bump();
+            if self.at_sym("[") {
+                return Err(self.blocked_at(
+                    inst.line,
+                    format!(
+                        "array of uniform blocks '{}[]'",
+                        inst.text
+                    )
+                    .as_str(),
+                ));
+            }
+            instance = Some(inst.text);
+        }
+        self.expect_sym(";")?;
+        let inst_ref = match &instance {
+            Some(s) => Some(s.as_str()),
+            None => None,
+        };
+        self.create_uniform_block(
+            block_name.as_str(),
+            inst_ref,
+            members,
+            q,
+            name_tok.line,
+        )
+    }
+}
+
+impl Lowerer {
+    // If `idx` is a uniform block instance, consume
+    // `.member` and return the member symbol index;
+    // otherwise return idx unchanged.
+    pub(crate) fn resolve_block_member(
+        &mut self,
+        idx: usize,
+        line: usize,
+    ) -> SpirvResult<usize> {
+        if self.syms[idx].kind != SymKind::UniformBlock {
+            return Ok(idx);
+        }
+        let inst = self.syms[idx].name.clone();
+        if !self.eat_sym(".") {
+            return Err(self.err_at(
+                line,
+                format!(
+                    "uniform block instance '{}' used without a member",
+                    inst
+                )
+                .as_str(),
+            ));
+        }
+        let member = self.expect_name()?;
+        let qualified = format!("{}.{}", inst, member.text);
+        match self.lookup(qualified.as_str()) {
+            Some(member_idx) => Ok(member_idx),
+            None => Err(self.err_at(
+                member.line,
+                format!(
+                    "uniform block '{}' has no member '{}'",
+                    inst, member.text
+                )
+                .as_str(),
+            )),
+        }
+    }
+}

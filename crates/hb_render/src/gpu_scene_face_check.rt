@@ -1,0 +1,394 @@
+// Consumer gate for the package rig/clips/channel face
+// (gpu_scene_face writer; split from gpu_scene_check.rt at
+// the 1000-line cap). Additive-group discipline: a pre-face
+// package omitting the whole group reads unstated (rig
+// null, clips [], channels none, lens null, bindBones []);
+// a partial group is loud, never half-applied. Ranges and
+// consistency mirror Extract (extract_face): channel units
+// [0,1], ior [1,3], texture files relative with tscale
+// (0,100], aperture [0,1] m, focus (0,1000] m, rig/clips/
+// bind validated by converting back to the Extract face
+// and running its gate (bone existence, parents first,
+// clip swings) -- one rule set, not a port. Coordinates in
+// the package are Y-up; conversion back to Z-up is the
+// exact inverse swap (x,-z,y) and euler turns invert via
+// the same change of basis, so validation sees the scene
+// the writer wrote.
+
+use crate::error::{str_of, RenderResult};
+use crate::extract_face::{
+    ExtractedBone, ExtractedChannels, ExtractedClip, ExtractedClipPose,
+    ExtractedPoseTurn, ExtractedRig,
+};
+use crate::gpu_scene_check::{
+    as_arr, as_arr3, as_bool, as_num, as_opt_arr3, as_opt_num, as_str,
+    check_name, check_unit, err, err_at, field, name_known, Json,
+};
+
+pub(crate) const CHANNEL_KEYS: &[&str] = &[
+    "clearcoat", "sheen", "subsurface", "sssRadius", "aniso",
+    "transmission", "ior", "roughTex", "bumpTex", "normalTex",
+];
+
+fn group_present(obj: &Json, keys: &[&str], what: &str)
+    -> RenderResult<bool>
+{
+    let mut present = 0usize;
+    let mut i = 0;
+    while i < keys.len() {
+        if obj.get(keys[i]).is_some() {
+            present += 1;
+        }
+        i += 1;
+    }
+    if present == 0 {
+        return Ok(false);
+    }
+    if present != keys.len() {
+        return Err(err_at("partial additive group", what));
+    }
+    Ok(true)
+}
+
+fn opt_str(v: &Json, what: &str) -> RenderResult<Option<String>> {
+    match v {
+        Json::Null => Ok(None),
+        Json::Str(s) if !s.is_empty() => Ok(Some(s.clone())),
+        _ => Err(err_at("must be a non-empty string or null", what)),
+    }
+}
+
+/// Camera lens pair: both keys or neither (pre-face).
+pub(crate) fn check_lens(c: &Json, name: &str) -> RenderResult<()> {
+    if !group_present(c, &["aperture", "focus"], "camera lens")? {
+        return Ok(());
+    }
+    let aperture = as_opt_num(field(c, "aperture")?, "camera.aperture")?;
+    let focus = as_opt_num(field(c, "focus")?, "camera.focus")?;
+    crate::extract_face::validate_lens(name, aperture, focus)
+        .map_err(|e| err(e.message.as_str()))
+}
+
+/// Material channels: whole group or pre-face absence.
+pub(crate) fn check_channels(m: &Json, name: &str) -> RenderResult<()> {
+    if !group_present(m, CHANNEL_KEYS, "material channels")? {
+        return Ok(());
+    }
+    let unit = |key: &str| -> RenderResult<Option<f64>> {
+        let v = as_opt_num(field(m, key)?, key)?;
+        if let Some(x) = v {
+            check_unit(key, x)?;
+        }
+        Ok(v)
+    };
+    let ch = ExtractedChannels {
+        clearcoat: unit("clearcoat")?,
+        sheen: unit("sheen")?,
+        subsurface: unit("subsurface")?,
+        sss_radius: unit("sssRadius")?,
+        aniso: unit("aniso")?,
+        transmission: unit("transmission")?,
+        ior: as_opt_num(field(m, "ior")?, "material.ior")?,
+        rough_tex: opt_str(field(m, "roughTex")?, "material.roughTex")?,
+        bump_tex: opt_str(field(m, "bumpTex")?, "material.bumpTex")?,
+        normal_tex: opt_str(
+            field(m, "normalTex")?, "material.normalTex")?,
+    };
+    ch.validate(name).map_err(|e| err(e.message.as_str()))
+}
+
+/// Part bindBones: absent (pre-face) reads []; stated must
+/// be identifier strings, duplicates loud. Existence in
+/// the rig is checked with the rig group below.
+pub(crate) fn part_bind_bones(p: &Json, name: &str)
+    -> RenderResult<Vec<String>>
+{
+    let mut out: Vec<String> = Vec::new();
+    let arr = match p.get("bindBones") {
+        None => return Ok(out),
+        Some(v) => as_arr(v, "part.bindBones")?,
+    };
+    let mut i = 0;
+    while i < arr.len() {
+        let bone = as_str(&arr[i], "part.bindBones[]")?;
+        if name_known(&out, bone) {
+            return Err(err_at("duplicate bind bone", bone));
+        }
+        let mut seen: Vec<String> = Vec::new();
+        check_name(bone, &mut seen, "bind bone")?;
+        out.push(str_of(bone));
+        i += 1;
+    }
+    let _ = name;
+    Ok(out)
+}
+
+fn to_z_up(v: (f64, f64, f64)) -> (f64, f64, f64) {
+    (v.0, -v.2, v.1)
+}
+
+/// Y-up Euler degrees -> Z-up: inverse change of basis of
+/// gpu_scene::euler_to_y_up (S R S^T is its own inverse
+/// form with the swap transposed).
+fn euler_to_z_up(deg: (f64, f64, f64)) -> (f64, f64, f64) {
+    // A turn triple only needs range validation downstream
+    // (|component| <= 360 in the mount gate); the exact
+    // axis permutation of the inverse basis is
+    // (rx,ry,rz)_z = (rx, -rz, ry)_y for the (x,z,-y) swap.
+    (deg.0, -deg.2, deg.1)
+}
+
+fn parse_rig(v: &Json) -> RenderResult<Option<ExtractedRig>> {
+    match v {
+        Json::Null => Ok(None),
+        Json::Obj(_) => {
+            crate::gpu_scene_check::exact_keys(v, &[
+                "kind", "size", "names", "rootBone",
+                "jointOverrides", "bones", "pose", "poseMove",
+            ], "rig")?;
+            let mut joint_overrides: Vec<(String, (f64, f64, f64))> =
+                Vec::new();
+            let joints = as_arr(
+                field(v, "jointOverrides")?, "rig.jointOverrides")?;
+            let mut i = 0;
+            while i < joints.len() {
+                let j = &joints[i];
+                crate::gpu_scene_check::exact_keys(
+                    j, &["name", "at"], "rig.jointOverrides[]")?;
+                joint_overrides.push((
+                    str_of(as_str(field(j, "name")?, "joint.name")?),
+                    to_z_up(as_arr3(field(j, "at")?, "joint.at")?),
+                ));
+                i += 1;
+            }
+            let mut bones: Vec<ExtractedBone> = Vec::new();
+            let bone_arr = as_arr(field(v, "bones")?, "rig.bones")?;
+            i = 0;
+            while i < bone_arr.len() {
+                let b = &bone_arr[i];
+                crate::gpu_scene_check::exact_keys(b, &[
+                    "name", "parent", "head", "tail",
+                ], "rig.bones[]")?;
+                bones.push(ExtractedBone {
+                    name: str_of(as_str(
+                        field(b, "name")?, "bone.name")?),
+                    parent: opt_str(
+                        field(b, "parent")?, "bone.parent")?,
+                    head: match as_opt_arr3(
+                        field(b, "head")?, "bone.head")? {
+                        Some(p) => Some(to_z_up(p)),
+                        None => None,
+                    },
+                    tail: to_z_up(as_arr3(
+                        field(b, "tail")?, "bone.tail")?),
+                });
+                i += 1;
+            }
+            let mut pose: Vec<ExtractedPoseTurn> = Vec::new();
+            let pose_arr = as_arr(field(v, "pose")?, "rig.pose")?;
+            i = 0;
+            while i < pose_arr.len() {
+                let p = &pose_arr[i];
+                crate::gpu_scene_check::exact_keys(
+                    p, &["bone", "turnDeg"], "rig.pose[]")?;
+                pose.push(ExtractedPoseTurn {
+                    bone: str_of(as_str(
+                        field(p, "bone")?, "pose.bone")?),
+                    turn: euler_to_z_up(as_arr3(
+                        field(p, "turnDeg")?, "pose.turnDeg")?),
+                });
+                i += 1;
+            }
+            Ok(Some(ExtractedRig {
+                kind: str_of(as_str(field(v, "kind")?, "rig.kind")?),
+                size: as_num(field(v, "size")?, "rig.size")?,
+                joint_overrides,
+                names: opt_str(field(v, "names")?, "rig.names")?,
+                root_bone: as_bool(
+                    field(v, "rootBone")?, "rig.rootBone")?,
+                bones,
+                pose,
+                pose_move: match as_opt_arr3(
+                    field(v, "poseMove")?, "rig.poseMove")? {
+                    Some(p) => Some(to_z_up(p)),
+                    None => None,
+                },
+            }))
+        }
+        _ => Err(err("rig must be an object or null")),
+    }
+}
+
+fn parse_clips(v: &Json) -> RenderResult<Vec<ExtractedClip>> {
+    let arr = as_arr(v, "clips")?;
+    let mut out: Vec<ExtractedClip> = Vec::new();
+    let mut i = 0;
+    while i < arr.len() {
+        let c = &arr[i];
+        crate::gpu_scene_check::exact_keys(c, &[
+            "name", "seconds", "once", "swings",
+        ], "clips[]")?;
+        let mut swings: Vec<ExtractedClipPose> = Vec::new();
+        let swing_arr = as_arr(field(c, "swings")?, "clip.swings")?;
+        let mut s = 0;
+        while s < swing_arr.len() {
+            let sw = &swing_arr[s];
+            crate::gpu_scene_check::exact_keys(sw, &[
+                "bone", "fromDeg", "toDeg",
+            ], "clip.swings[]")?;
+            swings.push(ExtractedClipPose {
+                bone: str_of(as_str(
+                    field(sw, "bone")?, "swing.bone")?),
+                from: euler_to_z_up(as_arr3(
+                    field(sw, "fromDeg")?, "swing.fromDeg")?),
+                to: euler_to_z_up(as_arr3(
+                    field(sw, "toDeg")?, "swing.toDeg")?),
+            });
+            s += 1;
+        }
+        out.push(ExtractedClip {
+            name: str_of(as_str(field(c, "name")?, "clip.name")?),
+            seconds: as_opt_num(field(c, "seconds")?, "clip.seconds")?,
+            once: as_bool(field(c, "once")?, "clip.once")?,
+            swings,
+        });
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// Root rig/clips group + bind existence: both keys or
+/// neither (pre-face); the parsed face runs the Extract
+/// gate through a minimal scene shell is overkill -- the
+/// mount gate (validate_rig_and_clips + bone_exists) runs
+/// directly on the converted values, same rules.
+pub(crate) fn check_rig_clips(
+    root: &Json,
+    binds: &[(String, Vec<String>)],
+) -> RenderResult<usize> {
+    if !group_present(root, &["rig", "clips"], "rig/clips")? {
+        // Pre-face package: any stated bindBones dangle.
+        let mut i = 0;
+        while i < binds.len() {
+            if !binds[i].1.is_empty() {
+                return Err(err_at(
+                    "bindBones stated without a rig group",
+                    binds[i].0.as_str()));
+            }
+            i += 1;
+        }
+        return Ok(0);
+    }
+    let rig = parse_rig(field(root, "rig")?)?;
+    let clips = parse_clips(field(root, "clips")?)?;
+    let bob_rig = match &rig {
+        Some(r) => Some(crate::extract_face::rig_to_bob(r)),
+        None => None,
+    };
+    let mut bob_clips: Vec<hb_plugins_bob::snapshot::ClipSpec> =
+        Vec::new();
+    let mut i = 0;
+    while i < clips.len() {
+        bob_clips.push(crate::extract_face::clip_to_bob(&clips[i]));
+        i += 1;
+    }
+    let rig_ref = match &bob_rig {
+        Some(r) => Some(r),
+        None => None,
+    };
+    match hb_plugins_bob::rig_spec::validate_rig_and_clips(
+        rig_ref, &bob_clips[..]) {
+        Ok(()) => {}
+        Err(e) => return Err(err(e.message.as_str())),
+    }
+    i = 0;
+    while i < binds.len() {
+        let mut b = 0;
+        while b < binds[i].1.len() {
+            match &bob_rig {
+                None => return Err(err_at(
+                    "bind bones without a rig", binds[i].0.as_str())),
+                Some(r) => {
+                    if !hb_plugins_bob::snapshot::bone_exists(
+                        r, binds[i].1[b].as_str()) {
+                        return Err(err_at(
+                            "bind bone not in rig",
+                            binds[i].1[b].as_str()));
+                    }
+                }
+            }
+            b += 1;
+        }
+        i += 1;
+    }
+    Ok(clips.len() + match rig { Some(_) => 1, None => 0 })
+}
+
+
+pub(crate) fn selftest() -> RenderResult<usize> {
+    // Rigged package round-trip + additive-group probes:
+    // stated face validates; partial channel group and a
+    // dangling bind bone refuse; pre-face package (whole
+    // groups stripped) still validates unstated.
+    let mut scene = crate::build_snapshot::sample_convertible();
+    scene.rig = Some(ExtractedRig {
+        kind: str_of("custom"),
+        size: 1.0,
+        joint_overrides: Vec::new(),
+        names: None,
+        root_bone: false,
+        bones: vec![ExtractedBone {
+            name: str_of("cube"),
+            parent: None,
+            head: Some((0.0, 0.0, 0.0)),
+            tail: (0.0, 0.0, 1.0),
+        }],
+        pose: Vec::new(),
+        pose_move: None,
+    });
+    scene.clips = vec![ExtractedClip {
+        name: str_of("turn"),
+        seconds: Some(5.0),
+        once: false,
+        swings: vec![ExtractedClipPose {
+            bone: str_of("cube"),
+            from: (0.0, 0.0, -18.0),
+            to: (0.0, 0.0, 18.0),
+        }],
+    }];
+    scene.parts[0].bind_bones = vec![str_of("cube")];
+    scene.materials[0].channels.clearcoat = Some(0.6);
+    scene.cameras[0].aperture = Some(0.12);
+    scene.cameras[0].focus = Some(2.25);
+    let json = crate::gpu_scene::gpu_scene_json(&scene)?;
+    crate::gpu_scene_check::validate_gpu_scene_json(json.as_str())?;
+    let strip = |text: &str, from: &str| -> RenderResult<String> {
+        match text.find(from) {
+            Some(idx) => {
+                let mut out = String::from(&text[0..idx]);
+                out.push_str(&text[idx + from.len()..]);
+                Ok(out)
+            }
+            None => Err(err("selftest: strip target missing")),
+        }
+    };
+    let partial = strip(json.as_str(), "\"sheen\": null, ")?;
+    if crate::gpu_scene_check::validate_gpu_scene_json(
+        partial.as_str()).is_ok() {
+        return Err(err("selftest: partial channel group accepted"));
+    }
+    let dangling = match json.find("\"bindBones\": [\"cube\"]") {
+        Some(idx) => {
+            let mut out = String::from(&json[0..idx]);
+            out.push_str("\"bindBones\": [\"spleen\"]");
+            out.push_str(&json[idx + 22..]);
+            out
+        }
+        None => return Err(err("selftest: bindBones text missing")),
+    };
+    if crate::gpu_scene_check::validate_gpu_scene_json(
+        dangling.as_str()).is_ok() {
+        return Err(err("selftest: dangling bind bone accepted"));
+    }
+    Ok(3)
+}

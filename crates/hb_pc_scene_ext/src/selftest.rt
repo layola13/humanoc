@@ -1,0 +1,718 @@
+// Selftest: defaults, real logic, negative probes per module.
+// Grows one section per claimed module (docs/PC_CLAIM_LINE5.md).
+
+use crate::animation::{
+    blend_skeletons, slerp_quat, Animation, AnimationKey, AnimationNode,
+    Skeleton,
+};
+use crate::batching::{
+    bone_index_stream, cleared_batch_group_id, collect_counts,
+    filter_batchable, index_is_u32, merge_indices, prepare,
+    skin_palette, transform_normal, transform_position,
+    union_aabb, BatchInstanceDesc, BatchManager, BatchObjectType,
+    PrimitiveType,
+};
+use crate::common::{pc_ext_err, PcExtResult};
+use crate::compress::{
+    decompress_key, mult_char_to_key, one_char_to_key, prs_from_single,
+    prs_from_triple, CompressionMeta,
+};
+use crate::features::{
+    feature_by_name, has_feature, install_features, FeatureDef,
+    InstallKind, InstallStep, FEATURES, FEATURE_SHADOWS,
+};
+use crate::particle_system::{
+    blend_factors, calc_spawn_position, calculate_local_bounds,
+    default_param_alpha, div_graph_from_2_curves, face_params,
+    life_step, material_options, pack_3n_floats, quad_indices,
+    sample_graph, sort_key, BoundsGraphs, EmitterOptions,
+    EMITTERSHAPE_SPHERE, PARTICLEORIENTATION_SCREEN,
+    PARTICLEORIENTATION_WORLD, PARTICLESORT_DISTANCE,
+    PARTICLESORT_NEWER_FIRST, PARTICLESORT_OLDER_FIRST,
+};
+use crate::immediate::{
+    Immediate, ImmediateBatch, LineColor, LineWriter,
+    MIN_VERTEX_CAPACITY, SHRINK_FRAME_DELAY,
+};
+
+pub fn check(cond: bool, msg: &'static str) -> PcExtResult<usize> {
+    if cond {
+        Ok(1)
+    } else {
+        Err(pc_ext_err(msg))
+    }
+}
+
+pub fn approx(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-9
+}
+
+fn key(t: f64, x: f64) -> AnimationKey {
+    AnimationKey {
+        time: t,
+        position: [x, 0.0, 0.0],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        scale: [1.0, 1.0, 1.0],
+    }
+}
+
+pub fn run_all() -> PcExtResult<usize> {
+    let mut n = 0usize;
+
+    // ---- scene/compress ----
+    let meta = CompressionMeta {
+        field_first_code: 97, // 'a'
+        field_code_base: 26,
+        field_array: vec!["name", "position", "rotation", "scale"],
+        single_vecs: vec![
+            1.0, 2.0, 3.0, // 0
+            0.0, 90.0, 0.0, // 3
+            2.0, 2.0, 2.0, // 6
+        ],
+        triple_vecs: vec![0, 3, 6],
+    };
+    n += check(
+        one_char_to_key(&meta, 97)? == "name"
+            && one_char_to_key(&meta, 99)? == "rotation",
+        "compress oneCharToKey",
+    )?;
+    // 'a','d' -> 0*26+3 = 3
+    n += check(
+        mult_char_to_key(&meta, &[97, 100])? == "scale",
+        "compress multCharToKey fold",
+    )?;
+    n += check(
+        decompress_key(&meta, &[98])? == Some("position")
+            && decompress_key(&meta, &[97, 98])? == Some("position")
+            && decompress_key(&meta, &[97, 98, 99])?.is_none()
+            && decompress_key(&meta, &[])?.is_none(),
+        "compress decompress key length rule",
+    )?;
+    let prs = prs_from_single(&meta, [0, 3, 6])?;
+    n += check(
+        prs.position == [1.0, 2.0, 3.0]
+            && prs.euler_angles == [0.0, 90.0, 0.0]
+            && prs.scale == [2.0, 2.0, 2.0]
+            && prs_from_triple(&meta, 0)? == prs,
+        "compress PRS single/triple agree",
+    )?;
+    n += check(
+        one_char_to_key(&meta, 200).is_err()
+            && mult_char_to_key(&meta, &[]).is_err()
+            && prs_from_single(&meta, [0, 3, 7]).is_err()
+            && prs_from_triple(&meta, 1).is_err()
+            && prs_from_triple(&meta, -1).is_err(),
+        "compress out-of-range loud",
+    )?;
+
+    // ---- scene/animation ----
+    let mut anim = Animation::new();
+    n += check(
+        anim.name.is_empty() && anim.duration == 0.0,
+        "animation defaults",
+    )?;
+    let mut node = AnimationNode::new();
+    node.name = String::from("hip");
+    node.keys = vec![key(0.0, 0.0), key(1.0, 10.0), key(2.0, 20.0)];
+    anim.add_node(node);
+    let mut dup = AnimationNode::new();
+    dup.name = String::from("hip");
+    dup.keys = vec![key(0.0, 99.0)];
+    anim.add_node(dup);
+    n += check(
+        anim.nodes.len() == 2
+            && anim.get_node("hip").map(|x| x.keys.len()) == Some(1)
+            && anim.get_node("nope").is_none(),
+        "animation node dict last-wins quirk",
+    )?;
+
+    let mut anim2 = Animation::new();
+    anim2.duration = 2.0;
+    let mut hip = AnimationNode::new();
+    hip.name = String::from("hip");
+    hip.keys = vec![key(0.0, 0.0), key(1.0, 10.0), key(2.0, 20.0)];
+    anim2.add_node(hip);
+    let mut unknown_node = AnimationNode::new();
+    unknown_node.name = String::from("unknown_node");
+    unknown_node.keys = vec![key(0.0, 5.0)];
+    anim2.add_node(unknown_node);
+
+    let mut skel = Skeleton::new(vec![String::from("hip")]);
+    n += check(
+        skel.looping && skel.time == 0.0 && skel.num_nodes() == 1
+            && skel.interpolated[0].scale == [0.0, 0.0, 0.0],
+        "skeleton defaults (scale zero quirk)",
+    )?;
+    let warn = skel.set_animation(Some(anim2));
+    n += check(
+        warn == 1 && skel.time == 0.0
+            && skel.interpolated[0].written
+            && approx(skel.interpolated[0].position[0], 0.0),
+        "skeleton setAnimation + unknown node counted",
+    )?;
+    skel.add_time(0.5);
+    n += check(
+        approx(skel.time, 0.5)
+            && approx(skel.interpolated[0].position[0], 5.0),
+        "skeleton lerp midpoint",
+    )?;
+    skel.add_time(1.0);
+    n += check(
+        approx(skel.interpolated[0].position[0], 15.0),
+        "skeleton second segment",
+    )?;
+    // past duration while looping: lands exactly on 0, no carry
+    skel.add_time(1.25);
+    n += check(
+        skel.time == 0.0
+            && approx(skel.interpolated[0].position[0], 0.0),
+        "skeleton loop wrap to exact 0",
+    )?;
+    // backwards past 0 while looping: lands on duration
+    skel.add_time(-0.5);
+    n += check(
+        approx(skel.time, 2.0)
+            && approx(skel.interpolated[0].position[0], 20.0),
+        "skeleton reverse wrap to duration",
+    )?;
+    // non-looping clamp + early out
+    skel.looping = false;
+    skel.set_current_time(1.5);
+    skel.add_time(10.0);
+    let t_clamped = skel.time;
+    skel.add_time(10.0);
+    n += check(
+        approx(t_clamped, 2.0) && approx(skel.time, 2.0),
+        "skeleton non-looping clamp + early out",
+    )?;
+
+    // slerp: identity -> 180deg about z, midpoint is 90deg
+    let half = slerp_quat(
+        [0.0, 0.0, 0.0, 1.0],
+        [0.0, 0.0, 1.0, 0.0],
+        0.5,
+    );
+    n += check(
+        approx(half[2], (0.5f64).sqrt())
+            && approx(half[3], (0.5f64).sqrt())
+            && slerp_quat(half, half, 0.3) == half,
+        "slerp midpoint + identical",
+    )?;
+
+    // blend: written/written lerp, written/none copy, none/none keep
+    let mut a = Skeleton::new(vec![String::from("x"), String::from("y")]);
+    let mut b = Skeleton::new(vec![String::from("x"), String::from("y")]);
+    let mut dst =
+        Skeleton::new(vec![String::from("x"), String::from("y")]);
+    a.interpolated[0].written = true;
+    a.interpolated[0].position = [0.0, 0.0, 0.0];
+    b.interpolated[0].written = true;
+    b.interpolated[0].position = [10.0, 0.0, 0.0];
+    b.interpolated[1].written = true;
+    b.interpolated[1].position = [7.0, 0.0, 0.0];
+    blend_skeletons(&mut dst, &a, &b, 0.25)?;
+    n += check(
+        approx(dst.interpolated[0].position[0], 2.5)
+            && approx(dst.interpolated[1].position[0], 7.0),
+        "blend lerp + one-sided copy",
+    )?;
+    let bad = Skeleton::new(vec![String::from("x")]);
+    n += check(
+        blend_skeletons(&mut dst, &a, &bad, 0.5).is_err(),
+        "blend slot mismatch loud",
+    )?;
+
+    // ---- scene/features ----
+    n += check(
+        FEATURES.len() == 20
+            && feature_by_name(FEATURE_SHADOWS)
+                .map(|f| f.install)
+                == Some(InstallKind::ShadowsCore)
+            && feature_by_name("nope").is_none(),
+        "features registry census",
+    )?;
+    let mut installed: Vec<&'static str> = Vec::new();
+    let steps = install_features(
+        FEATURES,
+        &mut installed,
+        &["shadows-webgl", "directionalPcss-webgl"],
+    )?;
+    // post-order: shadows core install before directional chunk,
+    // shared code installed once across both wants
+    let pos = |pred: &dyn Fn(&InstallStep) -> bool| {
+        steps.iter().position(|s| pred(s))
+    };
+    let core_install = pos(&|s| {
+        *s == InstallStep::Install {
+            feature: FEATURE_SHADOWS,
+            kind: InstallKind::ShadowsCore,
+        }
+    });
+    let dir_chunks = pos(&|s| match s {
+        InstallStep::AddChunks { feature, .. } => {
+            *feature == "directionalShadows-webgl"
+        }
+        _ => false,
+    });
+    n += check(
+        core_install.is_some()
+            && dir_chunks.is_some()
+            && core_install.unwrap() < dir_chunks.unwrap()
+            && has_feature(&installed, FEATURE_SHADOWS)
+            && has_feature(&installed, "directionalPcss")
+            && !has_feature(&installed, "particles"),
+        "features install post-order + hasFeature",
+    )?;
+    let again = install_features(
+        FEATURES,
+        &mut installed,
+        &["shadows-webgl"],
+    )?;
+    n += check(again.is_empty(), "features reinstall dedupe")?;
+    // cycle cannot recurse forever (mark-before-requires)
+    let cyclic: &[FeatureDef] = &[
+        FeatureDef {
+            name: "a",
+            chunks: None,
+            install: InstallKind::None,
+            required: &["b"],
+        },
+        FeatureDef {
+            name: "b",
+            chunks: None,
+            install: InstallKind::None,
+            required: &["a"],
+        },
+    ];
+    let mut inst2: Vec<&'static str> = Vec::new();
+    install_features(cyclic, &mut inst2, &["a"])?;
+    n += check(inst2.len() == 2, "features cycle guard")?;
+    let mut inst3: Vec<&'static str> = Vec::new();
+    n += check(
+        install_features(FEATURES, &mut inst3, &["nope"]).is_err(),
+        "features unknown loud",
+    )?;
+
+    // ---- scene/immediate ----
+    let mut batch = ImmediateBatch::new();
+    let first = batch.allocate(2);
+    n += check(
+        first == 0 && batch.vertex_count == 2
+            && batch.capacity == MIN_VERTEX_CAPACITY,
+        "immediate allocate grows to min capacity",
+    )?;
+    batch.add_lines_arrays(
+        &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        LineColor::Uniform([1.0, 0.0, 0.0, 1.0]),
+    )?;
+    n += check(
+        batch.vertex_count == 4
+            && batch.positions[6..9] == [0.0, 0.0, 0.0]
+            && batch.colors[8..12] == [1.0, 0.0, 0.0, 1.0]
+            && batch.on_pre_render_plan(false, false)
+            && !batch.on_pre_render_plan(true, false),
+        "immediate addLinesArrays + preRender decision",
+    )?;
+    n += check(
+        batch
+            .add_lines_arrays(
+                &[0.0, 0.0, 0.0],
+                LineColor::PerVertex(&[1.0, 0.0]),
+            )
+            .is_err()
+            && batch
+                .add_lines_arrays(
+                    &[0.0, 0.0],
+                    LineColor::Uniform([0.0; 4]),
+                )
+                .is_err(),
+        "immediate mismatch loud",
+    )?;
+    // shrink: big alloc, then SHRINK_FRAME_DELAY low frames
+    let mut big = ImmediateBatch::new();
+    big.allocate(600);
+    n += check(big.capacity == 1024, "immediate doubling growth")?;
+    big.clear(); // 600*2 > 1024: high use, wait restarts
+    for _ in 0..SHRINK_FRAME_DELAY {
+        big.allocate(10);
+        big.clear();
+    }
+    n += check(
+        big.capacity == MIN_VERTEX_CAPACITY && big.vertex_count == 0,
+        "immediate shrink after delay to peak fit",
+    )?;
+    // LineWriter cursor
+    let mut wbatch = ImmediateBatch::new();
+    let f = wbatch.allocate(2);
+    let mut writer = LineWriter::new();
+    n += check(writer.filled(), "line writer filled at birth")?;
+    writer.reset(f, 2, [0.0, 1.0, 0.0, 1.0]);
+    writer.segment(&mut wbatch, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?;
+    n += check(
+        writer.filled()
+            && wbatch.positions[3..6] == [1.0, 1.0, 1.0]
+            && wbatch.colors[4..8] == [0.0, 1.0, 0.0, 1.0]
+            && writer
+                .segment(&mut wbatch, [0.0; 3], [0.0; 3])
+                .is_err(),
+        "line writer segment + overflow loud",
+    )?;
+    // Immediate routing + allocate guard + wire shapes
+    let mut imm = Immediate::new();
+    imm.allocate_lines(2, [1.0, 1.0, 1.0, 1.0], true, 7)?;
+    n += check(
+        imm.allocate_lines(2, [1.0; 4], true, 7).is_err(),
+        "immediate allocate unfilled guard",
+    )?;
+    imm.writer_segment([0.0, 0.0, 0.0], [2.0, 0.0, 0.0])?;
+    imm.draw_wire_aligned_box(
+        [0.0, 0.0, 0.0],
+        [1.0, 2.0, 3.0],
+        [1.0, 0.0, 0.0, 1.0],
+        true,
+        7,
+        None,
+    )?;
+    imm.draw_wire_sphere(
+        [0.0, 0.0, 0.0],
+        1.0,
+        [0.0, 0.0, 1.0, 1.0],
+        4,
+        false,
+        7,
+    )?;
+    let depth_batch = imm.batch(7, true).unwrap();
+    let nodepth_batch = imm.batch(7, false).unwrap();
+    n += check(
+        depth_batch.vertex_count == 2 + 24
+            && nodepth_batch.vertex_count == 24
+            && depth_batch.positions[6..9] == [0.0, 0.0, 0.0]
+            && imm
+                .draw_wire_sphere(
+                    [0.0; 3],
+                    1.0,
+                    [0.0; 4],
+                    0,
+                    true,
+                    7,
+                )
+                .is_err(),
+        "immediate routing + wire box/sphere counts",
+    )?;
+    imm.on_post_render();
+    n += check(
+        imm.batch(7, true).unwrap().vertex_count == 0,
+        "immediate postRender clears",
+    )?;
+
+    // ---- scene/batching ----
+    let mut mgr = BatchManager::new();
+    let g0 = mgr.add_group(String::from("static"), false, 100.0, None, None)?;
+    let g1 = mgr.add_group(
+        String::from("dyn"),
+        true,
+        10.0,
+        Some(42),
+        Some(vec![0, 1]),
+    )?;
+    n += check(
+        g0 == 0 && g1 == 42
+            && mgr.get_group_by_id(0).unwrap().layers == vec![0]
+            && mgr.get_group_by_name("dyn").unwrap().id == 42
+            && mgr
+                .add_group(String::from("x"), false, 1.0, Some(42), None)
+                .is_err(),
+        "batching group registry + dup loud",
+    )?;
+    n += check(
+        mgr.insert(BatchObjectType::Render, 0, 11)?
+            && !mgr.insert(BatchObjectType::Render, 0, 11)?
+            && mgr.dirty_groups == vec![0]
+            && mgr.remove(BatchObjectType::Render, 0, 11)?
+            && !mgr.remove(BatchObjectType::Render, 0, 11)?
+            && mgr.insert(BatchObjectType::Model, 99, 1).is_err(),
+        "batching insert/remove dedupe + dirty",
+    )?;
+    n += check(
+        cleared_batch_group_id(42, 42) == -1
+            && cleared_batch_group_id(7, 42) == 7
+            && mgr.clone_removed().is_err()
+            && mgr.remove_group(42)? == 0
+            && mgr.remove_group(42).is_err(),
+        "batching removeGroup + cleared id + clone removed",
+    )?;
+    let (dirty, dyn_count) = mgr.update_all_plan();
+    n += check(
+        dirty == vec![0] && dyn_count == 0 && mgr.dirty_groups.is_empty(),
+        "batching updateAll plan",
+    )?;
+
+    let desc = |id: u64, mat: u64, x: f64| BatchInstanceDesc {
+        id,
+        material_id: mat,
+        layer: 0,
+        shader_defs_id: 0,
+        parameters: Vec::new(),
+        stencil: None,
+        scale_sign: 1.0,
+        cast_shadows: true,
+        shadow_cascade_mask: 0xff,
+        vertex_format_hash: 1,
+        indexed: true,
+        vertex_count: 24,
+        aabb_min: [x, 0.0, 0.0],
+        aabb_max: [x + 1.0, 1.0, 1.0],
+        draw_order: 0,
+        visible: true,
+        primitive_type: PrimitiveType::Triangles,
+        primitive_count: 36,
+        has_skin: false,
+        has_morph: false,
+        clipped: false,
+    };
+    let descs = vec![desc(1, 5, 0.0), desc(2, 5, 1.0), desc(3, 6, 2.0)];
+    let lists = prepare(&descs, false, f64::INFINITY, false);
+    n += check(
+        lists == vec![vec![0, 1], vec![2]],
+        "batching prepare material split",
+    )?;
+    // AABB split: maxAabbSize 3 -> half 1.5; 0..2 half=1 ok,
+    // adding third same-material 2..3 -> half 1.5 ok boundary,
+    // fourth 3..4 -> half 2 split
+    let descs2 = vec![
+        desc(1, 5, 0.0),
+        desc(2, 5, 1.0),
+        desc(3, 5, 2.0),
+        desc(4, 5, 3.0),
+    ];
+    n += check(
+        prepare(&descs2, false, 3.0, false)
+            == vec![vec![0, 1, 2], vec![3]],
+        "batching prepare AABB split",
+    )?;
+    // shadow flag + scale sign splits
+    let mut d_shadow = desc(9, 5, 0.0);
+    d_shadow.cast_shadows = false;
+    let mut d_neg = desc(10, 5, 0.0);
+    d_neg.scale_sign = -1.0;
+    n += check(
+        prepare(&[desc(1, 5, 0.0), d_shadow, d_neg], false, f64::INFINITY, false)
+            .len()
+            == 3,
+        "batching prepare shadow/scale splits",
+    )?;
+    // filter: skin excludes whole entity, mixed warns
+    let mut d_skin = desc(11, 5, 0.0);
+    d_skin.has_skin = true;
+    n += check(
+        filter_batchable(&[desc(1, 5, 0.0)]) == (true, false)
+            && filter_batchable(&[desc(1, 5, 0.0), d_skin.clone()])
+                == (false, true)
+            && filter_batchable(&[d_skin]) == (false, false),
+        "batching filter batchable",
+    )?;
+    // counts: invisible skipped, fan quad +6
+    let mut d_fan = desc(12, 5, 0.0);
+    d_fan.indexed = false;
+    d_fan.primitive_type = PrimitiveType::TriFan;
+    d_fan.primitive_count = 4;
+    d_fan.vertex_count = 4;
+    let mut d_hidden = desc(13, 5, 0.0);
+    d_hidden.visible = false;
+    n += check(
+        collect_counts(&[desc(1, 5, 0.0), d_fan, d_hidden])
+            == (28, 42, true)
+            && !index_is_u32(0xffff)
+            && index_is_u32(0x10000),
+        "batching collect counts + index width",
+    )?;
+    let src_a: &[u32] = &[0, 1, 2];
+    let (merged, skipped) = merge_indices(&[
+        (true, PrimitiveType::Triangles, 3, src_a, 0, 3),
+        (true, PrimitiveType::TriFan, 4, &[], 0, 4),
+        (true, PrimitiveType::TriStrip, 5, &[], 0, 5),
+    ]);
+    n += check(
+        merged == vec![0, 1, 2, 3, 4, 6, 5, 6, 4] && skipped == 1,
+        "batching merge indices fan table + skip quirk",
+    )?;
+    n += check(
+        bone_index_stream(&[2, 1]) == vec![0.0, 0.0, 1.0]
+            && union_aabb(&[([0.0; 3], [1.0; 3]), ([-1.0, 0.0, 0.0], [2.0, 1.0, 1.0])])?
+                == ([-1.0, 0.0, 0.0], [2.0, 1.0, 1.0])
+            && union_aabb(&[]).is_err(),
+        "batching bone stream + aabb union",
+    )?;
+    // static transforms: scale (2,1,1) + translate x=10
+    let m: [f64; 16] = [
+        2.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+        10.0, 0.0, 0.0, 1.0,
+    ];
+    n += check(
+        transform_position(m, [1.0, 2.0, 3.0]) == [12.0, 2.0, 3.0]
+            && transform_normal(m, [1.0, 0.0, 0.0])? == [0.5, 0.0, 0.0]
+            && transform_normal([0.0; 16], [1.0, 0.0, 0.0]).is_err(),
+        "batching static position/normal transforms",
+    )?;
+    let palette = skin_palette(&[m]);
+    n += check(
+        palette.len() == 12
+            && palette[0] == 2.0
+            && palette[3] == 10.0
+            && palette[5] == 1.0,
+        "batching skin palette transpose",
+    )?;
+
+    // ---- scene/particle-system ----
+    let mut opts = EmitterOptions::defaults();
+    n += check(
+        opts.num_particles == 1 && opts.rate == 1.0
+            && opts.rate2 == 1.0 && opts.lifetime == 50.0
+            && opts.loop_ && opts.use_fog && opts.blend_type == 2
+            && opts.particle_normal == [0.0, 1.0, 0.0]
+            && !opts.use_cpu(true, false)
+            && opts.use_cpu(false, false)
+            && opts.particle_tex_height(true) == 4
+            && opts.particle_tex_height(false) == 2,
+        "particles defaults + cpu decision",
+    )?;
+    opts.num_particles = 100;
+    n += check(
+        opts.clamp_num_particles(64) && opts.num_particles == 64
+            && !opts.clamp_num_particles(64)
+            && opts.num_particles_pot() == 64,
+        "particles clamp + pot",
+    )?;
+    opts.num_particles = 10;
+    opts.rate = 0.5;
+    opts.rate2 = 1.0;
+    opts.lifetime = 2.0;
+    n += check(
+        approx(opts.spawn_duration(), 12.0)
+            && opts.prewarm_plan(1.0)? == (16, 0.0625)
+            && opts.prewarm_plan(0.0).is_err(),
+        "particles spawn duration + prewarm",
+    )?;
+    n += check(
+        approx(pack_3n_floats(1.0, 0.0, 0.0), 255.0 * 65536.0 / 16777216.0)
+            && pack_3n_floats(0.0, 0.0, 0.0) == 0.0,
+        "particles pack3NFloats",
+    )?;
+    let mut u_max = [0.0f64; 1];
+    let div = div_graph_from_2_curves(&[0.0, 1.0], &[2.0, 1.0], &mut u_max);
+    n += check(
+        u_max == [2.0] && div == vec![1.0, 0.5],
+        "particles div graph normalize",
+    )?;
+    n += check(
+        default_param_alpha(7, 7) > 0.0
+            && default_param_alpha(0, 0) == 0.0,
+        "particles default param gradient",
+    )?;
+    // local bounds: zero velocity, scale 1, box extents 2
+    let zero3 = vec![0.0; 32 * 3];
+    let graphs = BoundsGraphs {
+        velocity: zero3.clone(),
+        velocity2: zero3.clone(),
+        local_velocity: zero3.clone(),
+        local_velocity2: zero3,
+        radial_speed: vec![0.0; 32],
+        radial_speed2: vec![0.0; 32],
+        scale: vec![1.0; 32],
+        scale2: vec![1.0; 32],
+    };
+    let mut bopts = EmitterOptions::defaults();
+    bopts.emitter_extents = [2.0, 2.0, 2.0];
+    let (bmin, bmax) = calculate_local_bounds(&bopts, &graphs)?;
+    n += check(
+        bmin == [-2.0, -2.0, -2.0] && bmax == [2.0, 2.0, 2.0],
+        "particles local bounds zero-velocity",
+    )?;
+    // spawn: box identity matrix, center randoms -> origin
+    let identity: [f64; 16] = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ];
+    let mut sopts = EmitterOptions::defaults();
+    sopts.rate = 0.1;
+    sopts.rate2 = 0.3;
+    let (pos, angle, start) = calc_spawn_position(
+        &sopts,
+        [0.5, 0.5, 0.5, 0.5],
+        identity,
+        [10.0, 0.0, 0.0],
+        4,
+    );
+    n += check(
+        pos == [10.0, 0.0, 0.0] && angle == 0.0
+            && approx(start, -0.8),
+        "particles spawn box center + rate lerp",
+    )?;
+    // sphere: radius 2, inner 1, rW=0 -> inner shell
+    sopts.emitter_shape = EMITTERSHAPE_SPHERE;
+    sopts.emitter_radius = 2.0;
+    sopts.emitter_radius_inner = 1.0;
+    let (spos, _, _) = calc_spawn_position(
+        &sopts,
+        [1.0, 0.5, 0.5, 0.0],
+        identity,
+        [0.0; 3],
+        0,
+    );
+    n += check(
+        approx(spos[0], 1.0) && approx(spos[1], 0.0),
+        "particles spawn sphere inner shell",
+    )?;
+    let step = life_step(-0.5, 1.0, 2.0);
+    n += check(
+        step.life == 0.5 && step.respawn && step.enabled
+            && approx(step.nlife, 0.25)
+            && !life_step(1.9, 0.2, 2.0).enabled
+            && life_step(1.9, 0.2, 2.0).respawn,
+        "particles life step",
+    )?;
+    let graph: Vec<f64> = (0..32).map(|i| i as f64).collect();
+    n += check(
+        approx(sample_graph(&graph, 0.0), 0.0)
+            && approx(sample_graph(&graph, 1.0), 31.0)
+            && approx(sample_graph(&graph, 0.5), 15.5),
+        "particles graph sample",
+    )?;
+    let (fr, fs, fa) = blend_factors(0.12345);
+    n += check(
+        approx(fr, 0.345) && approx(fs, 0.5) && approx(fa, 0.45),
+        "particles blend factors",
+    )?;
+    n += check(
+        sort_key(PARTICLESORT_DISTANCE, 0.0, [3.0, 0.0, 0.0], [0.0; 3])
+            == -9.0
+            && sort_key(PARTICLESORT_NEWER_FIRST, 5.0, [0.0; 3], [0.0; 3])
+                == 5.0
+            && sort_key(PARTICLESORT_OLDER_FIRST, 5.0, [0.0; 3], [0.0; 3])
+                == -5.0,
+        "particles sort keys",
+    )?;
+    let (tan, bin) =
+        face_params(PARTICLEORIENTATION_SCREEN, [0.0, 1.0, 0.0])?;
+    let (tan2, bin2) =
+        face_params(PARTICLEORIENTATION_WORLD, [0.0, 1.0, 0.0])?;
+    n += check(
+        tan == [1.0, 0.0, 0.0] && bin == [0.0, 0.0, 1.0]
+            && approx(tan2[0].abs(), 1.0) && approx(bin2[2].abs(), 1.0)
+            && face_params(PARTICLEORIENTATION_WORLD, [0.0; 3]).is_err(),
+        "particles face params",
+    )?;
+    let mut mopts = EmitterOptions::defaults();
+    mopts.lighting = true;
+    mopts.use_fog = false;
+    let mo = material_options(&mopts);
+    n += check(
+        mo.normal_mode == 1 && mo.fog_none && !mo.tonemap_none
+            && !mo.custom_face && !mo.scene_textures_write
+            && quad_indices(2)
+                == vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
+        "particles material options + quad indices",
+    )?;
+
+    crate::selftest_systems::run_systems(n)
+}

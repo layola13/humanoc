@@ -1,0 +1,964 @@
+// Per-part material and background keys of the `.humanoc`
+// project file, split from project.rt for the 1000-line file
+// limit. project.rt owns the key table (PROJECT_KEYS) and
+// dispatch; this module owns the two value shapes:
+//
+//   mat=<part>;<key>=<value>[;<key>=<value>...]
+//   background=r,g,b[:strength]
+//
+// mat= refines one declared part's bob mat() beyond the part
+// line's preset+colour (spec @materials): metallic / roughness /
+// clearcoat / sheen / subsurface / alpha / aniso / transmission
+// are [0,1] scalars (sheen = fabric/velvet grazing lobe, single
+// bob scalar with no sheen-roughness/colour channel; aniso =
+// bevy anisotropy_strength, transmission = bevy
+// specular_transmission), sss_radius is the subsurface scatter
+// radius in metres [0,1] (bob amount alone is pixel-inert and
+// presets ignore the amount override, probed -- pair the two
+// keys on a plain part for a visible effect), ior is [1,3]
+// (bevy ior), emissive=r,g,b is the
+// glow colour (channels [0,1]), emission is its HDR strength
+// [0,1000] -- bevy emissive (0,0,150) lowers to
+// emissive=0,0,1;emission=150. One mat= line per part, keys may
+// not repeat, unknown part/key fails loudly; the line may stand
+// before or after its part= line (applied after the parse loop).
+// Absent keys omit the bob argument, preset defaults stand.
+// Ranges are snapshot guards: bob 1.3.3 accepts metallic=2,
+// alpha=2, emission=-1, sheen=2/-1, subsurface=2/-1 and
+// sss_radius=-1/100 silently (probed).
+//
+// background= is the clear/background colour, emitted as bob
+// world(color=(r,g,b)[, strength=]) (spec @scene). It is NOT a
+// pure clear: world() also replaces bob's default ambient world
+// lighting (probed: black corners 179->0, lit centre 139->94),
+// so bevy ClearColor lowers approximately. strength in [0,100],
+// absent omits it (bob default 1). Absent background= omits the
+// world() line entirely.
+//
+// fur=<part>[;<key>=<value>...] chains bob fur() after the
+// part's mat() (spec @materials): length/thick metres,
+// density 1 hides the skin (to 20), lift/clump/curl/jitter
+// [0,1], lie=x,y,z the way strands lie, color=/tip= strand
+// root/end colours. Bare fur=<part> is bob fur() alone, which
+// suits the coat to the part size; absent keys omit the bob
+// argument. One fur= line per part; unknown part/key and
+// duplicate key/line fail loudly. Ranges are snapshot guards
+// (surface_spec): bob accepts colour channels past 1 and a
+// zero lie= silently (probed).
+//
+// texture=<part>;<key>=<value>[;...] puts bob photo maps in
+// the part's mat() (spec @materials): file= is texture=,
+// rough=/bump=/normal= the *_tex maps, tscale= the boxed-map
+// tile size in metres, uv=true|false. At least one picture
+// file is required; files are relative .png/.hdr paths beside
+// the project (staged via the build-pipe #hb-asset manifest),
+// escaping/absolute/bad-format paths fail loudly. Boxed
+// world-space mapping is the shape our UV-less GLB parts take;
+// normal=/uv=true need a UV part and bob fails loudly without
+// one (probed). One texture= line per part.
+
+use crate::bob_json::parse_f64_str;
+use crate::project::parse_project;
+use crate::snapshot::{FurSpec, MountError, MountPart, MountResult, WorldSpec};
+
+pub const PROJECT_MAT_FORMAT: &str =
+    "mat=part;metallic=0..1;roughness=0..1;clearcoat=0..1;sheen=0..1;subsurface=0..1;sss_radius=0..1;alpha=0..1;aniso=0..1;transmission=0..1;ior=1..3;emissive=r,g,b;emission=0..1000";
+pub const PROJECT_BACKGROUND_FORMAT: &str = "background=r,g,b[:strength]";
+pub const PROJECT_FUR_FORMAT: &str =
+    "fur=part[;length=0..2;density=0..20;thick=0..0.1;lift=0..1;clump=0..1;curl=0..1;jitter=0..1;lie=x,y,z;color=r,g,b;tip=r,g,b]";
+pub const PROJECT_TEXTURE_FORMAT: &str =
+    "texture=part;file=pic.png|pic.hdr[;rough=pic.png;bump=pic.png;normal=pic.png;tscale=0..100;uv=true|false]";
+
+/// One parsed mat= line, applied to its part after the parse
+/// loop so declaration order in the file does not matter.
+#[derive(Drop, Clone, Debug)]
+pub struct MatLine {
+    pub part: String,
+    pub metallic: Option<f64>,
+    pub roughness: Option<f64>,
+    pub clearcoat: Option<f64>,
+    pub sheen: Option<f64>,
+    pub subsurface: Option<f64>,
+    pub sss_radius: Option<f64>,
+    pub alpha: Option<f64>,
+    pub aniso: Option<f64>,
+    pub transmission: Option<f64>,
+    pub ior: Option<f64>,
+    pub emissive: Option<(f64, f64, f64)>,
+    pub emission: Option<f64>,
+}
+
+fn trim(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut a = 0;
+    let mut z = b.len();
+    while a < z && (b[a] == b' ' || b[a] == b'\t' || b[a] == b'\r') {
+        a += 1;
+    }
+    while z > a && (b[z - 1] == b' ' || b[z - 1] == b'\t' || b[z - 1] == b'\r') {
+        z -= 1;
+    }
+    String::from_utf8_lossy(&b[a..z]).into_owned()
+}
+
+fn split_char(s: &str, sep: u8) -> Vec<String> {
+    let b = s.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == sep {
+            out.push(String::from_utf8_lossy(&b[start..i]).into_owned());
+            start = i + 1;
+        }
+        i += 1;
+    }
+    out.push(String::from_utf8_lossy(&b[start..b.len()]).into_owned());
+    out
+}
+
+fn num(what: &str, s: &str) -> MountResult<f64> {
+    match parse_f64_str(trim(s).as_str()) {
+        Some(v) => Ok(v),
+        None => Err(MountError::named(what, s)),
+    }
+}
+
+fn triple(what: &str, s: &str) -> MountResult<(f64, f64, f64)> {
+    let items = split_char(trim(s).as_str(), b',');
+    if items.len() != 3 {
+        return Err(MountError::named(what, s));
+    }
+    Ok((
+        num(what, items[0].as_str())?,
+        num(what, items[1].as_str())?,
+        num(what, items[2].as_str())?,
+    ))
+}
+
+pub fn parse_mat(value: &str) -> MountResult<MatLine> {
+    let fields = split_char(value, b';');
+    if fields.len() < 2 {
+        return Err(MountError::named(PROJECT_MAT_FORMAT, value));
+    }
+    let part = trim(fields[0].as_str());
+    if part.is_empty() {
+        return Err(MountError::named(PROJECT_MAT_FORMAT, value));
+    }
+    let mut line = MatLine {
+        part,
+        metallic: None,
+        roughness: None,
+        clearcoat: None,
+        sheen: None,
+        subsurface: None,
+        sss_radius: None,
+        alpha: None,
+        aniso: None,
+        transmission: None,
+        ior: None,
+        emissive: None,
+        emission: None,
+    };
+    let mut i = 1;
+    while i < fields.len() {
+        let seg = trim(fields[i].as_str());
+        let kv = split_char(seg.as_str(), b'=');
+        if kv.len() != 2 {
+            return Err(MountError::named(PROJECT_MAT_FORMAT, seg.as_str()));
+        }
+        let key = trim(kv[0].as_str());
+        let val = trim(kv[1].as_str());
+        // Range itself is snapshot-validated; here only shape,
+        // non-numbers, unknown and duplicate keys fail.
+        match key.as_str() {
+            "metallic" => {
+                dup(line.metallic.is_some(), "mat", key.as_str())?;
+                line.metallic = Some(num("bad metallic (want 0..1)", val.as_str())?);
+            }
+            "roughness" => {
+                dup(line.roughness.is_some(), "mat", key.as_str())?;
+                line.roughness = Some(num("bad roughness (want 0..1)", val.as_str())?);
+            }
+            "clearcoat" => {
+                dup(line.clearcoat.is_some(), "mat", key.as_str())?;
+                line.clearcoat = Some(num("bad clearcoat (want 0..1)", val.as_str())?);
+            }
+            "sheen" => {
+                dup(line.sheen.is_some(), "mat", key.as_str())?;
+                line.sheen = Some(num("bad sheen (want 0..1)", val.as_str())?);
+            }
+            "subsurface" => {
+                dup(line.subsurface.is_some(), "mat", key.as_str())?;
+                line.subsurface = Some(num(
+                    "bad subsurface (want 0..1)", val.as_str())?);
+            }
+            "sss_radius" => {
+                dup(line.sss_radius.is_some(), "mat", key.as_str())?;
+                line.sss_radius = Some(num(
+                    "bad sss_radius (want metres 0..1)", val.as_str())?);
+            }
+            "alpha" => {
+                dup(line.alpha.is_some(), "mat", key.as_str())?;
+                line.alpha = Some(num("bad alpha (want 0..1)", val.as_str())?);
+            }
+            "aniso" => {
+                dup(line.aniso.is_some(), "mat", key.as_str())?;
+                line.aniso = Some(num("bad aniso (want 0..1)", val.as_str())?);
+            }
+            "transmission" => {
+                dup(line.transmission.is_some(), "mat", key.as_str())?;
+                line.transmission = Some(num(
+                    "bad transmission (want 0..1)", val.as_str())?);
+            }
+            "ior" => {
+                dup(line.ior.is_some(), "mat", key.as_str())?;
+                line.ior = Some(num("bad ior (want 1..3)", val.as_str())?);
+            }
+            "emissive" => {
+                dup(line.emissive.is_some(), "mat", key.as_str())?;
+                line.emissive = Some(triple(
+                    "bad emissive (want r,g,b in [0,1])", val.as_str())?);
+            }
+            "emission" => {
+                dup(line.emission.is_some(), "mat", key.as_str())?;
+                line.emission = Some(num("bad emission (want 0..1000)", val.as_str())?);
+            }
+            _ => return Err(MountError::named("unknown mat key", key.as_str())),
+        }
+        i += 1;
+    }
+    Ok(line)
+}
+
+fn dup(already: bool, kind: &str, key: &str) -> MountResult<()> {
+    if already {
+        let mut what = String::new();
+        what.push_str("duplicate ");
+        what.push_str(kind);
+        what.push_str(" key");
+        return Err(MountError::named(what.as_str(), key));
+    }
+    Ok(())
+}
+
+/// Index of the named part, or a loud unknown-part error named
+/// by the line kind (mat/fur/texture share the rule).
+fn part_index(parts: &[MountPart], kind: &str, name: &str)
+    -> MountResult<usize>
+{
+    let mut p = 0;
+    while p < parts.len() {
+        if parts[p].name == name {
+            return Ok(p);
+        }
+        p += 1;
+    }
+    let mut what = String::new();
+    what.push_str(kind);
+    what.push_str(" line names unknown part");
+    Err(MountError::named(what.as_str(), name))
+}
+
+/// Land mat= lines on their parts: unknown part and a second
+/// mat= line for the same part fail loudly, never merged/dropped.
+pub fn apply_mats(parts: &mut Vec<MountPart>, mats: Vec<MatLine>) -> MountResult<()> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < mats.len() {
+        let line = &mats[i];
+        let mut s = 0;
+        while s < seen.len() {
+            if seen[s] == line.part {
+                return Err(MountError::named("duplicate mat line for part",
+                    line.part.as_str()));
+            }
+            s += 1;
+        }
+        let mut p = 0;
+        let mut found = false;
+        while p < parts.len() {
+            if parts[p].name == line.part {
+                found = true;
+                let m = &mut parts[p].material;
+                if line.metallic.is_some() { m.metallic = line.metallic; }
+                if line.roughness.is_some() { m.roughness = line.roughness; }
+                if line.clearcoat.is_some() { m.clearcoat = line.clearcoat; }
+                if line.sheen.is_some() { m.sheen = line.sheen; }
+                if line.subsurface.is_some() { m.subsurface = line.subsurface; }
+                if line.sss_radius.is_some() { m.sss_radius = line.sss_radius; }
+                if line.alpha.is_some() { m.alpha = line.alpha; }
+                if line.aniso.is_some() { m.aniso = line.aniso; }
+                if line.transmission.is_some() {
+                    m.transmission = line.transmission;
+                }
+                if line.ior.is_some() { m.ior = line.ior; }
+                if line.emissive.is_some() { m.emissive = line.emissive; }
+                if line.emission.is_some() { m.emission = line.emission; }
+            }
+            p += 1;
+        }
+        if !found {
+            return Err(MountError::named("mat line names unknown part",
+                line.part.as_str()));
+        }
+        seen.push(line.part.clone());
+        i += 1;
+    }
+    Ok(())
+}
+
+/// One parsed fur= line, applied after the parse loop like
+/// mat=, so declaration order in the file does not matter.
+#[derive(Drop, Clone, Debug)]
+pub struct FurLine {
+    pub part: String,
+    pub fur: FurSpec,
+}
+
+pub fn parse_fur(value: &str) -> MountResult<FurLine> {
+    let fields = split_char(value, b';');
+    let part = trim(fields[0].as_str());
+    if part.is_empty() {
+        return Err(MountError::named(PROJECT_FUR_FORMAT, value));
+    }
+    let mut fur = FurSpec::bare();
+    let mut i = 1;
+    while i < fields.len() {
+        let seg = trim(fields[i].as_str());
+        let kv = split_char(seg.as_str(), b'=');
+        if kv.len() != 2 {
+            return Err(MountError::named(PROJECT_FUR_FORMAT, seg.as_str()));
+        }
+        let key = trim(kv[0].as_str());
+        let val = trim(kv[1].as_str());
+        // Range itself is snapshot-validated; here only shape,
+        // non-numbers, unknown and duplicate keys fail.
+        match key.as_str() {
+            "length" => {
+                dup(fur.length.is_some(), "fur", key.as_str())?;
+                fur.length = Some(num("bad fur length (want 0..2 metres)", val.as_str())?);
+            }
+            "density" => {
+                dup(fur.density.is_some(), "fur", key.as_str())?;
+                fur.density = Some(num("bad fur density (want 0..20)", val.as_str())?);
+            }
+            "thick" => {
+                dup(fur.thick.is_some(), "fur", key.as_str())?;
+                fur.thick = Some(num("bad fur thick (want 0..0.1 metres)", val.as_str())?);
+            }
+            "lift" => {
+                dup(fur.lift.is_some(), "fur", key.as_str())?;
+                fur.lift = Some(num("bad fur lift (want 0..1)", val.as_str())?);
+            }
+            "clump" => {
+                dup(fur.clump.is_some(), "fur", key.as_str())?;
+                fur.clump = Some(num("bad fur clump (want 0..1)", val.as_str())?);
+            }
+            "curl" => {
+                dup(fur.curl.is_some(), "fur", key.as_str())?;
+                fur.curl = Some(num("bad fur curl (want 0..1)", val.as_str())?);
+            }
+            "jitter" => {
+                dup(fur.jitter.is_some(), "fur", key.as_str())?;
+                fur.jitter = Some(num("bad fur jitter (want 0..1)", val.as_str())?);
+            }
+            "lie" => {
+                dup(fur.lie.is_some(), "fur", key.as_str())?;
+                fur.lie = Some(triple("bad fur lie (want x,y,z nonzero)", val.as_str())?);
+            }
+            "color" => {
+                dup(fur.color.is_some(), "fur", key.as_str())?;
+                fur.color = Some(triple("bad fur color (want r,g,b in [0,1])", val.as_str())?);
+            }
+            "tip" => {
+                dup(fur.tip.is_some(), "fur", key.as_str())?;
+                fur.tip = Some(triple("bad fur tip (want r,g,b in [0,1])", val.as_str())?);
+            }
+            _ => return Err(MountError::named("unknown fur key", key.as_str())),
+        }
+        i += 1;
+    }
+    Ok(FurLine { part, fur })
+}
+
+/// Land fur= lines on their parts: unknown part and a second
+/// fur= line for the same part fail loudly, never merged.
+pub fn apply_furs(parts: &mut Vec<MountPart>, furs: Vec<FurLine>)
+    -> MountResult<()>
+{
+    let mut i = 0;
+    while i < furs.len() {
+        let idx = part_index(parts.as_slice(), "fur", furs[i].part.as_str())?;
+        if parts[idx].fur.is_some() {
+            return Err(MountError::named("duplicate fur line for part",
+                furs[i].part.as_str()));
+        }
+        parts[idx].fur = Some(furs[i].fur.clone());
+        i += 1;
+    }
+    Ok(())
+}
+
+/// One parsed texture= line, applied after the parse loop.
+#[derive(Drop, Clone, Debug)]
+pub struct TextureLine {
+    pub part: String,
+    pub file: Option<String>,
+    pub rough: Option<String>,
+    pub bump: Option<String>,
+    pub normal: Option<String>,
+    pub tscale: Option<f64>,
+    pub uv: Option<bool>,
+}
+
+pub fn parse_texture(value: &str) -> MountResult<TextureLine> {
+    let fields = split_char(value, b';');
+    if fields.len() < 2 {
+        return Err(MountError::named(PROJECT_TEXTURE_FORMAT, value));
+    }
+    let part = trim(fields[0].as_str());
+    if part.is_empty() {
+        return Err(MountError::named(PROJECT_TEXTURE_FORMAT, value));
+    }
+    let mut line = TextureLine {
+        part,
+        file: None,
+        rough: None,
+        bump: None,
+        normal: None,
+        tscale: None,
+        uv: None,
+    };
+    let mut i = 1;
+    while i < fields.len() {
+        let seg = trim(fields[i].as_str());
+        let kv = split_char(seg.as_str(), b'=');
+        if kv.len() != 2 {
+            return Err(MountError::named(PROJECT_TEXTURE_FORMAT, seg.as_str()));
+        }
+        let key = trim(kv[0].as_str());
+        let val = trim(kv[1].as_str());
+        // File shape/ext and tscale range are snapshot-validated
+        // (surface_spec); here unknown/duplicate keys, empty
+        // files and bad uv values fail.
+        match key.as_str() {
+            "file" => {
+                dup(line.file.is_some(), "texture", key.as_str())?;
+                line.file = Some(picture(val.as_str())?);
+            }
+            "rough" => {
+                dup(line.rough.is_some(), "texture", key.as_str())?;
+                line.rough = Some(picture(val.as_str())?);
+            }
+            "bump" => {
+                dup(line.bump.is_some(), "texture", key.as_str())?;
+                line.bump = Some(picture(val.as_str())?);
+            }
+            "normal" => {
+                dup(line.normal.is_some(), "texture", key.as_str())?;
+                line.normal = Some(picture(val.as_str())?);
+            }
+            "tscale" => {
+                dup(line.tscale.is_some(), "texture", key.as_str())?;
+                line.tscale = Some(num(
+                    "bad texture tscale (want tile metres 0..100)", val.as_str())?);
+            }
+            "uv" => {
+                dup(line.uv.is_some(), "texture", key.as_str())?;
+                line.uv = Some(match val.as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err(MountError::named(
+                        "bad texture uv (want true|false)", val.as_str())),
+                });
+            }
+            _ => return Err(MountError::named("unknown texture key", key.as_str())),
+        }
+        i += 1;
+    }
+    if line.file.is_none() && line.rough.is_none()
+        && line.bump.is_none() && line.normal.is_none()
+    {
+        return Err(MountError::named(
+            "texture line names no picture file", value));
+    }
+    Ok(line)
+}
+
+fn picture(val: &str) -> MountResult<String> {
+    if val.is_empty() {
+        return Err(MountError::new("texture picture file is empty"));
+    }
+    let mut s = String::new();
+    s.push_str(val);
+    Ok(s)
+}
+
+/// Land texture= lines on their parts' materials: unknown part
+/// and a second texture= line for the same part fail loudly.
+pub fn apply_textures(parts: &mut Vec<MountPart>, lines: Vec<TextureLine>)
+    -> MountResult<()>
+{
+    let mut seen: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = &lines[i];
+        let mut s = 0;
+        while s < seen.len() {
+            if seen[s] == line.part {
+                return Err(MountError::named(
+                    "duplicate texture line for part", line.part.as_str()));
+            }
+            s += 1;
+        }
+        let idx = part_index(parts.as_slice(), "texture", line.part.as_str())?;
+        let m = &mut parts[idx].material;
+        if line.file.is_some() { m.texture = line.file.clone(); }
+        if line.rough.is_some() { m.rough_tex = line.rough.clone(); }
+        if line.bump.is_some() { m.bump_tex = line.bump.clone(); }
+        if line.normal.is_some() { m.normal_tex = line.normal.clone(); }
+        if line.tscale.is_some() { m.texture_tscale = line.tscale; }
+        if line.uv.is_some() { m.texture_uv = line.uv; }
+        seen.push(line.part.clone());
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Canonical mat= text for one MatLine, in pipe_writer's
+/// material_chain key order with pipe_writer's fmt_num, so an
+/// Extract-side builder (MeshMaterial3d/StandardMaterial
+/// lowering via hb_material MaterialScalars::project_lines,
+/// which spells the same line) and a hand-written project file
+/// converge on one spelling. Ranges are checked against
+/// surface_spec::MAT_SCALAR_RANGES here: a MatLine built in code
+/// never passed parse_mat, so this is its loud gate before
+/// apply_mats + snapshot + pipe_writer. A line with no keys is
+/// refused (parse_mat requires at least one; a plain part needs
+/// no mat= line at all).
+pub fn mat_line_text(line: &MatLine) -> MountResult<String> {
+    if line.part.is_empty() {
+        return Err(MountError::named(PROJECT_MAT_FORMAT, line.part.as_str()));
+    }
+    let opts: [(&str, Option<f64>); 11] = [
+        ("metallic", line.metallic),
+        ("roughness", line.roughness),
+        ("clearcoat", line.clearcoat),
+        ("subsurface", line.subsurface),
+        ("sss_radius", line.sss_radius),
+        ("sheen", line.sheen),
+        ("aniso", line.aniso),
+        ("transmission", line.transmission),
+        ("ior", line.ior),
+        ("emission", line.emission),
+        ("alpha", line.alpha),
+    ];
+    crate::surface_spec::validate_mat_scalars(&opts, line.emissive)?;
+    let mut out = String::new();
+    out.push_str("mat=");
+    out.push_str(line.part.as_str());
+    let mut any = false;
+    let mut i = 0;
+    while i < opts.len() {
+        if let Some(v) = opts[i].1 {
+            any = true;
+            out.push_str(";");
+            out.push_str(opts[i].0);
+            out.push_str("=");
+            out.push_str(crate::pipe_writer::fmt_num(v)?.as_str());
+        }
+        i += 1;
+    }
+    if let Some(e) = line.emissive {
+        any = true;
+        out.push_str(";emissive=");
+        out.push_str(crate::pipe_writer::fmt_num(e.0)?.as_str());
+        out.push_str(",");
+        out.push_str(crate::pipe_writer::fmt_num(e.1)?.as_str());
+        out.push_str(",");
+        out.push_str(crate::pipe_writer::fmt_num(e.2)?.as_str());
+    }
+    if !any {
+        return Err(MountError::named(
+            "mat line names no scalar",
+            line.part.as_str(),
+        ));
+    }
+    out.push_str("\n");
+    Ok(out)
+}
+
+/// Canonical texture= text for one TextureLine, same contract
+/// as mat_line_text: surface_spec texture guards run here, key
+/// order is file/rough/bump/normal/tscale/uv.
+pub fn texture_line_text(line: &TextureLine) -> MountResult<String> {
+    if line.part.is_empty() {
+        return Err(MountError::named(
+            PROJECT_TEXTURE_FORMAT,
+            line.part.as_str(),
+        ));
+    }
+    crate::surface_spec::validate_texture(
+        &line.file, &line.rough, &line.bump, &line.normal,
+        line.tscale, line.uv)?;
+    if line.file.is_none() && line.rough.is_none()
+        && line.bump.is_none() && line.normal.is_none()
+    {
+        return Err(MountError::named(
+            "texture line names no picture file",
+            line.part.as_str(),
+        ));
+    }
+    let mut out = String::new();
+    out.push_str("texture=");
+    out.push_str(line.part.as_str());
+    let maps: [(&str, &Option<String>); 4] = [
+        ("file", &line.file),
+        ("rough", &line.rough),
+        ("bump", &line.bump),
+        ("normal", &line.normal),
+    ];
+    let mut i = 0;
+    while i < maps.len() {
+        if let Some(f) = maps[i].1 {
+            out.push_str(";");
+            out.push_str(maps[i].0);
+            out.push_str("=");
+            out.push_str(f.as_str());
+        }
+        i += 1;
+    }
+    if let Some(t) = line.tscale {
+        out.push_str(";tscale=");
+        out.push_str(crate::pipe_writer::fmt_num(t)?.as_str());
+    }
+    if let Some(uv) = line.uv {
+        out.push_str(if uv { ";uv=true" } else { ";uv=false" });
+    }
+    out.push_str("\n");
+    Ok(out)
+}
+
+pub fn parse_background(value: &str) -> MountResult<WorldSpec> {
+    let fields = split_char(value, b':');
+    if fields.len() < 1 || fields.len() > 2 {
+        return Err(MountError::named(PROJECT_BACKGROUND_FORMAT, value));
+    }
+    Ok(WorldSpec {
+        color: triple("bad background (want r,g,b[:strength])",
+            fields[0].as_str())?,
+        strength: if fields.len() == 2 {
+            Some(num("bad background strength (want 0..100)",
+                fields[1].as_str())?)
+        } else {
+            None
+        },
+    })
+}
+
+pub fn selftest() -> MountResult<()> {
+    // mat= before its part= line still lands; background= lands
+    // in the snapshot world; absent keys stay omitted (None).
+    let snap = parse_project(
+        "schema=humanoc-project/1\nrig=none\nbackground=0,0,0:0.5\nmat=ball;metallic=0.9;roughness=0.25;clearcoat=0.5;sheen=0.8;subsurface=0.6;sss_radius=0.02;alpha=0.75;aniso=1;transmission=0.9;ior=1.5;emissive=0,0,1;emission=150\npart=ball:ball.glb:neon:1,1,1\npart=plain:plain.glb::0.5,0.5,0.5\n")?;
+    let m = &snap.parts[0].material;
+    let mat_ok = match m.aniso { Some(v) => v > 0.99 && v < 1.01, None => false }
+        && match m.transmission { Some(v) => v > 0.89 && v < 0.91, None => false }
+        && match m.ior { Some(v) => v > 1.49 && v < 1.51, None => false }
+        && snap.parts[1].material.aniso.is_none()
+        && snap.parts[1].material.transmission.is_none()
+        && snap.parts[1].material.ior.is_none()
+        && match m.metallic { Some(v) => v > 0.89 && v < 0.91, None => false }
+        && match m.roughness { Some(v) => v > 0.24 && v < 0.26, None => false }
+        && match m.clearcoat { Some(v) => v > 0.49 && v < 0.51, None => false }
+        && match m.sheen { Some(v) => v > 0.79 && v < 0.81, None => false }
+        && match m.subsurface { Some(v) => v > 0.59 && v < 0.61, None => false }
+        && match m.sss_radius { Some(v) => v > 0.019 && v < 0.021, None => false }
+        && snap.parts[1].material.sheen.is_none()
+        && snap.parts[1].material.subsurface.is_none()
+        && snap.parts[1].material.sss_radius.is_none()
+        && match m.alpha { Some(v) => v > 0.74 && v < 0.76, None => false }
+        && m.emissive == Some((0.0, 0.0, 1.0))
+        && match m.emission { Some(v) => v > 149.0 && v < 151.0, None => false }
+        && snap.parts[1].material.metallic.is_none()
+        && snap.parts[1].material.emissive.is_none();
+    let world_ok = match &snap.world {
+        Some(w) => w.color == (0.0, 0.0, 0.0)
+            && match w.strength { Some(s) => s > 0.49 && s < 0.51, None => false },
+        None => false,
+    };
+    let plain = parse_project(
+        "schema=humanoc-project/1\nrig=none\npart=ball:ball.glb::0.5,0.5,0.5\n")?;
+    if !mat_ok || !world_ok || plain.world.is_some() {
+        return Err(MountError::new("selftest: mat/background parse wrong"));
+    }
+    // Every bad mat/background bob silently accepts (or a typo
+    // would silently drop) fails loudly here: out-of-range
+    // scalars, unknown/duplicate mat key, duplicate mat line,
+    // unknown part, empty mat settings, bad background shape,
+    // duplicate background key.
+    if parse_project("schema=humanoc-project/1\nmat=ball;metallic=2\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nmat=ball;roughness=-0.1\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nmat=ball;alpha=2\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nmat=ball;sheen=2\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nmat=ball;sheen=-1\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nmat=ball;sheen=0.5;sheen=0.6\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nmat=ball;subsurface=2\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nmat=ball;subsurface=-1\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nmat=ball;subsurface=0.5;subsurface=0.6\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nmat=ball;sss_radius=-0.01\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nmat=ball;sss_radius=1.5\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nmat=ball;sss_radius=0.02;sss_radius=0.03\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nmat=ball;aniso=2\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nmat=ball;aniso=-1\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nmat=ball;transmission=-1\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nmat=ball;transmission=2\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nmat=ball;ior=0.5\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nmat=ball;ior=3.5\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nmat=ball;ior=1.5;ior=1.4\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nmat=ball;emissive=0,0,150\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nmat=ball;emission=-1\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nmat=ball;emission=1001\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nmat=ball;shininess=0.5\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nmat=ball;metallic=0.5;metallic=0.6\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nmat=ball;metallic=0.5\nmat=ball;roughness=0.5\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nmat=ghost;metallic=0.5\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nmat=ball\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nmat=ball;metallic\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nbackground=2,0,0\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nbackground=0,0\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nbackground=0,0,0:-1\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nbackground=0,0,0:101\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nbackground=black\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nbackground=0,0,0\nbackground=1,1,1\npart=ball:ball.glb::0,0,0\n").is_ok()
+    {
+        return Err(MountError::new("selftest: bad mat/background accepted"));
+    }
+    // fur=/texture= before their part= lines still land; bare
+    // fur= is bob fur() defaults; absent lines stay None.
+    let coated = parse_project(
+        "schema=humanoc-project/1\nrig=none\ntexture=ball;file=checker.png;rough=rough.hdr;tscale=0.3;uv=false\nfur=ball;length=0.05;density=2;thick=0.002;lift=0.8;clump=0.5;curl=0.2;jitter=0.4;lie=0,0,-1;color=0.9,0.6,0.3;tip=1,0.9,0.7\nfur=plain\npart=ball:ball.glb::1,1,1\npart=plain:plain.glb::0.5,0.5,0.5\npart=bare:bare.glb::0.5,0.5,0.5\n")?;
+    let m = &coated.parts[0].material;
+    let tex_ok = match &m.texture {
+        Some(f) => f.as_str() == "checker.png",
+        None => false,
+    } && match &m.rough_tex {
+        Some(f) => f.as_str() == "rough.hdr",
+        None => false,
+    } && match m.texture_tscale {
+        Some(t) => t > 0.29 && t < 0.31,
+        None => false,
+    } && m.texture_uv == Some(false)
+        && coated.parts[1].material.texture.is_none();
+    let fur_ok = match &coated.parts[0].fur {
+        Some(f) => {
+            let len_ok = match f.length {
+                Some(v) => v > 0.049 && v < 0.051,
+                None => false,
+            };
+            let colour_ok = match f.color {
+                Some(c) => (c.0 - 0.9).abs() < 0.000001
+                    && (c.1 - 0.6).abs() < 0.000001
+                    && (c.2 - 0.3).abs() < 0.000001,
+                None => false,
+            };
+            let tip_ok = match f.tip {
+                Some(c) => (c.0 - 1.0).abs() < 0.000001
+                    && (c.1 - 0.9).abs() < 0.000001
+                    && (c.2 - 0.7).abs() < 0.000001,
+                None => false,
+            };
+            len_ok && f.density == Some(2.0)
+                && f.lie == Some((0.0, 0.0, -1.0))
+                && colour_ok && tip_ok
+        }
+        None => false,
+    } && match &coated.parts[1].fur {
+        Some(f) => f.length.is_none() && f.density.is_none()
+            && f.color.is_none(),
+        None => false,
+    } && coated.parts[2].fur.is_none();
+    if !tex_ok || !fur_ok {
+        return Err(MountError::new("selftest: fur/texture parse wrong"));
+    }
+    // Every bad fur/texture bob silently accepts (or a typo
+    // would silently drop) fails loudly here: out-of-range
+    // scalars/colours, zero lie, unknown/duplicate key,
+    // duplicate line, unknown part, escaping/bad-format picture
+    // file, tscale/uv without a picture, bad uv value.
+    if parse_project("schema=humanoc-project/1\nfur=ball;length=-0.1\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nfur=ball;length=3\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nfur=ball;density=21\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nfur=ball;thick=0.5\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nfur=ball;lift=2\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nfur=ball;clump=-0.1\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nfur=ball;lie=0,0,0\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nfur=ball;color=2,0,0\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nfur=ball;tip=1,0.9\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nfur=ball;export=100\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nfur=ball;length=0.05;length=0.06\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nfur=ball;length=0.05\nfur=ball;density=2\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nfur=ghost;length=0.05\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nfur=ball;length\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\ntexture=ball;file=../checker.png\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\ntexture=ball;file=/abs/checker.png\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\ntexture=ball;file=checker.bmp\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\ntexture=ball;file=check er.png\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\ntexture=ball;tscale=0.3\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\ntexture=ball;file=checker.png;tscale=-1\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\ntexture=ball;file=checker.png;tscale=101\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\ntexture=ball;file=checker.png;uv=yes\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\ntexture=ball;shader=checker\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\ntexture=ball;file=a.png;file=b.png\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\ntexture=ball;file=a.png\ntexture=ball;rough=b.png\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\ntexture=ghost;file=a.png\npart=ball:ball.glb::0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\ntexture=ball\npart=ball:ball.glb::0,0,0\n").is_ok()
+    {
+        return Err(MountError::new("selftest: bad fur/texture accepted"));
+    }
+    // Canonical mat=/texture= text round-trips through the
+    // parsers and lands in pipe_writer's real emission: the
+    // part+mat+texture lines an Extract builder spells (hb_mesh
+    // component_part_line + hb_material project_lines) render as
+    // exactly this load()|mat() line, scalars in pipe_writer
+    // order. This is the fragment->pipe_writer seam proof.
+    let mut line = parse_mat(
+        "ball;alpha=0.75;emissive=0,0,1;emission=150;metallic=0.9;roughness=0.25;clearcoat=0.5;subsurface=0.6;sss_radius=0.02;sheen=0.8;aniso=1;transmission=0.9;ior=1.5")?;
+    if mat_line_text(&line)?.as_str()
+        != "mat=ball;metallic=0.9;roughness=0.25;clearcoat=0.5;subsurface=0.6;sss_radius=0.02;sheen=0.8;aniso=1;transmission=0.9;ior=1.5;emission=150;alpha=0.75;emissive=0,0,1\n"
+    {
+        return Err(MountError::new("selftest: canonical mat text wrong"));
+    }
+    let tex_line = parse_texture(
+        "ball;uv=false;tscale=0.3;rough=rough.hdr;file=checker.png")?;
+    if texture_line_text(&tex_line)?.as_str()
+        != "texture=ball;file=checker.png;rough=rough.hdr;tscale=0.3;uv=false\n"
+    {
+        return Err(MountError::new("selftest: canonical texture text wrong"));
+    }
+    let mut project = String::new();
+    project.push_str("schema=humanoc-project/1\nrig=none\n");
+    project.push_str("part=ball:ball.glb::0.5,0.5,0.5\n");
+    project.push_str(mat_line_text(&line)?.as_str());
+    project.push_str(texture_line_text(&tex_line)?.as_str());
+    let snap = parse_project(project.as_str())?;
+    let pipe = crate::pipe_writer::render_pipe(&snap)?;
+    if !crate::bob_cli::contains(pipe.as_str(),
+        "ball = load(\"ball.glb\") | mat(color=(0.5, 0.5, 0.5), metallic=0.9, roughness=0.25, clearcoat=0.5, subsurface=0.6, sss_radius=0.02, sheen=0.8, aniso=1, transmission=0.9, ior=1.5, emission=150, alpha=0.75, emissive=(0, 0, 1), texture=\"checker.png\", rough_tex=\"rough.hdr\", tscale=0.3, uv=false)\n")
+    {
+        return Err(MountError::new(
+            "selftest: mat/texture lines did not reach pipe_writer emission"));
+    }
+    // Negative probes: a code-built MatLine/TextureLine that
+    // never passed the parser still fails at canonicalisation --
+    // out-of-range scalar, HDR emissive, empty line, escaping
+    // picture, orphan tscale.
+    line.metallic = Some(2.0);
+    let metallic_bad = mat_line_text(&line).is_ok();
+    line.metallic = Some(0.9);
+    line.emissive = Some((0.0, 0.0, 150.0));
+    let emissive_bad = mat_line_text(&line).is_ok();
+    let empty_line = MatLine {
+        part: {
+            let mut s = String::new();
+            s.push_str("ball");
+            s
+        },
+        metallic: None,
+        roughness: None,
+        clearcoat: None,
+        sheen: None,
+        subsurface: None,
+        sss_radius: None,
+        alpha: None,
+        aniso: None,
+        transmission: None,
+        ior: None,
+        emissive: None,
+        emission: None,
+    };
+    let mut bad_tex = parse_texture("ball;file=checker.png")?;
+    bad_tex.file = Some({
+        let mut s = String::new();
+        s.push_str("../checker.png");
+        s
+    });
+    let escape_bad = texture_line_text(&bad_tex).is_ok();
+    bad_tex.file = None;
+    bad_tex.tscale = Some(0.3);
+    let orphan_bad = texture_line_text(&bad_tex).is_ok();
+    if metallic_bad || emissive_bad || mat_line_text(&empty_line).is_ok()
+        || escape_bad || orphan_bad
+    {
+        return Err(MountError::new(
+            "selftest: bad canonical mat/texture text accepted"));
+    }
+    bloom_fog_selftest()?;
+    Ok(())
+}
+
+/// bloom=/fog= project probes, moved from project.rt selftest
+/// for the 1000-line file limit (same assertions).
+fn bloom_fog_selftest() -> MountResult<()> {
+    let scene = parse_project(
+        "schema=humanoc-project/1\nrig=none\nclip=none\ncamera=0,-3.4,1.1:0,0,0.95:40\nlight=area:0,0,1.98:0,0,0:1,1,1:30:0.6,0.6\npart=left:left.glb::0.8,0.1,0.1\npart=right:right.glb::0.1,0.8,0.1\n")?;
+    // bloom=auto|0..1 lands in RenderSpec; absent/auto omit the
+    // bob argument, a pinned strength (incl. 0) is carried.
+    let bloomed = parse_project(
+        "schema=humanoc-project/1\nrig=none\nbloom=0.15\npart=left:left.glb::0.8,0.1,0.1\n")?;
+    let bloom_of = |s: &crate::snapshot::BuildSnapshot| match &s.render {
+        Some(r) => r.bloom,
+        None => Some(-1.0),
+    };
+    let pinned = match bloom_of(&bloomed) { Some(v) => v, None => -1.0 };
+    if !(pinned > 0.149 && pinned < 0.151)
+        || bloom_of(&scene) != None
+        || bloom_of(&parse_project(
+            "schema=humanoc-project/1\nbloom=auto\npart=body:body.glb:skin:0,0,0\n")?) != None
+        || bloom_of(&parse_project(
+            "schema=humanoc-project/1\nbloom=0\npart=body:body.glb:skin:0,0,0\n")?) != Some(0.0)
+    {
+        return Err(MountError::new("selftest: bloom parse wrong"));
+    }
+    if parse_project("schema=humanoc-project/1\nbloom=1.5\npart=body:body.glb:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nbloom=-0.1\npart=body:body.glb:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nbloom=strong\npart=body:body.glb:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nbloom=0.2\nbloom=auto\npart=body:body.glb:skin:0,0,0\n").is_ok()
+    {
+        return Err(MountError::new("selftest: bad bloom accepted"));
+    }
+    // fog=density[:height] lands in BuildSnapshot.fog; absent is
+    // None, density 0 is carried (explicitly no fog).
+    let fogged = parse_project(
+        "schema=humanoc-project/1\nrig=none\nfog=0.08:3\npart=left:left.glb::0.8,0.1,0.1\n")?;
+    let fog_density = match &fogged.fog {
+        Some(f) => f.density,
+        None => -1.0,
+    };
+    let fog_height = match &fogged.fog {
+        Some(f) => f.height,
+        None => Some(-1.0),
+    };
+    if !(fog_density > 0.079 && fog_density < 0.081)
+        || fog_height != Some(3.0)
+        || scene.fog.is_some()
+        || parse_project(
+            "schema=humanoc-project/1\nfog=0\npart=body:body.glb:skin:0,0,0\n")?
+            .fog.is_none()
+    {
+        return Err(MountError::new("selftest: fog parse wrong"));
+    }
+    if parse_project("schema=humanoc-project/1\nfog=1.5\npart=body:body.glb:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nfog=-0.1\npart=body:body.glb:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nfog=thick\npart=body:body.glb:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nfog=0.08:0\npart=body:body.glb:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nfog=0.08:-3\npart=body:body.glb:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nfog=0.08:1001\npart=body:body.glb:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nfog=0.08:3:4\npart=body:body.glb:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nfog=0.08\nfog=0.02\npart=body:body.glb:skin:0,0,0\n").is_ok()
+    {
+        return Err(MountError::new("selftest: bad fog accepted"));
+    }
+    Ok(())
+}

@@ -1,0 +1,911 @@
+// glTF JSON document -> descriptors (line 7). Turns the
+// parsed JSON (gltf_json) into the descriptor surface the
+// decode modules already own: AccessorDesc/BufferViewDesc
+// (accessor), SkinDesc (skin), SamplerDesc/ChannelDesc
+// (animation), primitive attribute/target index sets
+// (primitive), PcGltfMaterial/PcGltfLight/PcGltfCamera
+// (gltf). Field defaults follow PlayCanvas createMaterial /
+// createLight / createCamera / createNode / getSamplerState
+// (framework/parsers/glb-parser.js + glb/extensions/
+// khr-lights-punctual.js, MIT; reference read-only) and the
+// glTF 2.0 spec where upstream trusts the file.
+//
+// Loud deviations (AGENTS.md): wrong JSON types, missing
+// required fields, non-integer or negative indexes/counts,
+// out-of-range cross references, duplicate node children,
+// node parent cycles, asset.version missing or < 2.0, and
+// unknown alphaMode/light type/camera type/interpolation/
+// channel path all fail instead of defaulting. Required
+// extensions go through classify_extensions: Draco and
+// meshopt (EXT/KHR) required fail as bob-blocked, and a
+// Draco primitive or meshopt buffer/bufferView fails even
+// when merely used, because its bytes cannot be decoded
+// on this path and silently treating them as plain data
+// would corrupt geometry. External buffer/image uris are
+// only registered (BufferDesc/ImageDesc uri, see
+// external_uris); nothing is fetched here. Material
+// extension parameters, texture-transform values, variant
+// mappings and gpu-instancing attributes are registered
+// by name/order only, matching the existing gltf surface.
+
+use crate::accessor::{AccessorDesc, BufferViewDesc};
+use crate::animation::{AnimNodeInfo, ChannelDesc, SamplerDesc};
+use crate::error::{str_of, usize_text, PcAssetError, PcAssetResult};
+use crate::gltf::{
+    classify_extensions, ContainerInventory, ExtensionReport,
+    PcGltfCamera, PcGltfLight, PcGltfMaterial,
+};
+use crate::gltf_json::{parse_json_str, Json};
+use crate::skin::SkinDesc;
+use crate::gltf_doc_parts::{
+    parse_accessors, parse_animations, parse_buffer_views,
+    parse_buffers, parse_cameras, parse_images, parse_lights,
+    parse_materials, parse_meshes, parse_nodes, parse_samplers,
+    parse_scenes, parse_skins, parse_textures,
+};
+
+// ---- descriptor types not owned by earlier modules ----
+
+#[derive(Drop, Clone, PartialEq, Debug)]
+pub struct BufferDesc {
+    pub name: Option<String>,
+    pub byte_length: usize,
+    /// External or data uri, registered only, never fetched.
+    /// None means the GLB BIN chunk (buffer 0) upstream.
+    pub uri: Option<String>,
+    pub extensions: Vec<String>,
+}
+
+#[derive(Drop, Clone, PartialEq, Debug)]
+pub struct ImageDesc {
+    pub name: Option<String>,
+    pub uri: Option<String>,
+    pub mime_type: Option<String>,
+    pub buffer_view: Option<usize>,
+    pub extensions: Vec<String>,
+}
+
+/// getSamplerState resolved values: glTF filter/wrap codes
+/// with upstream defaults for omitted fields (minFilter
+/// LINEAR_MIPMAP_LINEAR, magFilter LINEAR, wrap REPEAT).
+/// Unknown codes fail loudly (upstream defaults them).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct TextureSamplerDesc {
+    pub mag_filter: u32,
+    pub min_filter: u32,
+    pub wrap_s: u32,
+    pub wrap_t: u32,
+}
+
+pub const FILTER_NEAREST: u32 = 9728;
+pub const FILTER_LINEAR: u32 = 9729;
+pub const FILTER_NEAREST_MIPMAP_NEAREST: u32 = 9984;
+pub const FILTER_LINEAR_MIPMAP_NEAREST: u32 = 9985;
+pub const FILTER_NEAREST_MIPMAP_LINEAR: u32 = 9986;
+pub const FILTER_LINEAR_MIPMAP_LINEAR: u32 = 9987;
+pub const WRAP_CLAMP_TO_EDGE: u32 = 33071;
+pub const WRAP_MIRRORED_REPEAT: u32 = 33648;
+pub const WRAP_REPEAT: u32 = 10497;
+
+#[derive(Drop, Clone, PartialEq, Debug)]
+pub struct TextureDesc {
+    pub name: Option<String>,
+    pub sampler: Option<usize>,
+    /// None only when an extension (basisU/webp) carries
+    /// the source; those stay bob-blocked when required.
+    pub source: Option<usize>,
+    pub extensions: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct MorphTargetAccessors {
+    pub position: Option<usize>,
+    pub normal: Option<usize>,
+    /// Recorded; upstream ignores tangent deltas and
+    /// decode_morph_targets does not take them.
+    pub tangent: Option<usize>,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct PrimitiveDesc {
+    /// Attribute name -> accessor index, source order.
+    pub attributes: Vec<(String, usize)>,
+    pub indices: Option<usize>,
+    pub material: Option<usize>,
+    /// Raw mode code; None is TRIANGLES (PrimitiveMode::parse).
+    pub mode: Option<u32>,
+    pub targets: Vec<MorphTargetAccessors>,
+    pub extensions: Vec<String>,
+}
+
+impl PrimitiveDesc {
+    pub fn attribute(&self, name: &str) -> Option<usize> {
+        let mut i = 0;
+        while i < self.attributes.len() {
+            if self.attributes[i].0.as_str() == name {
+                return Some(self.attributes[i].1);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// (POSITION, NORMAL) pairs decode_morph_targets eats.
+    pub fn morph_pairs(&self) -> Vec<(Option<usize>, Option<usize>)> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < self.targets.len() {
+            out.push((self.targets[i].position, self.targets[i].normal));
+            i += 1;
+        }
+        out
+    }
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct MeshDesc {
+    pub name: Option<String>,
+    pub primitives: Vec<PrimitiveDesc>,
+    pub weights: Vec<f64>,
+    /// extras.targetNames, empty when absent.
+    pub target_names: Vec<String>,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct NodeDesc {
+    /// createNode default `node_<index>` when absent/empty.
+    pub name: String,
+    pub children: Vec<usize>,
+    pub mesh: Option<usize>,
+    pub skin: Option<usize>,
+    pub camera: Option<usize>,
+    /// KHR_lights_punctual light index on this node.
+    pub light: Option<usize>,
+    pub matrix: Option<Vec<f64>>,
+    pub translation: Option<(f64, f64, f64)>,
+    pub rotation: Option<(f64, f64, f64, f64)>,
+    pub scale: Option<(f64, f64, f64)>,
+    pub weights: Vec<f64>,
+    pub extensions: Vec<String>,
+}
+
+#[derive(Drop, Clone, PartialEq, Debug)]
+pub struct SceneDesc {
+    pub name: Option<String>,
+    pub nodes: Vec<usize>,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct AnimationDesc {
+    pub name: Option<String>,
+    pub samplers: Vec<SamplerDesc>,
+    pub channels: Vec<ChannelDesc>,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct GltfDocument {
+    pub asset_version: String,
+    pub generator: Option<String>,
+    pub extensions_used: Vec<String>,
+    pub extensions_required: Vec<String>,
+    pub extension_report: ExtensionReport,
+    pub buffers: Vec<BufferDesc>,
+    pub buffer_views: Vec<BufferViewDesc>,
+    pub accessors: Vec<AccessorDesc>,
+    pub images: Vec<ImageDesc>,
+    pub samplers: Vec<TextureSamplerDesc>,
+    pub textures: Vec<TextureDesc>,
+    pub materials: Vec<PcGltfMaterial>,
+    pub meshes: Vec<MeshDesc>,
+    pub nodes: Vec<NodeDesc>,
+    pub scenes: Vec<SceneDesc>,
+    pub scene: Option<usize>,
+    pub cameras: Vec<PcGltfCamera>,
+    pub camera_names: Vec<Option<String>>,
+    pub lights: Vec<PcGltfLight>,
+    pub light_names: Vec<Option<String>>,
+    pub skins: Vec<SkinDesc>,
+    pub animations: Vec<AnimationDesc>,
+}
+
+impl GltfDocument {
+    /// Container sub-asset counts; renders count one per
+    /// mesh primitive (createMesh). Caller validate()s.
+    pub fn inventory(&self) -> ContainerInventory {
+        let mut renders = 0usize;
+        let mut i = 0;
+        while i < self.meshes.len() {
+            renders += self.meshes[i].primitives.len();
+            i += 1;
+        }
+        ContainerInventory {
+            renders,
+            materials: self.materials.len(),
+            textures: self.textures.len(),
+            animations: self.animations.len(),
+            gsplats: 0,
+            scenes: self.scenes.len(),
+            nodes: self.nodes.len(),
+            lights: self.lights.len(),
+            cameras: self.cameras.len(),
+        }
+    }
+
+    /// External (non-data) buffer/image uris in document
+    /// order. Registered for the fetch layer; not fetched.
+    pub fn external_uris(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i < self.buffers.len() {
+            if let Some(uri) = &self.buffers[i].uri {
+                if !uri.starts_with("data:") {
+                    out.push(uri.clone());
+                }
+            }
+            i += 1;
+        }
+        let mut j = 0;
+        while j < self.images.len() {
+            if let Some(uri) = &self.images[j].uri {
+                if !uri.starts_with("data:") {
+                    out.push(uri.clone());
+                }
+            }
+            j += 1;
+        }
+        out
+    }
+
+    pub fn node_names(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < self.nodes.len() {
+            out.push(self.nodes[i].name.clone());
+            i += 1;
+        }
+        out
+    }
+
+    /// Parent of each node (None for roots), computed from
+    /// children lists; parse already rejected duplicates
+    /// and cycles, so this cannot fail.
+    pub fn node_parents(&self) -> Vec<Option<usize>> {
+        let mut parents: Vec<Option<usize>> = Vec::new();
+        let mut i = 0;
+        while i < self.nodes.len() {
+            parents.push(None);
+            i += 1;
+        }
+        let mut p = 0;
+        while p < self.nodes.len() {
+            let mut c = 0;
+            while c < self.nodes[p].children.len() {
+                parents[self.nodes[p].children[c]] = Some(p);
+                c += 1;
+            }
+            p += 1;
+        }
+        parents
+    }
+
+    pub fn anim_node_infos(&self) -> Vec<AnimNodeInfo> {
+        let parents = self.node_parents();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < self.nodes.len() {
+            out.push(AnimNodeInfo {
+                name: self.nodes[i].name.clone(),
+                parent: parents[i],
+                mesh: self.nodes[i].mesh,
+            });
+            i += 1;
+        }
+        out
+    }
+
+    pub fn mesh_target_names(&self) -> Vec<Vec<String>> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < self.meshes.len() {
+            out.push(self.meshes[i].target_names.clone());
+            i += 1;
+        }
+        out
+    }
+
+    pub fn mesh_target_counts(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < self.meshes.len() {
+            let mesh = &self.meshes[i];
+            out.push(if mesh.primitives.is_empty() {
+                0
+            } else {
+                mesh.primitives[0].targets.len()
+            });
+            i += 1;
+        }
+        out
+    }
+}
+
+// ---- field extraction helpers (all loud) ----
+
+pub(crate) fn field_err(what: &str, key: &str, why: &str) -> PcAssetError {
+    let mut s = str_of(what);
+    s.push('.');
+    s.push_str(key);
+    s.push_str(": ");
+    s.push_str(why);
+    PcAssetError { message: s }
+}
+
+pub(crate) fn obj_of<'a>(value: &'a Json, what: &str) -> PcAssetResult<&'a Json> {
+    match value.as_obj() {
+        Some(_) => Ok(value),
+        None => Err(PcAssetError::named(
+            "glTF entry must be an object",
+            what,
+        )),
+    }
+}
+
+pub(crate) fn top_arr<'a>(root: &'a Json, key: &str) -> PcAssetResult<Vec<&'a Json>> {
+    match root.get(key) {
+        None => Ok(Vec::new()),
+        Some(value) => match value.as_arr() {
+            Some(items) => {
+                let mut out = Vec::new();
+                let mut i = 0;
+                while i < items.len() {
+                    out.push(&items[i]);
+                    i += 1;
+                }
+                Ok(out)
+            }
+            None => Err(field_err("gltf", key, "must be an array")),
+        },
+    }
+}
+
+pub(crate) fn as_usize(value: &Json, what: &str, key: &str) -> PcAssetResult<usize> {
+    match value.as_num() {
+        Some(v) => {
+            if v >= 0.0 && v == v.floor() && v <= 9007199254740991.0 {
+                Ok(v as usize)
+            } else {
+                Err(field_err(
+                    what,
+                    key,
+                    "must be a non-negative integer",
+                ))
+            }
+        }
+        None => Err(field_err(what, key, "must be a number")),
+    }
+}
+
+pub(crate) fn opt_usize(
+    obj: &Json,
+    what: &str,
+    key: &str,
+) -> PcAssetResult<Option<usize>> {
+    match obj.get(key) {
+        None => Ok(None),
+        Some(value) => Ok(Some(as_usize(value, what, key)?)),
+    }
+}
+
+pub(crate) fn req_usize(obj: &Json, what: &str, key: &str) -> PcAssetResult<usize> {
+    match opt_usize(obj, what, key)? {
+        Some(v) => Ok(v),
+        None => Err(field_err(what, key, "is required")),
+    }
+}
+
+pub(crate) fn opt_index(
+    obj: &Json,
+    what: &str,
+    key: &str,
+    count: usize,
+) -> PcAssetResult<Option<usize>> {
+    match opt_usize(obj, what, key)? {
+        None => Ok(None),
+        Some(index) => {
+            if index >= count {
+                Err(field_err(what, key, "index out of range"))
+            } else {
+                Ok(Some(index))
+            }
+        }
+    }
+}
+
+pub(crate) fn req_index(
+    obj: &Json,
+    what: &str,
+    key: &str,
+    count: usize,
+) -> PcAssetResult<usize> {
+    match opt_index(obj, what, key, count)? {
+        Some(index) => Ok(index),
+        None => Err(field_err(what, key, "is required")),
+    }
+}
+
+pub(crate) fn opt_f64(obj: &Json, what: &str, key: &str) -> PcAssetResult<Option<f64>> {
+    match obj.get(key) {
+        None => Ok(None),
+        Some(value) => match value.as_num() {
+            Some(v) => Ok(Some(v)),
+            None => Err(field_err(what, key, "must be a number")),
+        },
+    }
+}
+
+pub(crate) fn req_f64(obj: &Json, what: &str, key: &str) -> PcAssetResult<f64> {
+    match opt_f64(obj, what, key)? {
+        Some(v) => Ok(v),
+        None => Err(field_err(what, key, "is required")),
+    }
+}
+
+pub(crate) fn opt_bool(obj: &Json, what: &str, key: &str) -> PcAssetResult<bool> {
+    match obj.get(key) {
+        None => Ok(false),
+        Some(value) => match value.as_bool() {
+            Some(v) => Ok(v),
+            None => Err(field_err(what, key, "must be a boolean")),
+        },
+    }
+}
+
+pub(crate) fn opt_string(
+    obj: &Json,
+    what: &str,
+    key: &str,
+) -> PcAssetResult<Option<String>> {
+    match obj.get(key) {
+        None => Ok(None),
+        Some(value) => match value.as_str() {
+            Some(s) => Ok(Some(str_of(s))),
+            None => Err(field_err(what, key, "must be a string")),
+        },
+    }
+}
+
+pub(crate) fn num_array(
+    obj: &Json,
+    what: &str,
+    key: &str,
+) -> PcAssetResult<Option<Vec<f64>>> {
+    match obj.get(key) {
+        None => Ok(None),
+        Some(value) => match value.as_arr() {
+            Some(items) => {
+                let mut out = Vec::new();
+                let mut i = 0;
+                while i < items.len() {
+                    match items[i].as_num() {
+                        Some(v) => out.push(v),
+                        None => {
+                            return Err(field_err(
+                                what,
+                                key,
+                                "must be an array of numbers",
+                            ))
+                        }
+                    }
+                    i += 1;
+                }
+                Ok(Some(out))
+            }
+            None => Err(field_err(what, key, "must be an array")),
+        },
+    }
+}
+
+pub(crate) fn fixed_nums(
+    obj: &Json,
+    what: &str,
+    key: &str,
+    len: usize,
+) -> PcAssetResult<Option<Vec<f64>>> {
+    match num_array(obj, what, key)? {
+        None => Ok(None),
+        Some(values) => {
+            if values.len() != len {
+                Err(field_err(what, key, "has the wrong length"))
+            } else {
+                Ok(Some(values))
+            }
+        }
+    }
+}
+
+pub(crate) fn index_array(
+    obj: &Json,
+    what: &str,
+    key: &str,
+    count: usize,
+) -> PcAssetResult<Vec<usize>> {
+    match obj.get(key) {
+        None => Ok(Vec::new()),
+        Some(value) => match value.as_arr() {
+            Some(items) => {
+                let mut out = Vec::new();
+                let mut i = 0;
+                while i < items.len() {
+                    let index = as_usize(&items[i], what, key)?;
+                    if index >= count {
+                        return Err(field_err(
+                            what,
+                            key,
+                            "index out of range",
+                        ));
+                    }
+                    out.push(index);
+                    i += 1;
+                }
+                Ok(out)
+            }
+            None => Err(field_err(what, key, "must be an array")),
+        },
+    }
+}
+
+pub(crate) fn string_array(
+    obj: &Json,
+    what: &str,
+    key: &str,
+) -> PcAssetResult<Vec<String>> {
+    match obj.get(key) {
+        None => Ok(Vec::new()),
+        Some(value) => match value.as_arr() {
+            Some(items) => {
+                let mut out = Vec::new();
+                let mut i = 0;
+                while i < items.len() {
+                    match items[i].as_str() {
+                        Some(s) => out.push(str_of(s)),
+                        None => {
+                            return Err(field_err(
+                                what,
+                                key,
+                                "must be an array of strings",
+                            ))
+                        }
+                    }
+                    i += 1;
+                }
+                Ok(out)
+            }
+            None => Err(field_err(what, key, "must be an array")),
+        },
+    }
+}
+
+/// Extension names on an object, source order.
+pub(crate) fn extension_names(obj: &Json, what: &str) -> PcAssetResult<Vec<String>> {
+    match obj.get("extensions") {
+        None => Ok(Vec::new()),
+        Some(value) => match value.as_obj() {
+            Some(pairs) => {
+                let mut out = Vec::new();
+                let mut i = 0;
+                while i < pairs.len() {
+                    out.push(pairs[i].0.clone());
+                    i += 1;
+                }
+                Ok(out)
+            }
+            None => Err(field_err(what, "extensions", "must be an object")),
+        },
+    }
+}
+
+pub(crate) fn has_extension(names: &Vec<String>, name: &str) -> bool {
+    let mut i = 0;
+    while i < names.len() {
+        if names[i].as_str() == name {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub(crate) fn check_not_meshopt(names: &Vec<String>, what: &str) -> PcAssetResult<()> {
+    if has_extension(names, "EXT_meshopt_compression")
+        || has_extension(names, "KHR_meshopt_compression")
+    {
+        Err(PcAssetError::named(
+            "meshopt-compressed glTF data is blocked on the bob path",
+            what,
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+// ---- document parse ----
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct Counts {
+    pub(crate) buffers: usize,
+    pub(crate) views: usize,
+    pub(crate) accessors: usize,
+    pub(crate) images: usize,
+    pub(crate) samplers: usize,
+    pub(crate) textures: usize,
+    pub(crate) materials: usize,
+    pub(crate) meshes: usize,
+    pub(crate) nodes: usize,
+    pub(crate) scenes: usize,
+    pub(crate) cameras: usize,
+    pub(crate) skins: usize,
+}
+
+pub fn parse_gltf_document(text: &str) -> PcAssetResult<GltfDocument> {
+    let root = parse_json_str(text)?;
+    parse_gltf_json(&root)
+}
+
+pub fn parse_gltf_json(root: &Json) -> PcAssetResult<GltfDocument> {
+    let root = obj_of(root, "gltf document")?;
+
+    // asset.version: upstream rejects < 2.0; missing asset
+    // or version is loud here (upstream tolerates missing).
+    let asset = match root.get("asset") {
+        Some(value) => obj_of(value, "asset")?,
+        None => return Err(PcAssetError::new("gltf json missing asset object")),
+    };
+    let asset_version = match opt_string(asset, "asset", "version")? {
+        Some(v) => v,
+        None => {
+            return Err(PcAssetError::new("gltf json missing asset.version"))
+        }
+    };
+    check_version(asset_version.as_str())?;
+    let generator = opt_string(asset, "asset", "generator")?;
+
+    let extensions_used = string_array(root, "gltf", "extensionsUsed")?;
+    let extensions_required =
+        string_array(root, "gltf", "extensionsRequired")?;
+    // Required Draco/meshopt/unknown fail here, before any
+    // descriptor is built (classify_extensions contract).
+    let extension_report =
+        classify_extensions(&extensions_used, &extensions_required)?;
+
+    let buffers_j = top_arr(root, "buffers")?;
+    let views_j = top_arr(root, "bufferViews")?;
+    let accessors_j = top_arr(root, "accessors")?;
+    let images_j = top_arr(root, "images")?;
+    let samplers_j = top_arr(root, "samplers")?;
+    let textures_j = top_arr(root, "textures")?;
+    let materials_j = top_arr(root, "materials")?;
+    let meshes_j = top_arr(root, "meshes")?;
+    let nodes_j = top_arr(root, "nodes")?;
+    let scenes_j = top_arr(root, "scenes")?;
+    let cameras_j = top_arr(root, "cameras")?;
+    let skins_j = top_arr(root, "skins")?;
+    let animations_j = top_arr(root, "animations")?;
+    let lights_j = light_entries(root)?;
+    let counts = Counts {
+        buffers: buffers_j.len(),
+        views: views_j.len(),
+        accessors: accessors_j.len(),
+        images: images_j.len(),
+        samplers: samplers_j.len(),
+        textures: textures_j.len(),
+        materials: materials_j.len(),
+        meshes: meshes_j.len(),
+        nodes: nodes_j.len(),
+        scenes: scenes_j.len(),
+        cameras: cameras_j.len(),
+        skins: skins_j.len(),
+    };
+
+    let buffers = parse_buffers(&buffers_j)?;
+    let buffer_views = parse_buffer_views(&views_j, &counts)?;
+    let accessors = parse_accessors(&accessors_j, &counts)?;
+    let images = parse_images(&images_j, &counts)?;
+    let samplers = parse_samplers(&samplers_j)?;
+    let textures = parse_textures(&textures_j, &counts)?;
+    let materials = parse_materials(&materials_j, &counts)?;
+    let meshes = parse_meshes(&meshes_j, &counts)?;
+    let (lights, light_names) = parse_lights(&lights_j)?;
+    let nodes = parse_nodes(&nodes_j, &counts, lights.len())?;
+    let scenes = parse_scenes(&scenes_j, &counts)?;
+    let scene = opt_index(root, "gltf", "scene", counts.scenes)?;
+    let (cameras, camera_names) = parse_cameras(&cameras_j)?;
+    let skins = parse_skins(&skins_j, &counts)?;
+    let animations = parse_animations(&animations_j, &counts)?;
+
+    validate_node_graph(&nodes)?;
+    validate_scenes(&scenes, &nodes)?;
+
+    Ok(GltfDocument {
+        asset_version,
+        generator,
+        extensions_used,
+        extensions_required,
+        extension_report,
+        buffers,
+        buffer_views,
+        accessors,
+        images,
+        samplers,
+        textures,
+        materials,
+        meshes,
+        nodes,
+        scenes,
+        scene,
+        cameras,
+        camera_names,
+        lights,
+        light_names,
+        skins,
+        animations,
+    })
+}
+
+fn check_version(version: &str) -> PcAssetResult<()> {
+    // "2.0" or above: major must parse and be >= 2.
+    let bytes = version.as_bytes();
+    let mut major: i64 = 0;
+    let mut digits = 0usize;
+    let mut i = 0;
+    while i < bytes.len() && bytes[i] >= b'0' && bytes[i] <= b'9' {
+        major = major * 10 + (bytes[i] - b'0') as i64;
+        digits += 1;
+        i += 1;
+    }
+    if digits == 0 || (i < bytes.len() && bytes[i] != b'.') {
+        return Err(PcAssetError::named(
+            "unparseable glTF asset.version",
+            version,
+        ));
+    }
+    if major < 2 {
+        return Err(PcAssetError::named(
+            "glTF asset.version below 2.0 is not supported",
+            version,
+        ));
+    }
+    Ok(())
+}
+
+fn light_entries<'a>(root: &'a Json) -> PcAssetResult<Vec<&'a Json>> {
+    let extensions = match root.get("extensions") {
+        None => return Ok(Vec::new()),
+        Some(value) => obj_of(value, "extensions")?,
+    };
+    let punctual = match extensions.get("KHR_lights_punctual") {
+        None => return Ok(Vec::new()),
+        Some(value) => obj_of(value, "KHR_lights_punctual")?,
+    };
+    top_arr(punctual, "lights")
+}
+
+
+/// Each node has at most one parent, no self/duplicate
+/// children, and the parent chain is acyclic.
+fn validate_node_graph(nodes: &Vec<NodeDesc>) -> PcAssetResult<()> {
+    let mut parent_count: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i < nodes.len() {
+        parent_count.push(0);
+        i += 1;
+    }
+    let mut p = 0;
+    while p < nodes.len() {
+        let mut c = 0;
+        while c < nodes[p].children.len() {
+            let child = nodes[p].children[c];
+            if child == p {
+                return Err(PcAssetError::new("glTF node is its own child"));
+            }
+            let mut d = 0;
+            while d < c {
+                if nodes[p].children[d] == child {
+                    return Err(PcAssetError::new(
+                        "glTF node lists a child twice",
+                    ));
+                }
+                d += 1;
+            }
+            parent_count[child] += 1;
+            if parent_count[child] > 1 {
+                return Err(PcAssetError::new(
+                    "glTF node has more than one parent",
+                ));
+            }
+            c += 1;
+        }
+        p += 1;
+    }
+    // Cycle check: walk each node's ancestor chain via a
+    // parent table; a repeat means a cycle (each node has
+    // at most one parent, so the walk is linear).
+    let mut parents: Vec<Option<usize>> = Vec::new();
+    let mut k = 0;
+    while k < nodes.len() {
+        parents.push(None);
+        k += 1;
+    }
+    let mut q = 0;
+    while q < nodes.len() {
+        let mut c = 0;
+        while c < nodes[q].children.len() {
+            parents[nodes[q].children[c]] = Some(q);
+            c += 1;
+        }
+        q += 1;
+    }
+    let mut start = 0;
+    while start < nodes.len() {
+        let mut current = Some(start);
+        let mut steps = 0usize;
+        while let Some(index) = current {
+            steps += 1;
+            if steps > nodes.len() {
+                return Err(PcAssetError::new(
+                    "glTF node parent chain contains a cycle",
+                ));
+            }
+            current = parents[index];
+        }
+        start += 1;
+    }
+    Ok(())
+}
+
+fn validate_scenes(
+    scenes: &Vec<SceneDesc>,
+    nodes: &Vec<NodeDesc>,
+) -> PcAssetResult<()> {
+    let parents = {
+        let mut table: Vec<Option<usize>> = Vec::new();
+        let mut i = 0;
+        while i < nodes.len() {
+            table.push(None);
+            i += 1;
+        }
+        let mut p = 0;
+        while p < nodes.len() {
+            let mut c = 0;
+            while c < nodes[p].children.len() {
+                table[nodes[p].children[c]] = Some(p);
+                c += 1;
+            }
+            p += 1;
+        }
+        table
+    };
+    let mut s = 0;
+    while s < scenes.len() {
+        let mut i = 0;
+        while i < scenes[s].nodes.len() {
+            let node = scenes[s].nodes[i];
+            if parents[node].is_some() {
+                return Err(PcAssetError::new(
+                    "glTF scene root node already has a parent",
+                ));
+            }
+            let mut d = 0;
+            while d < i {
+                if scenes[s].nodes[d] == node {
+                    return Err(PcAssetError::new(
+                        "glTF scene lists a root node twice",
+                    ));
+                }
+                d += 1;
+            }
+            i += 1;
+        }
+        s += 1;
+    }
+    Ok(())
+}

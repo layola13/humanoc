@@ -1,0 +1,578 @@
+// GLB bounds reader for the gpu-scene producer: strict JSON header
+// parse (duplicate keys / trailing garbage refuse), POSITION
+// accessor min/max union, @node selection with node TRS/matrix
+// applied. Bounds are derived from the real asset, never guessed;
+// a GLB without POSITION min/max or an unknown node refuses.
+
+use hb_plugins_bob::snapshot::{MountError, MountResult};
+
+fn err(msg: &str) -> MountError {
+    MountError::named("gpu-scene export", msg)
+}
+
+fn err_at(what: &str, name: &str) -> MountError {
+    let mut msg = String::from(what);
+    msg.push_str(": ");
+    msg.push_str(name);
+    MountError::named("gpu-scene export", msg.as_str())
+}
+
+// ---- minimal strict JSON (GLB header only) ----
+
+#[derive(Drop, Clone, Debug)]
+pub(crate) enum Json {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(Vec<(String, Json)>),
+}
+
+impl Json {
+    pub(crate) fn get(&self, key: &str) -> Option<&Json> {
+        self.get_ref(key)
+    }
+    fn get_ref(&self, key: &str) -> Option<&Json> {
+        match self {
+            Json::Obj(pairs) => {
+                let mut i = 0;
+                while i < pairs.len() {
+                    if pairs[i].0.as_str() == key {
+                        return Some(&pairs[i].1);
+                    }
+                    i += 1;
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Drop)]
+struct Parser {
+    bytes: Vec<u8>,
+    at: usize,
+}
+
+impl Parser {
+    fn ws(&mut self) {
+        while self.at < self.bytes.len()
+            && (self.bytes[self.at] == b' '
+                || self.bytes[self.at] == b'\t'
+                || self.bytes[self.at] == b'\n'
+                || self.bytes[self.at] == b'\r')
+        {
+            self.at += 1;
+        }
+    }
+
+    fn peek(&mut self) -> MountResult<u8> {
+        self.ws();
+        if self.at >= self.bytes.len() {
+            return Err(err("glb json: unexpected end"));
+        }
+        Ok(self.bytes[self.at])
+    }
+
+    fn value(&mut self) -> MountResult<Json> {
+        let c = self.peek()?;
+        match c {
+            b'{' => {
+                self.at += 1;
+                let mut pairs: Vec<(String, Json)> = Vec::new();
+                if self.peek()? == b'}' {
+                    self.at += 1;
+                    return Ok(Json::Obj(pairs));
+                }
+                loop {
+                    let key = match self.value()? {
+                        Json::Str(s) => s,
+                        _ => return Err(err("glb json: object key not string")),
+                    };
+                    if self.peek()? != b':' {
+                        return Err(err("glb json: expected ':'"));
+                    }
+                    self.at += 1;
+                    let val = self.value()?;
+                    let mut i = 0;
+                    while i < pairs.len() {
+                        if pairs[i].0 == key {
+                            return Err(err_at("glb json: duplicate key",
+                                key.as_str()));
+                        }
+                        i += 1;
+                    }
+                    pairs.push((key, val));
+                    let next = self.peek()?;
+                    if next == b',' {
+                        self.at += 1;
+                    } else if next == b'}' {
+                        self.at += 1;
+                        return Ok(Json::Obj(pairs));
+                    } else {
+                        return Err(err("glb json: expected ',' or '}'"));
+                    }
+                }
+            }
+            b'[' => {
+                self.at += 1;
+                let mut items: Vec<Json> = Vec::new();
+                if self.peek()? == b']' {
+                    self.at += 1;
+                    return Ok(Json::Arr(items));
+                }
+                loop {
+                    items.push(self.value()?);
+                    let next = self.peek()?;
+                    if next == b',' {
+                        self.at += 1;
+                    } else if next == b']' {
+                        self.at += 1;
+                        return Ok(Json::Arr(items));
+                    } else {
+                        return Err(err("glb json: expected ',' or ']'"));
+                    }
+                }
+            }
+            b'"' => Ok(Json::Str(self.string()?)),
+            b't' => self.literal("true", Json::Bool(true)),
+            b'f' => self.literal("false", Json::Bool(false)),
+            b'n' => self.literal("null", Json::Null),
+            _ => self.number(),
+        }
+    }
+
+    fn literal(&mut self, word: &str, val: Json) -> MountResult<Json> {
+        let w = word.as_bytes();
+        if self.at + w.len() > self.bytes.len()
+            || &self.bytes[self.at..self.at + w.len()] != w
+        {
+            return Err(err("glb json: bad literal"));
+        }
+        self.at += w.len();
+        Ok(val)
+    }
+
+    fn string(&mut self) -> MountResult<String> {
+        // Caller peeked the opening quote.
+        self.at += 1;
+        let mut out = String::new();
+        loop {
+            if self.at >= self.bytes.len() {
+                return Err(err("glb json: unterminated string"));
+            }
+            let c = self.bytes[self.at];
+            self.at += 1;
+            match c {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    if self.at >= self.bytes.len() {
+                        return Err(err("glb json: bad escape"));
+                    }
+                    let e = self.bytes[self.at];
+                    self.at += 1;
+                    match e {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{8}'),
+                        b'f' => out.push('\u{c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let cp = self.hex4()?;
+                            if (0xD800..0xDC00).contains(&cp) {
+                                // Surrogate pair.
+                                if self.at + 1 < self.bytes.len()
+                                    && self.bytes[self.at] == b'\\'
+                                    && self.bytes[self.at + 1] == b'u'
+                                {
+                                    self.at += 2;
+                                    let lo = self.hex4()?;
+                                    let c = 0x10000
+                                        + ((cp - 0xD800) << 10)
+                                        + (lo.wrapping_sub(0xDC00));
+                                    match char::from_u32(c) {
+                                        Some(ch) => out.push(ch),
+                                        None => return Err(err(
+                                            "glb json: bad surrogate pair")),
+                                    }
+                                } else {
+                                    return Err(err(
+                                        "glb json: lone surrogate"));
+                                }
+                            } else {
+                                match char::from_u32(cp) {
+                                    Some(ch) => out.push(ch),
+                                    None => return Err(err(
+                                        "glb json: bad \\u escape")),
+                                }
+                            }
+                        }
+                        _ => return Err(err("glb json: bad escape")),
+                    }
+                }
+                _ => {
+                    // Copy the full UTF-8 sequence verbatim.
+                    let mut buf = vec![c];
+                    let need = if c >= 0xF0 { 3 } else if c >= 0xE0 { 2 }
+                        else if c >= 0xC0 { 1 } else { 0 };
+                    let mut i = 0;
+                    while i < need {
+                        if self.at >= self.bytes.len() {
+                            return Err(err("glb json: bad utf-8"));
+                        }
+                        buf.push(self.bytes[self.at]);
+                        self.at += 1;
+                        i += 1;
+                    }
+                    match String::from_utf8(buf) {
+                        Ok(s) => out.push_str(s.as_str()),
+                        Err(_) => return Err(err("glb json: bad utf-8")),
+                    }
+                }
+            }
+        }
+    }
+
+    fn hex4(&mut self) -> MountResult<u32> {
+        if self.at + 4 > self.bytes.len() {
+            return Err(err("glb json: bad \\u escape"));
+        }
+        let mut v = 0u32;
+        let mut i = 0;
+        while i < 4 {
+            let c = self.bytes[self.at + i];
+            let d = match c {
+                b'0'..=b'9' => (c - b'0') as u32,
+                b'a'..=b'f' => (c - b'a' + 10) as u32,
+                b'A'..=b'F' => (c - b'A' + 10) as u32,
+                _ => return Err(err("glb json: bad \\u escape")),
+            };
+            v = v * 16 + d;
+            i += 1;
+        }
+        self.at += 4;
+        Ok(v)
+    }
+
+    fn number(&mut self) -> MountResult<Json> {
+        let start = self.at;
+        while self.at < self.bytes.len() {
+            let c = self.bytes[self.at];
+            if (c >= b'0' && c <= b'9') || c == b'-' || c == b'+'
+                || c == b'.' || c == b'e' || c == b'E'
+            {
+                self.at += 1;
+            } else {
+                break;
+            }
+        }
+        if start == self.at {
+            return Err(err("glb json: bad value"));
+        }
+        let text = String::from_utf8_lossy(
+            &self.bytes[start..self.at]).into_owned();
+        match text.parse::<f64>() {
+            Ok(n) if n.is_finite() => Ok(Json::Num(n)),
+            _ => Err(err_at("glb json: bad number", text.as_str())),
+        }
+    }
+}
+
+fn parse_glb_json(bytes: &[u8]) -> MountResult<Json> {
+    if bytes.len() < 20 || &bytes[0..4] != b"glTF" {
+        return Err(err("part file is not a binary GLB (glTF magic)"));
+    }
+    let u32_le = |off: usize| -> u32 {
+        (bytes[off] as u32) | ((bytes[off + 1] as u32) << 8)
+            | ((bytes[off + 2] as u32) << 16)
+            | ((bytes[off + 3] as u32) << 24)
+    };
+    if u32_le(4) != 2 {
+        return Err(err("part GLB version is not 2"));
+    }
+    if u32_le(8) as usize != bytes.len() {
+        return Err(err("part GLB total length != file size"));
+    }
+    let json_len = u32_le(12) as usize;
+    if &bytes[16..20] != b"JSON" || 20 + json_len > bytes.len() {
+        return Err(err("part GLB first chunk is not JSON"));
+    }
+    let mut parser = Parser {
+        bytes: bytes[20..20 + json_len].to_vec(),
+        at: 0,
+    };
+    let root = parser.value()?;
+    parser.ws();
+    if parser.at != parser.bytes.len() {
+        return Err(err("glb json: trailing garbage"));
+    }
+    Ok(root)
+}
+
+/// Strict JSON text parse (the .gltf text asset form),
+/// same parser/gates as the GLB header.
+pub(crate) fn parse_json_text(bytes: &[u8])
+    -> MountResult<Json>
+{
+    let mut parser = Parser {
+        bytes: bytes.to_vec(),
+        at: 0,
+    };
+    let root = parser.value()?;
+    parser.ws();
+    if parser.at != parser.bytes.len() {
+        return Err(err("gltf json: trailing garbage"));
+    }
+    Ok(root)
+}
+
+impl Json {
+    pub(crate) fn get_mut(&mut self, key: &str)
+        -> Option<&mut Json>
+    {
+        match self {
+            Json::Obj(pairs) => {
+                let mut i = 0;
+                while i < pairs.len() {
+                    if pairs[i].0.as_str() == key {
+                        return Some(&mut pairs[i].1);
+                    }
+                    i += 1;
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+    /// Set (replace or append) an object key.
+    pub(crate) fn set(&mut self, key: &str, value: Json) {
+        match self {
+            Json::Obj(pairs) => {
+                let mut i = 0;
+                while i < pairs.len() {
+                    if pairs[i].0.as_str() == key {
+                        pairs[i].1 = value;
+                        return;
+                    }
+                    i += 1;
+                }
+                pairs.push((String::from(key), value));
+            }
+            _ => {}
+        }
+    }
+    pub(crate) fn remove(&mut self, key: &str) {
+        match self {
+            Json::Obj(pairs) => {
+                let mut i = 0;
+                while i < pairs.len() {
+                    if pairs[i].0.as_str() == key {
+                        pairs.remove(i);
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn as_arr<'a>(v: Option<&'a Json>, what: &str) -> MountResult<&'a Vec<Json>> {
+    match v {
+        Some(Json::Arr(items)) => Ok(items),
+        _ => Err(err_at("glb: missing or not an array", what)),
+    }
+}
+
+fn as_num(v: Option<&Json>, what: &str) -> MountResult<f64> {
+    match v {
+        Some(Json::Num(n)) => Ok(*n),
+        _ => Err(err_at("glb: missing or not a number", what)),
+    }
+}
+
+fn as_arr3(v: Option<&Json>, what: &str) -> MountResult<(f64, f64, f64)> {
+    let items = as_arr(v, what)?;
+    if items.len() != 3 {
+        return Err(err_at("glb: expected vec3", what));
+    }
+    Ok((as_num(Some(&items[0]), what)?,
+        as_num(Some(&items[1]), what)?,
+        as_num(Some(&items[2]), what)?))
+}
+
+pub type V3 = (f64, f64, f64);
+
+pub fn union_bounds(
+    acc: &mut Option<(V3, V3)>,
+    lo: V3,
+    hi: V3,
+) {
+    match acc {
+        None => *acc = Some((lo, hi)),
+        Some((alo, ahi)) => {
+            *alo = (alo.0.min(lo.0), alo.1.min(lo.1), alo.2.min(lo.2));
+            *ahi = (ahi.0.max(hi.0), ahi.1.max(hi.1), ahi.2.max(hi.2));
+        }
+    }
+}
+
+/// Apply one glTF node transform (matrix, or T*R*S with quaternion
+/// rotation) to a point, Y-up frame.
+fn node_apply(node: &Json, p: V3) -> MountResult<V3> {
+    if let Some(m) = node.get("matrix") {
+        let items = as_arr(Some(m), "node.matrix")?;
+        if items.len() != 16 {
+            return Err(err("glb node.matrix is not 16 numbers"));
+        }
+        let mut a = [0.0f64; 16];
+        let mut i = 0;
+        while i < 16 {
+            a[i] = as_num(Some(&items[i]), "node.matrix")?;
+            i += 1;
+        }
+        // Column-major.
+        return Ok((
+            a[0] * p.0 + a[4] * p.1 + a[8] * p.2 + a[12],
+            a[1] * p.0 + a[5] * p.1 + a[9] * p.2 + a[13],
+            a[2] * p.0 + a[6] * p.1 + a[10] * p.2 + a[14],
+        ));
+    }
+    let scale = match node.get("scale") {
+        Some(v) => as_arr3(Some(v), "node.scale")?,
+        None => (1.0, 1.0, 1.0),
+    };
+    let mut q = (p.0 * scale.0, p.1 * scale.1, p.2 * scale.2);
+    if let Some(r) = node.get("rotation") {
+        let items = as_arr(Some(r), "node.rotation")?;
+        if items.len() != 4 {
+            return Err(err("glb node.rotation is not a quaternion"));
+        }
+        let (x, y, z, w) = (
+            as_num(Some(&items[0]), "node.rotation")?,
+            as_num(Some(&items[1]), "node.rotation")?,
+            as_num(Some(&items[2]), "node.rotation")?,
+            as_num(Some(&items[3]), "node.rotation")?,
+        );
+        // v' = v + 2*cross(qxyz, cross(qxyz, v) + w*v)
+        let cx = y * q.2 - z * q.1 + w * q.0;
+        let cy = z * q.0 - x * q.2 + w * q.1;
+        let cz = x * q.1 - y * q.0 + w * q.2;
+        q = (q.0 + 2.0 * (y * cz - z * cy),
+             q.1 + 2.0 * (z * cx - x * cz),
+             q.2 + 2.0 * (x * cy - y * cx));
+    }
+    let t = match node.get("translation") {
+        Some(v) => as_arr3(Some(v), "node.translation")?,
+        None => (0.0, 0.0, 0.0),
+    };
+    Ok((q.0 + t.0, q.1 + t.1, q.2 + t.2))
+}
+
+fn mesh_bounds(root: &Json, mesh: &Json) -> MountResult<(V3, V3)> {
+    let accessors = as_arr(root.get("accessors"), "accessors")?;
+    let prims = as_arr(mesh.get("primitives"), "mesh.primitives")?;
+    if prims.is_empty() {
+        return Err(err("glb mesh has no primitives"));
+    }
+    let mut acc: Option<(V3, V3)> = None;
+    let mut i = 0;
+    while i < prims.len() {
+        let attrs = match prims[i].get("attributes") {
+            Some(a) => a,
+            None => return Err(err("glb primitive has no attributes")),
+        };
+        let pos = as_num(attrs.get("POSITION"), "attributes.POSITION")?;
+        if pos < 0.0 || pos != pos.floor() || pos as usize >= accessors.len() {
+            return Err(err("glb POSITION accessor index out of range"));
+        }
+        let accessor = &accessors[pos as usize];
+        // glTF requires POSITION min/max; absent = refuse, no guess.
+        let lo = as_arr3(accessor.get("min"), "POSITION accessor min")?;
+        let hi = as_arr3(accessor.get("max"), "POSITION accessor max")?;
+        union_bounds(&mut acc, lo, hi);
+        i += 1;
+    }
+    match acc {
+        Some(b) => Ok(b),
+        None => Err(err("glb mesh bounds empty")),
+    }
+}
+
+/// Y-up bounds of a part GLB: selected node's mesh with node
+/// transform applied, or union of all meshes (whole file).
+pub fn glb_bounds_y_up(
+    bytes: &[u8],
+    node_name: Option<&str>,
+) -> MountResult<(V3, V3)> {
+    let root = parse_glb_json(bytes)?;
+    let meshes = as_arr(root.get("meshes"), "meshes")?;
+    if meshes.is_empty() {
+        return Err(err("glb has no meshes"));
+    }
+    match node_name {
+        Some(want) => {
+            let nodes = as_arr(root.get("nodes"), "nodes")?;
+            let mut found: Option<&Json> = None;
+            let mut i = 0;
+            while i < nodes.len() {
+                if let Some(Json::Str(name)) = nodes[i].get("name") {
+                    if name.as_str() == want {
+                        if found.is_some() {
+                            return Err(err_at("duplicate glb node", want));
+                        }
+                        found = Some(&nodes[i]);
+                    }
+                }
+                i += 1;
+            }
+            let node = match found {
+                Some(n) => n,
+                None => return Err(err_at("glb node not found", want)),
+            };
+            let mesh_idx = as_num(node.get("mesh"), "node.mesh")?;
+            if mesh_idx < 0.0 || mesh_idx != mesh_idx.floor()
+                || mesh_idx as usize >= meshes.len()
+            {
+                return Err(err_at("glb node has no mesh in range", want));
+            }
+            let (lo, hi) = mesh_bounds(&root, &meshes[mesh_idx as usize])?;
+            let mut acc: Option<(V3, V3)> = None;
+            let mut mask = 0;
+            while mask < 8 {
+                let corner = (
+                    if mask & 1 == 0 { lo.0 } else { hi.0 },
+                    if mask & 2 == 0 { lo.1 } else { hi.1 },
+                    if mask & 4 == 0 { lo.2 } else { hi.2 },
+                );
+                let p = node_apply(node, corner)?;
+                union_bounds(&mut acc, p, p);
+                mask += 1;
+            }
+            match acc {
+                Some(b) => Ok(b),
+                None => Err(err("glb node bounds empty")),
+            }
+        }
+        None => {
+            let mut acc: Option<(V3, V3)> = None;
+            let mut i = 0;
+            while i < meshes.len() {
+                let (lo, hi) = mesh_bounds(&root, &meshes[i])?;
+                union_bounds(&mut acc, lo, hi);
+                i += 1;
+            }
+            match acc {
+                Some(b) => Ok(b),
+                None => Err(err("glb bounds empty")),
+            }
+        }
+    }
+}
+

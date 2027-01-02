@@ -1,0 +1,370 @@
+// GLSL subset lowering: statements (split from
+// glsl_lower.rt for the 1000-line rule; same Lowerer).
+// Local declarations, blocks/scope, control-flow dispatch
+// (glsl_ctrl.rt), return/break/continue/discard and
+// expression statements (assignment, call, ++/--, comma).
+
+use crate::blocked::ShaderStage;
+use crate::error::SpirvResult;
+use crate::glsl_lex::TokKind;
+use crate::glsl_lower::{
+    blocked_type_name, type_of_name, Base, GlslType, Lowerer, SymKind,
+};
+
+impl Lowerer {
+    pub(crate) fn parse_local_decl(
+        &mut self,
+        is_const_in: bool,
+    ) -> SpirvResult<()> {
+        // Precision qualifiers on locals (`mediump vec4
+        // shadows;` in the shadow PCF chunks): accepted,
+        // f32 throughout (mediump relaxation is not
+        // modeled, same as globals/parameters).
+        let mut is_const = is_const_in;
+        loop {
+            let tok = self.peek();
+            if tok.kind == TokKind::Ident
+                && (tok.text.as_str() == "highp"
+                    || tok.text.as_str() == "mediump"
+                    || tok.text.as_str() == "lowp")
+            {
+                self.bump();
+            } else if !is_const && self.at_ident("const") {
+                is_const = true;
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        // Struct specifier as a local declaration:
+        // `struct Name { ... };` alone, or with
+        // declarators of the new type.
+        let ty = if self.at_ident("struct") {
+            let ty = self.parse_struct_specifier()?;
+            if self.eat_sym(";") {
+                if is_const {
+                    return Err(self.err_here(
+                        "const qualifier on a bare struct declaration",
+                    ));
+                }
+                return Ok(());
+            }
+            ty
+        } else {
+            self.parse_type()?
+        };
+        loop {
+            let name_tok = self.expect_name()?;
+            // Array declarator suffix (glsl_array.rt):
+            // `vec3 coords[4]`, unsized `vec3 a[] = ...`
+            // (length from the initializer), per-
+            // declarator in comma lists. Arrays of
+            // structs/matrices lower through the same
+            // OpTypeArray face.
+            let declared_len = self.parse_array_declarator(
+                name_tok.text.as_str(),
+                name_tok.line,
+            )?;
+            let mut decl_ty = ty;
+            if declared_len > 0 {
+                decl_ty.array_len = declared_len as u32;
+            }
+            if decl_ty.base == Base::Void && !decl_ty.is_struct() {
+                return Err(self.err_at(
+                    name_tok.line,
+                    format!(
+                        "void declaration '{}'",
+                        name_tok.text
+                    )
+                    .as_str(),
+                ));
+            }
+            // Initializer: `= expr`, brace list for arrays
+            // (`= { v0, v1 }`), or constructor `(expr)`.
+            let mut init = None;
+            if self.eat_sym("=") {
+                let saved = self.in_const;
+                if is_const {
+                    self.in_const = true;
+                }
+                let value = if declared_len != -2
+                    && self.at_sym("{")
+                {
+                    self.parse_array_brace_init(
+                        ty,
+                        declared_len,
+                        name_tok.line,
+                    )?
+                } else {
+                    self.parse_assign_expr()?
+                };
+                self.in_const = saved;
+                init = Some(value);
+            } else if declared_len != -2 && self.at_sym("(") {
+                return Err(self.err_at(
+                    name_tok.line,
+                    format!(
+                        "array declaration '{}' takes an '=' initializer, not a constructor form",
+                        name_tok.text
+                    )
+                    .as_str(),
+                ));
+            } else if self.at_sym("(") {
+                self.bump();
+                let saved = self.in_const;
+                if is_const {
+                    self.in_const = true;
+                }
+                let value = self.parse_assign_expr()?;
+                self.in_const = saved;
+                self.expect_sym(")")?;
+                init = Some(value);
+            }
+            if declared_len != -2 {
+                self.arrays += 1;
+            }
+            if declared_len == -1 {
+                // Unsized array: length from the
+                // initializer, which must be an array of
+                // the element type.
+                match init {
+                    Some(value)
+                        if value.ty.is_array()
+                            && value.ty.elem() == ty =>
+                    {
+                        decl_ty.array_len = value.ty.array_len;
+                    }
+                    Some(_) => {
+                        return Err(self.err_at(
+                            name_tok.line,
+                            format!(
+                                "unsized array '{}' initializer is not an array of {}",
+                                name_tok.text,
+                                self.ty_name(ty)
+                            )
+                            .as_str(),
+                        ));
+                    }
+                    None => {
+                        return Err(self.blocked_at(
+                            name_tok.line,
+                            format!(
+                                "unsized array declaration '{}[]' without an initializer",
+                                name_tok.text
+                            )
+                            .as_str(),
+                        ));
+                    }
+                }
+            }
+            if is_const {
+                let value = match init {
+                    Some(v) => v,
+                    None => {
+                        return Err(self.err_at(
+                            name_tok.line,
+                            "const declaration needs an initializer",
+                        ));
+                    }
+                };
+                if !value.is_const {
+                    return Err(self.err_at(
+                        name_tok.line,
+                        format!(
+                            "const '{}' initializer is not constant",
+                            name_tok.text
+                        )
+                        .as_str(),
+                    ));
+                }
+                let converted =
+                    self.convert_implicit(value, decl_ty, name_tok.line)?;
+                self.declare_local(
+                    name_tok.text.as_str(),
+                    decl_ty,
+                    SymKind::Const,
+                    converted.id,
+                    false,
+                )?;
+            } else {
+                // Mutable local: Function variable hoisted
+                // to the entry block; initializer stores
+                // here (uninitialized reads are undefined
+                // in GLSL too).
+                let var = self.make_local_var(decl_ty)?;
+                if let Some(value) = init {
+                    let converted = self.convert_implicit(
+                        value,
+                        decl_ty,
+                        name_tok.line,
+                    )?;
+                    self.b.store(var, converted.id)?;
+                }
+                self.declare_local(
+                    name_tok.text.as_str(),
+                    decl_ty,
+                    SymKind::Local,
+                    var,
+                    true,
+                )?;
+            }
+            if self.eat_sym(",") {
+                continue;
+            }
+            break;
+        }
+        self.expect_sym(";")
+    }
+
+    pub(crate) fn parse_statement(&mut self) -> SpirvResult<()> {
+        if self.terminated {
+            // Dead code after return/break/continue/
+            // discard: PlayCanvas chunks carry it (addFog
+            // returns, then returns again), and GLSL
+            // allows it. Lower it into a fresh unreachable
+            // block so it is still parsed and type-checked
+            // -- never dropped, never merged into the live
+            // path. Counted in LoweredGlsl.dead_blocks.
+            self.b.label()?;
+            self.terminated = false;
+            self.dead_blocks += 1;
+        }
+        self.statements += 1;
+        let tok = self.peek();
+        if self.eat_sym(";") {
+            return Ok(());
+        }
+        if self.at_sym("{") {
+            self.bump();
+            self.scope += 1;
+            while !self.at_sym("}") {
+                if self.peek().kind == TokKind::Eof {
+                    return Err(self.err_here("unterminated block"));
+                }
+                self.parse_statement()?;
+            }
+            self.bump();
+            self.retain_scope(self.scope - 1);
+            self.scope -= 1;
+            return Ok(());
+        }
+        if tok.kind == TokKind::Ident {
+            match tok.text.as_str() {
+                "if" => return self.parse_if(),
+                "for" => return self.parse_for(),
+                "while" => return self.parse_while(),
+                "do" => return self.parse_do(),
+                "switch" => {
+                    return Err(self.blocked_at(
+                        tok.line,
+                        "control flow 'switch'",
+                    ));
+                }
+                "else" => {
+                    return Err(self.err_at(
+                        tok.line,
+                        "'else' without a matching 'if'",
+                    ));
+                }
+                "break" | "continue" => {
+                    let is_break = tok.text.as_str() == "break";
+                    self.bump();
+                    self.expect_sym(";")?;
+                    if self.loops.is_empty() {
+                        return Err(self.err_at(
+                            tok.line,
+                            format!("'{}' outside a loop", tok.text)
+                                .as_str(),
+                        ));
+                    }
+                    let ctx = self.loops[self.loops.len() - 1];
+                    let target = if is_break {
+                        ctx.break_label
+                    } else {
+                        ctx.continue_label
+                    };
+                    self.b.branch(target)?;
+                    self.terminated = true;
+                    return Ok(());
+                }
+                "return" => {
+                    self.bump();
+                    let void_ret =
+                        self.cur_ret == GlslType::scalar(Base::Void);
+                    if self.eat_sym(";") {
+                        if !void_ret {
+                            return Err(self.err_at(
+                                tok.line,
+                                format!(
+                                    "return without a value from a {} function",
+                                    self.cur_ret.name()
+                                )
+                                .as_str(),
+                            ));
+                        }
+                        self.b.return_void()?;
+                    } else {
+                        if void_ret {
+                            return Err(self.err_at(
+                                tok.line,
+                                "return with a value from a void function",
+                            ));
+                        }
+                        let value = self.parse_assign_expr()?;
+                        self.expect_sym(";")?;
+                        let converted = self.convert_implicit(
+                            value,
+                            self.cur_ret,
+                            tok.line,
+                        )?;
+                        self.b.return_value(converted.id)?;
+                    }
+                    self.terminated = true;
+                    return Ok(());
+                }
+                "discard" => {
+                    if self.stage != ShaderStage::Fragment {
+                        return Err(self.err_at(
+                            tok.line,
+                            "discard outside the fragment stage",
+                        ));
+                    }
+                    self.bump();
+                    self.expect_sym(";")?;
+                    self.b.kill()?;
+                    self.terminated = true;
+                    return Ok(());
+                }
+                "const" => {
+                    self.bump();
+                    return self.parse_local_decl(true);
+                }
+                "highp" | "mediump" | "lowp" => {
+                    return self.parse_local_decl(false);
+                }
+                "precision" => {
+                    self.parse_quals()?;
+                    return Ok(());
+                }
+                _ => {}
+            }
+            // Declaration: type name ... (a type followed by
+            // '(' is a constructor expression statement).
+            // A struct specifier starts a declaration too.
+            if tok.text.as_str() == "struct" {
+                return self.parse_local_decl(false);
+            }
+            if (type_of_name(tok.text.as_str()).is_some()
+                || blocked_type_name(tok.text.as_str())
+                || self.is_struct_name(tok.text.as_str()))
+                && self.peek_at(1).kind == TokKind::Ident
+            {
+                return self.parse_local_decl(false);
+            }
+        }
+        // Expression statement: assignment, call, ++/--,
+        // comma list; the value is discarded.
+        self.parse_comma_expr()?;
+        self.expect_sym(";")
+    }
+}

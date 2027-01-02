@@ -1,0 +1,983 @@
+// Component data store + the deepened systems' behaviour
+// on PcApp: camera active list (priority order),
+// light/render active lists, anim animationUpdate
+// evaluation, script registry + lifecycle dispatch.
+// Per-group rows + accessors live in the *_store.rt
+// files and the store struct in data_store.rt (split at
+// the 1000-line rule); this file owns the shared row
+// lifecycle dispatch and re-exports the store type.
+//
+// Source semantics: playcanvas/engine (MIT)
+// src/framework/components/{camera,light,render,anim,
+// script}/{component,system}.js. CameraComponentSystem
+// keeps `cameras` sorted by priority (core/sort.js
+// sortPriority, ascending) with add on onEnable and
+// remove on onDisable/beforeremove; here the active list
+// is computed from presence + enabled state, which is the
+// same set by construction and cannot go stale.
+// AnimComponentSystem.onAnimationUpdate and
+// ScriptComponentSystem dispatch are copied below and
+// interleaved into PcApp::dispatch_phase at their
+// registration position (anim before script, as upstream).
+
+use hb_ecs::Entity;
+
+use crate::app::PcApp;
+use crate::anim_data::{
+    PcAnimData, PcAnimParameterValue, PcAnimStats,
+    PcAnimUpdateResult, PcOffscreenUpdate,
+};
+use crate::component_data::{
+    PcCameraData, PcLightData, PcRenderData,
+};
+use crate::component_kind::PcComponentKind;
+use crate::error::{PcError, PcResult};
+use crate::script_data::{
+    PcScriptAttributeValue, PcScriptData, PcScriptInstance,
+    PcScriptType,
+};
+use crate::system::PcPhase;
+
+pub use crate::data_store::PcComponentDataStore;
+
+
+macro_rules! row_index {
+    ($rows:expr, $entity:expr) => {{
+        let mut found: Option<usize> = None;
+        let mut i = 0usize;
+        while i < $rows.len() {
+            if $rows[i].0 == $entity {
+                found = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        found
+    }};
+}
+
+impl PcApp {
+    pub fn data_store(&self) -> &PcComponentDataStore {
+        &self.data
+    }
+
+    pub(crate) fn require_component(
+        &self,
+        entity: Entity,
+        kind: PcComponentKind,
+    ) -> PcResult<()> {
+        if self.has_component(entity, kind) {
+            Ok(())
+        } else {
+            Err(PcError::MissingComponent {
+                entity_bits: entity.to_bits(),
+                kind: String::from(kind.name()),
+            })
+        }
+    }
+
+    pub(crate) fn effectively_active(
+        &self,
+        entity: Entity,
+        kind: PcComponentKind,
+    ) -> bool {
+        match self.component_enabled(entity, kind) {
+            Ok(true) => self.is_enabled(entity),
+            _ => false,
+        }
+    }
+
+    // ---- row lifecycle (called from entity_ops) -----------
+
+    /// initializeComponentData slice: default typed row for
+    /// the five deepened kinds, inserted before onEnable
+    /// fires so the row exists for the whole lifetime.
+    /// Script rows take the next execution order here
+    /// (ScriptComponentSystem.initializeComponentData).
+    pub(crate) fn insert_default_data(
+        &mut self,
+        entity: Entity,
+        kind: PcComponentKind,
+    ) {
+        match kind {
+            PcComponentKind::Camera => {
+                self.data.cameras.push((entity, PcCameraData::new()));
+            }
+            PcComponentKind::Light => {
+                self.data.lights.push((entity, PcLightData::new()));
+            }
+            PcComponentKind::Render => {
+                self.data.renders.push((entity, PcRenderData::new()));
+            }
+            PcComponentKind::Anim => {
+                self.data.anims.push((entity, PcAnimData::new()));
+            }
+            PcComponentKind::Script => {
+                let order = self.next_script_execution_order;
+                self.next_script_execution_order += 1;
+                self.data.scripts.push((entity, PcScriptData::new(order)));
+            }
+            PcComponentKind::Model
+            | PcComponentKind::Collision
+            | PcComponentKind::RigidBody => {
+                self.insert_model_physics_data(entity, kind)
+            }
+            PcComponentKind::Joint | PcComponentKind::Animation | PcComponentKind::AudioListener | PcComponentKind::Zone => self.insert_joint_animation_data(entity, kind),
+            PcComponentKind::Sound
+            | PcComponentKind::ParticleSystem => {
+                self.insert_sound_particle_data(entity, kind)
+            }
+            PcComponentKind::Screen | PcComponentKind::Element => {
+                self.insert_screen_element_data(entity, kind)
+            }
+            PcComponentKind::Button
+            | PcComponentKind::ScrollView
+            | PcComponentKind::Scrollbar => {
+                self.insert_button_scroll_data(entity, kind)
+            }
+            _ => self.insert_sprite_layout_data(entity, kind),
+        }
+    }
+
+    /// onBeforeRemove slice, after the beforeremove hook:
+    /// script instances get their destroy hook (upstream
+    /// ScriptComponent.onBeforeRemove destroys scripts),
+    /// then the row drops. Camera/light/render/anim rows
+    /// simply leave the active sets with presence.
+    pub(crate) fn remove_data(
+        &mut self,
+        entity: Entity,
+        kind: PcComponentKind,
+    ) -> PcResult<()> {
+        match kind {
+            PcComponentKind::Camera => {
+                if let Some(i) = row_index!(self.data.cameras, entity) {
+                    self.data.cameras.remove(i);
+                }
+            }
+            PcComponentKind::Light => {
+                if let Some(i) = row_index!(self.data.lights, entity) {
+                    self.data.lights.remove(i);
+                }
+            }
+            PcComponentKind::Render => {
+                if let Some(i) = row_index!(self.data.renders, entity) {
+                    self.data.renders.remove(i);
+                }
+            }
+            PcComponentKind::Anim => {
+                if let Some(i) = row_index!(self.data.anims, entity) {
+                    self.data.anims.remove(i);
+                }
+            }
+            PcComponentKind::Script => {
+                if let Some(i) = row_index!(self.data.scripts, entity) {
+                    // Upstream onBeforeRemove destroy()s every
+                    // script: the 'disable' half is delivered
+                    // by entity_ops before this row drops
+                    // (remove_component / destroy wave), and
+                    // 'destroy' fires here even for instances
+                    // that never initialized.
+                    let row = self.data.scripts.remove(i).1;
+                    let mut s = 0usize;
+                    while s < row.instances.len() {
+                        let instance = &row.instances[s];
+                        if let Some(hook) = self
+                            .script_hooks(instance.name.as_str())
+                            .and_then(|h| h.destroy)
+                        {
+                            hook(
+                                &mut self.app,
+                                entity,
+                                instance.name.as_str(),
+                                0.0,
+                            )?;
+                        }
+                        s += 1;
+                    }
+                }
+            }
+            PcComponentKind::Model
+            | PcComponentKind::Collision
+            | PcComponentKind::RigidBody => {
+                self.remove_model_physics_data(entity, kind)
+            }
+            PcComponentKind::Joint | PcComponentKind::Animation | PcComponentKind::AudioListener | PcComponentKind::Zone => self.remove_joint_animation_data(entity, kind),
+            PcComponentKind::Sound
+            | PcComponentKind::ParticleSystem => {
+                self.remove_sound_particle_data(entity, kind)
+            }
+            PcComponentKind::Screen | PcComponentKind::Element => {
+                self.remove_screen_element_data(entity, kind)
+            }
+            PcComponentKind::Button
+            | PcComponentKind::ScrollView
+            | PcComponentKind::Scrollbar => {
+                self.remove_button_scroll_data(entity, kind)
+            }
+            _ => self.remove_sprite_layout_data(entity, kind),
+        }
+        Ok(())
+    }
+
+    /// cloneComponent slice for the five kinds: typed rows
+    /// copied onto the clone (already addComponent-ed),
+    /// rootBone pointing at the source entity remapped to
+    /// the clone (resolveDuplicatedEntityReferenceProperties
+    /// slice), script instances copied un-initialized with
+    /// the clone's fresh execution order, anim runtime
+    /// time reset.
+    pub(crate) fn copy_component_data(
+        &mut self,
+        from: Entity,
+        to: Entity,
+    ) -> PcResult<()> {
+        if let Some(i) = row_index!(self.data.cameras, from) {
+            let data = self.data.cameras[i].1.clone();
+            if let Some(j) = row_index!(self.data.cameras, to) {
+                self.data.cameras[j].1 = data;
+            }
+        }
+        if let Some(i) = row_index!(self.data.lights, from) {
+            let data = self.data.lights[i].1.clone();
+            if let Some(j) = row_index!(self.data.lights, to) {
+                self.data.lights[j].1 = data;
+            }
+        }
+        if let Some(i) = row_index!(self.data.renders, from) {
+            let mut data = self.data.renders[i].1.clone();
+            if data.root_bone == Some(from) {
+                data.root_bone = Some(to);
+            }
+            if let Some(j) = row_index!(self.data.renders, to) {
+                self.data.renders[j].1 = data;
+            }
+        }
+        if let Some(i) = row_index!(self.data.anims, from) {
+            let mut data = self.data.anims[i].1.clone();
+            if data.root_bone == Some(from) {
+                data.root_bone = Some(to);
+            }
+            data.time = 0.0;
+            data.evaluation_offscreen = false;
+            let interval = data.evaluation_interval;
+            if let Some(j) = row_index!(self.data.anims, to) {
+                self.data.anims[j].1 = data;
+            }
+            if interval > 1 {
+                self.assign_anim_phase(to, interval);
+            }
+        }
+        if let Some(i) = row_index!(self.data.scripts, from) {
+            let instances = self.data.scripts[i].1.instances.clone();
+            if let Some(j) = row_index!(self.data.scripts, to) {
+                let mut copied: Vec<PcScriptInstance> = Vec::new();
+                let mut s = 0usize;
+                while s < instances.len() {
+                    let mut instance = instances[s].clone();
+                    instance.initialized = false;
+                    instance.post_initialized = false;
+                    copied.push(instance);
+                    s += 1;
+                }
+                self.data.scripts[j].1.instances = copied;
+            }
+        }
+        self.copy_model_physics_data(from, to);
+        self.copy_joint_animation_data(from, to);
+        self.copy_sound_particle_data(from, to);
+        self.copy_screen_element_data(from, to);
+        self.copy_button_scroll_data(from, to);
+        self.copy_sprite_layout_data(from, to);
+        Ok(())
+    }
+
+    // ---- typed data access ----------------------------------
+
+    pub fn camera_data(&self, entity: Entity) -> PcResult<PcCameraData> {
+        self.require_component(entity, PcComponentKind::Camera)?;
+        match row_index!(self.data.cameras, entity) {
+            Some(i) => Ok(self.data.cameras[i].1.clone()),
+            None => Err(PcError::MissingComponent {
+                entity_bits: entity.to_bits(),
+                kind: String::from("camera"),
+            }),
+        }
+    }
+
+    pub fn set_camera_data(
+        &mut self,
+        entity: Entity,
+        data: PcCameraData,
+    ) -> PcResult<()> {
+        self.require_live("set camera data")?;
+        self.require_component(entity, PcComponentKind::Camera)?;
+        data.validate()?;
+        match row_index!(self.data.cameras, entity) {
+            Some(i) => {
+                self.data.cameras[i].1 = data;
+                Ok(())
+            }
+            None => Err(PcError::MissingComponent {
+                entity_bits: entity.to_bits(),
+                kind: String::from("camera"),
+            }),
+        }
+    }
+
+    pub fn light_data(&self, entity: Entity) -> PcResult<PcLightData> {
+        self.require_component(entity, PcComponentKind::Light)?;
+        match row_index!(self.data.lights, entity) {
+            Some(i) => Ok(self.data.lights[i].1.clone()),
+            None => Err(PcError::MissingComponent {
+                entity_bits: entity.to_bits(),
+                kind: String::from("light"),
+            }),
+        }
+    }
+
+    pub fn set_light_data(
+        &mut self,
+        entity: Entity,
+        data: PcLightData,
+    ) -> PcResult<()> {
+        self.require_live("set light data")?;
+        self.require_component(entity, PcComponentKind::Light)?;
+        data.validate()?;
+        match row_index!(self.data.lights, entity) {
+            Some(i) => {
+                self.data.lights[i].1 = data;
+                Ok(())
+            }
+            None => Err(PcError::MissingComponent {
+                entity_bits: entity.to_bits(),
+                kind: String::from("light"),
+            }),
+        }
+    }
+
+    pub fn render_data(&self, entity: Entity) -> PcResult<PcRenderData> {
+        self.require_component(entity, PcComponentKind::Render)?;
+        match row_index!(self.data.renders, entity) {
+            Some(i) => Ok(self.data.renders[i].1.clone()),
+            None => Err(PcError::MissingComponent {
+                entity_bits: entity.to_bits(),
+                kind: String::from("render"),
+            }),
+        }
+    }
+
+    pub fn set_render_data(
+        &mut self,
+        entity: Entity,
+        data: PcRenderData,
+    ) -> PcResult<()> {
+        self.require_live("set render data")?;
+        self.require_component(entity, PcComponentKind::Render)?;
+        data.validate()?;
+        match row_index!(self.data.renders, entity) {
+            Some(i) => {
+                self.data.renders[i].1 = data;
+                Ok(())
+            }
+            None => Err(PcError::MissingComponent {
+                entity_bits: entity.to_bits(),
+                kind: String::from("render"),
+            }),
+        }
+    }
+
+    pub fn anim_data(&self, entity: Entity) -> PcResult<PcAnimData> {
+        self.require_component(entity, PcComponentKind::Anim)?;
+        match row_index!(self.data.anims, entity) {
+            Some(i) => Ok(self.data.anims[i].1.clone()),
+            None => Err(PcError::MissingComponent {
+                entity_bits: entity.to_bits(),
+                kind: String::from("anim"),
+            }),
+        }
+    }
+
+    /// Replacing anim data whose evaluationInterval changed
+    /// reassigns the spread phase (evaluationInterval
+    /// setter upstream), overriding the supplied phase.
+    pub fn set_anim_data(
+        &mut self,
+        entity: Entity,
+        data: PcAnimData,
+    ) -> PcResult<()> {
+        self.require_live("set anim data")?;
+        self.require_component(entity, PcComponentKind::Anim)?;
+        data.validate()?;
+        match row_index!(self.data.anims, entity) {
+            Some(i) => {
+                let changed = self.data.anims[i].1.evaluation_interval
+                    != data.evaluation_interval;
+                let interval = data.evaluation_interval;
+                self.data.anims[i].1 = data;
+                if changed {
+                    self.assign_anim_phase(entity, interval);
+                }
+                Ok(())
+            }
+            None => Err(PcError::MissingComponent {
+                entity_bits: entity.to_bits(),
+                kind: String::from("anim"),
+            }),
+        }
+    }
+
+    pub fn script_data(&self, entity: Entity) -> PcResult<PcScriptData> {
+        self.require_component(entity, PcComponentKind::Script)?;
+        match row_index!(self.data.scripts, entity) {
+            Some(i) => Ok(self.data.scripts[i].1.clone()),
+            None => Err(PcError::MissingComponent {
+                entity_bits: entity.to_bits(),
+                kind: String::from("script"),
+            }),
+        }
+    }
+
+    // ---- anim system -----------------------------------------
+
+    pub fn anim_update_index(&self) -> u64 {
+        self.anim_update_index
+    }
+
+    pub fn anim_stats(&self) -> PcAnimStats {
+        self.anim_stats
+    }
+
+    fn assign_anim_phase(&mut self, entity: Entity, interval: u32) {
+        let mut count = 0u32;
+        let mut found = false;
+        let mut i = 0usize;
+        while i < self.anim_phase_counters.len() {
+            if self.anim_phase_counters[i].0 == interval {
+                count = self.anim_phase_counters[i].1;
+                self.anim_phase_counters[i].1 += 1;
+                found = true;
+                break;
+            }
+            i += 1;
+        }
+        if !found {
+            self.anim_phase_counters.push((interval, 1));
+        }
+        if let Some(row) = row_index!(self.data.anims, entity) {
+            self.data.anims[row].1.evaluation_phase = if interval == 0 {
+                0
+            } else {
+                count % interval
+            };
+        }
+    }
+
+    /// AnimComponentSystem.onAnimationUpdate(dt): update
+    /// index increments first, then every enabled+playing
+    /// component updates; stats count evaluated / offscreen
+    /// / interval-skipped. Component update algorithm
+    /// copied from AnimComponent.update.
+    pub(crate) fn dispatch_anim_update(&mut self, dt: f32) {
+        self.anim_update_index += 1;
+        let mut stats = PcAnimStats {
+            evaluated: 0,
+            offscreen: 0,
+            interval_skipped: 0,
+        };
+        let mut i = 0usize;
+        while i < self.data.anims.len() {
+            let entity = self.data.anims[i].0;
+            let active =
+                self.effectively_active(entity, PcComponentKind::Anim);
+            if active && self.data.anims[i].1.playing {
+                let result = self.update_one_anim(i, dt);
+                match result {
+                    PcAnimUpdateResult::Evaluated => stats.evaluated += 1,
+                    PcAnimUpdateResult::Offscreen => stats.offscreen += 1,
+                    PcAnimUpdateResult::Interval => {
+                        stats.interval_skipped += 1
+                    }
+                }
+            }
+            i += 1;
+        }
+        self.anim_stats = stats;
+    }
+
+    fn update_one_anim(
+        &mut self,
+        row: usize,
+        dt: f32,
+    ) -> PcAnimUpdateResult {
+        let mut result = PcAnimUpdateResult::Evaluated;
+        {
+            let data = &mut self.data.anims[row].1;
+            if data.offscreen_update != PcOffscreenUpdate::Full
+                && !data.rendered_last_frame
+            {
+                data.evaluation_offscreen = true;
+                if data.offscreen_update == PcOffscreenUpdate::None {
+                    // Early return upstream: no time advance,
+                    // triggers not consumed.
+                    return PcAnimUpdateResult::Offscreen;
+                }
+                result = PcAnimUpdateResult::Offscreen;
+            }
+            if result == PcAnimUpdateResult::Evaluated {
+                let interval = data.evaluation_interval;
+                if interval > 1
+                    && !data.evaluation_offscreen
+                    && (self.anim_update_index
+                        + data.evaluation_phase as u64)
+                        % interval as u64
+                        != 0
+                {
+                    result = PcAnimUpdateResult::Interval;
+                } else {
+                    data.evaluation_offscreen = false;
+                }
+            }
+            // Layers update with dt * |speed| in every
+            // non-early-return path; evaluate flag only
+            // gates pose evaluation in the anim line.
+            data.time += dt * data.speed.abs();
+            let mut p = 0usize;
+            while p < data.parameters.len() {
+                if data.parameters[p].consumed_trigger {
+                    data.parameters[p].value =
+                        PcAnimParameterValue::Trigger(false);
+                    data.parameters[p].consumed_trigger = false;
+                }
+                p += 1;
+            }
+        }
+        result
+    }
+
+    // ---- script system ---------------------------------------
+
+    pub fn script_preloading(&self) -> bool {
+        self.script_preloading
+    }
+
+    /// ScriptRegistry.add slice: register one script type.
+    /// Duplicate name is loud.
+    pub fn register_script_type(
+        &mut self,
+        script_type: PcScriptType,
+    ) -> PcResult<()> {
+        self.require_live("register script type")?;
+        script_type.validate()?;
+        if self.script_type(script_type.name.as_str()).is_some() {
+            return Err(PcError::DuplicateScript {
+                entity_bits: 0,
+                name: script_type.name.clone(),
+            });
+        }
+        self.script_types.push(script_type);
+        Ok(())
+    }
+
+    pub fn script_type(&self, name: &str) -> Option<PcScriptType> {
+        let mut i = 0usize;
+        while i < self.script_types.len() {
+            if self.script_types[i].name.as_str() == name {
+                return Some(self.script_types[i].clone());
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn script_hooks(
+        &self,
+        name: &str,
+    ) -> Option<crate::script_data::PcScriptHooks> {
+        match self.script_type(name) {
+            Some(t) => Some(t.hooks),
+            None => None,
+        }
+    }
+
+    /// ScriptComponent.create(name, {enabled, attributes}).
+    /// After start, an effectively-enabled instance
+    /// initializes immediately (initialize +
+    /// postInitialize), as upstream create past preload.
+    pub fn create_script(
+        &mut self,
+        entity: Entity,
+        name: &str,
+        enabled: bool,
+        attributes: Vec<(String, PcScriptAttributeValue)>,
+    ) -> PcResult<()> {
+        self.require_live("create script")?;
+        self.require_component(entity, PcComponentKind::Script)?;
+        let script_type = match self.script_type(name) {
+            Some(t) => t,
+            None => {
+                return Err(PcError::UnknownScriptType(String::from(name)))
+            }
+        };
+        let row = match row_index!(self.data.scripts, entity) {
+            Some(i) => i,
+            None => {
+                return Err(PcError::MissingComponent {
+                    entity_bits: entity.to_bits(),
+                    kind: String::from("script"),
+                })
+            }
+        };
+        if self.data.scripts[row].1.has(name) {
+            return Err(PcError::DuplicateScript {
+                entity_bits: entity.to_bits(),
+                name: String::from(name),
+            });
+        }
+        let built = script_type.build_attributes(&attributes)?;
+        // Entity attributes (override or schema default)
+        // must name a live entity of this app, same loud
+        // rule as set_script_attribute; upstream resolves
+        // the guid and silently nulls a miss. Checked
+        // before the instance exists, never half-applied.
+        let mut a = 0usize;
+        while a < built.len() {
+            if let PcScriptAttributeValue::Entity(Some(target)) =
+                built[a].1
+            {
+                if self.record(target).is_none() {
+                    return Err(PcError::invalid_data(
+                        "script",
+                        built[a].0.as_str(),
+                        "entity attribute reference is not a live entity",
+                    ));
+                }
+            }
+            a += 1;
+        }
+        self.data.scripts[row].1.instances.push(PcScriptInstance {
+            name: String::from(name),
+            enabled,
+            attributes: built,
+            initialized: false,
+            post_initialized: false,
+        });
+        if self.started
+            && enabled
+            && self.effectively_active(entity, PcComponentKind::Script)
+        {
+            self.initialize_script_instance(entity, name)?;
+            self.post_initialize_script_instance(entity, name)?;
+        }
+        Ok(())
+    }
+
+    /// ScriptComponent.destroy(name): upstream sets
+    /// instance.enabled = false first (the setter fires
+    /// 'disable' when the instance was effectively
+    /// enabled), then fires 'destroy' on the instance
+    /// whether or not it ever initialized. Instance
+    /// removed before either hook so hooks cannot observe
+    /// a half-destroyed row.
+    pub fn destroy_script(
+        &mut self,
+        entity: Entity,
+        name: &str,
+    ) -> PcResult<()> {
+        self.require_live("destroy script")?;
+        self.require_component(entity, PcComponentKind::Script)?;
+        let row = match row_index!(self.data.scripts, entity) {
+            Some(i) => i,
+            None => {
+                return Err(PcError::MissingComponent {
+                    entity_bits: entity.to_bits(),
+                    kind: String::from("script"),
+                })
+            }
+        };
+        let at = match self.data.scripts[row].1.find(name) {
+            Some(i) => i,
+            None => {
+                return Err(PcError::MissingScript {
+                    entity_bits: entity.to_bits(),
+                    name: String::from(name),
+                })
+            }
+        };
+        let was_effectively_enabled = self.data.scripts[row].1
+            .instances[at]
+            .enabled
+            && self.effectively_active(entity, PcComponentKind::Script);
+        let _instance = self.data.scripts[row].1.instances.remove(at);
+        if was_effectively_enabled {
+            if let Some(hook) =
+                self.script_hooks(name).and_then(|h| h.on_disable)
+            {
+                hook(&mut self.app, entity, name, 0.0)?;
+            }
+        }
+        if let Some(hook) = self.script_hooks(name).and_then(|h| h.destroy)
+        {
+            hook(&mut self.app, entity, name, 0.0)?;
+        }
+        Ok(())
+    }
+
+    /// Script.enabled setter slice, upstream order
+    /// (script/script.js): the 'enable'/'disable' event
+    /// fires first when effectively active, then a first
+    /// enable after start initializes and postInitializes
+    /// (preloading defers initialize to the systems
+    /// dispatch, as in the enable-wave path).
+    pub fn set_script_enabled(
+        &mut self,
+        entity: Entity,
+        name: &str,
+        enabled: bool,
+    ) -> PcResult<()> {
+        self.require_live("set script enabled")?;
+        self.require_component(entity, PcComponentKind::Script)?;
+        let row = match row_index!(self.data.scripts, entity) {
+            Some(i) => i,
+            None => {
+                return Err(PcError::MissingComponent {
+                    entity_bits: entity.to_bits(),
+                    kind: String::from("script"),
+                })
+            }
+        };
+        let at = match self.data.scripts[row].1.find(name) {
+            Some(i) => i,
+            None => {
+                return Err(PcError::MissingScript {
+                    entity_bits: entity.to_bits(),
+                    name: String::from(name),
+                })
+            }
+        };
+        if self.data.scripts[row].1.instances[at].enabled == enabled {
+            return Ok(());
+        }
+        self.data.scripts[row].1.instances[at].enabled = enabled;
+        let active =
+            self.effectively_active(entity, PcComponentKind::Script);
+        if active {
+            let hook = self.script_hooks(name).and_then(|h| {
+                if enabled {
+                    h.on_enable
+                } else {
+                    h.on_disable
+                }
+            });
+            if let Some(hook) = hook {
+                hook(&mut self.app, entity, name, 0.0)?;
+            }
+        }
+        if self.started && enabled && active {
+            self.initialize_script_instance(entity, name)?;
+            self.post_initialize_script_instance(entity, name)?;
+        }
+        Ok(())
+    }
+
+    pub fn find_script(
+        &self,
+        entity: Entity,
+        name: &str,
+    ) -> Option<PcScriptInstance> {
+        let row = row_index!(self.data.scripts, entity)?;
+        let at = self.data.scripts[row].1.find(name)?;
+        Some(self.data.scripts[row].1.instances[at].clone())
+    }
+
+    pub fn has_script(&self, entity: Entity, name: &str) -> bool {
+        self.find_script(entity, name).is_some()
+    }
+
+    pub fn scripts_of(&self, entity: Entity) -> Vec<PcScriptInstance> {
+        match row_index!(self.data.scripts, entity) {
+            Some(row) => self.data.scripts[row].1.instances.clone(),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn move_script(
+        &mut self,
+        entity: Entity,
+        name: &str,
+        index: usize,
+    ) -> PcResult<()> {
+        self.require_live("move script")?;
+        self.require_component(entity, PcComponentKind::Script)?;
+        match row_index!(self.data.scripts, entity) {
+            Some(row) => self.data.scripts[row]
+                .1
+                .move_instance(entity.to_bits(), name, index),
+            None => Err(PcError::MissingComponent {
+                entity_bits: entity.to_bits(),
+                kind: String::from("script"),
+            }),
+        }
+    }
+
+    fn initialize_script_instance(
+        &mut self,
+        entity: Entity,
+        name: &str,
+    ) -> PcResult<()> {
+        let row = match row_index!(self.data.scripts, entity) {
+            Some(i) => i,
+            None => return Ok(()),
+        };
+        let at = match self.data.scripts[row].1.find(name) {
+            Some(i) => i,
+            None => return Ok(()),
+        };
+        if self.data.scripts[row].1.instances[at].initialized
+            || !self.data.scripts[row].1.instances[at].enabled
+        {
+            return Ok(());
+        }
+        // _initialized set before the call, upstream order.
+        self.data.scripts[row].1.instances[at].initialized = true;
+        if let Some(hook) =
+            self.script_hooks(name).and_then(|h| h.initialize)
+        {
+            hook(&mut self.app, entity, name, 0.0)?;
+        }
+        Ok(())
+    }
+
+    fn post_initialize_script_instance(
+        &mut self,
+        entity: Entity,
+        name: &str,
+    ) -> PcResult<()> {
+        let row = match row_index!(self.data.scripts, entity) {
+            Some(i) => i,
+            None => return Ok(()),
+        };
+        let at = match self.data.scripts[row].1.find(name) {
+            Some(i) => i,
+            None => return Ok(()),
+        };
+        let instance = &self.data.scripts[row].1.instances[at];
+        if !instance.initialized
+            || instance.post_initialized
+            || !instance.enabled
+        {
+            return Ok(());
+        }
+        self.data.scripts[row].1.instances[at].post_initialized = true;
+        if let Some(hook) =
+            self.script_hooks(name).and_then(|h| h.post_initialize)
+        {
+            hook(&mut self.app, entity, name, 0.0)?;
+        }
+        Ok(())
+    }
+
+    /// Script components in execution order (stable).
+    fn script_entities_in_order(&self) -> Vec<Entity> {
+        let mut rows: Vec<(u64, Entity)> = Vec::new();
+        let mut i = 0usize;
+        while i < self.data.scripts.len() {
+            rows.push((
+                self.data.scripts[i].1.execution_order,
+                self.data.scripts[i].0,
+            ));
+            i += 1;
+        }
+        let mut a = 1usize;
+        while a < rows.len() {
+            let mut b = a;
+            while b > 0 && rows[b - 1].0 > rows[b].0 {
+                let tmp = rows[b - 1];
+                rows[b - 1] = rows[b];
+                rows[b] = tmp;
+                b -= 1;
+            }
+            a += 1;
+        }
+        let mut out: Vec<Entity> = Vec::new();
+        let mut c = 0usize;
+        while c < rows.len() {
+            out.push(rows[c].1);
+            c += 1;
+        }
+        out
+    }
+
+    /// ScriptComponentSystem phase dispatch. Initialize
+    /// ends preloading first (upstream _onInitialize);
+    /// update/postUpdate first initialize any instance
+    /// enabled since start (entity/component enable waves
+    /// reach scripts through _checkState upstream; the
+    /// ensure step is the same observable order: initialize
+    /// and postInitialize before its first update).
+    pub(crate) fn dispatch_script_phase(
+        &mut self,
+        phase: PcPhase,
+        dt: f32,
+    ) -> PcResult<()> {
+        if phase == PcPhase::Initialize {
+            self.script_preloading = false;
+        }
+        let entities = self.script_entities_in_order();
+        let mut e = 0usize;
+        while e < entities.len() {
+            let entity = entities[e];
+            if self.effectively_active(entity, PcComponentKind::Script) {
+                let names: Vec<String> = self
+                    .scripts_of(entity)
+                    .iter()
+                    .map(|s| s.name.clone())
+                    .collect();
+                let mut s = 0usize;
+                while s < names.len() {
+                    let name = names[s].as_str();
+                    match phase {
+                        PcPhase::Initialize => {
+                            self.initialize_script_instance(entity, name)?;
+                        }
+                        PcPhase::PostInitialize => {
+                            self.post_initialize_script_instance(
+                                entity, name,
+                            )?;
+                        }
+                        PcPhase::Update | PcPhase::PostUpdate => {
+                            self.initialize_script_instance(entity, name)?;
+                            self.post_initialize_script_instance(
+                                entity, name,
+                            )?;
+                            let enabled = match self.find_script(entity, name)
+                            {
+                                Some(inst) => {
+                                    inst.enabled && inst.initialized
+                                }
+                                None => false,
+                            };
+                            if enabled {
+                                let hook =
+                                    self.script_hooks(name).and_then(|h| {
+                                        if phase == PcPhase::Update {
+                                            h.update
+                                        } else {
+                                            h.post_update
+                                        }
+                                    });
+                                if let Some(hook) = hook {
+                                    hook(&mut self.app, entity, name, dt)?;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    s += 1;
+                }
+            }
+            e += 1;
+        }
+        Ok(())
+    }
+}

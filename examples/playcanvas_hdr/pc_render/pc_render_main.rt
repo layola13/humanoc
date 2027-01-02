@@ -1,0 +1,649 @@
+// playcanvas_hdr pc-render: the HDR example scene drawn
+// for real through the PlayCanvas lit program on
+// hb_gpu/SwiftShader (not bob, not a preview, never in
+// the similarity ledger; bob traced stays acceptance).
+//
+// Chain: extract_scene.ml expands the 51 true-asset parts
+// from the baked GLBs (world vertices, PBR factors,
+// diffuse/emissive PNG textures decoded to RGBA) into
+// scene.bin; this program builds ONE standard-material
+// lit variant (diffuse+emissive textured frontend via
+// hb_pc_graphics apply_standard_frontend, envAtlas
+// reflection/ambient source, one directional fill light,
+// scene defines TONEMAP=ACES GAMMA=SRGB FOG=NONE from the
+// upstream CameraFrame HDR setup), assembles the lit
+// VS/PS text, lowers both stages through hb_pc_spirv
+// (lower_glsl_subset, the Shader.ready door), links the
+// pair through hb_gpu spirv_lit_link, packs per-draw
+// uniform blocks by reflected member name (unknown member
+// = loud, never zero-fed), and pc_render_device draws
+// every part with depth into 854x480 on SwiftShader.
+//
+// Scene values, labelled: upstream HDR has NO light
+// entity (helipad envAtlas + exposure 1.2 only). The env
+// atlas image itself is not sampled here (atlas layout /
+// RGBP decode blocked, named): the env sampler reads a
+// constant grey-blue, skyboxIntensity carries the ambient
+// level, and one directional fill from the host fill
+// position (main.rt HOST_FILL, bob->pc frame) stands in
+// for the env directionality. Camera is the host
+// calibrated framing (main.rt HOST_CAMERA, bob z-up
+// (x,-z,y) -> pc (x,z,-y)), fov 80, far 1500 upstream.
+// Blocked, named, not faked: HDR present / colorLUT /
+// bloom / vignette post chain, envAtlas true sampling,
+// alpha-BLEND glass (degenerated in the bake, as in bob),
+// transmission/refraction, shadows (no shadow-casting
+// light upstream), MSAA samples 4 (single sample here).
+//
+// Phase markers on stdout (driver timestamps them):
+//   phase scene-loaded / assembled / lowered / linked /
+//   device-up / uploaded / drawn / done
+// Usage: pc_render_hdr <scene.bin> <out.ppm> [--dump]
+
+mod pc_render_device;
+mod pc_render_handles;
+mod pc_render_scene;
+mod pc_render_submit;
+
+use hb_pc_graphics::{
+    apply_standard_frontend, assemble_lit_program,
+    LitAssemblyOptions, LitLightOptions,
+    StandardFrontendOptions, StandardMapOptions,
+};
+use hb_pc_spirv::{lower_glsl_subset, Base, ShaderStage};
+use hb_gpu::spirv_consume::plan_spirv_module;
+use hb_gpu::spirv_lit_gate::LitPair;
+use hb_gpu::spirv_lit_link::{link_lit_pair, LinkedKind, LitLinkPlan};
+
+use pc_render_scene::{load_scene, PcDraw, PcScene};
+
+// Host calibrated camera/fill (main.rt), bob z-up -> pc
+// Y-up via (x, z, -y).
+const CAMERA_AT: [f32; 3] = [65.0, 35.0, 115.0];
+const CAMERA_LOOK: [f32; 3] = [-55.0, 22.0, -30.0];
+const FILL_AT: [f32; 3] = [-40.0, 90.0, 160.0];
+const FILL_LOOK: [f32; 3] = [0.0, 30.0, 0.0];
+const FOV_DEG: f32 = 80.0;
+const NEAR: f32 = 0.5;
+const FAR: f32 = 1500.0;
+const EXPOSURE: f32 = 1.2;
+const WIDTH: u32 = 854;
+const HEIGHT: u32 = 480;
+
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn norm(a: [f32; 3]) -> [f32; 3] {
+    let l = dot(a, a).sqrt();
+    [a[0] / l, a[1] / l, a[2] / l]
+}
+
+// Column-major mat4 helpers (GLSL/std140 layout).
+fn mat_identity() -> [f32; 16] {
+    let mut m = [0.0f32; 16];
+    m[0] = 1.0;
+    m[5] = 1.0;
+    m[10] = 1.0;
+    m[15] = 1.0;
+    m
+}
+fn mat_mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+    let mut m = [0.0f32; 16];
+    let mut c = 0usize;
+    while c < 4 {
+        let mut r = 0usize;
+        while r < 4 {
+            let mut s = 0.0f32;
+            let mut k = 0usize;
+            while k < 4 {
+                s += a[k * 4 + r] * b[c * 4 + k];
+                k += 1;
+            }
+            m[c * 4 + r] = s;
+            r += 1;
+        }
+        c += 1;
+    }
+    m
+}
+fn mat_view(eye: [f32; 3], look: [f32; 3]) -> [f32; 16] {
+    let fwd = norm(sub(look, eye));
+    let right = norm(cross(fwd, [0.0, 1.0, 0.0]));
+    let up = cross(right, fwd);
+    let mut m = mat_identity();
+    m[0] = right[0];
+    m[4] = right[1];
+    m[8] = right[2];
+    m[1] = up[0];
+    m[5] = up[1];
+    m[9] = up[2];
+    m[2] = -fwd[0];
+    m[6] = -fwd[1];
+    m[10] = -fwd[2];
+    m[12] = -dot(right, eye);
+    m[13] = -dot(up, eye);
+    m[14] = dot(fwd, eye);
+    m
+}
+// Vulkan clip: y flipped vs GL, depth [0,1].
+fn mat_proj() -> [f32; 16] {
+    let aspect = (WIDTH as f32) / (HEIGHT as f32);
+    let t = 1.0 / (FOV_DEG * 0.5 * 3.14159265 / 180.0).tan();
+    let mut m = [0.0f32; 16];
+    m[0] = t / aspect;
+    m[5] = -t;
+    m[10] = FAR / (NEAR - FAR);
+    m[11] = -1.0;
+    m[14] = (FAR * NEAR) / (NEAR - FAR);
+    m
+}
+
+#[derive(Drop, Clone, Copy)]
+pub struct SceneValues {
+    pub view: [f32; 16],
+    pub proj: [f32; 16],
+    pub view_proj: [f32; 16],
+    pub light_direction: [f32; 3],
+}
+
+fn scene_values() -> SceneValues {
+    let view = mat_view(CAMERA_AT, CAMERA_LOOK);
+    let proj = mat_proj();
+    SceneValues {
+        view,
+        proj,
+        view_proj: mat_mul(&proj, &view),
+        light_direction: norm(sub(FILL_LOOK, FILL_AT)),
+    }
+}
+
+fn build_program() -> Result<LitLinkPlan, String> {
+    let mut lit = LitAssemblyOptions::new();
+    lit.use_specular = true;
+    lit.use_metalness = true;
+    lit.enable_ggx_specular = true;
+    lit.reflection_source = String::from("ENVATLASHQ");
+    lit.ambient_source = String::from("ENVALATLAS");
+    lit.use_uv = vec![true];
+    lit.use_unmodified_uv = vec![true];
+    lit.lights.push(LitLightOptions::new("DIRECTIONAL"));
+    lit.scene_defines.push((
+        String::from("TONEMAP"),
+        String::from("ACES"),
+    ));
+    lit.scene_defines
+        .push((String::from("FOG"), String::from("NONE")));
+    lit.scene_defines
+        .push((String::from("GAMMA"), String::from("SRGB")));
+    let mut std = StandardFrontendOptions::new();
+    std.metalness_tint = true;
+    let mut diffuse =
+        StandardMapOptions::textured("diffuse", "rgb");
+    diffuse.decode = String::from("decodeGamma");
+    diffuse.tint = true;
+    std.maps.push(diffuse);
+    let mut emissive =
+        StandardMapOptions::textured("emissive", "rgb");
+    emissive.decode = String::from("decodeGamma");
+    emissive.tint = true;
+    std.maps.push(emissive);
+    apply_standard_frontend(&mut lit, &std)
+        .map_err(|e| format!("standard frontend: {}", e.message))?;
+    let program = assemble_lit_program(&lit)
+        .map_err(|e| format!("assemble lit: {}", e.message))?;
+    if !program.plan.missing_chunks.is_empty() {
+        return Err(format!(
+            "assemble lit: {} missing chunks, first {}",
+            program.plan.missing_chunks.len(),
+            program.plan.missing_chunks[0]
+        ));
+    }
+    println!(
+        "phase assembled vs_bytes={} fs_bytes={} varyings={} \
+         attributes={}",
+        program.vertex_source.len(),
+        program.fragment_source.len(),
+        program.plan.varyings.len(),
+        program.plan.attributes.len()
+    );
+    let vertex = lower_glsl_subset(
+        program.vertex_source.as_str(),
+        ShaderStage::Vertex,
+    )
+    .map_err(|e| {
+        format!("lower vertex blocked={} {}", e.blocked, e.message)
+    })?;
+    let fragment = lower_glsl_subset(
+        program.fragment_source.as_str(),
+        ShaderStage::Fragment,
+    )
+    .map_err(|e| {
+        format!(
+            "lower fragment blocked={} {}",
+            e.blocked, e.message
+        )
+    })?;
+    println!(
+        "phase lowered vs_words={} fs_words={}",
+        vertex.words.len(),
+        fragment.words.len()
+    );
+    let pair = LitPair {
+        name: "hdr pc-render lit",
+        vertex_plan: plan_spirv_module(
+            &vertex.words[..],
+            "hdr vertex",
+        )?,
+        vertex_words: vertex.words.clone(),
+        vertex,
+        fragment_plan: plan_spirv_module(
+            &fragment.words[..],
+            "hdr fragment",
+        )?,
+        fragment_words: fragment.words.clone(),
+        fragment,
+    };
+    let plan = link_lit_pair(&pair)?;
+    println!(
+        "phase linked descriptors={} attributes={} \
+         matched_varyings={} remapped={}",
+        plan.descriptors.len(),
+        plan.vertex_inputs.len(),
+        plan.matched_varyings,
+        plan.remapped_bindings
+    );
+    Ok(plan)
+}
+
+fn dump_plan(plan: &LitLinkPlan) {
+    let mut i = 0usize;
+    while i < plan.vertex_inputs.len() {
+        let a = &plan.vertex_inputs[i];
+        println!(
+            "attribute {} location={} comps={} cols={}",
+            a.name, a.location, a.ty.comps, a.ty.cols
+        );
+        i += 1;
+    }
+    let mut d = 0usize;
+    while d < plan.descriptors.len() {
+        let desc = &plan.descriptors[d];
+        println!(
+            "descriptor {} set={} binding={} kind={:?} type={} \
+             block_size={} stages={}",
+            desc.name,
+            desc.set,
+            desc.binding,
+            desc.kind,
+            desc.type_name,
+            desc.block_size,
+            desc.stage_flags
+        );
+        let mut m = 0usize;
+        while m < desc.members.len() {
+            let mem = &desc.members[m];
+            println!(
+                "  member {} offset={} comps={} cols={} \
+                 array_len={}",
+                mem.name,
+                mem.offset,
+                mem.ty.comps,
+                mem.ty.cols,
+                mem.ty.array_len
+            );
+            m += 1;
+        }
+        d += 1;
+    }
+}
+
+// One uniform member's scene value (column-major floats).
+// Unknown name = None = loud error at pack time.
+fn member_values(
+    name: &str,
+    draw: &PcDraw,
+    scene: &SceneValues,
+) -> Option<Vec<f32>> {
+    let identity = mat_identity();
+    let v: Vec<f32> = match name {
+        "matrix_model" | "matrix_normal" => {
+            identity.to_vec()
+        }
+        "matrix_view" => scene.view.to_vec(),
+        "matrix_projection" => scene.proj.to_vec(),
+        "matrix_viewProjection" => scene.view_proj.to_vec(),
+        "matrix_modelViewProjection" => scene.view_proj.to_vec(),
+        "view_position" => CAMERA_AT.to_vec(),
+        "view_invProj" => identity.to_vec(),
+        "exposure" => vec![EXPOSURE],
+        "skyboxIntensity" => vec![0.55],
+        "light_globalAmbient" => vec![0.18, 0.20, 0.25],
+        "fog_color" => vec![0.0, 0.0, 0.0],
+        "fog_density" => vec![0.0],
+        "fog_start" => vec![0.0],
+        "fog_end" => vec![1000.0],
+        "camera_near" => vec![NEAR],
+        "camera_far" => vec![FAR],
+        "material_diffuse" => draw.diffuse_tint[0..3].to_vec(),
+        "material_emissive" => draw.emissive_tint.to_vec(),
+        "material_emissiveIntensity" => vec![1.0],
+        "material_metalness" => vec![draw.metalness],
+        "material_gloss" => vec![draw.gloss],
+        "material_opacity" => vec![draw.opacity],
+        "material_reflectivity" => vec![1.0],
+        "material_twoSidedLighting" => vec![0.0],
+        "material_alphaTest" => vec![0.0],
+        "material_specularityFactor" => vec![1.0],
+        "material_ior" => vec![1.5],
+        "material_ambient" => vec![1.0, 1.0, 1.0],
+        "textureBias" => vec![0.0],
+        "material_refractionIndex" => vec![1.5],
+        "material_anisotropyIntensity" => vec![0.0],
+        "material_anisotropyRotation" => vec![1.0, 0.0],
+        _ => {
+            if name.starts_with("light")
+                && name.ends_with("_direction")
+            {
+                scene.light_direction.to_vec()
+            } else if name.starts_with("light")
+                && name.ends_with("_color")
+            {
+                // Host fill colour (0.8,0.9,1) at env-fill
+                // level; upstream has no light entity.
+                vec![0.35, 0.40, 0.48]
+            } else if name.starts_with("light")
+                && name.ends_with("_position")
+            {
+                FILL_AT.to_vec()
+            } else if name.starts_with("light")
+                && name.ends_with("_radius")
+            {
+                vec![1000.0]
+            } else if name.ends_with("_shadowIntensity") {
+                vec![1.0]
+            } else {
+                return None;
+            }
+        }
+    };
+    Some(v)
+}
+
+pub fn pack_uniforms(
+    plan: &LitLinkPlan,
+    draw: &PcDraw,
+    scene: &SceneValues,
+) -> Result<Vec<Vec<u8>>, String> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut d = 0usize;
+    while d < plan.descriptors.len() {
+        let desc = &plan.descriptors[d];
+        if desc.kind != LinkedKind::UniformBuffer {
+            out.push(Vec::new());
+            d += 1;
+            continue;
+        }
+        let mut bytes = vec![0u8; desc.block_size as usize];
+        let mut m = 0usize;
+        while m < desc.members.len() {
+            let member = &desc.members[m];
+            let values = match member_values(
+                member.name.as_str(),
+                draw,
+                scene,
+            ) {
+                Some(v) => v,
+                None => {
+                    return Err(format!(
+                        "uniform member '{}' in block '{}' has \
+                         no registered scene value; register it, \
+                         never zero-feed silently",
+                        member.name, desc.name
+                    ))
+                }
+            };
+            let elements = if member.ty.array_len > 0 {
+                member.ty.array_len
+            } else {
+                1
+            };
+            let mut e = 0u32;
+            while e < elements {
+                let base = member.offset + e * member.array_stride;
+                let mut c = 0u32;
+                while c < member.ty.cols {
+                    let col_base = base + c * member.matrix_stride;
+                    let mut r = 0u32;
+                    while r < member.ty.comps {
+                        let idx =
+                            (c * member.ty.comps + r) as usize;
+                        let value = if idx < values.len() {
+                            values[idx]
+                        } else if member.ty.comps == 4 && r == 3 {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                        let at = (col_base + r * 4) as usize;
+                        if at + 4 > bytes.len() {
+                            return Err(format!(
+                                "member '{}' at {} overflows \
+                                 block '{}' size {}",
+                                member.name,
+                                at,
+                                desc.name,
+                                desc.block_size
+                            ));
+                        }
+                        let word = match member.ty.base {
+                            Base::Float => value.to_bits(),
+                            Base::Int => (value as i32) as u32,
+                            Base::UInt | Base::Bool => value as u32,
+                            Base::Void => 0,
+                        };
+                        let le = word.to_le_bytes();
+                        bytes[at] = le[0];
+                        bytes[at + 1] = le[1];
+                        bytes[at + 2] = le[2];
+                        bytes[at + 3] = le[3];
+                        r += 1;
+                    }
+                    c += 1;
+                }
+                e += 1;
+            }
+            m += 1;
+        }
+        out.push(bytes);
+        d += 1;
+    }
+    Ok(out)
+}
+
+// Vertex bytes in reflected attribute order. Scene vertex
+// layout: pos3 normal3 uv2.
+pub fn pack_vertices(
+    plan: &LitLinkPlan,
+    draw: &PcDraw,
+) -> Result<(Vec<u8>, u32, Vec<(u32, u32, u32)>), String> {
+    // (location, format, offset) slots.
+    let mut slots: Vec<(u32, u32, u32)> = Vec::new();
+    let mut stride = 0u32;
+    let mut a = 0usize;
+    while a < plan.vertex_inputs.len() {
+        let attr = &plan.vertex_inputs[a];
+        if attr.ty.array_len > 0 || attr.ty.cols != 1 {
+            return Err(format!(
+                "attribute '{}' cols={} array_len={} has no \
+                 scene vertex face",
+                attr.name, attr.ty.cols, attr.ty.array_len
+            ));
+        }
+        let format = match (attr.ty.base, attr.ty.comps) {
+            (Base::Float, 1) => 100u32,
+            (Base::Float, 2) => 103,
+            (Base::Float, 3) => 106,
+            (Base::Float, 4) => 109,
+            _ => {
+                return Err(format!(
+                    "attribute '{}' base/comps unsupported",
+                    attr.name
+                ))
+            }
+        };
+        slots.push((attr.location, format, stride));
+        stride += attr.ty.comps * 4;
+        a += 1;
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut v = 0usize;
+    while v < draw.vertex_count as usize {
+        let src = &draw.vertices[v * 8..v * 8 + 8];
+        let mut a = 0usize;
+        while a < plan.vertex_inputs.len() {
+            let attr = &plan.vertex_inputs[a];
+            let values: Vec<f32> = match attr.name.as_str() {
+                "vertex_position" => {
+                    vec![src[0], src[1], src[2], 1.0]
+                }
+                "vertex_normal" => vec![src[3], src[4], src[5]],
+                "vertex_texCoord0" => vec![src[6], src[7]],
+                "vertex_texCoord1" => vec![src[6], src[7]],
+                "vertex_color" => vec![1.0, 1.0, 1.0, 1.0],
+                "vertex_tangent" => vec![1.0, 0.0, 0.0, 1.0],
+                _ => {
+                    return Err(format!(
+                        "attribute '{}' has no registered scene \
+                         value; register it, never zero-feed",
+                        attr.name
+                    ))
+                }
+            };
+            let mut i = 0u32;
+            while i < attr.ty.comps {
+                let value = if (i as usize) < values.len() {
+                    values[i as usize]
+                } else {
+                    0.0
+                };
+                bytes.extend_from_slice(&value.to_bits().to_le_bytes());
+                i += 1;
+            }
+            a += 1;
+        }
+        v += 1;
+    }
+    Ok((bytes, stride, slots))
+}
+
+// Sampler texture choice per descriptor for one draw:
+// >=0 scene texture, -1 white, -2 black, -3 env grey.
+pub fn sampler_choice(
+    plan: &LitLinkPlan,
+    draw: &PcDraw,
+) -> Result<Vec<i32>, String> {
+    let mut out: Vec<i32> = Vec::new();
+    let mut d = 0usize;
+    while d < plan.descriptors.len() {
+        let desc = &plan.descriptors[d];
+        if desc.kind != LinkedKind::CombinedSampler {
+            out.push(-1);
+            d += 1;
+            continue;
+        }
+        let choice = if desc.name.contains("diffuse") {
+            if draw.diffuse_tex >= 0 {
+                draw.diffuse_tex
+            } else {
+                -1
+            }
+        } else if desc.name.contains("emissive") {
+            if draw.emissive_tex >= 0 {
+                draw.emissive_tex
+            } else {
+                -2
+            }
+        } else if desc.name.contains("skybox") {
+            -4
+        } else if desc.name.contains("env")
+            || desc.name.contains("Env")
+            || desc.name.contains("skybox")
+            || desc.name.contains("reflection")
+        {
+            -3
+        } else {
+            return Err(format!(
+                "sampler '{}' type {} has no registered scene \
+                 texture; register it, never substitute",
+                desc.name, desc.type_name
+            ));
+        };
+        out.push(choice);
+        d += 1;
+    }
+    Ok(out)
+}
+
+fn run() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 3 {
+        return Err(String::from(
+            "usage: pc_render_hdr <scene.bin> <out.ppm> [--dump]",
+        ));
+    }
+    let dump = args.len() > 3 && args[3] == "--dump";
+    let scene: PcScene = load_scene(args[1].as_str())?;
+    let total_verts: u32 =
+        scene.draws.iter().map(|d| d.vertex_count).sum();
+    println!(
+        "phase scene-loaded textures={} draws={} vertices={}",
+        scene.textures.len(),
+        scene.draws.len(),
+        total_verts
+    );
+    let plan = build_program()?;
+    if dump {
+        dump_plan(&plan);
+    }
+    let values = scene_values();
+    let pixels = pc_render_device::draw_scene(
+        &plan, &scene, &values, WIDTH, HEIGHT,
+    )?;
+    // PPM (P6) out; the OCaml driver converts to PNG and
+    // composites the bob comparison.
+    let mut ppm: Vec<u8> = Vec::new();
+    ppm.extend_from_slice(
+        format!("P6\n{} {}\n255\n", WIDTH, HEIGHT).as_bytes(),
+    );
+    let mut i = 0usize;
+    while i < (WIDTH as usize) * (HEIGHT as usize) {
+        ppm.push(pixels[i * 4]);
+        ppm.push(pixels[i * 4 + 1]);
+        ppm.push(pixels[i * 4 + 2]);
+        i += 1;
+    }
+    std::fs::write(args[2].as_str(), &ppm[..])
+        .map_err(|e| format!("write {}: {:?}", args[2], e))?;
+    println!("phase done out={} bytes={}", args[2], ppm.len());
+    Ok(())
+}
+
+fn main() {
+    match run() {
+        Ok(()) => {}
+        Err(e) => {
+            eprintln!("pc_render_hdr: {}", e);
+            std::process::exit(2);
+        }
+    }
+}

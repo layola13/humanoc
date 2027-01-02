@@ -1,0 +1,643 @@
+// MCP server skeleton: newline-delimited JSON-RPC over stdio, the same
+// transport shape as bob's MCP (spec/eval/render tools) and humanoit's
+// catalog-driven server (learned organisation). tools/list is generated
+// from hb_plugins_bob::automation::TOOLS — one catalog for discovery and
+// dispatch, no second hand-written list. tools/call is grant-gated.
+// human_spec is real: it renders the same catalogs the code enforces
+// (tool table, part-kind table, project-format constants, Inspector
+// seed parameters, bob primitive ledger) and needs no App. Handlers
+// that need the App (build/set_controls/...) return a loud
+// not-implemented error until hb_app assembly — never a fake success.
+
+use hb_plugins_bob::automation::{
+    authorize, grant_name, Grant, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, PROJECT_EXT,
+    PROJECT_SCHEMA, TOOLS,
+};
+use hb_plugins_bob::bob_cli::contains;
+use hb_plugins_bob::editor::PARAMS;
+use hb_plugins_bob::pipe_writer::fmt_num;
+use hb_plugins_bob::primitives::{count_by_use, MountUse, PRIMITIVES};
+use hb_plugins_bob::project::{
+    DEFAULT_CHARACTER_ID, DEFAULT_CLIP, DEFAULT_HEIGHT, DEFAULT_PARAMS_HASH,
+    DEFAULT_TOPOLOGY, POSE_CLIP, PROJECT_BLOOM_FORMAT, PROJECT_CAMERA_FORMAT,
+    PROJECT_KEYS,
+    PROJECT_LIGHT_FORMATS, PROJECT_MESH_EXTS, PROJECT_PART_FORMAT, PROJECT_RIG_KIND,
+    RIG_NONE, WHOLE_POSE_BONES,
+};
+use hb_plugins_bob::project_material::{
+    PROJECT_BACKGROUND_FORMAT, PROJECT_FUR_FORMAT, PROJECT_MAT_FORMAT,
+    PROJECT_TEXTURE_FORMAT,
+};
+use hb_plugins_bob::snapshot::{
+    EYE_REQUIRES_BIND_BONE, LIGHT_KINDS, MAX_PART_ROTATION_DEG, MAX_PART_SCALE,
+    MAX_PART_TRANSLATION, MIN_PART_SCALE, PART_KINDS,
+};
+use hb_plugins_bob::transform_spec::PROJECT_TRANSFORM_FORMAT;
+
+fn esc(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                // \u00XX, never a silent space substitution.
+                let hex = b"0123456789abcdef";
+                out.push_str("\\u00");
+                out.push(hex[((c as u32) >> 4) as usize] as char);
+                out.push(hex[((c as u32) & 15) as usize] as char);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Extract a top-level string field from a JSON line, naively but
+/// fail-closed: missing or malformed returns None, caller errors loudly.
+/// (A real JSON parser arrives with hb_app's registry code; P2 item.)
+pub fn string_field(json: &str, field: &str) -> Option<String> {
+    let mut needle = String::new();
+    needle.push_str("\"");
+    needle.push_str(field);
+    needle.push_str("\"");
+    let h = json.as_bytes();
+    let n = needle.as_bytes();
+    let mut i = 0;
+    while i + n.len() <= h.len() {
+        let mut ok = true;
+        let mut j = 0;
+        while j < n.len() {
+            if h[i + j] != n[j] {
+                ok = false;
+                break;
+            }
+            j += 1;
+        }
+        if ok {
+            let mut k = i + n.len();
+            while k < h.len() && (h[k] == b' ' || h[k] == b':' || h[k] == b'\t') {
+                k += 1;
+            }
+            if k < h.len() && h[k] == b'"' {
+                let mut bytes: Vec<u8> = Vec::new();
+                k += 1;
+                while k < h.len() && h[k] != b'"' {
+                    if h[k] == b'\\' && k + 1 < h.len() {
+                        k += 1;
+                        match h[k] {
+                            b'n' => bytes.push(b'\n'),
+                            b'r' => bytes.push(b'\r'),
+                            b't' => bytes.push(b'\t'),
+                            b'u' => return None, // shallow parser: fail closed
+                            c => bytes.push(c),
+                        }
+                    } else {
+                        bytes.push(h[k]);
+                    }
+                    k += 1;
+                }
+                if k < h.len() {
+                    return Some(String::from_utf8_lossy(&bytes).into_owned());
+                }
+                return None;
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn tools_list_json() -> String {
+    let mut out = String::new();
+    out.push_str("{\"tools\":[");
+    let mut i = 0;
+    while i < TOOLS.len() {
+        let t = &TOOLS[i];
+        if i > 0 {
+            out.push_str(",");
+        }
+        out.push_str("{\"name\":\"");
+        out.push_str(esc(t.name).as_str());
+        out.push_str("\",\"description\":\"");
+        out.push_str(esc(t.description).as_str());
+        // MCP requires inputSchema per tool; per-tool argument schemas
+        // arrive with hb_app handlers (blocked, track ledger), so the
+        // honest v1 schema is an open object, not an omitted field.
+        out.push_str("\",\"inputSchema\":{\"type\":\"object\"}");
+        out.push_str(",\"annotations\":{\"readOnlyHint\":");
+        out.push_str(if t.read_only { "true" } else { "false" });
+        out.push_str(",\"destructiveHint\":");
+        out.push_str(if t.destructive { "true" } else { "false" });
+        out.push_str(",\"openWorldHint\":");
+        out.push_str(if t.open_world { "true" } else { "false" });
+        out.push_str("}}");
+        i += 1;
+    }
+    out.push_str("]}");
+    out
+}
+
+fn bool_json(v: bool) -> &'static str {
+    if v { "true" } else { "false" }
+}
+
+fn quoted(out: &mut String, s: &str) {
+    out.push('"');
+    out.push_str(esc(s).as_str());
+    out.push('"');
+}
+
+fn str_array(out: &mut String, items: &[&str]) {
+    out.push_str("[");
+    let mut i = 0;
+    while i < items.len() {
+        if i > 0 {
+            out.push_str(",");
+        }
+        quoted(out, items[i]);
+        i += 1;
+    }
+    out.push_str("]");
+}
+
+fn num_json(v: f64) -> Result<String, String> {
+    match fmt_num(v) {
+        Ok(s) => Ok(s),
+        Err(e) => Err(e.message),
+    }
+}
+
+/// human_spec result body: MCP content text plus structuredContent
+/// rendered from the enforced tables themselves — TOOLS (the same
+/// catalog tools/list serves), PART_KINDS, the project-format
+/// constants parse_project consumes, the Inspector seed PARAMS and
+/// the bob primitive ledger. Nothing here is a second hand-written
+/// list; adding a tool/kind/key/parameter changes this output with
+/// no edit in this file. Parameter scope is stated honestly: the
+/// seed table is line 8's own, domain parameters are not merged yet.
+pub fn human_spec_json() -> Result<String, String> {
+    let mut spec = String::new();
+    spec.push_str("{\"toolCount\":");
+    spec.push_str(TOOLS.len().to_string().as_str());
+    spec.push_str(",\"tools\":[");
+    let mut i = 0;
+    while i < TOOLS.len() {
+        let t = &TOOLS[i];
+        if i > 0 {
+            spec.push_str(",");
+        }
+        spec.push_str("{\"name\":");
+        quoted(&mut spec, t.name);
+        spec.push_str(",\"group\":");
+        quoted(&mut spec, t.group);
+        spec.push_str(",\"description\":");
+        quoted(&mut spec, t.description);
+        spec.push_str(",\"readOnly\":");
+        spec.push_str(bool_json(t.read_only));
+        spec.push_str(",\"destructive\":");
+        spec.push_str(bool_json(t.destructive));
+        spec.push_str(",\"openWorld\":");
+        spec.push_str(bool_json(t.open_world));
+        spec.push_str(",\"minGrant\":");
+        quoted(&mut spec, grant_name(t.min_grant));
+        spec.push_str("}");
+        i += 1;
+    }
+    spec.push_str("],\"partKindCount\":");
+    spec.push_str(PART_KINDS.len().to_string().as_str());
+    spec.push_str(",\"partKinds\":[");
+    let mut k = 0;
+    while k < PART_KINDS.len() {
+        if k > 0 {
+            spec.push_str(",");
+        }
+        quoted(&mut spec, PART_KINDS[k].0);
+        k += 1;
+    }
+    spec.push_str("],\"eyeRequiresBindBone\":");
+    spec.push_str(bool_json(EYE_REQUIRES_BIND_BONE));
+    spec.push_str(",\"project\":{\"schema\":");
+    quoted(&mut spec, PROJECT_SCHEMA);
+    spec.push_str(",\"extension\":");
+    quoted(&mut spec, PROJECT_EXT);
+    spec.push_str(",\"keys\":");
+    str_array(&mut spec, PROJECT_KEYS);
+    spec.push_str(",\"partFormat\":");
+    quoted(&mut spec, PROJECT_PART_FORMAT);
+    spec.push_str(",\"cameraFormat\":");
+    quoted(&mut spec, PROJECT_CAMERA_FORMAT);
+    spec.push_str(",\"lightFormats\":");
+    str_array(&mut spec, PROJECT_LIGHT_FORMATS);
+    spec.push_str(",\"bloomFormat\":");
+    quoted(&mut spec, PROJECT_BLOOM_FORMAT);
+    spec.push_str(",\"matFormat\":");
+    quoted(&mut spec, PROJECT_MAT_FORMAT);
+    spec.push_str(",\"furFormat\":");
+    quoted(&mut spec, PROJECT_FUR_FORMAT);
+    spec.push_str(",\"textureFormat\":");
+    quoted(&mut spec, PROJECT_TEXTURE_FORMAT);
+    spec.push_str(",\"backgroundFormat\":");
+    quoted(&mut spec, PROJECT_BACKGROUND_FORMAT);
+    spec.push_str(",\"transformFormat\":");
+    quoted(&mut spec, PROJECT_TRANSFORM_FORMAT);
+    spec.push_str(",\"transformRanges\":{\"posAbsMax\":");
+    spec.push_str(num_json(MAX_PART_TRANSLATION)?.as_str());
+    spec.push_str(",\"rotAbsMaxDeg\":");
+    spec.push_str(num_json(MAX_PART_ROTATION_DEG)?.as_str());
+    spec.push_str(",\"scaleAbsMin\":");
+    spec.push_str(num_json(MIN_PART_SCALE)?.as_str());
+    spec.push_str(",\"scaleAbsMax\":");
+    spec.push_str(num_json(MAX_PART_SCALE)?.as_str());
+    spec.push_str("}");
+    spec.push_str(",\"lightKinds\":[");
+    let mut lk = 0;
+    while lk < LIGHT_KINDS.len() {
+        if lk > 0 {
+            spec.push_str(",");
+        }
+        quoted(&mut spec, LIGHT_KINDS[lk].0);
+        lk += 1;
+    }
+    spec.push_str("],\"rigNone\":");
+    quoted(&mut spec, RIG_NONE);
+    spec.push_str(",\"wholePoseBones\":");
+    quoted(&mut spec, WHOLE_POSE_BONES);
+    spec.push_str(",\"meshExtensions\":");
+    str_array(&mut spec, PROJECT_MESH_EXTS);
+    spec.push_str(",\"defaults\":{\"characterId\":");
+    spec.push_str(DEFAULT_CHARACTER_ID.to_string().as_str());
+    spec.push_str(",\"topology\":");
+    quoted(&mut spec, DEFAULT_TOPOLOGY);
+    spec.push_str(",\"paramsHash\":");
+    quoted(&mut spec, DEFAULT_PARAMS_HASH);
+    spec.push_str(",\"height\":");
+    spec.push_str(num_json(DEFAULT_HEIGHT)?.as_str());
+    spec.push_str(",\"clip\":");
+    quoted(&mut spec, DEFAULT_CLIP);
+    spec.push_str(",\"poseClip\":");
+    quoted(&mut spec, POSE_CLIP);
+    spec.push_str(",\"rigKind\":");
+    quoted(&mut spec, PROJECT_RIG_KIND);
+    spec.push_str("}},\"parameterCount\":");
+    spec.push_str(PARAMS.len().to_string().as_str());
+    spec.push_str(",\"parameterScope\":");
+    quoted(&mut spec,
+        "line8 Inspector seed table only; domain parameters merge at App assembly, not yet wired");
+    spec.push_str(",\"parameters\":[");
+    let mut p = 0;
+    while p < PARAMS.len() {
+        let d = &PARAMS[p];
+        if p > 0 {
+            spec.push_str(",");
+        }
+        spec.push_str("{\"id\":");
+        quoted(&mut spec, d.id);
+        spec.push_str(",\"label\":");
+        quoted(&mut spec, d.label);
+        spec.push_str(",\"group\":");
+        quoted(&mut spec, d.group);
+        spec.push_str(",\"widget\":");
+        quoted(&mut spec, d.widget);
+        spec.push_str(",\"min\":");
+        spec.push_str(num_json(d.min)?.as_str());
+        spec.push_str(",\"max\":");
+        spec.push_str(num_json(d.max)?.as_str());
+        spec.push_str(",\"default\":");
+        spec.push_str(num_json(d.default)?.as_str());
+        spec.push_str(",\"unit\":");
+        quoted(&mut spec, d.unit);
+        spec.push_str("}");
+        p += 1;
+    }
+    spec.push_str("],\"primitives\":{\"total\":");
+    spec.push_str(PRIMITIVES.len().to_string().as_str());
+    spec.push_str(",\"used\":");
+    spec.push_str(count_by_use(MountUse::Used).to_string().as_str());
+    spec.push_str(",\"known\":");
+    spec.push_str(count_by_use(MountUse::Known).to_string().as_str());
+    spec.push_str(",\"never\":");
+    spec.push_str(count_by_use(MountUse::Never).to_string().as_str());
+    spec.push_str(",\"usedNames\":[");
+    let mut first_used = true;
+    let mut n = 0;
+    while n < PRIMITIVES.len() {
+        if PRIMITIVES[n].mount_use == MountUse::Used {
+            if !first_used {
+                spec.push_str(",");
+            }
+            first_used = false;
+            quoted(&mut spec, PRIMITIVES[n].name);
+        }
+        n += 1;
+    }
+    spec.push_str("]},\"limits\":{\"maxInputBytes\":");
+    spec.push_str(MAX_INPUT_BYTES.to_string().as_str());
+    spec.push_str(",\"maxOutputBytes\":");
+    spec.push_str(MAX_OUTPUT_BYTES.to_string().as_str());
+    spec.push_str("}}");
+
+    let mut text = String::new();
+    text.push_str("human_spec: ");
+    text.push_str(TOOLS.len().to_string().as_str());
+    text.push_str(" tools, ");
+    text.push_str(PART_KINDS.len().to_string().as_str());
+    text.push_str(" part kinds, ");
+    text.push_str(PARAMS.len().to_string().as_str());
+    text.push_str(" Inspector seed parameters, ");
+    text.push_str(PRIMITIVES.len().to_string().as_str());
+    text.push_str(" bob primitives (");
+    text.push_str(count_by_use(MountUse::Used).to_string().as_str());
+    text.push_str(" used / ");
+    text.push_str(count_by_use(MountUse::Known).to_string().as_str());
+    text.push_str(" known / ");
+    text.push_str(count_by_use(MountUse::Never).to_string().as_str());
+    text.push_str(" never); project ");
+    text.push_str(PROJECT_SCHEMA);
+
+    let mut out = String::new();
+    out.push_str("{\"content\":[{\"type\":\"text\",\"text\":");
+    quoted(&mut out, text.as_str());
+    out.push_str("}],\"structuredContent\":");
+    out.push_str(spec.as_str());
+    out.push_str(",\"isError\":false}");
+    Ok(out)
+}
+
+fn result(id: &str, body: &str) -> String {
+    let mut out = String::new();
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":");
+    out.push_str(id);
+    out.push_str(",\"result\":");
+    out.push_str(body);
+    out.push_str("}");
+    out
+}
+
+fn error(id: &str, message: &str) -> String {
+    let mut out = String::new();
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":");
+    out.push_str(id);
+    out.push_str(",\"error\":{\"code\":-32000,\"message\":\"");
+    out.push_str(esc(message).as_str());
+    out.push_str("\"}}");
+    out
+}
+
+/// Raw JSON token of the top-level-ish "id" field: a number, a quoted
+/// string, or null. JSON-RPC requires echoing the request id; always
+/// answering null breaks strict clients. Shallow like string_field.
+fn id_token(line: &str) -> String {
+    let h = line.as_bytes();
+    let needle = b"\"id\"";
+    let mut i = 0;
+    while i + needle.len() <= h.len() {
+        let mut ok = true;
+        let mut j = 0;
+        while j < needle.len() {
+            if h[i + j] != needle[j] {
+                ok = false;
+                break;
+            }
+            j += 1;
+        }
+        if ok {
+            let mut k = i + needle.len();
+            while k < h.len() && (h[k] == b' ' || h[k] == b':' || h[k] == b'\t') {
+                k += 1;
+            }
+            if k < h.len() && h[k] == b'"' {
+                let mut out = String::new();
+                out.push('"');
+                k += 1;
+                while k < h.len() && h[k] != b'"' {
+                    if h[k] == b'\\' && k + 1 < h.len() {
+                        out.push('\\');
+                        k += 1;
+                    }
+                    out.push(h[k] as char);
+                    k += 1;
+                }
+                if k < h.len() {
+                    out.push('"');
+                    return out;
+                }
+                return String::from_utf8_lossy(b"null").into_owned();
+            }
+            let start = k;
+            while k < h.len()
+                && ((h[k] >= b'0' && h[k] <= b'9') || h[k] == b'-' || h[k] == b'.'
+                    || h[k] == b'e' || h[k] == b'E' || h[k] == b'+')
+            {
+                k += 1;
+            }
+            if k > start {
+                return String::from_utf8_lossy(&h[start..k]).into_owned();
+            }
+            return String::from_utf8_lossy(b"null").into_owned();
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(b"null").into_owned()
+}
+
+/// Handle one JSON-RPC line; returns the response line, or "" for
+/// notifications. Grant is fixed by pairing at server start.
+pub fn handle_line(line: &str, grant: Grant) -> String {
+    if line.len() > MAX_INPUT_BYTES {
+        return error("null", "input over size cap");
+    }
+    let method = match string_field(line, "method") {
+        Some(m) => m,
+        None => return error("null", "missing method"),
+    };
+    let id_owned = id_token(line);
+    let id = id_owned.as_str();
+    let response = handle_method(line, grant, method.as_str(), id);
+    if response.len() > MAX_OUTPUT_BYTES {
+        return error(id, "output over size cap");
+    }
+    response
+}
+
+fn handle_method(line: &str, grant: Grant, method: &str, id: &str) -> String {
+    match method {
+        "initialize" => result(id,
+            "{\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"humanbuild\",\"version\":\"0.1.0\"},\"capabilities\":{\"tools\":{\"listChanged\":false}}}"),
+        "ping" => result(id, "{}"),
+        "notifications/initialized" => String::new(),
+        "tools/list" => result(id, tools_list_json().as_str()),
+        "tools/call" => {
+            let name = match string_field(line, "name") {
+                Some(n) => n,
+                None => return error(id, "tools/call missing name"),
+            };
+            match authorize(name.as_str(), grant, line.len()) {
+                Err(e) => error(id, e.message.as_str()),
+                Ok(t) => {
+                    if t.name == "human_spec" {
+                        // Pure catalog data, no App needed: the
+                        // summary renders the enforced tables.
+                        match human_spec_json() {
+                            Ok(body) => result(id, body.as_str()),
+                            Err(e) => error(id, e.as_str()),
+                        }
+                    } else {
+                        // Honest skeleton: App-dependent handlers
+                        // land with hb_app assembly. No fake success;
+                        // human_list_controls does not return the
+                        // tools list dressed as its result.
+                        let mut msg = String::new();
+                        msg.push_str("not implemented yet (waiting on hb_app): ");
+                        msg.push_str(t.name);
+                        error(id, msg.as_str())
+                    }
+                }
+            }
+        }
+        _ => {
+            if contains(line, "\"id\"") {
+                error(id, "unknown method")
+            } else {
+                String::new()
+            }
+        }
+    }
+}
+
+pub fn selftest() -> Result<(), String> {
+    let listed = handle_line("{\"method\":\"tools/list\",\"id\":1}", Grant::ReadOnly);
+    if !contains(listed.as_str(), "human_build")
+        || !contains(listed.as_str(), "\"id\":1")
+        || !contains(listed.as_str(), "inputSchema")
+        || !contains(listed.as_str(), "openWorldHint")
+    {
+        return Err(esc("selftest: tools/list missing human_build/id/schema"));
+    }
+    let pinged = handle_line("{\"method\":\"ping\",\"id\":\"abc\"}", Grant::ReadOnly);
+    if !contains(pinged.as_str(), "\"id\":\"abc\"") {
+        return Err(esc("selftest: ping id not echoed"));
+    }
+    let denied = handle_line(
+        "{\"method\":\"tools/call\",\"params\":{\"name\":\"human_build\"}}",
+        Grant::ReadOnly);
+    if !contains(denied.as_str(), "grant too low") {
+        return Err(esc("selftest: grant gate failed"));
+    }
+    // human_spec is a real ReadOnly handler, not the not-implemented
+    // skeleton and not tools/list dressed up: structuredContent with
+    // counts derived from the tables themselves (no hard-coded 15/11).
+    let spec = handle_line(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"id\":7,\"params\":{\"name\":\"human_spec\",\"arguments\":{}}}",
+        Grant::ReadOnly);
+    let mut tool_count = String::new();
+    tool_count.push_str("\"toolCount\":");
+    tool_count.push_str(TOOLS.len().to_string().as_str());
+    let mut kind_count = String::new();
+    kind_count.push_str("\"partKindCount\":");
+    kind_count.push_str(PART_KINDS.len().to_string().as_str());
+    let mut param_count = String::new();
+    param_count.push_str("\"parameterCount\":");
+    param_count.push_str(PARAMS.len().to_string().as_str());
+    let mut prim_total = String::new();
+    prim_total.push_str("\"total\":");
+    prim_total.push_str(PRIMITIVES.len().to_string().as_str());
+    if !contains(spec.as_str(), "\"id\":7")
+        || !contains(spec.as_str(), "\"structuredContent\"")
+        || !contains(spec.as_str(), "\"isError\":false")
+        || contains(spec.as_str(), "not implemented")
+        || !contains(spec.as_str(), tool_count.as_str())
+        || !contains(spec.as_str(), kind_count.as_str())
+        || !contains(spec.as_str(), param_count.as_str())
+        || !contains(spec.as_str(), prim_total.as_str())
+        || !contains(spec.as_str(), PROJECT_SCHEMA)
+        || !contains(spec.as_str(), PROJECT_PART_FORMAT)
+        || !contains(spec.as_str(), PROJECT_CAMERA_FORMAT)
+        || !contains(spec.as_str(), PROJECT_TRANSFORM_FORMAT)
+        || !contains(spec.as_str(), "\"transformRanges\"")
+        || !contains(spec.as_str(), PROJECT_LIGHT_FORMATS[0])
+        || !contains(spec.as_str(), PROJECT_LIGHT_FORMATS[1])
+        || !contains(spec.as_str(), PROJECT_LIGHT_FORMATS[2])
+        || !contains(spec.as_str(), "\"sun\"")
+        || !contains(spec.as_str(), "\"point\"")
+        || !contains(spec.as_str(), "\"area\"")
+        || !contains(spec.as_str(), DEFAULT_TOPOLOGY)
+        || !contains(spec.as_str(), "\"eyeRequiresBindBone\":true")
+        || !contains(spec.as_str(), "\"load\"")
+        || contains(spec.as_str(), "\"del\"")
+    {
+        return Err(esc("selftest: human_spec summary wrong"));
+    }
+    // Same-source proof: every catalog entry appears, quoted, in the
+    // summary; every tool also appears in tools/list.
+    let mut i = 0;
+    while i < TOOLS.len() {
+        let mut needle = String::new();
+        needle.push('"');
+        needle.push_str(TOOLS[i].name);
+        needle.push('"');
+        if !contains(spec.as_str(), needle.as_str())
+            || !contains(listed.as_str(), needle.as_str())
+        {
+            return Err(esc("selftest: human_spec missing a catalog tool"));
+        }
+        i += 1;
+    }
+    let mut k = 0;
+    while k < PART_KINDS.len() {
+        let mut needle = String::new();
+        needle.push('"');
+        needle.push_str(PART_KINDS[k].0);
+        needle.push('"');
+        if !contains(spec.as_str(), needle.as_str()) {
+            return Err(esc("selftest: human_spec missing a part kind"));
+        }
+        k += 1;
+    }
+    let mut kk = 0;
+    while kk < PROJECT_KEYS.len() {
+        let mut needle = String::new();
+        needle.push('"');
+        needle.push_str(PROJECT_KEYS[kk]);
+        needle.push('"');
+        if !contains(spec.as_str(), needle.as_str()) {
+            return Err(esc("selftest: human_spec missing a project key"));
+        }
+        kk += 1;
+    }
+    let mut p = 0;
+    while p < PARAMS.len() {
+        let mut needle = String::new();
+        needle.push('"');
+        needle.push_str(PARAMS[p].id);
+        needle.push('"');
+        if !contains(spec.as_str(), needle.as_str()) {
+            return Err(esc("selftest: human_spec missing a parameter"));
+        }
+        p += 1;
+    }
+    // Negative probes: unknown tool and the still-App-dependent
+    // human_list_controls fail loudly; neither borrows human_spec's
+    // success.
+    let unknown = handle_line(
+        "{\"method\":\"tools/call\",\"id\":8,\"params\":{\"name\":\"human_nope\"}}",
+        Grant::Export);
+    if !contains(unknown.as_str(), "unknown tool")
+        || contains(unknown.as_str(), "structuredContent")
+    {
+        return Err(esc("selftest: unknown tool not rejected"));
+    }
+    let controls = handle_line(
+        "{\"method\":\"tools/call\",\"id\":9,\"params\":{\"name\":\"human_list_controls\"}}",
+        Grant::ReadOnly);
+    if !contains(controls.as_str(), "not implemented")
+        || contains(controls.as_str(), "structuredContent")
+    {
+        return Err(esc("selftest: human_list_controls faked a result"));
+    }
+    Ok(())
+}

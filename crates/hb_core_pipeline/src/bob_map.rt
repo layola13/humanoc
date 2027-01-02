@@ -1,0 +1,233 @@
+// Mapping from pipeline config onto bob's render surface
+// (bob/src/spec.txt @scene render(...) and @cli bob eval,
+// read-only reference; bob itself is the zero-change submodule).
+//
+// bob knobs this line maps onto, and only these:
+//   render(size=(w,h), spp=N, tonemap=aces|filmic|agx|none,
+//          bloom=auto|0..1, fast=false, ...)
+//   bob eval --fast --preview --spp N --size WxH --render f.png
+// --fast is bob's drawn mode (no ray tracing); --preview is
+// 400px / 8spp. spp is path-tracing samples per pixel, NOT MSAA
+// and NOT TAA accumulation (see msaa.rt / hb_post_process taa).
+//
+// Integration seam: hb_plugins_bob (line 8) is the only crate
+// that writes .pipe or decides final bob argv. This module
+// produces data for it -- the render(...) argument list and the
+// eval argv fragment -- and writes nothing itself. Bounds mirror
+// hb_plugins_bob snapshot RenderSpec validation (nonzero size,
+// at most 8192x4096 pixels, spp 1..=65536) so a spec accepted
+// here is accepted by the .pipe writer downstream.
+
+use crate::error::{str_of, PipelineError, PipelineResult};
+use crate::msaa::Msaa;
+use crate::tonemapping::{DebandDither, Tonemapping};
+
+pub const MAX_RENDER_PIXELS: u64 = 8192 * 4096;
+pub const MAX_SPP: u32 = 65_536;
+
+/// One camera's render intent, lowered to bob terms. Tonemapping
+/// / dither / MSAA ride along so validation can refuse values bob
+/// cannot express instead of dropping them at the seam.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BobRenderSpec {
+    pub width: u32,
+    pub height: u32,
+    pub spp: u32,
+    /// bob drawn mode: eval --fast / render(fast=true).
+    pub fast: bool,
+    /// bob eval --preview (400px, 8spp; overrides size/spp in bob).
+    pub preview: bool,
+    pub tonemapping: Tonemapping,
+    pub deband_dither: DebandDither,
+    pub msaa: Msaa,
+}
+
+impl BobRenderSpec {
+    /// Smoke defaults matching hb_plugins_bob project defaults
+    /// (640x800, 16spp) with the only exactly-mappable pipeline
+    /// config: no tonemapping curve, no dither, no MSAA. This is
+    /// a humanoc smoke default, not a claimed bevy default.
+    pub fn smoke_defaults() -> BobRenderSpec {
+        BobRenderSpec {
+            width: 640,
+            height: 800,
+            spp: 16,
+            fast: false,
+            preview: false,
+            tonemapping: Tonemapping::None,
+            deband_dither: DebandDither::Disabled,
+            msaa: Msaa::Off,
+        }
+    }
+
+    pub fn validate(&self) -> PipelineResult<()> {
+        if self.width == 0 || self.height == 0 {
+            return Err(PipelineError::new("render size must be nonzero"));
+        }
+        if (self.width as u64) * (self.height as u64) > MAX_RENDER_PIXELS {
+            return Err(PipelineError::new(
+                "render size exceeds 8192x4096 pixels"));
+        }
+        if self.spp == 0 || self.spp > MAX_SPP {
+            return Err(PipelineError::new("render spp must be in 1..=65536"));
+        }
+        // Blocked config must fail here, at the mapping seam, not
+        // vanish into a bob render that does something else.
+        self.tonemapping.require_bob_tonemap()?;
+        self.msaa.require_bob()?;
+        if self.deband_dither == DebandDither::Enabled {
+            return Err(PipelineError::new(
+                "DebandDither::Enabled has no bob counterpart (blocked)"));
+        }
+        Ok(())
+    }
+
+    /// render(...) argument list for the .pipe writer, e.g.
+    /// ["size=(640, 800)", "spp=16", "tonemap=none"].
+    /// fast=true is emitted only when set (bob default false);
+    /// preview has no render(...) form, it is CLI-only.
+    /// hb_post_process appends its bloom= argument to this list.
+    pub fn render_args(&self) -> PipelineResult<Vec<String>> {
+        self.validate()?;
+        let mut out: Vec<String> = Vec::new();
+        let mut size = str_of("size=(");
+        push_u64(&mut size, self.width as u64);
+        size.push_str(", ");
+        push_u64(&mut size, self.height as u64);
+        size.push_str(")");
+        out.push(size);
+        let mut spp = str_of("spp=");
+        push_u64(&mut spp, self.spp as u64);
+        out.push(spp);
+        let mut tonemap = str_of("tonemap=");
+        tonemap.push_str(self.tonemapping.require_bob_tonemap()?);
+        out.push(tonemap);
+        if self.fast {
+            out.push(str_of("fast=true"));
+        }
+        Ok(out)
+    }
+
+    /// bob eval argv fragment carrying size/spp/fast/preview as
+    /// CLI overrides, e.g. ["--spp", "16", "--size", "640x800"].
+    /// Line 8 splices this into its eval argv; tonemapping has no
+    /// CLI form and travels in render(...) only.
+    pub fn eval_argv_fragment(&self) -> PipelineResult<Vec<String>> {
+        self.validate()?;
+        let mut out: Vec<String> = Vec::new();
+        if self.fast {
+            out.push(str_of("--fast"));
+        }
+        if self.preview {
+            out.push(str_of("--preview"));
+        }
+        out.push(str_of("--spp"));
+        let mut spp = String::new();
+        push_u64(&mut spp, self.spp as u64);
+        out.push(spp);
+        out.push(str_of("--size"));
+        let mut size = String::new();
+        push_u64(&mut size, self.width as u64);
+        size.push_str("x");
+        push_u64(&mut size, self.height as u64);
+        out.push(size);
+        Ok(out)
+    }
+}
+
+fn push_u64(out: &mut String, mut v: u64) {
+    if v == 0 {
+        out.push_str("0");
+        return;
+    }
+    let mut digits: Vec<u8> = Vec::new();
+    while v > 0 {
+        digits.push((b'0' + (v % 10) as u8) as u8);
+        v = v / 10;
+    }
+    let mut i = digits.len();
+    while i > 0 {
+        i -= 1;
+        out.push(digits[i] as char);
+    }
+}
+
+pub fn selftest() -> PipelineResult<usize> {
+    let mut passed = 0usize;
+
+    // Smoke defaults validate and lower to the expected args.
+    let spec = BobRenderSpec::smoke_defaults();
+    let args = spec.render_args()?;
+    if args.len() != 3
+        || args[0].as_str() != "size=(640, 800)"
+        || args[1].as_str() != "spp=16"
+        || args[2].as_str() != "tonemap=none"
+    {
+        return Err(PipelineError::new("selftest: render_args wrong"));
+    }
+    passed += 1;
+
+    // fast/preview argv fragment, in spec order.
+    let mut fast = BobRenderSpec::smoke_defaults();
+    fast.fast = true;
+    fast.preview = true;
+    fast.tonemapping = Tonemapping::AgX;
+    let argv = fast.eval_argv_fragment()?;
+    if argv.len() != 6
+        || argv[0].as_str() != "--fast"
+        || argv[1].as_str() != "--preview"
+        || argv[2].as_str() != "--spp"
+        || argv[3].as_str() != "16"
+        || argv[4].as_str() != "--size"
+        || argv[5].as_str() != "640x800"
+        || fast.render_args()?[3].as_str() != "fast=true"
+    {
+        return Err(PipelineError::new("selftest: eval argv fragment wrong"));
+    }
+    passed += 1;
+
+    // Bounds: zero size, oversize, spp 0 and spp overflow refuse.
+    let mut bad = BobRenderSpec::smoke_defaults();
+    bad.width = 0;
+    if bad.validate().is_ok() {
+        return Err(PipelineError::new("selftest: zero width accepted"));
+    }
+    bad = BobRenderSpec::smoke_defaults();
+    bad.width = 8192;
+    bad.height = 4097;
+    if bad.validate().is_ok() {
+        return Err(PipelineError::new("selftest: oversize accepted"));
+    }
+    bad = BobRenderSpec::smoke_defaults();
+    bad.spp = 0;
+    if bad.validate().is_ok() {
+        return Err(PipelineError::new("selftest: spp 0 accepted"));
+    }
+    bad = BobRenderSpec::smoke_defaults();
+    bad.spp = MAX_SPP + 1;
+    if bad.validate().is_ok() {
+        return Err(PipelineError::new("selftest: spp overflow accepted"));
+    }
+    passed += 1;
+
+    // Blocked pipeline config refuses at the seam: MSAA, dither,
+    // and a tonemapping curve bob does not have.
+    bad = BobRenderSpec::smoke_defaults();
+    bad.msaa = Msaa::Sample4;
+    if bad.render_args().is_ok() || bad.eval_argv_fragment().is_ok() {
+        return Err(PipelineError::new("selftest: MSAA silently dropped"));
+    }
+    bad = BobRenderSpec::smoke_defaults();
+    bad.deband_dither = DebandDither::Enabled;
+    if bad.validate().is_ok() {
+        return Err(PipelineError::new("selftest: dither silently dropped"));
+    }
+    bad = BobRenderSpec::smoke_defaults();
+    bad.tonemapping = Tonemapping::Reinhard;
+    if bad.validate().is_ok() {
+        return Err(PipelineError::new("selftest: Reinhard silently dropped"));
+    }
+    passed += 1;
+
+    Ok(passed)
+}

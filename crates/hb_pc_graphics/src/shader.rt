@@ -1,0 +1,545 @@
+// Shader (shader.js): definition validation + attribute
+// extraction + ready/failed lifecycle, wired to the real
+// GLSL subset lowering in hb_pc_spirv (contract door:
+// AssembledShader + ShaderCompileUnit::try_lower, the sole
+// LoweredFromAssembly constructor). compile() lowers every
+// stage of the exact stored source; ready=true only when
+// all stages lowered and validated, and the compiled units
+// stay stored on the Shader so truth_guard() can recompute
+// the claim. Scope, honestly: ready means "this exact
+// source compiled to SPIR-V through the subset frontend",
+// not GPU-executed, not pipeline-linked, not the standard-
+// material frontend (unbuilt), and not full GLSL -- a
+// construct outside the subset is loud blocked naming it
+// (ready=false, compile_blocked=true, failed=false), a
+// source the frontend rejects as invalid is failed=true,
+// and WGSL stays blocked (no frontend). Execution remains
+// hb_gpu's face; bob traced is the sole acceptance truth.
+// GLSL attribute extraction follows ShaderDefinitionUtils
+// .collectAttributes (known names map to semantics, unknown names
+// get ATTR0, ATTR1, ... in declaration order).
+
+use hb_pc_spirv::{
+    source_hash, AssembledShader, AssemblyLanguage,
+    ShaderCompileUnit, ShaderStage, SpirvError,
+};
+
+use crate::constants::{is_semantic, ShaderLanguage};
+use crate::error::{check, str_of, GraphicsError, GraphicsResult};
+
+#[derive(Drop, Clone, Debug)]
+pub struct ShaderDefinition {
+    pub name: String,
+    pub language: ShaderLanguage,
+    pub vshader: String,
+    pub fshader: String,
+    // Non-empty = compute shader (upstream cshader); mutually
+    // exclusive with vshader/fshader.
+    pub cshader: String,
+    // (attribute name, semantic); empty = extract from vshader
+    // for GLSL (upstream definition.attributes undefined).
+    pub attributes: Vec<(String, String)>,
+    pub use_transform_feedback: bool,
+}
+
+impl ShaderDefinition {
+    pub fn graphics(
+        name: &str,
+        vshader: &str,
+        fshader: &str,
+    ) -> ShaderDefinition {
+        ShaderDefinition {
+            name: str_of(name),
+            language: ShaderLanguage::Glsl,
+            vshader: str_of(vshader),
+            fshader: str_of(fshader),
+            cshader: String::new(),
+            attributes: Vec::new(),
+            use_transform_feedback: false,
+        }
+    }
+
+    pub fn compute(name: &str, cshader: &str) -> ShaderDefinition {
+        ShaderDefinition {
+            name: str_of(name),
+            language: ShaderLanguage::Wgsl,
+            vshader: String::new(),
+            fshader: String::new(),
+            cshader: str_of(cshader),
+            attributes: Vec::new(),
+            use_transform_feedback: false,
+        }
+    }
+}
+
+fn known_semantic(attribute: &str) -> Option<&'static str> {
+    match attribute {
+        "vertex_position" => Some("POSITION"),
+        "vertex_normal" => Some("NORMAL"),
+        "vertex_tangent" => Some("TANGENT"),
+        "vertex_texCoord0" => Some("TEXCOORD0"),
+        "vertex_texCoord1" => Some("TEXCOORD1"),
+        "vertex_texCoord2" => Some("TEXCOORD2"),
+        "vertex_texCoord3" => Some("TEXCOORD3"),
+        "vertex_texCoord4" => Some("TEXCOORD4"),
+        "vertex_texCoord5" => Some("TEXCOORD5"),
+        "vertex_texCoord6" => Some("TEXCOORD6"),
+        "vertex_texCoord7" => Some("TEXCOORD7"),
+        "vertex_color" => Some("COLOR"),
+        "vertex_boneIndices" => Some("BLENDINDICES"),
+        "vertex_boneWeights" => Some("BLENDWEIGHT"),
+        _ => None,
+    }
+}
+
+// collectAttributes: scan `attribute ... name;` declarations,
+// skipping lines whose prefix contains '#' (the injected
+// #define). Duplicate attribute names are loud here (upstream
+// warns and keeps the first).
+pub fn collect_attributes(
+    vshader: &str,
+) -> GraphicsResult<Vec<(String, String)>> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut custom = 0usize;
+    let bytes = vshader.as_bytes();
+    let needle = b"attribute";
+    let mut pos = 0usize;
+    while pos + needle.len() <= bytes.len() {
+        // find next "attribute"
+        let mut found: Option<usize> = None;
+        let mut i = pos;
+        while i + needle.len() <= bytes.len() {
+            let mut matched = true;
+            let mut j = 0;
+            while j < needle.len() {
+                if bytes[i + j] != needle[j] {
+                    matched = false;
+                    break;
+                }
+                j += 1;
+            }
+            if matched {
+                found = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let start = match found {
+            Some(v) => v,
+            None => break,
+        };
+        pos = start + needle.len();
+        // skip when the line prefix contains '#'
+        let mut line_start = start;
+        while line_start > 0 && bytes[line_start - 1] != b'\n' {
+            line_start -= 1;
+        }
+        let mut has_hash = false;
+        let mut k = line_start;
+        while k < start {
+            if bytes[k] == b'#' {
+                has_hash = true;
+            }
+            k += 1;
+        }
+        if has_hash {
+            continue;
+        }
+        // declaration ends at ';', name is the last word before it
+        let mut end = start;
+        while end < bytes.len() && bytes[end] != b';' {
+            end += 1;
+        }
+        if end >= bytes.len() {
+            return Err(GraphicsError::new(
+                "unterminated attribute declaration in vertex shader",
+            ));
+        }
+        let mut name_start = end;
+        while name_start > start && bytes[name_start - 1] != b' '
+            && bytes[name_start - 1] != b'\t'
+        {
+            name_start -= 1;
+        }
+        if name_start >= end {
+            return Err(GraphicsError::new(
+                "attribute declaration without a name",
+            ));
+        }
+        let name = str_of(&vshader[name_start..end]);
+        let mut dup = false;
+        let mut d = 0;
+        while d < out.len() {
+            if out[d].0 == name {
+                dup = true;
+            }
+            d += 1;
+        }
+        if dup {
+            return Err(GraphicsError::named(
+                "duplicate shader attribute",
+                name.as_str(),
+            ));
+        }
+        let semantic = match known_semantic(name.as_str()) {
+            Some(s) => str_of(s),
+            None => {
+                if custom > 15 {
+                    return Err(GraphicsError::new(
+                        "too many custom shader attributes (ATTR0..15)",
+                    ));
+                }
+                let s = format!("ATTR{}", custom);
+                custom += 1;
+                s
+            }
+        };
+        out.push((name, semantic));
+        pos = end + 1;
+    }
+    Ok(out)
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct Shader {
+    pub id: u64,
+    pub name: String,
+    pub language: ShaderLanguage,
+    pub is_compute: bool,
+    pub attributes: Vec<(String, String)>,
+    // Exact definition sources, retained (upstream keeps the
+    // definition) so compile() lowers what was defined and
+    // truth_guard() can pin compiled units to these bytes.
+    pub vshader: String,
+    pub fshader: String,
+    pub cshader: String,
+    pub use_transform_feedback: bool,
+    // Per-stage compiled units from the last compile()
+    // attempt. A partial set (one stage lowered, the other
+    // blocked/failed) is stored as-is: those words are real,
+    // but ready stays false until every stage is present.
+    pub compiled: Vec<ShaderCompileUnit>,
+    pub ready: bool,
+    pub failed: bool,
+    // True while compilation has not succeeded because the
+    // source is outside the lowering subset (or WGSL, or
+    // not attempted yet); false once ready, and false when
+    // the source itself failed (failed=true instead).
+    pub compile_blocked: bool,
+    pub destroyed: bool,
+    pub context_lost: bool,
+}
+
+impl Shader {
+    pub fn new(
+        id: u64,
+        definition: &ShaderDefinition,
+        supports_compute: bool,
+    ) -> GraphicsResult<Shader> {
+        let name = if definition.name.is_empty() {
+            str_of("Untitled")
+        } else {
+            definition.name.clone()
+        };
+        let is_compute = !definition.cshader.is_empty();
+        let mut attributes: Vec<(String, String)> = Vec::new();
+        if is_compute {
+            if !supports_compute {
+                return Err(GraphicsError::blocked(
+                    "compute shaders are not supported on this device",
+                ));
+            }
+            if !definition.vshader.is_empty()
+                || !definition.fshader.is_empty()
+            {
+                return Err(GraphicsError::new(
+                    "compute shader cannot also have vertex/fragment",
+                ));
+            }
+        } else {
+            if definition.vshader.is_empty() {
+                return Err(GraphicsError::new(
+                    "no vertex shader specified",
+                ));
+            }
+            if definition.fshader.is_empty() {
+                return Err(GraphicsError::new(
+                    "no fragment shader specified",
+                ));
+            }
+            if definition.attributes.is_empty() {
+                if definition.language == ShaderLanguage::Glsl {
+                    attributes =
+                        collect_attributes(definition.vshader.as_str())?;
+                }
+                // WGSL attributes come from the bind-group face,
+                // registered residual (docs/PC_GRAPHICS.md).
+            } else {
+                let mut i = 0;
+                while i < definition.attributes.len() {
+                    let semantic = &definition.attributes[i].1;
+                    if !is_semantic(semantic.as_str()) {
+                        return Err(GraphicsError::named(
+                            "unknown shader attribute semantic",
+                            semantic.as_str(),
+                        ));
+                    }
+                    attributes.push(definition.attributes[i].clone());
+                    i += 1;
+                }
+            }
+        }
+        Ok(Shader {
+            id: id,
+            name: name,
+            language: definition.language,
+            is_compute: is_compute,
+            attributes: attributes,
+            vshader: definition.vshader.clone(),
+            fshader: definition.fshader.clone(),
+            cshader: definition.cshader.clone(),
+            use_transform_feedback:
+                definition.use_transform_feedback,
+            compiled: Vec::new(),
+            ready: false,
+            failed: false,
+            compile_blocked: true,
+            destroyed: false,
+            context_lost: false,
+        })
+    }
+
+    pub fn label(&self) -> String {
+        format!(
+            "Shader Id {} ({}) {}",
+            self.id,
+            if self.language == ShaderLanguage::Wgsl {
+                "WGSL"
+            } else {
+                "GLSL"
+            },
+            self.name
+        )
+    }
+
+    pub fn semantic_of(&self, attribute: &str) -> Option<&str> {
+        let mut i = 0;
+        while i < self.attributes.len() {
+            if self.attributes[i].0.as_str() == attribute {
+                return Some(self.attributes[i].1.as_str());
+            }
+            i += 1;
+        }
+        None
+    }
+
+    // Stages this definition must compile, in order.
+    // Owned sources so compile() can store units while
+    // iterating (no borrow of self across the push).
+    fn stages(&self) -> Vec<(ShaderStage, String)> {
+        let mut out: Vec<(ShaderStage, String)> = Vec::new();
+        if self.is_compute {
+            out.push((ShaderStage::Compute, self.cshader.clone()));
+        } else {
+            out.push((ShaderStage::Vertex, self.vshader.clone()));
+            out.push((ShaderStage::Fragment, self.fshader.clone()));
+        }
+        out
+    }
+
+    fn source_of(&self, stage: ShaderStage) -> &str {
+        match stage {
+            ShaderStage::Vertex => self.vshader.as_str(),
+            ShaderStage::Fragment => self.fshader.as_str(),
+            ShaderStage::Compute => self.cshader.as_str(),
+        }
+    }
+
+    // Lower every stage through the hb_pc_spirv contract
+    // door. Idempotent once ready (upstream compiles once).
+    // Blocked (outside subset / WGSL / transform feedback)
+    // and failed (invalid source) both propagate loudly
+    // with the stage named; neither flips ready.
+    pub fn compile(&mut self) -> GraphicsResult<()> {
+        if self.destroyed {
+            return Err(GraphicsError::new("Shader used after destroy"));
+        }
+        if self.context_lost {
+            return Err(GraphicsError::new(
+                "Shader compile while context lost (restore first)",
+            ));
+        }
+        if self.ready {
+            return self.truth_guard();
+        }
+        self.compiled.clear();
+        self.failed = false;
+        self.compile_blocked = true;
+        if self.use_transform_feedback {
+            return Err(GraphicsError::blocked(
+                "Shader compile: transform feedback capture \
+                 is not in the SPIR-V lowering subset",
+            ));
+        }
+        let language = if self.language == ShaderLanguage::Wgsl {
+            AssemblyLanguage::Wgsl
+        } else {
+            AssemblyLanguage::Glsl
+        };
+        let stages = self.stages();
+        let mut i = 0;
+        while i < stages.len() {
+            let stage = stages[i].0;
+            let assembled = match AssembledShader::new(
+                format!("{} {}", self.name, stage.name()).as_str(),
+                stage,
+                language,
+                "main",
+                stages[i].1.as_str(),
+            ) {
+                Ok(a) => a,
+                Err(e) => return Err(map_spirv_error(stage, &e)),
+            };
+            let mut unit = ShaderCompileUnit::new(assembled);
+            match unit.try_lower() {
+                Ok(()) => self.compiled.push(unit),
+                Err(e) => {
+                    if !e.blocked {
+                        self.failed = true;
+                        self.compile_blocked = false;
+                    }
+                    return Err(map_spirv_error(stage, &e));
+                }
+            }
+            i += 1;
+        }
+        self.ready = true;
+        self.compile_blocked = false;
+        match self.truth_guard() {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                // Never leave a ready claim the guard rejects.
+                self.ready = false;
+                self.compile_blocked = true;
+                Err(e)
+            }
+        }
+    }
+
+    // Compiled SPIR-V words for one stage, for the hb_gpu
+    // consumption face. None until that stage has lowered;
+    // presence alone is not ready (see truth_guard).
+    pub fn compiled_words(&self, stage: ShaderStage) -> Option<&[u32]> {
+        let mut i = 0;
+        while i < self.compiled.len() {
+            let unit = &self.compiled[i];
+            if unit.assembled.stage == stage {
+                if let Some(module) = &unit.compiled {
+                    return Some(&module.words[..]);
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    // Guard-checked readiness: a forged ready flag is an
+    // error, not a true (contract.rt pattern).
+    pub fn is_ready(&self) -> GraphicsResult<bool> {
+        self.truth_guard()?;
+        Ok(self.ready)
+    }
+
+    // Recompute every invariant from primary data; stored
+    // flags are claims, not facts.
+    pub fn truth_guard(&self) -> GraphicsResult<()> {
+        // Every stored unit must itself be guard-clean and
+        // pinned to the exact stored source of its stage.
+        let mut i = 0;
+        while i < self.compiled.len() {
+            let unit = &self.compiled[i];
+            unit.truth_guard().map_err(|e| {
+                GraphicsError::new(e.message.as_str())
+            })?;
+            check(
+                unit.ready && !unit.compile_blocked && !unit.executed,
+                "truth guard: stored unit not lowered-ready",
+            )?;
+            check(
+                unit.assembled.hash
+                    == source_hash(self.source_of(unit.assembled.stage)),
+                "truth guard: compiled unit not pinned to \
+                 stored source",
+            )?;
+            i += 1;
+        }
+        if self.destroyed || self.context_lost {
+            check(
+                !self.ready,
+                "truth guard: ready while destroyed/context lost",
+            )?;
+        }
+        if self.ready {
+            check(
+                !self.failed && !self.compile_blocked,
+                "truth guard: ready with failed/compile_blocked",
+            )?;
+            let stages = self.stages();
+            check(
+                self.compiled.len() == stages.len(),
+                "truth guard: ready without every stage compiled",
+            )?;
+            let mut s = 0;
+            while s < stages.len() {
+                check(
+                    self.compiled_words(stages[s].0).is_some(),
+                    "truth guard: ready but a stage has no words",
+                )?;
+                s += 1;
+            }
+        } else {
+            check(
+                self.compile_blocked || self.failed,
+                "truth guard: not ready but neither \
+                 compile_blocked nor failed",
+            )?;
+            check(
+                !(self.compile_blocked && self.failed),
+                "truth guard: compile_blocked and failed both set",
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn lose_context(&mut self) {
+        self.context_lost = true;
+        self.ready = false;
+        self.failed = false;
+        self.compile_blocked = true;
+        // The compiled program is gone with the context
+        // (upstream loseContext); restore + compile rebuilds.
+        self.compiled.clear();
+    }
+
+    pub fn restore_context(&mut self) {
+        self.context_lost = false;
+        self.compile_blocked = true;
+    }
+
+    pub fn destroy(&mut self) {
+        self.destroyed = true;
+        self.ready = false;
+        self.compiled.clear();
+    }
+}
+
+// Preserve the blocked/failed distinction across the crate
+// boundary, naming the stage that stopped.
+fn map_spirv_error(stage: ShaderStage, e: &SpirvError) -> GraphicsError {
+    let message = format!(
+        "Shader {} stage compile: {}",
+        stage.name(),
+        e.message
+    );
+    GraphicsError { message: message, blocked: e.blocked }
+}

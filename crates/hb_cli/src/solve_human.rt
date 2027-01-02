@@ -1,0 +1,998 @@
+// hb_cli solve-human: macro params + skin morphs -> baked body GLB.
+// One skin (mpfb-base/1, 19,158 verts; AGENTS.md: no cut/CSG,
+// features on skin via morph+texture). hb_domain::macro_solve
+// solves the five families, morph_blend blends sparse deltas;
+// this module owns IO: CC0 data tree (read-only, not vendored),
+// inflate, body-group compaction, normals, scene mapping, GLB.
+// --params layers over registry defaults; --morph adds detail/
+// expression targets (skin_morph.rt); --uv splits UV seams and
+// bakes TEXCOORD_0; --skin-out bakes the skin texture PNG.
+// Unknown keys / out-of-range fail loudly, never clamped.
+// Data: only `body` group emitted (13,378 quads, 21,334 vt);
+// deltas indexed by original vertex, applied pre-compaction.
+// Family layout: racegenderage + genderagemuscleweight under
+// targets/macrodetails/, proportions/height subdirs, cupsize/
+// firmness under targets/breast/. Missing corner = loud error.
+// Coordinates: base dm Y-up +Z front -> scene m Z-up front -Y:
+// (x,y,z)->(0.1x+offset_x,-0.1z,0.1(y-ymin)), feet on z=0.
+// f32 end to end (old OCaml f64 differed ~1e-7 m, registered).
+
+use hb_domain::body_params::{body_param_defaults, BodyParam};
+use hb_domain::macro_solve::{solve_macro, MacroError, MacroFamily, MacroParams};
+use hb_domain::morph_blend::{
+    blend, BlendError, BlendPolicy, MorphTarget, MorphTargetSet, MorphWeight, SparseDelta,
+};
+use hb_domain::topology::VERTEX_COUNT;
+
+use crate::glb_bake::{self, Vertex};
+use crate::inflate;
+use crate::skin_morph;
+
+/// Body-group quad count in base.obj (mpfb-base/1; counted from
+/// the CC0 data, same pin the old OCaml pipeline enforced).
+const BODY_FACE_COUNT: usize = 13378;
+
+fn err(msg: String) -> String {
+    let mut out = String::new();
+    out.push_str("solve-human: ");
+    out.push_str(msg.as_str());
+    out
+}
+
+fn join_path(dir: &str, rel: &str) -> String {
+    let mut out = String::new();
+    out.push_str(dir);
+    if !dir.ends_with('/') {
+        out.push('/');
+    }
+    out.push_str(rel);
+    out
+}
+
+/// Parse "key=value,key=value" over `base`. Keys are the short
+/// axis names (gender, race_caucasian, ...); the registry key is
+/// "body.<axis>". Unknown key / bad number / out-of-range all
+/// fail loudly naming the item.
+pub fn parse_params(base: MacroParams, text: &str) -> Result<MacroParams, String> {
+    let mut params = base;
+    if text.is_empty() {
+        return Err(err(String::from("empty --params")));
+    }
+    let items: Vec<&str> = text.split(',').collect();
+    let mut i = 0;
+    while i < items.len() {
+        let item = items[i];
+        if item.is_empty() {
+            return Err(err(format!("empty item in --params {:?}", text)));
+        }
+        let mut split = item.splitn(2, '=');
+        let key = match split.next() {
+            Some(k) => k,
+            None => return Err(err(format!("want key=value, got {:?}", item))),
+        };
+        let value_text = match split.next() {
+            Some(v) => v,
+            None => return Err(err(format!("want key=value, got {:?}", item))),
+        };
+        if split.next().is_some() || key.is_empty() || value_text.is_empty() {
+            return Err(err(format!("want key=value, got {:?}", item)));
+        }
+        let mut registry_key = String::new();
+        registry_key.push_str("body.");
+        registry_key.push_str(key);
+        let param = match BodyParam::from_key(registry_key.as_str()) {
+            Ok(p) => p,
+            Err(_) => {
+                return Err(err(format!(
+                    "unknown macro axis {:?} (known: gender age muscle weight \
+                     height proportions cupsize firmness race_african \
+                     race_asian race_caucasian)",
+                    key
+                )))
+            }
+        };
+        let value = match value_text.parse::<f32>() {
+            Ok(v) => v,
+            Err(_) => {
+                return Err(err(format!(
+                    "bad number for {}: {:?}",
+                    key, value_text
+                )))
+            }
+        };
+        match param.set(&mut params, value) {
+            Ok(()) => {}
+            Err(_) => {
+                return Err(err(format!(
+                    "{}={} out of [0,1] or non-finite (never clamped silently)",
+                    key, value
+                )))
+            }
+        }
+        i += 1;
+    }
+    Ok(params)
+}
+
+fn show_params(p: &MacroParams) -> String {
+    format!(
+        "gender={} age={} muscle={} weight={} height={} proportions={} \
+         cupsize={} firmness={} race_african={} race_asian={} race_caucasian={}",
+        p.gender, p.age, p.muscle, p.weight, p.height, p.proportions,
+        p.cupsize, p.firmness, p.race_african, p.race_asian, p.race_caucasian
+    )
+}
+
+/// Relative path of one solved corner inside the CC0 data tree.
+fn target_relpath(family: MacroFamily, stem: &str) -> String {
+    let dir = match family {
+        MacroFamily::RaceGenderAge => "targets/macrodetails/",
+        MacroFamily::GenderAgeMuscleWeight => "targets/macrodetails/",
+        MacroFamily::GenderAgeMuscleWeightProportions => {
+            "targets/macrodetails/proportions/"
+        }
+        MacroFamily::GenderAgeMuscleWeightHeight => "targets/macrodetails/height/",
+        MacroFamily::GenderAgeMuscleWeightCupsizeFirmness => "targets/breast/",
+    };
+    let mut out = String::new();
+    out.push_str(dir);
+    out.push_str(stem);
+    out.push_str(".target.gz");
+    out
+}
+
+fn read_file(path: &str, what: &str) -> Result<Vec<u8>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(bytes),
+        Err(e) => Err(err(format!(
+            "reading {} {} failed: {:?} (data is read-only CC0 reference, \
+             not vendored; check --data / $MPFB_DATA)",
+            what, path, e
+        ))),
+    }
+}
+
+/// Base mesh: flat vertex array (dm) + body-group quad faces.
+/// helper_faces is the `helper-tights` group (MakeHuman's
+/// clothing-fitting proxy shell), carried for clothing.rt's
+/// authored-garment derivation; solve-human itself ignores it.
+#[derive(Drop)]
+pub struct BaseMesh {
+    pub verts: Vec<f32>,
+    pub faces: Vec<[u32; 4]>,
+    pub helper_faces: Vec<[u32; 4]>,
+    /// OBJ vt table (skin UVs) + per-body-face-corner vt indices.
+    pub uvs: Vec<[f32; 2]>,
+    pub face_uvs: Vec<[u32; 4]>,
+}
+
+/// vt count in base.obj (mpfb-base/1 pin, same ledger as verts).
+const VT_COUNT: usize = 21334;
+
+pub fn load_base(data_dir: &str) -> Result<BaseMesh, String> {
+    let path = join_path(data_dir, "3dobjs/base.obj");
+    let bytes = read_file(path.as_str(), "base mesh")?;
+    let text = match String::from_utf8(bytes) {
+        Ok(t) => t,
+        Err(_) => return Err(err(format!("{}: not UTF-8 text", path))),
+    };
+    let mut verts: Vec<f32> = Vec::new();
+    let mut faces: Vec<[u32; 4]> = Vec::new();
+    let mut helper_faces: Vec<[u32; 4]> = Vec::new();
+    let mut uvs: Vec<[f32; 2]> = Vec::new();
+    let mut face_uvs: Vec<[u32; 4]> = Vec::new();
+    // 0 = other group, 1 = body, 2 = helper-tights.
+    let mut group = 0u32;
+    for line in text.lines() {
+        let mut fields = line.split(' ');
+        let head = match fields.next() {
+            Some(h) => h,
+            None => continue,
+        };
+        if head == "v" {
+            let mut coords = [0.0f32; 3];
+            let mut axis = 0;
+            while axis < 3 {
+                let field = match fields.next() {
+                    Some(f) => f,
+                    None => {
+                        return Err(err(format!(
+                            "{}: bad vertex line {:?}",
+                            path, line
+                        )))
+                    }
+                };
+                coords[axis] = match field.parse::<f32>() {
+                    Ok(v) if v.is_finite() => v,
+                    _ => {
+                        return Err(err(format!(
+                            "{}: bad vertex line {:?}",
+                            path, line
+                        )))
+                    }
+                };
+                axis += 1;
+            }
+            if fields.next().is_some() {
+                return Err(err(format!("{}: bad vertex line {:?}", path, line)));
+            }
+            verts.push(coords[0]);
+            verts.push(coords[1]);
+            verts.push(coords[2]);
+        } else if head == "vt" {
+            let mut uv = [0.0f32; 2];
+            let mut axis = 0;
+            while axis < 2 {
+                let field = match fields.next() {
+                    Some(f) => f,
+                    None => {
+                        return Err(err(format!(
+                            "{}: bad vt line {:?}", path, line)))
+                    }
+                };
+                uv[axis] = match field.parse::<f32>() {
+                    Ok(v) if v.is_finite() && v >= 0.0 && v <= 1.0 => v,
+                    _ => {
+                        return Err(err(format!(
+                            "{}: vt out of [0,1] in {:?}", path, line)))
+                    }
+                };
+                axis += 1;
+            }
+            if fields.next().is_some() {
+                return Err(err(format!("{}: bad vt line {:?}", path, line)));
+            }
+            uvs.push(uv);
+        } else if head == "g" {
+            group = match fields.next() {
+                Some("body") => 1,
+                Some("helper-tights") => 2,
+                _ => 0,
+            };
+        } else if head == "f" && group != 0 {
+            let mut quad = [0u32; 4];
+            let mut quad_uv = [0u32; 4];
+            let mut corner = 0;
+            while corner < 4 {
+                let field = match fields.next() {
+                    Some(f) => f,
+                    None => {
+                        return Err(err(format!(
+                            "{}: body/helper face is not a quad: {:?}",
+                            path, line
+                        )))
+                    }
+                };
+                // Corner is "v/vt" in mpfb-base/1; the vt index
+                // is the skin UV channel and is required on body
+                // faces (missing UV = loud, not a silent seam).
+                let mut parts = field.split('/');
+                let index_text = parts.next().unwrap_or(field);
+                let index = match index_text.parse::<u32>() {
+                    Ok(v) if v >= 1 && v <= VERTEX_COUNT => v - 1,
+                    _ => {
+                        return Err(err(format!(
+                            "{}: face index out of range in {:?}",
+                            path, line
+                        )))
+                    }
+                };
+                quad[corner] = index;
+                if group == 1 {
+                    let vt_text = match parts.next() {
+                        Some(t) if !t.is_empty() => t,
+                        _ => {
+                            return Err(err(format!(
+                                "{}: body face corner lacks vt in {:?}",
+                                path, line)))
+                        }
+                    };
+                    quad_uv[corner] = match vt_text.parse::<u32>() {
+                        Ok(v) if v >= 1 && (v as usize) <= VT_COUNT => v - 1,
+                        _ => {
+                            return Err(err(format!(
+                                "{}: vt index out of range in {:?}",
+                                path, line)))
+                        }
+                    };
+                }
+                corner += 1;
+            }
+            if fields.next().is_some() {
+                return Err(err(format!(
+                    "{}: body/helper face is not a quad: {:?}",
+                    path, line
+                )));
+            }
+            if group == 1 {
+                faces.push(quad);
+                face_uvs.push(quad_uv);
+            } else {
+                helper_faces.push(quad);
+            }
+        }
+        // Other line kinds (vt/vn/usemtl/comments/...) and faces
+        // outside the body group are not skin; ignored by design,
+        // same as the old pipeline.
+    }
+    if verts.len() != (VERTEX_COUNT as usize) * 3 {
+        return Err(err(format!(
+            "{}: {} verts, topology mpfb-base/1 pins {}",
+            path,
+            verts.len() / 3,
+            VERTEX_COUNT
+        )));
+    }
+    if faces.len() != BODY_FACE_COUNT {
+        return Err(err(format!(
+            "{}: {} body faces, expected {}",
+            path,
+            faces.len(),
+            BODY_FACE_COUNT
+        )));
+    }
+    if uvs.len() != VT_COUNT || face_uvs.len() != faces.len() {
+        return Err(err(format!(
+            "{}: {} vt / {} face-uv quads, topology mpfb-base/1 pins {} vt",
+            path,
+            uvs.len(),
+            face_uvs.len(),
+            VT_COUNT
+        )));
+    }
+    Ok(BaseMesh { verts, faces, helper_faces, uvs, face_uvs })
+}
+
+/// Parse one decompressed .target text ("idx dx dy dz" sparse
+/// lines, dm) into a validated MorphTarget. Zero deltas are
+/// dropped and counted (morph_blend invariants: sorted, unique,
+/// non-zero); the drop count is reported, not silent. Lines must
+/// be sorted by vertex -- the CC0 files are; anything else is a
+/// data change and fails loudly instead of being re-sorted away.
+fn parse_target(
+    path: &str,
+    category: &str,
+    name: &str,
+    text: &str,
+) -> Result<(MorphTarget, u64), String> {
+    let mut deltas: Vec<SparseDelta> = Vec::new();
+    let mut dropped_zero: u64 = 0;
+    let mut last_vertex: Option<u32> = None;
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = line.split(' ').filter(|s| !s.is_empty()).collect();
+        if fields.len() != 4 {
+            return Err(err(format!("{}: bad target line {:?}", path, line)));
+        }
+        let vertex = match fields[0].parse::<u32>() {
+            Ok(v) if v < VERTEX_COUNT => v,
+            _ => {
+                return Err(err(format!(
+                    "{}: target vertex out of range in {:?}",
+                    path, line
+                )))
+            }
+        };
+        if let Some(last) = last_vertex {
+            if vertex <= last {
+                return Err(err(format!(
+                    "{}: target lines not strictly increasing at {:?}",
+                    path, line
+                )));
+            }
+        }
+        last_vertex = Some(vertex);
+        let mut d = [0.0f32; 3];
+        let mut axis = 0;
+        while axis < 3 {
+            d[axis] = match fields[axis + 1].parse::<f32>() {
+                Ok(v) if v.is_finite() => v,
+                _ => {
+                    return Err(err(format!(
+                        "{}: bad target line {:?}",
+                        path, line
+                    )))
+                }
+            };
+            axis += 1;
+        }
+        let delta = SparseDelta { vertex, dx: d[0], dy: d[1], dz: d[2] };
+        if delta.is_zero() {
+            dropped_zero += 1;
+        } else {
+            deltas.push(delta);
+        }
+    }
+    Ok((
+        MorphTarget {
+            name: String::from(name),
+            category: String::from(category),
+            deltas,
+        },
+        dropped_zero,
+    ))
+}
+
+fn macro_error_text(e: &MacroError) -> String {
+    match e {
+        MacroError::AxisOutOfRange { axis, value } => format!(
+            "{}={} out of [0,1] (never clamped silently)",
+            axis, value
+        ),
+        MacroError::RaceMixInvalid { sum } => format!(
+            "race mix sums to {}, must be 1 (each component in [0,1])",
+            sum
+        ),
+    }
+}
+
+fn blend_error_text(e: &BlendError) -> String {
+    // BlendError has no Debug derive; spell each variant out so
+    // the failure stays named, never a bare "blend failed".
+    match e {
+        BlendError::Topology(_) => {
+            String::from("morph blend failed: vertex index outside mpfb-base/1")
+        }
+        BlendError::BaseLength { expected, found } => format!(
+            "morph blend failed: base length {} floats, expected {}",
+            found, expected
+        ),
+        BlendError::WeightOutOfRange { category, target, weight } => format!(
+            "morph blend failed: weight {} out of range for {}/{}",
+            weight, category, target
+        ),
+        BlendError::UnknownTarget { category, target } => format!(
+            "morph blend failed: unknown target {}/{}",
+            category, target
+        ),
+        BlendError::InvalidPolicy { epsilon } => format!(
+            "morph blend failed: invalid blend epsilon {}",
+            epsilon
+        ),
+        BlendError::DuplicateTarget { category, target } => format!(
+            "morph blend failed: duplicate target {}/{}",
+            category, target
+        ),
+        BlendError::MalformedTarget { category, target, reason } => format!(
+            "morph blend failed: malformed target {}/{}: {}",
+            category, target, reason
+        ),
+    }
+}
+
+/// One solved body in memory: compacted body-group positions
+/// (scene frame, metres) + triangles, plus the stats solve-human
+/// prints. clothing.rt fits/bakes against this directly instead
+/// of round-tripping through a GLB file.
+#[derive(Drop)]
+pub struct SolvedBody {
+    pub pos: Vec<[f32; 3]>,
+    pub triangles: Vec<[u32; 3]>,
+    pub params: MacroParams,
+    pub targets_applied: u32,
+    pub delta_entries: u64,
+    pub dropped_zero: u64,
+    pub skipped_epsilon: u32,
+    pub identity: String,
+    /// Skin UVs aligned with pos (empty unless want_uv); glTF
+    /// V-flipped. UV mode splits seam vertices by (vertex, vt),
+    /// so pos grows past the welded count -- topology/vertex
+    /// order of the skin itself is unchanged.
+    pub uv: Vec<[f32; 2]>,
+    pub morph_targets: u32,
+    /// Largest weighted skin-morph displacement, mm.
+    pub morph_max_disp_mm: f32,
+    /// Morphed positions of ALL base vertices (mpfb-base/1
+    /// indexing, scene frame, same ymin/offset as pos).
+    /// Helper groups morph with the body; clothing reads the
+    /// morphed helper-tights shell here by original index
+    /// (bbox re-projection collapsed the leg tubes, see
+    /// clothing.rt authored_shell).
+    pub all_pos: Vec<[f32; 3]>,
+}
+
+/// Solve + blend one body variant (no GLB write).
+pub fn solve_body_mesh(
+    data_dir: &str,
+    params_text: Option<&str>,
+    offset_x: f32,
+) -> Result<SolvedBody, String> {
+    solve_body_mesh_ext(data_dir, params_text, None, offset_x, false)
+}
+
+/// As solve_body_mesh, plus skin detail/expression morphs
+/// (--morph, skin_morph.rt) and optional UV seam splitting.
+pub fn solve_body_mesh_ext(
+    data_dir: &str,
+    params_text: Option<&str>,
+    morph_text: Option<&str>,
+    offset_x: f32,
+    want_uv: bool,
+) -> Result<SolvedBody, String> {
+    if !offset_x.is_finite() {
+        return Err(err(String::from("--offset-x must be finite")));
+    }
+    let mut params = body_param_defaults();
+    if let Some(text) = params_text {
+        params = parse_params(params, text)?;
+    }
+    let solution = match solve_macro(&params) {
+        Ok(s) => s,
+        Err(e) => return Err(err(macro_error_text(&e))),
+    };
+    let base = load_base(data_dir)?;
+    // Load every solved corner (gzip inflate in Rattle), keyed by
+    // (family, stem) exactly as morph_blend requires.
+    let mut targets: Vec<MorphTarget> = Vec::new();
+    let mut weights: Vec<MorphWeight> = Vec::new();
+    let mut dropped_zero: u64 = 0;
+    let mut i = 0;
+    while i < solution.weights.len() {
+        let solved = &solution.weights[i];
+        let relpath = target_relpath(solved.family, solved.target.as_str());
+        let path = join_path(data_dir, relpath.as_str());
+        let compressed = read_file(path.as_str(), "macro target")?;
+        let plain = match inflate::gunzip(&compressed) {
+            Ok(p) => p,
+            Err(e) => return Err(err(format!("{}: {}", path, e))),
+        };
+        let text = match String::from_utf8(plain) {
+            Ok(t) => t,
+            Err(_) => return Err(err(format!("{}: target text not UTF-8", path))),
+        };
+        let (target, dropped) = parse_target(
+            path.as_str(),
+            solved.family.name(),
+            solved.target.as_str(),
+            text.as_str(),
+        )?;
+        dropped_zero += dropped;
+        targets.push(target);
+        weights.push(MorphWeight {
+            category: String::from(solved.family.name()),
+            target: solved.target.clone(),
+            weight: solved.weight,
+        });
+        i += 1;
+    }
+    // Skin detail/expression morphs (--morph): same sparse-delta
+    // path, applied to skin vertices only. Missing file = loud
+    // (unknown morph), weight range checked in parse_morphs.
+    let mut morph_targets: u32 = 0;
+    let mut morph_max_disp_mm: f32 = 0.0;
+    if let Some(text) = morph_text {
+        for m in skin_morph::parse_morphs(text)? {
+            let relpath = skin_morph::morph_relpath(&m);
+            let path = join_path(data_dir, relpath.as_str());
+            let compressed = read_file(path.as_str(), "skin morph target")?;
+            let plain = match inflate::gunzip(&compressed) {
+                Ok(p) => p,
+                Err(e) => return Err(err(format!("{}: {}", path, e))),
+            };
+            let plain_text = match String::from_utf8(plain) {
+                Ok(t) => t,
+                Err(_) => {
+                    return Err(err(format!("{}: target text not UTF-8", path)))
+                }
+            };
+            let (target, dropped) = parse_target(
+                path.as_str(),
+                m.category.as_str(),
+                m.stem.as_str(),
+                plain_text.as_str(),
+            )?;
+            dropped_zero += dropped;
+            for d in &target.deltas {
+                let mag = (d.dx * d.dx + d.dy * d.dy + d.dz * d.dz).sqrt()
+                    * m.weight * 100.0;
+                if mag > morph_max_disp_mm {
+                    morph_max_disp_mm = mag;
+                }
+            }
+            weights.push(MorphWeight {
+                category: m.category.clone(),
+                target: m.stem.clone(),
+                weight: m.weight,
+            });
+            targets.push(target);
+            morph_targets += 1;
+        }
+    }
+    let set = match MorphTargetSet::new(targets) {
+        Ok(s) => s,
+        Err(e) => return Err(err(blend_error_text(&e))),
+    };
+    // Bake policy: apply every solved corner, no epsilon drop.
+    // The strict policy's 1e-6 epsilon would skip 28 of variant
+    // A's 60 corners (products of near-anchor shares, e.g. age
+    // just past the young anchor) that the old pipeline applied;
+    // epsilon skipping is a preview optimisation, not bake
+    // semantics. Weight range checks stay strict.
+    let policy = BlendPolicy { allow_extrapolation: false, epsilon: 0.0 };
+    let (work, report) = match blend(&set, &base.verts, &weights, policy) {
+        Ok(r) => r,
+        Err(e) => return Err(err(blend_error_text(&e))),
+    };
+    // Compact to body-referenced vertices, remap faces (first-use
+    // order, same as the old pipeline). UV mode keys compaction
+    // by (vertex, vt) so UV seams split; welded mode is unchanged.
+    let n = VERTEX_COUNT as usize;
+    let mut remap: Vec<i64> = Vec::new();
+    remap.resize(n, -1);
+    let mut seam_remap: Vec<Vec<(u32, u32)>> = Vec::new();
+    seam_remap.resize(n, Vec::new());
+    let mut order: Vec<u32> = Vec::new();
+    let mut order_uv: Vec<[f32; 2]> = Vec::new();
+    let mut quads: Vec<[u32; 4]> = Vec::new();
+    let mut f = 0;
+    while f < base.faces.len() {
+        let mut quad = [0u32; 4];
+        let mut corner = 0;
+        while corner < 4 {
+            let original = base.faces[f][corner];
+            if want_uv {
+                let vt = base.face_uvs[f][corner];
+                let mut found: Option<u32> = None;
+                for pair in &seam_remap[original as usize] {
+                    if pair.0 == vt {
+                        found = Some(pair.1);
+                    }
+                }
+                quad[corner] = match found {
+                    Some(idx) => idx,
+                    None => {
+                        let idx = order.len() as u32;
+                        seam_remap[original as usize].push((vt, idx));
+                        order.push(original);
+                        let uv = base.uvs[vt as usize];
+                        // OBJ vt V is bottom-up; glTF is top-down.
+                        order_uv.push([uv[0], 1.0 - uv[1]]);
+                        idx
+                    }
+                };
+            } else {
+                if remap[original as usize] < 0 {
+                    remap[original as usize] = order.len() as i64;
+                    order.push(original);
+                }
+                quad[corner] = remap[original as usize] as u32;
+            }
+            corner += 1;
+        }
+        quads.push(quad);
+        f += 1;
+    }
+    let mut ymin = f32::INFINITY;
+    let mut i = 0;
+    while i < order.len() {
+        let y = work[(order[i] as usize) * 3 + 1];
+        if y < ymin {
+            ymin = y;
+        }
+        i += 1;
+    }
+    // Scene frame: metres, Z up, front -Y, feet on z=0.
+    let mut pos: Vec<[f32; 3]> = Vec::new();
+    let mut i = 0;
+    while i < order.len() {
+        let base_idx = (order[i] as usize) * 3;
+        pos.push([
+            0.1 * work[base_idx] + offset_x,
+            -0.1 * work[base_idx + 2],
+            0.1 * (work[base_idx + 1] - ymin),
+        ]);
+        i += 1;
+    }
+    // All-vertex morphed positions, same scene mapping.
+    let mut all_pos: Vec<[f32; 3]> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let base_idx = i * 3;
+        all_pos.push([
+            0.1 * work[base_idx] + offset_x,
+            -0.1 * work[base_idx + 2],
+            0.1 * (work[base_idx + 1] - ymin),
+        ]);
+        i += 1;
+    }
+    let mut triangles: Vec<[u32; 3]> = Vec::new();
+    let mut f = 0;
+    while f < quads.len() {
+        let q = quads[f];
+        triangles.push([q[0], q[1], q[2]]);
+        triangles.push([q[0], q[2], q[3]]);
+        f += 1;
+    }
+    let mut identity = String::new();
+    let mut r = 0;
+    while r < solution.reports.len() {
+        if r > 0 {
+            identity.push(' ');
+        }
+        identity.push_str(
+            format!(
+                "{}={:.3}",
+                solution.reports[r].family.name(),
+                solution.reports[r].identity_mass
+            )
+            .as_str(),
+        );
+        r += 1;
+    }
+    Ok(SolvedBody {
+        pos,
+        triangles,
+        params,
+        targets_applied: report.applied,
+        delta_entries: report.delta_entries,
+        dropped_zero,
+        skipped_epsilon: report.skipped_epsilon,
+        identity,
+        uv: order_uv,
+        morph_targets,
+        morph_max_disp_mm,
+        all_pos,
+    })
+}
+
+/// Solve + blend + bake one body variant to GLB. Returns the
+/// measurable stats block (same fields the old OCaml pipeline
+/// printed, so runs are directly comparable) as text.
+pub fn solve_human(
+    data_dir: &str,
+    params_text: Option<&str>,
+    morph_text: Option<&str>,
+    offset_x: f32,
+    label: &str,
+    out_path: &str,
+    want_uv: bool,
+    skin_out: Option<&str>,
+    skin_tone_text: Option<&str>,
+) -> Result<String, String> {
+    let body = solve_body_mesh_ext(
+        data_dir, params_text, morph_text, offset_x, want_uv)?;
+    let pos = &body.pos;
+    let triangles = &body.triangles;
+    // Smooth normals: accumulate face crosses, normalise.
+    let mut normals: Vec<[f32; 3]> = Vec::new();
+    normals.resize(pos.len(), [0.0, 0.0, 0.0]);
+    let mut t = 0;
+    while t < triangles.len() {
+        let a = pos[triangles[t][0] as usize];
+        let b = pos[triangles[t][1] as usize];
+        let c = pos[triangles[t][2] as usize];
+        let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let cross = [
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0],
+        ];
+        let mut corner = 0;
+        while corner < 3 {
+            let idx = triangles[t][corner] as usize;
+            normals[idx][0] += cross[0];
+            normals[idx][1] += cross[1];
+            normals[idx][2] += cross[2];
+            corner += 1;
+        }
+        t += 1;
+    }
+    let mut degenerate: u32 = 0;
+    let mut vertices: Vec<Vertex> = Vec::new();
+    let mut i = 0;
+    while i < pos.len() {
+        let nrm = normals[i];
+        let len = (nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]).sqrt();
+        let normal = if len < 1e-12 {
+            degenerate += 1;
+            [0.0, -1.0, 0.0]
+        } else {
+            [nrm[0] / len, nrm[1] / len, nrm[2] / len]
+        };
+        vertices.push(Vertex { pos: pos[i], normal });
+        i += 1;
+    }
+    // Measurable stats: bbox (m) + signed volume (m^3), f64
+    // accumulation over the f32 positions.
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    let mut i = 0;
+    while i < pos.len() {
+        let mut axis = 0;
+        while axis < 3 {
+            if pos[i][axis] < lo[axis] {
+                lo[axis] = pos[i][axis];
+            }
+            if pos[i][axis] > hi[axis] {
+                hi[axis] = pos[i][axis];
+            }
+            axis += 1;
+        }
+        i += 1;
+    }
+    let mut volume: f64 = 0.0;
+    let mut t = 0;
+    while t < triangles.len() {
+        let a = pos[triangles[t][0] as usize];
+        let b = pos[triangles[t][1] as usize];
+        let c = pos[triangles[t][2] as usize];
+        volume += ((a[0] as f64)
+            * ((b[1] as f64) * (c[2] as f64) - (b[2] as f64) * (c[1] as f64))
+            - (a[1] as f64)
+                * ((b[0] as f64) * (c[2] as f64) - (b[2] as f64) * (c[0] as f64))
+            + (a[2] as f64)
+                * ((b[0] as f64) * (c[1] as f64) - (b[1] as f64) * (c[0] as f64)))
+            / 6.0;
+        t += 1;
+    }
+    let written = if want_uv {
+        glb_bake::write_glb_uv(out_path, &vertices, &body.uv, triangles)?
+    } else {
+        glb_bake::write_glb(out_path, &vertices, triangles)?
+    };
+    let skin_note = match skin_out {
+        Some(path) => {
+            if !want_uv {
+                return Err(err(String::from(
+                    "--skin-out needs --uv (texture maps through skin UVs)")));
+            }
+            let tone = match skin_tone_text {
+                Some(text) => skin_morph::parse_tone(text)?,
+                None => [0.79, 0.56, 0.42],
+            };
+            let bytes = skin_morph::write_skin_png(path, tone)?;
+            format!(" skin={} ({} bytes)", path, bytes)
+        }
+        None => {
+            if skin_tone_text.is_some() {
+                return Err(err(String::from(
+                    "--skin-tone needs --skin-out")));
+            }
+            String::new()
+        }
+    };
+    Ok(format!(
+        "human {}: {}\n  targets={} delta_lines={} dropped_zero={} \
+         skipped_epsilon={} identity=[{}]\n  morph_targets={} \
+         morph_max_disp_mm={:.2} uv={}\n  verts={} tris={} \
+         degenerate_normals={}\n  bbox x[{:.3},{:.3}] y[{:.3},{:.3}] \
+         z[{:.3},{:.3}] height={:.3} width={:.3} depth={:.3} \
+         volume={:.4} -> {} ({} bytes){}",
+        label,
+        show_params(&body.params),
+        body.targets_applied,
+        body.delta_entries,
+        body.dropped_zero,
+        body.skipped_epsilon,
+        body.identity,
+        body.morph_targets,
+        body.morph_max_disp_mm,
+        want_uv,
+        pos.len(),
+        triangles.len(),
+        degenerate,
+        lo[0],
+        hi[0],
+        lo[1],
+        hi[1],
+        lo[2],
+        hi[2],
+        hi[2] - lo[2],
+        hi[0] - lo[0],
+        hi[1] - lo[1],
+        volume,
+        out_path,
+        written,
+        skin_note
+    ))
+}
+
+/// Parse "x,y,z" for bake-box --center/--size.
+pub fn parse_vec3(flag: &str, text: &str) -> Result<[f32; 3], String> {
+    let fields: Vec<&str> = text.split(',').collect();
+    if fields.len() != 3 {
+        return Err(err(format!("{} must be x,y,z, got {:?}", flag, text)));
+    }
+    let mut out = [0.0f32; 3];
+    let mut i = 0;
+    while i < 3 {
+        out[i] = match fields[i].parse::<f32>() {
+            Ok(v) if v.is_finite() => v,
+            _ => {
+                return Err(err(format!(
+                    "{} must be finite x,y,z, got {:?}",
+                    flag, text
+                )))
+            }
+        };
+        i += 1;
+    }
+    Ok(out)
+}
+
+pub fn bake_box(
+    centre_text: &str,
+    size_text: &str,
+    rot_deg: f32,
+    out_path: &str,
+) -> Result<String, String> {
+    let centre = parse_vec3("--center", centre_text)?;
+    let size = parse_vec3("--size", size_text)?;
+    let written = glb_bake::write_box(out_path, centre, size, rot_deg)?;
+    Ok(format!(
+        "box center={} size={} rot_deg={} -> {} ({} bytes)",
+        centre_text, size_text, rot_deg, out_path, written
+    ))
+}
+
+pub fn selftest() -> Result<(), String> {
+    // Parameter parsing: layering, unknown key, out-of-range,
+    // bad number, empty item -- all loud.
+    let base = body_param_defaults();
+    let p = parse_params(base, "gender=0,weight=0.25,race_african=0.5,race_caucasian=0.5")?;
+    if p.gender != 0.0 || p.weight != 0.25 || p.age != 0.5
+        || p.race_african != 0.5 || p.race_caucasian != 0.5
+    {
+        return Err(err(String::from("selftest: params parsed wrong")));
+    }
+    if parse_params(base, "gender=1.5").is_ok()
+        || parse_params(base, "gender=-0.1").is_ok()
+        || parse_params(base, "nope=0.5").is_ok()
+        || parse_params(base, "gender=abc").is_ok()
+        || parse_params(base, "gender").is_ok()
+        || parse_params(base, "gender=0.5,").is_ok()
+        || parse_params(base, "").is_ok()
+        || parse_params(base, "body.gender=0.5").is_ok()
+    {
+        return Err(err(String::from("selftest: bad params accepted")));
+    }
+    // Family -> data-tree layout pins.
+    if target_relpath(MacroFamily::RaceGenderAge, "caucasian-female-young")
+        != "targets/macrodetails/caucasian-female-young.target.gz"
+        || target_relpath(
+            MacroFamily::GenderAgeMuscleWeightProportions,
+            "female-young-averagemuscle-averageweight-idealproportions",
+        ) != "targets/macrodetails/proportions/\
+              female-young-averagemuscle-averageweight-idealproportions.target.gz"
+        || target_relpath(
+            MacroFamily::GenderAgeMuscleWeightHeight,
+            "female-young-averagemuscle-averageweight-maxheight",
+        ) != "targets/macrodetails/height/\
+              female-young-averagemuscle-averageweight-maxheight.target.gz"
+        || target_relpath(
+            MacroFamily::GenderAgeMuscleWeightCupsizeFirmness,
+            "female-young-averagemuscle-averageweight-mincup-minfirmness",
+        ) != "targets/breast/\
+              female-young-averagemuscle-averageweight-mincup-minfirmness.target.gz"
+    {
+        return Err(err(String::from("selftest: target relpath wrong")));
+    }
+    // Target text parsing: zero drop counted, order/range loud.
+    let (target, dropped) = parse_target(
+        "probe.target",
+        "racegenderage",
+        "probe",
+        "0 .026 -.5 -.131\n5 0 0 0\n9 .1 .2 .3\n",
+    )?;
+    if target.deltas.len() != 2 || dropped != 1 || target.deltas[1].vertex != 9 {
+        return Err(err(String::from("selftest: target parse wrong")));
+    }
+    if parse_target("p", "c", "n", "9 .1 .2 .3\n5 .1 .2 .3\n").is_ok()
+        || parse_target("p", "c", "n", "19158 .1 .2 .3\n").is_ok()
+        || parse_target("p", "c", "n", "1 .1 .2\n").is_ok()
+        || parse_target("p", "c", "n", "1 .1 .2 nan\n").is_ok()
+    {
+        return Err(err(String::from("selftest: bad target text accepted")));
+    }
+    // Vec3 parsing.
+    if parse_vec3("--size", "6,6,0.02")? != [6.0, 6.0, 0.02]
+        || parse_vec3("--size", "6,6").is_ok()
+        || parse_vec3("--size", "6,x,1").is_ok()
+    {
+        return Err(err(String::from("selftest: vec3 parse wrong")));
+    }
+    Ok(())
+}

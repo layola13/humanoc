@@ -1,0 +1,647 @@
+// Closed-solid primitive builders: bevy_mesh
+// primitives/dim3/{cuboid,sphere,capsule,cylinder,cone,
+// conical_frustum,torus,tetrahedron}.rs semantics over the
+// hb_shape parameter types (bevy_shape dim3, MIT/Apache-2.0,
+// attribution in lib.rt). Defaults and default resolutions are
+// bevy's (Sphere r=0.5, Capsule3d r=0.5 half_length=0.5
+// longitudes=32 latitudes=16, Cylinder r=0.5 half_height=0.5
+// resolution=32 segments=1, Cone r=0.5 height=1 resolution=32,
+// ConicalFrustum r_bottom=0.5 r_top=0.25 height=0.5,
+// Torus minor=0.25 major=0.75 major_resolution=32
+// minor_resolution=24, UV sphere 32 sectors x 18 stacks).
+//
+// Registered divergences from bevy_mesh, all loud or pinned:
+//   * UV-sphere pole axis is +Y (bevy_mesh builds it Z-up; the
+//     shape types themselves are Y-axis, and capsule/cylinder
+//     agree). Bbox/volume/counts are unchanged.
+//   * Ico `subdivisions` is recursive subdivision levels
+//     (faces x4 per level, default 2 = 162 verts / 320 tris);
+//     bevy's hexasphere count is edge subdivisions (default 5
+//     = 362 verts). No exact level matches, so ours is pinned
+//     and documented instead of silently approximated.
+//   * Zero/negative dimensions and out-of-range resolutions
+//     are errors (bevy debug-asserts / degenerates).
+//   * Cap/side vertex splitting follows flat-vs-smooth normals
+//     (caps get their own ring), so counts differ from bevy
+//     where bevy shares; each builder pins its count formula
+//     in selftest.rt.
+
+use crate::mesh::{
+    cross3, geo_err, normalize3, ok_count, ok_nonnegative, ok_positive,
+    sub3, GeoResult, GeometryMesh,
+};
+use hb_math::vec3::vec3;
+use hb_shape::primitives3d::{
+    Capsule3d, Cone, ConicalFrustum, Cuboid, Cylinder, Sphere, Tetrahedron,
+    Torus,
+};
+
+pub const PI: f32 = 3.1415927;
+pub const TAU: f32 = 6.2831855;
+
+/// Ring point at angle theta around +Y: (r cos, y, r sin).
+/// Seam vertices are generated at theta == TAU (i == resolution)
+/// and must coincide bit-exactly with theta == 0: sin(TAU) is
+/// ~-8.7e-8 in f32, not 0, and after a basis transform +
+/// translation that epsilon rounds to a 1-ulp crack at scene
+/// magnitudes, so bob's watertight check fails on the seam
+/// (motion_blur car12_wheel0, Action run 38: 7 of the run-24
+/// eight turned ok, motion_blur alone stayed rc=1). Wrap the
+/// seam angle to 0 so duplicated seam verts are identical.
+fn ring_point(radius: f32, y: f32, theta: f32) -> [f32; 3] {
+    let theta = if theta >= TAU { theta - TAU } else { theta };
+    [radius * theta.cos(), y, radius * theta.sin()]
+}
+
+/// Cuboid: 24 verts (flat faces), 12 tris. UV 0..1 per face.
+pub fn cuboid_mesh(shape: Cuboid) -> GeoResult<GeometryMesh> {
+    let h = shape.half_size;
+    ok_positive("cuboid half_size.x", h.x)?;
+    ok_positive("cuboid half_size.y", h.y)?;
+    ok_positive("cuboid half_size.z", h.z)?;
+    // (outward normal, quad corners CCW from outside)
+    let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
+        ([0.0, 0.0, 1.0],
+         [[-h.x, -h.y, h.z], [h.x, -h.y, h.z], [h.x, h.y, h.z], [-h.x, h.y, h.z]]),
+        ([0.0, 0.0, -1.0],
+         [[h.x, -h.y, -h.z], [-h.x, -h.y, -h.z], [-h.x, h.y, -h.z], [h.x, h.y, -h.z]]),
+        ([1.0, 0.0, 0.0],
+         [[h.x, -h.y, h.z], [h.x, -h.y, -h.z], [h.x, h.y, -h.z], [h.x, h.y, h.z]]),
+        ([-1.0, 0.0, 0.0],
+         [[-h.x, -h.y, -h.z], [-h.x, -h.y, h.z], [-h.x, h.y, h.z], [-h.x, h.y, -h.z]]),
+        ([0.0, 1.0, 0.0],
+         [[-h.x, h.y, h.z], [h.x, h.y, h.z], [h.x, h.y, -h.z], [-h.x, h.y, -h.z]]),
+        ([0.0, -1.0, 0.0],
+         [[-h.x, -h.y, -h.z], [h.x, -h.y, -h.z], [h.x, -h.y, h.z], [-h.x, -h.y, h.z]]),
+    ];
+    let uvs: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    let mut mesh = GeometryMesh::new();
+    let mut f = 0;
+    while f < 6 {
+        let base = mesh.vertex_count() as u32;
+        let mut q = 0;
+        while q < 4 {
+            mesh.push_vertex(faces[f].1[q], faces[f].0, uvs[q]);
+            q += 1;
+        }
+        mesh.push_quad(base, base + 1, base + 2, base + 3);
+        f += 1;
+    }
+    Ok(mesh)
+}
+
+pub fn cuboid_default() -> GeoResult<GeometryMesh> {
+    cuboid_mesh(Cuboid::from_size(vec3(1.0, 1.0, 1.0)).unwrap())
+}
+
+/// UV sphere: (sectors+1) x (stacks+1) grid, seam duplicated,
+/// pole rows fanned (no degenerate triangles).
+/// Tris = 2*sectors*(stacks-1).
+pub fn sphere_uv_mesh(
+    shape: Sphere,
+    sectors: u32,
+    stacks: u32,
+) -> GeoResult<GeometryMesh> {
+    let r = ok_positive("sphere radius", shape.radius)?;
+    ok_count("sphere sectors", sectors, 3, 720)?;
+    ok_count("sphere stacks", stacks, 2, 720)?;
+    let mut mesh = GeometryMesh::new();
+    let mut j = 0;
+    while j <= stacks {
+        let phi = PI * (j as f32) / (stacks as f32);
+        let ring_r = r * phi.sin();
+        let y = r * phi.cos();
+        let mut i = 0;
+        while i <= sectors {
+            let theta = TAU * (i as f32) / (sectors as f32);
+            let pos = ring_point(ring_r, y, theta);
+            let normal = [pos[0] / r, pos[1] / r, pos[2] / r];
+            let uv = [
+                (i as f32) / (sectors as f32),
+                (j as f32) / (stacks as f32),
+            ];
+            mesh.push_vertex(pos, normal, uv);
+            i += 1;
+        }
+        j += 1;
+    }
+    let stride = sectors + 1;
+    let mut row = 0;
+    while row < stacks {
+        let mut i = 0;
+        while i < sectors {
+            let a = row * stride + i;
+            let b = a + 1;
+            let c = a + stride;
+            let d = c + 1;
+            if row == 0 {
+                mesh.push_tri(a, d, c);
+            } else if row == stacks - 1 {
+                mesh.push_tri(a, b, d);
+            } else {
+                mesh.push_quad(a, b, d, c);
+            }
+            i += 1;
+        }
+        row += 1;
+    }
+    Ok(mesh)
+}
+
+pub fn sphere_uv_default() -> GeoResult<GeometryMesh> {
+    sphere_uv_mesh(Sphere::new(0.5).unwrap(), 32, 18)
+}
+
+fn spherical_uv(pos: [f32; 3], radius: f32) -> [f32; 2] {
+    let u = 0.5 + pos[2].atan2(pos[0]) / TAU;
+    let horizontal = (pos[0] * pos[0] + pos[2] * pos[2]).sqrt();
+    let v = 0.5 - pos[1].atan2(horizontal) / PI;
+    let _ = radius;
+    [u, v]
+}
+
+/// Icosphere: recursive subdivision of the icosahedron,
+/// midpoint cache shared (truly welded, no seam duplicates).
+/// Level L: verts = 10*4^L + 2, tris = 20*4^L. UV is spherical
+/// (seam discontinuity registered; normals are radial).
+pub fn sphere_ico_mesh(
+    shape: Sphere,
+    subdivisions: u32,
+) -> GeoResult<GeometryMesh> {
+    let r = ok_positive("sphere radius", shape.radius)?;
+    ok_count("sphere ico subdivisions", subdivisions, 0, 6)?;
+    let t = (1.0 + 5.0f32.sqrt()) / 2.0;
+    let raw: [[f32; 3]; 12] = [
+        [-1.0, t, 0.0], [1.0, t, 0.0], [-1.0, -t, 0.0], [1.0, -t, 0.0],
+        [0.0, -1.0, t], [0.0, 1.0, t], [0.0, -1.0, -t], [0.0, 1.0, -t],
+        [t, 0.0, -1.0], [t, 0.0, 1.0], [-t, 0.0, -1.0], [-t, 0.0, 1.0],
+    ];
+    let mut mesh = GeometryMesh::new();
+    let mut i = 0;
+    while i < 12 {
+        let n = normalize3(raw[i])?;
+        let pos = [n[0] * r, n[1] * r, n[2] * r];
+        mesh.push_vertex(pos, n, spherical_uv(pos, r));
+        i += 1;
+    }
+    let mut faces: Vec<[u32; 3]> = vec![
+        [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11],
+        [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
+        [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
+        [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
+    ];
+    // Orient every base face outward (normal away from centre),
+    // so the table above need not be trusted for winding.
+    let mut f = 0;
+    while f < faces.len() {
+        let a = mesh.positions[faces[f][0] as usize];
+        let b = mesh.positions[faces[f][1] as usize];
+        let c = mesh.positions[faces[f][2] as usize];
+        let n = cross3(sub3(b, a), sub3(c, a));
+        let centroid = [
+            (a[0] + b[0] + c[0]) / 3.0,
+            (a[1] + b[1] + c[1]) / 3.0,
+            (a[2] + b[2] + c[2]) / 3.0,
+        ];
+        if n[0] * centroid[0] + n[1] * centroid[1] + n[2] * centroid[2] < 0.0 {
+            faces[f] = [faces[f][0], faces[f][2], faces[f][1]];
+        }
+        f += 1;
+    }
+    let mut level = 0;
+    while level < subdivisions {
+        let mut cache: Vec<((u32, u32), u32)> = Vec::new();
+        let mut next: Vec<[u32; 3]> = Vec::new();
+        let mut f = 0;
+        while f < faces.len() {
+            let (a, b, c) = (faces[f][0], faces[f][1], faces[f][2]);
+            let ab = ico_midpoint(&mut mesh, &mut cache, a, b, r)?;
+            let bc = ico_midpoint(&mut mesh, &mut cache, b, c, r)?;
+            let ca = ico_midpoint(&mut mesh, &mut cache, c, a, r)?;
+            next.push([a, ab, ca]);
+            next.push([b, bc, ab]);
+            next.push([c, ca, bc]);
+            next.push([ab, bc, ca]);
+            f += 1;
+        }
+        faces = next;
+        level += 1;
+    }
+    let mut f = 0;
+    while f < faces.len() {
+        mesh.push_tri(faces[f][0], faces[f][1], faces[f][2]);
+        f += 1;
+    }
+    Ok(mesh)
+}
+
+fn ico_midpoint(
+    mesh: &mut GeometryMesh,
+    cache: &mut Vec<((u32, u32), u32)>,
+    a: u32,
+    b: u32,
+    radius: f32,
+) -> GeoResult<u32> {
+    let key = if a < b { (a, b) } else { (b, a) };
+    let mut i = 0;
+    while i < cache.len() {
+        if cache[i].0 == key {
+            return Ok(cache[i].1);
+        }
+        i += 1;
+    }
+    let pa = mesh.positions[a as usize];
+    let pb = mesh.positions[b as usize];
+    let mid = [
+        (pa[0] + pb[0]) * 0.5,
+        (pa[1] + pb[1]) * 0.5,
+        (pa[2] + pb[2]) * 0.5,
+    ];
+    let n = normalize3(mid)?;
+    let pos = [n[0] * radius, n[1] * radius, n[2] * radius];
+    let idx = mesh.push_vertex(pos, n, spherical_uv(pos, radius));
+    cache.push((key, idx));
+    Ok(idx)
+}
+
+pub fn sphere_ico_default() -> GeoResult<GeometryMesh> {
+    sphere_ico_mesh(Sphere::new(0.5).unwrap(), 2)
+}
+
+/// Capsule along +Y: two hemispheres (latitudes rows each)
+/// joined by the cylindrical mid-section between the equator
+/// rows. Verts = (longitudes+1) * (2*latitudes+2),
+/// tris = 2*longitudes*(2*latitudes+1) - 2*longitudes
+/// (pole fans). UV v runs pole to pole.
+pub fn capsule_mesh(
+    shape: Capsule3d,
+    longitudes: u32,
+    latitudes: u32,
+) -> GeoResult<GeometryMesh> {
+    let r = ok_positive("capsule radius", shape.radius)?;
+    let hl = ok_nonnegative("capsule half_length", shape.half_length)?;
+    ok_count("capsule longitudes", longitudes, 3, 720)?;
+    ok_count("capsule latitudes", latitudes, 1, 360)?;
+    let rows = 2 * latitudes + 2;
+    let mut mesh = GeometryMesh::new();
+    let mut row = 0;
+    while row < rows {
+        // (ring radius, y, hemisphere centre y)
+        let (ring_r, y, centre_y) = if row <= latitudes {
+            let phi = (PI * 0.5) * (row as f32) / (latitudes as f32);
+            (r * phi.sin(), hl + r * phi.cos(), hl)
+        } else {
+            let k = row - latitudes - 1;
+            let phi = (PI * 0.5) * (k as f32) / (latitudes as f32);
+            (r * phi.cos(), -hl - r * phi.sin(), -hl)
+        };
+        let mut i = 0;
+        while i <= longitudes {
+            let theta = TAU * (i as f32) / (longitudes as f32);
+            let pos = ring_point(ring_r, y, theta);
+            let normal = [
+                pos[0] / r,
+                (pos[1] - centre_y) / r,
+                pos[2] / r,
+            ];
+            let uv = [
+                (i as f32) / (longitudes as f32),
+                (row as f32) / ((rows - 1) as f32),
+            ];
+            mesh.push_vertex(pos, normal, uv);
+            i += 1;
+        }
+        row += 1;
+    }
+    let stride = longitudes + 1;
+    let mut row = 0;
+    while row + 1 < rows {
+        let mut i = 0;
+        while i < longitudes {
+            let a = row * stride + i;
+            let b = a + 1;
+            let c = a + stride;
+            let d = c + 1;
+            if row == 0 {
+                mesh.push_tri(a, d, c);
+            } else if row + 2 == rows {
+                mesh.push_tri(a, b, d);
+            } else {
+                mesh.push_quad(a, b, d, c);
+            }
+            i += 1;
+        }
+        row += 1;
+    }
+    Ok(mesh)
+}
+
+pub fn capsule_default() -> GeoResult<GeometryMesh> {
+    capsule_mesh(Capsule3d::new(0.5, 0.5).unwrap(), 32, 16)
+}
+
+/// Shared capped-tube builder for cylinder / conical frustum:
+/// side rings (segments+1) x (resolution+1) with slant normals,
+/// plus a flat cap fan at each end (own ring, planar UV).
+/// Verts = (segments+1)*(resolution+1) + 2*(resolution+2).
+fn capped_tube_mesh(
+    radius_bottom: f32,
+    radius_top: f32,
+    height: f32,
+    resolution: u32,
+    segments: u32,
+) -> GeoResult<GeometryMesh> {
+    let mut mesh = GeometryMesh::new();
+    let slope = (radius_top - radius_bottom) / height;
+    let mut ring = 0;
+    while ring <= segments {
+        let t = (ring as f32) / (segments as f32);
+        let radius = radius_bottom + (radius_top - radius_bottom) * t;
+        let y = -height * 0.5 + height * t;
+        let mut i = 0;
+        while i <= resolution {
+            let theta = TAU * (i as f32) / (resolution as f32);
+            let pos = ring_point(radius, y, theta);
+            let normal = normalize3([theta.cos(), -slope, theta.sin()])?;
+            let uv = [(i as f32) / (resolution as f32), t];
+            mesh.push_vertex(pos, normal, uv);
+            i += 1;
+        }
+        ring += 1;
+    }
+    let stride = resolution + 1;
+    let mut ring = 0;
+    while ring < segments {
+        let mut i = 0;
+        while i < resolution {
+            let a = ring * stride + i;
+            let b = a + 1;
+            let c = a + stride;
+            let d = c + 1;
+            // Bottom row a/b, top row c/d: outward winding.
+            mesh.push_quad(a, c, d, b);
+            i += 1;
+        }
+        ring += 1;
+    }
+    // Caps: bottom (normal -Y) then top (normal +Y).
+    let mut cap = 0;
+    while cap < 2 {
+        let (radius, y, normal) = if cap == 0 {
+            (radius_bottom, -height * 0.5, [0.0, -1.0, 0.0])
+        } else {
+            (radius_top, height * 0.5, [0.0, 1.0, 0.0])
+        };
+        let centre = mesh.push_vertex([0.0, y, 0.0], normal, [0.5, 0.5]);
+        let ring_start = mesh.vertex_count() as u32;
+        let mut i = 0;
+        while i <= resolution {
+            let theta = TAU * (i as f32) / (resolution as f32);
+            let pos = ring_point(radius, y, theta);
+            let uv = [
+                0.5 + 0.5 * theta.cos(),
+                0.5 + 0.5 * theta.sin(),
+            ];
+            mesh.push_vertex(pos, normal, uv);
+            i += 1;
+        }
+        let mut i = 0;
+        while i < resolution {
+            let a = ring_start + i;
+            let b = a + 1;
+            if cap == 0 {
+                mesh.push_tri(centre, a, b);
+            } else {
+                mesh.push_tri(centre, b, a);
+            }
+            i += 1;
+        }
+        cap += 1;
+    }
+    Ok(mesh)
+}
+
+/// Cylinder along +Y (hb_shape half_height; bevy Cylinder::new
+/// takes full height -- the named-params surface spells
+/// half_height explicitly so the two never alias).
+pub fn cylinder_mesh(
+    shape: Cylinder,
+    resolution: u32,
+    segments: u32,
+) -> GeoResult<GeometryMesh> {
+    let r = ok_positive("cylinder radius", shape.radius)?;
+    let hh = ok_positive("cylinder half_height", shape.half_height)?;
+    ok_count("cylinder resolution", resolution, 3, 720)?;
+    ok_count("cylinder segments", segments, 1, 360)?;
+    capped_tube_mesh(r, r, hh * 2.0, resolution, segments)
+}
+
+pub fn cylinder_default() -> GeoResult<GeometryMesh> {
+    cylinder_mesh(Cylinder::new(0.5, 0.5).unwrap(), 32, 1)
+}
+
+/// Cone along +Y, apex up, centred at mid-height (bevy Cone).
+/// Side ring (resolution+1) + one apex vertex per segment
+/// (per-segment UV/normal) + base cap fan (centre + ring).
+/// Verts = 3*resolution + 3, tris = 2*resolution.
+pub fn cone_mesh(shape: Cone, resolution: u32) -> GeoResult<GeometryMesh> {
+    let r = ok_positive("cone radius", shape.radius)?;
+    let h = ok_positive("cone height", shape.height)?;
+    ok_count("cone resolution", resolution, 3, 720)?;
+    let mut mesh = GeometryMesh::new();
+    let y_base = -h * 0.5;
+    let y_apex = h * 0.5;
+    let ring_start = 0u32;
+    let mut i = 0;
+    while i <= resolution {
+        let theta = TAU * (i as f32) / (resolution as f32);
+        let pos = ring_point(r, y_base, theta);
+        let normal = normalize3([h * theta.cos(), r, h * theta.sin()])?;
+        let uv = [(i as f32) / (resolution as f32), 0.0];
+        mesh.push_vertex(pos, normal, uv);
+        i += 1;
+    }
+    let apex_start = mesh.vertex_count() as u32;
+    let mut i = 0;
+    while i < resolution {
+        let theta = TAU * ((i as f32) + 0.5) / (resolution as f32);
+        let normal = normalize3([h * theta.cos(), r, h * theta.sin()])?;
+        let uv = [((i as f32) + 0.5) / (resolution as f32), 1.0];
+        mesh.push_vertex([0.0, y_apex, 0.0], normal, uv);
+        i += 1;
+    }
+    let mut i = 0;
+    while i < resolution {
+        mesh.push_tri(ring_start + i, apex_start + i, ring_start + i + 1);
+        i += 1;
+    }
+    // Base cap fan, normal -Y.
+    let centre = mesh.push_vertex([0.0, y_base, 0.0], [0.0, -1.0, 0.0], [0.5, 0.5]);
+    let cap_start = mesh.vertex_count() as u32;
+    let mut i = 0;
+    while i <= resolution {
+        let theta = TAU * (i as f32) / (resolution as f32);
+        let pos = ring_point(r, y_base, theta);
+        let uv = [0.5 + 0.5 * theta.cos(), 0.5 + 0.5 * theta.sin()];
+        mesh.push_vertex(pos, [0.0, -1.0, 0.0], uv);
+        i += 1;
+    }
+    let mut i = 0;
+    while i < resolution {
+        mesh.push_tri(centre, cap_start + i, cap_start + i + 1);
+        i += 1;
+    }
+    Ok(mesh)
+}
+
+pub fn cone_default() -> GeoResult<GeometryMesh> {
+    cone_mesh(Cone::new(0.5, 1.0).unwrap(), 32)
+}
+
+pub fn conical_frustum_mesh(
+    shape: ConicalFrustum,
+    resolution: u32,
+    segments: u32,
+) -> GeoResult<GeometryMesh> {
+    let rb = ok_positive("frustum radius_bottom", shape.radius_bottom)?;
+    let rt = ok_positive("frustum radius_top", shape.radius_top)?;
+    let h = ok_positive("frustum height", shape.height)?;
+    ok_count("frustum resolution", resolution, 3, 720)?;
+    ok_count("frustum segments", segments, 1, 360)?;
+    capped_tube_mesh(rb, rt, h, resolution, segments)
+}
+
+pub fn conical_frustum_default() -> GeoResult<GeometryMesh> {
+    conical_frustum_mesh(ConicalFrustum::new(0.5, 0.25, 0.5).unwrap(), 32, 1)
+}
+
+/// Torus in the XZ plane, axis +Y (bevy TorusMeshBuilder
+/// layout and winding). Verts = (major_res+1)*(minor_res+1),
+/// tris = 2*major_res*minor_res. major > minor is required:
+/// a spindle torus self-intersects and is not watertight.
+pub fn torus_mesh(
+    shape: Torus,
+    major_resolution: u32,
+    minor_resolution: u32,
+) -> GeoResult<GeometryMesh> {
+    let minor = ok_positive("torus minor_radius", shape.minor_radius)?;
+    let major = ok_positive("torus major_radius", shape.major_radius)?;
+    if major <= minor {
+        return Err(geo_err(
+            "torus major_radius must exceed minor_radius (no spindle torus)",
+        ));
+    }
+    ok_count("torus major_resolution", major_resolution, 3, 720)?;
+    ok_count("torus minor_resolution", minor_resolution, 3, 720)?;
+    let mut mesh = GeometryMesh::new();
+    let mut segment = 0;
+    while segment <= major_resolution {
+        let theta = TAU * (segment as f32) / (major_resolution as f32);
+        let mut side = 0;
+        while side <= minor_resolution {
+            let phi = TAU * (side as f32) / (minor_resolution as f32);
+            let radius = major + minor * phi.cos();
+            let pos = [
+                theta.cos() * radius,
+                minor * phi.sin(),
+                theta.sin() * radius,
+            ];
+            let centre = [major * theta.cos(), 0.0, major * theta.sin()];
+            let normal = normalize3(sub3(pos, centre))?;
+            let uv = [
+                (segment as f32) / (major_resolution as f32),
+                (side as f32) / (minor_resolution as f32),
+            ];
+            mesh.push_vertex(pos, normal, uv);
+            side += 1;
+        }
+        segment += 1;
+    }
+    let stride = minor_resolution + 1;
+    let mut segment = 0;
+    while segment < major_resolution {
+        let mut side = 0;
+        while side < minor_resolution {
+            let lt = segment * stride + side;
+            let rt = lt + 1;
+            let lb = lt + stride;
+            let rb = lb + 1;
+            mesh.push_tri(lt, rt, lb);
+            mesh.push_tri(rt, rb, lb);
+            side += 1;
+        }
+        segment += 1;
+    }
+    Ok(mesh)
+}
+
+pub fn torus_default() -> GeoResult<GeometryMesh> {
+    torus_mesh(Torus::new(0.25, 0.75).unwrap(), 32, 24)
+}
+
+/// Tetrahedron: 12 verts (flat faces), 4 tris. Each face is
+/// oriented away from the centroid, so any vertex order that
+/// forms a non-degenerate tetrahedron builds outward.
+pub fn tetrahedron_mesh(shape: Tetrahedron) -> GeoResult<GeometryMesh> {
+    let v = shape.vertices;
+    let mut i = 0;
+    while i < 4 {
+        if !v[i].is_finite() {
+            return Err(geo_err("tetrahedron vertex must be finite"));
+        }
+        i += 1;
+    }
+    let centroid = [
+        (v[0].x + v[1].x + v[2].x + v[3].x) * 0.25,
+        (v[0].y + v[1].y + v[2].y + v[3].y) * 0.25,
+        (v[0].z + v[1].z + v[2].z + v[3].z) * 0.25,
+    ];
+    let faces: [[usize; 3]; 4] = [[0, 1, 2], [0, 3, 1], [0, 2, 3], [1, 3, 2]];
+    let uvs: [[f32; 2]; 3] = [[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]];
+    let mut mesh = GeometryMesh::new();
+    let mut f = 0;
+    while f < 4 {
+        let mut idx = faces[f];
+        let pa = [v[idx[0]].x, v[idx[0]].y, v[idx[0]].z];
+        let pb = [v[idx[1]].x, v[idx[1]].y, v[idx[1]].z];
+        let pc = [v[idx[2]].x, v[idx[2]].y, v[idx[2]].z];
+        let raw = cross3(sub3(pb, pa), sub3(pc, pa));
+        let face_centre = [
+            (pa[0] + pb[0] + pc[0]) / 3.0 - centroid[0],
+            (pa[1] + pb[1] + pc[1]) / 3.0 - centroid[1],
+            (pa[2] + pb[2] + pc[2]) / 3.0 - centroid[2],
+        ];
+        if raw[0] * face_centre[0] + raw[1] * face_centre[1]
+            + raw[2] * face_centre[2]
+            < 0.0
+        {
+            idx = [idx[0], idx[2], idx[1]];
+        }
+        let pa = [v[idx[0]].x, v[idx[0]].y, v[idx[0]].z];
+        let pb = [v[idx[1]].x, v[idx[1]].y, v[idx[1]].z];
+        let pc = [v[idx[2]].x, v[idx[2]].y, v[idx[2]].z];
+        let normal = normalize3(cross3(sub3(pb, pa), sub3(pc, pa)))
+            .map_err(|_| geo_err("tetrahedron is degenerate (zero volume)"))?;
+        let base = mesh.vertex_count() as u32;
+        mesh.push_vertex(pa, normal, uvs[0]);
+        mesh.push_vertex(pb, normal, uvs[1]);
+        mesh.push_vertex(pc, normal, uvs[2]);
+        mesh.push_tri(base, base + 1, base + 2);
+        f += 1;
+    }
+    if mesh.signed_volume() <= 0.0 {
+        return Err(geo_err("tetrahedron is degenerate (zero volume)"));
+    }
+    Ok(mesh)
+}
+
+pub fn tetrahedron_default() -> GeoResult<GeometryMesh> {
+    tetrahedron_mesh(Tetrahedron {
+        vertices: [
+            vec3(0.5, 0.5, 0.5),
+            vec3(-0.5, 0.5, -0.5),
+            vec3(-0.5, -0.5, 0.5),
+            vec3(0.5, -0.5, -0.5),
+        ],
+    })
+}

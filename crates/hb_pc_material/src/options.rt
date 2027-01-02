@@ -1,0 +1,585 @@
+// StandardMaterial -> shader-options derivation, transcribed
+// branch-for-branch from refs/playcanvas (MIT):
+// scene/materials/standard-material-options-builder.js
+// (_updateMaterialOptions / _updateTexOptions /
+// _updateUVOptions / _updateSharedOptions gates),
+// standard-material.js scalar setters (dirty-shader rules),
+// standard-material-validator.js enum sets, and
+// shader-lib/programs/standard.js _correctChannel.
+//
+// params.rt registers *which* parameters exist; this module
+// registers what a given parameter *state* turns on. That
+// distinction is where clearcoat/planar bugs live upstream:
+// e.g. useClearCoat is `!!clearCoat` (any non-zero, even
+// negative) while useSpecular only counts `clearCoat > 0`,
+// and a planar reflection silently disables cube refraction.
+// Nothing here drives bob (bob traced is sole acceptance);
+// this is the PlayCanvas compat/fast-path decision face.
+
+use crate::env::ReflectionSource;
+use crate::error::{str_of, PcMaterialError, PcMaterialResult};
+
+// ---- enum constants (scene/constants.js,
+// platform/graphics/constants.js) ----
+pub const BLEND_SUBTRACTIVE: i32 = 0;
+pub const BLEND_ADDITIVE: i32 = 1;
+pub const BLEND_NORMAL: i32 = 2;
+pub const BLEND_NONE: i32 = 3;
+pub const BLEND_PREMULTIPLIED: i32 = 4;
+pub const BLEND_MULTIPLICATIVE: i32 = 5;
+pub const BLEND_ADDITIVEALPHA: i32 = 6;
+pub const BLEND_MULTIPLICATIVE2X: i32 = 7;
+pub const BLEND_SCREEN: i32 = 8;
+pub const BLEND_MIN: i32 = 9;
+pub const BLEND_MAX: i32 = 10;
+pub const CULLFACE_NONE: i32 = 0;
+pub const CULLFACE_BACK: i32 = 1;
+pub const CULLFACE_FRONT: i32 = 2;
+pub const CULLFACE_FRONTANDBACK: i32 = 3;
+pub const FUNC_NEVER: i32 = 0;
+pub const FUNC_LESS: i32 = 1;
+pub const FUNC_EQUAL: i32 = 2;
+pub const FUNC_LESSEQUAL: i32 = 3;
+pub const FUNC_GREATER: i32 = 4;
+pub const FUNC_NOTEQUAL: i32 = 5;
+pub const FUNC_GREATEREQUAL: i32 = 6;
+pub const FUNC_ALWAYS: i32 = 7;
+pub const SPECOCC_NONE: i32 = 0;
+pub const SPECOCC_AO: i32 = 1;
+pub const SPECOCC_GLOSSDEPENDENT: i32 = 2;
+/// StandardMaterial always uses Schlick fresnel in options.
+pub const FRESNEL_SCHLICK: i32 = 2;
+/// Packed-normal detection (isPackedNormalMap).
+pub const PIXELFORMAT_DXT5: i32 = 10;
+
+/// Validator enum sets: upstream warns + drops invalid enum
+/// values on load; this registry face refuses loudly instead
+/// (no silent drop), same membership sets.
+pub fn validate_enum(name: &str, value: i32) -> PcMaterialResult<i32> {
+    let ok = match name {
+        "blendType" => value >= 0 && value <= 10,
+        "cull" => value >= 0 && value <= 3,
+        "depthFunc" => value >= 0 && value <= 7,
+        "occludeSpecular" => value >= 0 && value <= 2,
+        _ => {
+            return Err(PcMaterialError::named(
+                "unknown enum parameter", name,
+            ))
+        }
+    };
+    if ok {
+        Ok(value)
+    } else {
+        Err(PcMaterialError::named(
+            "enum value out of upstream set", name,
+        ))
+    }
+}
+
+/// Upstream setters do not clamp scalars (clearCoat is
+/// documented 0..1 but stored as given); only non-finite
+/// values are refused here, loudly, never clamped.
+pub fn validate_number(name: &str, value: f32) -> PcMaterialResult<f32> {
+    if value != value || value == f32::INFINITY
+        || value == f32::NEG_INFINITY
+    {
+        Err(PcMaterialError::named("non-finite number", name))
+    } else {
+        Ok(value)
+    }
+}
+
+/// Map UV channels are documented valid 0..=7 for every slot.
+pub fn validate_uv(name: &str, uv: i32) -> PcMaterialResult<i32> {
+    if uv >= 0 && uv <= 7 {
+        Ok(uv)
+    } else {
+        Err(PcMaterialError::named("uv channel outside 0..=7", name))
+    }
+}
+
+/// _correctChannel: a channel string is truncated to the
+/// slot's channel count, or padded by repeating its last
+/// char. count 0 (normal/anisotropy/msdf slots) means the
+/// channel is unused upstream (returns undefined).
+pub fn correct_channel(
+    channel: &str,
+    count: usize,
+) -> PcMaterialResult<Option<String>> {
+    if count == 0 {
+        return Ok(None);
+    }
+    if channel.is_empty() {
+        return Err(PcMaterialError::new(
+            "empty channel for counted map slot",
+        ));
+    }
+    let bytes = channel.as_bytes();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < count {
+        let idx = if i < bytes.len() { i } else { bytes.len() - 1 };
+        out.push(bytes[idx] as char);
+        i += 1;
+    }
+    Ok(Some(out))
+}
+
+/// Default channel per texture slot (_defineTex2D calls).
+/// "" = channel unused. Unknown slot refused loudly.
+pub fn default_channel(slot: &str) -> PcMaterialResult<&'static str> {
+    Ok(match slot {
+        "diffuse" | "specular" | "emissive" | "light"
+        | "diffuseDetail" | "sheen" | "diffuseTransmissionColor" => "rgb",
+        "thickness" | "specularityFactor" | "metalness" | "gloss"
+        | "refraction" | "height" | "ao" | "aoDetail" | "clearCoat"
+        | "clearCoatGloss" | "sheenGloss" | "iridescence"
+        | "iridescenceThickness" | "diffuseTransmission" => "g",
+        "opacity" => "a",
+        "normal" | "msdf" | "normalDetail" | "clearCoatNormal"
+        | "anisotropy" => "",
+        _ => {
+            return Err(PcMaterialError::named(
+                "unknown texture slot", slot,
+            ))
+        }
+    })
+}
+
+/// Slots whose _defineTex2D passes vertexColor=false: height,
+/// diffuseDetail, aoDetail never take vertex colors.
+pub fn slot_takes_vertex_color(slot: &str) -> PcMaterialResult<bool> {
+    default_channel(slot)?;
+    Ok(!matches!(slot, "height" | "diffuseDetail" | "aoDetail"))
+}
+
+/// isPackedNormalMap: DXT5 format or swizzleGGGR type.
+pub fn is_packed_normal_map(format: i32, tex_type: &str) -> bool {
+    format == PIXELFORMAT_DXT5 || tex_type == "swizzleGGGR"
+}
+
+/// Parameter state that feeds _updateMaterialOptions.
+/// Presence booleans stand for texture/object assignment;
+/// scalars keep upstream (unclamped) values.
+#[derive(Clone, Copy, Debug)]
+pub struct MaterialState {
+    pub use_metalness: bool,
+    pub use_metalness_specular_color: bool,
+    pub specular_map: bool,
+    pub sphere_map: bool,
+    pub cube_map: bool,
+    pub planar_reflection_map: bool,
+    /// specular colour, linear-ish rgb as stored upstream.
+    pub specular: [f32; 3],
+    pub specularity_factor: f32,
+    pub specularity_factor_map: bool,
+    pub enable_ggx_specular: bool,
+    pub clear_coat: f32,
+    pub clear_coat_normal_map: bool,
+    pub clear_coat_gloss_invert: bool,
+    pub use_sheen: bool,
+    pub use_iridescence: bool,
+    pub iridescence: f32,
+    pub refraction: f32,
+    pub refraction_map: bool,
+    pub use_dynamic_refraction: bool,
+    pub diffuse_transmission: f32,
+    pub dispersion: f32,
+    pub anisotropy_intensity: f32,
+    pub anisotropy_map: bool,
+    pub alpha_test: f32,
+    pub blend_type: i32,
+    pub alpha_to_coverage: bool,
+    pub opacity_dither_none: bool,
+    pub shadow_catcher: bool,
+}
+
+impl MaterialState {
+    /// Upstream defaults: metalness off, specular black
+    /// (notBlack false), clearCoat 0, blend NONE.
+    pub fn defaults() -> MaterialState {
+        MaterialState {
+            use_metalness: false,
+            use_metalness_specular_color: false,
+            specular_map: false,
+            sphere_map: false,
+            cube_map: false,
+            planar_reflection_map: false,
+            specular: [0.0, 0.0, 0.0],
+            specularity_factor: 1.0,
+            specularity_factor_map: false,
+            enable_ggx_specular: false,
+            clear_coat: 0.0,
+            clear_coat_normal_map: false,
+            clear_coat_gloss_invert: false,
+            use_sheen: false,
+            use_iridescence: false,
+            iridescence: 0.0,
+            refraction: 0.0,
+            refraction_map: false,
+            use_dynamic_refraction: false,
+            diffuse_transmission: 0.0,
+            dispersion: 0.0,
+            anisotropy_intensity: 0.0,
+            anisotropy_map: false,
+            alpha_test: 0.0,
+            blend_type: BLEND_NONE,
+            alpha_to_coverage: false,
+            opacity_dither_none: true,
+            shadow_catcher: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DerivedOptions {
+    pub use_specular: bool,
+    pub use_specular_color: bool,
+    pub specularity_factor_tint: bool,
+    pub use_specularity_factor: bool,
+    pub metalness_tint: bool,
+    pub use_clear_coat: bool,
+    pub use_clear_coat_normals: bool,
+    pub clear_coat_gloss_invert: bool,
+    pub use_sheen: bool,
+    pub use_iridescence: bool,
+    pub use_anisotropy: bool,
+    pub use_refraction: bool,
+    pub use_diffuse_transmission: bool,
+    pub dispersion: bool,
+    pub alpha_test: bool,
+    pub fresnel_model: i32,
+    pub shadow_catcher: bool,
+}
+
+/// _updateMaterialOptions derivation. `reflection` comes
+/// from env::resolve_env: planar/none cannot serve cube
+/// refraction (planar texture holds only the mirrored
+/// scene), so refraction then needs dynamic (grab-pass).
+pub fn derive_options(
+    s: MaterialState,
+    reflection: ReflectionSource,
+) -> DerivedOptions {
+    let not_black = s.specular[0] != 0.0
+        || s.specular[1] != 0.0
+        || s.specular[2] != 0.0;
+    let use_specular = s.use_metalness
+        || s.specular_map
+        || s.sphere_map
+        || s.cube_map
+        || s.planar_reflection_map
+        || not_black
+        || (s.specularity_factor > 0.0 && s.use_metalness)
+        || s.enable_ggx_specular
+        || s.clear_coat > 0.0;
+    let use_specular_color =
+        !s.use_metalness || s.use_metalness_specular_color;
+    let specularity_factor_tint =
+        use_specular && s.use_metalness_specular_color;
+    let use_cube_refraction = reflection != ReflectionSource::None
+        && reflection != ReflectionSource::Planar;
+    DerivedOptions {
+        use_specular,
+        use_specular_color,
+        specularity_factor_tint,
+        use_specularity_factor: (specularity_factor_tint
+            || s.specularity_factor_map)
+            && s.use_metalness_specular_color,
+        metalness_tint: s.use_metalness,
+        // !!clearCoat upstream: negative also enables the
+        // layer, unlike use_specular's clearCoat > 0 above.
+        use_clear_coat: s.clear_coat != 0.0,
+        use_clear_coat_normals: s.clear_coat_normal_map,
+        clear_coat_gloss_invert: s.clear_coat_gloss_invert,
+        use_sheen: s.use_sheen,
+        use_iridescence: s.use_iridescence && s.iridescence != 0.0,
+        use_anisotropy: s.enable_ggx_specular
+            && (s.anisotropy_intensity > 0.0 || s.anisotropy_map),
+        use_refraction: (s.refraction != 0.0 || s.refraction_map)
+            && (s.use_dynamic_refraction || use_cube_refraction),
+        use_diffuse_transmission: s.diffuse_transmission > 0.0,
+        dispersion: s.dispersion > 0.0,
+        alpha_test: s.alpha_test > 0.0,
+        fresnel_model: FRESNEL_SCHLICK,
+        shadow_catcher: s.shadow_catcher,
+    }
+}
+
+/// _updateTexOptions opacity early-out: with no blending, no
+/// alpha test, no alpha-to-coverage and no dither, the
+/// opacity map/vertex-color is not even considered.
+pub fn opacity_map_considered(s: MaterialState) -> bool {
+    !(s.blend_type == BLEND_NONE
+        && s.alpha_test == 0.0
+        && !s.alpha_to_coverage
+        && s.opacity_dither_none)
+}
+
+/// A map is sampled only when assigned AND the mesh vertex
+/// format provides its UV set; instance lightmap skips the
+/// material light map entirely (skip_map).
+pub fn map_sampled(
+    assigned: bool,
+    uv: i32,
+    uv_mask: u32,
+    skip_map: bool,
+) -> PcMaterialResult<bool> {
+    validate_uv("mapUv", uv)?;
+    Ok(assigned && !skip_map && (uv_mask & (1u32 << uv)) != 0)
+}
+
+/// Vertex color applies only when the slot takes it, the
+/// material enables it, and the mesh has vertex colors.
+/// (height is excluded upstream in _updateTexOptions too.)
+pub fn vertex_color_applies(
+    slot: &str,
+    enabled: bool,
+    mesh_has_vcolor: bool,
+) -> PcMaterialResult<bool> {
+    Ok(slot_takes_vertex_color(slot)? && enabled && mesh_has_vcolor)
+}
+
+/// Parallax: mode only matters with a height map (else
+/// offset); self-shadow needs occlusion mode + samples > 0.
+pub fn parallax_self_shadow(
+    height_map: bool,
+    occlusion_mode: bool,
+    shadow_samples: i32,
+) -> bool {
+    height_map && occlusion_mode && shadow_samples > 0
+}
+
+// ---- dirty-shader transition rules (scalar setters) ----
+
+/// clearCoat setter: dirty when zero-ness OR positivity
+/// flips (0->0.5, 0.5->-0.5 dirty; 0.5->0.8 uniform-only).
+pub fn clear_coat_dirties_shader(old: f32, new: f32) -> bool {
+    old != new
+        && ((old != 0.0) != (new != 0.0)
+            || (old > 0.0) != (new > 0.0))
+}
+
+/// iridescence setter: only zero-crossing, only when enabled.
+pub fn iridescence_dirties_shader(
+    use_iridescence: bool,
+    old: f32,
+    new: f32,
+) -> bool {
+    old != new && use_iridescence && (old != 0.0) != (new != 0.0)
+}
+
+/// diffuseTransmission setter: positivity flip only.
+pub fn diffuse_transmission_dirties_shader(old: f32, new: f32) -> bool {
+    old != new && (old > 0.0) != (new > 0.0)
+}
+
+/// anisotropyIntensity setter: positivity flip, only with
+/// GGX specular and no anisotropy map (map enables anyway).
+pub fn anisotropy_dirties_shader(
+    enable_ggx: bool,
+    anisotropy_map: bool,
+    old: f32,
+    new: f32,
+) -> bool {
+    old != new
+        && enable_ggx
+        && !anisotropy_map
+        && (old > 0.0) != (new > 0.0)
+}
+
+// ---- planar reflection face ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlanarUniforms {
+    /// texture_planarReflectionMap bound.
+    pub map_bound: bool,
+    /// planarReflectionMatrix uniform uploaded (identity
+    /// until the mirrored camera's view-projection is set).
+    pub matrix_uploaded: bool,
+    pub matrix_is_identity_default: bool,
+    /// planarReflectionMipmaps: 1 when texture has mipmaps
+    /// (rough surfaces sample smaller mips), else 0.
+    pub mipmaps_flag: i32,
+}
+
+/// updateUniforms planar block: only when the map is set;
+/// env textures may still be bound for ambient alongside.
+pub fn planar_uniforms(
+    map_present: bool,
+    map_has_mipmaps: bool,
+    matrix_set: bool,
+) -> PlanarUniforms {
+    PlanarUniforms {
+        map_bound: map_present,
+        matrix_uploaded: map_present,
+        matrix_is_identity_default: map_present && !matrix_set,
+        mipmaps_flag: if map_present && map_has_mipmaps { 1 } else { 0 },
+    }
+}
+
+/// Chunk names the clearcoat/planar paths select, pinned
+/// against chunks.rt registry in selftest so the two faces
+/// cannot drift apart.
+pub const CLEARCOAT_CHUNKS: [&str; 4] = [
+    "clearCoatPS", "clearCoatGlossPS",
+    "clearCoatNormalPS", "reflectionCCPS",
+];
+pub const PLANAR_CHUNKS: [&str; 1] = ["reflectionPlanarPS"];
+
+fn expect(cond: bool, what: &str) -> PcMaterialResult<()> {
+    if cond {
+        Ok(())
+    } else {
+        Err(PcMaterialError::named("selftest: options", what))
+    }
+}
+
+pub fn selftest() -> PcMaterialResult<usize> {
+    let mut passed = 0usize;
+    let d = MaterialState::defaults();
+    // defaults: no specular path at all (black specular,
+    // metalness off, clearCoat 0), Schlick pinned
+    let o = derive_options(d, ReflectionSource::None);
+    expect(!o.use_specular && !o.use_clear_coat
+        && o.use_specular_color && !o.use_refraction
+        && o.fresnel_model == FRESNEL_SCHLICK, "defaults")?;
+    passed += 1;
+    // clearcoat asymmetry: negative enables layer (!!x)
+    // but does NOT enable specular (x > 0); positive both
+    let mut s = d;
+    s.clear_coat = -0.5;
+    let o = derive_options(s, ReflectionSource::None);
+    expect(o.use_clear_coat && !o.use_specular, "clearCoat<0")?;
+    s.clear_coat = 0.5;
+    let o = derive_options(s, ReflectionSource::None);
+    expect(o.use_clear_coat && o.use_specular, "clearCoat>0")?;
+    s.clear_coat_normal_map = true;
+    expect(derive_options(s, ReflectionSource::None)
+        .use_clear_coat_normals, "clearCoat normals")?;
+    passed += 1;
+    // planar: forces specular, blocks cube refraction
+    // unless dynamic; env reflection allows it
+    let mut s = d;
+    s.planar_reflection_map = true;
+    s.refraction = 1.0;
+    let o = derive_options(s, ReflectionSource::Planar);
+    expect(o.use_specular && !o.use_refraction, "planar refraction")?;
+    s.use_dynamic_refraction = true;
+    expect(derive_options(s, ReflectionSource::Planar)
+        .use_refraction, "planar+dynamic refraction")?;
+    s.use_dynamic_refraction = false;
+    expect(derive_options(s, ReflectionSource::EnvAtlas)
+        .use_refraction, "env refraction")?;
+    expect(!derive_options(s, ReflectionSource::None)
+        .use_refraction, "no-env refraction")?;
+    passed += 1;
+    // metalness/specularity-factor tint chain
+    let mut s = d;
+    s.use_metalness = true;
+    let o = derive_options(s, ReflectionSource::None);
+    expect(o.use_specular && o.metalness_tint
+        && !o.use_specular_color && !o.use_specularity_factor,
+        "metalness")?;
+    s.use_metalness_specular_color = true;
+    let o = derive_options(s, ReflectionSource::None);
+    expect(o.use_specular_color && o.specularity_factor_tint
+        && o.use_specularity_factor, "metalness specular color")?;
+    passed += 1;
+    // anisotropy needs GGX; iridescence needs flag + non-zero;
+    // sheen is flag-only; transmission/dispersion positivity
+    let mut s = d;
+    s.anisotropy_intensity = 1.0;
+    s.iridescence = 1.0;
+    expect(!derive_options(s, ReflectionSource::None)
+        .use_anisotropy, "anisotropy without GGX")?;
+    expect(!derive_options(s, ReflectionSource::None)
+        .use_iridescence, "iridescence without flag")?;
+    s.enable_ggx_specular = true;
+    s.use_iridescence = true;
+    s.diffuse_transmission = 0.5;
+    s.dispersion = -1.0;
+    let o = derive_options(s, ReflectionSource::None);
+    expect(o.use_anisotropy && o.use_iridescence
+        && o.use_diffuse_transmission && !o.dispersion,
+        "advanced layers")?;
+    passed += 1;
+    // opacity early-out + map/uv/vcolor gates
+    expect(!opacity_map_considered(d), "opacity early-out")?;
+    let mut s = d;
+    s.alpha_test = 0.5;
+    expect(opacity_map_considered(s), "opacity alphaTest")?;
+    expect(map_sampled(true, 1, 0b11, false)?, "map uv present")?;
+    expect(!map_sampled(true, 1, 0b01, false)?, "map uv missing")?;
+    expect(!map_sampled(true, 1, 0b11, true)?, "instance lightmap skip")?;
+    expect(map_sampled(true, 8, 0xff, false).is_err(), "uv range")?;
+    expect(vertex_color_applies("diffuse", true, true)?, "vcolor")?;
+    expect(!vertex_color_applies("height", true, true)?,
+        "height vcolor excluded")?;
+    expect(!vertex_color_applies("diffuse", true, false)?,
+        "vcolor mesh gate")?;
+    expect(parallax_self_shadow(true, true, 4)
+        && !parallax_self_shadow(false, true, 4)
+        && !parallax_self_shadow(true, false, 4)
+        && !parallax_self_shadow(true, true, 0), "parallax")?;
+    passed += 1;
+    // dirty transitions
+    expect(clear_coat_dirties_shader(0.0, 0.5)
+        && clear_coat_dirties_shader(0.5, -0.5)
+        && !clear_coat_dirties_shader(0.5, 0.8)
+        && !clear_coat_dirties_shader(0.5, 0.5), "clearCoat dirty")?;
+    expect(iridescence_dirties_shader(true, 0.0, 1.0)
+        && !iridescence_dirties_shader(false, 0.0, 1.0)
+        && !iridescence_dirties_shader(true, 0.5, 1.0),
+        "iridescence dirty")?;
+    expect(diffuse_transmission_dirties_shader(0.0, 0.5)
+        && !diffuse_transmission_dirties_shader(0.5, 1.0),
+        "transmission dirty")?;
+    expect(anisotropy_dirties_shader(true, false, 0.0, 1.0)
+        && !anisotropy_dirties_shader(true, true, 0.0, 1.0)
+        && !anisotropy_dirties_shader(false, false, 0.0, 1.0),
+        "anisotropy dirty")?;
+    passed += 1;
+    // planar uniforms + identity-matrix trap
+    let p = planar_uniforms(true, true, false);
+    expect(p.map_bound && p.matrix_uploaded
+        && p.matrix_is_identity_default && p.mipmaps_flag == 1,
+        "planar uniforms")?;
+    let p = planar_uniforms(false, true, true);
+    expect(!p.map_bound && !p.matrix_uploaded
+        && p.mipmaps_flag == 0, "planar absent")?;
+    passed += 1;
+    // validator enums + numbers + channels (negative probes)
+    expect(validate_enum("blendType", BLEND_NORMAL).is_ok()
+        && validate_enum("blendType", 11).is_err()
+        && validate_enum("cull", CULLFACE_BACK).is_ok()
+        && validate_enum("depthFunc", 8).is_err()
+        && validate_enum("occludeSpecular", SPECOCC_AO).is_ok()
+        && validate_enum("nope", 0).is_err(), "enum sets")?;
+    expect(validate_number("clearCoat", 2.0).is_ok()
+        && validate_number("clearCoat", f32::NAN).is_err(),
+        "number finite, unclamped")?;
+    expect(default_channel("clearCoat")? == "g"
+        && default_channel("clearCoatNormal")? == ""
+        && default_channel("opacity")? == "a"
+        && default_channel("nope").is_err(), "default channels")?;
+    let c = correct_channel("rgb", 1)?;
+    expect(c.as_deref() == Some("r"), "channel truncate")?;
+    let c = correct_channel("g", 3)?;
+    expect(c.as_deref() == Some("ggg"), "channel pad")?;
+    expect(correct_channel("rgb", 0)?.is_none()
+        && correct_channel("", 1).is_err(), "channel zero/empty")?;
+    expect(is_packed_normal_map(PIXELFORMAT_DXT5, "default")
+        && is_packed_normal_map(0, "swizzleGGGR")
+        && !is_packed_normal_map(0, "default"), "packed normal")?;
+    passed += 1;
+    // chunk-name pins exist in chunks.rt registry
+    let mut i = 0usize;
+    while i < CLEARCOAT_CHUNKS.len() {
+        crate::chunks::chunk_by_name(CLEARCOAT_CHUNKS[i])?;
+        i += 1;
+    }
+    crate::chunks::chunk_by_name(PLANAR_CHUNKS[0])?;
+    let _ = str_of("options");
+    passed += 1;
+    Ok(passed)
+}

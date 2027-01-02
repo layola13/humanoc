@@ -1,0 +1,437 @@
+// GLB part baking for hb_cli (solve-human / bake-box).
+//
+// This is the Rattle successor of tools/glb.ml's writer for the
+// parts hb_cli bakes itself: same layout (one mesh, float32
+// POSITION+NORMAL, uint32 indices, one default material the pipe
+// mat() chain overrides), same coordinate contract (callers use
+// the scene frame, Z up; glTF stores Y up as (x, z, -y); bob
+// load() maps back, verified against the OBJ baseline in the
+// cornell migration), same loud failures (non-finite vertex,
+// index out of range, empty mesh, bad part name).
+//
+// Differences from tools/glb.ml, registered not hidden:
+//   * generator string names hb_cli, so bytes differ from the
+//     OCaml-written GLB even for identical geometry;
+//   * positions/normals arrive as f32 (the solver's arithmetic),
+//     not f64 narrowed at write time.
+// tools/glb.ml stays for the examples whose gen.ml still writes
+// parts directly; this module is only for hb_cli-baked parts.
+//
+// File IO: std::fs::write (probed 2026-12-30). The caller picks
+// the path; the node/mesh name is its basename minus ".glb".
+
+/// One vertex: scene-frame position + normal.
+#[derive(Clone, Copy)]
+pub struct Vertex {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+}
+
+fn err(msg: &str) -> String {
+    let mut out = String::new();
+    out.push_str("glb bake: ");
+    out.push_str(msg);
+    out
+}
+
+fn check_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err(err("empty part name"));
+    }
+    let bytes = name.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        let ok = (c >= b'a' && c <= b'z')
+            || (c >= b'A' && c <= b'Z')
+            || (c >= b'0' && c <= b'9')
+            || c == b'-'
+            || c == b'_';
+        if !ok {
+            let mut msg = String::new();
+            msg.push_str("bad part name for GLB node/mesh: ");
+            msg.push_str(name);
+            return Err(err(msg.as_str()));
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Basename of `path` minus the ".glb" suffix; the suffix is
+/// required (default part format is GLB, not OBJ -- AGENTS.md).
+fn part_name(path: &str) -> Result<String, String> {
+    if !path.ends_with(".glb") {
+        let mut msg = String::new();
+        msg.push_str("part path must end .glb (default format, not OBJ): ");
+        msg.push_str(path);
+        return Err(err(msg.as_str()));
+    }
+    let bytes = path.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' {
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let name = String::from_utf8_lossy(&bytes[start..bytes.len() - 4]).into_owned();
+    check_name(name.as_str())?;
+    Ok(name)
+}
+
+fn push_u32(out: &mut Vec<u8>, value: u32) {
+    let mut i = 0;
+    while i < 4 {
+        out.push((value >> (8 * i)) as u8);
+        i += 1;
+    }
+}
+
+fn push_f32(out: &mut Vec<u8>, value: f32) {
+    push_u32(out, value.to_bits());
+}
+
+fn pad4(out: &mut Vec<u8>, byte: u8) {
+    while out.len() % 4 != 0 {
+        out.push(byte);
+    }
+}
+
+/// Scene Z-up -> glTF Y-up.
+fn to_gltf(v: [f32; 3]) -> [f32; 3] {
+    [v[0], v[2], -v[1]]
+}
+
+/// Serialise one mesh to GLB bytes. `triangles` are 0-based index
+/// triples, CCW seen from outside (the frame change is a proper
+/// rotation, so winding stays CCW).
+pub fn glb_bytes(
+    name: &str,
+    vertices: &[Vertex],
+    triangles: &[[u32; 3]],
+) -> Result<Vec<u8>, String> {
+    glb_bytes_uv(name, vertices, None, triangles)
+}
+
+/// As glb_bytes, plus TEXCOORD_0 when `uvs` is given (one UV per
+/// vertex, glTF V origin top-left: callers flip OBJ vt V). This is
+/// the skin-texture channel bob mat(texture=, uv=true) samples.
+pub fn glb_bytes_uv(
+    name: &str,
+    vertices: &[Vertex],
+    uvs: Option<&[[f32; 2]]>,
+    triangles: &[[u32; 3]],
+) -> Result<Vec<u8>, String> {
+    check_name(name)?;
+    if vertices.is_empty() {
+        return Err(err("no vertices"));
+    }
+    if triangles.is_empty() {
+        return Err(err("no triangles"));
+    }
+    let mut mins = [f32::INFINITY; 3];
+    let mut maxs = [f32::NEG_INFINITY; 3];
+    let mut i = 0;
+    while i < vertices.len() {
+        let p = to_gltf(vertices[i].pos);
+        let n = vertices[i].normal;
+        let mut axis = 0;
+        while axis < 3 {
+            if !p[axis].is_finite() || !n[axis].is_finite() {
+                return Err(err("non-finite position or normal"));
+            }
+            if p[axis] < mins[axis] {
+                mins[axis] = p[axis];
+            }
+            if p[axis] > maxs[axis] {
+                maxs[axis] = p[axis];
+            }
+            axis += 1;
+        }
+        i += 1;
+    }
+    let mut t = 0;
+    while t < triangles.len() {
+        let mut corner = 0;
+        while corner < 3 {
+            if triangles[t][corner] as usize >= vertices.len() {
+                return Err(err("triangle index out of range"));
+            }
+            corner += 1;
+        }
+        t += 1;
+    }
+    if let Some(uv_list) = uvs {
+        if uv_list.len() != vertices.len() {
+            return Err(err("UV count != vertex count"));
+        }
+        let mut i = 0;
+        while i < uv_list.len() {
+            if !uv_list[i][0].is_finite() || !uv_list[i][1].is_finite() {
+                return Err(err("non-finite UV"));
+            }
+            i += 1;
+        }
+    }
+    let mut bin: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < vertices.len() {
+        let p = to_gltf(vertices[i].pos);
+        push_f32(&mut bin, p[0]);
+        push_f32(&mut bin, p[1]);
+        push_f32(&mut bin, p[2]);
+        i += 1;
+    }
+    let pos_len = bin.len();
+    let mut i = 0;
+    while i < vertices.len() {
+        let n = to_gltf(vertices[i].normal);
+        push_f32(&mut bin, n[0]);
+        push_f32(&mut bin, n[1]);
+        push_f32(&mut bin, n[2]);
+        i += 1;
+    }
+    let norm_len = bin.len() - pos_len;
+    if let Some(uv_list) = uvs {
+        let mut i = 0;
+        while i < uv_list.len() {
+            push_f32(&mut bin, uv_list[i][0]);
+            push_f32(&mut bin, uv_list[i][1]);
+            i += 1;
+        }
+    }
+    let uv_len = bin.len() - pos_len - norm_len;
+    let mut t = 0;
+    while t < triangles.len() {
+        push_u32(&mut bin, triangles[t][0]);
+        push_u32(&mut bin, triangles[t][1]);
+        push_u32(&mut bin, triangles[t][2]);
+        t += 1;
+    }
+    let idx_len = bin.len() - pos_len - norm_len - uv_len;
+    pad4(&mut bin, 0);
+    let bin_len = bin.len();
+    // Same JSON shape as tools/glb.ml; only the generator string
+    // differs (registered in the module header).
+    let (attrs, accessors, views) = if uvs.is_some() {
+        (
+            format!("{{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2}}"),
+            format!(
+                "{{\"bufferView\":0,\"componentType\":5126,\"count\":{},\"type\":\"VEC3\",\"min\":[{},{},{}],\"max\":[{}, {},{}]}},{{\"bufferView\":1,\"componentType\":5126,\"count\":{},\"type\":\"VEC3\"}},{{\"bufferView\":2,\"componentType\":5126,\"count\":{},\"type\":\"VEC2\"}},{{\"bufferView\":3,\"componentType\":5125,\"count\":{},\"type\":\"SCALAR\"}}",
+                vertices.len(), mins[0], mins[1], mins[2],
+                maxs[0], maxs[1], maxs[2], vertices.len(),
+                vertices.len(), triangles.len() * 3),
+            format!(
+                "{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":{},\"target\":34962}},{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{},\"target\":34962}},{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{},\"target\":34962}},{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{},\"target\":34963}}",
+                pos_len, pos_len, norm_len, pos_len + norm_len, uv_len,
+                pos_len + norm_len + uv_len, idx_len),
+        )
+    } else {
+        (
+            format!("{{\"POSITION\":0,\"NORMAL\":1}}"),
+            format!(
+                "{{\"bufferView\":0,\"componentType\":5126,\"count\":{},\"type\":\"VEC3\",\"min\":[{},{},{}],\"max\":[{}, {},{}]}},{{\"bufferView\":1,\"componentType\":5126,\"count\":{},\"type\":\"VEC3\"}},{{\"bufferView\":2,\"componentType\":5125,\"count\":{},\"type\":\"SCALAR\"}}",
+                vertices.len(), mins[0], mins[1], mins[2],
+                maxs[0], maxs[1], maxs[2], vertices.len(),
+                triangles.len() * 3),
+            format!(
+                "{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":{},\"target\":34962}},{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{},\"target\":34962}},{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{},\"target\":34963}}",
+                pos_len, pos_len, norm_len, pos_len + norm_len, idx_len),
+        )
+    };
+    let idx_accessor = if uvs.is_some() { 3 } else { 2 };
+    let json = format!(
+        "{{\"asset\":{{\"version\":\"2.0\",\"generator\":\"humanoc hb_cli glb_bake\"}},\"scene\":0,\"scenes\":[{{\"nodes\":[0]}}],\"nodes\":[{{\"name\":\"{}\",\"mesh\":0}}],\"meshes\":[{{\"name\":\"{}\",\"primitives\":[{{\"attributes\":{},\"indices\":{},\"material\":0}}]}}],\"materials\":[{{\"name\":\"default\",\"pbrMetallicRoughness\":{{\"baseColorFactor\":[0.8,0.8,0.8,1],\"metallicFactor\":0,\"roughnessFactor\":0.5}}}}],\"accessors\":[{}],\"bufferViews\":[{}],\"buffers\":[{{\"byteLength\":{}}}]}}",
+        name, name, attrs, idx_accessor, accessors, views, bin_len
+    );
+    let mut json_bytes: Vec<u8> = Vec::new();
+    json_bytes.extend_from_slice(json.as_bytes());
+    pad4(&mut json_bytes, b' ');
+    let total = 12 + 8 + json_bytes.len() + 8 + bin_len;
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(b"glTF");
+    push_u32(&mut out, 2);
+    push_u32(&mut out, total as u32);
+    push_u32(&mut out, json_bytes.len() as u32);
+    out.extend_from_slice(b"JSON");
+    out.extend_from_slice(&json_bytes);
+    push_u32(&mut out, bin_len as u32);
+    out.extend_from_slice(b"BIN\0");
+    out.extend_from_slice(&bin);
+    Ok(out)
+}
+
+/// Bake one mesh to `path` (must end .glb). Returns byte count.
+pub fn write_glb(
+    path: &str,
+    vertices: &[Vertex],
+    triangles: &[[u32; 3]],
+) -> Result<usize, String> {
+    let name = part_name(path)?;
+    let bytes = glb_bytes(name.as_str(), vertices, triangles)?;
+    match std::fs::write(path, &bytes[..]) {
+        Ok(()) => Ok(bytes.len()),
+        Err(e) => {
+            let mut msg = String::new();
+            msg.push_str("writing ");
+            msg.push_str(path);
+            msg.push_str(" failed: ");
+            msg.push_str(format!("{:?}", e).as_str());
+            Err(err(msg.as_str()))
+        }
+    }
+}
+
+/// Bake one mesh with TEXCOORD_0 to `path` (.glb).
+pub fn write_glb_uv(
+    path: &str,
+    vertices: &[Vertex],
+    uvs: &[[f32; 2]],
+    triangles: &[[u32; 3]],
+) -> Result<usize, String> {
+    let name = part_name(path)?;
+    let bytes = glb_bytes_uv(name.as_str(), vertices, Some(uvs), triangles)?;
+    match std::fs::write(path, &bytes[..]) {
+        Ok(()) => Ok(bytes.len()),
+        Err(e) => Err(err(format!("writing {} failed: {:?}", path, e).as_str())),
+    }
+}
+
+/// Axis box centred at `centre` with full `size`, rotated about
+/// scene Z by `rot_deg`. 24 vertices, flat outward normals, same
+/// corners/winding as tools/glb.ml write_box (cornell ground /
+/// human ground). Returns byte count written.
+pub fn write_box(
+    path: &str,
+    centre: [f32; 3],
+    size: [f32; 3],
+    rot_deg: f32,
+) -> Result<usize, String> {
+    let mut axis = 0;
+    while axis < 3 {
+        if !centre[axis].is_finite() || !size[axis].is_finite() || size[axis] <= 0.0 {
+            return Err(err("box centre/size must be finite, size positive"));
+        }
+        axis += 1;
+    }
+    if !rot_deg.is_finite() {
+        return Err(err("box rotation must be finite"));
+    }
+    // No trig in the solve path: rotation is a plain Z rotation,
+    // computed via f64 std math and narrowed (box corners are
+    // exact at rot=0, the ground case).
+    let th = (rot_deg as f64) * std::f64::consts::PI / 180.0;
+    let c = th.cos() as f32;
+    let s = th.sin() as f32;
+    // (outward normal, quad corners CCW from outside), half extents.
+    let h = 0.5f32;
+    let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
+        ([0.0, 0.0, -1.0],
+         [[-h, -h, -h], [-h, h, -h], [h, h, -h], [h, -h, -h]]),
+        ([0.0, 0.0, 1.0],
+         [[-h, -h, h], [h, -h, h], [h, h, h], [-h, h, h]]),
+        ([0.0, -1.0, 0.0],
+         [[-h, -h, -h], [h, -h, -h], [h, -h, h], [-h, -h, h]]),
+        ([0.0, 1.0, 0.0],
+         [[-h, h, -h], [-h, h, h], [h, h, h], [h, h, -h]]),
+        ([-1.0, 0.0, 0.0],
+         [[-h, -h, -h], [-h, -h, h], [-h, h, h], [-h, h, -h]]),
+        ([1.0, 0.0, 0.0],
+         [[h, -h, -h], [h, h, -h], [h, h, h], [h, -h, h]]),
+    ];
+    let mut vertices: Vec<Vertex> = Vec::new();
+    let mut f = 0;
+    while f < 6 {
+        let (normal, quad) = faces[f];
+        let rn = [normal[0] * c - normal[1] * s, normal[0] * s + normal[1] * c, normal[2]];
+        let mut q = 0;
+        while q < 4 {
+            let corner = quad[q];
+            let scaled = [corner[0] * size[0], corner[1] * size[1], corner[2] * size[2]];
+            let rotated = [
+                scaled[0] * c - scaled[1] * s,
+                scaled[0] * s + scaled[1] * c,
+                scaled[2],
+            ];
+            vertices.push(Vertex {
+                pos: [
+                    centre[0] + rotated[0],
+                    centre[1] + rotated[1],
+                    centre[2] + rotated[2],
+                ],
+                normal: rn,
+            });
+            q += 1;
+        }
+        f += 1;
+    }
+    let mut triangles: Vec<[u32; 3]> = Vec::new();
+    let mut f = 0;
+    while f < 6 {
+        let base = (f * 4) as u32;
+        triangles.push([base, base + 1, base + 2]);
+        triangles.push([base, base + 2, base + 3]);
+        f += 1;
+    }
+    write_glb(path, &vertices, &triangles)
+}
+
+pub fn selftest() -> Result<(), String> {
+    // One triangle: GLB magic, version, total length, JSON chunk
+    // and BIN chunk framing must be internally consistent.
+    let vertices = [
+        Vertex { pos: [0.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0] },
+        Vertex { pos: [1.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0] },
+        Vertex { pos: [0.0, 1.0, 1.0], normal: [0.0, 0.0, 1.0] },
+    ];
+    let triangles = [[0u32, 1, 2]];
+    let bytes = glb_bytes("probe", &vertices, &triangles)?;
+    if bytes.len() < 20 || &bytes[0..4] != b"glTF" {
+        return Err(err("selftest: bad GLB magic"));
+    }
+    let total = bytes[8] as usize
+        | ((bytes[9] as usize) << 8)
+        | ((bytes[10] as usize) << 16)
+        | ((bytes[11] as usize) << 24);
+    if total != bytes.len() || bytes.len() % 4 != 0 {
+        return Err(err("selftest: GLB total length wrong"));
+    }
+    if &bytes[16..20] != b"JSON" {
+        return Err(err("selftest: GLB JSON chunk missing"));
+    }
+    // Negative probes.
+    if glb_bytes("probe", &[], &triangles).is_ok()
+        || glb_bytes("probe", &vertices, &[]).is_ok()
+        || glb_bytes("bad name", &vertices, &triangles).is_ok()
+        || glb_bytes("probe", &vertices, &[[0u32, 1, 3]]).is_ok()
+        || part_name("ground.obj").is_ok()
+        || part_name(".glb").is_ok()
+    {
+        return Err(err("selftest: bad GLB input accepted"));
+    }
+    let nan_vertex = [
+        Vertex { pos: [f32::NAN, 0.0, 0.0], normal: [0.0, 0.0, 1.0] },
+        vertices[1],
+        vertices[2],
+    ];
+    if glb_bytes("probe", &nan_vertex, &triangles).is_ok() {
+        return Err(err("selftest: NaN vertex accepted"));
+    }
+    let uvs = [[0.0f32, 0.0], [1.0, 0.0], [0.5, 1.0]];
+    let uv_bytes = glb_bytes_uv("probe", &vertices, Some(&uvs), &triangles)?;
+    let uv_text = String::from_utf8_lossy(&uv_bytes).into_owned();
+    if !uv_text.contains("TEXCOORD_0")
+        || glb_bytes_uv("probe", &vertices, Some(&uvs[0..2]), &triangles).is_ok()
+        || glb_bytes_uv("probe", &vertices,
+            Some(&[[f32::NAN, 0.0], [0.0, 0.0], [0.0, 0.0]]),
+            &triangles).is_ok()
+    {
+        return Err(err("selftest: UV GLB wrong"));
+    }
+    // Box geometry is checked through glb_bytes framing only;
+    // write_box itself is exercised by bake-box on real runs
+    // (selftest must not write files).
+    Ok(())
+}

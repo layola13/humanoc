@@ -1,0 +1,590 @@
+// hb_gpu::fog_shadow — per-light shadow atlas fed into
+// the fog main march (line1, 2026-12-31): probe atlas
+// scene + CPU single-tap mirror. Pure: no Vulkan, no
+// extern. fog_frame.rt owns the device chain (binding2
+// D32 atlas, clear + occluded forms), fog_pass.rt the
+// uniform contract, fog_spirv.rt the march shader tap.
+//
+// The tap form is the registered contract
+// (hb_volumetric_fog shadow_atlas.rt, proven on GPU by
+// the per-light quad pass fog_local_*): exactly one
+// comparison tap per light per march step, offset on
+// the radius-1-texel golden-angle (2.39996 rad/step)
+// spiral, clamped inside the light's slot (main march
+// insets the clamp half a texel so the tap texel can
+// never be a neighbouring slot's), no normal offset,
+// outside-frustum = lit, intensity mixes visibility.
+// Atlas producer is the GPU depth render pass in
+// fog_shadow_producer.rt (line2): scene geometry drawn
+// from the light view-proj into the slot viewport,
+// replacing the CPU texel upload in the main march
+// path (probe clear/occluded + package slots). The
+// texel forms below stay as the CPU mirror reference
+// the producer's rasterisation must match. Package
+// lights derive per-light VPs in fog_package_shadow
+// (sun/spot single slot, point/area cube faces over
+// the appendix budget, line5); the mirror below
+// selects cube faces exactly as the shader tap.
+//
+// Probe form: one spot (fog_scene probe light) enabled
+// in slot0 (left half of a 256x128 atlas, slot1 clear
+// and unused). Orthographic probe view-proj:
+//   uv.x = 0.5 + x/12, uv.y = 0.5 + (z-3)/8,
+//   proj.z = 0.3 + 0.02*y
+// so shaft samples (x ~ -6..-4, y ~ 10..16, z ~ 2..6,
+// CPU mirror) sit at proj.z ~0.5-0.62, between the
+// occluder depth 0.2 and clear 1.0. Occluded form:
+// slot0 texels with atlas x < 11 (slot-local uv.x <
+// 11/128, world x < -4.97) at occluder depth — the
+// shaft's left subregion is killed, its right
+// subregion stays lit (fog_scene criteria).
+// bob remains the sole acceptance truth; GPU fog
+// frames enter no preview/ledger/verify.
+
+use crate::fog_pass::{
+    cube_face, FogLightShadow, FogShadowAtlas, FOG_CUBE_FACES,
+};
+
+pub const GOLDEN_ANGLE: f32 = 2.39996;
+pub const ATLAS_WIDTH: u32 = 256;
+pub const ATLAS_HEIGHT: u32 = 128;
+pub const ATLAS_OCCLUDER_DEPTH: f32 = 0.2;
+pub const ATLAS_CLEAR_DEPTH: f32 = 1.0;
+/// Occluded texel columns in slot0 (see header split).
+pub const ATLAS_OCCLUDED_COLUMNS: u32 = 11;
+/// Producer caster plane (line2): a cast-only quad at
+/// y = 8 (proj.z = 0.3 + 0.02*8 = 0.46, in front of the
+/// shaft samples at proj.z ~0.5-0.62) spanning exactly
+/// the occluded columns x [-6, -4.96875] (uv.x
+/// [0, 11/128]) and the full slot height z [-1, 7]
+/// (uv.y [0, 1]). GPU-rasterised, it must reproduce
+/// the CPU occluded form's visibility (binary tap:
+/// stored 0.46 vs mirror 0.2 both shadow the shaft).
+pub const CASTER_Y: f32 = 8.0;
+pub const CASTER_DEPTH: f32 = 0.46;
+pub const CASTER_X0: f32 = -6.0;
+pub const CASTER_X1: f32 = -4.96875;
+pub const CASTER_Z0: f32 = -1.0;
+pub const CASTER_Z1: f32 = 7.0;
+pub const CASTER_VERTEX_COUNT: usize = 6;
+
+fn probe_view_proj() -> [f32; 16] {
+    // Column-major; clip = (x/6, (z-3)/4, 0.3+0.02y, 1).
+    [
+        1.0 / 6.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.02, 0.0,
+        0.0, 0.25, 0.0, 0.0,
+        0.0, -0.75, 0.3, 1.0,
+    ]
+}
+
+/// Atlas contract for the --fog probe frame: light0
+/// (the probe spot) shadowed in slot0, rest disabled.
+pub fn probe_shadow_atlas() -> FogShadowAtlas {
+    let mut atlas = FogShadowAtlas::disabled();
+    atlas.width = ATLAS_WIDTH;
+    atlas.height = ATLAS_HEIGHT;
+    atlas.bias = 0.001;
+    atlas.lights[0] = FogLightShadow {
+        enabled: true,
+        intensity: 1.0,
+        view_proj: probe_view_proj(),
+        slot: [0.0, 0.0, 0.5, 1.0],
+        slot_base: 0,
+        cube: false,
+    };
+    atlas.slots[0] = atlas.lights[0];
+    atlas
+}
+
+/// D32 atlas texels (f32 depth, row-major). Clear form
+/// all 1.0 (package frame + probe clear scenario);
+/// occluded form slot0 left columns at 0.2, slot1
+/// stays clear so a slot-bleeding tap is visible.
+pub fn atlas_texels(occluded: bool) -> Vec<u8> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut y = 0;
+    while y < ATLAS_HEIGHT {
+        let mut x = 0;
+        while x < ATLAS_WIDTH {
+            let depth = if occluded && x < ATLAS_OCCLUDED_COLUMNS {
+                ATLAS_OCCLUDER_DEPTH
+            } else {
+                ATLAS_CLEAR_DEPTH
+            };
+            let b = depth.to_le_bytes();
+            let mut i = 0;
+            while i < 4 {
+                buf.push(b[i]);
+                i += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    buf
+}
+
+fn push_f32(buf: &mut Vec<u8>, v: f32) {
+    let b = v.to_le_bytes();
+    let mut i = 0;
+    while i < 4 {
+        buf.push(b[i]);
+        i += 1;
+    }
+}
+
+/// Cast-only caster quad vertices, interleaved
+/// pos+colour at the probe stride (24B, fog_scene
+/// PROBE_VERTEX_STRIDE) so the producer pipeline's
+/// vertex input matches the scene geometry buffer.
+/// Drawn only into the shadow atlas, never in the
+/// camera geometry pass (castShadow without a visible
+/// surface, PlayCanvas form); colour is unused by the
+/// depth-only producer fragment.
+pub fn probe_caster_vertices() -> Vec<u8> {
+    let corners = [
+        [CASTER_X0, CASTER_Y, CASTER_Z0],
+        [CASTER_X1, CASTER_Y, CASTER_Z0],
+        [CASTER_X1, CASTER_Y, CASTER_Z1],
+        [CASTER_X0, CASTER_Y, CASTER_Z1],
+    ];
+    let order = [0usize, 1, 2, 0, 2, 3];
+    let mut buf: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < order.len() {
+        let p = corners[order[i]];
+        push_f32(&mut buf, p[0]);
+        push_f32(&mut buf, p[1]);
+        push_f32(&mut buf, p[2]);
+        push_f32(&mut buf, 0.0);
+        push_f32(&mut buf, 0.0);
+        push_f32(&mut buf, 0.0);
+        i += 1;
+    }
+    buf
+}
+
+/// Producer vertex uniform (96B, same layout as the
+/// geometry depth pass: column-major mat4 + cam_pos
+/// vec4 + cam_forward vec4). The producer reuses the
+/// depth vertex shader with the light view-proj as the
+/// mat4; cam tail is zero (its linear-depth varying is
+/// unconsumed by the depth-only fragment).
+pub fn pack_shadow_uniform(view_proj: &[f32; 16]) -> Vec<u8> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < 16 {
+        push_f32(&mut buf, view_proj[i]);
+        i += 1;
+    }
+    let mut i = 0;
+    while i < 8 {
+        push_f32(&mut buf, 0.0);
+        i += 1;
+    }
+    buf
+}
+
+/// Producer uniform for the probe spot's slot0.
+pub fn probe_shadow_uniform() -> Vec<u8> {
+    pack_shadow_uniform(&probe_shadow_atlas().lights[0].view_proj)
+}
+
+/// Producer uniform for a clear-only atlas (package
+/// frame: identity VP, no draws, clear depth 1.0).
+pub fn clear_shadow_uniform() -> Vec<u8> {
+    let identity: [f32; 16] = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    pack_shadow_uniform(&identity)
+}
+
+/// Spiral tap offset in texels for march step `step`
+/// (shadow_atlas.rt spiral_offset, radius 1 texel).
+pub fn spiral_offset(step: u32) -> [f32; 2] {
+    let a = step as f32 * GOLDEN_ANGLE;
+    [a.cos(), a.sin()]
+}
+
+/// Project a world point through a column-major
+/// view-proj; None behind/outside (caller: lit).
+pub fn project(view_proj: &[f32; 16], point: [f32; 3])
+    -> Option<([f32; 2], f32)>
+{
+    let m = view_proj;
+    let cx = m[0] * point[0] + m[4] * point[1]
+        + m[8] * point[2] + m[12];
+    let cy = m[1] * point[0] + m[5] * point[1]
+        + m[9] * point[2] + m[13];
+    let cz = m[2] * point[0] + m[6] * point[1]
+        + m[10] * point[2] + m[14];
+    let cw = m[3] * point[0] + m[7] * point[1]
+        + m[11] * point[2] + m[15];
+    if !(cw > 0.0) {
+        return None;
+    }
+    let uv = [cx / cw * 0.5 + 0.5, cy / cw * 0.5 + 0.5];
+    let depth = cz / cw;
+    if uv[0] < 0.0 || uv[0] > 1.0 || uv[1] < 0.0
+        || uv[1] > 1.0 || depth < 0.0 || depth > 1.0
+    {
+        return None;
+    }
+    Some((uv, depth))
+}
+
+fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// CPU mirror of the shader tap for one light/sample:
+/// slot transform + spiral offset (texels/atlas size),
+/// clamp inside the slot inset half a texel, nearest
+/// texel, LESS_OR_EQUAL against stored depth with
+/// bias, intensity mix, disabled/outside = exactly 1.
+/// Cube heads select the face by cube_face(point -
+/// light_pos) exactly as the shader tap; single-slot
+/// heads ignore light_pos. `depths` is the atlas texel
+/// slice (row-major f32).
+pub fn sample_visibility(
+    atlas: &FogShadowAtlas,
+    light: usize,
+    depths: &[f32],
+    point: [f32; 3],
+    light_pos: [f32; 3],
+    step: u32,
+) -> f32 {
+    let head = atlas.lights[light];
+    if !head.enabled {
+        return 1.0;
+    }
+    let face = if head.cube {
+        cube_face([
+            point[0] - light_pos[0],
+            point[1] - light_pos[1],
+            point[2] - light_pos[2],
+        ])
+    } else { 0 };
+    let s = atlas.slots[head.slot_base as usize + face];
+    let (uv, ref_depth) = match project(&s.view_proj, point) {
+        Some(v) => v,
+        None => return 1.0,
+    };
+    let off = spiral_offset(step);
+    let mut tap = [
+        s.slot[0] + uv[0] * s.slot[2]
+            + off[0] / atlas.width as f32,
+        s.slot[1] + uv[1] * s.slot[3]
+            + off[1] / atlas.height as f32,
+    ];
+    let half = [
+        0.5 / atlas.width as f32,
+        0.5 / atlas.height as f32,
+    ];
+    tap[0] = clamp_f32(
+        tap[0], s.slot[0] + half[0],
+        s.slot[0] + s.slot[2] - half[0]);
+    tap[1] = clamp_f32(
+        tap[1], s.slot[1] + half[1],
+        s.slot[1] + s.slot[3] - half[1]);
+    let ix = ((tap[0] * atlas.width as f32) as u32)
+        .min(atlas.width - 1);
+    let iy = ((tap[1] * atlas.height as f32) as u32)
+        .min(atlas.height - 1);
+    let stored = depths[(iy * atlas.width + ix) as usize];
+    let lit = if ref_depth - atlas.bias <= stored {
+        1.0
+    } else {
+        0.0
+    };
+    1.0 - head.intensity + head.intensity * lit
+}
+
+fn depths_of(occluded: bool) -> Vec<f32> {
+    let bytes = atlas_texels(occluded);
+    let mut out: Vec<f32> = Vec::new();
+    let mut i = 0usize;
+    while i + 4 <= bytes.len() {
+        out.push(f32::from_le_bytes([
+            bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3],
+        ]));
+        i += 4;
+    }
+    out
+}
+
+fn check(ok: bool, what: &str) -> Result<(), String> {
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("hb_gpu fog shadow selftest failed: {}", what))
+    }
+}
+
+fn near(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b;
+    (if d < 0.0 { -d } else { d }) < eps
+}
+
+/// Pure probes: spiral form, projection, slot clamp
+/// (no bleed into slot1), occluded/lit/disabled/
+/// outside/intensity visibility, texel forms.
+pub fn run_selftest() -> Result<usize, String> {
+    let mut n = 0usize;
+    // Spiral: step0 = (+1,0), radius 1, steps differ.
+    let o0 = spiral_offset(0);
+    check(near(o0[0], 1.0, 1e-6) && near(o0[1], 0.0, 1e-6),
+        "spiral step0 (+1,0)")?; n += 1;
+    let mut step = 0u32;
+    while step < 32 {
+        let o = spiral_offset(step);
+        check(near(o[0] * o[0] + o[1] * o[1], 1.0, 1e-5),
+            "spiral radius 1 texel")?;
+        step += 1;
+    }
+    n += 1;
+    let o1 = spiral_offset(1);
+    check(!near(o1[0], o0[0], 1e-3) || !near(o1[1], o0[1], 1e-3),
+        "spiral consecutive steps differ")?; n += 1;
+    check(near(GOLDEN_ANGLE, 2.39996, 1e-9),
+        "golden angle literal")?; n += 1;
+
+    let atlas = probe_shadow_atlas();
+    check(atlas.validate(1).is_ok(), "probe atlas validates")?; n += 1;
+    check(atlas.validate(0).is_err(),
+        "enabled slot for absent light refused")?; n += 1;
+    let mut bad = atlas;
+    bad.lights[0].slot = [0.6, 0.0, 0.5, 1.0];
+    check(bad.validate(1).is_err(), "slot escaping atlas refused")?; n += 1;
+    bad = atlas;
+    bad.bias = 0.2;
+    check(bad.validate(1).is_err(), "bias > 0.1 refused")?; n += 1;
+    bad = atlas;
+    bad.lights[0].intensity = 1.5;
+    check(bad.validate(1).is_err(), "intensity > 1 refused")?; n += 1;
+
+    // Projection: shaft sample x=-5.5,y=13,z=4 ->
+    // uv.x = 0.5-5.5/12, uv.y = 0.5+1/8, depth 0.56.
+    let (uv, depth) = project(
+        &atlas.lights[0].view_proj, [-5.5, 13.0, 4.0])
+        .ok_or_else(|| String::from("probe projection None"))?;
+    check(near(uv[0], 0.5 - 5.5 / 12.0, 1e-6)
+        && near(uv[1], 0.625, 1e-6) && near(depth, 0.56, 1e-6),
+        "probe view-proj mapping")?; n += 1;
+    check(project(&atlas.lights[0].view_proj, [20.0, 13.0, 4.0])
+        .is_none(), "outside frustum projects None")?; n += 1;
+
+    // Texel forms.
+    let clear = depths_of(false);
+    let occ = depths_of(true);
+    check(clear.len() == (ATLAS_WIDTH * ATLAS_HEIGHT) as usize
+        && atlas_texels(false).len() == clear.len() * 4,
+        "atlas texel byte size")?; n += 1;
+    check(clear.iter().all(|d| *d == ATLAS_CLEAR_DEPTH),
+        "clear atlas all far")?; n += 1;
+    check(occ[0] == ATLAS_OCCLUDER_DEPTH
+        && occ[(ATLAS_OCCLUDED_COLUMNS) as usize]
+            == ATLAS_CLEAR_DEPTH
+        && occ[(ATLAS_WIDTH / 2) as usize] == ATLAS_CLEAR_DEPTH,
+        "occluded columns in slot0 only, slot1 clear")?; n += 1;
+
+    // Visibility: left shaft sample occluded at every
+    // step (spiral never escapes the occluded columns),
+    // right shaft sample lit, clear atlas lit, disabled
+    // light lit even in the occluded region, outside
+    // frustum lit.
+    let left = [-5.5f32, 13.0, 4.0];
+    let right = [-4.2f32, 13.0, 4.0];
+    let mut step = 0u32;
+    while step < 32 {
+        check(sample_visibility(&atlas, 0, &occ, left, [0.0, 0.0, 0.0], step) == 0.0,
+            "left shaft sample shadowed all steps")?;
+        check(sample_visibility(&atlas, 0, &occ, right, [0.0, 0.0, 0.0], step) == 1.0,
+            "right shaft sample lit all steps")?;
+        check(sample_visibility(&atlas, 0, &clear, left, [0.0, 0.0, 0.0], step) == 1.0,
+            "clear atlas lit")?;
+        step += 1;
+    }
+    n += 3;
+    check(sample_visibility(&atlas, 1, &occ, left, [0.0, 0.0, 0.0], 0) == 1.0,
+        "disabled light unshadowed")?; n += 1;
+    check(sample_visibility(&atlas, 0, &occ, [20.0, 13.0, 4.0], [0.0, 0.0, 0.0], 0)
+        == 1.0, "outside frustum lit")?; n += 1;
+    // Intensity mixes: half intensity -> 0.5 visibility
+    // in full shadow.
+    let mut half = atlas;
+    half.lights[0].intensity = 0.5;
+    check(near(
+        sample_visibility(&half, 0, &occ, left, [0.0, 0.0, 0.0], 3), 0.5, 1e-6),
+        "intensity mixes visibility")?; n += 1;
+    // Slot clamp: sample at slot right edge (uv.x ~ 1)
+    // with spiral pushing +x must stay in slot0 (clear
+    // there) and never read slot1; make slot1 occluded
+    // in a mutated slice and confirm still lit.
+    let mut bleed = occ.clone();
+    let mut y = 0u32;
+    while y < ATLAS_HEIGHT {
+        let mut x = ATLAS_WIDTH / 2;
+        while x < ATLAS_WIDTH {
+            bleed[(y * ATLAS_WIDTH + x) as usize] =
+                ATLAS_OCCLUDER_DEPTH;
+            x += 1;
+        }
+        y += 1;
+    }
+    // x=5.9 -> uv.x=0.9917, slot tap near atlas x=127.
+    check(sample_visibility(&atlas, 0, &bleed, [5.9, 13.0, 4.0], [0.0, 0.0, 0.0], 0)
+        == 1.0, "tap clamped inside slot, no slot1 bleed")?; n += 1;
+
+    // Producer caster form (line2): the GPU-rasterised
+    // caster quad must land on exactly the CPU occluded
+    // columns at CASTER_DEPTH, and visibility against
+    // that rasterised depth must match the CPU form.
+    let caster = probe_caster_vertices();
+    check(caster.len() == CASTER_VERTEX_COUNT * 24,
+        "caster vertices at probe stride")?; n += 1;
+    let (cuv, cdepth) = project(
+        &atlas.lights[0].view_proj, [CASTER_X1, CASTER_Y, 3.0])
+        .ok_or_else(|| String::from("caster edge projection None"))?;
+    check(near(cuv[0] * (ATLAS_WIDTH / 2) as f32,
+            ATLAS_OCCLUDED_COLUMNS as f32, 1e-4)
+        && near(cdepth, CASTER_DEPTH, 1e-6),
+        "caster right edge at occluded column boundary")?; n += 1;
+    let (cuv0, _) = project(
+        &atlas.lights[0].view_proj, [CASTER_X0, CASTER_Y, CASTER_Z0])
+        .ok_or_else(|| String::from("caster corner projection None"))?;
+    check(near(cuv0[0], 0.0, 1e-6) && near(cuv0[1], 0.0, 1e-6),
+        "caster corner at slot origin")?; n += 1;
+    // Rasterised-depth mirror: occluded columns stored
+    // at CASTER_DEPTH instead of the CPU 0.2.
+    let mut gpu_occ = clear.clone();
+    let mut y = 0u32;
+    while y < ATLAS_HEIGHT {
+        let mut x = 0u32;
+        while x < ATLAS_OCCLUDED_COLUMNS {
+            gpu_occ[(y * ATLAS_WIDTH + x) as usize] = CASTER_DEPTH;
+            x += 1;
+        }
+        y += 1;
+    }
+    let mut step = 0u32;
+    while step < 32 {
+        check(sample_visibility(&atlas, 0, &gpu_occ, left, [0.0, 0.0, 0.0], step) == 0.0,
+            "producer-depth left shaft sample shadowed")?;
+        check(sample_visibility(&atlas, 0, &gpu_occ, right, [0.0, 0.0, 0.0], step) == 1.0,
+            "producer-depth right shaft sample lit")?;
+        step += 1;
+    }
+    n += 2;
+    // Producer uniform: 96B, VP verbatim, zero cam tail.
+    let uni = probe_shadow_uniform();
+    check(uni.len() == 96, "producer uniform 96B")?; n += 1;
+    let vp = atlas.lights[0].view_proj;
+    let mut vp_ok = true;
+    let mut i = 0usize;
+    while i < 16 {
+        let got = f32::from_le_bytes([
+            uni[i * 4], uni[i * 4 + 1], uni[i * 4 + 2], uni[i * 4 + 3],
+        ]);
+        if got != vp[i] {
+            vp_ok = false;
+        }
+        i += 1;
+    }
+    check(vp_ok && uni[64..].iter().all(|b| *b == 0),
+        "producer uniform VP verbatim, cam tail zero")?; n += 1;
+    check(clear_shadow_uniform().len() == 96,
+        "clear producer uniform 96B")?; n += 1;
+
+    // Cube form (line5): face selection mapping + tap
+    // reads the selected face slot only. Synthetic atlas
+    // 384x64, six 64px face slots, identity VP shifted
+    // depth +0.5; only the +Y face (2) is occluded.
+    check(cube_face([1.0, 0.2, 0.1]) == 0
+        && cube_face([-1.0, 0.2, 0.1]) == 1
+        && cube_face([0.2, 1.0, 0.1]) == 2
+        && cube_face([0.2, -1.0, 0.1]) == 3
+        && cube_face([0.2, 0.1, 1.0]) == 4
+        && cube_face([0.2, 0.1, -1.0]) == 5
+        && cube_face([1.0, 1.0, 0.0]) == 0
+        && cube_face([0.0, 1.0, 1.0]) == 2,
+        "cube face major-axis mapping + tie order")?; n += 1;
+    let mut cube_atlas = FogShadowAtlas::disabled();
+    cube_atlas.width = 384;
+    cube_atlas.height = 64;
+    let mut face_vp = FogLightShadow::disabled().view_proj;
+    face_vp[14] = 0.5;
+    let mut f = 0usize;
+    while f < FOG_CUBE_FACES {
+        cube_atlas.slots[f] = FogLightShadow {
+            enabled: true,
+            intensity: 1.0,
+            view_proj: face_vp,
+            slot: [f as f32 / 6.0, 0.0, 1.0 / 6.0, 1.0],
+            slot_base: 0,
+            cube: false,
+        };
+        f += 1;
+    }
+    cube_atlas.lights[0] = FogLightShadow {
+        enabled: true,
+        intensity: 1.0,
+        view_proj: face_vp,
+        slot: cube_atlas.slots[0].slot,
+        slot_base: 0,
+        cube: true,
+    };
+    check(cube_atlas.validate(1).is_ok()
+        && cube_atlas.lights[0].misc_w() == 16.0,
+        "cube atlas validates, misc.w cube encoding")?; n += 1;
+    let mut cube_depths = vec![1.0f32; 384 * 64];
+    let mut y = 0usize;
+    while y < 64 {
+        let mut x = 128usize;
+        while x < 192 {
+            cube_depths[y * 384 + x] = ATLAS_OCCLUDER_DEPTH;
+            x += 1;
+        }
+        y += 1;
+    }
+    let origin = [0.0f32, 0.0, 0.0];
+    let mut step = 0u32;
+    while step < 32 {
+        check(sample_visibility(
+            &cube_atlas, 0, &cube_depths, [0.0, 0.5, 0.0],
+            origin, step) == 0.0,
+            "cube +Y sample shadowed by +Y face")?;
+        check(sample_visibility(
+            &cube_atlas, 0, &cube_depths, [0.5, 0.0, 0.0],
+            origin, step) == 1.0,
+            "cube +X sample lit (occluder only in +Y)")?;
+        check(sample_visibility(
+            &cube_atlas, 0, &cube_depths, [0.0, 0.0, -0.5],
+            origin, step) == 1.0,
+            "cube -Z sample lit")?;
+        step += 1;
+    }
+    n += 3;
+    // Allocation negatives: overlapping heads and an
+    // orphan appendix entry are refused, not packed.
+    let mut overlap = cube_atlas;
+    overlap.lights[1] = FogLightShadow {
+        enabled: true, intensity: 1.0, view_proj: face_vp,
+        slot: cube_atlas.slots[0].slot, slot_base: 0,
+        cube: false,
+    };
+    check(overlap.validate(2).is_err(),
+        "overlapping shadow allocations refused")?; n += 1;
+    let mut orphan = cube_atlas;
+    orphan.slots[7].enabled = true;
+    check(orphan.validate(1).is_err(),
+        "orphan appendix entry refused")?; n += 1;
+    let mut escape = cube_atlas;
+    escape.lights[0].slot_base = 3;
+    check(escape.validate(1).is_err(),
+        "cube allocation past appendix budget refused")?;
+    n += 1;
+    Ok(n)
+}

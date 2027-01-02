@@ -1,0 +1,655 @@
+// GLSL subset lowering: matrix types + operations
+// (split from glsl_expr.rt; same Lowerer). mat2/mat3/mat4
+// and rectangular matCxR, float, column-major exactly as
+// GLSL and SPIR-V OpTypeMatrix: m[i] is column i (a
+// vec<rows>), constructors fill column by column.
+//
+//   mat4(s)            diagonal
+//   mat4(c0,c1,c2,c3)  columns
+//   mat4(s0..s15)      scalars, column-major
+//   mat3(mat4) / mat4(mat3)  truncate / embed identity
+//   mixed vec+scalar splice to cols*rows scalars
+//   A*B, A*v, v*A      OpMatrixTimesMatrix /
+//                      OpMatrixTimesVector /
+//                      OpVectorTimesMatrix
+//   A*s, s*A           OpMatrixTimesScalar
+//   A+B, A-B, -A, A/s, s/A, A+s ... component-wise,
+//                      decomposed per column (SPIR-V
+//                      arithmetic ops take no matrices)
+//   A==B, A!=B         scalar bool, column-wise reduce
+//   m[i], m[i][j], m[i].xy, m[i]=v, m[i][j]=s, m[i].xy=v
+//
+// Dimension mismatches are loud type errors; matrix
+// swizzles, matrix %/comparisons/bitwise and constructors
+// from arrays are loud errors, never approximated.
+
+use crate::error::SpirvResult;
+use crate::glsl_lower::{Base, GlslType, Lowerer, Value};
+use crate::opcodes::Opcode;
+
+impl Lowerer {
+    fn float_scalar(&mut self, value: Value, line: usize) -> SpirvResult<Value> {
+        if value.ty.cols >= 2 || value.ty.is_array() {
+            return Err(self.err_at(
+                line,
+                format!("expected a scalar, got {}", value.ty.name())
+                    .as_str(),
+            ));
+        }
+        let first = self.extract_comp(value, 0)?;
+        self.convert_explicit(
+            first,
+            GlslType::scalar(Base::Float),
+            line,
+        )
+    }
+
+    fn const_float(&mut self, v: f32) -> SpirvResult<Value> {
+        let ty = GlslType::scalar(Base::Float);
+        let ty_id = self.type_id(ty)?;
+        let id = self.b.constant_f32(ty_id, v)?;
+        Ok(Value { id, ty, is_const: true })
+    }
+
+    // Build a matrix value from column vectors.
+    fn matrix_from_columns(
+        &mut self,
+        ty: GlslType,
+        columns: Vec<Value>,
+        is_const: bool,
+    ) -> SpirvResult<Value> {
+        let mut ids: Vec<crate::builder::Id> = Vec::new();
+        let mut i = 0usize;
+        while i < columns.len() {
+            ids.push(columns[i].id);
+            i += 1;
+        }
+        let ty_id = self.type_id(ty)?;
+        let id = self.b.composite_construct(ty_id, &ids[..])?;
+        Ok(Value { id, ty, is_const })
+    }
+
+    pub(crate) fn extract_column(
+        &mut self,
+        value: Value,
+        index: Value,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        if !value.ty.is_matrix() {
+            return Err(self.err_at(
+                line,
+                format!("column extract of {}", value.ty.name())
+                    .as_str(),
+            ));
+        }
+        if index.ty.comps != 1
+            || index.ty.cols >= 2
+            || (index.ty.base != Base::Int
+                && index.ty.base != Base::UInt)
+        {
+            return Err(self.err_at(
+                line,
+                "matrix column index must be a scalar int/uint",
+            ));
+        }
+        let column_ty = value.ty.column();
+        let column_id = self.type_id(column_ty)?;
+        // Dynamic column: select chain over the columns
+        // (OpVectorExtractDynamic takes vectors only).
+        // Out-of-range index is undefined in GLSL; the chain
+        // yields the last column, never a trap.
+        let mut acc = self.b.composite_extract(
+            column_id,
+            value.id,
+            &[value.ty.cols - 1],
+        )?;
+        let bool_ty = GlslType::scalar(Base::Bool);
+        let bool_id = self.type_id(bool_ty)?;
+        let int_ty = GlslType::scalar(Base::Int);
+        let int_id = self.type_id(int_ty)?;
+        let index_i = if index.ty.base == Base::UInt {
+            let id = self.b.unop(Opcode::Bitcast, int_id, index.id)?;
+            Value { id, ty: int_ty, is_const: index.is_const }
+        } else {
+            index
+        };
+        let mut c = value.ty.cols - 1;
+        while c > 0 {
+            c -= 1;
+            let c_const = self.b.constant_i32(int_id, c as i32)?;
+            let cond = self.b.binop(
+                Opcode::IEqual,
+                bool_id,
+                index_i.id,
+                c_const,
+            )?;
+            let column = self.b.composite_extract(
+                column_id,
+                value.id,
+                &[c],
+            )?;
+            acc = self.b.select(column_id, cond, column, acc)?;
+        }
+        Ok(Value {
+            id: acc,
+            ty: column_ty,
+            is_const: value.is_const && index.is_const,
+        })
+    }
+
+    // whole with column `index` replaced by `part`
+    // (dynamic index: select per column, reconstruct).
+    pub(crate) fn splice_column(
+        &mut self,
+        whole: Value,
+        index: Value,
+        part: Value,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        if !whole.ty.is_matrix() {
+            return Err(self.err_at(
+                line,
+                format!("column splice of {}", whole.ty.name())
+                    .as_str(),
+            ));
+        }
+        let column_ty = whole.ty.column();
+        let part = self.convert_implicit(part, column_ty, line)?;
+        let column_id = self.type_id(column_ty)?;
+        let bool_id = self.type_id(GlslType::scalar(Base::Bool))?;
+        let int_ty = GlslType::scalar(Base::Int);
+        let int_id = self.type_id(int_ty)?;
+        let index_i = if index.ty.base == Base::UInt {
+            let id = self.b.unop(Opcode::Bitcast, int_id, index.id)?;
+            Value { id, ty: int_ty, is_const: index.is_const }
+        } else if index.ty.base == Base::Int && index.ty.comps == 1 {
+            index
+        } else {
+            return Err(self.err_at(
+                line,
+                "matrix column index must be a scalar int/uint",
+            ));
+        };
+        let mut columns: Vec<Value> = Vec::new();
+        let mut c = 0u32;
+        while c < whole.ty.cols {
+            let old = self.b.composite_extract(
+                column_id,
+                whole.id,
+                &[c],
+            )?;
+            let c_const = self.b.constant_i32(int_id, c as i32)?;
+            let cond = self.b.binop(
+                Opcode::IEqual,
+                bool_id,
+                index_i.id,
+                c_const,
+            )?;
+            let id = self.b.select(column_id, cond, part.id, old)?;
+            columns.push(Value {
+                id,
+                ty: column_ty,
+                is_const: false,
+            });
+            c += 1;
+        }
+        self.matrix_from_columns(whole.ty, columns, false)
+    }
+
+    pub(crate) fn matrix_constructor(
+        &mut self,
+        ty: GlslType,
+        args: Vec<Value>,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        if args.is_empty() {
+            return Err(self.err_at(line, "constructor with no arguments"));
+        }
+        let mut is_const = true;
+        let mut i = 0usize;
+        while i < args.len() {
+            is_const = is_const && args[i].is_const;
+            if args[i].ty.is_array() {
+                return Err(self.err_at(
+                    line,
+                    format!(
+                        "{} constructor from array {}",
+                        ty.name(),
+                        args[i].ty.name()
+                    )
+                    .as_str(),
+                ));
+            }
+            i += 1;
+        }
+        // Single scalar: diagonal.
+        if args.len() == 1 && args[0].ty.comps == 1
+            && args[0].ty.cols == 1
+        {
+            let diag = self.float_scalar(args[0], line)?;
+            let zero = self.const_float(0.0)?;
+            let mut columns: Vec<Value> = Vec::new();
+            let mut c = 0u32;
+            while c < ty.cols {
+                let mut comps: Vec<crate::builder::Id> = Vec::new();
+                let mut r = 0u32;
+                while r < ty.comps {
+                    comps.push(if r == c { diag.id } else { zero.id });
+                    r += 1;
+                }
+                let col_id = self.type_id(ty.column())?;
+                let id =
+                    self.b.composite_construct(col_id, &comps[..])?;
+                columns.push(Value {
+                    id,
+                    ty: ty.column(),
+                    is_const,
+                });
+                c += 1;
+            }
+            return self.matrix_from_columns(ty, columns, is_const);
+        }
+        // Single matrix: truncate / embed identity.
+        if args.len() == 1 && args[0].ty.is_matrix() {
+            let src = args[0];
+            let zero = self.const_float(0.0)?;
+            let one = self.const_float(1.0)?;
+            let mut columns: Vec<Value> = Vec::new();
+            let mut c = 0u32;
+            while c < ty.cols {
+                let mut comps: Vec<crate::builder::Id> = Vec::new();
+                let mut r = 0u32;
+                while r < ty.comps {
+                    if c < src.ty.cols && r < src.ty.comps {
+                        let col = self.extract_column_const(src, c)?;
+                        let comp = self.extract_comp(col, r)?;
+                        comps.push(comp.id);
+                    } else if c == r {
+                        comps.push(one.id);
+                    } else {
+                        comps.push(zero.id);
+                    }
+                    r += 1;
+                }
+                let col_id = self.type_id(ty.column())?;
+                let id =
+                    self.b.composite_construct(col_id, &comps[..])?;
+                columns.push(Value {
+                    id,
+                    ty: ty.column(),
+                    is_const,
+                });
+                c += 1;
+            }
+            return self.matrix_from_columns(ty, columns, is_const);
+        }
+        // Column vectors: exactly cols args of vec<rows>.
+        let mut all_columns = args.len() as u32 == ty.cols;
+        let mut i = 0usize;
+        while i < args.len() {
+            if args[i].ty.cols >= 2 || args[i].ty.comps != ty.comps {
+                all_columns = false;
+            }
+            i += 1;
+        }
+        if all_columns {
+            let mut columns: Vec<Value> = Vec::new();
+            let mut i = 0usize;
+            while i < args.len() {
+                let col = self.convert_explicit(
+                    args[i],
+                    ty.column(),
+                    line,
+                )?;
+                columns.push(col);
+                i += 1;
+            }
+            return self.matrix_from_columns(ty, columns, is_const);
+        }
+        // Scalar splice, column-major fill.
+        let mut scalars: Vec<Value> = Vec::new();
+        let mut i = 0usize;
+        while i < args.len() {
+            if args[i].ty.cols >= 2 {
+                return Err(self.err_at(
+                    line,
+                    format!(
+                        "{} constructor mixing a matrix argument with others",
+                        ty.name()
+                    )
+                    .as_str(),
+                ));
+            }
+            let mut c = 0u32;
+            while c < args[i].ty.comps {
+                let comp = self.extract_comp(args[i], c)?;
+                scalars.push(self.float_scalar(comp, line)?);
+                c += 1;
+            }
+            i += 1;
+        }
+        let want = ty.cols * ty.comps;
+        if scalars.len() as u32 != want {
+            return Err(self.err_at(
+                line,
+                format!(
+                    "{} constructor needs {} scalars (or {} columns), got {}",
+                    ty.name(),
+                    want,
+                    ty.cols,
+                    scalars.len()
+                )
+                .as_str(),
+            ));
+        }
+        let mut columns: Vec<Value> = Vec::new();
+        let mut c = 0u32;
+        while c < ty.cols {
+            let mut comps: Vec<crate::builder::Id> = Vec::new();
+            let mut r = 0u32;
+            while r < ty.comps {
+                comps.push(scalars[(c * ty.comps + r) as usize].id);
+                r += 1;
+            }
+            let col_id = self.type_id(ty.column())?;
+            let id = self.b.composite_construct(col_id, &comps[..])?;
+            columns.push(Value { id, ty: ty.column(), is_const });
+            c += 1;
+        }
+        self.matrix_from_columns(ty, columns, is_const)
+    }
+
+    pub(crate) fn extract_column_const(
+        &mut self,
+        value: Value,
+        column: u32,
+    ) -> SpirvResult<Value> {
+        let column_ty = value.ty.column();
+        let column_id = self.type_id(column_ty)?;
+        let id = self.b.composite_extract(
+            column_id,
+            value.id,
+            &[column],
+        )?;
+        Ok(Value { id, ty: column_ty, is_const: value.is_const })
+    }
+
+    fn matrix_columns(
+        &mut self,
+        value: Value,
+    ) -> SpirvResult<Vec<Value>> {
+        let mut columns: Vec<Value> = Vec::new();
+        let mut c = 0u32;
+        while c < value.ty.cols {
+            columns.push(self.extract_column_const(value, c)?);
+            c += 1;
+        }
+        Ok(columns)
+    }
+
+    // Component-wise binary op over matrix columns; the
+    // other operand is a same-shape matrix or a scalar.
+    fn matrix_componentwise(
+        &mut self,
+        op: &str,
+        left: Value,
+        right: Value,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        let (mat, scalar, mat_left) = if left.ty.is_matrix()
+            && right.ty.is_matrix()
+        {
+            if left.ty != right.ty {
+                return Err(self.err_at(
+                    line,
+                    format!(
+                        "matrix shape mismatch: {} {} {}",
+                        left.ty.name(),
+                        op,
+                        right.ty.name()
+                    )
+                    .as_str(),
+                ));
+            }
+            (left, None, true)
+        } else if left.ty.is_matrix() {
+            (left, Some(self.float_scalar(right, line)?), true)
+        } else {
+            (right, Some(self.float_scalar(left, line)?), false)
+        };
+        let columns = self.matrix_columns(mat)?;
+        let other_columns = if scalar.is_none() {
+            let other = if mat_left { right } else { left };
+            self.matrix_columns(other)?
+        } else {
+            Vec::new()
+        };
+        let opcode = match op {
+            "+" => Opcode::FAdd,
+            "-" => Opcode::FSub,
+            _ => Opcode::FDiv,
+        };
+        let column_ty = mat.ty.column();
+        let column_id = self.type_id(column_ty)?;
+        let mut out: Vec<Value> = Vec::new();
+        let mut c = 0usize;
+        while c < columns.len() {
+            let (a, b) = match scalar {
+                Some(s) => {
+                    let splat = self.splat(s, column_ty.comps)?;
+                    if mat_left {
+                        (columns[c], splat)
+                    } else {
+                        (splat, columns[c])
+                    }
+                }
+                None => (columns[c], other_columns[c]),
+            };
+            let id = self.b.binop(opcode, column_id, a.id, b.id)?;
+            out.push(Value {
+                id,
+                ty: column_ty,
+                is_const: left.is_const && right.is_const,
+            });
+            c += 1;
+        }
+        self.matrix_from_columns(
+            mat.ty,
+            out,
+            left.is_const && right.is_const,
+        )
+    }
+
+    pub(crate) fn matrix_negate(
+        &mut self,
+        value: Value,
+    ) -> SpirvResult<Value> {
+        let columns = self.matrix_columns(value)?;
+        let column_ty = value.ty.column();
+        let column_id = self.type_id(column_ty)?;
+        let mut out: Vec<Value> = Vec::new();
+        let mut c = 0usize;
+        while c < columns.len() {
+            let id = self.b.unop(
+                Opcode::FNegate,
+                column_id,
+                columns[c].id,
+            )?;
+            out.push(Value {
+                id,
+                ty: column_ty,
+                is_const: value.is_const,
+            });
+            c += 1;
+        }
+        self.matrix_from_columns(value.ty, out, value.is_const)
+    }
+
+    pub(crate) fn matrix_binary(
+        &mut self,
+        op: &str,
+        left: Value,
+        right: Value,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        let is_const = left.is_const && right.is_const;
+        match op {
+            "*" => {
+                if left.ty.is_matrix() && right.ty.is_matrix() {
+                    if left.ty.cols != right.ty.comps {
+                        return Err(self.err_at(
+                            line,
+                            format!(
+                                "matrix multiply shape mismatch: {} * {} (inner dimensions {} vs {})",
+                                left.ty.name(),
+                                right.ty.name(),
+                                left.ty.cols,
+                                right.ty.comps
+                            )
+                            .as_str(),
+                        ));
+                    }
+                    let ty = GlslType::matrix(
+                        right.ty.cols,
+                        left.ty.comps,
+                    );
+                    let ty_id = self.type_id(ty)?;
+                    let id = self.b.binop(
+                        Opcode::MatrixTimesMatrix,
+                        ty_id,
+                        left.id,
+                        right.id,
+                    )?;
+                    return Ok(Value { id, ty, is_const });
+                }
+                if left.ty.is_matrix() && right.ty.cols == 1
+                    && right.ty.comps > 1
+                {
+                    if right.ty.comps != left.ty.cols
+                        || right.ty.base != Base::Float
+                    {
+                        return Err(self.err_at(
+                            line,
+                            format!(
+                                "matrix-vector shape mismatch: {} * {}",
+                                left.ty.name(),
+                                right.ty.name()
+                            )
+                            .as_str(),
+                        ));
+                    }
+                    let ty = left.ty.column();
+                    let ty_id = self.type_id(ty)?;
+                    let id = self.b.binop(
+                        Opcode::MatrixTimesVector,
+                        ty_id,
+                        left.id,
+                        right.id,
+                    )?;
+                    return Ok(Value { id, ty, is_const });
+                }
+                if right.ty.is_matrix() && left.ty.cols == 1
+                    && left.ty.comps > 1
+                {
+                    if left.ty.comps != right.ty.comps
+                        || left.ty.base != Base::Float
+                    {
+                        return Err(self.err_at(
+                            line,
+                            format!(
+                                "vector-matrix shape mismatch: {} * {}",
+                                left.ty.name(),
+                                right.ty.name()
+                            )
+                            .as_str(),
+                        ));
+                    }
+                    let ty = GlslType::vec(Base::Float, right.ty.cols);
+                    let ty_id = self.type_id(ty)?;
+                    let id = self.b.binop(
+                        Opcode::VectorTimesMatrix,
+                        ty_id,
+                        left.id,
+                        right.id,
+                    )?;
+                    return Ok(Value { id, ty, is_const });
+                }
+                // Matrix * scalar (either side).
+                let (mat, scalar) = if left.ty.is_matrix() {
+                    (left, self.float_scalar(right, line)?)
+                } else {
+                    (right, self.float_scalar(left, line)?)
+                };
+                let ty_id = self.type_id(mat.ty)?;
+                let id = self.b.binop(
+                    Opcode::MatrixTimesScalar,
+                    ty_id,
+                    mat.id,
+                    scalar.id,
+                )?;
+                Ok(Value { id, ty: mat.ty, is_const })
+            }
+            "+" | "-" | "/" => {
+                self.matrix_componentwise(op, left, right, line)
+            }
+            "==" | "!=" => {
+                if !left.ty.is_matrix() || !right.ty.is_matrix()
+                    || left.ty != right.ty
+                {
+                    return Err(self.err_at(
+                        line,
+                        format!(
+                            "matrix equality shape mismatch: {} {} {}",
+                            left.ty.name(),
+                            op,
+                            right.ty.name()
+                        )
+                        .as_str(),
+                    ));
+                }
+                let lcols = self.matrix_columns(left)?;
+                let rcols = self.matrix_columns(right)?;
+                let bool_ty = GlslType::scalar(Base::Bool);
+                let bool_id = self.type_id(bool_ty)?;
+                let mut acc: Option<Value> = None;
+                let mut c = 0usize;
+                while c < lcols.len() {
+                    let compared =
+                        self.equality_op(op, lcols[c], rcols[c], line)?;
+                    acc = Some(match acc {
+                        None => compared,
+                        Some(prev) => {
+                            let opcode = if op == "==" {
+                                Opcode::LogicalAnd
+                            } else {
+                                Opcode::LogicalOr
+                            };
+                            let id = self.b.binop(
+                                opcode,
+                                bool_id,
+                                prev.id,
+                                compared.id,
+                            )?;
+                            Value { id, ty: bool_ty, is_const }
+                        }
+                    });
+                    c += 1;
+                }
+                match acc {
+                    Some(v) => Ok(v),
+                    None => Err(self.err_at(line, "empty matrix")),
+                }
+            }
+            _ => Err(self.err_at(
+                line,
+                format!(
+                    "operator '{}' on matrices {} and {}",
+                    op,
+                    left.ty.name(),
+                    right.ty.name()
+                )
+                .as_str(),
+            )),
+        }
+    }
+}

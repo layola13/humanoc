@@ -1,0 +1,369 @@
+// Face-parts solve / bake semantics: pure functions over
+// FaceParams that examples/face_parts/gen.ml mirrors in OCaml
+// glue to bake GLB parts (same pattern as eye/hair: registry +
+// solve semantics in Rattle, geometry bake in the example glue
+// until an hb_cli face-bake command lands -- registered in
+// docs/tracks/line-teeth-brow-lash.md, not faked).
+//
+// Strand organisation reuses the hair groom idea
+// (guides -> strands) at face scale: brow/lash/beard strands
+// root on a guide band and are baked as tapered ribbons
+// face-glued to that band (bob Verify: watertight, one piece,
+// volume > 0). bob fur() has no project/pipe surface (blocked,
+// same registration as hair), so ribbons are the landed form.
+
+use crate::face_params::{FaceGroup, FaceParam, FaceParams, FACE_PARAMS};
+use hb_math::scalar::{rl, vf, Invalid, Real, V3};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FaceError {
+    Param(Invalid),
+    /// teeth_per_arch odd or not 12/14/16 (molars drop from back).
+    TeethCount,
+    /// Arc-length fit of tooth widths onto the arch implausible.
+    ArchFit,
+    /// Tongue wider than the dental arch can house.
+    TongueTooWide,
+    /// Strand budget exceeded (loud, never truncated).
+    StrandBudget,
+    /// Fraction/percent input outside its domain.
+    BadFraction,
+}
+
+/// Total strand ribbons one face may bake (brow x2 + lash x4 +
+/// beard + moustache). Registry maxima sum to 4140; the budget
+/// is the bake-time guard gen.ml also enforces by construction.
+pub const FACE_STRAND_BUDGET: usize = 4200;
+
+/// Cross-field validation on top of the registry ranges.
+/// Registry first (every field), then the semantic rules.
+pub fn validate_face(p: &FaceParams) -> Result<(), FaceError> {
+    for d in FACE_PARAMS.iter() {
+        let param = FaceParam::from_key(d.key).map_err(FaceError::Param)?;
+        param.validate(param.get(p)).map_err(FaceError::Param)?;
+    }
+    let teeth = p.teeth_per_arch.0 as i64;
+    if teeth != 12 && teeth != 14 && teeth != 16 {
+        return Err(FaceError::TeethCount);
+    }
+    if p.tongue_width_mm.0 > p.arch_width_mm.0 - 4.0 {
+        return Err(FaceError::TongueTooWide);
+    }
+    if strand_total(p) > FACE_STRAND_BUDGET {
+        return Err(FaceError::StrandBudget);
+    }
+    Ok(())
+}
+
+/// Strand ribbons baked for one face (both sides counted).
+pub fn strand_total(p: &FaceParams) -> usize {
+    (2.0 * p.brow_strands.0
+        + 2.0 * (p.lash_strands_upper.0 + p.lash_strands_lower.0)
+        + p.beard_strands.0
+        + p.moustache_strands.0) as usize
+}
+
+// ---------- teeth ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToothClass {
+    Incisor,
+    Canine,
+    Premolar,
+    Molar,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ToothType {
+    pub name: &'static str,
+    /// Mesiodistal width, mm (generic dental magnitude).
+    pub width_mm: f64,
+    pub crown_factor: f64,
+    pub class: ToothClass,
+}
+
+/// Per-quadrant sequence from the midline; teeth_per_arch
+/// 12/14/16 keeps the first 6/7/8 (molars drop from the back).
+pub const QUADRANT: [ToothType; 8] = [
+    ToothType { name: "central", width_mm: 8.0, crown_factor: 1.00, class: ToothClass::Incisor },
+    ToothType { name: "lateral", width_mm: 6.2, crown_factor: 0.92, class: ToothClass::Incisor },
+    ToothType { name: "canine", width_mm: 7.2, crown_factor: 1.08, class: ToothClass::Canine },
+    ToothType { name: "premolar1", width_mm: 6.8, crown_factor: 0.85, class: ToothClass::Premolar },
+    ToothType { name: "premolar2", width_mm: 6.8, crown_factor: 0.82, class: ToothClass::Premolar },
+    ToothType { name: "molar1", width_mm: 9.6, crown_factor: 0.78, class: ToothClass::Molar },
+    ToothType { name: "molar2", width_mm: 9.2, crown_factor: 0.75, class: ToothClass::Molar },
+    ToothType { name: "molar3", width_mm: 8.4, crown_factor: 0.72, class: ToothClass::Molar },
+];
+
+pub fn quadrant_len(teeth_per_arch: Real) -> Result<usize, FaceError> {
+    match teeth_per_arch.0 as i64 {
+        12 => Ok(6),
+        14 => Ok(7),
+        16 => Ok(8),
+        _ => Err(FaceError::TeethCount),
+    }
+}
+
+/// Sum of tooth widths over both quadrants, mm.
+pub fn arch_width_sum_mm(teeth_per_arch: Real) -> Result<Real, FaceError> {
+    let n = quadrant_len(teeth_per_arch)?;
+    let mut sum = 0.0f64;
+    let mut i = 0usize;
+    while i < n {
+        sum += QUADRANT[i].width_mm;
+        i += 1;
+    }
+    Ok(rl(2.0 * sum))
+}
+
+/// Arc-length fit ratio: arch curve length over summed tooth
+/// widths. gen.ml scales tooth columns by this; outside
+/// [0.65, 1.30] the arch/tooth combination is implausible and
+/// fails loudly instead of baking stretched teeth.
+pub fn arch_fit(arc_len_mm: Real, teeth_per_arch: Real) -> Result<Real, FaceError> {
+    if !arc_len_mm.is_finite() || arc_len_mm.0 <= 0.0 {
+        return Err(FaceError::ArchFit);
+    }
+    let fit = arc_len_mm.0 / arch_width_sum_mm(teeth_per_arch)?.0;
+    if fit < 0.65 || fit > 1.30 {
+        return Err(FaceError::ArchFit);
+    }
+    Ok(rl(fit))
+}
+
+/// Tip profile: fraction of full crown height at in-tooth
+/// coordinate u in [-1, 1] (mirrors gen.ml tip_factor).
+pub fn tip_factor(
+    class: ToothClass,
+    canine_point: Real,
+    cusp_depth: Real,
+    u: Real,
+) -> Result<Real, FaceError> {
+    if !u.is_finite() || u.0 < -1.0 || u.0 > 1.0 {
+        return Err(FaceError::BadFraction);
+    }
+    for pct in [canine_point, cusp_depth] {
+        if !pct.is_finite() || pct.0 < 0.0 || pct.0 > 100.0 {
+            return Err(FaceError::BadFraction);
+        }
+    }
+    let au = u.0.abs();
+    let v = match class {
+        ToothClass::Incisor => 1.0 - 0.07 * u.0 * u.0,
+        ToothClass::Canine => {
+            1.0 - (0.15 + 0.45 * canine_point.0 * 0.01) * au.powf(1.5)
+        }
+        ToothClass::Premolar => {
+            let cusp = (1.0 - (2.0 * au - 0.5) * (2.0 * au - 0.5)).max(0.0);
+            1.0 - 0.28 * cusp_depth.0 * 0.01 * cusp
+        }
+        ToothClass::Molar => {
+            1.0 - 0.22 * cusp_depth.0 * 0.01
+                * (0.5 + 0.5 * (2.0 * core::f64::consts::PI * u.0).cos())
+        }
+    };
+    Ok(rl(v))
+}
+
+// ---------- brow / lash length profiles ----------
+
+fn check_fraction(f: Real) -> Result<f64, FaceError> {
+    if !f.is_finite() || f.0 < 0.0 || f.0 > 1.0 {
+        return Err(FaceError::BadFraction);
+    }
+    Ok(f.0)
+}
+
+/// Brow strand length factor along the guide (head -> tail).
+pub fn brow_length_factor(f: Real) -> Result<Real, FaceError> {
+    let f = check_fraction(f)?;
+    Ok(rl(0.65 + 0.55 * (core::f64::consts::PI * f).sin()))
+}
+
+/// Lash strand length factor along the lid arc (inner -> outer);
+/// lower row bakes at 0.55x the upper length (gen.ml).
+pub fn lash_length_factor(f: Real, upper: bool) -> Result<Real, FaceError> {
+    let f = check_fraction(f)?;
+    let base = 0.45
+        + 0.75 * (core::f64::consts::PI * (0.15 + 0.7 * f)).sin().powf(1.2);
+    Ok(rl(if upper { base } else { base * 0.55 }))
+}
+
+// ---------- tongue ----------
+
+/// Tongue ellipsoid radii (x width, y depth, z thickness), mm.
+/// Centre sits behind the lower teeth; protrusion shifts it
+/// forward (-Y in scene) in gen.ml.
+pub fn tongue_radii_mm(p: &FaceParams) -> V3 {
+    vf(
+        p.tongue_width_mm.0 / 2.0,
+        p.tongue_length_mm.0 / 2.0,
+        p.tongue_thickness_mm.0 / 2.0,
+    )
+}
+
+// ---------- beard / moustache ----------
+
+/// Deterministic jitter in [0, 1) from (seed, index, salt):
+/// same inputs, same strand layout, on every run/machine.
+pub fn jitter(seed: Real, index: usize, salt: u64) -> Real {
+    let mut z = (seed.0 as u64)
+        .wrapping_mul(0x9E3779B97F4A7C15)
+        .wrapping_add((index as u64).wrapping_mul(0xBF58476D1CE4E5B9))
+        .wrapping_add(salt.wrapping_mul(0x94D049BB133111EB));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+    z = z ^ (z >> 31);
+    rl((z >> 11) as f64 / 9007199254740992.0)
+}
+
+/// One beard strand's bake inputs, face-local: root angle
+/// around the jaw (deg, 0 = chin front, sign = side), band
+/// coordinate v (root-depth/length variation along the jaw
+/// guide band), baked length mm, grey-part assignment.
+/// gen.ml roots strands on the jaw guide band (one segment
+/// per strand, brow/lash machine) and sweeps them down/out
+/// with beard_curl; strand bodies cover jaw/chin.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BeardStrand {
+    pub angle_deg: Real,
+    pub band_v: Real,
+    pub length_mm: Real,
+    pub grey: bool,
+}
+
+/// Beard region half-angle from coverage: 25deg (goatee-ish
+/// chin patch) .. 90deg (full jaw to the ears).
+pub fn beard_half_angle_deg(coverage: Real) -> Result<Real, FaceError> {
+    if !coverage.is_finite() || coverage.0 < 0.0 || coverage.0 > 100.0 {
+        return Err(FaceError::BadFraction);
+    }
+    Ok(rl(25.0 + 65.0 * coverage.0 * 0.01))
+}
+
+pub fn beard_strand(p: &FaceParams, index: usize) -> Result<BeardStrand, FaceError> {
+    let n = p.beard_strands.0 as usize;
+    if index >= n {
+        return Err(FaceError::StrandBudget);
+    }
+    let half = beard_half_angle_deg(p.beard_coverage)?.0;
+    // Stratified angle (even coverage) + jitter; band from a
+    // second jitter so roots fill the jaw band, not a line.
+    let u = (index as f64 + jitter(p.seed, index, 1).0) / n as f64;
+    let angle = (2.0 * u - 1.0) * half;
+    let band_v = jitter(p.seed, index, 2).0;
+    // Length: longest at the chin front, shorter toward the
+    // cheeks and high on the jaw; density fills ribbon width
+    // in gen.ml, length jitter here.
+    let centre = 1.0 - (angle / half).abs();
+    let profile = 0.45 + 0.55 * centre;
+    let length = p.beard_length_mm.0
+        * profile
+        * (0.75 + 0.5 * jitter(p.seed, index, 3).0);
+    let grey = jitter(p.seed, index, 4).0 < p.beard_grey.0 * 0.01;
+    Ok(BeardStrand {
+        angle_deg: rl(angle),
+        band_v: rl(band_v),
+        length_mm: rl(length),
+        grey,
+    })
+}
+
+/// Grey / base strand counts for the two beard parts; the sum
+/// is always beard_strands (no strand lost in the split).
+pub fn beard_split_counts(p: &FaceParams) -> (usize, usize) {
+    let n = p.beard_strands.0 as usize;
+    let mut grey = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        if jitter(p.seed, i, 4).0 < p.beard_grey.0 * 0.01 {
+            grey += 1;
+        }
+        i += 1;
+    }
+    (n - grey, grey)
+}
+
+/// One moustache strand: side (+1 left / -1 right), f along
+/// the upper lip (0 = philtrum, 1 = mouth corner), length mm,
+/// grey assignment (shares beard_grey).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MoustacheStrand {
+    pub side: Real,
+    pub f: Real,
+    pub length_mm: Real,
+    pub grey: bool,
+}
+
+pub fn moustache_strand(
+    p: &FaceParams,
+    index: usize,
+) -> Result<MoustacheStrand, FaceError> {
+    let n = p.moustache_strands.0 as usize;
+    if index >= n {
+        return Err(FaceError::StrandBudget);
+    }
+    let per_side = (n + 1) / 2;
+    let side = if index < per_side { 1.0 } else { -1.0 };
+    let local = if index < per_side { index } else { index - per_side };
+    let denom = if side > 0.0 { per_side } else { n - per_side };
+    let f = (local as f64 + jitter(p.seed, index, 5).0) / denom.max(1) as f64;
+    // Longer toward the mouth corner, swept down in gen.ml.
+    let length = p.moustache_length_mm.0
+        * (0.55 + 0.65 * f)
+        * (0.8 + 0.4 * jitter(p.seed, index, 6).0);
+    let grey = jitter(p.seed, index, 7).0 < p.beard_grey.0 * 0.01;
+    Ok(MoustacheStrand {
+        side: rl(side),
+        f: rl(f.min(1.0)),
+        length_mm: rl(length),
+        grey,
+    })
+}
+
+// ---------- part list ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaceBind {
+    Head,
+    Jaw,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FacePartDesc {
+    /// Part name stem; examples append _<side>/_<variant>.
+    pub stem: &'static str,
+    pub group: FaceGroup,
+    pub bind: FaceBind,
+}
+
+macro_rules! parts {
+    ($($stem:literal $group:ident $bind:ident);* $(;)?) => {
+        pub const FACE_PART_COUNT: usize = parts!(@count $($stem),*);
+        pub const FACE_PARTS: [FacePartDesc; FACE_PART_COUNT] = [
+            $(FacePartDesc { stem: $stem, group: FaceGroup::$group, bind: FaceBind::$bind }),*
+        ];
+    };
+    (@count) => { 0 };
+    (@count $head:literal $(, $rest:literal)*) => {
+        1 + parts!(@count $($rest),*)
+    };
+}
+
+parts! {
+    "teeth_upper" Teeth Head;
+    "gum_upper" Teeth Head;
+    "teeth_lower" Teeth Jaw;
+    "gum_lower" Teeth Jaw;
+    "tongue" Tongue Jaw;
+    "brow_l" Brow Head;
+    "brow_r" Brow Head;
+    "lash_upper_l" Lash Head;
+    "lash_upper_r" Lash Head;
+    "lash_lower_l" Lash Head;
+    "lash_lower_r" Lash Head;
+    "beard" Beard Jaw;
+    "beard_grey" Beard Jaw;
+    "moustache" Beard Head;
+    "moustache_grey" Beard Head;
+}

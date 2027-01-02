@@ -1,0 +1,691 @@
+// hb_gpu selftests: pure policy + C layout pins. No Vulkan call
+// happens here, so this runs on a machine with no ICD at all;
+// the device path is exercised by probe_main (docs/GPU_SPIKE.md).
+
+use crate::coverage::{classify_pixel, verify_triangle_pixels};
+use crate::camera::{
+    extract_zup_to_gpu_yup, gpu_yup_to_extract_zup, look_at, ortho_vulkan,
+    GpuCamera, Mat4, MVP_UNIFORM_BYTES, MVP_UNIFORM_CAMERA_POS_OFFSET,
+};
+use crate::geometry::{
+    cube_mesh, occlusion_scene, shade_face, DescriptorBufferInfo,
+    DescriptorPoolCreateInfo, DescriptorPoolSize, DescriptorSetAllocateInfo,
+    DescriptorSetLayoutBinding, DescriptorSetLayoutCreateInfo, Mesh,
+    MappedMemoryRange, WriteDescriptorSet, DEPTH_CLEAR, DEPTH_COMPARE_OP,
+    DEPTH_FORMAT, UNIFORM_BINDING, UNIFORM_STAGE_FLAGS, VERTEX_COLOR_OFFSET,
+    VERTEX_STRIDE,
+};
+
+fn near(a: f64, b: f64) -> bool {
+    let d = a - b;
+    d < 1.0e-5 && d > -1.0e-5
+}
+
+fn f32_at(bytes: &[u8], off: usize) -> f32 {
+    let bits = (bytes[off] as u32)
+        | ((bytes[off + 1] as u32) << 8)
+        | ((bytes[off + 2] as u32) << 16)
+        | ((bytes[off + 3] as u32) << 24);
+    f32::from_bits(bits)
+}
+
+/// NDC bbox (min_x, min_y, max_x, max_y) of vertices [lo, hi).
+fn projected_bbox(mvp: &Mat4, mesh: &Mesh, lo: usize, hi: usize) -> (f64, f64, f64, f64) {
+    let mut min_x = 1.0e30;
+    let mut min_y = 1.0e30;
+    let mut max_x = -1.0e30;
+    let mut max_y = -1.0e30;
+    let mut i = lo;
+    while i < hi {
+        let p = mesh.vertices[i].position;
+        if let Some(ndc) = mvp.project_ndc((p[0] as f64, p[1] as f64, p[2] as f64)) {
+            if ndc.0 < min_x { min_x = ndc.0; }
+            if ndc.0 > max_x { max_x = ndc.0; }
+            if ndc.1 < min_y { min_y = ndc.1; }
+            if ndc.1 > max_y { max_y = ndc.1; }
+        }
+        i += 1;
+    }
+    (min_x, min_y, max_x, max_y)
+}
+use crate::probe::{
+    clear_byte, device_type_name, pick_memory_type, pick_queue_family,
+    version_parts, CLEAR_RGBA,
+};
+use crate::shader::{
+    validate_spirv, FRAGMENT_SPIRV, SPIRV_MAGIC, SPIRV_VERSION_1_0, TRIANGLE_NDC,
+    TRIANGLE_RGBA, VERTEX_SPIRV,
+};
+use crate::scene_setup::{
+    VertexInputAttributeDescription, VertexInputBindingDescription,
+    CULL_MODE_BACK, FOG_MARCH_DEPTH_BINDING, FOG_MARCH_SHADOW_BINDING,
+    FOG_MARCH_UNIFORM_BINDING, IMAGE_USAGE_SAMPLED, LAYOUT_DEPTH_READ_ONLY,
+};
+use crate::scene_shader::{SCENE_FRAGMENT_SPIRV, SCENE_VERTEX_SPIRV};
+use crate::scene_verify::{
+    back_expected, front_expected, offset_x_expected, offset_y_expected,
+    sample_pixel, verify_scene_pixels, BACK_SAMPLE, FRONT_SAMPLE,
+};
+use crate::sys::*;
+
+fn check(ok: bool, what: &str) -> Result<(), String> {
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("hb_gpu selftest failed: {}", what))
+    }
+}
+
+pub fn run_all() -> Result<usize, String> {
+    let mut n = 0;
+
+    // C struct sizes (Vulkan 1.0 headers, 64-bit): a layout drift
+    // here corrupts every create-info, so pin each mirror.
+    check(std::mem::size_of::<ApplicationInfo>() == 48, "ApplicationInfo 48")?; n += 1;
+    check(std::mem::size_of::<InstanceCreateInfo>() == 64, "InstanceCreateInfo 64")?; n += 1;
+    check(std::mem::size_of::<QueueFamilyProperties>() == 24, "QueueFamilyProperties 24")?; n += 1;
+    check(std::mem::size_of::<DeviceQueueCreateInfo>() == 40, "DeviceQueueCreateInfo 40")?; n += 1;
+    check(std::mem::size_of::<DeviceCreateInfo>() == 72, "DeviceCreateInfo 72")?; n += 1;
+    check(std::mem::size_of::<ImageCreateInfo>() == 88, "ImageCreateInfo 88")?; n += 1;
+    check(std::mem::size_of::<BufferCreateInfo>() == 56, "BufferCreateInfo 56")?; n += 1;
+    check(std::mem::size_of::<MemoryRequirements>() == 24, "MemoryRequirements 24")?; n += 1;
+    check(std::mem::size_of::<MemoryAllocateInfo>() == 32, "MemoryAllocateInfo 32")?; n += 1;
+    check(std::mem::size_of::<CommandPoolCreateInfo>() == 24, "CommandPoolCreateInfo 24")?; n += 1;
+    check(
+        std::mem::size_of::<CommandBufferAllocateInfo>() == 32,
+        "CommandBufferAllocateInfo 32",
+    )?; n += 1;
+    check(
+        std::mem::size_of::<CommandBufferBeginInfo>() == 32,
+        "CommandBufferBeginInfo 32",
+    )?; n += 1;
+    check(
+        std::mem::size_of::<ImageSubresourceRange>() == 20,
+        "ImageSubresourceRange 20",
+    )?; n += 1;
+    check(std::mem::size_of::<ImageMemoryBarrier>() == 72, "ImageMemoryBarrier 72")?; n += 1;
+    check(std::mem::size_of::<BufferImageCopy>() == 56, "BufferImageCopy 56")?; n += 1;
+    check(std::mem::size_of::<SubmitInfo>() == 72, "SubmitInfo 72")?; n += 1;
+    check(std::mem::size_of::<FenceCreateInfo>() == 24, "FenceCreateInfo 24")?; n += 1;
+
+    // Version packing: VK_MAKE_VERSION(1,3,275).
+    let v = (1u32 << 22) | (3u32 << 12) | 275;
+    check(version_parts(v) == (1, 3, 275), "version_parts 1.3.275")?; n += 1;
+    check(version_parts(VK_API_VERSION_1_0) == (1, 0, 0), "version_parts 1.0.0")?; n += 1;
+
+    // Result names: blocked-path codes must never print as unknown.
+    check(result_name(VK_SUCCESS) == "VK_SUCCESS", "result_name success")?; n += 1;
+    check(
+        result_name(VK_ERROR_INCOMPATIBLE_DRIVER) == "VK_ERROR_INCOMPATIBLE_DRIVER",
+        "result_name incompatible driver",
+    )?; n += 1;
+    check(result_name(999) == "VK_RESULT_UNKNOWN", "result_name unknown loud")?; n += 1;
+
+    // Clear colour bytes are the readback expectation.
+    check(clear_byte(0.0) == 0, "clear_byte 0")?; n += 1;
+    check(clear_byte(1.0) == 255, "clear_byte 1")?; n += 1;
+    check(clear_byte(CLEAR_RGBA[0]) == 13, "clear_byte r")?; n += 1;
+    check(clear_byte(CLEAR_RGBA[1]) == 140, "clear_byte g")?; n += 1;
+    check(clear_byte(CLEAR_RGBA[2]) == 191, "clear_byte b")?; n += 1;
+    check(clear_byte(-1.0) == 0 && clear_byte(2.0) == 255, "clear_byte clamp")?; n += 1;
+
+    // Queue policy: graphics preferred over an earlier transfer
+    // family; transfer-only still usable; neither is None (the
+    // caller registers blocked, never guesses family 0).
+    check(
+        pick_queue_family(&[VK_QUEUE_TRANSFER, VK_QUEUE_GRAPHICS]) == Some(1),
+        "queue graphics preferred",
+    )?; n += 1;
+    check(
+        pick_queue_family(&[VK_QUEUE_COMPUTE, VK_QUEUE_TRANSFER]) == Some(1),
+        "queue transfer fallback",
+    )?; n += 1;
+    check(pick_queue_family(&[VK_QUEUE_COMPUTE]) == None, "queue none")?; n += 1;
+    check(pick_queue_family(&[]) == None, "queue empty")?; n += 1;
+
+    // Memory policy: want-all first, must-only fallback, type_bits
+    // respected, no match is None.
+    let flags = [
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE | VK_MEMORY_PROPERTY_HOST_COHERENT,
+    ];
+    check(
+        pick_memory_type(
+            &flags,
+            0b111,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE | VK_MEMORY_PROPERTY_HOST_COHERENT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE,
+        ) == Some(2),
+        "memory want-all",
+    )?; n += 1;
+    check(
+        pick_memory_type(
+            &flags,
+            0b011,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE | VK_MEMORY_PROPERTY_HOST_COHERENT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE,
+        ) == Some(1),
+        "memory must fallback",
+    )?; n += 1;
+    check(
+        pick_memory_type(&flags, 0b001, VK_MEMORY_PROPERTY_HOST_VISIBLE, VK_MEMORY_PROPERTY_HOST_VISIBLE)
+            == None,
+        "memory bits respected",
+    )?; n += 1;
+    check(
+        pick_memory_type(&flags, 0, 0, 0) == None,
+        "memory zero bits none",
+    )?; n += 1;
+
+    check(device_type_name(4) == "cpu", "device_type cpu")?; n += 1;
+    check(device_type_name(99) == "unknown", "device_type unknown")?; n += 1;
+
+    // Graphics-pipeline struct sizes (Vulkan 1.0 headers, 64-bit).
+    check(std::mem::size_of::<ComponentMapping>() == 16, "ComponentMapping 16")?; n += 1;
+    check(std::mem::size_of::<ImageViewCreateInfo>() == 80, "ImageViewCreateInfo 80")?; n += 1;
+    check(
+        std::mem::size_of::<AttachmentDescription>() == 36,
+        "AttachmentDescription 36",
+    )?; n += 1;
+    check(std::mem::size_of::<AttachmentReference>() == 8, "AttachmentReference 8")?; n += 1;
+    check(std::mem::size_of::<SubpassDescription>() == 72, "SubpassDescription 72")?; n += 1;
+    check(std::mem::size_of::<SubpassDependency>() == 28, "SubpassDependency 28")?; n += 1;
+    check(
+        std::mem::size_of::<RenderPassCreateInfo>() == 64,
+        "RenderPassCreateInfo 64",
+    )?; n += 1;
+    check(
+        std::mem::size_of::<FramebufferCreateInfo>() == 64,
+        "FramebufferCreateInfo 64",
+    )?; n += 1;
+    check(
+        std::mem::size_of::<ShaderModuleCreateInfo>() == 40,
+        "ShaderModuleCreateInfo 40",
+    )?; n += 1;
+    check(
+        std::mem::size_of::<PipelineShaderStageCreateInfo>() == 48,
+        "PipelineShaderStageCreateInfo 48",
+    )?; n += 1;
+    check(
+        std::mem::size_of::<PipelineVertexInputStateCreateInfo>() == 48,
+        "PipelineVertexInputStateCreateInfo 48",
+    )?; n += 1;
+    check(
+        std::mem::size_of::<PipelineInputAssemblyStateCreateInfo>() == 32,
+        "PipelineInputAssemblyStateCreateInfo 32",
+    )?; n += 1;
+    check(std::mem::size_of::<Viewport>() == 24, "Viewport 24")?; n += 1;
+    check(std::mem::size_of::<Rect2D>() == 16, "Rect2D 16")?; n += 1;
+    check(
+        std::mem::size_of::<PipelineViewportStateCreateInfo>() == 48,
+        "PipelineViewportStateCreateInfo 48",
+    )?; n += 1;
+    check(
+        std::mem::size_of::<PipelineRasterizationStateCreateInfo>() == 64,
+        "PipelineRasterizationStateCreateInfo 64",
+    )?; n += 1;
+    check(
+        std::mem::size_of::<PipelineMultisampleStateCreateInfo>() == 48,
+        "PipelineMultisampleStateCreateInfo 48",
+    )?; n += 1;
+    check(std::mem::size_of::<StencilOpState>() == 28, "StencilOpState 28")?; n += 1;
+    check(
+        std::mem::size_of::<PipelineDepthStencilStateCreateInfo>() == 104,
+        "PipelineDepthStencilStateCreateInfo 104",
+    )?; n += 1;
+    check(
+        std::mem::size_of::<PipelineColorBlendAttachmentState>() == 32,
+        "PipelineColorBlendAttachmentState 32",
+    )?; n += 1;
+    check(
+        std::mem::size_of::<PipelineColorBlendStateCreateInfo>() == 56,
+        "PipelineColorBlendStateCreateInfo 56",
+    )?; n += 1;
+    check(
+        std::mem::size_of::<PipelineLayoutCreateInfo>() == 48,
+        "PipelineLayoutCreateInfo 48",
+    )?; n += 1;
+    check(
+        std::mem::size_of::<GraphicsPipelineCreateInfo>() == 144,
+        "GraphicsPipelineCreateInfo 144",
+    )?; n += 1;
+    check(
+        std::mem::size_of::<RenderPassBeginInfo>() == 64,
+        "RenderPassBeginInfo 64",
+    )?; n += 1;
+
+    // Hand-written SPIR-V: header pins, exact word counts (an
+    // edit to the words must update these deliberately), and
+    // the structural walk; truncated / bad-magic modules are
+    // rejected loudly (negative probes).
+    check(VERTEX_SPIRV[0] == SPIRV_MAGIC, "vertex spirv magic")?; n += 1;
+    check(VERTEX_SPIRV[1] == SPIRV_VERSION_1_0, "vertex spirv version 1.0")?; n += 1;
+    check(VERTEX_SPIRV[3] == 28, "vertex spirv bound 28")?; n += 1;
+    check(VERTEX_SPIRV.len() == 142, "vertex spirv 142 words")?; n += 1;
+    check(FRAGMENT_SPIRV[0] == SPIRV_MAGIC, "fragment spirv magic")?; n += 1;
+    check(FRAGMENT_SPIRV[1] == SPIRV_VERSION_1_0, "fragment spirv version 1.0")?; n += 1;
+    check(FRAGMENT_SPIRV[3] == 14, "fragment spirv bound 14")?; n += 1;
+    check(FRAGMENT_SPIRV.len() == 78, "fragment spirv 78 words")?; n += 1;
+    check(validate_spirv(VERTEX_SPIRV, "vertex").is_ok(), "vertex spirv walk")?; n += 1;
+    check(
+        validate_spirv(FRAGMENT_SPIRV, "fragment").is_ok(),
+        "fragment spirv walk",
+    )?; n += 1;
+    check(
+        validate_spirv(&VERTEX_SPIRV[..3], "vertex").is_err(),
+        "truncated-header spirv rejected",
+    )?; n += 1;
+    let mut bad_wc: Vec<u32> = Vec::new();
+    bad_wc.extend_from_slice(VERTEX_SPIRV);
+    bad_wc[5] = 0x0000_0011;
+    check(
+        validate_spirv(&bad_wc, "vertex").is_err(),
+        "zero-word-count spirv rejected",
+    )?; n += 1;
+    let mut bad_magic: Vec<u32> = Vec::new();
+    bad_magic.extend_from_slice(FRAGMENT_SPIRV);
+    bad_magic[0] = 0xdead_beef;
+    check(
+        validate_spirv(&bad_magic, "fragment").is_err(),
+        "bad-magic spirv rejected",
+    )?; n += 1;
+
+    // Triangle constants shared by shader and checker.
+    check(
+        TRIANGLE_NDC == [[0.0, -0.75], [-0.75, 0.75], [0.75, 0.75]],
+        "triangle ndc vertices",
+    )?; n += 1;
+    check(clear_byte(TRIANGLE_RGBA[0]) == 255, "triangle byte r")?; n += 1;
+    check(clear_byte(TRIANGLE_RGBA[1]) == 64, "triangle byte g")?; n += 1;
+    check(clear_byte(TRIANGLE_RGBA[2]) == 26, "triangle byte b")?; n += 1;
+    check(clear_byte(TRIANGLE_RGBA[3]) == 255, "triangle byte a")?; n += 1;
+
+    // Coverage classifier: corners outside, centroid inside.
+    check(classify_pixel(0, 0, 854, 480) == -1, "classify top-left outside")?; n += 1;
+    check(classify_pixel(853, 0, 854, 480) == -1, "classify top-right outside")?; n += 1;
+    check(classify_pixel(0, 479, 854, 480) == -1, "classify bottom-left outside")?; n += 1;
+    check(
+        classify_pixel(853, 479, 854, 480) == -1,
+        "classify bottom-right outside",
+    )?; n += 1;
+    check(classify_pixel(427, 300, 854, 480) == 1, "classify centroid inside")?; n += 1;
+
+    // Synthetic readback: paint exactly the classified inside
+    // pixels with the triangle colour over the clear colour;
+    // verification passes with both regions non-empty, and a
+    // single flipped centroid pixel / an all-background frame
+    // both fail (negative probes).
+    let bg = [
+        clear_byte(CLEAR_RGBA[0]),
+        clear_byte(CLEAR_RGBA[1]),
+        clear_byte(CLEAR_RGBA[2]),
+        clear_byte(CLEAR_RGBA[3]),
+    ];
+    let tri = [
+        clear_byte(TRIANGLE_RGBA[0]),
+        clear_byte(TRIANGLE_RGBA[1]),
+        clear_byte(TRIANGLE_RGBA[2]),
+        clear_byte(TRIANGLE_RGBA[3]),
+    ];
+    let mut pixels: Vec<u8> = Vec::new();
+    let mut y = 0;
+    while y < 64 {
+        let mut x = 0;
+        while x < 64 {
+            let c = if classify_pixel(x, y, 64, 64) == 1 { tri } else { bg };
+            pixels.push(c[0]);
+            pixels.push(c[1]);
+            pixels.push(c[2]);
+            pixels.push(c[3]);
+            x += 1;
+        }
+        y += 1;
+    }
+    match verify_triangle_pixels(&pixels, 64, 64) {
+        Ok((inside, outside, _edge)) => {
+            check(inside > 0 && outside > 0, "synthetic frame regions")?;
+        }
+        Err(e) => return Err(format!("synthetic frame rejected: {}", e)),
+    }
+    n += 1;
+    let centre = ((40 * 64 + 32) as usize) * 4;
+    pixels[centre] = bg[0];
+    pixels[centre + 1] = bg[1];
+    pixels[centre + 2] = bg[2];
+    check(
+        verify_triangle_pixels(&pixels, 64, 64).is_err(),
+        "flipped centroid rejected",
+    )?; n += 1;
+    let mut blank: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < 64 * 64 {
+        blank.push(bg[0]);
+        blank.push(bg[1]);
+        blank.push(bg[2]);
+        blank.push(bg[3]);
+        i += 1;
+    }
+    check(
+        verify_triangle_pixels(&blank, 64, 64).is_err(),
+        "all-background frame rejected",
+    )?; n += 1;
+
+
+    // ---- camera/geometry (line4): pure math + layout pins ----
+    // Extract Z-up -> GPU Y-up conversion and inverse.
+    check(
+        extract_zup_to_gpu_yup((0.0, -4.0, 1.5)) == (0.0, 1.5, 4.0),
+        "extract zup to gpu yup",
+    )?; n += 1;
+    check(
+        gpu_yup_to_extract_zup(extract_zup_to_gpu_yup((1.0, 2.0, 3.0)))
+            == (1.0, 2.0, 3.0),
+        "coordinate roundtrip",
+    )?; n += 1;
+    let mut cam = match GpuCamera::from_extract(
+        (0.0, -4.0, 0.0),
+        (0.0, 0.0, 0.0),
+        90.0,
+        false,
+    ) {
+        Ok(c) => c,
+        Err(e) => return Err(e),
+    };
+    check(cam.eye == (0.0, 0.0, 4.0) && cam.target == (0.0, 0.0, 0.0), "from_extract eye/target")?; n += 1;
+    check(GpuCamera::from_extract((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 45.0, false).is_err(), "camera at==look rejected")?; n += 1;
+    check(GpuCamera::from_extract((0.0, -4.0, 0.0), (0.0, 0.0, 0.0), 0.0, false).is_err(), "camera fov 0 rejected")?; n += 1;
+    check(GpuCamera::from_extract((0.0, -4.0, 0.0), (0.0, 0.0, 0.0), 180.0, false).is_err(), "camera fov 180 rejected")?; n += 1;
+    // Known MVP points: eye (0,0,4), fov 90 (f=1), aspect 1,
+    // near 1 far 11. Origin -> (0,0,0.825); (1,1,0) -> x +0.25,
+    // y -0.25 (Vulkan Y flip: world up is framebuffer up = -y).
+    cam.near = 1.0;
+    cam.far = 11.0;
+    let mvp = match cam.mvp(1.0, &Mat4::identity()) {
+        Ok(m) => m,
+        Err(e) => return Err(e),
+    };
+    let p = mvp.project_ndc((0.0, 0.0, 0.0)).unwrap();
+    check(near(p.0, 0.0) && near(p.1, 0.0) && near(p.2, 0.825), "mvp origin ndc")?; n += 1;
+    let p = mvp.project_ndc((1.0, 1.0, 0.0)).unwrap();
+    check(near(p.0, 0.25) && near(p.1, -0.25), "mvp xy + y-flip")?; n += 1;
+    let p = mvp.project_ndc((0.0, 0.0, 3.0)).unwrap();
+    check(near(p.2, 0.0), "mvp near plane depth 0")?; n += 1;
+    let p = mvp.project_ndc((0.0, 0.0, -7.0)).unwrap();
+    check(near(p.2, 1.0), "mvp far plane depth 1")?; n += 1;
+    check(mvp.project_ndc((0.0, 0.0, 5.0)).is_none(), "mvp behind camera none")?; n += 1;
+    // Aspect widens x only: aspect 2 halves x_ndc.
+    let mvp2 = match cam.mvp(2.0, &Mat4::identity()) {
+        Ok(m) => m,
+        Err(e) => return Err(e),
+    };
+    let p = mvp2.project_ndc((1.0, 0.0, 0.0)).unwrap();
+    check(near(p.0, 0.125), "mvp aspect x")?; n += 1;
+    // Model translation applies before view/projection.
+    let moved = match cam.mvp(1.0, &Mat4::translation((1.0, 0.0, 0.0))) {
+        Ok(m) => m,
+        Err(e) => return Err(e),
+    };
+    let p = moved.project_ndc((0.0, 0.0, 0.0)).unwrap();
+    check(near(p.0, 0.25), "mvp model translation")?; n += 1;
+    // Ortho: half-height 2, view point (1,1,-near) -> (.5,-.5,0).
+    let ortho = ortho_vulkan(2.0, 1.0, 1.0, 11.0);
+    let p = ortho.project_ndc((1.0, 1.0, -1.0)).unwrap();
+    check(near(p.0, 0.5) && near(p.1, -0.5) && near(p.2, 0.0), "ortho ndc")?; n += 1;
+    let p = ortho.project_ndc((0.0, 0.0, -11.0)).unwrap();
+    check(near(p.2, 1.0), "ortho far depth 1")?; n += 1;
+    // Top-down look-at (view parallel to +Y up) uses fallback up,
+    // origin lands at view (0,0,-4), no NaN basis.
+    let top = look_at((0.0, 4.0, 0.0), (0.0, 0.0, 0.0), (0.0, 1.0, 0.0));
+    let v = top.transform((0.0, 0.0, 0.0));
+    check(near(v.0, 0.0) && near(v.1, 0.0) && near(v.2, -4.0), "look_at top-down")?; n += 1;
+    // Uniform block: 144 bytes, camera_pos at offset 128 = eye.
+    let uniform = match cam.uniform_bytes(1.0, &Mat4::identity()) {
+        Ok(b) => b,
+        Err(e) => return Err(e),
+    };
+    check(uniform.len() == MVP_UNIFORM_BYTES && MVP_UNIFORM_BYTES == 144, "uniform 144 bytes")?; n += 1;
+    check(
+        f32_at(&uniform, MVP_UNIFORM_CAMERA_POS_OFFSET) == 0.0
+            && f32_at(&uniform, MVP_UNIFORM_CAMERA_POS_OFFSET + 8) == 4.0
+            && f32_at(&uniform, MVP_UNIFORM_CAMERA_POS_OFFSET + 12) == 1.0,
+        "uniform camera_pos offset",
+    )?; n += 1;
+    // Descriptor/memory C layout pins (structs in geometry.rt).
+    check(std::mem::size_of::<MappedMemoryRange>() == 40, "MappedMemoryRange 40")?; n += 1;
+    check(std::mem::size_of::<DescriptorSetLayoutBinding>() == 24, "DescriptorSetLayoutBinding 24")?; n += 1;
+    check(std::mem::size_of::<DescriptorSetLayoutCreateInfo>() == 32, "DescriptorSetLayoutCreateInfo 32")?; n += 1;
+    check(std::mem::size_of::<DescriptorPoolSize>() == 8, "DescriptorPoolSize 8")?; n += 1;
+    check(std::mem::size_of::<DescriptorPoolCreateInfo>() == 40, "DescriptorPoolCreateInfo 40")?; n += 1;
+    check(std::mem::size_of::<DescriptorSetAllocateInfo>() == 40, "DescriptorSetAllocateInfo 40")?; n += 1;
+    check(std::mem::size_of::<DescriptorBufferInfo>() == 24, "DescriptorBufferInfo 24")?; n += 1;
+    check(std::mem::size_of::<WriteDescriptorSet>() == 64, "WriteDescriptorSet 64")?; n += 1;
+    check(VERTEX_STRIDE == 36 && VERTEX_COLOR_OFFSET == 24, "vertex layout stride/offsets")?; n += 1;
+    check(DEPTH_FORMAT == 126 && DEPTH_CLEAR == 1.0 && DEPTH_COMPARE_OP == 1, "depth spec D32/clear/LESS")?; n += 1;
+    check(UNIFORM_BINDING == 0 && UNIFORM_STAGE_FLAGS == VK_SHADER_STAGE_VERTEX, "uniform binding/stage")?; n += 1;
+    // Cube mesh: counts, validation, packing sizes, face tint.
+    let cube = cube_mesh([0.0, 0.0, 0.0], 0.5, [1.0, 0.0, 0.0]);
+    check(cube.vertices.len() == 24 && cube.indices.len() == 36, "cube 24v/36i")?; n += 1;
+    check(cube.validate().is_ok(), "cube validates")?; n += 1;
+    check(cube.vertex_bytes().len() == 864 && cube.index_bytes().len() == 144, "cube packed bytes")?; n += 1;
+    check(cube.vertices[0].normal == [0.0, 0.0, 1.0] && cube.vertices[0].color == [1.0, 0.0, 0.0], "cube +Z face tint")?; n += 1;
+    // Winding: every face triangle's geometric normal (cross of
+    // edges) agrees with the stored flat normal (CCW outward).
+    let mut winding_ok = true;
+    let mut t = 0;
+    while t < cube.indices.len() {
+        let a = cube.vertices[cube.indices[t] as usize];
+        let b = cube.vertices[cube.indices[t + 1] as usize];
+        let c = cube.vertices[cube.indices[t + 2] as usize];
+        let e1 = [b.position[0] - a.position[0], b.position[1] - a.position[1], b.position[2] - a.position[2]];
+        let e2 = [c.position[0] - a.position[0], c.position[1] - a.position[1], c.position[2] - a.position[2]];
+        let g = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        let d = g[0] * a.normal[0] + g[1] * a.normal[1] + g[2] * a.normal[2];
+        if !(d > 0.0) {
+            winding_ok = false;
+        }
+        t += 3;
+    }
+    check(winding_ok, "cube winding CCW outward")?; n += 1;
+    // Invalid meshes fail loudly.
+    let mut bad = cube_mesh([0.0, 0.0, 0.0], 0.5, [1.0, 0.0, 0.0]);
+    bad.indices[0] = 999;
+    check(bad.validate().is_err(), "mesh index OOB rejected")?; n += 1;
+    let mut bad = cube_mesh([0.0, 0.0, 0.0], 0.5, [1.0, 0.0, 0.0]);
+    bad.vertices[0].normal = [2.0, 0.0, 0.0];
+    check(bad.validate().is_err(), "mesh non-unit normal rejected")?; n += 1;
+    // Normal shading reference values.
+    let lit = shade_face([1.0, 0.5, 0.0], [0.5, 0.8, 0.6]);
+    check(near(lit[0] as f64, 1.0) || lit[0] > 0.99, "shade facing light full")?; n += 1;
+    let dark = shade_face([1.0, 0.5, 0.0], [-0.5, -0.8, -0.6]);
+    check(near(dark[0] as f64, 0.25) && near(dark[1] as f64, 0.125), "shade away ambient only")?; n += 1;
+    let front = shade_face([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    check(front[0] > 0.64 && front[0] < 0.67, "shade +Z factor")?; n += 1;
+    // Occlusion scene: ranges, projected overlap, depth order.
+    let scene = occlusion_scene();
+    check(scene.mesh.vertices.len() == 48 && scene.mesh.indices.len() == 72, "occlusion 48v/72i")?; n += 1;
+    check(scene.back.first_index == 0 && scene.front.first_index == 36, "occlusion draw ranges")?; n += 1;
+    check(scene.mesh.validate().is_ok(), "occlusion validates")?; n += 1;
+    let aspect = 854.0 / 480.0;
+    let smvp = match scene.camera.mvp(aspect, &Mat4::identity()) {
+        Ok(m) => m,
+        Err(e) => return Err(e),
+    };
+    let fc = smvp.project_ndc((-0.35, 0.0, 0.6)).unwrap();
+    let bc = smvp.project_ndc((0.45, 0.15, -0.9)).unwrap();
+    check(fc.0 > -0.20 && fc.0 < -0.08 && near(fc.1, 0.0), "front centre projected")?; n += 1;
+    check(bc.0 > 0.06 && bc.0 < 0.19 && bc.1 < 0.0, "back centre projected")?; n += 1;
+    check(fc.2 < bc.2, "front depth nearer than back")?; n += 1;
+    // Projected bboxes overlap on screen (so depth, not placement,
+    // decides the overlap pixels when the pipeline draws it).
+    let fb = projected_bbox(&smvp, &scene.mesh, 24, 48);
+    let bb = projected_bbox(&smvp, &scene.mesh, 0, 24);
+    check(
+        fb.0 < bb.2 && bb.0 < fb.2 && fb.1 < bb.3 && bb.1 < fb.3,
+        "occlusion bboxes overlap",
+    )?; n += 1;
+    // Subject bbox area is a sane fraction of the screen (the
+    // pipeline readback criterion is non-clear ratio in .03-.60;
+    // bbox area overestimates, so pin the looser bound here).
+    let area = (fb.2 - fb.0) * (fb.3 - fb.1) + (bb.2 - bb.0) * (bb.3 - bb.1);
+    check(area / 4.0 > 0.03 && area / 4.0 < 0.60, "occlusion subject area sane")?; n += 1;
+    // Scene integration (line2): shader modules structurally
+    // valid, id bounds pinned, normalised light constants baked
+    // (geometry LIGHT_DIR (0.5,0.8,0.6)/sqrt(1.25) bit patterns).
+    check(validate_spirv(SCENE_VERTEX_SPIRV, "scene vertex").is_ok(), "scene vertex spirv valid")?; n += 1;
+    check(validate_spirv(SCENE_FRAGMENT_SPIRV, "scene fragment").is_ok(), "scene fragment spirv valid")?; n += 1;
+    check(SCENE_VERTEX_SPIRV[3] == 45 && SCENE_FRAGMENT_SPIRV[3] == 15, "scene spirv id bounds")?; n += 1;
+    let mut light_bits = 0;
+    let mut wi = 0;
+    while wi < SCENE_VERTEX_SPIRV.len() {
+        let w = SCENE_VERTEX_SPIRV[wi];
+        if w == 0x3ee4_f92e || w == 0x3f37_2dbf || w == 0x3f09_624f {
+            light_bits += 1;
+        }
+        wi += 1;
+    }
+    check(light_bits == 3, "scene shader normalised light constants")?; n += 1;
+    check(std::mem::size_of::<VertexInputBindingDescription>() == 12, "VertexInputBindingDescription 12")?; n += 1;
+    check(std::mem::size_of::<VertexInputAttributeDescription>() == 16, "VertexInputAttributeDescription 16")?; n += 1;
+    check(CULL_MODE_BACK == 2 && VK_FRONT_FACE_COUNTER_CLOCKWISE == 0, "cull back + counter-clockwise front")?; n += 1;
+    // Expected shaded +Z colours: red front, green back.
+    let fe = front_expected();
+    let be = back_expected();
+    check(fe[0] > 150 && fe[1] < 40 && fe[2] < 40, "front expected red")?; n += 1;
+    check(be[1] > 130 && be[0] < 40 && be[2] < 60, "back expected green")?; n += 1;
+    // Sample projection lands inside the 854x480 frame, front
+    // left of back (scene layout), front nearer in depth.
+    let fp = sample_pixel(&smvp, FRONT_SAMPLE, 854, 480).unwrap();
+    let bp = sample_pixel(&smvp, BACK_SAMPLE, 854, 480).unwrap();
+    check(fp.0 < bp.0 && fp.0 > 200 && bp.0 < 700, "scene sample pixels ordered")?; n += 1;
+    // Synthetic frame: clear fill + expected-colour blocks
+    // around both samples must verify; all-clear must not.
+    let clear_px = [
+        clear_byte(CLEAR_RGBA[0]),
+        clear_byte(CLEAR_RGBA[1]),
+        clear_byte(CLEAR_RGBA[2]),
+        255u8,
+    ];
+    let mut synth: Vec<u8> = Vec::new();
+    let mut pi = 0usize;
+    while pi < 854 * 480 {
+        synth.extend_from_slice(&clear_px);
+        pi += 1;
+    }
+    check(verify_scene_pixels(&synth, 854, 480, &scene).is_err(), "all-clear scene rejected")?; n += 1;
+    let blocks = [(fp, fe), (bp, be)];
+    let mut bi = 0;
+    while bi < 2 {
+        let (centre, rgb) = blocks[bi];
+        let mut dy = 0u32;
+        while dy < 160 {
+            let mut dx = 0u32;
+            while dx < 160 {
+                let x = centre.0 - 80 + dx;
+                let y = centre.1 - 80 + dy;
+                let idx = ((y * 854 + x) * 4) as usize;
+                synth[idx] = rgb[0];
+                synth[idx + 1] = rgb[1];
+                synth[idx + 2] = rgb[2];
+                synth[idx + 3] = 255;
+                dx += 1;
+            }
+            dy += 1;
+        }
+        bi += 1;
+    }
+    let synth_stats = match verify_scene_pixels(&synth, 854, 480, &scene) {
+        Ok(s) => s,
+        Err(e) => return Err(e),
+    };
+    check(synth_stats.subject == 2 * 160 * 160, "synthetic scene subject count")?; n += 1;
+    check(synth_stats.front_rgb == fe && synth_stats.back_rgb == be, "synthetic scene samples")?; n += 1;
+    // Negative probe: front sample painted back colour (depth
+    // failure shape) must be rejected.
+    let fidx = ((fp.1 * 854 + fp.0) * 4) as usize;
+    synth[fidx] = be[0];
+    synth[fidx + 1] = be[1];
+    synth[fidx + 2] = be[2];
+    check(verify_scene_pixels(&synth, 854, 480, &scene).is_err(), "occlusion-swapped scene rejected")?; n += 1;
+    // Offset-face shade pins (+X tint .8, +Y tint .9).
+    let ox = offset_x_expected();
+    let oy = offset_y_expected();
+    check(ox[0] > 110 && ox[0] < 130 && oy[0] > 170 && oy[0] < 190, "offset face expected shades")?; n += 1;
+    // Fog hybrid reserve registration: march bindings 0/1/2
+    // (uniform/depth/shadow), depth sampled + read-only layout.
+    check(
+        FOG_MARCH_UNIFORM_BINDING == 0
+            && FOG_MARCH_DEPTH_BINDING == 1
+            && FOG_MARCH_SHADOW_BINDING == 2,
+        "fog march bindings registered",
+    )?; n += 1;
+    check(IMAGE_USAGE_SAMPLED == 0x4 && LAYOUT_DEPTH_READ_ONLY == 4, "depth sampled/read-only reserve")?; n += 1;
+    // Scene-package consumption (line5): strict gate + GLB +
+    // camera/material/light/environment lowering + probes.
+    n += crate::fog_local_selftest::run_all()?;
+    n += crate::scene_selftest::run_all()?;
+    n += crate::scene_inflate::selftest()?;
+    n += crate::scene_image::selftest()?;
+    n += crate::fog_package::selftest()?;
+    // HDR present chain (line2): sRGB/ACES/exposure-once
+    // CPU mirror + composite-present SPIR-V pin.
+    n += crate::hdr_present::selftest()?;
+    // Reflection-segment fog GPU landing: contract/pack/
+    // analytic/CPU mirror/probe verify/SPIR-V pin.
+    n += crate::fog_reflection_selftest::run_all()?;
+    // Bilateral upsample + TAA composite (line2): IGN/golden,
+    // CPU-mirror leak/RMSE gates, SPIR-V pin.
+    n += crate::fog_upsample_selftest::run_all()?;
+    // Half-res SSAO (line8): kernel/IGN/uniform pins,
+    // CPU-mirror dip/identity gates, SPIR-V pin.
+    n += crate::ssao_selftest::run_all()?;
+    // Per-light shadow atlas in the main march (line1):
+    // spiral/projection/slot-clamp/visibility CPU mirror.
+    n += crate::fog_shadow::run_selftest()?;
+    // Fast SSR GPU pass (line3): march contract/analytic
+    // hit/thickness reject/mirror gates/SPIR-V pin.
+    n += crate::ssr_selftest::run_all()?;
+    // Planar reflection floor (line3): reflection
+    // geometry/Fresnel/mask/composite mirror gates.
+    n += crate::planar_floor_selftest::run_all()?;
+    n += crate::planar_main_selftest::run_all()?;
+    // March->bilateral+TAA true chain (line1): alpha
+    // schedule, painted chain verify, history negatives.
+    n += crate::fog_chain_selftest::run_all()?;
+    // Package shadow plan + multi-light producer probes.
+    n += crate::fog_package_shadow::selftest()?;
+    n += crate::fog_shadow_producer::multi::run_selftest()?;
+    // Package bilateral upsample + TAA (line6): alpha
+    // schedule, jittered uniform pins, painted verify
+    // with stuck/ignored-history negatives.
+    n += crate::fog_package_upsample::selftest()?;
+    // Surface shadow term (line1): uniform layout +
+    // PCF visibility mirror (patch/occluded/disabled).
+    n += crate::package_surface_shadow::selftest()?;
+    // Global env IBL (line3): studio env/irradiance/
+    // Fresnel/metalness/box-projection CPU mirror pins.
+    n += crate::env_ibl::selftest()?;
+    // True envAtlas sampling (line3): RGBP decode, atlas
+    // rect/level selection, ambient rect, box projection,
+    // useSkybox/skyboxIntensity gates.
+    n += crate::env_atlas::selftest()?;
+    // SPIR-V consumption gate (line2): hand registry
+    // strict plans + mutation battery, pure.
+    n += crate::spirv_consume_selftest::run_all()?;
+    // Emitter modules through the gate (line2):
+    // hb_pc_spirv proof modules strict-planned, byte
+    // round-trip, cross-validator agreement, word-diff
+    // registration vs hand modules, lowering blocked.
+    n += crate::spirv_emitter_gate_selftest::run_all()?;
+    // Assembled lit through lowering + gate (line2):
+    // per-variant census pins, blocked stages named.
+    n += crate::spirv_lit_gate_selftest::run_all()?;
+    // Lit program link (line1): pair shapes pinned,
+    // explicit-binding/varying negatives loud, pure.
+    n += crate::spirv_lit_link_selftest::run_all()?;
+    Ok(n)
+}

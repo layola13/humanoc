@@ -1,0 +1,632 @@
+// hb_pc_render_exec::scene — the pure face of the
+// PlayCanvas render-execution frame (line R1,
+// 2027-01-01): a real scene (floor + two cubes + sphere,
+// indexed geometry, per-draw model matrices and material
+// colours) organised by hb_pc_renderer's own
+// LayerComposition -> render actions -> ForwardRenderer
+// frame plan, sorted by the layer's opaque sort mode,
+// then handed to device.rt, which executes the forward
+// pass through hb_gpu's Vulkan face with the lowered
+// standard-frontend lit program. Nothing here touches a
+// device; every organisation decision is the copied
+// PlayCanvas semantics in hb_pc_renderer, not a local
+// re-derivation. bob traced remains the sole acceptance
+// truth; this frame enters no preview, gallery,
+// similarity ledger, or verify (docs/PC_RENDER_EXEC.md).
+
+use hb_pc_renderer::exec_math::{
+    mat_identity, mat_mul, mat_perspective, mat_transform_point_w, mat_view,
+    v_cross, v_norm, v_sub, Mat4,
+};
+use hb_pc_renderer::frame::{
+    build_frame_plan, camera_default_layers, CameraFrame, FramePlanInput,
+    PassKind, RenderAction, LAYERID_SKYBOX, LAYERID_UI, LAYERID_WORLD,
+};
+use hb_pc_renderer::layer::{
+    build_render_actions, default_layer, sort_items, CompAction, CompCamera,
+    Composition, LayerDef, SortItem,
+};
+use hb_pc_spirv::glsl_lower::UniformMemberLayout;
+use hb_pc_spirv::{Base, GlslType};
+
+use crate::image_out::{png_bytes, verify_pixels};
+use crate::uniform::pack_uniform_block;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Vertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct Mesh {
+    pub name: &'static str,
+    pub vertices: Vec<Vertex>,
+    pub indices: Vec<u32>,
+}
+
+/// One mesh instance the forward pass draws. `model` is
+/// the PlayCanvas matrix_model value (column-major);
+/// `diffuse` is the StandardMaterial diffuse tint the
+/// standard frontend reads as material_diffuse.
+#[derive(Drop, Clone, Debug)]
+pub struct DrawItem {
+    pub name: &'static str,
+    pub mesh: usize,
+    pub layer_id: i64,
+    pub transparent: bool,
+    pub center: (f64, f64, f64),
+    pub model: Mat4,
+    pub diffuse: [f32; 3],
+    pub material_key: i64,
+    pub mesh_id: i64,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct ScenePlan {
+    pub width: u32,
+    pub height: u32,
+    /// Composition render actions, in composition order.
+    pub actions: Vec<CompAction>,
+    /// ForwardRenderer planned passes as "kind:status".
+    pub passes: Vec<String>,
+    pub forward_steps: usize,
+    pub warnings: Vec<String>,
+    /// Draws in executed order (layer order, then the
+    /// layer opaque sort mode inside the sublayer).
+    pub draws: Vec<DrawItem>,
+    pub meshes: Vec<Mesh>,
+    pub clear_rgba: [f32; 4],
+    pub camera_pos: (f64, f64, f64),
+    pub view: Mat4,
+    pub view_inverse: Mat4,
+    /// Vulkan clip-space projection (Y flip + depth
+    /// remap applied to the PlayCanvas GL projection;
+    /// see vulkan_clip_correction).
+    pub projection: Mat4,
+    pub view_projection: Mat4,
+    /// Direction the directional light travels.
+    pub light_direction: [f32; 3],
+    pub light_color: [f32; 3],
+    pub ambient: [f32; 3],
+}
+
+fn pc_err<T>(r: Result<T, hb_pc_renderer::PcError>) -> Result<T, String> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(e) => Err(e.message),
+    }
+}
+
+fn translation(x: f64, y: f64, z: f64) -> Mat4 {
+    let mut m = mat_identity();
+    m[12] = x;
+    m[13] = y;
+    m[14] = z;
+    m
+}
+
+fn scale(x: f64, y: f64, z: f64) -> Mat4 {
+    let mut m = mat_identity();
+    m[0] = x;
+    m[5] = y;
+    m[10] = z;
+    m
+}
+
+fn rot_y(deg: f64) -> Mat4 {
+    let a = deg * 0.017453292519943295;
+    let (s, c) = (a.sin(), a.cos());
+    let mut m = mat_identity();
+    m[0] = c;
+    m[2] = -s;
+    m[8] = s;
+    m[10] = c;
+    m
+}
+
+fn model_at(
+    center: (f64, f64, f64),
+    rot_y_deg: f64,
+    s: (f64, f64, f64),
+) -> Mat4 {
+    mat_mul(
+        &translation(center.0, center.1, center.2),
+        &mat_mul(&rot_y(rot_y_deg), &scale(s.0, s.1, s.2)),
+    )
+}
+
+/// Vulkan clip correction over the PlayCanvas (GL)
+/// projection: NDC y flips, NDC z remaps [-1,1] to
+/// [0,1]. This is the same correction every Vulkan
+/// backend applies to a GL projection (PlayCanvas's own
+/// WebGPU device carries projectionFlipY for its half);
+/// stated here, never hidden inside the camera values.
+fn vulkan_clip_correction(gl: &Mat4) -> Mat4 {
+    let mut m = *gl;
+    let mut col = 0usize;
+    while col < 4 {
+        m[col * 4 + 1] = -gl[col * 4 + 1];
+        m[col * 4 + 2] = 0.5 * gl[col * 4 + 2] + 0.5 * gl[col * 4 + 3];
+        col += 1;
+    }
+    m
+}
+
+fn cube_mesh() -> Mesh {
+    // 24 vertices, outward normals, CCW outside (GL
+    // winding; culling stays off in the pipeline, depth
+    // decides occlusion).
+    let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
+        // +Z
+        ([0.0, 0.0, 1.0], [[-0.5, -0.5, 0.5], [0.5, -0.5, 0.5], [0.5, 0.5, 0.5], [-0.5, 0.5, 0.5]]),
+        // -Z
+        ([0.0, 0.0, -1.0], [[0.5, -0.5, -0.5], [-0.5, -0.5, -0.5], [-0.5, 0.5, -0.5], [0.5, 0.5, -0.5]]),
+        // +X
+        ([1.0, 0.0, 0.0], [[0.5, -0.5, 0.5], [0.5, -0.5, -0.5], [0.5, 0.5, -0.5], [0.5, 0.5, 0.5]]),
+        // -X
+        ([-1.0, 0.0, 0.0], [[-0.5, -0.5, -0.5], [-0.5, -0.5, 0.5], [-0.5, 0.5, 0.5], [-0.5, 0.5, -0.5]]),
+        // +Y
+        ([0.0, 1.0, 0.0], [[-0.5, 0.5, 0.5], [0.5, 0.5, 0.5], [0.5, 0.5, -0.5], [-0.5, 0.5, -0.5]]),
+        // -Y
+        ([0.0, -1.0, 0.0], [[-0.5, -0.5, -0.5], [0.5, -0.5, -0.5], [0.5, -0.5, 0.5], [-0.5, -0.5, 0.5]]),
+    ];
+    let uvs: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    let mut vertices: Vec<Vertex> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    let mut f = 0usize;
+    while f < 6 {
+        let base = vertices.len() as u32;
+        let mut v = 0usize;
+        while v < 4 {
+            vertices.push(Vertex {
+                position: faces[f].1[v],
+                normal: faces[f].0,
+                uv: uvs[v],
+            });
+            v += 1;
+        }
+        indices.push(base);
+        indices.push(base + 1);
+        indices.push(base + 2);
+        indices.push(base);
+        indices.push(base + 2);
+        indices.push(base + 3);
+        f += 1;
+    }
+    Mesh { name: "cube", vertices, indices }
+}
+
+fn floor_mesh() -> Mesh {
+    // Unit XZ plane, normal +Y, scaled by the model.
+    let corners: [[f32; 3]; 4] = [
+        [-0.5, 0.0, 0.5],
+        [0.5, 0.0, 0.5],
+        [0.5, 0.0, -0.5],
+        [-0.5, 0.0, -0.5],
+    ];
+    let uvs: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    let mut vertices: Vec<Vertex> = Vec::new();
+    let mut v = 0usize;
+    while v < 4 {
+        vertices.push(Vertex {
+            position: corners[v],
+            normal: [0.0, 1.0, 0.0],
+            uv: uvs[v],
+        });
+        v += 1;
+    }
+    Mesh {
+        name: "floor",
+        vertices,
+        indices: vec![0, 1, 2, 0, 2, 3],
+    }
+}
+
+fn sphere_mesh() -> Mesh {
+    // UV sphere radius 0.5, 24x16 segments; normals are
+    // the normalised positions, so the lit program's
+    // per-pixel normal really varies across the surface.
+    let lon = 24usize;
+    let lat = 16usize;
+    let mut vertices: Vec<Vertex> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    let mut j = 0usize;
+    while j <= lat {
+        let phi = (j as f64) / (lat as f64) * 3.141592653589793;
+        let (sp, cp) = (phi.sin(), phi.cos());
+        let mut i = 0usize;
+        while i <= lon {
+            let theta = (i as f64) / (lon as f64) * 6.283185307179586;
+            let n = [
+                (sp * theta.cos()) as f32,
+                cp as f32,
+                (sp * theta.sin()) as f32,
+            ];
+            vertices.push(Vertex {
+                position: [n[0] * 0.5, n[1] * 0.5, n[2] * 0.5],
+                normal: n,
+                uv: [
+                    (i as f32) / (lon as f32),
+                    1.0 - (j as f32) / (lat as f32),
+                ],
+            });
+            i += 1;
+        }
+        j += 1;
+    }
+    let row = (lon + 1) as u32;
+    let mut j = 0usize;
+    while j < lat {
+        let mut i = 0usize;
+        while i < lon {
+            let a = (j as u32) * row + (i as u32);
+            let b = a + 1;
+            let c = a + row;
+            let d = c + 1;
+            indices.push(a);
+            indices.push(c);
+            indices.push(b);
+            indices.push(b);
+            indices.push(c);
+            indices.push(d);
+            i += 1;
+        }
+        j += 1;
+    }
+    Mesh { name: "sphere", vertices, indices }
+}
+
+/// Build the scene and run it through the copied
+/// organisation: composition -> render actions ->
+/// ForwardRenderer frame plan -> per-sublayer sort.
+/// The executed draw list is exactly the opaque WORLD
+/// sublayer's items in sorted order; transparent and
+/// skybox sublayers carry no items in this scene and
+/// are reported as empty actions, never faked.
+pub fn build_scene(width: u32, height: u32) -> Result<ScenePlan, String> {
+    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        return Err(format!(
+            "pc-render-exec size {}x{} out of bounds (1..=8192)",
+            width, height
+        ));
+    }
+    let meshes = vec![floor_mesh(), cube_mesh(), sphere_mesh()];
+    // Scene items (ids are the sort identity).
+    let mut items: Vec<DrawItem> = Vec::new();
+    items.push(DrawItem {
+        name: "floor",
+        mesh: 0,
+        layer_id: LAYERID_WORLD,
+        transparent: false,
+        center: (0.0, -1.0, 0.0),
+        model: model_at((0.0, -1.0, 0.0), 0.0, (14.0, 1.0, 14.0)),
+        diffuse: [0.32, 0.42, 0.34],
+        material_key: 10,
+        mesh_id: 1,
+    });
+    items.push(DrawItem {
+        name: "cube_red",
+        mesh: 1,
+        layer_id: LAYERID_WORLD,
+        transparent: false,
+        center: (-1.15, -0.05, -0.4),
+        model: model_at((-1.15, -0.05, -0.4), 28.0, (1.9, 1.9, 1.9)),
+        diffuse: [0.78, 0.24, 0.18],
+        material_key: 30,
+        mesh_id: 2,
+    });
+    items.push(DrawItem {
+        name: "cube_blue",
+        mesh: 1,
+        layer_id: LAYERID_WORLD,
+        transparent: false,
+        center: (0.55, -0.45, 0.9),
+        model: model_at((0.55, -0.45, 0.9), -22.0, (1.1, 1.1, 1.1)),
+        diffuse: [0.16, 0.34, 0.82],
+        material_key: 20,
+        mesh_id: 2,
+    });
+    items.push(DrawItem {
+        name: "sphere_orange",
+        mesh: 2,
+        layer_id: LAYERID_WORLD,
+        transparent: false,
+        center: (1.85, -0.25, -1.15),
+        model: model_at((1.85, -0.25, -1.15), 0.0, (1.5, 1.5, 1.5)),
+        diffuse: [0.9, 0.52, 0.14],
+        material_key: 40,
+        mesh_id: 3,
+    });
+
+    // Camera (PlayCanvas y-up, looks down -Z locally).
+    let camera_pos = (4.4, 3.1, 6.8);
+    let target = (0.1, -0.25, -0.2);
+    let forward = pc_err(v_norm("camera forward", v_sub(target, camera_pos)))?;
+    let right = pc_err(v_norm(
+        "camera right",
+        v_cross(forward, (0.0, 1.0, 0.0)),
+    ))?;
+    let up = v_cross(right, forward);
+    let view = mat_view(right, up, forward, camera_pos);
+    let mut view_inverse = mat_identity();
+    view_inverse[0] = right.0;
+    view_inverse[1] = right.1;
+    view_inverse[2] = right.2;
+    view_inverse[4] = up.0;
+    view_inverse[5] = up.1;
+    view_inverse[6] = up.2;
+    view_inverse[8] = -forward.0;
+    view_inverse[9] = -forward.1;
+    view_inverse[10] = -forward.2;
+    view_inverse[12] = camera_pos.0;
+    view_inverse[13] = camera_pos.1;
+    view_inverse[14] = camera_pos.2;
+    let aspect = (width as f64) / (height as f64);
+    let gl_projection = pc_err(mat_perspective(
+        45.0,
+        aspect,
+        0.1,
+        100.0,
+        false,
+        (0.0, 0.0),
+    ))?;
+    let projection = vulkan_clip_correction(&gl_projection);
+    let view_projection = mat_mul(&projection, &view);
+
+    // Layer composition: WORLD then SKYBOX, both parts
+    // each (upstream default composition order for the
+    // layers this scene uses); camera renders the
+    // upstream default layer set.
+    let layers: Vec<LayerDef> = vec![
+        default_layer(LAYERID_WORLD),
+        default_layer(LAYERID_SKYBOX),
+    ];
+    let mut comp = Composition::new();
+    pc_err(comp.push(LAYERID_WORLD))?;
+    pc_err(comp.push(LAYERID_SKYBOX))?;
+    let cameras = vec![CompCamera {
+        id: 1,
+        priority: 0.0,
+        layers: camera_default_layers(),
+        clear_color_buffer: true,
+        clear_depth_buffer: true,
+        clear_stencil_buffer: true,
+        render_target: -1,
+        post_effects_enabled: false,
+        disable_post_effects_layer: LAYERID_UI,
+        frame_passes: 0,
+        rect: (0.0, 0.0, 1.0, 1.0),
+        scissor_rect: (0.0, 0.0, 1.0, 1.0),
+    }];
+    let actions = pc_err(build_render_actions(&layers, &comp, &cameras))?;
+
+    // ForwardRenderer frame plan over the same actions.
+    let mut frame_actions: Vec<RenderAction> = Vec::new();
+    let mut ai = 0usize;
+    while ai < actions.len() {
+        let a = actions[ai];
+        let mut ra = RenderAction::new(
+            "main_cam",
+            a.layer_id,
+            a.transparent,
+            if a.render_target < 0 { "backbuffer" } else { "target" },
+        );
+        ra.trigger_postprocess = a.trigger_postprocess;
+        ra.first_camera_use = a.first_camera_use;
+        ra.last_camera_use = a.last_camera_use;
+        ra.use_camera_passes = a.use_camera_passes;
+        frame_actions.push(ra);
+        ai += 1;
+    }
+    let plan = pc_err(build_frame_plan(&FramePlanInput {
+        clustered: false,
+        shadows_enabled: false,
+        cookies_enabled: false,
+        cameras: vec![CameraFrame::new("main_cam")],
+        actions: frame_actions,
+    }))?;
+    let mut passes: Vec<String> = Vec::new();
+    let mut forward_steps = 0usize;
+    let mut pi = 0usize;
+    while pi < plan.passes.len() {
+        let p = &plan.passes[pi];
+        passes.push(format!("{}:{}", p.kind.name(), p.status.name()));
+        if p.kind == PassKind::Forward {
+            forward_steps = p.step_count;
+        }
+        pi += 1;
+    }
+    if forward_steps == 0 {
+        return Err(String::from(
+            "pc-render-exec: frame plan has no forward pass",
+        ));
+    }
+
+    // Executed draws: walk actions in order; inside the
+    // opaque WORLD sublayer, sort by the layer's opaque
+    // sort mode (MATERIALMESH upstream default).
+    let world = layers[0];
+    let mut draws: Vec<DrawItem> = Vec::new();
+    let mut ai = 0usize;
+    while ai < actions.len() {
+        let a = actions[ai];
+        if a.layer_id == LAYERID_WORLD && !a.transparent {
+            let mut sort: Vec<SortItem> = Vec::new();
+            let mut ii = 0usize;
+            while ii < items.len() {
+                sort.push(SortItem {
+                    id: ii as i64,
+                    draw_order: ii as i64,
+                    draw_bucket: 127,
+                    center: items[ii].center,
+                    material_key: items[ii].material_key,
+                    mesh_id: items[ii].mesh_id,
+                });
+                ii += 1;
+            }
+            let order = pc_err(sort_items(
+                world.opaque_sort_mode,
+                &sort,
+                camera_pos,
+                forward,
+            ))?;
+            let mut oi = 0usize;
+            while oi < order.len() {
+                draws.push(items[order[oi] as usize].clone());
+                oi += 1;
+            }
+        }
+        ai += 1;
+    }
+    if draws.len() != items.len() {
+        return Err(format!(
+            "pc-render-exec: {} of {} items reached the draw list",
+            draws.len(),
+            items.len()
+        ));
+    }
+
+    let light = pc_err(v_norm("light direction", (-0.45, -0.85, -0.35)))?;
+    Ok(ScenePlan {
+        width,
+        height,
+        actions,
+        passes,
+        forward_steps,
+        warnings: plan.warnings,
+        draws,
+        meshes,
+        // Scene camera clear colour (a scene value, not
+        // the upstream 0.75-grey default).
+        clear_rgba: [0.10, 0.14, 0.20, 1.0],
+        camera_pos,
+        view,
+        view_inverse,
+        projection,
+        view_projection,
+        light_direction: [light.0 as f32, light.1 as f32, light.2 as f32],
+        light_color: [1.25, 1.12, 0.95],
+        ambient: [0.20, 0.22, 0.27],
+    })
+}
+
+
+/// Pure self-checks + negative probes (no device).
+pub fn selftest() -> Result<usize, String> {
+    let mut n = 0usize;
+    let scene = build_scene(854, 480)?;
+    // Composition: WORLD opaque/transparent, SKYBOX
+    // opaque/transparent; clears only on first action.
+    if scene.actions.len() != 4
+        || scene.actions[0].layer_id != LAYERID_WORLD
+        || scene.actions[0].transparent
+        || !scene.actions[1].transparent
+        || scene.actions[2].layer_id != LAYERID_SKYBOX
+        || !scene.actions[0].clear_color
+        || scene.actions[1].clear_color
+        || !scene.actions[0].first_camera_use
+        || !scene.actions[3].last_camera_use
+    {
+        return Err(String::from("selftest: render actions wrong"));
+    }
+    n += 1;
+    // ForwardRenderer plan: one forward pass, 4 steps.
+    if scene.passes.len() != 1
+        || scene.passes[0] != "forward:bob-backed"
+        || scene.forward_steps != 4
+        || !scene.warnings.is_empty()
+    {
+        return Err(format!(
+            "selftest: frame plan wrong {:?} steps {}",
+            scene.passes, scene.forward_steps
+        ));
+    }
+    n += 1;
+    // MATERIALMESH sort: material key desc
+    // (sphere 40, red 30, blue 20, floor 10).
+    let names: Vec<&str> = scene
+        .draws
+        .iter()
+        .map(|d| d.name)
+        .collect::<Vec<&str>>();
+    if names != vec!["sphere_orange", "cube_red", "cube_blue", "floor"] {
+        return Err(format!("selftest: draw order wrong {:?}", names));
+    }
+    n += 1;
+    // Geometry counts: floor 4/6, cube 24/36, sphere
+    // 25*17 verts, 24*16*6 indices.
+    if scene.meshes[0].vertices.len() != 4
+        || scene.meshes[1].vertices.len() != 24
+        || scene.meshes[1].indices.len() != 36
+        || scene.meshes[2].vertices.len() != 425
+        || scene.meshes[2].indices.len() != 2304
+    {
+        return Err(String::from("selftest: geometry counts wrong"));
+    }
+    n += 1;
+    // Camera projection: scene centre projects inside
+    // the Vulkan NDC box; a point behind the camera
+    // does not.
+    let centre = pc_err(mat_transform_point_w(
+        &scene.view_projection,
+        (0.0, 0.0, 0.0),
+    ))?;
+    if centre.0.abs() > 1.0 || centre.1.abs() > 1.0
+        || centre.2 < 0.0 || centre.2 > 1.0
+    {
+        return Err(format!(
+            "selftest: centre NDC {:?} outside Vulkan box",
+            centre
+        ));
+    }
+    n += 1;
+    // Negative probes: bad size, unknown uniform member,
+    // flat readback, all-clear readback.
+    if build_scene(0, 480).is_ok() || build_scene(854, 99999).is_ok() {
+        return Err(String::from("selftest: bad size accepted"));
+    }
+    n += 1;
+    let bogus = vec![UniformMemberLayout {
+        name: String::from("material_bogus"),
+        ty: GlslType::scalar(Base::Float),
+        offset: 0,
+        size: 4,
+        array_stride: 0,
+        matrix_stride: 0,
+        row_major: false,
+    }];
+    if pack_uniform_block(&scene, &scene.draws[0], "bogus", 16, &bogus[..])
+        .is_ok()
+    {
+        return Err(String::from(
+            "selftest: unknown uniform member zero-fed",
+        ));
+    }
+    n += 1;
+    let total = 854usize * 480usize;
+    let mut flat: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < total {
+        flat.extend_from_slice(&[26, 36, 51, 255]);
+        i += 1;
+    }
+    if verify_pixels(&scene, &flat[..]).is_ok() {
+        return Err(String::from("selftest: all-clear frame accepted"));
+    }
+    n += 1;
+    // PNG signature + IHDR dimensions round-trip.
+    let png = png_bytes(&scene, &flat[..]);
+    if png.len() < 33
+        || png[0] != 137
+        || png[1] != 80
+        || png[16] != 0
+        || png[18] != 3
+        || png[19] != 86
+    {
+        return Err(String::from("selftest: png header wrong"));
+    }
+    n += 1;
+    Ok(n)
+}

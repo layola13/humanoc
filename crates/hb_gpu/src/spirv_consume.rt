@@ -1,0 +1,818 @@
+// hb_gpu::spirv_consume — SPIR-V word-stream consumption
+// face (line2, 2026-12-31): the strict gate every module
+// must pass before vkCreateShaderModule, whether it is a
+// hand-assembled module already in this crate or a future
+// emitter's output (hb_pc_spirv, line1) feeding PlayCanvas
+// chunks into hb_gpu. shader::validate_spirv stays the
+// light structural walk the frame paths already call;
+// this module is the deepening: header fields, version
+// policy, id bound, truncation, unknown/unsupported
+// opcode, section order, entry-point shape, duplicate
+// result ids, and a creation plan (stage flag, code size,
+// entry name/id) the pipeline layer can consume without
+// re-parsing words. Nothing here compiles GLSL/WGSL and
+// nothing falls back: a rejected module is a loud Err
+// naming the word offset, never a substituted shader.
+// The driver remains the type validator at
+// vkCreateShaderModule (spirv_module_frame.rt creates the
+// minimal pair for real; no ICD is BLOCKED exit 3 there,
+// never a bob fallback). bob traced remains the sole
+// acceptance truth; GPU/fast frames enter no preview,
+// gallery, similarity ledger, or verify.
+//
+// Version policy, stated once: the word stream may be
+// SPIR-V 1.0..=1.6 structurally (plan records the exact
+// version), but this crate brings up a Vulkan 1.0
+// instance (probe.rt / fog_device.rt apiVersion pin), so
+// require_create_version admits only 1.0 for actual
+// vkCreateShaderModule today. A 1.3 emitter module plans
+// fine and is then refused loudly at the create gate
+// until the instance pin moves — registered residual,
+// not silent acceptance. Generator word is recorded,
+// never trusted: hand modules carry 0, an emitter may
+// carry its tool id, neither changes validation.
+//
+// Opcode policy: the known set is the SPIR-V core opcode
+// space through OpDecorateId (332) minus the spec gaps.
+// Extension opcodes above that (e.g. OpTerminate-
+// Invocation 4416) are loud "unknown/unsupported" until
+// a line registers them with their operand shape; they
+// are never skipped or approximated. Single entry point
+// per module is likewise the consumer contract (one
+// pipeline stage per VkShaderModule here); a second
+// OpEntryPoint is refused, not ignored.
+
+use crate::fog_local_spirv::{
+    FOG_LOCAL_FRAGMENT_SPIRV, FOG_LOCAL_VERTEX_SPIRV,
+};
+use crate::fog_reflection_spirv::FOG_REFLECTION_FRAGMENT_SPIRV;
+use crate::fog_shadow_producer::SHADOW_DEPTH_FRAGMENT_SPIRV;
+use crate::fog_shadow_producer::multi::SHADOW_PUSH_VERTEX_SPIRV;
+use crate::fog_spirv::{
+    FOG_COMPOSITE_FRAGMENT_SPIRV, FOG_DEPTH_FRAGMENT_SPIRV,
+    FOG_DEPTH_VERTEX_SPIRV, FOG_FRAGMENT_SPIRV, FOG_VERTEX_SPIRV,
+};
+use crate::fog_upsample_spirv::FOG_UPSAMPLE_FRAGMENT_SPIRV;
+use crate::hdr_present::HDR_COMPOSITE_FRAGMENT_SPIRV;
+use crate::package_fog_shader::PACKAGE_FOG_FRAGMENT_SPIRV;
+use crate::package_shader::{
+    PACKAGE_FRAGMENT_SPIRV, PACKAGE_VERTEX_SPIRV,
+};
+use crate::planar_floor_spirv::PLANAR_FRAGMENT_SPIRV;
+use crate::planar_reflection_spirv::REFL_FRAGMENT_SPIRV;
+use crate::scene_shader::{
+    SCENE_FRAGMENT_SPIRV, SCENE_VERTEX_SPIRV,
+};
+use crate::shader::{
+    FRAGMENT_SPIRV, SPIRV_MAGIC, VERTEX_SPIRV,
+};
+use crate::ssao_spirv::SSAO_FRAGMENT_SPIRV;
+use crate::ssr_spirv::SSR_FRAGMENT_SPIRV;
+
+/// Byte-swapped magic: a big-endian word stream read as
+/// little-endian. Named separately so the error can say
+/// "byte-swapped" instead of a bare bad-magic hex dump.
+pub const SPIRV_MAGIC_SWAPPED: u32 = 0x0302_2307;
+/// SPIR-V id bound ceiling (ids are < 0x400000).
+pub const SPIRV_BOUND_MAX: u32 = 0x0040_0000;
+/// Highest SPIR-V minor version this consumer plans.
+pub const SPIRV_MINOR_MAX: u32 = 6;
+
+pub const MODEL_VERTEX: u32 = 0;
+pub const MODEL_TESS_CONTROL: u32 = 1;
+pub const MODEL_TESS_EVAL: u32 = 2;
+pub const MODEL_GEOMETRY: u32 = 3;
+pub const MODEL_FRAGMENT: u32 = 4;
+pub const MODEL_GL_COMPUTE: u32 = 5;
+pub const MODEL_KERNEL: u32 = 6;
+
+/// VkShaderStageFlagBits for an execution model; None
+/// for Kernel (OpenCL, not a Vulkan shader stage) and
+/// for values outside the SPIR-V enumeration.
+pub fn stage_flag_for_model(model: u32) -> Option<u32> {
+    match model {
+        MODEL_VERTEX => Some(0x0000_0001),
+        MODEL_TESS_CONTROL => Some(0x0000_0002),
+        MODEL_TESS_EVAL => Some(0x0000_0004),
+        MODEL_GEOMETRY => Some(0x0000_0008),
+        MODEL_FRAGMENT => Some(0x0000_0010),
+        MODEL_GL_COMPUTE => Some(0x0000_0020),
+        _ => None,
+    }
+}
+
+pub fn stage_name_for_model(model: u32) -> &'static str {
+    match model {
+        MODEL_VERTEX => "vertex",
+        MODEL_TESS_CONTROL => "tessellation-control",
+        MODEL_TESS_EVAL => "tessellation-evaluation",
+        MODEL_GEOMETRY => "geometry",
+        MODEL_FRAGMENT => "fragment",
+        MODEL_GL_COMPUTE => "compute",
+        MODEL_KERNEL => "kernel",
+        _ => "unknown-model",
+    }
+}
+
+/// Creation plan for one validated module: everything
+/// vkCreateShaderModule + pipeline stage state need,
+/// extracted once from the word stream.
+#[derive(Drop, Clone, Debug)]
+pub struct SpirvPlan {
+    pub words: usize,
+    /// VkShaderModuleCreateInfo.codeSize (words * 4).
+    pub code_bytes: usize,
+    pub bound: u32,
+    pub generator: u32,
+    pub version_major: u32,
+    pub version_minor: u32,
+    pub entry_model: u32,
+    pub entry_id: u32,
+    pub entry_name: String,
+    pub stage_flag: u32,
+    pub instructions: usize,
+    pub functions: usize,
+    pub capabilities: usize,
+    pub interface_ids: usize,
+    pub max_result_id: u32,
+}
+
+fn err(what: &str, msg: String) -> String {
+    format!("{} spirv-consume: {}", what, msg)
+}
+
+/// Core opcode space through 332 minus spec gaps
+/// (header). Anything else is unknown/unsupported here.
+fn opcode_known(op: u32) -> bool {
+    match op {
+        0..=8 | 10..=12 | 14..=17 | 19..=39 | 41..=46
+        | 48..=52 | 54..=57 | 59..=75 | 77..=84
+        | 86..=107 | 109..=124 | 126..=152 | 154..=191
+        | 194..=205 | 207..=215 | 218..=221 | 224 | 225
+        | 227..=242 | 245..=257 | 259..=271 | 274..=284
+        | 286..=332 => true,
+        _ => false,
+    }
+}
+
+/// Operand index (0-based, after the opcode word) of the
+/// result id, for opcodes whose shape this consumer
+/// pins. None = no result id (or shape not pinned; the
+/// driver still type-checks those). OpImageWrite (99)
+/// and OpAtomicStore (228) write memory and define no
+/// id, unlike their neighbours.
+fn result_id_operand(op: u32) -> Option<usize> {
+    match op {
+        // Result id is the first operand: types, label,
+        // extension import.
+        11 | 19..=33 | 248 => Some(0),
+        // Result type id, then result id.
+        1 | 12 | 41..=46 | 48..=52 | 54 | 55 | 57
+        | 59 | 60 | 61 | 65..=70 | 77..=84 | 86..=98
+        | 100..=107 | 109..=124 | 126..=152 | 154..=191
+        | 194..=205 | 207..=215 | 227 | 229..=242
+        | 245 => Some(1),
+        _ => None,
+    }
+}
+
+fn is_type_const_global(op: u32) -> bool {
+    match op {
+        19..=39 | 41..=46 | 48..=52 => true,
+        _ => false,
+    }
+}
+
+/// Little-endian byte stream (emitter/file face) to
+/// words. A byte count that is not a multiple of 4 is
+/// truncation and is refused, never padded.
+pub fn words_from_bytes(
+    bytes: &[u8],
+    what: &str,
+) -> Result<Vec<u32>, String> {
+    if bytes.is_empty() {
+        return Err(err(what, String::from(
+            "empty byte stream, no SPIR-V header",
+        )));
+    }
+    if bytes.len() % 4 != 0 {
+        return Err(err(what, format!(
+            "{} bytes is not a multiple of 4; truncated \
+             word stream refused, never padded",
+            bytes.len()
+        )));
+    }
+    let mut words: Vec<u32> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        words.push(
+            (bytes[i] as u32)
+                | ((bytes[i + 1] as u32) << 8)
+                | ((bytes[i + 2] as u32) << 16)
+                | ((bytes[i + 3] as u32) << 24),
+        );
+        i += 4;
+    }
+    Ok(words)
+}
+
+pub fn plan_spirv_bytes(
+    bytes: &[u8],
+    what: &str,
+) -> Result<SpirvPlan, String> {
+    let words = words_from_bytes(bytes, what)?;
+    plan_spirv_module(&words[..], what)
+}
+
+/// Strict validation + creation plan (header). Every
+/// rejection names the word offset or header field.
+pub fn plan_spirv_module(
+    words: &[u32],
+    what: &str,
+) -> Result<SpirvPlan, String> {
+    if words.len() < 5 {
+        return Err(err(what, format!(
+            "{} words, header needs 5 (truncated)",
+            words.len()
+        )));
+    }
+    if words[0] == SPIRV_MAGIC_SWAPPED {
+        return Err(err(what, String::from(
+            "byte-swapped magic 0x03022307; word stream \
+             is big-endian, consumer is little-endian",
+        )));
+    }
+    if words[0] != SPIRV_MAGIC {
+        return Err(err(what, format!(
+            "bad magic 0x{:08x}, want 0x{:08x}",
+            words[0], SPIRV_MAGIC
+        )));
+    }
+    let version = words[1];
+    let major = (version >> 16) & 0xff;
+    let minor = (version >> 8) & 0xff;
+    if version >> 24 != 0 || version & 0xff != 0 {
+        return Err(err(what, format!(
+            "version word 0x{:08x} has nonzero reserved \
+             bits; not a SPIR-V version encoding",
+            version
+        )));
+    }
+    if major != 1 || minor > SPIRV_MINOR_MAX {
+        return Err(err(what, format!(
+            "SPIR-V {}.{} outside consumer range 1.0..=1.{}",
+            major, minor, SPIRV_MINOR_MAX
+        )));
+    }
+    let generator = words[2];
+    let bound = words[3];
+    if bound == 0 || bound > SPIRV_BOUND_MAX {
+        return Err(err(what, format!(
+            "id bound {} outside 1..=0x{:x}",
+            bound, SPIRV_BOUND_MAX
+        )));
+    }
+    if words[4] != 0 {
+        return Err(err(what, format!(
+            "schema {} must be 0",
+            words[4]
+        )));
+    }
+
+    let mut defined: Vec<bool> = vec![false; bound as usize];
+    let mut capabilities = 0usize;
+    let mut saw_shader_cap = false;
+    let mut saw_memory_model = false;
+    let mut entry_model: Option<u32> = None;
+    let mut entry_id = 0u32;
+    let mut entry_name = String::new();
+    let mut interface_ids = 0usize;
+    let mut saw_origin_upper_left = false;
+    let mut instructions = 0usize;
+    let mut functions = 0usize;
+    let mut in_function = false;
+    let mut saw_function = false;
+    let mut entry_is_function = false;
+    let mut max_result_id = 0u32;
+
+    let mut i = 5usize;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = words[i] & 0xffff;
+        if wc == 0 {
+            return Err(err(what, format!(
+                "zero word count at word {} (opcode {})",
+                i, op
+            )));
+        }
+        if i + wc > words.len() {
+            return Err(err(what, format!(
+                "instruction at word {} truncated: {} + {} \
+                 > {} words",
+                i, i, wc, words.len()
+            )));
+        }
+        if !opcode_known(op) {
+            return Err(err(what, format!(
+                "unknown/unsupported opcode {} at word {}; \
+                 extension opcodes need registration, \
+                 never skipped",
+                op, i
+            )));
+        }
+        instructions += 1;
+
+        // Section order (logical layout, consumer form):
+        // capabilities/extensions, memory model, entry,
+        // then debug/annotation/types/globals, functions
+        // last. Debug/annotation may interleave before
+        // the first function; nothing global may appear
+        // after it.
+        if !saw_memory_model
+            && !matches!(op, 10 | 11 | 14 | 17)
+        {
+            return Err(err(what, format!(
+                "opcode {} at word {} before OpMemoryModel; \
+                 only capability/extension/import may \
+                 precede it",
+                op, i
+            )));
+        }
+        if saw_function && !in_function
+            && (is_type_const_global(op)
+                || matches!(op, 14 | 15 | 16 | 17 | 59))
+        {
+            return Err(err(what, format!(
+                "global opcode {} at word {} after first \
+                 function; logical layout violated",
+                op, i
+            )));
+        }
+
+        match op {
+            17 => {
+                // OpCapability
+                if wc != 2 {
+                    return Err(err(what, format!(
+                        "OpCapability at word {} has {} \
+                         words, want 2",
+                        i, wc
+                    )));
+                }
+                capabilities += 1;
+                if words[i + 1] == 1 {
+                    saw_shader_cap = true;
+                }
+            }
+            14 => {
+                // OpMemoryModel
+                if saw_memory_model {
+                    return Err(err(what, format!(
+                        "second OpMemoryModel at word {}",
+                        i
+                    )));
+                }
+                if wc != 3 {
+                    return Err(err(what, format!(
+                        "OpMemoryModel at word {} has {} \
+                         words, want 3",
+                        i, wc
+                    )));
+                }
+                if words[i + 1] != 0 {
+                    return Err(err(what, format!(
+                        "addressing model {} at word {}, \
+                         consumer requires Logical (0)",
+                        words[i + 1], i
+                    )));
+                }
+                if words[i + 2] != 1 && words[i + 2] != 3 {
+                    return Err(err(what, format!(
+                        "memory model {} at word {}, want \
+                         GLSL450 (1) or Vulkan (3)",
+                        words[i + 2], i
+                    )));
+                }
+                saw_memory_model = true;
+            }
+            15 => {
+                // OpEntryPoint
+                if entry_model.is_some() {
+                    return Err(err(what, format!(
+                        "second OpEntryPoint at word {}; \
+                         consumer contract is one entry \
+                         (one stage) per module",
+                        i
+                    )));
+                }
+                if wc < 4 {
+                    return Err(err(what, format!(
+                        "OpEntryPoint at word {} has {} \
+                         words, want at least 4",
+                        i, wc
+                    )));
+                }
+                let model = words[i + 1];
+                if stage_flag_for_model(model).is_none() {
+                    return Err(err(what, format!(
+                        "entry execution model {} ({}) at \
+                         word {} is not a Vulkan shader \
+                         stage",
+                        model,
+                        stage_name_for_model(model),
+                        i
+                    )));
+                }
+                let id = words[i + 2];
+                if id == 0 || id >= bound {
+                    return Err(err(what, format!(
+                        "entry id {} at word {} outside \
+                         1..bound {}",
+                        id, i, bound
+                    )));
+                }
+                // Literal name: NUL-terminated bytes,
+                // padded to a word boundary; interface
+                // ids follow the name words.
+                let mut name = String::new();
+                let mut name_words = 0usize;
+                let mut terminated = false;
+                let mut k = i + 3;
+                while k < i + wc && !terminated {
+                    name_words += 1;
+                    let mut b = 0usize;
+                    while b < 4 {
+                        let byte =
+                            ((words[k] >> (b * 8)) & 0xff) as u8;
+                        if byte == 0 {
+                            terminated = true;
+                            break;
+                        }
+                        if byte < 0x21 || byte > 0x7e {
+                            return Err(err(what, format!(
+                                "entry name byte 0x{:02x} \
+                                 at word {} is not \
+                                 printable ASCII",
+                                byte, k
+                            )));
+                        }
+                        name.push(byte as char);
+                        b += 1;
+                    }
+                    k += 1;
+                }
+                if !terminated {
+                    return Err(err(what, format!(
+                        "entry name at word {} is not \
+                         NUL-terminated inside the \
+                         instruction",
+                        i
+                    )));
+                }
+                if name.is_empty() {
+                    return Err(err(what, format!(
+                        "entry name at word {} is empty",
+                        i
+                    )));
+                }
+                let iface_at = i + 3 + name_words;
+                let mut seen_iface: Vec<u32> = Vec::new();
+                let mut j = iface_at;
+                while j < i + wc {
+                    let iid = words[j];
+                    if iid == 0 || iid >= bound {
+                        return Err(err(what, format!(
+                            "interface id {} at word {} \
+                             outside 1..bound {}",
+                            iid, j, bound
+                        )));
+                    }
+                    let mut dup = false;
+                    let mut s = 0usize;
+                    while s < seen_iface.len() {
+                        if seen_iface[s] == iid {
+                            dup = true;
+                        }
+                        s += 1;
+                    }
+                    if dup {
+                        return Err(err(what, format!(
+                            "interface id {} listed twice \
+                             at word {}",
+                            iid, j
+                        )));
+                    }
+                    seen_iface.push(iid);
+                    j += 1;
+                }
+                interface_ids = seen_iface.len();
+                entry_model = Some(model);
+                entry_id = id;
+                entry_name = name;
+            }
+            16 => {
+                // OpExecutionMode
+                if wc < 3 {
+                    return Err(err(what, format!(
+                        "OpExecutionMode at word {} has \
+                         {} words, want at least 3",
+                        i, wc
+                    )));
+                }
+                if entry_model.is_none()
+                    || words[i + 1] != entry_id
+                {
+                    return Err(err(what, format!(
+                        "OpExecutionMode at word {} targets \
+                         id {}, entry id is {}",
+                        i, words[i + 1], entry_id
+                    )));
+                }
+                if words[i + 2] == 7 {
+                    saw_origin_upper_left = true;
+                }
+                if words[i + 2] == 8 {
+                    return Err(err(what, format!(
+                        "OriginLowerLeft at word {}; Vulkan \
+                         fragment origin is upper-left",
+                        i
+                    )));
+                }
+            }
+            54 => {
+                // OpFunction
+                if in_function {
+                    return Err(err(what, format!(
+                        "nested OpFunction at word {}",
+                        i
+                    )));
+                }
+                if entry_model.is_none() {
+                    return Err(err(what, format!(
+                        "OpFunction at word {} before any \
+                         OpEntryPoint",
+                        i
+                    )));
+                }
+                if wc != 5 {
+                    return Err(err(what, format!(
+                        "OpFunction at word {} has {} \
+                         words, want 5",
+                        i, wc
+                    )));
+                }
+                in_function = true;
+                saw_function = true;
+                functions += 1;
+                if words[i + 2] == entry_id {
+                    entry_is_function = true;
+                }
+            }
+            56 => {
+                // OpFunctionEnd
+                if !in_function {
+                    return Err(err(what, format!(
+                        "OpFunctionEnd at word {} outside \
+                         a function",
+                        i
+                    )));
+                }
+                in_function = false;
+            }
+            248 => {
+                // OpLabel
+                if !in_function {
+                    return Err(err(what, format!(
+                        "OpLabel at word {} outside a \
+                         function",
+                        i
+                    )));
+                }
+            }
+            _ => {}
+        }
+
+        // Result-id discipline for pinned shapes:
+        // nonzero, below bound, defined exactly once.
+        if let Some(operand) = result_id_operand(op) {
+            if wc <= operand + 1 {
+                return Err(err(what, format!(
+                    "opcode {} at word {} has {} words, \
+                     result id operand {} missing \
+                     (truncated shape)",
+                    op, i, wc, operand
+                )));
+            }
+            let rid = words[i + 1 + operand];
+            if rid == 0 || rid >= bound {
+                return Err(err(what, format!(
+                    "result id {} of opcode {} at word {} \
+                     outside 1..bound {}",
+                    rid, op, i, bound
+                )));
+            }
+            if defined[rid as usize] {
+                return Err(err(what, format!(
+                    "result id {} defined twice (opcode \
+                     {} at word {}); SSA violated",
+                    rid, op, i
+                )));
+            }
+            defined[rid as usize] = true;
+            if rid > max_result_id {
+                max_result_id = rid;
+            }
+            // Result-type id (operand 0 of two-operand
+            // shapes) must also be a live id range.
+            if operand == 1 {
+                let tid = words[i + 1];
+                if tid == 0 || tid >= bound {
+                    return Err(err(what, format!(
+                        "result type id {} of opcode {} \
+                         at word {} outside 1..bound {}",
+                        tid, op, i, bound
+                    )));
+                }
+            }
+        }
+        i += wc;
+    }
+
+    if in_function {
+        return Err(err(what, String::from(
+            "module ends inside a function (missing \
+             OpFunctionEnd; truncated)",
+        )));
+    }
+    if capabilities == 0 || !saw_shader_cap {
+        return Err(err(what, String::from(
+            "no OpCapability Shader (1); not a shader \
+             module this consumer creates",
+        )));
+    }
+    if !saw_memory_model {
+        return Err(err(what, String::from(
+            "no OpMemoryModel",
+        )));
+    }
+    let model = match entry_model {
+        Some(m) => m,
+        None => {
+            return Err(err(what, String::from(
+                "no OpEntryPoint",
+            )));
+        }
+    };
+    if !entry_is_function {
+        return Err(err(what, format!(
+            "entry id {} is not defined by any OpFunction",
+            entry_id
+        )));
+    }
+    if model == MODEL_FRAGMENT && !saw_origin_upper_left {
+        return Err(err(what, String::from(
+            "fragment entry without OriginUpperLeft \
+             execution mode; Vulkan requires it",
+        )));
+    }
+    let stage_flag = match stage_flag_for_model(model) {
+        Some(f) => f,
+        None => {
+            return Err(err(what, format!(
+                "entry model {} has no Vulkan stage flag",
+                model
+            )));
+        }
+    };
+    Ok(SpirvPlan {
+        words: words.len(),
+        code_bytes: words.len() * 4,
+        bound,
+        generator,
+        version_major: major,
+        version_minor: minor,
+        entry_model: model,
+        entry_id,
+        entry_name,
+        stage_flag,
+        instructions,
+        functions,
+        capabilities,
+        interface_ids,
+        max_result_id,
+    })
+}
+
+/// Create gate for today's Vulkan 1.0 instance pin
+/// (header): only SPIR-V 1.0 modules may reach
+/// vkCreateShaderModule. Newer planned modules are
+/// refused here, loudly, until the pin moves.
+pub fn require_create_version(
+    plan: &SpirvPlan,
+    what: &str,
+) -> Result<(), String> {
+    if plan.version_major != 1 || plan.version_minor != 0 {
+        return Err(err(what, format!(
+            "SPIR-V {}.{} planned but create gate is 1.0 \
+             (Vulkan 1.0 instance pin); refused, not \
+             downgraded",
+            plan.version_major, plan.version_minor
+        )));
+    }
+    Ok(())
+}
+
+/// Word-level equivalence/difference report between two
+/// modules (both must strict-plan; an invalid side is a
+/// loud Err, never a diff against garbage). This is the
+/// registration form for emitter-vs-hand comparison:
+/// identical means byte-identical words; anything else
+/// reports where and how much they diverge, plus entry
+/// identity, without claiming semantic equivalence.
+#[derive(Drop, Clone, Copy, Debug)]
+pub struct SpirvDiff {
+    pub identical: bool,
+    pub first_diff_word: Option<usize>,
+    pub differing_words: usize,
+    pub a_words: usize,
+    pub b_words: usize,
+    pub a_bound: u32,
+    pub b_bound: u32,
+    pub same_entry_name: bool,
+    pub same_stage: bool,
+}
+
+pub fn compare_spirv(
+    a: &[u32],
+    b: &[u32],
+    what: &str,
+) -> Result<SpirvDiff, String> {
+    let pa = plan_spirv_module(a, what)?;
+    let pb = plan_spirv_module(b, what)?;
+    let mut first: Option<usize> = None;
+    let mut differing = 0usize;
+    let n = if a.len() > b.len() { a.len() } else { b.len() };
+    let mut i = 0usize;
+    while i < n {
+        let same = i < a.len() && i < b.len() && a[i] == b[i];
+        if !same {
+            differing += 1;
+            if first.is_none() {
+                first = Some(i);
+            }
+        }
+        i += 1;
+    }
+    Ok(SpirvDiff {
+        identical: differing == 0,
+        first_diff_word: first,
+        differing_words: differing,
+        a_words: a.len(),
+        b_words: b.len(),
+        a_bound: pa.bound,
+        b_bound: pb.bound,
+        same_entry_name: pa.entry_name == pb.entry_name,
+        same_stage: pa.entry_model == pb.entry_model,
+    })
+}
+
+/// One hand-assembled module already in the crate, with
+/// the stage it must plan as. The registry is the
+/// equivalence baseline an emitter's output is compared
+/// against (compare_spirv) and the strict gate's
+/// regression set: every entry must plan clean, carry
+/// generator 0 (hand-written, no tool claimed), SPIR-V
+/// 1.0, and entry "main". The runtime-patched planar
+/// main fragment (planar_main_spirv) is not a const and
+/// is strict-planned separately in the selftest.
+pub struct HandModule {
+    pub name: &'static str,
+    pub model: u32,
+    pub words: &'static [u32],
+}
+
+pub const HAND_MODULES: &[HandModule] = &[
+    HandModule { name: "triangle vertex", model: MODEL_VERTEX, words: VERTEX_SPIRV },
+    HandModule { name: "triangle fragment", model: MODEL_FRAGMENT, words: FRAGMENT_SPIRV },
+    HandModule { name: "scene vertex", model: MODEL_VERTEX, words: SCENE_VERTEX_SPIRV },
+    HandModule { name: "scene fragment", model: MODEL_FRAGMENT, words: SCENE_FRAGMENT_SPIRV },
+    HandModule { name: "package vertex", model: MODEL_VERTEX, words: PACKAGE_VERTEX_SPIRV },
+    HandModule { name: "package fragment", model: MODEL_FRAGMENT, words: PACKAGE_FRAGMENT_SPIRV },
+    HandModule { name: "package fog fragment", model: MODEL_FRAGMENT, words: PACKAGE_FOG_FRAGMENT_SPIRV },
+    HandModule { name: "fog fullscreen vertex", model: MODEL_VERTEX, words: FOG_VERTEX_SPIRV },
+    HandModule { name: "fog march fragment", model: MODEL_FRAGMENT, words: FOG_FRAGMENT_SPIRV },
+    HandModule { name: "fog depth vertex", model: MODEL_VERTEX, words: FOG_DEPTH_VERTEX_SPIRV },
+    HandModule { name: "fog depth fragment", model: MODEL_FRAGMENT, words: FOG_DEPTH_FRAGMENT_SPIRV },
+    HandModule { name: "fog composite fragment", model: MODEL_FRAGMENT, words: FOG_COMPOSITE_FRAGMENT_SPIRV },
+    HandModule { name: "fog local vertex", model: MODEL_VERTEX, words: FOG_LOCAL_VERTEX_SPIRV },
+    HandModule { name: "fog local fragment", model: MODEL_FRAGMENT, words: FOG_LOCAL_FRAGMENT_SPIRV },
+    HandModule { name: "fog reflection fragment", model: MODEL_FRAGMENT, words: FOG_REFLECTION_FRAGMENT_SPIRV },
+    HandModule { name: "fog upsample fragment", model: MODEL_FRAGMENT, words: FOG_UPSAMPLE_FRAGMENT_SPIRV },
+    HandModule { name: "hdr composite fragment", model: MODEL_FRAGMENT, words: HDR_COMPOSITE_FRAGMENT_SPIRV },
+    HandModule { name: "planar floor fragment", model: MODEL_FRAGMENT, words: PLANAR_FRAGMENT_SPIRV },
+    HandModule { name: "planar reflection fragment", model: MODEL_FRAGMENT, words: REFL_FRAGMENT_SPIRV },
+    HandModule { name: "ssao fragment", model: MODEL_FRAGMENT, words: SSAO_FRAGMENT_SPIRV },
+    HandModule { name: "ssr fragment", model: MODEL_FRAGMENT, words: SSR_FRAGMENT_SPIRV },
+    HandModule { name: "shadow depth fragment", model: MODEL_FRAGMENT, words: SHADOW_DEPTH_FRAGMENT_SPIRV },
+    HandModule { name: "shadow push vertex", model: MODEL_VERTEX, words: SHADOW_PUSH_VERTEX_SPIRV },
+];

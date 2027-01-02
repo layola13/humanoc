@@ -1,0 +1,306 @@
+// Editor Framework skeleton: Selection / Inspector / Undo-Redo.
+//
+// Organisation learned (not copied) from humanoit src/studio/ +
+// src/automation/editor.js: a studio surface split into stage/view/
+// preview/material-slots, driven by a controls catalog. HumanBuild's
+// equivalent: the Inspector is generated from a parameter descriptor
+// list macro (single source, no reflection — PLAN.md iron rule 2), and
+// every edit is a Command so Undo/Redo and MCP set_controls share one
+// path. Rendering/preview itself is out of line-8 scope (bob --preview).
+
+use crate::snapshot::{MountError, MountResult};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EntityId {
+    pub index: u64,
+    pub generation: u32,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct Selection {
+    pub entities: Vec<EntityId>,
+    pub primary: Option<EntityId>,
+}
+
+impl Selection {
+    pub fn new() -> Selection {
+        Selection { entities: Vec::new(), primary: None }
+    }
+
+    pub fn contains(&self, e: EntityId) -> bool {
+        let mut i = 0;
+        while i < self.entities.len() {
+            if self.entities[i] == e {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Replace selection with one entity (plain click).
+    pub fn select_one(&mut self, e: EntityId) {
+        self.entities.clear();
+        self.entities.push(e);
+        self.primary = Some(e);
+    }
+
+    /// Toggle membership (shift-click); primary follows the last add.
+    pub fn toggle(&mut self, e: EntityId) {
+        let mut i = 0;
+        while i < self.entities.len() {
+            if self.entities[i] == e {
+                self.entities.remove(i);
+                if self.primary == Some(e) {
+                    self.primary = if self.entities.is_empty() {
+                        None
+                    } else {
+                        Some(self.entities[self.entities.len() - 1])
+                    };
+                }
+                return;
+            }
+            i += 1;
+        }
+        self.entities.push(e);
+        self.primary = Some(e);
+    }
+
+    pub fn clear(&mut self) {
+        self.entities.clear();
+        self.primary = None;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entities.is_empty()
+    }
+}
+
+/// One Inspector row's static description. Produced ONLY by the
+/// inspector_params! list macro below (or the same macro in hb_domain
+/// when it lands); there is no runtime discovery of parameters.
+#[derive(Clone, Copy, Debug)]
+pub struct ParamDescriptor {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub group: &'static str,
+    pub widget: &'static str, // "slider" | "toggle" | "choice" | "color"
+    pub min: f64,
+    pub max: f64,
+    pub default: f64,
+    pub unit: &'static str,
+}
+
+macro_rules! inspector_params {
+    ($(($id:literal, $label:literal, $group:literal, $widget:literal,
+       $min:expr, $max:expr, $default:expr, $unit:literal)),* $(,)?) => {
+        pub const PARAMS: &[ParamDescriptor] = &[
+            $(ParamDescriptor { id: $id, label: $label, group: $group,
+                                widget: $widget, min: $min, max: $max,
+                                default: $default, unit: $unit }),*
+        ];
+    };
+}
+
+// Seed table: the parameters line 8 itself owns (mount/editor), proving
+// the macro shape. Domain parameters (macro/eye/hair/...) are declared
+// by their owning lines in hb_domain and merged at App build; duplicate
+// ids across tables are a loud registration error (see check_unique).
+inspector_params! {
+    ("mount.rig_height", "Rig height", "Mount", "slider", 0.5, 2.5, 1.7, "m"),
+    ("mount.preview_spp", "Preview samples", "Mount", "slider", 1.0, 256.0, 16.0, "spp"),
+    ("editor.undo_capacity", "Undo depth", "Editor", "slider", 1.0, 1000.0, 200.0, "steps"),
+    ("editor.autosave", "Autosave", "Editor", "toggle", 0.0, 1.0, 1.0, "bool"),
+}
+
+pub fn descriptor(id: &str) -> Option<&'static ParamDescriptor> {
+    let mut i = 0;
+    while i < PARAMS.len() {
+        if PARAMS[i].id == id {
+            return Some(&PARAMS[i]);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Registration-time duplicate + sanity check across merged
+/// descriptor tables: empty ids, unknown widgets, inverted ranges
+/// and defaults outside their range are loud errors.
+pub fn check_unique(tables: &[&[ParamDescriptor]]) -> MountResult<()> {
+    let mut t = 0;
+    while t < tables.len() {
+        let mut i = 0;
+        while i < tables[t].len() {
+            let d = &tables[t][i];
+            let widget_ok = d.widget == "slider" || d.widget == "toggle"
+                || d.widget == "choice" || d.widget == "color";
+            if d.id.is_empty() || !widget_ok
+                || !d.min.is_finite() || !d.max.is_finite() || !d.default.is_finite()
+                || d.min > d.max || d.default < d.min || d.default > d.max
+            {
+                return Err(MountError::named("bad parameter descriptor", d.id));
+            }
+            i += 1;
+        }
+        t += 1;
+    }
+    let mut a = 0;
+    while a < tables.len() {
+        let mut i = 0;
+        while i < tables[a].len() {
+            let mut b = a;
+            while b < tables.len() {
+                let start = if b == a { i + 1 } else { 0 };
+                let mut j = start;
+                while j < tables[b].len() {
+                    if tables[a][i].id == tables[b][j].id {
+                        return Err(MountError::named(
+                            "duplicate parameter id", tables[a][i].id));
+                    }
+                    j += 1;
+                }
+                b += 1;
+            }
+            i += 1;
+        }
+        a += 1;
+    }
+    Ok(())
+}
+
+/// Validate an Inspector/MCP value against its descriptor. Unknown id
+/// and out-of-range are loud errors; nothing is clamped silently.
+pub fn validate_value(id: &str, value: f64) -> MountResult<&'static ParamDescriptor> {
+    match descriptor(id) {
+        None => Err(MountError::named("unknown parameter id", id)),
+        Some(d) => {
+            if value != value || value < d.min || value > d.max
+                || ((d.widget == "toggle" || d.widget == "choice")
+                    && value != value.round())
+            {
+                Err(MountError::named("parameter value out of range", id))
+            } else {
+                Ok(d)
+            }
+        }
+    }
+}
+
+#[derive(Drop, Clone, Debug)]
+pub enum Command {
+    SetParam { id: String, old: f64, new: f64 },
+    SetSelection { old: Selection, new: Selection },
+    RenamePart { old: String, new: String },
+}
+
+impl Command {
+    pub fn inverse(&self) -> Command {
+        match self {
+            Command::SetParam { id, old, new } => Command::SetParam {
+                id: id.clone(), old: *new, new: *old,
+            },
+            Command::SetSelection { old, new } => Command::SetSelection {
+                old: new.clone(), new: old.clone(),
+            },
+            Command::RenamePart { old, new } => Command::RenamePart {
+                old: new.clone(), new: old.clone(),
+            },
+        }
+    }
+}
+
+/// Bounded undo/redo. Pushing a new command clears the redo stack;
+/// overflow drops the OLDEST entry and counts the drop (visible, not
+/// silent) via `dropped`.
+#[derive(Drop)]
+pub struct UndoStack {
+    undo: Vec<Command>,
+    redo: Vec<Command>,
+    capacity: usize,
+    pub dropped: u64,
+}
+
+impl UndoStack {
+    pub fn new(capacity: usize) -> UndoStack {
+        UndoStack {
+            undo: Vec::new(),
+            redo: Vec::new(),
+            capacity: if capacity == 0 { 1 } else { capacity },
+            dropped: 0,
+        }
+    }
+
+    pub fn push(&mut self, cmd: Command) {
+        self.redo.clear();
+        if self.undo.len() >= self.capacity {
+            self.undo.remove(0);
+            self.dropped += 1;
+        }
+        self.undo.push(cmd);
+    }
+
+    /// Returns the inverse command to apply, if any.
+    pub fn undo(&mut self) -> Option<Command> {
+        match self.undo.pop() {
+            None => None,
+            Some(cmd) => {
+                let inv = cmd.inverse();
+                self.redo.push(cmd);
+                Some(inv)
+            }
+        }
+    }
+
+    pub fn redo(&mut self) -> Option<Command> {
+        match self.redo.pop() {
+            None => None,
+            Some(cmd) => {
+                self.undo.push(cmd.clone());
+                Some(cmd)
+            }
+        }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+}
+
+pub fn selftest() -> MountResult<()> {
+    let a = EntityId { index: 1, generation: 0 };
+    let b = EntityId { index: 2, generation: 0 };
+    let mut sel = Selection::new();
+    sel.select_one(a);
+    sel.toggle(b);
+    if sel.entities.len() != 2 || sel.primary != Some(b) {
+        return Err(MountError::new("selftest: selection toggle wrong"));
+    }
+    sel.toggle(b);
+    if sel.entities.len() != 1 || sel.primary != Some(a) {
+        return Err(MountError::new("selftest: selection untoggle wrong"));
+    }
+    if validate_value("mount.rig_height", 9.9).is_ok() {
+        return Err(MountError::new("selftest: out-of-range value accepted"));
+    }
+    if validate_value("no.such.param", 0.5).is_ok() {
+        return Err(MountError::new("selftest: unknown param accepted"));
+    }
+    let mut stack = UndoStack::new(2);
+    let mut id = String::new();
+    id.push_str("mount.rig_height");
+    stack.push(Command::SetParam { id: id.clone(), old: 1.7, new: 1.8 });
+    stack.push(Command::SetParam { id: id.clone(), old: 1.8, new: 1.9 });
+    stack.push(Command::SetParam { id, old: 1.9, new: 2.0 });
+    if stack.dropped != 1 {
+        return Err(MountError::new("selftest: undo overflow not counted"));
+    }
+    if stack.undo().is_none() || !stack.can_redo() {
+        return Err(MountError::new("selftest: undo/redo wrong"));
+    }
+    Ok(())
+}

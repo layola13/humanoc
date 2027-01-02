@@ -1,0 +1,879 @@
+// Entity / Component operations on PcApp. Source semantics:
+// playcanvas/engine (MIT) framework/entity.js, components/
+// {system,component}.js, scene/graph-node.js. Transform math
+// belongs to the math/scene lines, not here (no forked truth).
+//
+// Enable model, copied: effectively enabled = self flag &&
+// every ancestor's self flag && chain reaches the root
+// (GraphNode.enabled); detached is not enabled. Transitions
+// notify preorder through self-enabled children, components
+// in Component.order, then onPostStateChange for the whole
+// wave. Deviation: removeChild upstream leaves the hierarchy
+// flag stale; here detach disables and notifies.
+
+use hb_ecs::Entity;
+
+use crate::app::{PcApp, PcEvent};
+use crate::component_kind::PcComponentKind;
+use crate::entity_record::{PcComponentState, PcEntityRecord};
+use crate::error::{PcError, PcResult};
+use crate::system::PcComponentHook;
+
+#[derive(Clone, Copy, PartialEq)]
+enum HookSlot {
+    Add,
+    BeforeRemove,
+    Remove,
+    Enable,
+    Disable,
+    PostStateChange,
+}
+
+impl PcApp {
+    // ---- record / hierarchy helpers ---------------------------
+
+    pub(crate) fn record_index(&self, entity: Entity) -> Option<usize> {
+        let mut i = 0usize;
+        while i < self.records.len() {
+            if self.records[i].entity == entity {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub(crate) fn require_record(&self, entity: Entity) -> PcResult<usize> {
+        if !self.app.world().is_alive(entity) {
+            return Err(PcError::DeadEntity(entity.to_bits()));
+        }
+        match self.record_index(entity) {
+            Some(index) => Ok(index),
+            None => Err(PcError::DeadEntity(entity.to_bits())),
+        }
+    }
+
+    pub fn record(&self, entity: Entity) -> Option<&PcEntityRecord> {
+        match self.record_index(entity) {
+            Some(index) => Some(&self.records[index]),
+            None => None,
+        }
+    }
+
+    /// All live PcApp entities, creation order (root first).
+    pub fn entities(&self) -> Vec<Entity> {
+        let mut out: Vec<Entity> = Vec::new();
+        let mut i = 0usize;
+        while i < self.records.len() {
+            out.push(self.records[i].entity);
+            i += 1;
+        }
+        out
+    }
+
+    pub fn parent(&self, entity: Entity) -> Option<Entity> {
+        self.app.world().parent(entity)
+    }
+
+    /// Children in entity-index order (hb_ecs World order;
+    /// PlayCanvas insertion order is a registered deviation).
+    pub fn children(&self, entity: Entity) -> Vec<Entity> {
+        self.app.world().children(entity)
+    }
+
+    fn subtree_preorder(&self, entity: Entity) -> Vec<Entity> {
+        let mut out: Vec<Entity> = Vec::new();
+        let mut stack: Vec<Entity> = Vec::new();
+        stack.push(entity);
+        while let Some(node) = stack.pop() {
+            out.push(node);
+            let children = self.app.world().children(node);
+            let mut i = children.len();
+            while i > 0 {
+                i -= 1;
+                stack.push(children[i]);
+            }
+        }
+        out
+    }
+
+    /// GraphNode.enabled: self flag, every ancestor's self
+    /// flag, and the chain reaching the app root.
+    pub fn is_enabled(&self, entity: Entity) -> bool {
+        let mut node = entity;
+        loop {
+            let index = match self.record_index(node) {
+                Some(index) => index,
+                None => return false,
+            };
+            if !self.records[index].enabled_self {
+                return false;
+            }
+            if node == self.root {
+                return true;
+            }
+            match self.app.world().parent(node) {
+                Some(parent) => node = parent,
+                None => return false,
+            }
+        }
+    }
+
+    pub fn enabled_self(&self, entity: Entity) -> PcResult<bool> {
+        let index = self.require_record(entity)?;
+        Ok(self.records[index].enabled_self)
+    }
+
+    fn snapshot_effective(&self, wave_root: Entity) -> Vec<(Entity, bool)> {
+        let nodes = self.subtree_preorder(wave_root);
+        let mut out: Vec<(Entity, bool)> = Vec::new();
+        let mut i = 0usize;
+        while i < nodes.len() {
+            out.push((nodes[i], self.is_enabled(nodes[i])));
+            i += 1;
+        }
+        out
+    }
+
+    fn fire_hook(
+        &mut self,
+        slot: HookSlot,
+        entity: Entity,
+        kind: PcComponentKind,
+    ) -> PcResult<()> {
+        let hook: Option<PcComponentHook> = match self.systems.get(kind) {
+            Some(system) => match slot {
+                HookSlot::Add => system.on_add,
+                HookSlot::BeforeRemove => system.on_before_remove,
+                HookSlot::Remove => system.on_remove,
+                HookSlot::Enable => system.on_enable,
+                HookSlot::Disable => system.on_disable,
+                HookSlot::PostStateChange => system.on_post_state_change,
+            },
+            None => None,
+        };
+        if let Some(hook) = hook {
+            hook(&mut self.app, entity, kind)?;
+        }
+        Ok(())
+    }
+
+    /// Enable/disable + post-state-change for flipped nodes
+    /// (_notifyHierarchyStateChanged shape: preorder through
+    /// self-enabled children, post after the whole wave).
+    fn notify_transitions(
+        &mut self,
+        wave_root: Entity,
+        before: &Vec<(Entity, bool)>,
+    ) -> PcResult<()> {
+        // Wave nodes in notification order.
+        let mut wave: Vec<Entity> = Vec::new();
+        let mut stack: Vec<Entity> = Vec::new();
+        stack.push(wave_root);
+        while let Some(node) = stack.pop() {
+            wave.push(node);
+            let children = self.app.world().children(node);
+            let mut i = children.len();
+            while i > 0 {
+                i -= 1;
+                let child = children[i];
+                let descend = match self.record_index(child) {
+                    Some(index) => self.records[index].enabled_self,
+                    None => false,
+                };
+                if descend {
+                    stack.push(child);
+                }
+            }
+        }
+        let mut transitioned: Vec<Entity> = Vec::new();
+        let mut w = 0usize;
+        while w < wave.len() {
+            let node = wave[w];
+            let mut was = false;
+            let mut b = 0usize;
+            while b < before.len() {
+                if before[b].0 == node {
+                    was = before[b].1;
+                    break;
+                }
+                b += 1;
+            }
+            let now = self.is_enabled(node);
+            if was != now {
+                transitioned.push(node);
+                let index = self.require_record(node)?;
+                let sorted = self.records[index].sorted_components();
+                let mut c = 0usize;
+                while c < sorted.len() {
+                    let state = sorted[c];
+                    if state.enabled {
+                        if now {
+                            self.events.push(PcEvent::ComponentEnable {
+                                entity_bits: node.to_bits(),
+                                kind: state.kind,
+                            });
+                            self.fire_hook(
+                                HookSlot::Enable,
+                                node,
+                                state.kind,
+                            )?;
+                        } else {
+                            self.events.push(PcEvent::ComponentDisable {
+                                entity_bits: node.to_bits(),
+                                kind: state.kind,
+                            });
+                            self.fire_hook(
+                                HookSlot::Disable,
+                                node,
+                                state.kind,
+                            )?;
+                        }
+                        // Script _checkState flip; postInitialize
+                        // waits for the post wave below.
+                        if state.kind == PcComponentKind::Script {
+                            self.notify_script_state(node, now)?;
+                        }
+                    }
+                    c += 1;
+                }
+            }
+            w += 1;
+        }
+        // Post-state-change: every component of every
+        // transitioned entity, enabled or not, after the wave.
+        let mut t = 0usize;
+        while t < transitioned.len() {
+            let node = transitioned[t];
+            let index = self.require_record(node)?;
+            let sorted = self.records[index].sorted_components();
+            let mut c = 0usize;
+            while c < sorted.len() {
+                self.events.push(PcEvent::ComponentPostStateChange {
+                    entity_bits: node.to_bits(),
+                    kind: sorted[c].kind,
+                });
+                self.fire_hook(HookSlot::PostStateChange, node, sorted[c].kind)?;
+                // Script onPostStateChange: postInitialize now.
+                if sorted[c].kind == PcComponentKind::Script {
+                    self.post_initialize_scripts(node)?;
+                }
+                c += 1;
+            }
+            t += 1;
+        }
+        Ok(())
+    }
+
+    // ---- creation / identity ----------------------------------
+
+    /// new Entity(name): detached, self-enabled; names may
+    /// repeat and are taken verbatim.
+    pub fn create_entity(&mut self, name: &str) -> PcResult<Entity> {
+        self.require_live("create entity")?;
+        let entity = self.app.world_mut().spawn_empty();
+        let guid = self.fresh_guid();
+        self.records.push(PcEntityRecord::new(
+            entity,
+            String::from(name),
+            guid,
+        ));
+        Ok(entity)
+    }
+
+    /// Shared-World adoption: take an entity that already
+    /// lives in this app's World (spawned by the caller
+    /// before PcApp::with_systems_on, or by another layer
+    /// sharing the HumanApp) into the PlayCanvas record
+    /// table under `name`, detached, self-enabled, with a
+    /// fresh guid. The entity and every component presence
+    /// it already carries stay exactly as they are — this
+    /// adds only the PlayCanvas metadata record, so the
+    /// same Entity can carry pc.* presence and another
+    /// layer's components at once. Dead entities and
+    /// entities already recorded fail loudly; adopting
+    /// twice never aliases two records onto one entity.
+    pub fn adopt_entity(
+        &mut self,
+        entity: Entity,
+        name: &str,
+    ) -> PcResult<Entity> {
+        self.require_live("adopt entity")?;
+        if !self.app.world().is_alive(entity) {
+            return Err(PcError::DeadEntity(entity.to_bits()));
+        }
+        if self.record_index(entity).is_some() {
+            return Err(PcError::lifecycle(
+                "adopt entity",
+                "already-recorded",
+            ));
+        }
+        let guid = self.fresh_guid();
+        self.records.push(PcEntityRecord::new(
+            entity,
+            String::from(name),
+            guid,
+        ));
+        Ok(entity)
+    }
+
+    pub fn name(&self, entity: Entity) -> PcResult<String> {
+        let index = self.require_record(entity)?;
+        Ok(self.records[index].name.clone())
+    }
+
+    pub fn set_name(&mut self, entity: Entity, name: &str) -> PcResult<()> {
+        self.require_live("set name")?;
+        let index = self.require_record(entity)?;
+        self.records[index].name = String::from(name);
+        Ok(())
+    }
+
+    pub fn guid(&self, entity: Entity) -> PcResult<String> {
+        let index = self.require_record(entity)?;
+        Ok(self.records[index].guid.clone())
+    }
+
+    /// Entity.guid setter: re-points the index. Duplicate or
+    /// empty guid is loud (upstream silently aliases).
+    pub fn set_guid(&mut self, entity: Entity, guid: &str) -> PcResult<()> {
+        self.require_live("set guid")?;
+        if guid.is_empty() {
+            return Err(PcError::InvalidName(String::from(guid)));
+        }
+        let index = self.require_record(entity)?;
+        let mut i = 0usize;
+        while i < self.records.len() {
+            if i != index && self.records[i].guid.as_str() == guid {
+                return Err(PcError::DuplicateGuid(String::from(guid)));
+            }
+            i += 1;
+        }
+        self.records[index].guid = String::from(guid);
+        Ok(())
+    }
+
+    /// AppBase.getEntityFromIndex: global guid lookup.
+    pub fn get_entity_from_index(&self, guid: &str) -> Option<Entity> {
+        let mut i = 0usize;
+        while i < self.records.len() {
+            if self.records[i].guid.as_str() == guid {
+                return Some(self.records[i].entity);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Entity.findByGuid: only inside the subtree rooted at
+    /// `from` (self included), even though the index is global.
+    pub fn find_by_guid(&self, from: Entity, guid: &str) -> Option<Entity> {
+        let found = self.get_entity_from_index(guid)?;
+        if found == from || self.is_descendant_of(found, from) {
+            Some(found)
+        } else {
+            None
+        }
+    }
+
+    pub fn is_descendant_of(&self, entity: Entity, ancestor: Entity) -> bool {
+        let mut node = self.app.world().parent(entity);
+        while let Some(current) = node {
+            if current == ancestor {
+                return true;
+            }
+            node = self.app.world().parent(current);
+        }
+        false
+    }
+
+    /// GraphNode.path: ancestor names below the root, joined
+    /// with '/'; root and detached entities have empty path
+    /// for themselves (upstream: no parent, empty string).
+    pub fn path(&self, entity: Entity) -> PcResult<String> {
+        self.require_record(entity)?;
+        if self.app.world().parent(entity).is_none() {
+            return Ok(String::new());
+        }
+        let mut parts: Vec<String> = Vec::new();
+        let mut node = Some(entity);
+        while let Some(current) = node {
+            if current == self.root {
+                break;
+            }
+            let index = self.require_record(current)?;
+            parts.push(self.records[index].name.clone());
+            node = self.app.world().parent(current);
+        }
+        let mut out = String::new();
+        let mut i = parts.len();
+        while i > 0 {
+            i -= 1;
+            if !out.is_empty() {
+                out.push('/');
+            }
+            out.push_str(parts[i].as_str());
+        }
+        Ok(out)
+    }
+
+    // ---- tags ---------------------------------------------------
+
+    pub fn add_tag(&mut self, entity: Entity, tag: &str) -> PcResult<()> {
+        self.require_live("add tag")?;
+        if tag.is_empty() {
+            return Err(PcError::InvalidName(String::from(tag)));
+        }
+        let index = self.require_record(entity)?;
+        if !self.records[index].has_tag(tag) {
+            self.records[index].tags.push(String::from(tag));
+        }
+        Ok(())
+    }
+
+    pub fn remove_tag(&mut self, entity: Entity, tag: &str) -> PcResult<()> {
+        self.require_live("remove tag")?;
+        let index = self.require_record(entity)?;
+        let mut i = 0usize;
+        while i < self.records[index].tags.len() {
+            if self.records[index].tags[i].as_str() == tag {
+                self.records[index].tags.remove(i);
+                break;
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    pub fn has_tag(&self, entity: Entity, tag: &str) -> bool {
+        match self.record_index(entity) {
+            Some(index) => self.records[index].has_tag(tag),
+            None => false,
+        }
+    }
+
+    // ---- hierarchy ----------------------------------------------
+
+    /// GraphNode.addChild: reparents from any previous parent,
+    /// self-parenting and ancestor cycles are loud (hb_ecs
+    /// set_parent), enable wave fires on effective flips.
+    pub fn add_child(&mut self, parent: Entity, child: Entity) -> PcResult<()> {
+        self.require_live("add child")?;
+        self.require_record(parent)?;
+        self.require_record(child)?;
+        if child == self.root {
+            return Err(PcError::lifecycle("add root as child", "root"));
+        }
+        let before = self.snapshot_effective(child);
+        let old_parent = self.app.world().parent(child);
+        self.app
+            .world_mut()
+            .set_parent(child, Some(parent))
+            .map_err(|e| PcError::Host(format!("set_parent: {:?}", e)))?;
+        if let Some(old) = old_parent {
+            if old != parent {
+                self.events.push(PcEvent::ChildRemove {
+                    parent_bits: old.to_bits(),
+                    child_bits: child.to_bits(),
+                });
+            }
+        }
+        self.events.push(PcEvent::ChildInsert {
+            parent_bits: parent.to_bits(),
+            child_bits: child.to_bits(),
+        });
+        self.notify_transitions(child, &before)
+    }
+
+    /// GraphNode.removeChild / remove: detach. Effective
+    /// enabled drops and the disable wave fires (registered
+    /// deviation from the upstream stale flag).
+    pub fn remove_child(
+        &mut self,
+        parent: Entity,
+        child: Entity,
+    ) -> PcResult<()> {
+        self.require_live("remove child")?;
+        self.require_record(parent)?;
+        self.require_record(child)?;
+        if self.app.world().parent(child) != Some(parent) {
+            return Err(PcError::lifecycle(
+                "remove child of non-parent",
+                "hierarchy",
+            ));
+        }
+        let before = self.snapshot_effective(child);
+        self.app
+            .world_mut()
+            .set_parent(child, None)
+            .map_err(|e| PcError::Host(format!("set_parent: {:?}", e)))?;
+        self.events.push(PcEvent::ChildRemove {
+            parent_bits: parent.to_bits(),
+            child_bits: child.to_bits(),
+        });
+        self.notify_transitions(child, &before)
+    }
+
+    pub fn detach(&mut self, entity: Entity) -> PcResult<()> {
+        match self.app.world().parent(entity) {
+            Some(parent) => self.remove_child(parent, entity),
+            None => {
+                self.require_record(entity)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// GraphNode.enabled setter: same-value no-op; enabling
+    /// under a disabled ancestor flips the self flag only.
+    pub fn set_enabled(&mut self, entity: Entity, enabled: bool) -> PcResult<()> {
+        self.require_live("set enabled")?;
+        let index = self.require_record(entity)?;
+        if self.records[index].enabled_self == enabled {
+            return Ok(());
+        }
+        let before = self.snapshot_effective(entity);
+        self.records[index].enabled_self = enabled;
+        self.notify_transitions(entity, &before)
+    }
+
+    // ---- components ---------------------------------------------
+
+    fn require_system(&self, kind: PcComponentKind) -> PcResult<()> {
+        if self.systems.contains(kind) {
+            Ok(())
+        } else {
+            Err(PcError::UnknownComponentSystem(String::from(
+                kind.name(),
+            )))
+        }
+    }
+
+    /// Entity.addComponent(type, data): data reduced to
+    /// data.enabled; typed rows default-created per kind.
+    pub fn add_component(
+        &mut self,
+        entity: Entity,
+        kind: PcComponentKind,
+        enabled: bool,
+    ) -> PcResult<()> {
+        self.require_live("add component")?;
+        self.require_system(kind)?;
+        let index = self.require_record(entity)?;
+        if self.records[index].component_state(kind).is_some() {
+            return Err(PcError::DuplicateComponent {
+                entity_bits: entity.to_bits(),
+                kind: String::from(kind.name()),
+            });
+        }
+        self.app
+            .world_mut()
+            .insert_component(entity, kind.ecs_component_id())
+            .map_err(|e| PcError::Host(format!("insert_component: {:?}", e)))?;
+        let index = self.require_record(entity)?;
+        self.records[index]
+            .components
+            .push(PcComponentState { kind, enabled });
+        // Typed row for the deepened kinds, created inside
+        // initializeComponentData before onEnable.
+        self.insert_default_data(entity, kind);
+        // initializeComponentData order: enabled state set,
+        // onEnable if enabled && entity enabled, then the
+        // system 'add' event.
+        if enabled && self.is_enabled(entity) {
+            self.events.push(PcEvent::ComponentEnable {
+                entity_bits: entity.to_bits(),
+                kind,
+            });
+            self.fire_hook(HookSlot::Enable, entity, kind)?;
+            if kind == PcComponentKind::Script {
+                self.notify_script_state(entity, true)?;
+                self.post_initialize_scripts(entity)?;
+            }
+        }
+        self.events.push(PcEvent::ComponentAdd {
+            entity_bits: entity.to_bits(),
+            kind,
+        });
+        self.fire_hook(HookSlot::Add, entity, kind)
+    }
+
+    /// The string surface: addComponent('camera', ...).
+    pub fn add_component_by_name(
+        &mut self,
+        entity: Entity,
+        name: &str,
+        enabled: bool,
+    ) -> PcResult<()> {
+        match PcComponentKind::from_name(name) {
+            Some(kind) => self.add_component(entity, kind, enabled),
+            None => Err(PcError::UnknownComponentSystem(String::from(name))),
+        }
+    }
+
+    /// Entity.removeComponent(type): beforeremove, presence
+    /// deleted, 'remove' after; no component onDisable from
+    /// removal itself (script instances get disable+destroy).
+    pub fn remove_component(
+        &mut self,
+        entity: Entity,
+        kind: PcComponentKind,
+    ) -> PcResult<()> {
+        self.require_live("remove component")?;
+        self.require_system(kind)?;
+        let index = self.require_record(entity)?;
+        if self.records[index].component_state(kind).is_none() {
+            return Err(PcError::MissingComponent {
+                entity_bits: entity.to_bits(),
+                kind: String::from(kind.name()),
+            });
+        }
+        self.events.push(PcEvent::ComponentBeforeRemove {
+            entity_bits: entity.to_bits(),
+            kind,
+        });
+        self.fire_hook(HookSlot::BeforeRemove, entity, kind)?;
+        // Script onBeforeRemove: disable event before the
+        // destroy hook; already-disabled never twice.
+        if kind == PcComponentKind::Script
+            && self.component_enabled(entity, kind) == Ok(true)
+            && self.is_enabled(entity)
+        {
+            self.notify_script_state(entity, false)?;
+        }
+        // Typed row drops after beforeremove (data readable
+        // during it, upstream onBeforeRemove order); script
+        // instances receive destroy here.
+        self.remove_data(entity, kind)?;
+        self.app
+            .world_mut()
+            .remove_component(entity, kind.ecs_component_id())
+            .map_err(|e| PcError::Host(format!("remove_component: {:?}", e)))?;
+        let index = self.require_record(entity)?;
+        let mut i = 0usize;
+        while i < self.records[index].components.len() {
+            if self.records[index].components[i].kind == kind {
+                self.records[index].components.remove(i);
+                break;
+            }
+            i += 1;
+        }
+        self.events.push(PcEvent::ComponentRemove {
+            entity_bits: entity.to_bits(),
+            kind,
+        });
+        self.fire_hook(HookSlot::Remove, entity, kind)
+    }
+
+    pub fn remove_component_by_name(
+        &mut self,
+        entity: Entity,
+        name: &str,
+    ) -> PcResult<()> {
+        match PcComponentKind::from_name(name) {
+            Some(kind) => self.remove_component(entity, kind),
+            None => Err(PcError::UnknownComponentSystem(String::from(name))),
+        }
+    }
+
+    /// Presence authority is the ECS World, not the record.
+    pub fn has_component(&self, entity: Entity, kind: PcComponentKind) -> bool {
+        self.app
+            .world()
+            .has_component(entity, kind.ecs_component_id())
+    }
+
+    pub fn component_enabled(
+        &self,
+        entity: Entity,
+        kind: PcComponentKind,
+    ) -> PcResult<bool> {
+        let index = self.require_record(entity)?;
+        match self.records[index].component_state(kind) {
+            Some(state) => Ok(state.enabled),
+            None => Err(PcError::MissingComponent {
+                entity_bits: entity.to_bits(),
+                kind: String::from(kind.name()),
+            }),
+        }
+    }
+
+    /// Component.enabled setter: onEnable/onDisable only on
+    /// change and only while the entity is effectively
+    /// enabled (Component.onSetEnabled).
+    pub fn set_component_enabled(
+        &mut self,
+        entity: Entity,
+        kind: PcComponentKind,
+        enabled: bool,
+    ) -> PcResult<()> {
+        self.require_live("set component enabled")?;
+        let index = self.require_record(entity)?;
+        let mut slot: Option<usize> = None;
+        let mut i = 0usize;
+        while i < self.records[index].components.len() {
+            if self.records[index].components[i].kind == kind {
+                slot = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let slot = match slot {
+            Some(slot) => slot,
+            None => {
+                return Err(PcError::MissingComponent {
+                    entity_bits: entity.to_bits(),
+                    kind: String::from(kind.name()),
+                })
+            }
+        };
+        if self.records[index].components[slot].enabled == enabled {
+            return Ok(());
+        }
+        self.records[index].components[slot].enabled = enabled;
+        if self.is_enabled(entity) {
+            if enabled {
+                self.events.push(PcEvent::ComponentEnable {
+                    entity_bits: entity.to_bits(),
+                    kind,
+                });
+                self.fire_hook(HookSlot::Enable, entity, kind)?;
+            } else {
+                self.events.push(PcEvent::ComponentDisable {
+                    entity_bits: entity.to_bits(),
+                    kind,
+                });
+                self.fire_hook(HookSlot::Disable, entity, kind)?;
+            }
+            if kind == PcComponentKind::Script {
+                self.notify_script_state(entity, enabled)?;
+                if enabled {
+                    self.post_initialize_scripts(entity)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Components in insertion order (entity.c key order).
+    pub fn components_of(&self, entity: Entity) -> Vec<PcComponentState> {
+        match self.record_index(entity) {
+            Some(index) => self.records[index].components.clone(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Components in enable-notification order.
+    pub fn sorted_components_of(
+        &self,
+        entity: Entity,
+    ) -> Vec<PcComponentState> {
+        match self.record_index(entity) {
+            Some(index) => self.records[index].sorted_components(),
+            None => Vec::new(),
+        }
+    }
+
+    // ---- find ---------------------------------------------------
+
+    /// Entity.findComponent: first entity in the subtree
+    /// (self included, preorder) carrying the component.
+    pub fn find_component(
+        &self,
+        from: Entity,
+        kind: PcComponentKind,
+    ) -> Option<Entity> {
+        let nodes = self.subtree_preorder(from);
+        let mut i = 0usize;
+        while i < nodes.len() {
+            if self.has_component(nodes[i], kind) {
+                return Some(nodes[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn find_components(
+        &self,
+        from: Entity,
+        kind: PcComponentKind,
+    ) -> Vec<Entity> {
+        let nodes = self.subtree_preorder(from);
+        let mut out: Vec<Entity> = Vec::new();
+        let mut i = 0usize;
+        while i < nodes.len() {
+            if self.has_component(nodes[i], kind) {
+                out.push(nodes[i]);
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// GraphNode.findByName: first match in subtree preorder.
+    pub fn find_by_name(&self, from: Entity, name: &str) -> Option<Entity> {
+        let nodes = self.subtree_preorder(from);
+        let mut i = 0usize;
+        while i < nodes.len() {
+            if let Some(index) = self.record_index(nodes[i]) {
+                if self.records[index].name.as_str() == name {
+                    return Some(nodes[i]);
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// GraphNode.findByTag: entities carrying every queried
+    /// tag, subtree preorder.
+    pub fn find_by_tags(
+        &self,
+        from: Entity,
+        query: &[String],
+    ) -> Vec<Entity> {
+        let nodes = self.subtree_preorder(from);
+        let mut out: Vec<Entity> = Vec::new();
+        let mut i = 0usize;
+        while i < nodes.len() {
+            if let Some(index) = self.record_index(nodes[i]) {
+                if self.records[index].has_all_tags(query) {
+                    out.push(nodes[i]);
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// GraphNode.findByPath: child-name steps from `from`.
+    pub fn find_by_path(&self, from: Entity, path: &str) -> Option<Entity> {
+        let mut current = from;
+        let mut rest = path;
+        loop {
+            if rest.is_empty() {
+                return Some(current);
+            }
+            let (step, tail) = match rest.find('/') {
+                Some(at) => (&rest[..at], &rest[at + 1..]),
+                None => (rest, ""),
+            };
+            let children = self.app.world().children(current);
+            let mut next: Option<Entity> = None;
+            let mut i = 0usize;
+            while i < children.len() {
+                if let Some(index) = self.record_index(children[i]) {
+                    if self.records[index].name.as_str() == step {
+                        next = Some(children[i]);
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            current = next?;
+            rest = tail;
+        }
+    }
+
+}

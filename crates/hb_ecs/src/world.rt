@@ -1,0 +1,910 @@
+// World: structure authority (presence/ticks/hierarchy/Dirty/messages/
+// observers), from bevy_ecs world/mod.rs + hierarchy.rs. Typed values
+// live in macro columns, never type-erased here; deterministic serial.
+
+use crate::component::{
+    ComponentInfo, FieldInfo, Registry, StorageType, CHILDREN_COMPONENT_ID,
+    DIRTY_COMPONENT_ID, FIRST_USER_COMPONENT_ID, PARENT_COMPONENT_ID,
+};
+pub use crate::component::{ComponentSlot, RemovedRecord};
+use crate::entity::{Entity, EntityAllocator};
+use crate::error::{EcsError, EcsResult};
+use crate::message::{MessageCursor, MessageQueue, MessageRecord};
+use crate::observer::{ObserverEvent, ObserverRecord, ObserverRegistry};
+use crate::storage::SparseSetU32;
+use crate::tick::{ComponentTicks, Tick, CHECK_TICK_THRESHOLD};
+
+#[derive(Drop)]
+struct EntityRecord {
+    spawn_tick: Tick,
+    components: Vec<ComponentSlot>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct ResourceSlot {
+    ticks: ComponentTicks,
+}
+
+#[derive(Drop)]
+pub struct World {
+    allocator: EntityAllocator,
+    records: Vec<Option<EntityRecord>>,
+    pub(crate) registry: Registry,
+    pub(crate) tick: Tick,
+    last_change_tick: Tick, // Bevy last_change_tick (init 0, tick starts 1)
+    last_check_tick: Tick,
+    resources: Vec<Option<ResourceSlot>>,
+    parent_of: Vec<Option<Entity>>,
+    dirty_reasons: SparseSetU32,
+    messages: MessageQueue,
+    pub(crate) observers: ObserverRegistry,
+    pub(crate) observer_log: Vec<ObserverRecord>,
+    pub(crate) observer_depth: u32,
+    /// Handler-deferred structural commands (observer.rt flush).
+    pub(crate) observer_commands: crate::commands::Commands,
+    pub(crate) observer_applying: bool,
+    // Removed stream, double-buffered like Bevy (see clear_trackers).
+    removed_current: Vec<RemovedRecord>,
+    removed_previous: Vec<RemovedRecord>,
+}
+
+impl World {
+    pub fn new() -> World {
+        let mut registry = Registry::new();
+        // Builtin presence components (values kernel-owned; ids exist
+        // so queries/observers can filter on them like any component).
+        let _ = registry.register_builtin_component(ComponentInfo {
+            id: DIRTY_COMPONENT_ID,
+            name: "Dirty",
+            storage: StorageType::SparseSet,
+            fields: &[FieldInfo {
+                name: "reason",
+                type_name: "u32",
+                saved: false,
+                dirties: false,
+            }],
+        });
+        let _ = registry.register_builtin_component(ComponentInfo {
+            id: PARENT_COMPONENT_ID,
+            name: "Parent",
+            storage: StorageType::Table,
+            fields: &[FieldInfo {
+                name: "entity",
+                type_name: "Entity",
+                saved: true,
+                dirties: false,
+            }],
+        });
+        let _ = registry.register_builtin_component(ComponentInfo {
+            id: CHILDREN_COMPONENT_ID,
+            name: "Children",
+            storage: StorageType::Table,
+            fields: &[FieldInfo {
+                name: "entities",
+                type_name: "Vec<Entity>",
+                saved: false,
+                dirties: false,
+            }],
+        });
+        World {
+            allocator: EntityAllocator::new(),
+            records: Vec::new(),
+            registry,
+            tick: Tick::new(1),
+            last_change_tick: Tick::ZERO,
+            last_check_tick: Tick::ZERO,
+            resources: Vec::new(),
+            parent_of: Vec::new(),
+            dirty_reasons: SparseSetU32::new(),
+            messages: MessageQueue::new(),
+            observers: ObserverRegistry::new(),
+            observer_log: Vec::new(),
+            observer_depth: 0,
+            observer_commands: crate::commands::Commands::new(),
+            observer_applying: false,
+            removed_current: Vec::new(),
+            removed_previous: Vec::new(),
+        }
+    }
+
+    // -- registry -------------------------------------------------------
+
+    pub fn registry(&self) -> &Registry {
+        &self.registry
+    }
+
+    pub fn registry_mut(&mut self) -> &mut Registry {
+        &mut self.registry
+    }
+
+    // -- tick -----------------------------------------------------------
+
+    pub fn change_tick(&self) -> Tick {
+        self.tick
+    }
+
+    /// Advance the world tick, return the previous value. Host calls
+    /// once per schedule run; hb_app decides cadence, kernel counts.
+    pub fn increment_change_tick(&mut self) -> Tick {
+        self.tick.increment()
+    }
+
+    pub fn last_change_tick(&self) -> Tick {
+        self.last_change_tick
+    }
+
+    /// Clamp over-age ticks (Bevy check_change_ticks, threshold-gated;
+    /// also resource/spawn ticks). True if the scan ran. (P2 fix)
+    pub fn check_change_ticks(&mut self) -> bool {
+        let present = self.tick;
+        if present.get().wrapping_sub(self.last_check_tick.get())
+            < CHECK_TICK_THRESHOLD
+        {
+            return false;
+        }
+        let mut i = 0usize;
+        while i < self.records.len() {
+            if let Some(Some(record)) = self.records.get_mut(i) {
+                record.spawn_tick.check_tick(present);
+                let mut j = 0usize;
+                while j < record.components.len() {
+                    if let Some(slot) = record.components.get_mut(j) {
+                        slot.ticks.check_ticks(present);
+                    }
+                    j = j.saturating_add(1);
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        let mut r = 0usize;
+        while r < self.resources.len() {
+            if let Some(Some(slot)) = self.resources.get_mut(r) {
+                slot.ticks.check_ticks(present);
+            }
+            r = r.saturating_add(1);
+        }
+        self.last_check_tick = present;
+        true
+    }
+
+    /// Bevy clear_trackers: rotate removed buffers (not forget all)
+    /// and advance tick into last_change_tick. (P2 fix)
+    pub fn clear_trackers(&mut self) {
+        self.removed_previous.clear();
+        let mut i = 0usize;
+        while i < self.removed_current.len() {
+            if let Some(record) = self.removed_current.get(i) {
+                self.removed_previous.push(*record);
+            }
+            i = i.saturating_add(1);
+        }
+        self.removed_current.clear();
+        self.last_change_tick = self.increment_change_tick();
+    }
+
+    // -- entities -------------------------------------------------------
+
+    pub fn entity_count(&self) -> usize {
+        self.allocator.len()
+    }
+
+    pub fn is_alive(&self, entity: Entity) -> bool {
+        self.allocator.is_alive(entity)
+    }
+
+    pub fn alive_entities(&self) -> Vec<Entity> {
+        self.allocator.alive_entities()
+    }
+
+    fn ensure_record_capacity(&mut self, index: u32) {
+        let need = (index as usize).saturating_add(1);
+        while self.records.len() < need {
+            self.records.push(None);
+        }
+        while self.parent_of.len() < need {
+            self.parent_of.push(None);
+        }
+    }
+
+    pub fn spawn_empty(&mut self) -> Entity {
+        let entity = self.allocator.alloc();
+        self.ensure_record_capacity(entity.index());
+        if let Some(place) = self.records.get_mut(entity.index() as usize) {
+            *place = Some(EntityRecord {
+                spawn_tick: self.tick,
+                components: Vec::new(),
+            });
+        }
+        entity
+    }
+
+    pub fn spawn_batch_empty(&mut self, count: usize) -> Vec<Entity> {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < count {
+            out.push(self.spawn_empty());
+            i = i.saturating_add(1);
+        }
+        out
+    }
+
+    /// Reserve a handle for Commands; not alive until applied.
+    pub fn reserve_entity(&mut self) -> Entity {
+        let entity = self.allocator.reserve();
+        self.ensure_record_capacity(entity.index());
+        entity
+    }
+
+    pub fn activate_reserved(&mut self, entity: Entity) -> EcsResult<Entity> {
+        self.allocator.activate(entity)?;
+        self.ensure_record_capacity(entity.index());
+        if let Some(place) = self.records.get_mut(entity.index() as usize) {
+            *place = Some(EntityRecord {
+                spawn_tick: self.tick,
+                components: Vec::new(),
+            });
+        }
+        Ok(entity)
+    }
+
+    /// Release a reserved handle that will never be activated
+    /// (cleared Commands queue); the slot returns to the free list.
+    pub fn release_reserved(&mut self, entity: Entity) -> EcsResult<()> {
+        self.allocator.release_reserved(entity)
+    }
+
+    pub fn spawn_tick(&self, entity: Entity) -> Option<Tick> {
+        if !self.is_alive(entity) {
+            return None;
+        }
+        match self.records.get(entity.index() as usize) {
+            Some(Some(record)) => Some(record.spawn_tick),
+            _ => None,
+        }
+    }
+
+    /// Despawn one entity: removes all components (observers + removal
+    /// records), detaches from parent, orphans children (stay alive),
+    /// clears Dirty, frees index. Returns removed component ids.
+    pub fn despawn(&mut self, entity: Entity) -> EcsResult<Vec<u32>> {
+        if !self.is_alive(entity) {
+            return Err(EcsError::EntityNotAlive {
+                index: entity.index(),
+                generation: entity.generation(),
+            });
+        }
+        // Orphan children first, while parent links are intact.
+        let children = self.children(entity);
+        let mut i = 0usize;
+        while i < children.len() {
+            if let Some(child) = children.get(i) {
+                self.set_parent_inner(*child, None)?;
+            }
+            i = i.saturating_add(1);
+        }
+        if self.parent(entity).is_some() {
+            self.set_parent_inner(entity, None)?;
+        }
+        let removed = self.components_of(entity);
+        // Bevy lifecycle order on despawn (P2 fix): Despawn for every
+        // component, then Discard, then Remove — all before presence
+        // goes away. No components: one component-less Despawn.
+        if removed.is_empty() {
+            self.fire_observers(ObserverEvent::Despawn, Some(entity), None)?;
+        }
+        let phases = [
+            ObserverEvent::Despawn,
+            ObserverEvent::Discard,
+            ObserverEvent::Remove,
+        ];
+        let mut p = 0usize;
+        while p < phases.len() {
+            if let Some(event) = phases.get(p) {
+                let mut j = 0usize;
+                while j < removed.len() {
+                    if let Some(component) = removed.get(j) {
+                        self.fire_observers(*event, Some(entity), Some(*component))?;
+                    }
+                    j = j.saturating_add(1);
+                }
+            }
+            p = p.saturating_add(1);
+        }
+        let mut j = 0usize;
+        while j < removed.len() {
+            if let Some(component) = removed.get(j) {
+                self.record_removal(entity, *component);
+            }
+            j = j.saturating_add(1);
+        }
+        if let Some(place) = self.records.get_mut(entity.index() as usize) {
+            *place = None;
+        }
+        self.dirty_reasons.remove(entity.index());
+        self.allocator.free(entity)?;
+        Ok(removed)
+    }
+
+    /// Despawn a whole subtree postorder: children in index order, each
+    /// child's subtree before the next sibling, root last. Returns
+    /// every despawned entity in despawn order.
+    pub fn despawn_recursive(&mut self, entity: Entity) -> EcsResult<Vec<Entity>> {
+        if !self.is_alive(entity) {
+            return Err(EcsError::EntityNotAlive {
+                index: entity.index(),
+                generation: entity.generation(),
+            });
+        }
+        // Snapshot first (despawn mutates parent links). Stack walk
+        // pushing children in index order pops siblings in reverse;
+        // despawning the collected list in reverse therefore restores
+        // index order per sibling group. (Plain reverse of a preorder
+        // walk — the old code — despawned siblings in reverse index
+        // order, against this doc; ledger §7 candidate 4.)
+        let mut order = Vec::new();
+        let mut stack = Vec::new();
+        stack.push(entity);
+        while let Some(node) = stack.pop() {
+            order.push(node);
+            let children = self.children(node);
+            let mut i = 0usize;
+            while i < children.len() {
+                if let Some(child) = children.get(i) { stack.push(*child); }
+                i = i.saturating_add(1);
+            }
+        }
+        let mut despawned = Vec::new();
+        let mut i = order.len();
+        while i > 0 {
+            i = i.saturating_sub(1);
+            if let Some(target) = order.get(i) {
+                if self.is_alive(*target) {
+                    self.despawn(*target)?;
+                    despawned.push(*target);
+                }
+            }
+        }
+        Ok(despawned)
+    }
+
+    fn collect_subtree(&self, entity: Entity, out: &mut Vec<Entity>) {
+        out.push(entity);
+        let children = self.children(entity);
+        let mut i = 0usize;
+        while i < children.len() {
+            if let Some(child) = children.get(i) {
+                self.collect_subtree(*child, out);
+            }
+            i = i.saturating_add(1);
+        }
+    }
+
+    // -- components -----------------------------------------------------
+
+    fn require_alive(&self, entity: Entity) -> EcsResult<()> {
+        if self.is_alive(entity) {
+            Ok(())
+        } else {
+            Err(EcsError::EntityNotAlive {
+                index: entity.index(),
+                generation: entity.generation(),
+            })
+        }
+    }
+
+    fn require_component(&self, component: u32) -> EcsResult<()> {
+        if self.registry.has_component(component) {
+            Ok(())
+        } else {
+            Err(EcsError::UnknownComponentId(component))
+        }
+    }
+
+    pub fn has_component(&self, entity: Entity, component: u32) -> bool {
+        self.component_ticks(entity, component).is_some()
+    }
+
+    pub fn component_ticks(&self, entity: Entity, component: u32) -> Option<ComponentTicks> {
+        if !self.is_alive(entity) {
+            return None;
+        }
+        match self.records.get(entity.index() as usize) {
+            Some(Some(record)) => {
+                let mut i = 0usize;
+                while i < record.components.len() {
+                    if let Some(slot) = record.components.get(i) {
+                        if slot.component == component {
+                            return Some(slot.ticks);
+                        }
+                        if slot.component > component {
+                            return None;
+                        }
+                    }
+                    i = i.saturating_add(1);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Component ids on an entity, ascending. Empty for dead entities.
+    pub fn components_of(&self, entity: Entity) -> Vec<u32> {
+        let mut out = Vec::new();
+        if !self.is_alive(entity) {
+            return out;
+        }
+        if let Some(Some(record)) = self.records.get(entity.index() as usize) {
+            let mut i = 0usize;
+            while i < record.components.len() {
+                if let Some(slot) = record.components.get(i) {
+                    out.push(slot.component);
+                }
+                i = i.saturating_add(1);
+            }
+        }
+        out
+    }
+
+    /// Insert presence: new = added/changed now, Add then Insert fire;
+    /// existing = Discard, changed now, Insert (Bevy). True if already
+    /// present. Builtin ids refused (side-table desync, P2): use
+    /// mark_dirty / set_parent; internals use the _inner form.
+    pub fn insert_component(&mut self, entity: Entity, component: u32) -> EcsResult<bool> {
+        if component < FIRST_USER_COMPONENT_ID {
+            return Err(EcsError::ReservedComponentId(component));
+        }
+        self.insert_component_inner(entity, component)
+    }
+
+    fn insert_component_inner(&mut self, entity: Entity, component: u32) -> EcsResult<bool> {
+        self.require_alive(entity)?;
+        self.require_component(component)?;
+        let now = self.tick;
+        let mut was_present = false;
+        if let Some(Some(record)) = self.records.get_mut(entity.index() as usize) {
+            let mut pos = record.components.len();
+            let mut i = 0usize;
+            while i < record.components.len() {
+                if let Some(slot) = record.components.get(i) {
+                    if slot.component == component {
+                        was_present = true;
+                        pos = i;
+                        break;
+                    }
+                    if slot.component > component {
+                        pos = i;
+                        break;
+                    }
+                }
+                i = i.saturating_add(1);
+            }
+            if was_present {
+                if let Some(slot) = record.components.get_mut(pos) {
+                    slot.ticks.changed = now;
+                }
+            } else {
+                record.components.insert(
+                    pos,
+                    ComponentSlot {
+                        component,
+                        ticks: ComponentTicks::new(now),
+                    },
+                );
+            }
+        }
+        if was_present {
+            // Discard for the replaced value, before Insert of the new
+            // one (Bevy counterpart pairing). Presence/ticks above are
+            // already updated; the column layer swaps the value after
+            // this call returns, so observers still see the old value.
+            self.fire_observers(ObserverEvent::Discard, Some(entity), Some(component))?;
+        } else {
+            self.fire_observers(ObserverEvent::Add, Some(entity), Some(component))?;
+        }
+        self.fire_observers(ObserverEvent::Insert, Some(entity), Some(component))?;
+        Ok(was_present)
+    }
+
+    /// Remove presence: false if not present (Bevy Option), loud error
+    /// on dead entity / unknown id. Builtin ids refused like insert.
+    pub fn remove_component(&mut self, entity: Entity, component: u32) -> EcsResult<bool> {
+        if component < FIRST_USER_COMPONENT_ID {
+            return Err(EcsError::ReservedComponentId(component));
+        }
+        self.remove_component_inner(entity, component)
+    }
+
+    fn remove_component_inner(&mut self, entity: Entity, component: u32) -> EcsResult<bool> {
+        self.require_alive(entity)?;
+        self.require_component(component)?;
+        if !self.has_component(entity, component) {
+            return Ok(false);
+        }
+        // Bevy order: Discard, then Remove, both before the component
+        // is actually removed (P2 scan; P1 fired Remove after).
+        self.fire_observers(ObserverEvent::Discard, Some(entity), Some(component))?;
+        self.fire_observers(ObserverEvent::Remove, Some(entity), Some(component))?;
+        let mut removed = false;
+        if let Some(Some(record)) = self.records.get_mut(entity.index() as usize) {
+            let mut i = 0usize;
+            while i < record.components.len() {
+                if let Some(slot) = record.components.get(i) {
+                    if slot.component == component {
+                        record.components.remove(i);
+                        removed = true;
+                        break;
+                    }
+                    if slot.component > component {
+                        break;
+                    }
+                }
+                i = i.saturating_add(1);
+            }
+        }
+        if removed {
+            self.record_removal(entity, component);
+            if component == DIRTY_COMPONENT_ID {
+                // An observer reaction may have re-marked Dirty while
+                // Discard/Remove fired; presence is gone now, so the
+                // reason side table must not keep claiming dirty.
+                self.dirty_reasons.remove(entity.index());
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Mark an existing component changed without replacing its value
+    /// (the column layer calls this after in-place mutation).
+    pub fn mark_component_changed(&mut self, entity: Entity, component: u32) -> EcsResult<()> {
+        self.require_alive(entity)?;
+        self.require_component(component)?;
+        let now = self.tick;
+        if let Some(Some(record)) = self.records.get_mut(entity.index() as usize) {
+            let mut i = 0usize;
+            while i < record.components.len() {
+                if let Some(slot) = record.components.get_mut(i) {
+                    if slot.component == component {
+                        slot.ticks.changed = now;
+                        return Ok(());
+                    }
+                }
+                i = i.saturating_add(1);
+            }
+        }
+        Err(EcsError::ComponentNotPresent {
+            entity_index: entity.index(),
+            component,
+        })
+    }
+
+    fn record_removal(&mut self, entity: Entity, component: u32) {
+        self.removed_current.push(RemovedRecord {
+            entity,
+            component,
+            tick: self.tick,
+        });
+    }
+
+    /// Removals since `last_run` (optionally one component), in order,
+    /// across both buffers. Bevy RemovedComponents stream; generation
+    /// distinguishes respawned entities (P2 reclassification).
+    pub fn removed_since(
+        &self,
+        last_run: Tick,
+        component: Option<u32>,
+    ) -> Vec<RemovedRecord> {
+        let mut out = Vec::new();
+        self.collect_removed(&self.removed_previous, last_run, component, &mut out);
+        self.collect_removed(&self.removed_current, last_run, component, &mut out);
+        out
+    }
+
+    fn collect_removed(
+        &self,
+        buffer: &Vec<RemovedRecord>,
+        last_run: Tick,
+        component: Option<u32>,
+        out: &mut Vec<RemovedRecord>,
+    ) {
+        let mut i = 0usize;
+        while i < buffer.len() {
+            if let Some(record) = buffer.get(i) {
+                let wanted = match component {
+                    None => true,
+                    Some(id) => record.component == id,
+                };
+                if wanted && record.tick.is_newer_than(last_run, self.tick) {
+                    out.push(*record);
+                }
+            }
+            i = i.saturating_add(1);
+        }
+    }
+
+    // -- resources ------------------------------------------------------
+
+    fn ensure_resource_capacity(&mut self, resource: u32) {
+        let need = (resource as usize).saturating_add(1);
+        while self.resources.len() < need {
+            self.resources.push(None);
+        }
+    }
+
+    pub fn has_resource(&self, resource: u32) -> bool {
+        match self.resources.get(resource as usize) {
+            Some(Some(_)) => true,
+            _ => false,
+        }
+    }
+
+    pub fn resource_ticks(&self, resource: u32) -> Option<ComponentTicks> {
+        match self.resources.get(resource as usize) {
+            Some(Some(slot)) => Some(slot.ticks),
+            _ => None,
+        }
+    }
+
+    /// Insert/replace resource presence. Returns true if it replaced an
+    /// existing resource. Unknown resource id is a loud error.
+    pub fn insert_resource(&mut self, resource: u32) -> EcsResult<bool> {
+        if !self.registry.has_resource(resource) {
+            return Err(EcsError::UnknownResourceId(resource));
+        }
+        self.ensure_resource_capacity(resource);
+        let now = self.tick;
+        let mut replaced = false;
+        if let Some(place) = self.resources.get_mut(resource as usize) {
+            match place {
+                Some(slot) => {
+                    slot.ticks.changed = now;
+                    replaced = true;
+                }
+                None => {
+                    *place = Some(ResourceSlot {
+                        ticks: ComponentTicks::new(now),
+                    });
+                }
+            }
+        }
+        Ok(replaced)
+    }
+
+    pub fn remove_resource(&mut self, resource: u32) -> EcsResult<bool> {
+        if !self.registry.has_resource(resource) {
+            return Err(EcsError::UnknownResourceId(resource));
+        }
+        let mut removed = false;
+        if let Some(place) = self.resources.get_mut(resource as usize) {
+            if place.is_some() {
+                *place = None;
+                removed = true;
+            }
+        }
+        Ok(removed)
+    }
+
+    pub fn mark_resource_changed(&mut self, resource: u32) -> EcsResult<()> {
+        if !self.registry.has_resource(resource) {
+            return Err(EcsError::UnknownResourceId(resource));
+        }
+        let now = self.tick;
+        if let Some(Some(slot)) = self.resources.get_mut(resource as usize) {
+            slot.ticks.changed = now;
+            return Ok(());
+        }
+        Err(EcsError::ResourceNotPresent(resource))
+    }
+
+    // -- hierarchy ------------------------------------------------------
+
+    pub fn parent(&self, entity: Entity) -> Option<Entity> {
+        if !self.is_alive(entity) {
+            return None;
+        }
+        match self.parent_of.get(entity.index() as usize) {
+            Some(parent) => *parent,
+            None => None,
+        }
+    }
+
+    /// Children in index order.
+    pub fn children(&self, entity: Entity) -> Vec<Entity> {
+        let mut out = Vec::new();
+        if !self.is_alive(entity) {
+            return out;
+        }
+        let alive = self.alive_entities();
+        let mut i = 0usize;
+        while i < alive.len() {
+            if let Some(candidate) = alive.get(i) {
+                if self.parent(*candidate) == Some(entity) {
+                    out.push(*candidate);
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        out
+    }
+
+    /// Set/clear parent, maintaining Parent/Children presence both
+    /// sides. Self-parenting/cycles: loud error, hierarchy unchanged.
+    pub fn set_parent(&mut self, child: Entity, parent: Option<Entity>) -> EcsResult<()> {
+        self.require_alive(child)?;
+        if let Some(p) = parent {
+            self.require_alive(p)?;
+            if p == child {
+                return Err(EcsError::InvalidParent {
+                    child_index: child.index(),
+                    parent_index: p.index(),
+                });
+            }
+            // Walk up from the new parent; meeting the child is a cycle.
+            let mut cursor = Some(p);
+            while let Some(node) = cursor {
+                if node == child {
+                    return Err(EcsError::InvalidParent {
+                        child_index: child.index(),
+                        parent_index: p.index(),
+                    });
+                }
+                cursor = self.parent(node);
+            }
+        }
+        self.set_parent_inner(child, parent)
+    }
+
+    fn set_parent_inner(&mut self, child: Entity, parent: Option<Entity>) -> EcsResult<()> {
+        let old_parent = self.parent(child);
+        if old_parent == parent {
+            return Ok(());
+        }
+        if let Some(place) = self.parent_of.get_mut(child.index() as usize) {
+            *place = parent;
+        }
+        match parent {
+            Some(p) => {
+                self.insert_component_inner(child, PARENT_COMPONENT_ID)?;
+                self.insert_component_inner(p, CHILDREN_COMPONENT_ID)?;
+            }
+            None => {
+                self.remove_component_inner(child, PARENT_COMPONENT_ID)?;
+            }
+        }
+        if let Some(old) = old_parent {
+            if self.is_alive(old) && self.children(old).is_empty() {
+                self.remove_component_inner(old, CHILDREN_COMPONENT_ID)?;
+            }
+        }
+        Ok(())
+    }
+
+    // -- dirty ----------------------------------------------------------
+
+    pub fn is_dirty(&self, entity: Entity) -> bool {
+        self.is_alive(entity) && self.dirty_reasons.contains(entity.index())
+    }
+
+    pub fn dirty_reason(&self, entity: Entity) -> Option<u32> {
+        if !self.is_alive(entity) {
+            return None;
+        }
+        self.dirty_reasons.get(entity.index())
+    }
+
+    /// Mark Dirty with a reason code; `propagate` marks descendants
+    /// too. Returns count marked/re-marked; presence is queryable.
+    pub fn mark_dirty(
+        &mut self,
+        entity: Entity,
+        reason: u32,
+        propagate: bool,
+    ) -> EcsResult<usize> {
+        self.require_alive(entity)?;
+        let mut targets = Vec::new();
+        if propagate {
+            self.collect_subtree(entity, &mut targets);
+        } else {
+            targets.push(entity);
+        }
+        let mut marked = 0usize;
+        let mut i = 0usize;
+        while i < targets.len() {
+            if let Some(target) = targets.get(i) {
+                if self.is_alive(*target) {
+                    self.dirty_reasons.insert(target.index(), reason);
+                    self.insert_component_inner(*target, DIRTY_COMPONENT_ID)?;
+                    marked = marked.saturating_add(1);
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        Ok(marked)
+    }
+
+    pub fn clear_dirty(&mut self, entity: Entity) -> EcsResult<bool> {
+        self.require_alive(entity)?;
+        let was = self.dirty_reasons.remove(entity.index()).is_some();
+        if was {
+            self.remove_component_inner(entity, DIRTY_COMPONENT_ID)?;
+        }
+        Ok(was)
+    }
+
+    /// All Dirty entities in index order.
+    pub fn dirty_entities(&self) -> Vec<Entity> {
+        let mut out = Vec::new();
+        let alive = self.alive_entities();
+        let mut i = 0usize;
+        while i < alive.len() {
+            if let Some(entity) = alive.get(i) {
+                if self.is_dirty(*entity) {
+                    out.push(*entity);
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        out
+    }
+
+    pub fn clear_all_dirty(&mut self) -> EcsResult<usize> {
+        let dirty = self.dirty_entities();
+        let mut cleared = 0usize;
+        let mut i = 0usize;
+        while i < dirty.len() {
+            if let Some(entity) = dirty.get(i) {
+                if self.clear_dirty(*entity)? {
+                    cleared = cleared.saturating_add(1);
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        Ok(cleared)
+    }
+
+    // -- messages -------------------------------------------------------
+
+    /// Write a message. Unknown message id or dead target is a loud
+    /// error. Message observers fire immediately after the write.
+    pub fn send_message(
+        &mut self,
+        message: u32,
+        target: Option<Entity>,
+        payload_slot: u32,
+    ) -> EcsResult<MessageRecord> {
+        if !self.registry.has_message(message) {
+            return Err(EcsError::UnknownMessageId(message));
+        }
+        if let Some(entity) = target {
+            self.require_alive(entity)?;
+        }
+        let record = self
+            .messages
+            .write(message, self.tick.get(), target, payload_slot);
+        self.fire_observers(ObserverEvent::Message(message), target, None)?;
+        Ok(record)
+    }
+
+    pub fn update_messages(&mut self) {
+        self.messages.update();
+    }
+
+    pub fn read_messages(&self, cursor: &mut MessageCursor) -> Vec<MessageRecord> {
+        self.messages.read(cursor)
+    }
+
+    /// Peek how many records `cursor` has missed (rotated out unread);
+    /// accumulated total lives on `cursor.missed_messages` after reads.
+    pub fn missed_messages(&self, cursor: &MessageCursor) -> u64 {
+        self.messages.missed_messages(cursor)
+    }
+
+    pub fn message_cursor_at_tail(&self) -> MessageCursor {
+        MessageCursor::at_tail(&self.messages)
+    }
+
+    pub fn buffered_message_count(&self) -> usize {
+        self.messages.buffered_count()
+    }
+
+}

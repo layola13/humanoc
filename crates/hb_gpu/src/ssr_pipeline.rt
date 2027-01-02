@@ -1,0 +1,182 @@
+// hb_gpu::ssr_pipeline — Vulkan resources for the fast
+// SSR pass (line3, 2026-12-31; docs/FAST_PIPELINE.md
+// section 4): four-binding descriptor (uniform +
+// scene/depth/normal combined samplers, the registered
+// ssr_pass contract; fog_depth create_pass_descriptor
+// caps at two bindings, so this pass owns its descriptor
+// builder, same form as fog_upsample_pipeline).
+// Render pass / framebuffer / pipeline / submission /
+// image upload reuse fog_depth + fog_upsample_pipeline
+// helpers (single colour attachment left
+// colour-attachment for the readback copy). Scene and
+// depth views are rewritten per probe case between
+// fence-separated submissions. bob traced remains the
+// sole acceptance truth; GPU frames enter no
+// preview/ledger/verify.
+
+use crate::fog_depth::{
+    buffer_write, image_write, DescriptorImageInfo, PassDescriptor,
+};
+use crate::geometry::{
+    DescriptorBufferInfo, DescriptorPoolCreateInfo,
+    DescriptorPoolSize, DescriptorSetAllocateInfo,
+    DescriptorSetLayoutBinding, DescriptorSetLayoutCreateInfo,
+    HostBuffer, WriteDescriptorSet,
+};
+use crate::pipeline::err_at;
+use crate::probe::ProbeOutcome;
+use crate::ssr_pass::{
+    SSR_BINDING_DEPTH, SSR_BINDING_NORMAL, SSR_BINDING_SCENE,
+    SSR_BINDING_UNIFORM,
+};
+use crate::sys::*;
+
+fn sampled_info(sampler: VkHandle, view: VkHandle) -> DescriptorImageInfo {
+    DescriptorImageInfo {
+        sampler,
+        image_view: view,
+        image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    }
+}
+
+/// Views bound at creation; scene/depth rewritten per
+/// case (rewrite_ssr_images).
+#[derive(Drop, Clone, Copy)]
+pub struct SsrViews {
+    pub scene: VkHandle,
+    pub depth: VkHandle,
+    pub normal: VkHandle,
+}
+
+/// Four-binding descriptor: uniform binding0 + three
+/// combined image samplers bindings1..3, fragment stage,
+/// nearest/clamp sampler carried in the writes (march
+/// taps are texel-addressed, ssr_pass contract).
+pub unsafe fn create_ssr_descriptor(
+    device: VkHandle,
+    uniform: &HostBuffer,
+    sampler: VkHandle,
+    views: &SsrViews,
+) -> Result<PassDescriptor, ProbeOutcome> {
+    let empty_binding = DescriptorSetLayoutBinding {
+        binding: 0,
+        descriptor_type: 0,
+        descriptor_count: 0,
+        stage_flags: 0,
+        p_immutable_samplers: std::ptr::null(),
+    };
+    let mut layout_bindings = [empty_binding; 4];
+    let binding_numbers = [
+        SSR_BINDING_UNIFORM,
+        SSR_BINDING_SCENE,
+        SSR_BINDING_DEPTH,
+        SSR_BINDING_NORMAL,
+    ];
+    let mut i = 0usize;
+    while i < 4 {
+        layout_bindings[i] = DescriptorSetLayoutBinding {
+            binding: binding_numbers[i],
+            descriptor_type: if i == 0 {
+                VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+            } else {
+                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+            },
+            descriptor_count: 1,
+            stage_flags: VK_SHADER_STAGE_FRAGMENT,
+            p_immutable_samplers: std::ptr::null(),
+        };
+        i += 1;
+    }
+    let layout_info = DescriptorSetLayoutCreateInfo {
+        s_type: ST_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        binding_count: 4,
+        p_bindings: layout_bindings.as_ptr(),
+    };
+    let mut layout: VkHandle = 0;
+    let r = vkCreateDescriptorSetLayout(
+        device,
+        &layout_info as *const DescriptorSetLayoutCreateInfo as *const u8,
+        std::ptr::null(),
+        &mut layout,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateDescriptorSetLayout(ssr)", r));
+    }
+    let pool_sizes = [
+        DescriptorPoolSize {
+            descriptor_type: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            descriptor_count: 1,
+        },
+        DescriptorPoolSize {
+            descriptor_type: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            descriptor_count: 3,
+        },
+    ];
+    let pool_info = DescriptorPoolCreateInfo {
+        s_type: ST_DESCRIPTOR_POOL_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        max_sets: 1,
+        pool_size_count: 2,
+        p_pool_sizes: pool_sizes.as_ptr(),
+    };
+    let mut pool: VkHandle = 0;
+    let r = vkCreateDescriptorPool(
+        device,
+        &pool_info as *const DescriptorPoolCreateInfo as *const u8,
+        std::ptr::null(),
+        &mut pool,
+    );
+    if r != VK_SUCCESS {
+        vkDestroyDescriptorSetLayout(device, layout, std::ptr::null());
+        return Err(err_at("vkCreateDescriptorPool(ssr)", r));
+    }
+    let alloc_info = DescriptorSetAllocateInfo {
+        s_type: ST_DESCRIPTOR_SET_ALLOCATE_INFO,
+        p_next: std::ptr::null(),
+        descriptor_pool: pool,
+        descriptor_set_count: 1,
+        p_set_layouts: &layout,
+    };
+    let mut set: VkHandle = 0;
+    let r = vkAllocateDescriptorSets(
+        device,
+        &alloc_info as *const DescriptorSetAllocateInfo as *const u8,
+        &mut set,
+    );
+    if r != VK_SUCCESS {
+        vkDestroyDescriptorPool(device, pool, std::ptr::null());
+        vkDestroyDescriptorSetLayout(device, layout, std::ptr::null());
+        return Err(err_at("vkAllocateDescriptorSets(ssr)", r));
+    }
+    let descriptor = PassDescriptor { layout, pool, set };
+    let buffer_info = DescriptorBufferInfo {
+        buffer: uniform.buffer,
+        offset: 0,
+        range: uniform.size,
+    };
+    let scene_info = sampled_info(sampler, views.scene);
+    let depth_info = sampled_info(sampler, views.depth);
+    let normal_info = sampled_info(sampler, views.normal);
+    let mut writes = [
+        buffer_write(SSR_BINDING_UNIFORM, &buffer_info),
+        image_write(SSR_BINDING_SCENE, &scene_info),
+        image_write(SSR_BINDING_DEPTH, &depth_info),
+        image_write(SSR_BINDING_NORMAL, &normal_info),
+    ];
+    let mut i = 0usize;
+    while i < writes.len() {
+        writes[i].dst_set = set;
+        i += 1;
+    }
+    vkUpdateDescriptorSets(
+        device,
+        writes.len() as u32,
+        writes.as_ptr() as *const WriteDescriptorSet as *const u8,
+        0,
+        std::ptr::null(),
+    );
+    Ok(descriptor)
+}

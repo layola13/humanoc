@@ -1,0 +1,680 @@
+// SPIR-V module builder: section-buffered emission in the
+// spec's logical layout order (capabilities, extensions,
+// ext-inst imports, memory model, entry points, execution
+// modes, debug names, annotations, types/constants/globals,
+// functions), so callers may declare in source order (entry
+// point before the function body, decorations before types)
+// and still get a layout-valid word stream. Ids are allocated
+// sequentially from 1; the header bound is next_id at finish.
+//
+// Honesty scope: this is an emitter, not a GLSL/WGSL compiler.
+// It encodes what the caller asks for and validates the
+// structural contract it can check locally (known ids,
+// section/state machine, composite arity for types it built,
+// duplicate entry points, interface variables). It does not
+// type-check operand compatibility the way spirv-val / a
+// driver does; finish() runs validate::validate_module over
+// the assembled words so builder and validator cannot drift
+// silently, and the SwiftShader probe (probe.ml) is the
+// loadability evidence. GLSL/WGSL lowering stays blocked in
+// blocked.rt, never faked through this builder.
+
+use crate::error::{check, str_of, SpirvError, SpirvResult};
+use crate::opcodes::{
+    AddressingModel, BuiltIn, Capability, Decoration, ExecutionMode,
+    ExecutionModel, MemoryModel, Opcode, SourceLanguage,
+};
+
+pub const SPIRV_MAGIC: u32 = 0x0723_0203;
+pub const SPIRV_VERSION_1_0: u32 = 0x0001_0000;
+pub const SPIRV_VERSION_1_3: u32 = 0x0001_0300;
+pub const SPIRV_VERSION_1_6: u32 = 0x0001_0600;
+// Generator word 0: hand/emitter-written, no registered tool
+// claimed (same convention as hb_gpu::shader).
+pub const GENERATOR_NONE: u32 = 0;
+
+pub type Id = u32;
+
+pub(crate) fn push_inst(words: &mut Vec<u32>, op: Opcode, operands: &[u32]) {
+    let wc = (operands.len() + 1) as u32;
+    words.push((wc << 16) | op.code());
+    let mut i = 0usize;
+    while i < operands.len() {
+        words.push(operands[i]);
+        i += 1;
+    }
+}
+
+// Literal string operand words: NUL-terminated, padded to a
+// word boundary ("main" is two words; SwiftShader rejected
+// the one-word spelling, see hb_gpu::shader).
+pub fn string_words(s: &str) -> SpirvResult<Vec<u32>> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == 0 {
+            return Err(SpirvError::new(
+                "SPIR-V literal string contains NUL",
+            ));
+        }
+        i += 1;
+    }
+    let total = bytes.len() + 1;
+    let nwords = (total + 3) / 4;
+    let mut out: Vec<u32> = Vec::new();
+    let mut w = 0usize;
+    while w < nwords {
+        let mut word = 0u32;
+        let mut b = 0usize;
+        while b < 4 {
+            let idx = w * 4 + b;
+            if idx < bytes.len() {
+                word |= (bytes[idx] as u32) << (8 * b as u32);
+            }
+            b += 1;
+        }
+        out.push(word);
+        w += 1;
+    }
+    Ok(out)
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct EntryPointInfo {
+    pub model: ExecutionModel,
+    pub name: String,
+    pub function: Id,
+    pub interface: Vec<Id>,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct ModuleBuilder {
+    pub(crate) version: u32,
+    pub(crate) next_id: Id,
+    pub(crate) capabilities: Vec<u32>,
+    pub(crate) ext_words: Vec<u32>,
+    pub(crate) import_words: Vec<u32>,
+    pub(crate) memory_model: Option<(u32, u32)>,
+    pub(crate) entry_words: Vec<u32>,
+    pub(crate) mode_words: Vec<u32>,
+    pub(crate) debug_words: Vec<u32>,
+    pub(crate) annot_words: Vec<u32>,
+    pub(crate) type_words: Vec<u32>,
+    pub(crate) func_words: Vec<u32>,
+    pub(crate) entries: Vec<EntryPointInfo>,
+    // Every id that has a defining instruction so far.
+    pub(crate) defined: Vec<Id>,
+    // Ids allocated (reserved) but not yet defined, e.g. a
+    // function id named by an entry point before its body.
+    pub(crate) reserved: Vec<Id>,
+    pub(crate) globals: Vec<Id>,
+    pub(crate) functions: Vec<Id>,
+    // Dedup cache: (opcode code + operands sans result, id).
+    pub(crate) type_cache: Vec<(Vec<u32>, Id)>,
+    pub(crate) const_cache: Vec<(Vec<u32>, Id)>,
+    // Composite arity for vector/matrix/struct types built
+    // here, so constant/construct arity is checked, not hoped.
+    pub(crate) arity: Vec<(Id, usize)>,
+    pub(crate) in_function: bool,
+    pub(crate) function_labels: usize,
+    // Word index in func_words just past the current
+    // function's first label + its OpVariables: Function
+    // variables must live in the first block (SPIR-V), so
+    // local_variable splices there however late in the body
+    // the declaration is reached (control-flow lowering).
+    pub(crate) func_var_insert: Option<usize>,
+    pub(crate) finished: bool,
+}
+
+impl ModuleBuilder {
+    pub fn new() -> ModuleBuilder {
+        ModuleBuilder::with_version(SPIRV_VERSION_1_0)
+    }
+
+    pub fn with_version(version: u32) -> ModuleBuilder {
+        ModuleBuilder {
+            version,
+            next_id: 1,
+            capabilities: Vec::new(),
+            ext_words: Vec::new(),
+            import_words: Vec::new(),
+            memory_model: None,
+            entry_words: Vec::new(),
+            mode_words: Vec::new(),
+            debug_words: Vec::new(),
+            annot_words: Vec::new(),
+            type_words: Vec::new(),
+            func_words: Vec::new(),
+            entries: Vec::new(),
+            defined: Vec::new(),
+            reserved: Vec::new(),
+            globals: Vec::new(),
+            functions: Vec::new(),
+            type_cache: Vec::new(),
+            const_cache: Vec::new(),
+            arity: Vec::new(),
+            in_function: false,
+            function_labels: 0,
+            func_var_insert: None,
+            finished: false,
+        }
+    }
+
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
+    pub fn id_bound(&self) -> u32 {
+        self.next_id
+    }
+
+    pub(crate) fn ensure_open(&self) -> SpirvResult<()> {
+        check(!self.finished, "SPIR-V builder already finished")
+    }
+
+    // Reserve an id to define later (function named by an
+    // entry point, forward-declared global). finish() is loud
+    // if a reserved id is never defined.
+    pub fn alloc_id(&mut self) -> SpirvResult<Id> {
+        self.ensure_open()?;
+        let id = self.next_id;
+        self.next_id += 1;
+        self.reserved.push(id);
+        Ok(id)
+    }
+
+    pub(crate) fn fresh_id(&mut self) -> Id {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.defined.push(id);
+        id
+    }
+
+    pub(crate) fn define_reserved(&mut self, id: Id) -> SpirvResult<()> {
+        let mut i = 0usize;
+        while i < self.reserved.len() {
+            if self.reserved[i] == id {
+                self.reserved.remove(i);
+                self.defined.push(id);
+                return Ok(());
+            }
+            i += 1;
+        }
+        Err(SpirvError::named(
+            "SPIR-V id was not reserved (or already defined)",
+            format!("%{}", id).as_str(),
+        ))
+    }
+
+    pub fn is_defined(&self, id: Id) -> bool {
+        let mut i = 0usize;
+        while i < self.defined.len() {
+            if self.defined[i] == id {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    pub(crate) fn check_defined(&self, id: Id, what: &str) -> SpirvResult<()> {
+        if id != 0 && self.is_defined(id) {
+            Ok(())
+        } else {
+            Err(SpirvError::named(
+                what,
+                format!("%{} is not defined", id).as_str(),
+            ))
+        }
+    }
+
+    pub(crate) fn check_known(&self, id: Id, what: &str) -> SpirvResult<()> {
+        // Defined or reserved: both are allocated ids.
+        if id != 0 && id < self.next_id {
+            Ok(())
+        } else {
+            Err(SpirvError::named(
+                what,
+                format!("%{} was never allocated", id).as_str(),
+            ))
+        }
+    }
+
+    // ---- module-level declarations ----
+
+    pub fn capability(&mut self, cap: Capability) -> SpirvResult<()> {
+        self.ensure_open()?;
+        // Set semantics: declaring Shader twice is one
+        // capability, matching glslang output shape.
+        let mut i = 0usize;
+        while i < self.capabilities.len() {
+            if self.capabilities[i] == cap.code() {
+                return Ok(());
+            }
+            i += 1;
+        }
+        self.capabilities.push(cap.code());
+        Ok(())
+    }
+
+    pub fn extension(&mut self, name: &str) -> SpirvResult<()> {
+        self.ensure_open()?;
+        check(!name.is_empty(), "SPIR-V extension name is empty")?;
+        let sw = string_words(name)?;
+        push_inst(&mut self.ext_words, Opcode::Extension, &sw[..]);
+        Ok(())
+    }
+
+    pub fn ext_inst_import(&mut self, name: &str) -> SpirvResult<Id> {
+        self.ensure_open()?;
+        check(!name.is_empty(), "SPIR-V ext-inst import name is empty")?;
+        let id = self.fresh_id();
+        let sw = string_words(name)?;
+        let mut ops: Vec<u32> = Vec::new();
+        ops.push(id);
+        let mut i = 0usize;
+        while i < sw.len() {
+            ops.push(sw[i]);
+            i += 1;
+        }
+        push_inst(&mut self.import_words, Opcode::ExtInstImport, &ops[..]);
+        Ok(id)
+    }
+
+    pub fn memory_model(
+        &mut self,
+        addressing: AddressingModel,
+        model: MemoryModel,
+    ) -> SpirvResult<()> {
+        self.ensure_open()?;
+        if self.memory_model.is_some() {
+            return Err(SpirvError::new(
+                "SPIR-V memory model declared twice",
+            ));
+        }
+        self.memory_model = Some((addressing.code(), model.code()));
+        Ok(())
+    }
+
+    pub fn entry_point(
+        &mut self,
+        model: ExecutionModel,
+        function: Id,
+        name: &str,
+        interface: &[Id],
+    ) -> SpirvResult<()> {
+        self.ensure_open()?;
+        check(!name.is_empty(), "SPIR-V entry point name is empty")?;
+        self.check_known(function, "SPIR-V entry point function")?;
+        let mut i = 0usize;
+        while i < self.entries.len() {
+            if self.entries[i].model == model
+                && self.entries[i].name.as_str() == name
+            {
+                return Err(SpirvError::named(
+                    "duplicate SPIR-V entry point",
+                    name,
+                ));
+            }
+            i += 1;
+        }
+        let mut iface: Vec<Id> = Vec::new();
+        let mut j = 0usize;
+        while j < interface.len() {
+            let id = interface[j];
+            // Interface ids must be global variables (SPIR-V
+            // 1.0 lists every statically used global; 1.4+
+            // narrows to Input/Output, we keep the 1.0 rule
+            // because our modules are 1.0 by default).
+            let mut is_global = false;
+            let mut k = 0usize;
+            while k < self.globals.len() {
+                if self.globals[k] == id {
+                    is_global = true;
+                }
+                k += 1;
+            }
+            if !is_global {
+                return Err(SpirvError::named(
+                    "SPIR-V entry point interface id is not a global variable",
+                    format!("%{}", id).as_str(),
+                ));
+            }
+            iface.push(id);
+            j += 1;
+        }
+        let sw = string_words(name)?;
+        let mut ops: Vec<u32> = Vec::new();
+        ops.push(model.code());
+        ops.push(function);
+        let mut m = 0usize;
+        while m < sw.len() {
+            ops.push(sw[m]);
+            m += 1;
+        }
+        let mut n = 0usize;
+        while n < iface.len() {
+            ops.push(iface[n]);
+            n += 1;
+        }
+        push_inst(&mut self.entry_words, Opcode::EntryPoint, &ops[..]);
+        self.entries.push(EntryPointInfo {
+            model,
+            name: str_of(name),
+            function,
+            interface: iface,
+        });
+        Ok(())
+    }
+
+    pub fn execution_mode(
+        &mut self,
+        function: Id,
+        mode: ExecutionMode,
+        operands: &[u32],
+    ) -> SpirvResult<()> {
+        self.ensure_open()?;
+        self.check_known(function, "SPIR-V execution mode target")?;
+        // LocalSize carries three literals; OriginUpperLeft
+        // and friends carry none. Catch the common arity slip.
+        if mode == ExecutionMode::LocalSize && operands.len() != 3 {
+            return Err(SpirvError::new(
+                "SPIR-V LocalSize execution mode needs 3 operands",
+            ));
+        }
+        if mode == ExecutionMode::OriginUpperLeft && !operands.is_empty() {
+            return Err(SpirvError::new(
+                "SPIR-V OriginUpperLeft execution mode takes no operands",
+            ));
+        }
+        let mut ops: Vec<u32> = Vec::new();
+        ops.push(function);
+        ops.push(mode.code());
+        let mut i = 0usize;
+        while i < operands.len() {
+            ops.push(operands[i]);
+            i += 1;
+        }
+        push_inst(&mut self.mode_words, Opcode::ExecutionMode, &ops[..]);
+        Ok(())
+    }
+
+    pub fn name(&mut self, target: Id, name: &str) -> SpirvResult<()> {
+        self.ensure_open()?;
+        self.check_known(target, "SPIR-V OpName target")?;
+        let sw = string_words(name)?;
+        let mut ops: Vec<u32> = Vec::new();
+        ops.push(target);
+        let mut i = 0usize;
+        while i < sw.len() {
+            ops.push(sw[i]);
+            i += 1;
+        }
+        push_inst(&mut self.debug_words, Opcode::Name, &ops[..]);
+        Ok(())
+    }
+
+    pub fn member_name(
+        &mut self,
+        target: Id,
+        member: u32,
+        name: &str,
+    ) -> SpirvResult<()> {
+        self.ensure_open()?;
+        self.check_defined(target, "SPIR-V OpMemberName target")?;
+        let sw = string_words(name)?;
+        let mut ops: Vec<u32> = Vec::new();
+        ops.push(target);
+        ops.push(member);
+        let mut i = 0usize;
+        while i < sw.len() {
+            ops.push(sw[i]);
+            i += 1;
+        }
+        push_inst(&mut self.debug_words, Opcode::MemberName, &ops[..]);
+        Ok(())
+    }
+
+    pub fn source(
+        &mut self,
+        language: SourceLanguage,
+        version: u32,
+    ) -> SpirvResult<()> {
+        self.ensure_open()?;
+        push_inst(
+            &mut self.debug_words,
+            Opcode::Source,
+            &[language.code(), version],
+        );
+        Ok(())
+    }
+
+    pub fn decorate(
+        &mut self,
+        target: Id,
+        decoration: Decoration,
+        operands: &[u32],
+    ) -> SpirvResult<()> {
+        self.ensure_open()?;
+        self.check_defined(target, "SPIR-V OpDecorate target")?;
+        // Arity for the decorations a graphics lowering uses
+        // constantly; the rest pass through unchecked (the
+        // validator/driver remains the arity authority).
+        let want: Option<usize> = match decoration {
+            Decoration::BuiltIn => Some(1),
+            Decoration::Location => Some(1),
+            Decoration::Binding => Some(1),
+            Decoration::DescriptorSet => Some(1),
+            Decoration::Offset => Some(1),
+            Decoration::ArrayStride => Some(1),
+            Decoration::MatrixStride => Some(1),
+            Decoration::Component => Some(1),
+            Decoration::Index => Some(1),
+            Decoration::Block => Some(0),
+            Decoration::BufferBlock => Some(0),
+            Decoration::RowMajor => Some(0),
+            Decoration::ColMajor => Some(0),
+            Decoration::Flat => Some(0),
+            Decoration::NoPerspective => Some(0),
+            Decoration::Centroid => Some(0),
+            Decoration::Invariant => Some(0),
+            _ => None,
+        };
+        if let Some(n) = want {
+            if operands.len() != n {
+                return Err(SpirvError::named(
+                    "SPIR-V decoration operand count",
+                    format!(
+                        "{} wants {}, got {}",
+                        decoration.spec_name(),
+                        n,
+                        operands.len()
+                    )
+                    .as_str(),
+                ));
+            }
+        }
+        if decoration == Decoration::BuiltIn {
+            // Loud on a builtin code outside the manifest.
+            BuiltIn::from_code(operands[0])?;
+        }
+        let mut ops: Vec<u32> = Vec::new();
+        ops.push(target);
+        ops.push(decoration.code());
+        let mut i = 0usize;
+        while i < operands.len() {
+            ops.push(operands[i]);
+            i += 1;
+        }
+        push_inst(&mut self.annot_words, Opcode::Decorate, &ops[..]);
+        Ok(())
+    }
+
+    pub fn decorate_builtin(
+        &mut self,
+        target: Id,
+        builtin: BuiltIn,
+    ) -> SpirvResult<()> {
+        self.decorate(target, Decoration::BuiltIn, &[builtin.code()])
+    }
+
+    pub fn decorate_location(
+        &mut self,
+        target: Id,
+        location: u32,
+    ) -> SpirvResult<()> {
+        self.decorate(target, Decoration::Location, &[location])
+    }
+
+    pub fn member_decorate(
+        &mut self,
+        target: Id,
+        member: u32,
+        decoration: Decoration,
+        operands: &[u32],
+    ) -> SpirvResult<()> {
+        self.ensure_open()?;
+        self.check_defined(target, "SPIR-V OpMemberDecorate target")?;
+        let mut ops: Vec<u32> = Vec::new();
+        ops.push(target);
+        ops.push(member);
+        ops.push(decoration.code());
+        let mut i = 0usize;
+        while i < operands.len() {
+            ops.push(operands[i]);
+            i += 1;
+        }
+        push_inst(&mut self.annot_words, Opcode::MemberDecorate, &ops[..]);
+        Ok(())
+    }
+
+    pub fn entries(&self) -> &[EntryPointInfo] {
+        &self.entries[..]
+    }
+
+    // Assemble header + sections and self-validate. Loud on:
+    // no capability, no memory model, no entry point, entry
+    // function never defined, reserved id never defined,
+    // unclosed function, second finish.
+    pub fn finish(&mut self) -> SpirvResult<Vec<u32>> {
+        self.ensure_open()?;
+        if self.in_function {
+            return Err(SpirvError::new(
+                "SPIR-V finish inside an unclosed function",
+            ));
+        }
+        check(
+            !self.capabilities.is_empty(),
+            "SPIR-V module has no capability",
+        )?;
+        let (addressing, model) = match self.memory_model {
+            Some(pair) => pair,
+            None => {
+                return Err(SpirvError::new(
+                    "SPIR-V module has no memory model",
+                ));
+            }
+        };
+        check(
+            !self.entries.is_empty(),
+            "SPIR-V module has no entry point",
+        )?;
+        if !self.reserved.is_empty() {
+            return Err(SpirvError::named(
+                "SPIR-V reserved id never defined",
+                format!("%{}", self.reserved[0]).as_str(),
+            ));
+        }
+        let mut i = 0usize;
+        while i < self.entries.len() {
+            let f = self.entries[i].function;
+            let mut is_function = false;
+            let mut j = 0usize;
+            while j < self.functions.len() {
+                if self.functions[j] == f {
+                    is_function = true;
+                }
+                j += 1;
+            }
+            if !is_function {
+                return Err(SpirvError::named(
+                    "SPIR-V entry point function was never defined as a function",
+                    format!("%{}", f).as_str(),
+                ));
+            }
+            i += 1;
+        }
+        let mut words: Vec<u32> = Vec::new();
+        words.push(SPIRV_MAGIC);
+        words.push(self.version);
+        words.push(GENERATOR_NONE);
+        words.push(self.next_id);
+        words.push(0);
+        let mut c = 0usize;
+        while c < self.capabilities.len() {
+            push_inst(
+                &mut words,
+                Opcode::Capability,
+                &[self.capabilities[c]],
+            );
+            c += 1;
+        }
+        append_words(&mut words, &self.ext_words);
+        append_words(&mut words, &self.import_words);
+        push_inst(&mut words, Opcode::MemoryModel, &[addressing, model]);
+        append_words(&mut words, &self.entry_words);
+        append_words(&mut words, &self.mode_words);
+        append_words(&mut words, &self.debug_words);
+        append_words(&mut words, &self.annot_words);
+        append_words(&mut words, &self.type_words);
+        append_words(&mut words, &self.func_words);
+        crate::validate::validate_module(&words[..])?;
+        self.finished = true;
+        Ok(words)
+    }
+}
+
+fn append_words(dst: &mut Vec<u32>, src: &Vec<u32>) {
+    let mut i = 0usize;
+    while i < src.len() {
+        dst.push(src[i]);
+        i += 1;
+    }
+}
+
+// Little-endian byte form for vkCreateShaderModule / .spv
+// files. Generated .spv is a build artefact, never committed
+// (AGENTS.md generated-products rule).
+pub fn words_to_bytes(words: &[u32]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < words.len() {
+        let w = words[i];
+        out.push((w & 0xff) as u8);
+        out.push(((w >> 8) & 0xff) as u8);
+        out.push(((w >> 16) & 0xff) as u8);
+        out.push(((w >> 24) & 0xff) as u8);
+        i += 1;
+    }
+    out
+}
+
+pub fn bytes_to_words(bytes: &[u8]) -> SpirvResult<Vec<u32>> {
+    if bytes.len() % 4 != 0 {
+        return Err(SpirvError::named(
+            "SPIR-V byte length is not a multiple of 4",
+            format!("{}", bytes.len()).as_str(),
+        ));
+    }
+    let mut out: Vec<u32> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let w = (bytes[i] as u32)
+            | ((bytes[i + 1] as u32) << 8)
+            | ((bytes[i + 2] as u32) << 16)
+            | ((bytes[i + 3] as u32) << 24);
+        out.push(w);
+        i += 4;
+    }
+    Ok(out)
+}

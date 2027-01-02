@@ -1,0 +1,760 @@
+// LoadedFolder: every asset under one folder path, as one asset
+// whose dependencies are its members (bevy_asset folder.rs +
+// AssetServer::load_folder in server/mod.rs, MIT/Apache-2.0, Bevy
+// contributors; reimplemented in Rattle).
+//
+// Confined division of labour, same as provide_bytes / hot reload:
+// enumerating a directory recursively is IO and lives in the cli
+// layer, which hands this module a typed member manifest
+// (FolderMember: path + asset type name, exactly what a pack
+// manifest / catalog registration already carries). The server side
+// here owns everything else: validation, member load initiation,
+// the LoadedFolder catalog entry, dependency aggregation (wait for
+// the whole folder via recursive_dependency_load_state), refresh
+// when the manifest changes, and member-handle lifetime.
+//
+// Deviations from bevy, registered in docs/tracks/line3-asset.md:
+//   * Typed manifest instead of bevy's untyped-by-extension walk:
+//     every built-in type shares the "packed" extension here, so an
+//     untyped member load would be ambiguous for every file. The
+//     type must be named; unknown types are loud, never skipped
+//     (bevy silently skips files with no loader; iron rule: no
+//     silent degradation). A member with no loader for its
+//     (type, extension) fails the whole load_folder atomically,
+//     before any catalog mutation.
+//   * Member order is canonical (sorted by path), not directory
+//     enumeration order: same manifest, same handles, same events.
+//   * Refresh is explicit: the cli watcher re-enumerates and calls
+//     load_folder again with the new manifest. An identical member
+//     set returns the same handle with no event; a changed set
+//     swaps handles/dependencies atomically, fires Modified and
+//     bumps the reload generation. reload() on the folder path
+//     itself is loud (a folder has no file bytes to re-read), and
+//     reloading a member does not queue the folder: its handle set
+//     did not change.
+//   * LoadedFolder is asset type 14 ("loaded-folder") with no file
+//     loader, like bevy's init_asset-only registration: it cannot
+//     be load()ed from a path, registered in a catalog manifest, or
+//     given a loader; load_folder / add are its only entrances.
+
+use crate::error::AssetError;
+use crate::handle::{
+    Asset, AssetIndex, AssetPath, AssetTypeId, Handle, StrongHandle,
+    UntypedAssetId, UntypedHandle,
+};
+use crate::loader::asset_type_by_name;
+use crate::server::{AssetServer, LoadState, UntypedAssetEvent};
+use crate::util;
+
+/// Registry identity of LoadedFolder. The asset_types! row in
+/// loader.rt carries the same literal id/name (append-only list);
+/// selftest_folder checks the two cannot drift apart.
+pub const LOADED_FOLDER_TYPE_ID: AssetTypeId = AssetTypeId(14);
+pub const LOADED_FOLDER_TYPE_NAME: &'static str = "loaded-folder";
+
+/// One manifest row from the cli layer's recursive enumeration:
+/// a member file under the folder, with its asset type named.
+/// Subdirectory members arrive flattened (their paths keep the
+/// subdirectories); nested folders are not members.
+#[derive(Drop, Clone, PartialEq, Debug)]
+pub struct FolderMember {
+    pub path: String,
+    pub type_name: String,
+}
+
+impl FolderMember {
+    pub fn new(path: &str, type_name: &str) -> FolderMember {
+        FolderMember {
+            path: util::text(path),
+            type_name: util::text(type_name),
+        }
+    }
+}
+
+/// Handles of all assets in a folder (bevy LoadedFolder). Holding
+/// this value keeps every member alive: the handles are clones of
+/// the catalog's strong handles, so poll_unused stays quiet for
+/// members until the folder value (and the catalog's folder entry
+/// on refresh) drops them.
+#[derive(Drop, Clone)]
+pub struct LoadedFolder {
+    pub handles: Vec<UntypedHandle>,
+}
+
+impl LoadedFolder {
+    pub fn new(handles: Vec<UntypedHandle>) -> LoadedFolder {
+        LoadedFolder { handles }
+    }
+
+    pub fn len(&self) -> usize {
+        self.handles.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.handles.is_empty()
+    }
+
+    /// Member ids in canonical (path-sorted) order.
+    pub fn ids(&self) -> Vec<UntypedAssetId> {
+        let mut out: Vec<UntypedAssetId> = Vec::new();
+        for h in self.handles.iter() {
+            out.push(h.id());
+        }
+        out
+    }
+
+    pub fn contains(&self, id: UntypedAssetId) -> bool {
+        for h in self.handles.iter() {
+            if h.id() == id {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Typed member handle by path, checked: a member at that path
+    /// under another type is a loud TypeMismatch, absence is None.
+    pub fn get<T: Asset>(
+        &self,
+        raw_path: &str,
+    ) -> Result<Option<Handle<T>>, AssetError> {
+        let path = AssetPath::parse(raw_path)?;
+        for h in self.handles.iter() {
+            match h.path() {
+                Some(p) => {
+                    if p == path.to_text().as_str() {
+                        return Ok(Some(h.typed::<T>()?));
+                    }
+                }
+                None => {}
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Packed form: a strict text snapshot of member ids.
+/// `loaded-folder/1`, member count, then one line per member:
+/// `<type-id> <index> <generation>` or `<type-id> uuid <hex32>`.
+/// Decoding reconstructs handles by id (equality is by id); the
+/// live, catalog-sharing handles come from
+/// AssetServer::loaded_folder, since a byte snapshot cannot carry
+/// Arc identity. Duplicate members, nested folders, unknown type
+/// ids and any malformed line are loud.
+impl Asset for LoadedFolder {
+    const TYPE_ID: AssetTypeId = LOADED_FOLDER_TYPE_ID;
+    const TYPE_NAME: &'static str = LOADED_FOLDER_TYPE_NAME;
+
+    fn decode(bytes: &[u8]) -> Result<LoadedFolder, AssetError> {
+        let owned: Vec<u8> = {
+            let mut v: Vec<u8> = Vec::new();
+            for b in bytes.iter() {
+                v.push(*b);
+            }
+            v
+        };
+        let text = match String::from_utf8(owned) {
+            Ok(t) => t,
+            Err(_) => {
+                return Err(AssetError::Malformed(util::text(
+                    "loaded-folder payload is not utf-8 text",
+                )));
+            }
+        };
+        let lines = split_lines(text.as_str());
+        let header_ok = match lines.get(0) {
+            Some(l) => l.as_str() == "loaded-folder/1",
+            None => false,
+        };
+        if !header_ok {
+            return Err(AssetError::Malformed(util::text(
+                "loaded-folder payload header is not loaded-folder/1",
+            )));
+        }
+        let count = match lines.get(1) {
+            Some(l) => match util::parse_u64(l.as_str()) {
+                Some(n) => n,
+                None => {
+                    return Err(AssetError::Malformed(util::text(
+                        "loaded-folder member count is not a number",
+                    )));
+                }
+            },
+            None => {
+                return Err(AssetError::Malformed(util::text(
+                    "loaded-folder payload has no member count",
+                )));
+            }
+        };
+        if count as usize != lines.len() - 2 {
+            let mut s = util::text("loaded-folder count ");
+            util::push_u64(&mut s, count);
+            s.push_str(" does not match payload lines");
+            return Err(AssetError::Malformed(s));
+        }
+        let mut handles: Vec<UntypedHandle> = Vec::new();
+        let mut i = 2usize;
+        while i < lines.len() {
+            let line = match lines.get(i) {
+                Some(l) => l.clone(),
+                None => String::new(),
+            };
+            let handle = parse_member_line(line.as_str())?;
+            for existing in handles.iter() {
+                if existing.id() == handle.id() {
+                    return Err(crate::error::err_duplicate(
+                        "loaded-folder member",
+                        line.as_str(),
+                    ));
+                }
+            }
+            handles.push(handle);
+            i = i + 1;
+        }
+        Ok(LoadedFolder { handles })
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut out = util::text("loaded-folder/1\n");
+        util::push_usize(&mut out, self.handles.len());
+        out.push('\n');
+        for h in self.handles.iter() {
+            let id = h.id();
+            util::push_u64(&mut out, id.type_id().0 as u64);
+            match id {
+                UntypedAssetId::Index { index, .. } => {
+                    out.push(' ');
+                    util::push_u64(&mut out, index.index as u64);
+                    out.push(' ');
+                    util::push_u64(&mut out, index.generation as u64);
+                }
+                UntypedAssetId::Uuid { uuid, .. } => {
+                    out.push_str(" uuid ");
+                    util::push_hex64(&mut out, (uuid >> 64) as u64);
+                    util::push_hex64(&mut out, uuid as u64);
+                }
+            }
+            out.push('\n');
+        }
+        util::bytes_of(out.as_str())
+    }
+
+    fn dependencies(&self) -> Vec<UntypedHandle> {
+        self.handles.clone()
+    }
+}
+
+fn split_lines(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < text.len() {
+        match bytes.get(i) {
+            Some(b'\n') => {
+                out.push(util::text(text.get(start..i).unwrap_or("")));
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i = i + 1;
+    }
+    if start < text.len() {
+        out.push(util::text(text.get(start..text.len()).unwrap_or("")));
+    }
+    out
+}
+
+fn split_fields(line: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let bytes = line.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i <= line.len() {
+        let at_sep = i == line.len()
+            || match bytes.get(i) {
+                Some(b' ') => true,
+                _ => false,
+            };
+        if at_sep {
+            out.push(util::text(line.get(start..i).unwrap_or("")));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn member_line_error(line: &str, what: &str) -> AssetError {
+    let mut s = util::text("loaded-folder member line '");
+    s.push_str(line);
+    s.push_str("': ");
+    s.push_str(what);
+    AssetError::Malformed(s)
+}
+
+fn parse_member_line(line: &str) -> Result<UntypedHandle, AssetError> {
+    let fields = split_fields(line);
+    if fields.len() != 3 {
+        return Err(member_line_error(line, "want 3 fields"));
+    }
+    let type_raw = match fields.get(0) {
+        Some(f) => f.clone(),
+        None => String::new(),
+    };
+    let type_id = match util::parse_u64(type_raw.as_str()) {
+        Some(n) => {
+            if n == 0 || n > 4294967295u64 {
+                return Err(member_line_error(line, "type id out of range"));
+            }
+            AssetTypeId(n as u32)
+        }
+        None => return Err(member_line_error(line, "type id is not a number")),
+    };
+    if type_id == LOADED_FOLDER_TYPE_ID {
+        return Err(member_line_error(line, "nested loaded-folder member"));
+    }
+    if crate::loader::asset_type_by_id(type_id).is_none() {
+        let mut s = util::text("loaded-folder member type id ");
+        util::push_u64(&mut s, type_id.0 as u64);
+        s.push_str(" is not in the registry");
+        return Err(AssetError::UnknownId(s));
+    }
+    let second = match fields.get(1) {
+        Some(f) => f.clone(),
+        None => String::new(),
+    };
+    let third = match fields.get(2) {
+        Some(f) => f.clone(),
+        None => String::new(),
+    };
+    if second.as_str() == "uuid" {
+        if third.len() != 32 {
+            return Err(member_line_error(line, "uuid is not 32 hex digits"));
+        }
+        let hi = util::parse_hex64(third.get(0..16).unwrap_or(""));
+        let lo = util::parse_hex64(third.get(16..32).unwrap_or(""));
+        match (hi, lo) {
+            (Some(hi), Some(lo)) => Ok(UntypedHandle::Uuid {
+                type_id,
+                uuid: ((hi as u128) << 64) | (lo as u128),
+            }),
+            _ => Err(member_line_error(line, "uuid is not hex")),
+        }
+    } else {
+        let index = match util::parse_u64(second.as_str()) {
+            Some(n) => {
+                if n > 4294967295u64 {
+                    return Err(member_line_error(line, "index out of range"));
+                }
+                n as u32
+            }
+            None => return Err(member_line_error(line, "index is not a number")),
+        };
+        let generation = match util::parse_u64(third.as_str()) {
+            Some(n) => {
+                if n > 4294967295u64 {
+                    return Err(member_line_error(line, "generation out of range"));
+                }
+                n as u32
+            }
+            None => return Err(member_line_error(line, "generation is not a number")),
+        };
+        let id = UntypedAssetId::Index {
+            type_id,
+            index: AssetIndex::new(index, generation),
+        };
+        Ok(UntypedHandle::Strong(StrongHandle::new(id, None)))
+    }
+}
+
+/// Byte-wise path order for canonical member sorting (no reliance
+/// on string Ord surface beyond what the crate already uses).
+fn path_before(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut i = 0usize;
+    loop {
+        match (ab.get(i), bb.get(i)) {
+            (Some(x), Some(y)) => {
+                if x != y {
+                    return x < y;
+                }
+            }
+            (None, Some(_)) => return true,
+            _ => return false,
+        }
+        i = i + 1;
+    }
+}
+
+#[derive(Drop)]
+struct ResolvedMember {
+    path: AssetPath,
+    type_id: AssetTypeId,
+    type_name: &'static str,
+    loader_name: &'static str,
+}
+
+impl AssetServer {
+    /// Load a whole folder (bevy AssetServer::load_folder): the cli
+    /// layer enumerated `folder_path` recursively and named every
+    /// member's type in `members`. Members start loading (existing
+    /// catalog entries are reused, NotLoaded flips to Loading);
+    /// the folder entry itself is Loaded immediately with the
+    /// member handles, and recursive_dependency_load_state on it
+    /// waits for the members, exactly bevy's waiting shape.
+    ///
+    /// Calling again with a new manifest is the folder refresh
+    /// (watcher re-enumeration): identical member set returns the
+    /// same handle silently; a changed set atomically swaps
+    /// handles/dependencies, fires Modified, bumps the generation,
+    /// and starts loading newly added members. Removed members
+    /// keep their catalog entries; the folder just stops holding
+    /// their handles (poll_unused then reports them if nobody else
+    /// holds one).
+    ///
+    /// Everything is validated before any catalog mutation: folder
+    /// or member label, member outside the folder prefix, duplicate
+    /// member path, unknown / nested-folder member type, member
+    /// already catalogued under another type, folder path already
+    /// catalogued under another type, and a member with no loader
+    /// for its (type, extension) all fail loudly and atomically.
+    pub fn load_folder(
+        &self,
+        folder_path: &str,
+        members: &[FolderMember],
+    ) -> Result<Handle<LoadedFolder>, AssetError> {
+        let folder = AssetPath::parse(folder_path)?;
+        if folder.label().is_some() {
+            let mut s = util::text("folder path carries a label: ");
+            s.push_str(folder.to_text().as_str());
+            return Err(AssetError::Malformed(s));
+        }
+        let mut prefix = util::text(folder.path());
+        prefix.push('/');
+
+        // Resolve and validate the manifest without the lock first
+        // (paths, types), then against the catalog under the lock.
+        let mut resolved: Vec<ResolvedMember> = Vec::new();
+        for member in members.iter() {
+            let path = AssetPath::parse(member.path.as_str())?;
+            if path.label().is_some() {
+                let mut s = util::text("folder member carries a label: ");
+                s.push_str(path.to_text().as_str());
+                s.push_str("; members are files, labels resolve inside them");
+                return Err(AssetError::Malformed(s));
+            }
+            if !path.path().starts_with(prefix.as_str()) {
+                let mut s = util::text("folder member ");
+                s.push_str(path.path());
+                s.push_str(" is not under folder ");
+                s.push_str(folder.path());
+                return Err(AssetError::Malformed(s));
+            }
+            let desc = match asset_type_by_name(member.type_name.as_str()) {
+                Some(d) => d,
+                None => {
+                    return Err(crate::error::err_unknown(
+                        member.type_name.as_str(),
+                    ));
+                }
+            };
+            if desc.type_id == LOADED_FOLDER_TYPE_ID {
+                let mut s = util::text("folder member ");
+                s.push_str(path.path());
+                s.push_str(" is itself a loaded-folder; flatten nested folders in the manifest");
+                return Err(AssetError::Malformed(s));
+            }
+            resolved.push(ResolvedMember {
+                path,
+                type_id: desc.type_id,
+                type_name: desc.type_name,
+                loader_name: "",
+            });
+        }
+        // Canonical order: insertion sort by path text.
+        let mut i = 1usize;
+        while i < resolved.len() {
+            let mut j = i;
+            while j > 0 {
+                let before = match (resolved.get(j), resolved.get(j - 1)) {
+                    (Some(a), Some(b)) => {
+                        path_before(a.path.path(), b.path.path())
+                    }
+                    _ => false,
+                };
+                if !before {
+                    break;
+                }
+                resolved.swap(j, j - 1);
+                j = j - 1;
+            }
+            i = i + 1;
+        }
+        let mut i = 1usize;
+        while i < resolved.len() {
+            let duplicate = match (resolved.get(i), resolved.get(i - 1)) {
+                (Some(a), Some(b)) => a.path.path() == b.path.path(),
+                _ => false,
+            };
+            if duplicate {
+                let path_text = match resolved.get(i) {
+                    Some(m) => m.path.to_text(),
+                    None => String::new(),
+                };
+                return Err(crate::error::err_duplicate(
+                    "folder member",
+                    path_text.as_str(),
+                ));
+            }
+            i = i + 1;
+        }
+
+        let mut inner = self.inner.lock();
+        // Folder path must not already be a file asset.
+        let mut existing_folder: Option<usize> = None;
+        let mut i = 0usize;
+        while i < inner.entries.len() {
+            match inner.entries.get(i) {
+                Some(e) => match &e.path {
+                    Some(p) => {
+                        if p.to_text().as_str() == folder.to_text().as_str() {
+                            if e.id.type_id() == LOADED_FOLDER_TYPE_ID {
+                                existing_folder = Some(i);
+                            } else {
+                                let mut s = util::text(folder.path());
+                                s.push_str(" is catalogued as ");
+                                s.push_str(e.type_name.as_str());
+                                s.push_str(", not a loaded-folder");
+                                return Err(AssetError::TypeMismatch(s));
+                            }
+                        }
+                    }
+                    None => {}
+                },
+                None => {}
+            }
+            i = i + 1;
+        }
+        // Per-member catalog checks, still before any mutation:
+        // type conflict at the path, and a loader must exist for
+        // (type, extension) so the member can actually load.
+        for member in resolved.iter_mut() {
+            let mut j = 0usize;
+            while j < inner.entries.len() {
+                match inner.entries.get(j) {
+                    Some(e) => match &e.path {
+                        Some(p) => {
+                            if p.to_text().as_str()
+                                == member.path.to_text().as_str()
+                                && e.id.type_id() != member.type_id
+                            {
+                                let mut s = util::text("folder member ");
+                                s.push_str(member.path.path());
+                                s.push_str(" is catalogued as ");
+                                s.push_str(e.type_name.as_str());
+                                s.push_str(", not ");
+                                s.push_str(member.type_name);
+                                return Err(AssetError::TypeMismatch(s));
+                            }
+                        }
+                        None => {}
+                    },
+                    None => {}
+                }
+                j = j + 1;
+            }
+            let ext = member.path.extension();
+            let mut loader_name: Option<&'static str> = None;
+            for desc in inner.loaders.iter() {
+                if desc.asset_type_id == member.type_id
+                    && desc.handles_extension(ext)
+                {
+                    loader_name = Some(desc.name);
+                }
+            }
+            match loader_name {
+                Some(name) => member.loader_name = name,
+                None => {
+                    let mut s = util::text("no loader for folder member ");
+                    s.push_str(member.path.path());
+                    s.push_str(" as ");
+                    s.push_str(member.type_name);
+                    s.push_str(" (extension '");
+                    s.push_str(ext);
+                    s.push_str("')");
+                    return Err(AssetError::MissingLoader(s));
+                }
+            }
+        }
+
+        // Mutation: reuse or create member entries, start loading.
+        let mut handles: Vec<UntypedHandle> = Vec::new();
+        let mut member_ids: Vec<UntypedAssetId> = Vec::new();
+        for member in resolved.iter() {
+            let at = match AssetServer::find_by_path(
+                &inner,
+                &member.path,
+                member.type_id,
+            ) {
+                Some(at) => at,
+                None => AssetServer::new_entry(
+                    &mut inner,
+                    member.type_id,
+                    member.type_name,
+                    Some(member.path.clone()),
+                    LoadState::Loading,
+                ),
+            };
+            match inner.entries.get_mut(at) {
+                Some(e) => {
+                    match e.state {
+                        LoadState::NotLoaded => e.state = LoadState::Loading,
+                        _ => {}
+                    }
+                    if e.loader_name.is_none() {
+                        e.loader_name = Some(util::text(member.loader_name));
+                    }
+                }
+                None => {}
+            }
+            match AssetServer::handle_of(&mut inner, at) {
+                Some(h) => {
+                    member_ids.push(h.id());
+                    handles.push(h);
+                }
+                None => {
+                    return Err(AssetError::MissingAsset(
+                        member.path.to_text(),
+                    ));
+                }
+            }
+        }
+
+        let payload = LoadedFolder::new(handles.clone()).encode();
+        let folder_at = match existing_folder {
+            Some(at) => {
+                let unchanged = match inner.entries.get(at) {
+                    Some(e) => {
+                        e.state.is_loaded()
+                            && e.dependencies.len() == member_ids.len()
+                            && {
+                                let mut same = true;
+                                let mut k = 0usize;
+                                while k < member_ids.len() {
+                                    match (
+                                        e.dependencies.get(k),
+                                        member_ids.get(k),
+                                    ) {
+                                        (Some(a), Some(b)) => {
+                                            if a != b {
+                                                same = false;
+                                            }
+                                        }
+                                        _ => same = false,
+                                    }
+                                    k = k + 1;
+                                }
+                                same
+                            }
+                    }
+                    None => false,
+                };
+                if unchanged {
+                    // Same handle, no event, no generation bump.
+                    match AssetServer::handle_of(&mut inner, at) {
+                        Some(h) => {
+                            drop(inner);
+                            return h.typed::<LoadedFolder>();
+                        }
+                        None => {
+                            return Err(AssetError::MissingAsset(
+                                folder.to_text(),
+                            ));
+                        }
+                    }
+                }
+                let id = match inner.entries.get_mut(at) {
+                    Some(e) => {
+                        if !e.state.is_loaded() {
+                            let mut s = util::text("folder ");
+                            s.push_str(folder.path());
+                            s.push_str(" is in load state ");
+                            s.push_str(e.state.tag());
+                            s.push_str("; only a loaded folder refreshes");
+                            return Err(AssetError::Malformed(s));
+                        }
+                        e.payload = Some(payload);
+                        e.folder_handles = handles;
+                        e.dependencies = member_ids;
+                        e.reload_generation = e.reload_generation + 1;
+                        e.loaded_with_deps_reported = false;
+                        e.id
+                    }
+                    None => {
+                        return Err(AssetError::MissingAsset(folder.to_text()));
+                    }
+                };
+                inner.events.push(UntypedAssetEvent::Modified { id });
+                at
+            }
+            None => {
+                let at = AssetServer::new_entry(
+                    &mut inner,
+                    LOADED_FOLDER_TYPE_ID,
+                    LOADED_FOLDER_TYPE_NAME,
+                    Some(folder.clone()),
+                    LoadState::Loaded,
+                );
+                let id = match inner.entries.get_mut(at) {
+                    Some(e) => {
+                        e.payload = Some(payload);
+                        e.folder_handles = handles;
+                        e.dependencies = member_ids;
+                        e.id
+                    }
+                    None => {
+                        return Err(AssetError::MissingAsset(folder.to_text()));
+                    }
+                };
+                inner.events.push(UntypedAssetEvent::Added { id });
+                at
+            }
+        };
+        let handle = match AssetServer::handle_of(&mut inner, folder_at) {
+            Some(h) => h,
+            None => return Err(AssetError::MissingAsset(folder.to_text())),
+        };
+        drop(inner);
+        // An all-loaded (or empty) folder completes its dependency
+        // tree immediately; otherwise pump reports it when the last
+        // member lands.
+        self.report_loaded_with_dependencies();
+        handle.typed::<LoadedFolder>()
+    }
+
+    /// The live LoadedFolder value for a folder id: member handles
+    /// are clones of the catalog's strong handles, so holding the
+    /// value keeps members alive. None for unknown ids and for
+    /// assets that are not folders.
+    pub fn loaded_folder(&self, id: UntypedAssetId) -> Option<LoadedFolder> {
+        if id.type_id() != LOADED_FOLDER_TYPE_ID {
+            return None;
+        }
+        let inner = self.inner.lock();
+        match AssetServer::find_entry(&inner, id) {
+            Some(at) => match inner.entries.get(at) {
+                Some(e) => {
+                    if e.state.is_loaded() {
+                        Some(LoadedFolder::new(e.folder_handles.clone()))
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            },
+            None => None,
+        }
+    }
+}

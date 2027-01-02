@@ -1,0 +1,441 @@
+// hb_pc_render::program — welcome material classes ->
+// assembled lit program -> GLSL subset lowering ->
+// hb_gpu SPIR-V gate -> hb_gpu program link (line R2).
+//
+// Two programs cover the welcome materials:
+//   body     clearcoat + diffuse vertex colour (the
+//            upstream orange gradient, generated per
+//            vertex in device packing)
+//   standard every other lit/emissive part; per-part
+//            uniforms carry diffuse/emissive/gloss/...
+// Both: standard frontend (stdDeclarationPS +
+// stdFrontEndPS), specular + metalness + GGX, env-atlas
+// reflection/ambient, TONEMAP=NEUTRAL / FOG=EXP2 /
+// GAMMA=SRGB scene defines from the typed camera row,
+// two SPOT lights.
+//
+// Registered degradations (docs/PC_RENDER.md):
+//   - RECT area shape: fragment lowering blocked on
+//     the area-light `struct` (measured 2027-01-01);
+//     lights run PUNCTUAL spot with the typed colour /
+//     intensity / cone / range, named never silent.
+//   - castShadow: shadow-map sampler has no image
+//     face in hb_gpu resources and no shadow pass is
+//     built here; cast_shadow=false in the options.
+//   - env-atlas texture: true studio RGBP atlas bytes
+//     upload into the scene_envAtlas sampler when the
+//     driver passes --env-atlas-raw (line3); without it
+//     the sampler clears to the named neutral colour
+//     (A/B control, registered compensation).
+//   - useLighting=false parts (sparkle/glow/backdrop):
+//     lit options have no unlit face; sparkle/glow run
+//     the standard program with black diffuse +
+//     emissive, backdrop is the clear colour + fog.
+
+use hb_gpu::spirv_consume::{
+    plan_spirv_module, require_create_version,
+};
+use hb_gpu::spirv_lit_gate::LitPair;
+use hb_gpu::spirv_lit_link::{link_lit_pair, LitLinkPlan};
+use hb_pc_graphics::{
+    apply_standard_frontend, assemble_lit_program,
+    LitAssemblyOptions, LitLightOptions,
+    StandardFrontendOptions, StandardMapOptions,
+};
+use hb_pc_spirv::{
+    lower_glsl_subset, AssembledShader, AssemblyLanguage,
+    GlslType, ShaderCompileUnit, ShaderStage,
+    UniformMemberLayout,
+};
+
+use crate::math::{self, Mat4};
+use crate::scene::{
+    bob_to_pc, MaterialDecl, WelcomeScene, CAMERA_BOB,
+    LIGHT_L_BOB, LIGHT_R_BOB, LIGHT_TARGET_BOB,
+    SKYBOX_INTENSITY, TARGET_BOB,
+};
+
+fn s(v: &str) -> String {
+    String::from(v)
+}
+
+#[derive(Drop, Clone, Copy, Debug, PartialEq)]
+pub enum ProgramClass {
+    Body,
+    Standard,
+}
+
+pub fn class_of(material: &str) -> ProgramClass {
+    if material == "body" {
+        ProgramClass::Body
+    } else {
+        ProgramClass::Standard
+    }
+}
+
+fn lit_options(
+    scene: &WelcomeScene,
+    class: ProgramClass,
+) -> Result<LitAssemblyOptions, String> {
+    let mut o = LitAssemblyOptions::new();
+    o.use_specular = true;
+    o.use_metalness = true;
+    o.enable_ggx_specular = true;
+    o.use_uv = vec![true];
+    o.use_unmodified_uv = vec![true];
+    // Scene envAtlas with no skybox cubemap resolves to
+    // ENVATLAS (reflectionEnv), not ENVATLASHQ: HQ needs
+    // atlas + cubemap (hb_pc_material::resolve_env).
+    o.reflection_source = s("ENVATLAS");
+    o.ambient_source = s("ENVALATLAS");
+    o.skybox_intensity_positive = true;
+    if class == ProgramClass::Body {
+        o.use_clear_coat = true;
+        o.vertex_colors = true;
+        o.use_vertex_color_gamma = true;
+    }
+    // Typed light rows -> lit light slots. Shape RECT
+    // (1) is the registered lowering block above; any
+    // other unexpected shape is loud.
+    let mut i = 0usize;
+    while i < scene.lights.len() {
+        let row = &scene.lights[i];
+        if row.shape != 1 {
+            return Err(format!(
+                "welcome light{} shape {} not RECT(1); \
+                 pc-render registration drift",
+                i, row.shape
+            ));
+        }
+        let mut spot = LitLightOptions::new("SPOT");
+        spot.shape = s("PUNCTUAL");
+        spot.cast_shadow = false;
+        spot.affect_specularity = row.affect_specularity;
+        o.lights.push(spot);
+        i += 1;
+    }
+    // Scene defines from the typed camera row.
+    let tonemap = match scene.camera.tone_mapping {
+        5 => "NEUTRAL",
+        other => {
+            return Err(format!(
+                "welcome camera tone_mapping {} unregistered",
+                other
+            ));
+        }
+    };
+    let fog = match scene.camera.fog {
+        Some(f) if f.kind == 3 => "EXP2",
+        _ => {
+            return Err(
+                "welcome camera fog is not exp2".to_string(),
+            );
+        }
+    };
+    o.scene_defines.push((s("TONEMAP"), s(tonemap)));
+    o.scene_defines.push((s("FOG"), s(fog)));
+    o.scene_defines.push((s("GAMMA"), s("SRGB")));
+    let mut std = StandardFrontendOptions::new();
+    std.metalness_tint = true;
+    if class == ProgramClass::Body {
+        let mut diffuse = StandardMapOptions::new("diffuse");
+        diffuse.vertex_color = true;
+        diffuse.vertex_channel = s("rgb");
+        std.maps.push(diffuse);
+    }
+    apply_standard_frontend(&mut o, &std)
+        .map_err(|e| format!("standard frontend: {}", e.message))?;
+    Ok(o)
+}
+
+fn lower_stage(
+    name: &str,
+    stage: ShaderStage,
+    source: &str,
+) -> Result<(Vec<u32>, hb_gpu::spirv_consume::SpirvPlan,
+             hb_pc_spirv::LoweredGlsl), String> {
+    // Contract door first (sole LoweredFromAssembly
+    // constructor), subset lowering second for the
+    // reflection face; word equality is checked, the
+    // same discipline as hb_gpu::spirv_lit_gate.
+    let assembled = AssembledShader::new(
+        name,
+        stage,
+        AssemblyLanguage::Glsl,
+        "main",
+        source,
+    )
+    .map_err(|e| format!("{} assemble: {}", name, e.message))?;
+    let mut unit = ShaderCompileUnit::new(assembled);
+    unit.try_lower().map_err(|e| {
+        format!(
+            "{} lowering blocked={}: {}",
+            name, e.blocked, e.message
+        )
+    })?;
+    if !unit.ready || unit.compile_blocked || unit.executed {
+        return Err(format!(
+            "{} lowered unit flags ready={} blocked={} executed={}",
+            name, unit.ready, unit.compile_blocked, unit.executed
+        ));
+    }
+    let words = match &unit.compiled {
+        Some(m) => m.words.clone(),
+        None => {
+            return Err(format!("{} no compiled module", name));
+        }
+    };
+    let lowered = lower_glsl_subset(source, stage)
+        .map_err(|e| format!("{} subset: {}", name, e.message))?;
+    if lowered.words != words {
+        return Err(format!(
+            "{} contract/subset words differ ({} vs {})",
+            name,
+            words.len(),
+            lowered.words.len()
+        ));
+    }
+    let plan = plan_spirv_module(&words[..], name)?;
+    require_create_version(&plan, name)?;
+    Ok((words, plan, lowered))
+}
+
+/// Assemble + lower + gate + link one material class.
+pub fn build_program(
+    scene: &WelcomeScene,
+    class: ProgramClass,
+) -> Result<LitLinkPlan, String> {
+    let (name, label): (&'static str, &str) = match class {
+        ProgramClass::Body => ("welcome body", "body"),
+        ProgramClass::Standard => {
+            ("welcome standard", "standard")
+        }
+    };
+    let options = lit_options(scene, class)?;
+    let program = assemble_lit_program(&options).map_err(|e| {
+        format!("{} assemble blocked={}: {}", label, e.blocked, e.message)
+    })?;
+    if !program.plan.missing_chunks.is_empty() {
+        return Err(format!(
+            "{} missing chunks {:?}",
+            label, program.plan.missing_chunks
+        ));
+    }
+    let (vw, vp, v) = lower_stage(
+        format!("{} vertex", label).as_str(),
+        ShaderStage::Vertex,
+        program.vertex_source.as_str(),
+    )?;
+    let (fw, fp, f) = lower_stage(
+        format!("{} fragment", label).as_str(),
+        ShaderStage::Fragment,
+        program.fragment_source.as_str(),
+    )?;
+    println!(
+        "pc-render program {}: vertex {}w fragment {}w \
+         vchunks={} fchunks={}",
+        label,
+        vw.len(),
+        fw.len(),
+        program.plan.vertex_chunks.len(),
+        program.plan.fragment_chunks.len()
+    );
+    let pair = LitPair {
+        name,
+        vertex_words: vw,
+        vertex_plan: vp,
+        vertex: v,
+        fragment_words: fw,
+        fragment_plan: fp,
+        fragment: f,
+    };
+    link_lit_pair(&pair)
+}
+
+/// Per-draw uniform values, by member name. Unknown
+/// member = loud Err (registration drift), never
+/// zero-fed silently.
+#[derive(Drop)]
+pub struct DrawUniforms<'a> {
+    pub scene: &'a WelcomeScene,
+    pub material: &'a MaterialDecl,
+    pub view_projection: Mat4,
+    pub model: Mat4,
+}
+
+fn light_position(i: usize) -> [f32; 3] {
+    bob_to_pc(if i == 0 { LIGHT_L_BOB } else { LIGHT_R_BOB })
+}
+
+fn member_values(
+    u: &DrawUniforms,
+    name: &str,
+    ty: GlslType,
+) -> Option<Vec<f32>> {
+    let v = &u.material.values;
+    let cam = &u.scene.camera;
+    let eye = bob_to_pc(CAMERA_BOB);
+    let _ = TARGET_BOB;
+    let fog = cam.fog;
+    let vals: &[f32] = match name {
+        "matrix_viewProjection" => return Some(u.view_projection.to_vec()),
+        "matrix_model" => return Some(u.model.to_vec()),
+        "matrix_normal" => {
+            return Some(math::mat3_columns(&u.model).to_vec());
+        }
+        "view_position" => &eye,
+        "exposure" => &[1.0],
+        "fog_color" => match &fog {
+            Some(f) => return Some(f.color.to_vec()),
+            None => &[0.0, 0.0, 0.0],
+        },
+        "fog_density" => match &fog {
+            Some(f) => return Some(vec![f.density]),
+            None => &[0.0],
+        },
+        "skyboxIntensity" => &[SKYBOX_INTENSITY],
+        "textureBias" => &[0.0],
+        // Env-atlas ambient rides the atlas sampler;
+        // global ambient stays black so nothing is
+        // double-counted.
+        "light_globalAmbient" => &[0.0, 0.0, 0.0],
+        "material_ambient" => return Some(v.ambient().to_vec()),
+        "material_diffuse" => return Some(v.diffuse().to_vec()),
+        "material_emissive" => return Some(v.emissive().to_vec()),
+        "material_emissiveIntensity" => {
+            return Some(vec![v.emissive_intensity()]);
+        }
+        "material_gloss" => return Some(vec![v.gloss()]),
+        "material_metalness" => return Some(vec![v.metalness()]),
+        "material_clearCoat" => return Some(vec![v.clear_coat()]),
+        "material_clearCoatGloss" => {
+            return Some(vec![v.clear_coat_gloss()]);
+        }
+        "material_reflectivity" => {
+            return Some(vec![v.reflectivity()]);
+        }
+        "material_refractionIndex" => &[1.5],
+        "material_twoSidedLighting" => &[0.0],
+        "material_anisotropyIntensity" => &[0.0],
+        "material_anisotropyRotation" => &[1.0, 0.0],
+        _ => {
+            // light{i}_* from the typed rows.
+            let bytes = name.as_bytes();
+            if bytes.len() > 7
+                && &name[0..5] == "light"
+                && bytes[5] >= b'0'
+                && bytes[5] <= b'9'
+                && bytes[6] == b'_'
+            {
+                let i = (bytes[5] - b'0') as usize;
+                if i >= u.scene.lights.len() {
+                    return None;
+                }
+                let row = &u.scene.lights[i];
+                let pos = light_position(i);
+                let dir = math::normalize(math::sub(
+                    bob_to_pc(LIGHT_TARGET_BOB),
+                    pos,
+                ));
+                return Some(match &name[7..] {
+                    // Punctual compensation (registered):
+                    // the typed intensity 6 is calibrated
+                    // for RECT LTC (range-window falloff
+                    // only); punctual getFalloffInvSquared
+                    // multiplies 16/(d^2+1), so the colour
+                    // carries intensity/16 to keep the
+                    // same order of irradiance.
+                    "color" => vec![
+                        row.color[0] * row.intensity / 16.0,
+                        row.color[1] * row.intensity / 16.0,
+                        row.color[2] * row.intensity / 16.0,
+                    ],
+                    "position" => pos.to_vec(),
+                    "direction" => dir.to_vec(),
+                    "radius" => vec![row.range],
+                    // Cone uniforms are cosines
+                    // (getSpotEffect smoothstep vs
+                    // cosAngle in spotPS).
+                    "innerConeAngle" => vec![(row
+                        .inner_cone_angle
+                        * std::f32::consts::PI
+                        / 180.0)
+                        .cos()],
+                    "outerConeAngle" => vec![(row
+                        .outer_cone_angle
+                        * std::f32::consts::PI
+                        / 180.0)
+                        .cos()],
+                    _ => return None,
+                });
+            }
+            return None;
+        }
+    };
+    let _ = ty;
+    Some(vals.to_vec())
+}
+
+/// Pack one uniform block (std140 offsets from the
+/// lowering reflection) for one draw.
+pub fn pack_uniform_block(
+    u: &DrawUniforms,
+    block_name: &str,
+    block_size: u32,
+    members: &[UniformMemberLayout],
+) -> Result<Vec<u8>, String> {
+    let mut bytes = vec![0u8; block_size as usize];
+    let mut m = 0usize;
+    while m < members.len() {
+        let member = &members[m];
+        let values = match member_values(
+            u,
+            member.name.as_str(),
+            member.ty,
+        ) {
+            Some(v) => v,
+            None => {
+                return Err(format!(
+                    "pc-render uniform '{}.{}' has no \
+                     registered scene value; register it, \
+                     never zero-feed silently",
+                    block_name, member.name
+                ));
+            }
+        };
+        let cols = member.ty.cols.max(1) as usize;
+        let comps = member.ty.comps as usize;
+        if values.len() != cols * comps {
+            return Err(format!(
+                "pc-render uniform '{}.{}' {} values, \
+                 want {}x{}",
+                block_name,
+                member.name,
+                values.len(),
+                cols,
+                comps
+            ));
+        }
+        let stride = if member.matrix_stride > 0 {
+            member.matrix_stride as usize
+        } else {
+            comps * 4
+        };
+        let mut c = 0usize;
+        while c < cols {
+            let mut r = 0usize;
+            while r < comps {
+                let off = member.offset as usize
+                    + c * stride
+                    + r * 4;
+                let word = values[c * comps + r].to_bits();
+                bytes[off..off + 4]
+                    .copy_from_slice(&word.to_le_bytes());
+                r += 1;
+            }
+            c += 1;
+        }
+        m += 1;
+    }
+    Ok(bytes)
+}

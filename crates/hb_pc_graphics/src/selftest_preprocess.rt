@@ -1,0 +1,602 @@
+// Preprocessor + runtime chunk selftests: conditional
+// evaluation, count includes, {NAME} injection, varyings /
+// frontend runtime chunk installation, and litMainVS/PS text
+// assembly through real transcribed bodies. Assembly only:
+// shader compilation stays blocked, nothing here is rendered
+// or acceptance evidence (bob traced is the sole truth).
+
+use crate::constants::ShaderLanguage;
+use crate::error::{str_of, GraphicsResult};
+use crate::preprocessor::{
+    defines_code, preprocess, preprocess_with_blocked,
+    preprocess_with_defines, PreprocessOptions,
+};
+use crate::preprocessor_eval::{
+    define, evaluate_expression, DefineList,
+};
+use crate::runtime_chunks::{
+    install_lit_runtime_chunks, is_runtime_chunk_name,
+    varyings_code, Varying,
+};
+use crate::selftest::{check, expect_blocked, expect_err};
+use crate::shader_chunks::{
+    collection_chunks, feature_chunk_body_ledger,
+    transcribed_body_in, ShaderChunkCollection,
+};
+
+fn no_includes() -> Vec<(String, String)> {
+    Vec::new()
+}
+
+fn pp(
+    source: &str,
+    defines: &DefineList,
+) -> GraphicsResult<String> {
+    preprocess_with_defines(
+        source,
+        defines,
+        &no_includes(),
+        &PreprocessOptions::new(),
+    )
+}
+
+pub fn run_preprocess() -> GraphicsResult<usize> {
+    let mut n = 0usize;
+    let empty: DefineList = Vec::new();
+
+    // Expression evaluation (core/preprocessor.js evaluate).
+    let defines = vec![
+        define("FOO", "true"),
+        define("LIGHT_TYPE", "OMNI"),
+        define("SHADOW_TYPE", "VSM_16F"),
+        define("TEN", "10"),
+    ];
+    check(
+        evaluate_expression("FOO", &defines)?
+            && evaluate_expression("defined(FOO)", &defines)?
+            && evaluate_expression("!defined(BAR)", &defines)?
+            && !evaluate_expression("BAR", &defines)?,
+        "evaluate name/defined",
+    )?; n += 1;
+    check(
+        evaluate_expression(
+            "(FOO || BAR) && !defined(BAR)",
+            &defines,
+        )? && !evaluate_expression(
+            "FOO && (BAR || defined(BAZ))",
+            &defines,
+        )? && evaluate_expression("BAR || FOO", &defines)?,
+        "evaluate &&/||/parentheses",
+    )?; n += 1;
+    check(
+        evaluate_expression(
+            "LIGHT_TYPE != DIRECTIONAL",
+            &defines,
+        )? && !evaluate_expression(
+            "LIGHT_TYPE == DIRECTIONAL",
+            &defines,
+        )? && evaluate_expression(
+            "SHADOW_TYPE == VSM_16F || SHADOW_TYPE == VSM_32F",
+            &defines,
+        )?,
+        "evaluate comparison by value name",
+    )?; n += 1;
+    check(
+        !evaluate_expression("0", &empty)?
+            && evaluate_expression("2", &empty)?
+            && evaluate_expression("true", &empty)?
+            && !evaluate_expression("false", &empty)?,
+        "evaluate numeric/boolean literals",
+    )?; n += 1;
+    // Upstream compares define strings: "10" < "2" is true.
+    check(
+        evaluate_expression("TEN < 2", &defines)?,
+        "evaluate string comparison quirk pinned",
+    )?; n += 1;
+    expect_err(
+        evaluate_expression("FOO + BAR", &defines),
+        "evaluate plus loud",
+    )?; n += 1;
+    expect_err(
+        evaluate_expression("FOO - BAR", &defines),
+        "evaluate minus loud",
+    )?; n += 1;
+
+    // Conditional blocks.
+    let out = pp(
+        "#ifdef FOO\nyes\n#else\nno\n#endif\n\
+         #ifdef BAR\nyes2\n#else\nno2\n#endif\n",
+        &defines,
+    )?;
+    check(
+        out.contains("yes") && out.contains("no2")
+            && !out.contains("no\n") && !out.contains("yes2"),
+        "ifdef/else branches",
+    )?; n += 1;
+    let out = pp(
+        "#ifndef FOO\na\n#elif defined(FOO)\nb\n#else\nc\n#endif\n",
+        &defines,
+    )?;
+    check(
+        out.contains("\nb\n") && !out.contains("\na\n")
+            && !out.contains("\nc\n"),
+        "ifndef/elif chain",
+    )?; n += 1;
+    let out = pp(
+        "#ifdef BAR\nouter\n#ifdef FOO\ninner\n#else\ninnerElse\n\
+         #endif\n#else\nkept\n#endif\nafter\n",
+        &defines,
+    )?;
+    check(
+        out.contains("kept") && out.contains("after")
+            && !out.contains("outer")
+            && !out.contains("inner"),
+        "nested removed block else stays removed",
+    )?; n += 1;
+    let out = pp(
+        "#define TEMP 1\n#undef TEMP\n#ifdef TEMP\nbad\n#else\n\
+         good\n#endif\n#extension GL_OES_x : enable\n\
+         #ifdef GL_OES_x\nextOn\n#endif\n\
+         #extension GL_OES_x : disable\n#ifdef GL_OES_x\n\
+         extBad\n#else\nextOff\n#endif\n",
+        &empty,
+    )?;
+    check(
+        out.contains("good") && out.contains("extOn")
+            && out.contains("extOff")
+            && !out.contains("bad")
+            && !out.contains("extBad"),
+        "undef and extension enable/disable",
+    )?; n += 1;
+    let out = pp(
+        "#define LIGHT_TYPE OMNI\n\
+         #if LIGHT_TYPE != DIRECTIONAL\npointLight\n#endif\n",
+        &empty,
+    )?;
+    check(
+        out.contains("pointLight"),
+        "source define value comparison",
+    )?; n += 1;
+    let out = pp(
+        "#ifdef BAR\n#define X 1\n#endif\n#ifdef X\nbad\n#else\n\
+         good\n#endif\n",
+        &empty,
+    )?;
+    check(
+        out.contains("good") && !out.contains("bad"),
+        "define in removed branch not set",
+    )?; n += 1;
+    let out = pp(
+        "#define V 1\n#define V 2\n#if V == 2\ntwo\n#endif\n",
+        &empty,
+    )?;
+    check(out.contains("two"), "define redefinition overwrites")?;
+    n += 1;
+
+    // stripDefines both ways; defines code shape.
+    let mut strip = PreprocessOptions::new();
+    strip.strip_defines = true;
+    let out = preprocess(
+        "#define FOO true\ncode\n",
+        &no_includes(),
+        &strip,
+    )?;
+    check(
+        out.contains("code") && !out.contains("#define FOO"),
+        "strip_defines removes define lines",
+    )?; n += 1;
+    let out = pp("#define FOO true\ncode\n", &empty)?;
+    check(
+        out.contains("#define FOO true"),
+        "defines kept without strip_defines",
+    )?; n += 1;
+    check(
+        defines_code(
+            &vec![define("CAP", "1")],
+            &vec![define("B", "true"), define("C", "")],
+        ) == "#define CAP 1\n\n#define B true\n#define C \n\n",
+        "defines_code shape",
+    )?; n += 1;
+    let out = pp(
+        "#ifdef EMPTYVAL\nemptyIsTrue\n#endif\n",
+        &vec![define("EMPTYVAL", "")],
+    )?;
+    check(
+        out.contains("emptyIsTrue"),
+        "empty define value reads back as true",
+    )?; n += 1;
+
+    // Injection defines, array sizes, comments, blank lines.
+    let out = pp(
+        "#define {FN} myFn\n{FN}();\n#define KEEP {FN}\n",
+        &empty,
+    )?;
+    check(
+        out.contains("myFn();")
+            && out.contains("#define KEEP {FN}")
+            && !out.contains("#define {FN}"),
+        "inject define replaces off directive lines",
+    )?; n += 1;
+    let out = pp(
+        "#define SAMPLES 11\nfloat w[SAMPLES];\n",
+        &empty,
+    )?;
+    check(
+        out.contains("float w[11];"),
+        "integer define array size substitution",
+    )?; n += 1;
+    let out = pp(
+        "const char* u = \"http://x\"; // tail\n\
+         /* block\nspan */ int y;\n",
+        &empty,
+    )?;
+    check(
+        out.contains("http://x") && out.contains("int y;")
+            && !out.contains("tail") && !out.contains("span"),
+        "comment stripping keeps url colon slashes",
+    )?; n += 1;
+    let out = pp("a\n\n\n\n\n\n\n\nb\n", &empty)?;
+    check(
+        out.contains("a\n\nb") && !out.contains("\n\n\n"),
+        "empty line collapse",
+    )?; n += 1;
+    let mut attachments = PreprocessOptions::new();
+    attachments.strip_unused_color_attachments = true;
+    let out = preprocess(
+        "out vec4 pcFragColor1;\nout vec4 pcFragColor2;\n\
+         pcFragColor2 = vec4(1.0);\n",
+        &no_includes(),
+        &attachments,
+    )?;
+    check(
+        !out.contains("pcFragColor1")
+            && out.contains("pcFragColor2 = vec4(1.0);"),
+        "unused color attachment stripped",
+    )?; n += 1;
+    let out = pp("#version 300 es\nvoid main() {}\n", &empty)?;
+    check(
+        out.contains("#version 300 es"),
+        "version directive passes through",
+    )?; n += 1;
+
+    // Includes: count form, unknown, removed branch, cycle.
+    let includes = vec![(
+        str_of("piece"),
+        str_of("fn f{i}() {}\n"),
+    )];
+    let out = preprocess_with_defines(
+        "#include \"piece, COUNT\"\n",
+        &vec![define("COUNT", "3")],
+        &includes,
+        &PreprocessOptions::new(),
+    )?;
+    check(
+        out.contains("fn f0() {}") && out.contains("fn f1() {}")
+            && out.contains("fn f2() {}")
+            && !out.contains("f3"),
+        "count include repeats with index",
+    )?; n += 1;
+    let out = preprocess_with_defines(
+        "before\n#include \"piece, COUNT\"\nafter\n",
+        &vec![define("COUNT", "0")],
+        &includes,
+        &PreprocessOptions::new(),
+    )?;
+    check(
+        out.contains("before") && out.contains("after")
+            && !out.contains("fn f"),
+        "count include zero repeats",
+    )?; n += 1;
+    expect_err(
+        preprocess_with_defines(
+            "#include \"piece, MISSING_COUNT\"\n",
+            &empty,
+            &includes,
+            &PreprocessOptions::new(),
+        ),
+        "count include missing define loud",
+    )?; n += 1;
+    expect_err(
+        preprocess_with_defines(
+            "#include \"piece, COUNT\"\n",
+            &vec![define("COUNT", "1.5")],
+            &includes,
+            &PreprocessOptions::new(),
+        ),
+        "count include non-integer loud",
+    )?; n += 1;
+    expect_err(
+        pp("#include \"nopePS\"\n", &empty),
+        "unknown include loud",
+    )?; n += 1;
+    let out = pp(
+        "#ifdef BAR\n#include \"nopePS\"\n#endif\nkept\n",
+        &empty,
+    )?;
+    check(
+        out.contains("kept"),
+        "include in removed branch not resolved",
+    )?; n += 1;
+    let cycle = vec![
+        (str_of("a"), str_of("#include \"b\"\n")),
+        (str_of("b"), str_of("#include \"a\"\n")),
+    ];
+    expect_err(
+        preprocess(
+            "#include \"a\"\n",
+            &cycle,
+            &PreprocessOptions::new(),
+        ),
+        "include cycle loud not unbounded",
+    )?; n += 1;
+    expect_blocked(
+        preprocess_with_blocked(
+            "#include \"shadowThingPS\"\n",
+            &empty,
+            &no_includes(),
+            &vec![str_of("shadowThingPS")],
+            &PreprocessOptions::new(),
+        ),
+        "blocked include reports blocked",
+    )?; n += 1;
+
+    // Malformed conditionals are loud.
+    expect_err(
+        pp("#ifdef FOO\nnever closed\n", &empty),
+        "unterminated ifdef loud",
+    )?; n += 1;
+    expect_err(pp("#endif\n", &empty), "stray endif loud")?;
+    n += 1;
+    expect_err(pp("#if\nx\n#endif\n", &empty), "empty if loud")?;
+    n += 1;
+    expect_err(
+        pp("#include nopePS\n", &empty),
+        "invalid include loud",
+    )?; n += 1;
+
+    // Runtime chunks: varyings generation.
+    let varyings = vec![
+        Varying::new("vPositionW", "vec3"),
+        Varying::new("vUv0", "vec2"),
+    ];
+    check(
+        varyings_code(&varyings, ShaderLanguage::Glsl)?
+            == "#define VARYING_VPOSITIONW\n\
+                varying vec3 vPositionW;\n\
+                #define VARYING_VUV0\nvarying vec2 vUv0;\n",
+        "varyings_code GLSL exact",
+    )?; n += 1;
+    check(
+        varyings_code(&varyings, ShaderLanguage::Wgsl)?
+            == "#define VARYING_VPOSITIONW\n\
+                varying vPositionW: vec3f;\n\
+                #define VARYING_VUV0\nvarying vUv0: vec2f;\n",
+        "varyings_code WGSL exact",
+    )?; n += 1;
+    expect_err(
+        varyings_code(
+            &vec![
+                Varying::new("vA", "vec3"),
+                Varying::new("vA", "vec2"),
+            ],
+            ShaderLanguage::Glsl,
+        ),
+        "duplicate varying loud",
+    )?; n += 1;
+    expect_err(
+        varyings_code(
+            &vec![Varying::new("v-A", "vec3")],
+            ShaderLanguage::Glsl,
+        ),
+        "invalid varying name loud",
+    )?; n += 1;
+    expect_err(
+        varyings_code(
+            &vec![Varying::new("vM", "mat4")],
+            ShaderLanguage::Wgsl,
+        ),
+        "WGSL varying type without primitive map loud",
+    )?; n += 1;
+    check(
+        is_runtime_chunk_name("varyingsVS")
+            && is_runtime_chunk_name("varyingsPS")
+            && is_runtime_chunk_name("frontendDeclPS")
+            && is_runtime_chunk_name("frontendCodePS")
+            && !is_runtime_chunk_name("litShadowMainPS")
+            && !is_runtime_chunk_name("fogPS"),
+        "runtime chunk names, shadow main is not runtime",
+    )?; n += 1;
+
+    // Install into the real scene collection and assemble
+    // litMainVS / litMainPS text end to end (not compiled).
+    let mut scene =
+        ShaderChunkCollection::builtin("shaderChunksGLSL")?;
+    install_lit_runtime_chunks(
+        &mut scene,
+        &varyings,
+        None,
+        None,
+    )?;
+    check(
+        scene.get("frontendDeclPS")? == ""
+            && scene.get("varyingsVS")?
+                == scene.get("varyingsPS")?
+            && scene.get("varyingsVS")?
+                .contains("VARYING_VPOSITIONW"),
+        "runtime chunks installed, empty frontend is real",
+    )?; n += 1;
+    install_lit_runtime_chunks(
+        &mut scene,
+        &vec![
+            Varying::new("vPositionW", "vec3"),
+            Varying::new("vNormalW", "vec3"),
+        ],
+        Some("float dAlpha;\n"),
+        Some("void evaluateFrontend() { dAlpha = 1.0; }\n"),
+    )?;
+    check(
+        scene.get("frontendCodePS")?.contains("evaluateFrontend"),
+        "runtime chunk reinstall overwrites",
+    )?; n += 1;
+
+    let mut assembly = PreprocessOptions::new();
+    assembly.strip_defines = true;
+    let vs = scene.preprocess(
+        "#include \"litMainVS\"\n",
+        &vec![
+            define("UV_SET_COUNT", "0"),
+            define("UV_VARYING_SET_COUNT", "0"),
+            define("UV_TRANSFORMS_COUNT", "0"),
+            define("NORMALS", "true"),
+        ],
+        &assembly,
+    )?;
+    check(
+        vs.contains("varying vec3 vPositionW;")
+            && vs.contains("gl_Position = getPosition();")
+            && vs.contains("vNormalW = getNormal();")
+            && !vs.contains("#include")
+            && !vs.contains("#ifdef"),
+        "litMainVS assembled with runtime varyings",
+    )?; n += 1;
+    let ps = scene.preprocess(
+        "#include \"litMainPS\"\n",
+        &vec![define("LIGHT_COUNT", "0")],
+        &assembly,
+    )?;
+    check(
+        ps.contains("varying vec3 vPositionW;")
+            && ps.contains("float dAlpha;")
+            && ps.contains("void evaluateFrontend()")
+            && !ps.contains("#include")
+            && !ps.contains("#ifdef"),
+        "litMainPS forward assembled with runtime frontend",
+    )?; n += 1;
+    // Shadow pass needs litShadowMainPS from the shadow
+    // feature collection: the scene collection alone does not
+    // carry it, so assembly is loud, naming the chunk. Merging
+    // shadowChunksGLSL under the scene (upstream collection
+    // merge) makes the same assembly succeed below.
+    // Feature shadow+area ledger: 20/20, no empty hooks.
+    check(
+        feature_chunk_body_ledger() == (20, 20, 0, 0)
+            && collection_chunks("shadowChunksGLSL")?.len() == 8
+            && collection_chunks("areaLightChunksGLSL")?.len() == 2
+            && collection_chunks("shadowChunksWGSL")?.len() == 8
+            && collection_chunks("areaLightChunksWGSL")?.len() == 2,
+        "feature shadow+area ledger 20/20/0/0",
+    )?; n += 1;
+    check(
+        ShaderChunkCollection::builtin("shadowChunksGLSL")?
+            .get("shadowPCF3PS")?
+            .contains("getShadowPCF3x3")
+            && ShaderChunkCollection::builtin("shadowChunksGLSL")?
+                .get("shadowEVSMExponentPS")?
+                .contains("VSM_EXPONENT_32F")
+            && ShaderChunkCollection::builtin("areaLightChunksGLSL")?
+                .get("ltcPS")?
+                .contains("calcLTCLightValues")
+            && ShaderChunkCollection::builtin("areaLightChunksGLSL")?
+                .get("clusteredLightAreaPS")?
+                .contains("addClusterAreaLight"),
+        "feature GLSL shadow/area real bodies",
+    )?; n += 1;
+    check(
+        ShaderChunkCollection::builtin("shadowChunksWGSL")?
+            .get("shadowPCF5PS")?
+            .contains("fn _getShadowPCF5x5")
+            && ShaderChunkCollection::builtin("shadowChunksWGSL")?
+                .get("litShadowMainPS")?
+                .contains("output.fragDepth")
+            && ShaderChunkCollection::builtin("areaLightChunksWGSL")?
+                .get("ltcPS")?
+                .contains("fn calcLTCLightValues"),
+        "feature WGSL shadow/area real bodies",
+    )?; n += 1;
+    // Unknown collections and cross-scope names stay loud /
+    // None, never an empty string or leaked body.
+    expect_err(
+        ShaderChunkCollection::builtin("nopeChunksGLSL"),
+        "unknown feature collection loud",
+    )?; n += 1;
+    check(
+        transcribed_body_in("shaderChunksGLSL", "ltcPS").is_none()
+            && transcribed_body_in("shadowChunksGLSL", "ltcPS")
+                .is_none()
+            && transcribed_body_in("areaLightChunksWGSL", "ltcPS")
+                .map(|b| b != "")
+                .unwrap_or(false),
+        "feature bodies scoped to their collection",
+    )?; n += 1;
+    match scene.preprocess(
+        "#include \"litMainPS\"\n",
+        &vec![
+            define("LIGHT_COUNT", "0"),
+            define("SHADOW_PASS", "true"),
+        ],
+        &assembly,
+    ) {
+        Ok(_) => {
+            return Err(crate::error::GraphicsError::new(
+                "selftest expected shadow assembly failure",
+            ));
+        }
+        Err(e) => {
+            check(
+                e.message.contains("litShadowMainPS"),
+                "shadow assembly loud names missing chunk",
+            )?;
+            n += 1;
+        }
+    }
+
+    // Same shadow assembly with shadowChunksGLSL merged under
+    // the scene collection: litShadowMainPS real body lands.
+    let mut shadow_scene = scene.clone();
+    shadow_scene.merge_under(
+        &ShaderChunkCollection::builtin("shadowChunksGLSL")?,
+    )?;
+    let shadow_ps = shadow_scene.preprocess(
+        "#include \"litMainPS\"\n",
+        &vec![
+            define("LIGHT_COUNT", "0"),
+            define("SHADOW_PASS", "true"),
+            define("LIGHT_TYPE", "0"),
+            define("DIRECTIONAL", "1"),
+            define("SHADOW_TYPE", "0"),
+            define("PCSS_32F", "1"),
+            define("VSM_16F", "2"),
+            define("VSM_32F", "3"),
+        ],
+        &assembly,
+    )?;
+    check(
+        shadow_ps.contains("gl_FragDepth = depth;")
+            && shadow_ps.contains("evaluateFrontend();")
+            && !shadow_ps.contains("#include"),
+        "litMainPS shadow assembled with feature collection",
+    )?; n += 1;
+
+    // Compose slots through count includes.
+    let compose =
+        ShaderChunkCollection::builtin("composeChunksGLSL")?;
+    let mut merged = compose.clone();
+    merged.merge_under(&scene)?;
+    let composed = merged.preprocess(
+        "#include \"composePS\"\n",
+        &vec![
+            define("COMPOSE_SCENE_COUNT", "0"),
+            define("COMPOSE_HDR_COUNT", "0"),
+            define("COMPOSE_LDR_COUNT", "0"),
+            define("COMPOSE_OUTPUT_COUNT", "0"),
+        ],
+        &assembly,
+    )?;
+    check(
+        !composed.contains("#include")
+            && composed.contains("void main"),
+        "composePS assembled with zero slot counts",
+    )?; n += 1;
+
+    Ok(n)
+}

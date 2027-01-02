@@ -1,0 +1,842 @@
+// Reflection execution-plan CPU evaluation, from
+// playcanvas/engine (MIT) c76b6ff:
+//   src/scene/graphics/env-lighting.js
+//     generateLightingSource / generateAtlas /
+//     generatePrefilteredAtlas / generateSkyboxCubemap step
+//     order, formats and sample counts (layout rects already in
+//     env_planar::env_atlas_layout)
+//   shader chunks common/frag/{encode,decode,envAtlas,spherical,
+//     envProc}.js  RGBP encode/decode, atlas UV rect mapping,
+//     spherical UV, processEnvironment (skyboxIntensity)
+//   shader chunks lit/frag/{reflectionEnv,cubeMapProject,
+//     reflectionPlanar}.js  gloss -> atlas level selection, box
+//     projection ray/AABB, planar projective UV + mip lod
+//   core/math/mat4.js setReflection (exec_math::mat_reflection)
+//
+// The CPU half is evaluated for real: bake step plans with texel
+// costs, RGBP codec, sample-rect selection, box-projected
+// direction, mirrored planar camera + oblique near-plane
+// projection + planarReflectionMatrix. The GPU half (reproject
+// passes, mirrored scene render, mip generation) stays blocked
+// on bob; bob traced evaluates environment/planar reflection in
+// the whole-scene pass and is the sole acceptance render. The
+// upstream planar-renderer script is not in the local reference
+// tree (docs/PLAYCANVAS_REFLECTION_ANALYSIS.md section 7), so
+// the oblique clip is the standard Lengyel construction and is
+// labelled as our execution plan, not an upstream copy.
+
+use crate::env_planar::{env_atlas_layout, AtlasRegionKind};
+use crate::error::{check_finite, check_finite3, PcError, PcResult};
+use crate::exec_math::{
+    check_aabb, check_camera_basis, mat_mul, mat_perspective,
+    mat_transform_point, mat_transform_point_w, mat_view, reflect_point,
+    reflect_vector, v_add, v_dot, v_len, v_norm, v_scale, v_sub, Aabb, Mat4,
+    Vec3,
+};
+
+/// Device caps that pick the lighting-source format upstream:
+/// half-float renderable -> RGBA16F, else float -> RGBA32F, else
+/// RGBA8 with RGBP encoding. The atlas itself is always RGBA8
+/// (lightingPixelFormat) with RGBP type.
+#[derive(Clone, Copy, Debug)]
+pub struct EnvDeviceCaps {
+    pub half_float_renderable: bool,
+    pub float_renderable: bool,
+}
+
+pub fn lighting_source_format(caps: &EnvDeviceCaps) -> &'static str {
+    if caps.half_float_renderable {
+        "PIXELFORMAT_RGBA16F"
+    } else if caps.float_renderable {
+        "PIXELFORMAT_RGBA32F"
+    } else {
+        "PIXELFORMAT_RGBA8+TEXTURETYPE_RGBP"
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BakeStepKind {
+    /// generateLightingSource: source -> HDR cubemap + mipmaps.
+    LightingSource,
+    /// generateSkyboxCubemap: source -> RGBA8/RGBP cubemap.
+    SkyboxCubemap,
+    /// Atlas mip chain level (1 sample reproject).
+    AtlasMip,
+    /// Atlas GGX reflection level.
+    AtlasReflection,
+    /// Atlas lambert ambient rect.
+    AtlasAmbient,
+    /// Prefiltered-atlas reflection copy (1 sample).
+    AtlasReflectionCopy,
+    /// Prefiltered-atlas legacy ambient copy from sources[5].
+    AtlasAmbientLegacy,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct BakeStep {
+    pub kind: BakeStepKind,
+    /// Level index (mip/reflection), 0 for source/ambient steps.
+    pub level: i64,
+    /// Target rect in atlas pixels; for cubemap steps (0,0,size,size).
+    pub rect: (f64, f64, f64, f64),
+    pub num_samples: i64,
+    /// "none" | "ggx" | "lambert".
+    pub distribution: &'static str,
+    /// GGX specularPower for reflection levels, else 0.
+    pub specular_power: i64,
+    pub seam_pixels: f64,
+    /// rect area * num_samples: relative bake cost of the step.
+    pub texel_samples: f64,
+    /// GPU reproject execution: always blocked on bob, never run.
+    pub gpu_blocked: bool,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct EnvBakePlan {
+    pub steps: Vec<BakeStep>,
+    pub atlas_size: i64,
+    pub atlas_format: &'static str,
+    pub source_format: &'static str,
+    pub lighting_source_size: i64,
+    /// calcLevels(size): mip levels of the lighting source.
+    pub lighting_source_mip_levels: i64,
+    pub total_texel_samples: f64,
+}
+
+/// calcLevels(w) = 1 + floor(log2(w)).
+pub fn calc_levels(w: i64) -> PcResult<i64> {
+    if w <= 0 {
+        return Err(PcError::new("calcLevels needs a positive size"));
+    }
+    let mut levels = 1i64;
+    let mut v = w;
+    while v > 1 {
+        v >>= 1;
+        levels += 1;
+    }
+    Ok(levels)
+}
+
+fn step(
+    kind: BakeStepKind,
+    level: i64,
+    rect: (f64, f64, f64, f64),
+    num_samples: i64,
+    distribution: &'static str,
+    specular_power: i64,
+    seam_pixels: f64,
+) -> BakeStep {
+    BakeStep {
+        kind,
+        level,
+        rect,
+        num_samples,
+        distribution,
+        specular_power,
+        seam_pixels,
+        texel_samples: rect.2 * rect.3 * num_samples as f64,
+        gpu_blocked: true,
+    }
+}
+
+/// generateAtlas bake plan: lighting source first (size default
+/// 128, samples 1 if source has mipmaps else 1024), then the 13
+/// atlas regions from env_atlas_layout in upstream emit order
+/// (mip chain, GGX reflection levels, lambert ambient).
+pub fn env_bake_plan(
+    caps: &EnvDeviceCaps,
+    atlas_size: i64,
+    reflection_samples: i64,
+    ambient_samples: i64,
+    lighting_source_size: i64,
+    source_has_mipmaps: bool,
+) -> PcResult<EnvBakePlan> {
+    if lighting_source_size < 0 {
+        return Err(PcError::new("lighting source size must not be negative"));
+    }
+    let source_size = if lighting_source_size == 0 {
+        128
+    } else {
+        lighting_source_size
+    };
+    let mut steps: Vec<BakeStep> = Vec::new();
+    steps.push(step(
+        BakeStepKind::LightingSource,
+        0,
+        (0.0, 0.0, source_size as f64, source_size as f64),
+        if source_has_mipmaps { 1 } else { 1024 },
+        "none",
+        0,
+        0.0,
+    ));
+    let layout = env_atlas_layout(atlas_size, reflection_samples, ambient_samples)?;
+    let mut i = 0;
+    while i < layout.len() {
+        let r = layout[i];
+        let (kind, distribution) = match r.kind {
+            AtlasRegionKind::MipChain => (BakeStepKind::AtlasMip, "none"),
+            AtlasRegionKind::Reflection => (BakeStepKind::AtlasReflection, "ggx"),
+            AtlasRegionKind::Ambient => (BakeStepKind::AtlasAmbient, "lambert"),
+        };
+        steps.push(step(
+            kind,
+            r.level,
+            r.rect,
+            r.num_samples,
+            distribution,
+            r.specular_power,
+            r.seam_pixels,
+        ));
+        i += 1;
+    }
+    let mut total = 0.0;
+    i = 0;
+    while i < steps.len() {
+        total += steps[i].texel_samples;
+        i += 1;
+    }
+    Ok(EnvBakePlan {
+        steps,
+        atlas_size,
+        atlas_format: "PIXELFORMAT_RGBA8+TEXTURETYPE_RGBP",
+        source_format: lighting_source_format(caps),
+        lighting_source_size: source_size,
+        lighting_source_mip_levels: calc_levels(source_size)?,
+        total_texel_samples: total,
+    })
+}
+
+/// generatePrefilteredAtlas plan: mip chain runs calcLevels(512)
+/// = 10 levels from sources[0] (rect keeps halving to 1px),
+/// reflection levels copy sources[1..] at 1 sample, ambient is
+/// legacy copy from sources[5] or lambert from sources[0].
+/// Needs at least 6 prefiltered sources; fewer is loud.
+pub fn env_prefiltered_bake_plan(
+    atlas_size: i64,
+    num_sources: i64,
+    legacy_ambient: bool,
+    ambient_samples: i64,
+) -> PcResult<EnvBakePlan> {
+    if num_sources < 6 {
+        return Err(PcError::new(
+            "prefiltered atlas needs 6 prefiltered sources",
+        ));
+    }
+    if ambient_samples < 0 {
+        return Err(PcError::new("ambient sample count must not be negative"));
+    }
+    // Reuse layout validation (power-of-two size) and scale.
+    let layout = env_atlas_layout(atlas_size, 0, 0)?;
+    let s = atlas_size as f64 / 512.0;
+    let mut steps: Vec<BakeStep> = Vec::new();
+    let levels = calc_levels(512)?;
+    let mut rect = (0.0, 0.0, 512.0 * s, 256.0 * s);
+    let mut i = 0;
+    while i < levels {
+        steps.push(step(BakeStepKind::AtlasMip, i, rect, 1, "none", 0, s));
+        rect.0 += rect.2;
+        rect.1 += rect.2;
+        rect.2 = (rect.2 * 0.5).floor().max(1.0);
+        rect.3 = (rect.3 * 0.5).floor().max(1.0);
+        i += 1;
+    }
+    // Reflection copies reuse the generateAtlas rects (layout[6..12]).
+    let mut lvl = 1i64;
+    while lvl < 7 && lvl < num_sources {
+        let r = layout[5 + lvl as usize];
+        steps.push(step(
+            BakeStepKind::AtlasReflectionCopy,
+            lvl,
+            r.rect,
+            1,
+            "none",
+            0,
+            s,
+        ));
+        lvl += 1;
+    }
+    let amb = layout[12];
+    if legacy_ambient {
+        steps.push(step(
+            BakeStepKind::AtlasAmbientLegacy,
+            0,
+            amb.rect,
+            1,
+            "none",
+            0,
+            s,
+        ));
+    } else {
+        steps.push(step(
+            BakeStepKind::AtlasAmbient,
+            0,
+            amb.rect,
+            if ambient_samples == 0 { 2048 } else { ambient_samples },
+            "lambert",
+            0,
+            s,
+        ));
+    }
+    let mut total = 0.0;
+    let mut k = 0;
+    while k < steps.len() {
+        total += steps[k].texel_samples;
+        k += 1;
+    }
+    Ok(EnvBakePlan {
+        steps,
+        atlas_size,
+        atlas_format: "PIXELFORMAT_RGBA8+TEXTURETYPE_RGBP",
+        source_format: "prefiltered sources (format copied from sources[0])",
+        lighting_source_size: 0,
+        lighting_source_mip_levels: 0,
+        total_texel_samples: total,
+    })
+}
+
+/// encodeRGBP (encode.js): gamma-ish sqrt, max component clamped
+/// to [1, 8] picks the packed exponent, ceil-quantised to 8 bit.
+/// Negative input is loud (upstream pow(negative, 0.5) is NaN).
+pub fn encode_rgbp(color: Vec3) -> PcResult<(f64, f64, f64, f64)> {
+    check_finite3("RGBP source colour", color)?;
+    if color.0 < 0.0 || color.1 < 0.0 || color.2 < 0.0 {
+        return Err(PcError::new("RGBP source colour must not be negative"));
+    }
+    let gamma = (color.0.sqrt(), color.1.sqrt(), color.2.sqrt());
+    let max_val = gamma.0.max(gamma.1).max(gamma.2).max(1.0).min(8.0);
+    let mut v = 1.0 - ((max_val - 1.0) / 7.0);
+    v = (v * 255.0).ceil() / 255.0;
+    let denom = -v * 7.0 + 8.0;
+    Ok((gamma.0 / denom, gamma.1 / denom, gamma.2 / denom, v))
+}
+
+/// decodeRGBP (decode.js): (rgb * (8 - 7a))^2.
+pub fn decode_rgbp(raw: (f64, f64, f64, f64)) -> PcResult<Vec3> {
+    check_finite("RGBP raw", raw.0)?;
+    check_finite("RGBP raw", raw.1)?;
+    check_finite("RGBP raw", raw.2)?;
+    check_finite("RGBP raw", raw.3)?;
+    let f = -raw.3 * 7.0 + 8.0;
+    let c = (raw.0 * f, raw.1 * f, raw.2 * f);
+    Ok((c.0 * c.0, c.1 * c.1, c.2 * c.2))
+}
+
+/// 8-bit quantised RGBP round trip error for one colour: encode,
+/// quantise each channel to 1/255, decode, max channel error.
+/// Values above 64 (8^2) clamp in encode; the error reports it.
+pub fn rgbp_roundtrip_error(color: Vec3) -> PcResult<f64> {
+    let enc = encode_rgbp(color)?;
+    let q = |v: f64| (v.max(0.0).min(1.0) * 255.0).round() / 255.0;
+    let dec = decode_rgbp((q(enc.0), q(enc.1), q(enc.2), q(enc.3)))?;
+    Ok((dec.0 - color.0)
+        .abs()
+        .max((dec.1 - color.1).abs())
+        .max((dec.2 - color.2).abs()))
+}
+
+/// toSphericalUv (spherical.js) for a unit direction; the env
+/// chunks sample with dir * vec3(-1, 1, 1) first, caller's job.
+pub fn spherical_uv(dir: Vec3) -> PcResult<(f64, f64)> {
+    let d = v_norm("spherical direction", dir)?;
+    let pi = 3.141592653589793f64;
+    let az = if d.0 == 0.0 && d.2 == 0.0 {
+        0.0
+    } else {
+        d.0.atan2(d.2)
+    };
+    let uv = (az / (pi * 2.0) + 0.5, d.1.max(-1.0).min(1.0).asin() / pi + 0.5);
+    Ok((uv.0, 1.0 - uv.1))
+}
+
+/// envAtlas.js mapUv: equirect UV into a normalised atlas rect
+/// with a 1/512 seam inset on every side.
+pub fn atlas_map_uv(uv: (f64, f64), rect: (f64, f64, f64, f64)) -> (f64, f64) {
+    let seam = 1.0 / 512.0;
+    (
+        (rect.0 + seam) + uv.0 * ((rect.0 + rect.2 - seam) - (rect.0 + seam)),
+        (rect.1 + seam) + uv.1 * ((rect.1 + rect.3 - seam) - (rect.1 + seam)),
+    )
+}
+
+/// mapRoughnessUv rect for a level: t = 1/2^level,
+/// rect (0, 1-t, t, t/2). Level 1 = first GGX level.
+pub fn roughness_rect(level: f64) -> (f64, f64, f64, f64) {
+    let t = 1.0 / level.exp2();
+    (0.0, 1.0 - t, t, t * 0.5)
+}
+
+/// mapShinyUv rect for a level: rect (1-t, 1-t, t, t/2).
+pub fn shiny_rect(level: f64) -> (f64, f64, f64, f64) {
+    let t = 1.0 / level.exp2();
+    (1.0 - t, 1.0 - t, t, t * 0.5)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct EnvSamplePlan {
+    /// saturate(1-gloss) * 5.
+    pub level: f64,
+    pub ilevel: f64,
+    /// Primary rect: shiny chain when ilevel == 0 (at the shiny
+    /// mip level), else the roughness rect at ilevel.
+    pub rect_primary: (f64, f64, f64, f64),
+    /// Second shiny rect (ilevel2+1) when ilevel == 0.
+    pub rect_shiny_next: Option<(f64, f64, f64, f64)>,
+    /// Roughness rect at ilevel+1, always sampled and mixed by
+    /// the level fraction.
+    pub rect_rough_next: (f64, f64, f64, f64),
+    pub mix_rough: f64,
+}
+
+/// reflectionEnv calcReflection level/rect selection. shiny_mip
+/// is the derivative-based shinyMipLevel (GPU derivatives), an
+/// input here; gloss outside [0,1] saturates as upstream.
+pub fn env_sample_plan(gloss: f64, shiny_mip: f64) -> PcResult<EnvSamplePlan> {
+    check_finite("gloss", gloss)?;
+    check_finite("shiny mip level", shiny_mip)?;
+    let level = (1.0 - gloss).max(0.0).min(1.0) * 5.0;
+    let ilevel = level.floor();
+    let shiny = shiny_mip.max(0.0).min(5.0);
+    let ilevel2 = shiny.floor();
+    let (primary, shiny_next) = if ilevel == 0.0 {
+        (shiny_rect(ilevel2), Some(shiny_rect(ilevel2 + 1.0)))
+    } else {
+        (roughness_rect(ilevel), None)
+    };
+    Ok(EnvSamplePlan {
+        level,
+        ilevel,
+        rect_primary: primary,
+        rect_shiny_next: shiny_next,
+        rect_rough_next: roughness_rect(ilevel + 1.0),
+        mix_rough: level - ilevel,
+    })
+}
+
+/// processEnvironment: skyboxIntensity scales env ambient and
+/// env reflection only when the material uses the scene env
+/// (LIT_SKYBOX_INTENSITY); planar reflection never passes here.
+pub fn process_environment(
+    color: Vec3,
+    skybox_intensity: f64,
+    using_scene_env: bool,
+) -> PcResult<Vec3> {
+    check_finite3("environment colour", color)?;
+    check_finite("skyboxIntensity", skybox_intensity)?;
+    if skybox_intensity < 0.0 {
+        return Err(PcError::new("skyboxIntensity must not be negative"));
+    }
+    Ok(if using_scene_env {
+        v_scale(color, skybox_intensity)
+    } else {
+        color
+    })
+}
+
+/// cubeMapProject BOX (cubeMapProject.js): intersect the
+/// reflection ray with the projection box, return the direction
+/// from the box centre to the hit. A zero direction component or
+/// a ray missing the box (point outside, fa < 0) is loud here;
+/// upstream produces Inf/NaN or a flipped direction silently.
+pub fn cube_project_box(
+    world_pos: Vec3,
+    refl_dir: Vec3,
+    box_aabb: Aabb,
+) -> PcResult<Vec3> {
+    check_finite3("world position", world_pos)?;
+    check_aabb("cubeMapProjectionBox", box_aabb)?;
+    let dir = v_norm("reflection direction", refl_dir)?;
+    let rb = |bound: f64, pos: f64, d: f64| -> f64 {
+        if d == 0.0 {
+            f64::INFINITY
+        } else {
+            (bound - pos) / d
+        }
+    };
+    let pick = |min_b: f64, max_b: f64, pos: f64, d: f64| -> f64 {
+        if d > 0.0 {
+            rb(max_b, pos, d)
+        } else {
+            rb(min_b, pos, d)
+        }
+    };
+    let fa = pick(box_aabb.0.0, box_aabb.1.0, world_pos.0, dir.0)
+        .min(pick(box_aabb.0.1, box_aabb.1.1, world_pos.1, dir.1))
+        .min(pick(box_aabb.0.2, box_aabb.1.2, world_pos.2, dir.2));
+    if !fa.is_finite() || fa < 0.0 {
+        return Err(PcError::new(
+            "box projection ray does not hit the box ahead",
+        ));
+    }
+    let on_box = v_add(world_pos, v_scale(dir, fa));
+    let center = v_scale(v_add(box_aabb.0, box_aabb.1), 0.5);
+    v_norm("box-projected direction", v_sub(on_box, center))
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PlanarCamera {
+    pub pos: Vec3,
+    pub right: Vec3,
+    pub up: Vec3,
+    pub forward: Vec3,
+    /// Mirrored basis has determinant -1: triangle winding flips.
+    pub winding_flip: bool,
+    pub view: Mat4,
+    /// Perspective projection with oblique near plane = the
+    /// reflection plane (geometry below it is clipped).
+    pub proj_oblique: Mat4,
+    /// planarReflectionMatrix = proj_oblique * view.
+    pub reflection_matrix: Mat4,
+}
+
+/// Mirrored planar camera + oblique projection. Plane:
+/// normal . x = distance, normal pointing to the kept side.
+/// clip_bias shifts the clip plane toward the kept side by that
+/// much (standard anti-leak offset; upstream script unverified,
+/// pass 0 for the exact plane).
+pub fn planar_camera(
+    cam_pos: Vec3,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    cam_forward: Vec3,
+    fov_deg: f64,
+    aspect: f64,
+    near: f64,
+    far: f64,
+    plane_normal: Vec3,
+    plane_distance: f64,
+    clip_bias: f64,
+) -> PcResult<PlanarCamera> {
+    check_camera_basis("camera basis", cam_right, cam_up, cam_forward)?;
+    check_finite3("camera position", cam_pos)?;
+    let n = v_norm("planar normal", plane_normal)?;
+    check_finite("planar distance", plane_distance)?;
+    check_finite("planar clip bias", clip_bias)?;
+    if clip_bias < 0.0 {
+        return Err(PcError::new("planar clip bias must not be negative"));
+    }
+    let pos = reflect_point(cam_pos, n, plane_distance)?;
+    let right = reflect_vector(cam_right, n)?;
+    let up = reflect_vector(cam_up, n)?;
+    let forward = reflect_vector(cam_forward, n)?;
+    let view = mat_view(right, up, forward, pos);
+    let proj = mat_perspective(fov_deg, aspect, near, far, false, (0.0, 0.0))?;
+    let proj_oblique = oblique_projection(
+        &proj,
+        &view,
+        right,
+        up,
+        forward,
+        n,
+        plane_distance + clip_bias,
+    )?;
+    Ok(PlanarCamera {
+        pos,
+        right,
+        up,
+        forward,
+        winding_flip: true,
+        view,
+        proj_oblique,
+        reflection_matrix: mat_mul(&proj_oblique, &view),
+    })
+}
+
+/// Lengyel oblique near-plane projection: replace the z row so
+/// the view-space clip plane maps to NDC z = -1.
+fn oblique_projection(
+    proj: &Mat4,
+    view: &Mat4,
+    right: Vec3,
+    up: Vec3,
+    forward: Vec3,
+    plane_normal: Vec3,
+    plane_distance: f64,
+) -> PcResult<Mat4> {
+    // Plane in view space: n_v . x_v + d_v >= 0 is the kept side.
+    let n_v = (
+        v_dot(right, plane_normal),
+        v_dot(up, plane_normal),
+        -v_dot(forward, plane_normal),
+    );
+    let on_plane_world = v_scale(plane_normal, plane_distance);
+    let on_plane_view = mat_transform_point(view, on_plane_world);
+    let d_v = -v_dot(n_v, on_plane_view);
+    let sign = |v: f64| if v >= 0.0 { 1.0 } else { -1.0 };
+    // q = proj^-1 * (sign(n_v.x), sign(n_v.y), 1, 1), analytic
+    // for the perspective form (w row 0,0,-1,0).
+    if proj[0] == 0.0 || proj[5] == 0.0 || proj[14] == 0.0 {
+        return Err(PcError::new("oblique projection needs a perspective matrix"));
+    }
+    let q = (
+        (sign(n_v.0) + proj[8]) / proj[0],
+        (sign(n_v.1) + proj[9]) / proj[5],
+        -1.0,
+        (1.0 + proj[10]) / proj[14],
+    );
+    let denom = n_v.0 * q.0 + n_v.1 * q.1 + n_v.2 * q.2 + d_v * q.3;
+    if denom == 0.0 || !denom.is_finite() {
+        return Err(PcError::new("oblique clip plane is degenerate"));
+    }
+    let scale = 2.0 / denom;
+    let c = (n_v.0 * scale, n_v.1 * scale, n_v.2 * scale, d_v * scale);
+    let mut out = *proj;
+    // z row = c - w row; w row is (0, 0, -1, 0).
+    out[2] = c.0;
+    out[6] = c.1;
+    out[10] = c.2 + 1.0;
+    out[14] = c.3;
+    Ok(out)
+}
+
+/// reflectionPlanar calcReflection UV: project worldPos +
+/// reflDir * 0.2 through planarReflectionMatrix, grab-screen UV
+/// (WebGPU flips y; flag it, default GL form).
+pub fn planar_sample_uv(
+    reflection_matrix: &Mat4,
+    world_pos: Vec3,
+    refl_dir: Vec3,
+    webgpu_flip_y: bool,
+) -> PcResult<(f64, f64)> {
+    check_finite3("world position", world_pos)?;
+    let dir = v_norm("reflection direction", refl_dir)?;
+    let p = v_add(world_pos, v_scale(dir, 0.2));
+    let ndc = mat_transform_point_w(reflection_matrix, p)?;
+    let uv = (ndc.0 * 0.5 + 0.5, ndc.1 * 0.5 + 0.5);
+    Ok(if webgpu_flip_y {
+        (uv.0, 1.0 - uv.1)
+    } else {
+        uv
+    })
+}
+
+/// reflectionPlanar lod: min((1-gloss) * log2(texWidth),
+/// floor(log2(max(w,h))) * mipmapsUniform). Level < 1 samples
+/// bilinear, above that bicubic B-spline (weights below).
+pub fn planar_lod(
+    gloss: f64,
+    tex_width: i64,
+    tex_height: i64,
+    mipmaps_uniform: i64,
+) -> PcResult<f64> {
+    check_finite("gloss", gloss)?;
+    if tex_width <= 0 || tex_height <= 0 {
+        return Err(PcError::new("planar texture size must be positive"));
+    }
+    let max_level = (calc_levels(tex_width.max(tex_height))? - 1) as f64
+        * mipmaps_uniform as f64;
+    let lod = (1.0 - gloss) * (tex_width as f64).ln() / 0.6931471805599453;
+    Ok(lod.min(max_level))
+}
+
+/// planarCubicWeights: cubic B-spline weights of the 4 texels
+/// around a sample position (sum to 1).
+pub fn planar_cubic_weights(v: f64) -> (f64, f64, f64, f64) {
+    let n = (1.0 - v, 2.0 - v, 3.0 - v, 4.0 - v);
+    let s = (
+        n.0 * n.0 * n.0,
+        n.1 * n.1 * n.1,
+        n.2 * n.2 * n.2,
+        n.3 * n.3 * n.3,
+    );
+    let x = s.0;
+    let y = s.1 - 4.0 * s.0;
+    let z = s.2 - 4.0 * s.1 + 6.0 * s.0;
+    let w = 6.0 - x - y - z;
+    (x / 6.0, y / 6.0, z / 6.0, w / 6.0)
+}
+
+fn close(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+pub fn selftest() -> PcResult<usize> {
+    let mut passed = 0usize;
+    // Bake plan: 1 source + 13 atlas steps, all GPU-blocked,
+    // formats by caps, cost accounting positive and ordered.
+    let caps = EnvDeviceCaps {
+        half_float_renderable: true,
+        float_renderable: false,
+    };
+    let plan = env_bake_plan(&caps, 512, 0, 0, 0, false)?;
+    if plan.steps.len() != 14
+        || plan.source_format != "PIXELFORMAT_RGBA16F"
+        || plan.lighting_source_size != 128
+        || plan.lighting_source_mip_levels != 8
+        || plan.steps[0].kind != BakeStepKind::LightingSource
+        || plan.steps[13].kind != BakeStepKind::AtlasAmbient
+        || plan.steps[13].distribution != "lambert"
+        || plan.total_texel_samples <= 0.0
+    {
+        return Err(PcError::new("selftest: env bake plan wrong"));
+    }
+    let mut i = 0;
+    while i < plan.steps.len() {
+        if !plan.steps[i].gpu_blocked {
+            return Err(PcError::new("selftest: bake step not GPU-blocked"));
+        }
+        i += 1;
+    }
+    let caps8 = EnvDeviceCaps {
+        half_float_renderable: false,
+        float_renderable: false,
+    };
+    if lighting_source_format(&caps8) != "PIXELFORMAT_RGBA8+TEXTURETYPE_RGBP" {
+        return Err(PcError::new("selftest: RGBP source format wrong"));
+    }
+    passed += 1;
+    // Prefiltered plan: 10 mip + 5 reflection copies (upstream
+    // copies sources[1..len-1], so 6 sources give 5 levels) +
+    // ambient; legacy form.
+    let pre = env_prefiltered_bake_plan(512, 6, false, 0)?;
+    let pre_legacy = env_prefiltered_bake_plan(512, 6, true, 0)?;
+    if pre.steps.len() != 16
+        || pre.steps[15].kind != BakeStepKind::AtlasAmbient
+        || pre_legacy.steps[15].kind != BakeStepKind::AtlasAmbientLegacy
+        || env_prefiltered_bake_plan(512, 5, false, 0).is_ok()
+    {
+        return Err(PcError::new("selftest: prefiltered bake plan wrong"));
+    }
+    passed += 1;
+    // RGBP: exact at 1.0 grey (v=1, rgb=1), round trip small in
+    // range, clamps above 64 with a reported large error.
+    let enc = encode_rgbp((1.0, 1.0, 1.0))?;
+    if enc != (1.0, 1.0, 1.0, 1.0)
+        || decode_rgbp(enc)? != (1.0, 1.0, 1.0)
+        || rgbp_roundtrip_error((0.25, 0.5, 2.0))? > 0.02
+        || rgbp_roundtrip_error((100.0, 0.0, 0.0))? < 30.0
+        || encode_rgbp((-1.0, 0.0, 0.0)).is_ok()
+    {
+        return Err(PcError::new("selftest: RGBP codec wrong"));
+    }
+    passed += 1;
+    // Spherical UV + atlas rects + sample plan selection.
+    let uv = spherical_uv((0.0, 1.0, 0.0))?;
+    if !close(uv.1, 0.0, 1e-12) {
+        return Err(PcError::new("selftest: spherical UV pole wrong"));
+    }
+    if roughness_rect(1.0) != (0.0, 0.5, 0.5, 0.25)
+        || shiny_rect(0.0) != (0.0, 0.0, 1.0, 0.5)
+    {
+        return Err(PcError::new("selftest: env atlas rects wrong"));
+    }
+    let sharp = env_sample_plan(0.93, 0.0)?;
+    let rough = env_sample_plan(0.2, 0.0)?;
+    if sharp.ilevel != 0.0 || sharp.rect_shiny_next.is_none()
+        || rough.ilevel != 4.0 || rough.rect_shiny_next.is_some()
+        || !close(rough.mix_rough, 0.0, 1e-12)
+    {
+        return Err(PcError::new("selftest: env sample plan wrong"));
+    }
+    let mapped = atlas_map_uv((0.0, 0.0), roughness_rect(1.0));
+    if !close(mapped.0, 1.0 / 512.0, 1e-12)
+        || !close(mapped.1, 0.5 + 1.0 / 512.0, 1e-12)
+    {
+        return Err(PcError::new("selftest: atlas mapUv seam wrong"));
+    }
+    passed += 1;
+    // skyboxIntensity: welcome 0.25 / car 2.6 scale scene env
+    // only; material-owned env unscaled.
+    if process_environment((1.0, 2.0, 4.0), 0.25, true)? != (0.25, 0.5, 1.0)
+        || process_environment((1.0, 2.0, 4.0), 2.6, false)? != (1.0, 2.0, 4.0)
+        || process_environment((1.0, 1.0, 1.0), -1.0, true).is_ok()
+    {
+        return Err(PcError::new("selftest: processEnvironment wrong"));
+    }
+    passed += 1;
+    // Box projection: car room box (0,2.5,0)+-(9,2.5,11); ray
+    // from centre hits wall, direction unchanged; off-centre ray
+    // bends toward the hit point relative to the centre.
+    let room = ((-9.0, 0.0, -11.0), (9.0, 5.0, 11.0));
+    let d0 = cube_project_box((0.0, 2.5, 0.0), (1.0, 0.0, 0.0), room)?;
+    let d1 = cube_project_box((8.0, 2.5, 0.0), (0.0, 0.0, 1.0), room)?;
+    if d0 != (1.0, 0.0, 0.0) || !(d1.0 > 0.5 && d1.2 > 0.5)
+        || cube_project_box((20.0, 2.5, 0.0), (1.0, 0.0, 0.0), room).is_ok()
+    {
+        return Err(PcError::new("selftest: box projection wrong"));
+    }
+    passed += 1;
+    // Planar: camera above y=0 plane looking -Z/down a little;
+    // mirrored pos below, plane point projects to NDC z=-1 under
+    // the oblique projection, point above plane to z > -1.
+    let fwd = v_norm("fwd", (0.0, -0.5, -1.0))?;
+    let right = (1.0, 0.0, 0.0);
+    let up = crate::exec_math::v_cross(
+        crate::exec_math::v_scale(fwd, -1.0),
+        right,
+    );
+    let up = v_norm("up", up)?;
+    let planar = planar_camera(
+        (0.0, 2.0, 5.0),
+        right,
+        up,
+        fwd,
+        60.0,
+        16.0 / 9.0,
+        0.1,
+        100.0,
+        (0.0, 1.0, 0.0),
+        0.0,
+        0.0,
+    )?;
+    if !close(planar.pos.1, -2.0, 1e-12) || !planar.winding_flip
+        || planar.forward.1 <= 0.0
+    {
+        return Err(PcError::new("selftest: planar mirror camera wrong"));
+    }
+    let on_plane = mat_transform_point_w(&planar.reflection_matrix, (0.0, 0.0, 0.0))?;
+    let above = mat_transform_point_w(&planar.reflection_matrix, (0.0, 1.0, 0.0))?;
+    if !close(on_plane.2, -1.0, 1e-6) || !(above.2 > -1.0 && above.2 < 1.0) {
+        return Err(PcError::new("selftest: oblique clip plane wrong"));
+    }
+    passed += 1;
+    // Planar UV/lod/weights: surface point on the plane samples
+    // its own projection (offset along reflDir shifts it a bit);
+    // welcome gloss 0.93 at 854 wide -> lod ~0.68.
+    let uv2 = planar_sample_uv(
+        &planar.reflection_matrix,
+        (0.0, 0.0, 0.0),
+        (0.0, 1.0, 0.0),
+        false,
+    )?;
+    if !(uv2.0 > 0.0 && uv2.0 < 1.0 && uv2.1 > 0.0 && uv2.1 < 1.0) {
+        return Err(PcError::new("selftest: planar sample UV out of range"));
+    }
+    let lod = planar_lod(0.93, 854, 480, 1)?;
+    if !close(lod, 0.07 * 854.0f64.ln() / 0.6931471805599453, 1e-9)
+        || planar_lod(0.0, 854, 480, 0)? != 0.0
+        || planar_lod(0.0, 854, 480, 1)? > 9.0
+    {
+        return Err(PcError::new("selftest: planar lod wrong"));
+    }
+    let w = planar_cubic_weights(0.5);
+    if !close(w.0 + w.1 + w.2 + w.3, 1.0, 1e-12)
+        || !close(w.1, w.2, 1e-12)
+    {
+        return Err(PcError::new("selftest: planar cubic weights wrong"));
+    }
+    passed += 1;
+    // Negative probes.
+    if env_bake_plan(&caps, 500, 0, 0, 0, false).is_ok()
+        || calc_levels(0).is_ok()
+        || env_sample_plan(f64::NAN, 0.0).is_ok()
+        || planar_camera(
+            (0.0, 2.0, 5.0),
+            right,
+            up,
+            fwd,
+            60.0,
+            1.0,
+            0.1,
+            100.0,
+            (0.0, 0.0, 0.0),
+            0.0,
+            0.0,
+        )
+        .is_ok()
+        || v_len(planar.forward) - 1.0 > 1e-9
+    {
+        return Err(PcError::new("selftest: reflection_exec accepted bad input"));
+    }
+    passed += 1;
+    Ok(passed)
+}

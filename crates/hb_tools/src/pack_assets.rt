@@ -1,0 +1,801 @@
+// Line 5: pack_assets — offline conversion of the CC0 data tree
+// into the external asset pack (hb_domain::asset_pack format).
+//
+// Pipeline shape: this module is the pure core. It classifies
+// source paths (take/skip ledger), validates a source inventory
+// against the counted expectations, parses the two text formats
+// whose shape the inventory pinned (base.obj counts, .target
+// sparse lines), and assembles the pack. Filesystem walking, gzip
+// inflation and JSON decoding are injected through `SourceReader`
+// / decoder traits by the binary shell, because which of those
+// the Rattle standard library provides is not yet established
+// (blocked item B1 in the track doc) — the conversion logic must
+// not silently depend on a guess.
+//
+// Take/skip ledger (1,538 files / 72,980,252 bytes in source):
+//   TAKE 1,314 files: base.obj, 1,258 targets + target.json +
+//     macro.json, mesh_metadata 6, rigs 18, poses 5,
+//     textures 11, uv_layers 13.
+//   SKIP 224 files: node_trees 3 (Blender shader graphs),
+//     settings 2 (material defaults; line 7 re-derives),
+//     targets/_images 217 (UI slider icons, not runtime data),
+//     expressions/README.md 1 (directory is empty by design),
+//     textures/notfound.thumb 1 (UI placeholder).
+// Skips are classified explicitly below so a future source sync
+// that adds files fails inventory validation instead of silently
+// packing or dropping them.
+
+use hb_domain::asset_pack::{assemble_pack, PackManifest, SectionKind};
+use hb_domain::morph_blend::{MorphTarget, SparseDelta};
+
+use crate::inventory_names::{validate_corner_names, validate_expression_name_sets};
+use hb_domain::target_index::{
+    EXPECTED_DETAIL_TARGETS, EXPECTED_SPARSE_ENTRIES, EXPECTED_TARGET_FILES_TOTAL,
+    EXPECTED_ZERO_ENTRIES,
+};
+use hb_domain::topology::{validate_counts, MeshCounts, UV_COUNT, VERTEX_COUNT};
+
+/// What happens to one source file.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Disposition {
+    Take(SectionKind),
+    /// Explicitly not packed, with the ledger reason.
+    Skip(&'static str),
+    /// Not in the counted inventory: inventory validation fails.
+    Unknown,
+}
+
+/// Exact take/skip file lists for the small directories (P2: a
+/// renamed/replaced file inside a known directory must classify
+/// Unknown, not silently Take by prefix). Target files are
+/// classified by known category directory below; macro corner
+/// names are pinned exactly by `validate_corner_names` and
+/// expression name sets by `validate_expression_name_sets` in
+/// `validate_inventory`, detail names by the category counts
+/// plus the index name lookups at pack time.
+const MESH_METADATA_FILES: &[&str] = &[
+    "mesh_metadata/basemesh_face_to_vertex_table.json.gz",
+    "mesh_metadata/basemesh_vertex_groups.json",
+    "mesh_metadata/basemesh_vertex_to_face_table.json.gz",
+    "mesh_metadata/hm08.mirror",
+    "mesh_metadata/hm08_config.json",
+    "mesh_metadata/proxy_corrective.json",
+];
+const RIG_FILES: &[&str] = &[
+    "rigs/rigify/rig.human.json",
+    "rigs/rigify/rig.human_toes.json",
+    "rigs/standard/rig.cmu_mb.json",
+    "rigs/standard/rig.default.json",
+    "rigs/standard/rig.default_no_toes.json",
+    "rigs/standard/rig.game_engine.json",
+    "rigs/standard/rig.game_engine_with_breast.json",
+    "rigs/standard/rig.mixamo.json",
+    "rigs/standard/rig.mixamo_unity.json",
+    "rigs/standard/rig.openpose.json",
+];
+const WEIGHT_FILES: &[&str] = &[
+    "rigs/rigify/weights.human_toes.json",
+    "rigs/standard/weights.cmu_mb.json",
+    "rigs/standard/weights.default.json",
+    "rigs/standard/weights.game_engine.json",
+    "rigs/standard/weights.game_engine_with_breast.json",
+    "rigs/standard/weights.mixamo.json",
+    "rigs/standard/weights.mixamo_unity.json",
+    "rigs/standard/weights.openpose.json",
+];
+const POSE_FILES: &[&str] = &[
+    "poses/cmu_mb_fk/t-pose.json",
+    "poses/default_fk/t-pose.json",
+    "poses/game_engine_fk/t-pose.json",
+    "poses/game_engine_with_breast_fk/t-pose.json",
+    "poses/mixamo_unity_fk/t-pose.json",
+];
+const UV_LAYER_FILES: &[&str] = &[
+    "uv_layers/eyelids_horizontal_split.json.gz",
+    "uv_layers/eyelids_solid.json.gz",
+    "uv_layers/eyes_narrow_bottom_split.json.gz",
+    "uv_layers/eyes_narrow_cross_split.json.gz",
+    "uv_layers/eyes_narrow_solid.json.gz",
+    "uv_layers/eyes_wide_cross_split.json.gz",
+    "uv_layers/eyes_wide_solid.json.gz",
+    "uv_layers/face_solid.json.gz",
+    "uv_layers/lips_horizontal_split.json.gz",
+    "uv_layers/lips_solid.json.gz",
+    "uv_layers/neck_back_split.json.gz",
+    "uv_layers/neck_front_split.json.gz",
+    "uv_layers/scalp_solid.json.gz",
+];
+const TEXTURE_FILES: &[&str] = &[
+    "textures/mpfb_aureolae.jpg",
+    "textures/mpfb_crotch.jpg",
+    "textures/mpfb_ears.jpg",
+    "textures/mpfb_eyelids.jpg",
+    "textures/mpfb_face.jpg",
+    "textures/mpfb_fingernails.jpg",
+    "textures/mpfb_genitals.jpg",
+    "textures/mpfb_inside-mouth.jpg",
+    "textures/mpfb_lips.jpg",
+    "textures/mpfb_toenails.jpg",
+    "textures/sss.png",
+];
+const NODE_TREE_FILES: &[&str] = &[
+    "node_trees/enhanced_skin.json",
+    "node_trees/makeskin.json",
+    "node_trees/procedural_eyes.json",
+];
+const SETTINGS_FILES: &[&str] = &[
+    "settings/enhanced_settings.default.json",
+    "settings/eye_settings.default.json",
+];
+
+fn in_table(path: &str, table: &[&str]) -> bool {
+    let mut i = 0;
+    while i < table.len() {
+        if table[i] == path {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// `path` is exactly `<dir>/<file>` with `file` carrying `suffix`,
+/// a non-empty stem before it (a bare `.target.gz` is not a
+/// target), and no further nesting.
+pub(crate) fn flat_file(path: &str, dir: &str, suffix: &str) -> bool {
+    if !starts_with(path, dir) || !ends_with(path, suffix) {
+        return false;
+    }
+    let rest = &path[dir.len()..];
+    rest.len() > suffix.len() && !contains(rest, "/")
+}
+
+/// Classify a path relative to `src/mpfb/data/` (forward slashes).
+/// Exact tables for small directories, known category directories
+/// for targets; anything else is Unknown (loud), including new
+/// files inside known directories.
+pub fn classify(path: &str) -> Disposition {
+    if path == "3dobjs/base.obj" {
+        return Disposition::Take(SectionKind::BaseMesh);
+    }
+    if path == "targets/target.json" || path == "targets/macrodetails/macro.json" {
+        return Disposition::Take(SectionKind::TargetIndex);
+    }
+    if flat_file(path, "targets/expression/units/african/", ".target.gz")
+        || flat_file(path, "targets/expression/units/asian/", ".target.gz")
+        || flat_file(path, "targets/expression/units/caucasian/", ".target.gz")
+    {
+        return Disposition::Take(SectionKind::ExpressionUnits);
+    }
+    if path == "targets/_images/README.md" || flat_file(path, "targets/_images/", ".png") {
+        return Disposition::Skip("UI slider icons, not runtime data");
+    }
+    if flat_file(path, "targets/macrodetails/", ".target.gz")
+        || flat_file(path, "targets/macrodetails/height/", ".target.gz")
+        || flat_file(path, "targets/macrodetails/proportions/", ".target.gz")
+    {
+        return Disposition::Take(SectionKind::MorphTargets);
+    }
+    // Detail categories (breast includes its 216 combo files).
+    let mut c = 0;
+    while c < EXPECTED_DETAIL_TARGETS.len() {
+        let (category, expected) = EXPECTED_DETAIL_TARGETS[c];
+        if expected > 0 {
+            let mut dir = String::from("targets/");
+            dir.push_str(category);
+            dir.push('/');
+            if flat_file(path, &dir, ".target.gz") {
+                return Disposition::Take(SectionKind::MorphTargets);
+            }
+        }
+        c += 1;
+    }
+    if in_table(path, MESH_METADATA_FILES) {
+        return Disposition::Take(SectionKind::MeshMetadata);
+    }
+    if in_table(path, WEIGHT_FILES) {
+        return Disposition::Take(SectionKind::SkinWeights);
+    }
+    if in_table(path, RIG_FILES) {
+        return Disposition::Take(SectionKind::Rigs);
+    }
+    if in_table(path, POSE_FILES) {
+        return Disposition::Take(SectionKind::Poses);
+    }
+    if in_table(path, UV_LAYER_FILES) {
+        return Disposition::Take(SectionKind::UvLayers);
+    }
+    if path == "textures/notfound.thumb" {
+        return Disposition::Skip("UI placeholder thumbnail");
+    }
+    if in_table(path, TEXTURE_FILES) {
+        return Disposition::Take(SectionKind::Textures);
+    }
+    if in_table(path, NODE_TREE_FILES) {
+        return Disposition::Skip("Blender shader node trees; material system re-derives");
+    }
+    if in_table(path, SETTINGS_FILES) {
+        return Disposition::Skip("Blender material defaults; line 7 owns material params");
+    }
+    if path == "expressions/README.md" {
+        return Disposition::Skip("expressions/ ships empty; units live under targets/expression/");
+    }
+    Disposition::Unknown
+}
+
+// Byte-wise comparisons: slicing at a non-char-boundary would
+// panic on a non-ASCII unknown path instead of classifying it
+// Unknown loudly (P2 probe).
+pub(crate) fn starts_with(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && &s.as_bytes()[..prefix.len()] == prefix.as_bytes()
+}
+fn ends_with(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len() && &s.as_bytes()[s.len() - suffix.len()..] == suffix.as_bytes()
+}
+fn contains(s: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let (hay, pin) = (s.as_bytes(), needle.as_bytes());
+    let mut i = 0;
+    while i + pin.len() <= hay.len() {
+        if &hay[i..i + pin.len()] == pin {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// One source file as the inventory sees it.
+#[derive(Drop, Clone)]
+pub struct SourceFile {
+    pub path: String,
+    pub bytes: u64,
+}
+
+/// Expected file counts per top-level data directory (counted).
+pub const EXPECTED_INVENTORY: &[(&str, u32)] = &[
+    ("3dobjs", 1),
+    ("expressions", 1),
+    ("mesh_metadata", 6),
+    ("node_trees", 3),
+    ("poses", 5),
+    ("rigs", 18),
+    ("settings", 2),
+    ("targets", 1477),
+    ("textures", 12),
+    ("uv_layers", 13),
+];
+pub const EXPECTED_SOURCE_FILES: u32 = 1538;
+pub const EXPECTED_SOURCE_BYTES: u64 = 72980252;
+pub const EXPECTED_TAKE_FILES: u32 = 1314;
+pub const EXPECTED_SKIP_FILES: u32 = 224;
+
+#[derive(Drop, Clone, PartialEq)]
+pub enum PackToolError {
+    /// A file the ledger does not know: source drifted, re-inventory
+    /// before packing. Never auto-take or auto-skip.
+    UnknownSourceFile { path: String },
+    InventoryMismatch { what: String, expected: u64, found: u64 },
+    /// Text parse failure with 1-based line number.
+    Parse { path: String, line: u32, reason: &'static str },
+    TopologyCount { reason: String },
+}
+
+/// Validate a full source listing against the counted ledger:
+/// total files/bytes, per-directory counts, take/skip split,
+/// detail-target category counts, macro corner exact name set,
+/// expression per-race name-set equality, and no unknown files.
+/// Counts alone let a renamed corner file (`universal-foo`) pass
+/// at equal totals, so names are checked as sets, not just
+/// tallied. Any drift is reported with expected vs found;
+/// packing does not proceed on a drifted tree (that is how
+/// silent data loss starts).
+pub fn validate_inventory(files: &[SourceFile]) -> Result<(), PackToolError> {
+    // Duplicate paths first: a duplicated file masking a missing
+    // one would otherwise pass every count below (P2 probe).
+    let mut paths: Vec<&str> = Vec::new();
+    let mut p = 0;
+    while p < files.len() {
+        paths.push(files[p].path.as_str());
+        p += 1;
+    }
+    paths.sort();
+    let mut p = 1;
+    while p < paths.len() {
+        if paths[p] == paths[p - 1] {
+            return Err(PackToolError::InventoryMismatch {
+                what: String::from("duplicate source path"),
+                expected: 1,
+                found: 2,
+            });
+        }
+        p += 1;
+    }
+    if files.len() as u32 != EXPECTED_SOURCE_FILES {
+        return Err(PackToolError::InventoryMismatch {
+            what: String::from("source files"),
+            expected: EXPECTED_SOURCE_FILES as u64,
+            found: files.len() as u64,
+        });
+    }
+    let mut total_bytes: u64 = 0;
+    let mut take = 0u32;
+    let mut skip = 0u32;
+    let mut target_files = 0u32;
+    let mut i = 0;
+    while i < files.len() {
+        total_bytes += files[i].bytes;
+        match classify(&files[i].path) {
+            Disposition::Take(kind) => {
+                take += 1;
+                if kind == SectionKind::MorphTargets || kind == SectionKind::ExpressionUnits {
+                    target_files += 1;
+                }
+            }
+            Disposition::Skip(_) => skip += 1,
+            Disposition::Unknown => {
+                return Err(PackToolError::UnknownSourceFile { path: files[i].path.clone() });
+            }
+        }
+        i += 1;
+    }
+    if total_bytes != EXPECTED_SOURCE_BYTES {
+        return Err(PackToolError::InventoryMismatch {
+            what: String::from("source bytes"),
+            expected: EXPECTED_SOURCE_BYTES,
+            found: total_bytes,
+        });
+    }
+    if take != EXPECTED_TAKE_FILES || skip != EXPECTED_SKIP_FILES {
+        return Err(PackToolError::InventoryMismatch {
+            what: String::from("take/skip split"),
+            expected: EXPECTED_TAKE_FILES as u64,
+            found: take as u64,
+        });
+    }
+    if target_files != EXPECTED_TARGET_FILES_TOTAL {
+        return Err(PackToolError::InventoryMismatch {
+            what: String::from("target files"),
+            expected: EXPECTED_TARGET_FILES_TOTAL as u64,
+            found: target_files as u64,
+        });
+    }
+    // Per-directory counts.
+    let mut d = 0;
+    while d < EXPECTED_INVENTORY.len() {
+        let (dir, expected) = EXPECTED_INVENTORY[d];
+        let mut found = 0u32;
+        let mut k = 0;
+        while k < files.len() {
+            if top_dir(&files[k].path) == dir {
+                found += 1;
+            }
+            k += 1;
+        }
+        if found != expected {
+            return Err(PackToolError::InventoryMismatch {
+                what: String::from(dir),
+                expected: expected as u64,
+                found: found as u64,
+            });
+        }
+        d += 1;
+    }
+    // Detail-target category counts (breast counts detail only:
+    // its 216 combo files are the macro family, not detail).
+    let mut c = 0;
+    while c < EXPECTED_DETAIL_TARGETS.len() {
+        let (category, expected) = EXPECTED_DETAIL_TARGETS[c];
+        if expected > 0 {
+            let found = count_detail_in_category(files, category);
+            if found != expected {
+                return Err(PackToolError::InventoryMismatch {
+                    what: String::from(category),
+                    expected: expected as u64,
+                    found: found as u64,
+                });
+            }
+        }
+        c += 1;
+    }
+    // Macro/expression family counts (P2: detail+total alone let a
+    // file move between macro families unnoticed). Race corners
+    // are the non-universal files directly under macrodetails/.
+    let families: &[(&str, &str, u32)] = &[
+        ("macro universal", "targets/macrodetails/universal-", 72),
+        ("macro height", "targets/macrodetails/height/", 144),
+        ("macro proportions", "targets/macrodetails/proportions/", 108),
+        ("breast combos", "targets/breast/female-", 216),
+        ("expression african", "targets/expression/units/african/", 34),
+        ("expression asian", "targets/expression/units/asian/", 34),
+        ("expression caucasian", "targets/expression/units/caucasian/", 34),
+    ];
+    let mut f = 0;
+    while f < families.len() {
+        let (what, prefix, expected) = families[f];
+        let mut found = 0u32;
+        let mut i = 0;
+        while i < files.len() {
+            if starts_with(&files[i].path, prefix) && ends_with(&files[i].path, ".target.gz") {
+                found += 1;
+            }
+            i += 1;
+        }
+        if found != expected {
+            return Err(PackToolError::InventoryMismatch {
+                what: String::from(what),
+                expected: expected as u64,
+                found: found as u64,
+            });
+        }
+        f += 1;
+    }
+    // Race family = macrodetails/ top level minus universal-.
+    let mut race = 0u32;
+    let mut i = 0;
+    while i < files.len() {
+        let path = &files[i].path;
+        if flat_file(path, "targets/macrodetails/", ".target.gz")
+            && !starts_with(path, "targets/macrodetails/universal-")
+        {
+            race += 1;
+        }
+        i += 1;
+    }
+    if race != 24 {
+        return Err(PackToolError::InventoryMismatch {
+            what: String::from("macro racegenderage"),
+            expected: 24,
+            found: race as u64,
+        });
+    }
+    // Exact name sets, not just family tallies: a renamed corner
+    // or a race-specific expression rename keeps every count
+    // above and must still fail here.
+    validate_corner_names(files)?;
+    validate_expression_name_sets(files)?;
+    Ok(())
+}
+
+fn top_dir(path: &str) -> &str {
+    let mut i = 0;
+    let bytes = path.as_bytes();
+    while i < bytes.len() {
+        if bytes[i] == b'/' {
+            return &path[..i];
+        }
+        i += 1;
+    }
+    path
+}
+
+fn count_detail_in_category(files: &[SourceFile], category: &str) -> u32 {
+    // Detail files are targets/<category>/*.target.gz except breast,
+    // where female-* combo files belong to the macro family.
+    let mut prefix = String::from("targets/");
+    prefix.push_str(category);
+    prefix.push('/');
+    let mut found = 0;
+    let mut i = 0;
+    while i < files.len() {
+        let path = &files[i].path;
+        if starts_with(path, &prefix) && ends_with(path, ".target.gz") {
+            let rest = &path[prefix.len()..];
+            let nested = contains(rest, "/");
+            let breast_combo = category == "breast" && starts_with(rest, "female-");
+            if !nested && !breast_combo {
+                found += 1;
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+/// Parse one decompressed `.target` text into a validated
+/// MorphTarget: lines `vertex dx dy dz`. `category` is half of
+/// the target key (see hb_domain::morph_blend): expression units
+/// must be passed a race-qualified category such as
+/// "expression/units/asian", never a shared "expression", or the
+/// three races' same-named units collide at set construction.
+/// Zero entries are dropped
+/// and counted (returned), entries sorted by vertex, duplicate
+/// vertices summed only if the source repeats one — it should not;
+/// a repeat is a parse error so the anomaly is seen, not merged.
+/// Out-of-topology indices and non-finite numbers fail with the
+/// line number.
+pub fn parse_target_text(
+    name: &str,
+    category: &str,
+    text: &str,
+) -> Result<(MorphTarget, u64), PackToolError> {
+    let mut deltas: Vec<SparseDelta> = Vec::new();
+    let mut zero_dropped: u64 = 0;
+    // Seen-vertex map over the whole file, zero entries included:
+    // a vertex repeated as zero+nonzero is still a repeat (P2).
+    let mut seen: Vec<bool> = Vec::new();
+    seen.resize(VERTEX_COUNT as usize, false);
+    let mut line_no = 0u32;
+    for line in text.lines() {
+        line_no += 1;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = trimmed.split_whitespace().collect();
+        if fields.len() != 4 {
+            return Err(parse_error(name, line_no, "expected 'vertex dx dy dz'"));
+        }
+        let vertex: u32 = match fields[0].parse() {
+            Ok(v) => v,
+            Err(_) => return Err(parse_error(name, line_no, "vertex index is not an integer")),
+        };
+        if vertex >= VERTEX_COUNT {
+            return Err(parse_error(name, line_no, "vertex index outside mpfb-base/1"));
+        }
+        let mut components = [0f32; 3];
+        let mut k = 0;
+        while k < 3 {
+            match fields[k + 1].parse::<f32>() {
+                Ok(v) if v.is_finite() => components[k] = v,
+                _ => return Err(parse_error(name, line_no, "delta component not finite")),
+            }
+            k += 1;
+        }
+        if seen[vertex as usize] {
+            return Err(parse_error(name, line_no, "duplicate vertex entry in target"));
+        }
+        seen[vertex as usize] = true;
+        let delta = SparseDelta { vertex, dx: components[0], dy: components[1], dz: components[2] };
+        if delta.is_zero() {
+            zero_dropped += 1;
+        } else {
+            deltas.push(delta);
+        }
+    }
+    deltas.sort_by(|a, b| a.vertex.cmp(&b.vertex));
+    Ok((
+        MorphTarget { name: String::from(name), category: String::from(category), deltas },
+        zero_dropped,
+    ))
+}
+
+fn parse_error(path: &str, line: u32, reason: &'static str) -> PackToolError {
+    PackToolError::Parse { path: String::from(path), line, reason }
+}
+
+/// Validate base.obj line by line and gate on the topology
+/// contract. Counting alone let a same-count wrong mesh pass
+/// (renumbered face indices, `vn` lines, non-finite vertices),
+/// so every line must match the counted source shape exactly:
+/// `#` comments, one `s off`, `v x y z` finite, `vt u v` finite
+/// in [0, 1], `g <name>` (names repeat in the source; uniqueness
+/// is NOT required), and quad faces `f v/vt v/vt v/vt v/vt`
+/// with 1-based indices inside the topology and no repeated
+/// vertex in a face. Anything else — unknown line kind, empty
+/// line, leading whitespace, extra fields, relative/negative
+/// indices, `v//vn` corners — is a parse error with the line
+/// number. Full geometry conversion into the packed BaseMesh
+/// section is this same pass extended; the gate runs first so a
+/// wrong mesh fails before any conversion.
+pub fn count_base_obj(text: &str) -> Result<MeshCounts, PackToolError> {
+    let mut counts = MeshCounts { vertices: 0, faces: 0, uvs: 0, groups: 0 };
+    let mut line_no = 0u32;
+    for line in text.lines() {
+        line_no += 1;
+        if starts_with(line, "#") {
+            continue;
+        }
+        if line.is_empty() || starts_with(line, " ") || starts_with(line, "\t") {
+            return Err(parse_error("3dobjs/base.obj", line_no, "empty or indented line"));
+        }
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.is_empty() {
+            return Err(parse_error("3dobjs/base.obj", line_no, "empty or indented line"));
+        }
+        match fields[0] {
+            "v" => {
+                if fields.len() != 4 || !finite_fields(&fields[1..]) {
+                    return Err(parse_error("3dobjs/base.obj", line_no, "vertex is not 'v x y z' finite"));
+                }
+                counts.vertices += 1;
+            }
+            "vt" => {
+                if fields.len() != 3 {
+                    return Err(parse_error("3dobjs/base.obj", line_no, "uv is not 'vt u v'"));
+                }
+                let mut k = 1;
+                while k < 3 {
+                    match fields[k].parse::<f32>() {
+                        Ok(v) if v.is_finite() && v >= 0.0 && v <= 1.0 => {}
+                        _ => {
+                            return Err(parse_error(
+                                "3dobjs/base.obj",
+                                line_no,
+                                "uv component not finite in [0, 1]",
+                            ));
+                        }
+                    }
+                    k += 1;
+                }
+                counts.uvs += 1;
+            }
+            "f" => {
+                // Every face in the source is a quad; a triangle
+                // or n-gon means a different mesh.
+                if fields.len() != 5 {
+                    return Err(parse_error("3dobjs/base.obj", line_no, "face is not a quad"));
+                }
+                let mut corners = [0u32; 4];
+                let mut k = 0;
+                while k < 4 {
+                    match parse_face_corner(fields[k + 1]) {
+                        Some(vertex) => corners[k] = vertex,
+                        None => {
+                            return Err(parse_error(
+                                "3dobjs/base.obj",
+                                line_no,
+                                "face corner is not 'v/vt' inside mpfb-base/1",
+                            ));
+                        }
+                    }
+                    k += 1;
+                }
+                let mut a = 0;
+                while a < 4 {
+                    let mut b = a + 1;
+                    while b < 4 {
+                        if corners[a] == corners[b] {
+                            return Err(parse_error(
+                                "3dobjs/base.obj",
+                                line_no,
+                                "face repeats a vertex",
+                            ));
+                        }
+                        b += 1;
+                    }
+                    a += 1;
+                }
+                counts.faces += 1;
+            }
+            "g" => {
+                if fields.len() != 2 {
+                    return Err(parse_error("3dobjs/base.obj", line_no, "group is not 'g <name>'"));
+                }
+                counts.groups += 1;
+            }
+            "s" => {
+                if fields.len() != 2 || fields[1] != "off" {
+                    return Err(parse_error("3dobjs/base.obj", line_no, "only 's off' is in the source"));
+                }
+            }
+            _ => {
+                return Err(parse_error("3dobjs/base.obj", line_no, "unknown line kind"));
+            }
+        }
+    }
+    match validate_counts(counts) {
+        Ok(()) => Ok(counts),
+        Err(_) => Err(PackToolError::TopologyCount {
+            reason: String::from("base.obj counts do not match mpfb-base/1"),
+        }),
+    }
+}
+
+fn finite_fields(fields: &[&str]) -> bool {
+    let mut i = 0;
+    while i < fields.len() {
+        match fields[i].parse::<f32>() {
+            Ok(v) if v.is_finite() => {}
+            _ => return false,
+        }
+        i += 1;
+    }
+    true
+}
+
+/// One face corner, exactly `<vertex>/<uv>`, both 1-based and
+/// inside the topology. Returns the vertex index. Relative
+/// (negative) indices, `v//vn` and `v/vt/vn` forms, zero and
+/// out-of-range indices are all rejected: the source contains
+/// none of them, so accepting one would be guessing at a
+/// different mesh's conventions.
+fn parse_face_corner(field: &str) -> Option<u32> {
+    let bytes = field.as_bytes();
+    let mut slash = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' {
+            if slash.is_some() {
+                return None;
+            }
+            slash = Some(i);
+        } else if bytes[i] < b'0' || bytes[i] > b'9' {
+            // Digits only: no sign, no '+' prefix, no exponent.
+            return None;
+        }
+        i += 1;
+    }
+    let slash = match slash {
+        Some(s) => s,
+        None => return None,
+    };
+    if slash == 0 || slash + 1 >= field.len() {
+        return None;
+    }
+    let vertex: u32 = match field[..slash].parse() {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    let uv: u32 = match field[slash + 1..].parse() {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    if vertex == 0 || vertex > VERTEX_COUNT || uv == 0 || uv > UV_COUNT {
+        return None;
+    }
+    Some(vertex)
+}
+
+/// Ledger check for the whole target conversion: entries seen and
+/// zeros dropped must match the counted source totals, so a
+/// truncated read cannot produce a quietly smaller pack.
+pub fn validate_target_totals(entries_seen: u64, zero_dropped: u64) -> Result<(), PackToolError> {
+    if entries_seen != EXPECTED_SPARSE_ENTRIES {
+        return Err(PackToolError::InventoryMismatch {
+            what: String::from("sparse delta entries"),
+            expected: EXPECTED_SPARSE_ENTRIES,
+            found: entries_seen,
+        });
+    }
+    if zero_dropped != EXPECTED_ZERO_ENTRIES {
+        return Err(PackToolError::InventoryMismatch {
+            what: String::from("zero delta entries"),
+            expected: EXPECTED_ZERO_ENTRIES,
+            found: zero_dropped,
+        });
+    }
+    Ok(())
+}
+
+/// Injected source access for the binary shell. Implementations
+/// walk the data tree, inflate .gz and decode JSON; this crate
+/// defines what they must produce, in deterministic (sorted) order.
+pub trait SourceReader {
+    fn list_files(&self) -> Result<Vec<SourceFile>, PackToolError>;
+    fn read_text(&self, path: &str) -> Result<String, PackToolError>;
+    fn read_bytes(&self, path: &str) -> Result<Vec<u8>, PackToolError>;
+    /// Decompressed text of a `.gz` source file.
+    fn read_gzip_text(&self, path: &str) -> Result<String, PackToolError>;
+}
+
+/// One converted section ready for assembly.
+#[derive(Drop)]
+pub struct ConvertedSection {
+    pub kind: SectionKind,
+    pub name: String,
+    pub record_count: u64,
+    pub payload: Vec<u8>,
+}
+
+/// Final assembly: sort sections deterministically (kind tag, then
+/// name) and build the pack. Byte-reproducible for equal inputs.
+pub fn assemble(source_identity: &str, mut sections: Vec<ConvertedSection>) -> (Vec<u8>, PackManifest) {
+    sections.sort_by(|a, b| {
+        a.kind.tag().cmp(&b.kind.tag()).then_with(|| a.name.cmp(&b.name))
+    });
+    let mut payloads: Vec<(SectionKind, String, u64, Vec<u8>)> = Vec::new();
+    let mut i = 0;
+    while i < sections.len() {
+        payloads.push((
+            sections[i].kind,
+            sections[i].name.clone(),
+            sections[i].record_count,
+            sections[i].payload.clone(),
+        ));
+        i += 1;
+    }
+    assemble_pack(source_identity, &payloads)
+}

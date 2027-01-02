@@ -1,0 +1,667 @@
+// Draco Edgebreaker connectivity (standard traversal):
+// topology splits, C/S/L/R/E symbol replay, interior
+// faces, attribute seam edges, attribute corner tables
+// and the depth-first attribute traversal order.
+//
+// Semantics follow the Draco bitstream 2.2 layout
+// verified against the PlayCanvas asset census
+// (docs/PC_DRACO.md): symbol/edge bits LSB-first,
+// seam bits one per interior edge in face order
+// (boundary edges are implicit seams), attribute
+// values ordered by DepthFirstTraverser over the
+// seam-cut corner table.
+
+use crate::draco_bits::{blocked_value, corrupt, Rabs, Reader};
+use crate::error::PcAssetResult;
+
+pub(crate) fn nxt(c: i64) -> i64 {
+    if c % 3 == 2 {
+        c - 2
+    } else {
+        c + 1
+    }
+}
+
+pub(crate) fn prv(c: i64) -> i64 {
+    if c % 3 == 0 {
+        c + 2
+    } else {
+        c - 1
+    }
+}
+
+#[derive(Drop, Clone, Debug)]
+pub(crate) struct Connectivity {
+    pub num_faces: usize,
+    pub num_encoded_vertices: usize,
+    /// corner -> position vertex (compact ids)
+    pub c2v: Vec<i64>,
+    /// corner -> opposite corner, -1 on boundary
+    pub opp: Vec<i64>,
+    /// per attribute-data slot: corner's opposite edge
+    /// is a seam (boundary edges included)
+    pub seams: Vec<Vec<bool>>,
+}
+
+fn read_sym_bit(buf: &Vec<u8>, bitpos: &mut usize) -> PcAssetResult<i64> {
+    let byte_idx = *bitpos / 8;
+    if byte_idx >= buf.len() {
+        return Err(corrupt("symbol buffer exhausted"));
+    }
+    let bit = (buf[byte_idx] >> (*bitpos % 8)) & 1;
+    *bitpos += 1;
+    Ok(bit as i64)
+}
+
+fn find_alias(alias: &mut Vec<i64>, mut v: i64) -> i64 {
+    let mut root = v;
+    while alias[root as usize] != root {
+        root = alias[root as usize];
+    }
+    while alias[v as usize] != root {
+        let next = alias[v as usize];
+        alias[v as usize] = root;
+        v = next;
+    }
+    root
+}
+
+/// Reads topology splits, the standard symbol buffer,
+/// start-face buffer and seam buffers from `r` (in
+/// stream order) and replays connectivity.
+pub(crate) fn decode_connectivity(
+    r: &mut Reader,
+    num_encoded_vertices: usize,
+    num_faces: usize,
+    num_attribute_data: usize,
+    num_symbols: usize,
+    num_split_symbols: usize,
+) -> PcAssetResult<Connectivity> {
+    if num_faces == 0 || num_faces > 50_000_000 {
+        return Err(corrupt("face count out of range"));
+    }
+    if num_encoded_vertices == 0 || num_encoded_vertices > 50_000_000 {
+        return Err(corrupt("encoded vertex count out of range"));
+    }
+    if num_symbols > num_faces {
+        return Err(corrupt("more symbols than faces"));
+    }
+    // topology splits
+    let ntopo = r.usize()?;
+    if ntopo > num_symbols {
+        return Err(corrupt("topology split count out of range"));
+    }
+    let mut src_delta: Vec<i64> = Vec::new();
+    let mut split_delta: Vec<i64> = Vec::new();
+    let mut i = 0;
+    while i < ntopo {
+        src_delta.push(r.varint()? as i64);
+        split_delta.push(r.varint()? as i64);
+        i += 1;
+    }
+    let edge_bytes = r.take((ntopo + 7) / 8)?;
+    let mut src_id: Vec<i64> = Vec::new();
+    let mut split_id: Vec<i64> = Vec::new();
+    let mut last: i64 = 0;
+    i = 0;
+    while i < ntopo {
+        let src = src_delta[i] + last;
+        src_id.push(src);
+        split_id.push(src - split_delta[i]);
+        last = src;
+        i += 1;
+    }
+    // standard symbol buffer
+    let sym_size = r.usize()?;
+    let sym_buf = r.take(sym_size)?;
+    // start face + seam buffers (rABS)
+    let sf_prob = r.u8()?;
+    let sf_size = r.usize()?;
+    let sf_buf = r.take(sf_size)?;
+    let mut seam_probs: Vec<u8> = Vec::new();
+    let mut seam_bufs: Vec<Vec<u8>> = Vec::new();
+    i = 0;
+    while i < num_attribute_data {
+        seam_probs.push(r.u8()?);
+        let sz = r.usize()?;
+        seam_bufs.push(r.take(sz)?);
+        i += 1;
+    }
+
+    let ncorners = 3 * num_faces;
+    let mut opp: Vec<i64> = Vec::new();
+    opp.resize(ncorners, -1);
+    let mut c2v: Vec<i64> = Vec::new();
+    c2v.resize(ncorners, -1);
+    let mut face_verts: Vec<i64> = Vec::new();
+    face_verts.resize(ncorners, -1);
+    let mut alias: Vec<i64> = Vec::new();
+    let alias_cap = num_encoded_vertices + num_split_symbols + 16;
+    i = 0;
+    while i < alias_cap {
+        alias.push(i as i64);
+        i += 1;
+    }
+    // pending topology-split merges, indexed by decoder
+    // symbol id
+    let mut split_pending: Vec<Vec<i64>> = Vec::new();
+    i = 0;
+    while i < num_symbols {
+        split_pending.push(Vec::new());
+        i += 1;
+    }
+    let mut topo_remaining = ntopo;
+    let mut stack: Vec<i64> = Vec::new();
+    let mut last_vert: i64 = -1;
+    let mut faces_built = 0usize;
+    let mut sym_bitpos = 0usize;
+
+    let mut sym = 0usize;
+    while sym < num_symbols {
+        // decode one symbol: 0=C, else 1|(suffix<<1):
+        // 1=S, 3=L, 5=R, 7=E; bits LSB-first
+        let b0 = read_sym_bit(&sym_buf, &mut sym_bitpos)?;
+        let symbol = if b0 == 0 {
+            0
+        } else {
+            // ReadBits(2) is LSB-first: first bit read is
+            // the low bit of the suffix
+            let s1 = read_sym_bit(&sym_buf, &mut sym_bitpos)?;
+            let s2 = read_sym_bit(&sym_buf, &mut sym_bitpos)?;
+            1 | ((s1 | (s2 << 1)) << 1)
+        };
+        let new_corner = 3 * sym as i64;
+        let mut check_split = false;
+        let mut vert: i64 = -1;
+        let mut next_v: i64 = -1;
+        let mut prev_v: i64 = -1;
+        if symbol == 0 {
+            // C: close a fan between two active corners
+            if stack.is_empty() {
+                return Err(corrupt("C symbol with empty active stack"));
+            }
+            let corner_a = stack[stack.len() - 1];
+            let mut corner_b = prv(corner_a);
+            while opp[corner_b as usize] >= 0 {
+                corner_b = prv(opp[corner_b as usize]);
+            }
+            opp[corner_a as usize] = new_corner + 1;
+            opp[(new_corner + 1) as usize] = corner_a;
+            opp[corner_b as usize] = new_corner + 2;
+            opp[(new_corner + 2) as usize] = corner_b;
+            let top = stack.len() - 1;
+            stack[top] = new_corner;
+            vert = find_alias(&mut alias, c2v[nxt(corner_a) as usize]);
+            next_v = find_alias(&mut alias, c2v[nxt(corner_b) as usize]);
+            prev_v = find_alias(&mut alias, c2v[prv(corner_a) as usize]);
+        } else if symbol == 1 {
+            // S: merge two active boundaries (vertex merge)
+            if stack.is_empty() {
+                return Err(corrupt("S symbol with empty active stack"));
+            }
+            let corner_b = stack.pop().unwrap_or(-1);
+            let mut j = 0;
+            while j < split_pending[sym].len() {
+                let sc = split_pending[sym][j];
+                stack.push(sc);
+                j += 1;
+            }
+            if stack.is_empty() {
+                return Err(corrupt("S symbol without split partner"));
+            }
+            let corner_a = stack[stack.len() - 1];
+            opp[corner_a as usize] = new_corner + 2;
+            opp[(new_corner + 2) as usize] = corner_a;
+            opp[corner_b as usize] = new_corner + 1;
+            opp[(new_corner + 1) as usize] = corner_b;
+            let top = stack.len() - 1;
+            stack[top] = new_corner;
+            vert = find_alias(&mut alias, c2v[prv(corner_a) as usize]);
+            next_v = find_alias(&mut alias, c2v[nxt(corner_a) as usize]);
+            prev_v = find_alias(&mut alias, c2v[prv(corner_b) as usize]);
+            let vertex_n = find_alias(&mut alias, c2v[nxt(corner_b) as usize]);
+            c2v[new_corner as usize] = vert;
+            c2v[(new_corner + 1) as usize] = next_v;
+            c2v[(new_corner + 2) as usize] = prev_v;
+            face_verts[3 * faces_built] = vert;
+            face_verts[3 * faces_built + 1] = next_v;
+            face_verts[3 * faces_built + 2] = prev_v;
+            faces_built += 1;
+            // merge vertex_n into vert
+            let from_root = find_alias(&mut alias, vertex_n);
+            let to_root = find_alias(&mut alias, vert);
+            alias[from_root as usize] = to_root;
+            // UpdateCornersAfterMerge(new_corner + 1, vert)
+            let o = opp[(new_corner + 1) as usize];
+            if o >= 0 {
+                let start = nxt(o);
+                let mut cn = start;
+                loop {
+                    c2v[cn as usize] = vert;
+                    let o2 = opp[nxt(cn) as usize];
+                    if o2 < 0 {
+                        break;
+                    }
+                    cn = nxt(o2);
+                    if cn == start {
+                        break;
+                    }
+                }
+            }
+        } else if symbol == 5 {
+            // R: new vertex as prev
+            if stack.is_empty() {
+                return Err(corrupt("R symbol with empty active stack"));
+            }
+            let corner_a = stack[stack.len() - 1];
+            opp[(new_corner + 2) as usize] = corner_a;
+            opp[corner_a as usize] = new_corner + 2;
+            let top = stack.len() - 1;
+            stack[top] = new_corner;
+            check_split = true;
+            last_vert += 1;
+            vert = find_alias(&mut alias, c2v[prv(corner_a) as usize]);
+            next_v = find_alias(&mut alias, c2v[nxt(corner_a) as usize]);
+            prev_v = last_vert;
+        } else if symbol == 3 {
+            // L: new vertex as next
+            if stack.is_empty() {
+                return Err(corrupt("L symbol with empty active stack"));
+            }
+            let corner_a = stack[stack.len() - 1];
+            opp[(new_corner + 1) as usize] = corner_a;
+            opp[corner_a as usize] = new_corner + 1;
+            let top = stack.len() - 1;
+            stack[top] = new_corner;
+            check_split = true;
+            last_vert += 1;
+            vert = find_alias(&mut alias, c2v[nxt(corner_a) as usize]);
+            next_v = last_vert;
+            prev_v = find_alias(&mut alias, c2v[prv(corner_a) as usize]);
+        } else if symbol == 7 {
+            // E: new component / hole, three new vertices
+            stack.push(new_corner);
+            check_split = true;
+            vert = last_vert + 1;
+            next_v = vert + 1;
+            prev_v = vert + 2;
+            last_vert = prev_v;
+        } else {
+            return Err(corrupt("unknown edgebreaker symbol"));
+        }
+        if vert < 0 || next_v < 0 || prev_v < 0 {
+            return Err(corrupt("face references unknown vertex"));
+        }
+        if last_vert as usize >= alias_cap {
+            return Err(corrupt("vertex count exceeds header"));
+        }
+        if symbol != 1 {
+            c2v[new_corner as usize] = vert;
+            c2v[(new_corner + 1) as usize] = next_v;
+            c2v[(new_corner + 2) as usize] = prev_v;
+            face_verts[3 * faces_built] = vert;
+            face_verts[3 * faces_built + 1] = next_v;
+            face_verts[3 * faces_built + 2] = prev_v;
+            faces_built += 1;
+        }
+        if check_split {
+            let enc_id = num_symbols as i64 - sym as i64 - 1;
+            while topo_remaining > 0 && src_id[topo_remaining - 1] == enc_id {
+                topo_remaining -= 1;
+                let idx = topo_remaining;
+                let edge_bit =
+                    (edge_bytes[idx / 8] >> (idx % 8)) & 1;
+                let act = stack[stack.len() - 1];
+                let new_active = if edge_bit == 1 {
+                    nxt(act)
+                } else {
+                    prv(act)
+                };
+                let dec_id = num_symbols as i64 - split_id[idx] - 1;
+                if dec_id < 0 || dec_id as usize >= num_symbols {
+                    return Err(corrupt("topology split id out of range"));
+                }
+                split_pending[dec_id as usize].push(new_active);
+            }
+        }
+        sym += 1;
+    }
+
+    // interior faces closing open boundaries
+    let mut sf = Rabs::new(sf_buf, sf_prob)?;
+    while !stack.is_empty() {
+        let corner_a = stack.pop().unwrap_or(-1);
+        if sf.bit() == 1 {
+            if faces_built >= num_faces {
+                return Err(corrupt("interior face exceeds face count"));
+            }
+            let mut corner_b = prv(corner_a);
+            while opp[corner_b as usize] >= 0 {
+                corner_b = prv(opp[corner_b as usize]);
+            }
+            let mut corner_c = nxt(corner_a);
+            while opp[corner_c as usize] >= 0 {
+                corner_c = nxt(opp[corner_c as usize]);
+            }
+            let new_corner = 3 * faces_built as i64;
+            opp[new_corner as usize] = corner_a;
+            opp[corner_a as usize] = new_corner;
+            opp[(new_corner + 1) as usize] = corner_b;
+            opp[corner_b as usize] = new_corner + 1;
+            opp[(new_corner + 2) as usize] = corner_c;
+            opp[corner_c as usize] = new_corner + 2;
+            let next_a = find_alias(&mut alias, c2v[nxt(corner_a) as usize]);
+            let next_b = find_alias(&mut alias, c2v[nxt(corner_b) as usize]);
+            let next_c = find_alias(&mut alias, c2v[nxt(corner_c) as usize]);
+            c2v[new_corner as usize] = next_b;
+            c2v[(new_corner + 1) as usize] = next_c;
+            c2v[(new_corner + 2) as usize] = next_a;
+            face_verts[3 * faces_built] = next_b;
+            face_verts[3 * faces_built + 1] = next_c;
+            face_verts[3 * faces_built + 2] = next_a;
+            faces_built += 1;
+        }
+    }
+    if faces_built != num_faces {
+        return Err(corrupt("built face count != header num_faces"));
+    }
+    // sync c2v from faces (S merges) and compact ids
+    let mut id_map: Vec<i64> = Vec::new();
+    id_map.resize(alias_cap, -1);
+    let mut next_id: i64 = 0;
+    let mut c = 0;
+    while c < ncorners {
+        let v = find_alias(&mut alias, face_verts[c]);
+        if id_map[v as usize] < 0 {
+            id_map[v as usize] = next_id;
+            next_id += 1;
+        }
+        c2v[c] = id_map[v as usize];
+        c += 1;
+    }
+    if next_id as usize != num_encoded_vertices {
+        return Err(corrupt(
+            "distinct position vertices != num_encoded_vertices",
+        ));
+    }
+
+    // attribute seams: one rABS bit per interior edge,
+    // face order, corners 0,1,2; skip edges whose
+    // opposite face was already visited
+    let mut seam_decoders: Vec<Rabs> = Vec::new();
+    i = 0;
+    while i < num_attribute_data {
+        seam_decoders.push(Rabs::new(
+            seam_bufs[i].clone(),
+            seam_probs[i],
+        )?);
+        i += 1;
+    }
+    // flat seam storage while decoding (nested-vec element
+    // assignment / mutating method calls on indexed
+    // elements do not persist in Rattle; clone-back and
+    // flat indexing keep state explicit)
+    let mut seams_flat: Vec<bool> = Vec::new();
+    seams_flat.resize(num_attribute_data * ncorners, false);
+    let mut f = 0;
+    while f < num_faces {
+        let mut k = 0;
+        while k < 3 {
+            let corner = 3 * f + k;
+            let o = opp[corner];
+            if o < 0 {
+                let mut a = 0;
+                while a < num_attribute_data {
+                    seams_flat[a * ncorners + corner] = true;
+                    a += 1;
+                }
+            } else if (o as usize) / 3 > f {
+                let mut a = 0;
+                while a < num_attribute_data {
+                    let mut dec = seam_decoders[a].clone();
+                    let bit = dec.bit();
+                    seam_decoders[a] = dec;
+                    if bit == 1 {
+                        seams_flat[a * ncorners + corner] = true;
+                        seams_flat[a * ncorners + o as usize] = true;
+                    }
+                    a += 1;
+                }
+            }
+            k += 1;
+        }
+        f += 1;
+    }
+    let mut seams: Vec<Vec<bool>> = Vec::new();
+    i = 0;
+    while i < num_attribute_data {
+        let mut row: Vec<bool> = Vec::new();
+        row.resize(ncorners, false);
+        let mut c = 0;
+        while c < ncorners {
+            row[c] = seams_flat[i * ncorners + c];
+            c += 1;
+        }
+        seams.push(row);
+        i += 1;
+    }
+
+    Ok(Connectivity {
+        num_faces: num_faces,
+        num_encoded_vertices: num_encoded_vertices,
+        c2v: c2v,
+        opp: opp,
+        seams: seams,
+    })
+}
+
+/// Build the corner table one attribute decoder sees.
+/// Vertex attributes (and position) use the base table;
+/// corner attributes cut seam edges and split vertices
+/// into connected components of the corner ring.
+/// Returns (corner -> attribute vertex, table opposite,
+/// attribute vertex count).
+pub(crate) fn attribute_table(
+    conn: &Connectivity,
+    data_id: i64,
+    decoder_type: u8,
+) -> PcAssetResult<(Vec<i64>, Vec<i64>, usize)> {
+    let ncorners = 3 * conn.num_faces;
+    if data_id < 0 || decoder_type == 0 {
+        if data_id >= 0 {
+            // vertex attribute: interior seams would make
+            // it a corner attribute; refuse loudly
+            let seam = &conn.seams[data_id as usize];
+            let mut c = 0;
+            while c < ncorners {
+                if seam[c] && conn.opp[c] >= 0 {
+                    return Err(corrupt(
+                        "vertex attribute decoder has interior seams",
+                    ));
+                }
+                c += 1;
+            }
+        }
+        return Ok((
+            conn.c2v.clone(),
+            conn.opp.clone(),
+            conn.num_encoded_vertices,
+        ));
+    }
+    if decoder_type != 1 {
+        return Err(blocked_value(
+            "attribute decoder type",
+            decoder_type as i64,
+        ));
+    }
+    let seam = &conn.seams[data_id as usize];
+    let mut parent: Vec<i64> = Vec::new();
+    let mut i = 0;
+    while i < ncorners {
+        parent.push(i as i64);
+        i += 1;
+    }
+    let mut c = 0i64;
+    while c < ncorners as i64 {
+        // swing across the two edges incident to c
+        let e1 = nxt(c);
+        if conn.opp[e1 as usize] >= 0 && !seam[e1 as usize] {
+            union(&mut parent, c, nxt(conn.opp[e1 as usize]));
+        }
+        let e2 = prv(c);
+        if conn.opp[e2 as usize] >= 0 && !seam[e2 as usize] {
+            union(&mut parent, c, prv(conn.opp[e2 as usize]));
+        }
+        c += 1;
+    }
+    let mut comp_id: Vec<i64> = Vec::new();
+    comp_id.resize(ncorners, -1);
+    let mut table_c2v: Vec<i64> = Vec::new();
+    table_c2v.resize(ncorners, 0);
+    let mut count: i64 = 0;
+    let mut ci = 0;
+    while ci < ncorners {
+        let root = find_parent(&mut parent, ci as i64);
+        if comp_id[root as usize] < 0 {
+            comp_id[root as usize] = count;
+            count += 1;
+        }
+        table_c2v[ci] = comp_id[root as usize];
+        ci += 1;
+    }
+    let mut table_opp: Vec<i64> = Vec::new();
+    table_opp.resize(ncorners, -1);
+    ci = 0;
+    while ci < ncorners {
+        if !seam[ci] {
+            table_opp[ci] = conn.opp[ci];
+        }
+        ci += 1;
+    }
+    Ok((table_c2v, table_opp, count as usize))
+}
+
+fn find_parent(parent: &mut Vec<i64>, mut x: i64) -> i64 {
+    let mut root = x;
+    while parent[root as usize] != root {
+        root = parent[root as usize];
+    }
+    while parent[x as usize] != root {
+        let next = parent[x as usize];
+        parent[x as usize] = root;
+        x = next;
+    }
+    root
+}
+
+fn union(parent: &mut Vec<i64>, a: i64, b: i64) {
+    let ra = find_parent(parent, a);
+    let rb = find_parent(parent, b);
+    if ra != rb {
+        parent[ra as usize] = rb;
+    }
+}
+
+/// Depth-first attribute traversal order (Draco
+/// DepthFirstTraverser). Returns (entry -> corner,
+/// attribute vertex -> entry). Every attribute vertex
+/// must be visited exactly once.
+pub(crate) fn dfs_order(
+    table_c2v: &Vec<i64>,
+    table_opp: &Vec<i64>,
+    num_verts: usize,
+    num_faces: usize,
+) -> PcAssetResult<(Vec<i64>, Vec<i64>)> {
+    let mut visited_face: Vec<bool> = Vec::new();
+    visited_face.resize(num_faces, false);
+    let mut visited_vert: Vec<bool> = Vec::new();
+    visited_vert.resize(num_verts, false);
+    let mut on_boundary: Vec<bool> = Vec::new();
+    on_boundary.resize(num_verts, false);
+    let mut c = 0i64;
+    while c < 3 * num_faces as i64 {
+        if table_opp[nxt(c) as usize] < 0 || table_opp[prv(c) as usize] < 0 {
+            on_boundary[table_c2v[c as usize] as usize] = true;
+        }
+        c += 1;
+    }
+    let mut entry_corner: Vec<i64> = Vec::new();
+    let mut vertex_to_entry: Vec<i64> = Vec::new();
+    vertex_to_entry.resize(num_verts, -1);
+
+    let mut f = 0;
+    while f < num_faces {
+        if !visited_face[f] {
+            let start = 3 * f as i64;
+            let mut stack: Vec<i64> = Vec::new();
+            stack.push(start);
+            // first face: next vertex, then prev vertex
+            let nv = table_c2v[nxt(start) as usize];
+            if !visited_vert[nv as usize] {
+                visited_vert[nv as usize] = true;
+                vertex_to_entry[nv as usize] = entry_corner.len() as i64;
+                entry_corner.push(nxt(start));
+            }
+            let pv = table_c2v[prv(start) as usize];
+            if !visited_vert[pv as usize] {
+                visited_vert[pv as usize] = true;
+                vertex_to_entry[pv as usize] = entry_corner.len() as i64;
+                entry_corner.push(prv(start));
+            }
+            while !stack.is_empty() {
+                let corner0 = stack[stack.len() - 1];
+                if corner0 < 0 || visited_face[(corner0 / 3) as usize] {
+                    stack.pop();
+                } else {
+                    let mut corner = corner0;
+                    let mut break_inner = false;
+                    while !break_inner {
+                        visited_face[(corner / 3) as usize] = true;
+                        let v = table_c2v[corner as usize];
+                        let mut went_right = false;
+                        if !visited_vert[v as usize] {
+                            visited_vert[v as usize] = true;
+                            vertex_to_entry[v as usize] =
+                                entry_corner.len() as i64;
+                            entry_corner.push(corner);
+                            if !on_boundary[v as usize] {
+                                corner = table_opp[nxt(corner) as usize];
+                                went_right = true;
+                            }
+                        }
+                        if !went_right {
+                            let right = table_opp[nxt(corner) as usize];
+                            let left = table_opp[prv(corner) as usize];
+                            let right_visited = right < 0
+                                || visited_face[(right / 3) as usize];
+                            let left_visited = left < 0
+                                || visited_face[(left / 3) as usize];
+                            if right_visited {
+                                if left_visited {
+                                    stack.pop();
+                                    break_inner = true;
+                                } else {
+                                    corner = left;
+                                }
+                            } else if left_visited {
+                                corner = right;
+                            } else {
+                                let top = stack.len() - 1;
+                                stack[top] = left;
+                                stack.push(right);
+                                break_inner = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        f += 1;
+    }
+    if entry_corner.len() != num_verts {
+        return Err(corrupt(
+            "depth-first traversal did not visit every attribute vertex",
+        ));
+    }
+    Ok((entry_corner, vertex_to_entry))
+}

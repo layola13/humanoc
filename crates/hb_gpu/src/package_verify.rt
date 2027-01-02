@@ -1,0 +1,673 @@
+// hb_gpu::package_verify — per-pixel readback criteria for
+// the scene-package draw (line2, 2026-12-31) plus the CPU
+// mirror of package_shader's fragment formula and the
+// uniform mutations package_frame uses as consumption
+// probes. Pure: no Vulkan call, selftest pins it on
+// synthetic frames / hand-computed shade values, the device
+// path runs the identical checks on real readback bytes.
+//
+// Criteria (generic package, no scene-specific sample):
+//   subject (non-clear) ratio > 0.005 — the package really
+//     drew. No upper bound (line 5, 2026-12-31): composition
+//     is scene truth, not correctness -- an interior scene
+//     (volumetric_fog hall, camera inside, subject 0.9976)
+//     legitimately fills the frame, and the old 0.95 cap
+//     rejected it while proving nothing the mutation /
+//     reversed-order / clear-unmoved proofs below do not.
+//     A full-screen wrong-colour fill still fails those:
+//     clear pixels (when any) must match exactly and stay
+//     put under mutation, subject must move in bulk.
+//   every clear pixel is exactly the package clear colour
+//     with alpha 255 (format/clear agreement);
+//   subject mean is reported, not judged against bob (GPU
+//     frame is a preview probe, bob sole acceptance truth).
+// Consumption/depth proofs live in package_frame: reversed
+// draw order must be byte-identical (depth, not painter's
+// order), lights-off and environment-darkened uniform
+// mutations must move subject pixels in bulk while clear
+// pixels stay put (fragment really reads lights/material/
+// environment; material is additionally pinned by the CPU
+// shade mirror + per-draw push-constant index).
+
+use crate::env_ibl::{
+    env_box_of, env_ibl_term, env_intensity_of,
+    set_env_in_uniform, ENV_BOX_CENTER, ENV_BOX_HALF,
+    ENV_ROUGH_UNSTATED,
+};
+use crate::hdr_present::{present_byte, present_channel, srgb_to_linear};
+use crate::package_shader::{
+    AMBIENT_FLOOR, AREA_RECT_FALLOFF, AREA_RECT_GAIN,
+    CLEARCOAT_PEAK_NORM, CLEARCOAT_ROUGH_GATE, POINT_ATTEN,
+    STRIP_BROADEN, SUN_ATTEN,
+};
+use crate::scene_consume::{
+    read_f32, OFF_CLEAR, OFF_COUNTS, OFF_ENV, OFF_ENV_IBL,
+    OFF_LIGHTS,
+    OFF_MATERIALS, SCENE_LIGHT_BYTES, SCENE_MATERIAL_BYTES,
+    SCENE_UNIFORM_BYTES,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PackageStats {
+    pub subject: usize,
+    pub total: usize,
+    pub mean_rgb: [u32; 3],
+}
+
+/// Presented clear bytes: package clear is an sRGB
+/// triplet; the frame clear value is its linear HDR form
+/// presented (exposure once -> ACES -> sRGB), matching
+/// package_frame's render-pass clear exactly.
+pub fn clear_bytes(clear: (f64, f64, f64), exposure_stops: f32) -> [u8; 4] {
+    [
+        present_byte(srgb_to_linear(clear.0 as f32), exposure_stops),
+        present_byte(srgb_to_linear(clear.1 as f32), exposure_stops),
+        present_byte(srgb_to_linear(clear.2 as f32), exposure_stops),
+        255,
+    ]
+}
+
+pub fn verify_package_pixels(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    clear: (f64, f64, f64),
+    exposure_stops: f32,
+) -> Result<PackageStats, String> {
+    let total = (width as usize) * (height as usize);
+    if width == 0 || height == 0 || pixels.len() != total * 4 {
+        return Err(format!(
+            "gpu package verify: {} bytes for {}x{} (want {})",
+            pixels.len(),
+            width,
+            height,
+            total * 4
+        ));
+    }
+    let clear = clear_bytes(clear, exposure_stops);
+    let mut subject = 0usize;
+    let mut sum = [0u64; 3];
+    let mut bad_clear_alpha = 0usize;
+    let mut i = 0usize;
+    while i < total {
+        let px = [
+            pixels[i * 4],
+            pixels[i * 4 + 1],
+            pixels[i * 4 + 2],
+            pixels[i * 4 + 3],
+        ];
+        if px[0] == clear[0] && px[1] == clear[1] && px[2] == clear[2] {
+            if px[3] != 255 {
+                bad_clear_alpha += 1;
+            }
+        } else {
+            subject += 1;
+            sum[0] += px[0] as u64;
+            sum[1] += px[1] as u64;
+            sum[2] += px[2] as u64;
+        }
+        i += 1;
+    }
+    if bad_clear_alpha > 0 {
+        return Err(format!(
+            "gpu package verify: {} clear pixels with alpha != 255",
+            bad_clear_alpha
+        ));
+    }
+    let ratio = subject as f64 / total as f64;
+    if !(ratio > 0.005) {
+        return Err(format!(
+            "gpu package verify: subject {}/{} ratio {:.4} \
+             not above 0.005 (package drew nothing)",
+            subject, total, ratio
+        ));
+    }
+    Ok(PackageStats {
+        subject,
+        total,
+        mean_rgb: [
+            (sum[0] / subject as u64) as u32,
+            (sum[1] / subject as u64) as u32,
+            (sum[2] / subject as u64) as u32,
+        ],
+    })
+}
+
+/// Subject-pixel change between two frames of the same scene:
+/// (changed subject pixels, subject pixels, mean abs channel
+/// delta over subject). Clear pixels must not move; a moved
+/// clear pixel is an error, not a statistic -- unless the
+/// clear colour presents near-black (all bytes < 16): then
+/// dark subject pixels collide with the clear bytes by
+/// colour alone (playcanvas_car showroom: background 0.02,
+/// walls/ceiling present at the same bytes), the colour mask
+/// is invalid, and every pixel counts as subject instead.
+/// A bright clear that moves still errors.
+pub fn subject_diff(
+    a: &[u8],
+    b: &[u8],
+    clear: (f64, f64, f64),
+    exposure_stops: f32,
+) -> Result<(usize, usize, f64), String> {
+    if a.len() != b.len() || a.len() % 4 != 0 {
+        return Err(String::from(
+            "gpu package verify: frame size mismatch in diff",
+        ));
+    }
+    let clear = clear_bytes(clear, exposure_stops);
+    let dark_clear = clear[0] < 16 && clear[1] < 16 && clear[2] < 16;
+    let total = a.len() / 4;
+    let mut subject = 0usize;
+    let mut changed = 0usize;
+    let mut delta = 0u64;
+    let mut moved_clear = 0usize;
+    let mut first_moved_clear = 0usize;
+    let mut i = 0usize;
+    while i < total {
+        let is_clear = a[i * 4] == clear[0]
+            && a[i * 4 + 1] == clear[1]
+            && a[i * 4 + 2] == clear[2];
+        if is_clear
+            && (b[i * 4] != clear[0]
+                || b[i * 4 + 1] != clear[1]
+                || b[i * 4 + 2] != clear[2])
+        {
+            if moved_clear == 0 {
+                first_moved_clear = i;
+            }
+            moved_clear += 1;
+        }
+        if !is_clear {
+            subject += 1;
+            let mut px_delta = 0u64;
+            let mut c = 0;
+            while c < 3 {
+                let d = a[i * 4 + c] as i32 - b[i * 4 + c] as i32;
+                px_delta += if d < 0 { (-d) as u64 } else { d as u64 };
+                c += 1;
+            }
+            if px_delta > 0 {
+                changed += 1;
+            }
+            delta += px_delta;
+        }
+        i += 1;
+    }
+    if moved_clear > 0 && !dark_clear {
+        return Err(format!(
+            "gpu package verify: clear pixel {} moved \
+             under uniform mutation",
+            first_moved_clear
+        ));
+    }
+    if moved_clear > 0 && dark_clear {
+        // Colour mask invalid (see header): recount over
+        // every pixel as subject.
+        subject = total;
+        changed = 0;
+        delta = 0;
+        i = 0;
+        while i < total {
+            let mut px_delta = 0u64;
+            let mut c = 0;
+            while c < 3 {
+                let d = a[i * 4 + c] as i32 - b[i * 4 + c] as i32;
+                px_delta += if d < 0 { (-d) as u64 } else { d as u64 };
+                c += 1;
+            }
+            if px_delta > 0 {
+                changed += 1;
+            }
+            delta += px_delta;
+            i += 1;
+        }
+    }
+    if subject == 0 {
+        return Err(String::from(
+            "gpu package verify: no subject pixels in diff",
+        ));
+    }
+    Ok((changed, subject, delta as f64 / (subject as f64 * 3.0)))
+}
+
+fn put_f32(buf: &mut [u8], offset: usize, v: f32) {
+    let bytes = v.to_le_bytes();
+    let mut i = 0usize;
+    while i < 4 {
+        buf[offset + i] = bytes[i];
+        i += 1;
+    }
+}
+
+/// Mutation probe: every light's power zeroed in a copy of
+/// the scene uniform. If the fragment ignores lights, the
+/// mutated frame equals the normal frame and package_frame
+/// fails loudly.
+pub fn mutate_lights_off(uniform: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(uniform);
+    let lights = read_f32(uniform, OFF_COUNTS) as usize;
+    let mut i = 0;
+    while i < lights {
+        // color vec4 @+32, power is its w @+44.
+        put_f32(&mut out, OFF_LIGHTS + i * SCENE_LIGHT_BYTES + 44, 0.0);
+        i += 1;
+    }
+    out
+}
+
+/// Mutation probe: every light's power forced to 1e7 in a
+/// copy. The consumption proof exaggerates (env-boost
+/// precedent): an emissive-dominant scene (bloom_3d point
+/// power 2 against emission 40.5) legitimately does not
+/// move when lights go OFF, so off cannot prove the
+/// fragment reads lights there; boosted power saturates
+/// the specular/diffuse terms on any lit subject. A
+/// package with no lights still cannot prove it and
+/// fails loudly in package_frame (registered).
+pub fn mutate_lights_boost(uniform: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(uniform);
+    let lights = read_f32(uniform, OFF_COUNTS) as usize;
+    let mut i = 0;
+    while i < lights {
+        put_f32(&mut out,
+            OFF_LIGHTS + i * SCENE_LIGHT_BYTES + 44, 1.0e7);
+        i += 1;
+    }
+    out
+}
+
+/// True when the light term is identically zero for
+/// every distinct material in the uniform: black base
+/// (diffuse base*irr = 0) and specular unstated
+/// (metallic/roughness not both stated, so spec and
+/// clearcoat are gated off in the fragment), or no
+/// lights at all. A lights mutation then cannot move
+/// any pixel however exaggerated (bloom_3d black
+/// emissive spheres); package_frame reports the proof
+/// inert-by-uniform instead of failing a legitimate
+/// emissive scene or pretending consumption was proven.
+pub fn lights_mutation_inert(uniform: &[u8]) -> bool {
+    if read_f32(uniform, OFF_COUNTS) == 0.0 {
+        return true;
+    }
+    let materials = read_f32(uniform, OFF_COUNTS + 4) as usize;
+    let mut i = 0;
+    while i < materials {
+        let base = OFF_MATERIALS + i * SCENE_MATERIAL_BYTES;
+        let black = read_f32(uniform, base) == 0.0
+            && read_f32(uniform, base + 4) == 0.0
+            && read_f32(uniform, base + 8) == 0.0;
+        let spec_on = read_f32(uniform, base + 36) > 0.0
+            && read_f32(uniform, base + 44) > 0.0;
+        if !black || spec_on {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Mutation probe: environment exposure forced 12 stops
+/// below the stated value (or -12 when unstated, stated
+/// flag set in the copy only). Exaggerated like
+/// env-boost: HDR emissive (bloom_3d emission 40.5)
+/// stays saturated through -3 stops, so the honest
+/// delta cannot prove exposure consumption there.
+/// Fog sigma is left alone so the change is
+/// exposure-shaped.
+pub fn mutate_env_darken(uniform: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(uniform);
+    // env2 @ OFF_ENV+32: strength, stated, exposure, stated.
+    let stated = read_f32(uniform, OFF_ENV + 32 + 12) > 0.0;
+    let exposure = if stated {
+        read_f32(uniform, OFF_ENV + 32 + 8)
+    } else {
+        0.0
+    };
+    put_f32(&mut out, OFF_ENV + 32 + 8, exposure - 12.0);
+    put_f32(&mut out, OFF_ENV + 32 + 12, 1.0);
+    out
+}
+
+/// Mutation probe: env IBL boosted (stated intensity =
+/// effective + 64, box mode kept), the env analogue of
+/// env-darken's -12 stops: at car exposure (-3.3 stops)
+/// the honest on/off delta is sub-byte on most subject
+/// pixels, so the consumption proof exaggerates. Proves
+/// the fragment really consumes env3.zw in both the
+/// default-on frame and an --env-intensity 0 frame; the
+/// honest A/B is the probe flag, quantified in
+/// docs/FAST_PIPELINE.md section 8.
+pub fn mutate_env_boost(uniform: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(uniform);
+    let mode = read_f32(uniform, OFF_ENV + 60);
+    let effective =
+        env_intensity_of(read_f32(uniform, OFF_ENV + 56), mode);
+    set_env_in_uniform(
+        &mut out,
+        effective + 64.0,
+        env_box_of(mode),
+    );
+    out
+}
+
+/// Mutation probe: every material base colour AND
+/// emissive colour inverted in a copy (strength kept;
+/// unstated emissive strength 0 stays inert). Proves
+/// per-draw material consumption (push-constant index
+/// into materials[]) independent of lights/env, and
+/// emissive consumption on emissive-dominant scenes
+/// whose base colour is black (bloom_3d).
+pub fn mutate_materials_invert(uniform: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(uniform);
+    let materials = read_f32(uniform, OFF_COUNTS + 4) as usize;
+    let mut i = 0;
+    while i < materials {
+        let base = OFF_MATERIALS + i * SCENE_MATERIAL_BYTES;
+        let mut c = 0;
+        while c < 3 {
+            let v = read_f32(uniform, base + c * 4);
+            put_f32(&mut out, base + c * 4, 1.0 - v);
+            let e = read_f32(uniform, base + 48 + c * 4);
+            put_f32(&mut out, base + 48 + c * 4, 1.0 - e);
+            c += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn vec3_at(buf: &[u8], offset: usize) -> [f32; 3] {
+    [
+        read_f32(buf, offset),
+        read_f32(buf, offset + 4),
+        read_f32(buf, offset + 8),
+    ]
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn normalize(v: [f32; 3]) -> [f32; 3] {
+    let len = dot(v, v).sqrt();
+    [v[0] / len, v[1] / len, v[2] / len]
+}
+
+/// CPU mirror of package_shader's fragment formula (header
+/// there is the contract; constants shared, selftest pins a
+/// hand-computed value). Front-facing assumed. Uniform
+/// colours are linear HDR (scene_consume decoded them);
+/// returns presented rgba in [0,1] (exposure once ->
+/// ACES -> sRGB, hdr_present); mask discard returns None.
+pub fn shade_package_pixel(
+    uniform: &[u8],
+    material_index: usize,
+    world: [f32; 3],
+    normal: [f32; 3],
+    camera: [f32; 3],
+) -> Option<[f32; 4]> {
+    if uniform.len() != SCENE_UNIFORM_BYTES {
+        return None;
+    }
+    let mbase = OFF_MATERIALS + material_index * SCENE_MATERIAL_BYTES;
+    let base = vec3_at(uniform, mbase);
+    let base_a = read_f32(uniform, mbase + 12);
+    let mode = read_f32(uniform, mbase + 16);
+    let cutoff = read_f32(uniform, mbase + 20);
+    if mode == 1.0 && base_a < cutoff {
+        return None;
+    }
+    let metallic = read_f32(uniform, mbase + 32);
+    let metallic_stated = read_f32(uniform, mbase + 36) > 0.0;
+    let roughness = read_f32(uniform, mbase + 40);
+    let roughness_stated = read_f32(uniform, mbase + 44) > 0.0;
+    let spec_on = metallic_stated && roughness_stated;
+    let shininess = if spec_on {
+        ((1.0 - roughness) * 8.0).exp2()
+    } else {
+        1.0
+    };
+    let f0t = if spec_on { metallic } else { 0.0 };
+    let f0 = [
+        0.04 * (1.0 - f0t) + base[0] * f0t,
+        0.04 * (1.0 - f0t) + base[1] * f0t,
+        0.04 * (1.0 - f0t) + base[2] * f0t,
+    ];
+    let n = normalize(normal);
+    let to_cam = [
+        camera[0] - world[0],
+        camera[1] - world[1],
+        camera[2] - world[2],
+    ];
+    let dist = dot(to_cam, to_cam).sqrt();
+    let view = [
+        to_cam[0] / dist,
+        to_cam[1] / dist,
+        to_cam[2] / dist,
+    ];
+    let bg = vec3_at(uniform, OFF_ENV + 16);
+    let bg_stated = read_f32(uniform, OFF_ENV + 16 + 12) > 0.0;
+    let strength = if read_f32(uniform, OFF_ENV + 32 + 4) > 0.0 {
+        read_f32(uniform, OFF_ENV + 32)
+    } else {
+        1.0
+    };
+    let mut irr = [AMBIENT_FLOOR; 3];
+    if bg_stated {
+        let mut c = 0;
+        while c < 3 {
+            irr[c] += bg[c] * strength;
+            c += 1;
+        }
+    }
+    let mut spec = [0.0f32; 3];
+    let mut clearcoat = [0.0f32; 3];
+    let lights = read_f32(uniform, OFF_COUNTS) as usize;
+    let mut i = 0;
+    while i < lights {
+        let lbase = OFF_LIGHTS + i * SCENE_LIGHT_BYTES;
+        let at = vec3_at(uniform, lbase);
+        let kind = read_f32(uniform, lbase + 12);
+        let dir = vec3_at(uniform, lbase + 16);
+        let color = vec3_at(uniform, lbase + 32);
+        let power = read_f32(uniform, lbase + 44);
+        let size = read_f32(uniform, lbase + 48);
+        // Area size vec4 = (size, sizeY, aspect, 1): rect
+        // term uses the panel product size*sizeY (mirror of
+        // package_shader); other kinds keep size*size.
+        let size_y = read_f32(uniform, lbase + 52);
+        let size_sq = if kind == 0.0 {
+            size * size_y
+        } else {
+            size * size
+        };
+        let dvec = [at[0] - world[0], at[1] - world[1], at[2] - world[2]];
+        let d2 = dot(dvec, dvec);
+        let inv = 1.0 / (d2 + 0.000001).sqrt();
+        let to_l_point = [dvec[0] * inv, dvec[1] * inv, dvec[2] * inv];
+        let (to_l, atten) = if kind == 3.0 {
+            ([-dir[0], -dir[1], -dir[2]], power * SUN_ATTEN)
+        } else {
+            let mut a = power * POINT_ATTEN / (d2 + size_sq);
+            if kind == 0.0 {
+                let facing = dot(
+                    [-to_l_point[0], -to_l_point[1], -to_l_point[2]],
+                    dir,
+                );
+                a *= if facing > 0.0 { facing } else { 0.0 };
+            } else if kind == 2.0 {
+                // Real package v2 cone (package_shader header).
+                let cosang = dot(
+                    [-to_l_point[0], -to_l_point[1], -to_l_point[2]],
+                    dir,
+                );
+                let angle = read_f32(uniform, lbase + 52);
+                let blend = read_f32(uniform, lbase + 56);
+                let cone_stated = read_f32(uniform, lbase + 60) > 0.0;
+                if cone_stated {
+                    let deg = 0.017453292f32;
+                    let cos_outer = (angle * deg).cos();
+                    let cos_inner =
+                        (angle * (1.0 - blend) * deg).cos();
+                    let denom = cos_inner - cos_outer;
+                    let denom = if denom > 0.000001 {
+                        denom
+                    } else {
+                        0.000001
+                    };
+                    let t = (cosang - cos_outer) / denom;
+                    let t = if t > 1.0 {
+                        1.0
+                    } else if t < 0.0 {
+                        0.0
+                    } else {
+                        t
+                    };
+                    a *= t * t * (3.0 - 2.0 * t);
+                } else {
+                    a *= if cosang > 0.0 { cosang } else { 0.0 };
+                }
+            }
+            (to_l_point, a)
+        };
+        // Line4 rect/strip + clearcoat (package_shader
+        // header formula, mirrored exactly).
+        let d2m = if d2 > 0.000001 { d2 } else { 0.000001 };
+        let r2 = size_sq / d2m;
+        let atten = if kind == 0.0 {
+            atten * AREA_RECT_GAIN * (1.0 + r2)
+                / (1.0 + AREA_RECT_FALLOFF * r2)
+        } else {
+            atten
+        };
+        let ndl = dot(n, to_l);
+        let ndl = if ndl > 0.0 { ndl } else { 0.0 };
+        let hv = normalize([
+            to_l[0] + view[0],
+            to_l[1] + view[1],
+            to_l[2] + view[2],
+        ]);
+        let ndh = dot(n, hv);
+        let ndh = if ndh > 0.0 { ndh } else { 0.0 };
+        let broad = 1.0 + STRIP_BROADEN * r2;
+        let spec_exp = if kind == 0.0 {
+            shininess / broad
+        } else {
+            shininess
+        };
+        let spec_s = atten * ndh.powf(spec_exp)
+            * if spec_on { 1.0 } else { 0.0 };
+        let cc_w0 = CLEARCOAT_ROUGH_GATE - roughness;
+        let cc_w = if cc_w0 > 0.0 { cc_w0 } else { 0.0 };
+        let vdh0 = dot(view, hv);
+        let vdh = if vdh0 > 0.0 { vdh0 } else { 0.0 };
+        let ft = 1.0 - vdh;
+        let fres = 0.04 + 0.96 * ft * ft * ft * ft * ft;
+        let cc_s = atten
+            * ndh.powf((shininess * 4.0 + CLEARCOAT_PEAK_NORM)
+                / broad)
+            * fres * cc_w * CLEARCOAT_PEAK_NORM
+            * if spec_on { 1.0 } else { 0.0 };
+        let mut c = 0;
+        while c < 3 {
+            irr[c] += color[c] * atten * ndl;
+            spec[c] += color[c] * spec_s;
+            clearcoat[c] += color[c] * cc_s;
+            c += 1;
+        }
+        i += 1;
+    }
+    // Emissive vec4 at +48: rgb * resolved strength (0 when
+    // unstated), added pre-fog like the fragment shader.
+    let emissive = vec3_at(uniform, mbase + 48);
+    let emission = read_f32(uniform, mbase + 60);
+    let mut col = [
+        base[0] * irr[0] + f0[0] * spec[0] + clearcoat[0]
+            + emissive[0] * emission,
+        base[1] * irr[1] + f0[1] * spec[1] + clearcoat[1]
+            + emissive[1] * emission,
+        base[2] * irr[2] + f0[2] * spec[2] + clearcoat[2]
+            + emissive[2] * emission,
+    ];
+    // Global env IBL (line3, env_ibl header): all
+    // materials eat the studio env by default
+    // (useSkybox), env3.zw intensity/mode; effective
+    // metal only when the PBR pair is stated, roughness
+    // unstated takes the registered default. Box centre/
+    // half from the uniform tail (OFF_ENV_IBL+16/+32,
+    // scene_consume layout) when box_stated, else the
+    // registered studio box -- same select as the SPIR-V.
+    let box_stated =
+        read_f32(uniform, OFF_ENV_IBL + 16 + 12) > 0.0;
+    let box_center = if box_stated {
+        vec3_at(uniform, OFF_ENV_IBL + 16)
+    } else {
+        ENV_BOX_CENTER
+    };
+    let box_half = if box_stated {
+        vec3_at(uniform, OFF_ENV_IBL + 32)
+    } else {
+        ENV_BOX_HALF
+    };
+    let env_term = env_ibl_term(
+        n,
+        view,
+        world,
+        base,
+        if spec_on { metallic } else { 0.0 },
+        if roughness_stated {
+            roughness
+        } else {
+            ENV_ROUGH_UNSTATED
+        },
+        env_intensity_of(
+            read_f32(uniform, OFF_ENV + 56),
+            read_f32(uniform, OFF_ENV + 60),
+        ),
+        env_box_of(read_f32(uniform, OFF_ENV + 60)),
+        box_center,
+        box_half,
+    );
+    let mut c = 0;
+    while c < 3 {
+        col[c] += env_term[c];
+        c += 1;
+    }
+    let sigma = if read_f32(uniform, OFF_ENV + 4) > 0.0 {
+        read_f32(uniform, OFF_ENV)
+    } else {
+        0.0
+    };
+    let hfactor = if read_f32(uniform, OFF_ENV + 12) > 0.0 {
+        let h = read_f32(uniform, OFF_ENV + 8);
+        let h = if h > 0.001 { h } else { 0.001 };
+        let y = if world[1] > 0.0 { world[1] } else { 0.0 };
+        (-y / h).exp()
+    } else {
+        1.0
+    };
+    let trans = (-sigma * dist * hfactor).exp();
+    let fog_col = if bg_stated {
+        bg
+    } else {
+        vec3_at(uniform, OFF_CLEAR)
+    };
+    let exposure_stops = if read_f32(uniform, OFF_ENV + 32 + 12) > 0.0 {
+        read_f32(uniform, OFF_ENV + 32 + 8)
+    } else {
+        0.0
+    };
+    let mut c = 0;
+    while c < 3 {
+        let linear = fog_col[c] * (1.0 - trans) + col[c] * trans;
+        col[c] = present_channel(linear, exposure_stops);
+        c += 1;
+    }
+    Some([col[0], col[1], col[2], if mode == 2.0 { base_a } else { 1.0 }])
+}

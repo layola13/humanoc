@@ -1,0 +1,549 @@
+// WebGPU scene export for hb_cli (command `webgpu-export`, driven by
+// `ocaml tools/humanoc.ml render --project X.humanoc --webgpu`).
+//
+// Option surface only (docs/WEBGPU.md): this writes the scene the
+// registered WGSL assets consume -- scene.json (format
+// humanoc-webgpu-scene/1), shaders.json (asset registry: paths,
+// entry points, bindings), README-WEBGPU.md (host contract + gap
+// registry) and one GLB per part. It writes NO JavaScript and runs
+// NO GPU code: the browser JS host that would create the device,
+// parse the GLBs and build the pipelines does not exist in this
+// repo (AGENTS.md bans JS in the own tree), so the driver entry
+// registers that gap loudly and exits non-zero instead of silently
+// degrading to bob or pretending a frame was rendered. bob stays
+// the acceptance truth (docs/GPU_EVAL.md section 2); a future host
+// is a realtime preview, never scoring evidence.
+//
+// Same BuildSnapshot the bob .pipe and the PlayCanvas export are
+// built from (project::parse_project), so camera/lights/world/fog/
+// materials/TRS have one parse. Frame is glTF Y-up (x,z,-y swap,
+// hb_render::gpu_scene single source, shared with the Extract
+// GPU scene package humanoc-gpu-scene/2); part GLBs are already
+// Y-up. scene.json also carries an "environment" block with the
+// Extract environment semantics (fogSigma verbatim = bob
+// fog(amount=) sigma, background/strength, exposure, bloom;
+// null = unstated, backend default stands, never invented), so
+// the project exit and the Extract package state the same
+// environment the same way (docs/WEBGPU.md scene-package
+// contract).
+
+use hb_plugins_bob::project;
+use hb_plugins_bob::snapshot::{
+    BuildSnapshot, LightKind, MaterialSpec, MountError, MountResult,
+};
+use hb_plugins_bob::scene_spec::{CameraSpec, LightSpec};
+
+use crate::playcanvas;
+
+pub const SCENE_FORMAT: &str = "humanoc-webgpu-scene/1";
+/// Shader light-array cap, single source in hb_render gpu_scene
+/// (shared with the Extract GPU scene package).
+pub const MAX_LIGHTS: usize = hb_render::MAX_GPU_LIGHTS;
+/// Registered WGSL assets (repo paths); the OCaml driver copies the
+/// files beside scene.json and fails loudly if one is missing, so
+/// the shader text has exactly one source (webgpu/shaders/).
+pub const SHADER_PBR: &str = "webgpu/shaders/pbr_lite.wgsl";
+pub const SHADER_FOG: &str = "webgpu/shaders/fog_raymarch.wgsl";
+/// The gap every entry point must state, never swallow.
+pub const HOST_GAP: &str = "JS host missing: no browser host in repo \
+    (AGENTS.md bans JS in the own tree); scene + WGSL exported, \
+    nothing rendered, no bob fallback";
+
+fn err(msg: &str) -> MountError {
+    MountError::named("webgpu export", msg)
+}
+
+fn quoted(s: &str) -> String {
+    let mut out = String::new();
+    out.push('"');
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'"' || c == b'\\' {
+            out.push('\\');
+            out.push(c as char);
+        } else if c == b'\n' {
+            out.push_str("\\n");
+        } else if c < 0x20 {
+            out.push_str("\\u00");
+            let hex = b"0123456789abcdef";
+            out.push(hex[(c >> 4) as usize] as char);
+            out.push(hex[(c & 15) as usize] as char);
+        } else {
+            out.push(c as char);
+        }
+        i += 1;
+    }
+    out.push('"');
+    out
+}
+
+fn arr3(v: (f64, f64, f64)) -> MountResult<String> {
+    let mut out = String::from("[");
+    out.push_str(playcanvas::triple(v)?.as_str());
+    out.push(']');
+    Ok(out)
+}
+
+fn opt_num(v: Option<f64>) -> MountResult<String> {
+    match v {
+        Some(n) => playcanvas::num(n),
+        None => Ok(String::from("null")),
+    }
+}
+
+fn opt_str(v: &Option<String>) -> String {
+    match v {
+        Some(s) => quoted(s.as_str()),
+        None => String::from("null"),
+    }
+}
+
+fn material_json(m: &MaterialSpec) -> MountResult<String> {
+    let mut out = String::from("{\"preset\": ");
+    out.push_str(quoted(m.preset.as_str()).as_str());
+    out.push_str(", \"baseColor\": ");
+    out.push_str(arr3(m.color)?.as_str());
+    out.push_str(", \"metallic\": ");
+    out.push_str(opt_num(m.metallic)?.as_str());
+    out.push_str(", \"roughness\": ");
+    out.push_str(opt_num(m.roughness)?.as_str());
+    out.push_str(", \"clearcoat\": ");
+    out.push_str(opt_num(m.clearcoat)?.as_str());
+    out.push_str(", \"sheen\": ");
+    out.push_str(opt_num(m.sheen)?.as_str());
+    out.push_str(", \"transmission\": ");
+    out.push_str(opt_num(m.transmission)?.as_str());
+    out.push_str(", \"ior\": ");
+    out.push_str(opt_num(m.ior)?.as_str());
+    out.push_str(", \"alpha\": ");
+    out.push_str(opt_num(m.alpha)?.as_str());
+    out.push_str(", \"emissive\": ");
+    match m.emissive {
+        Some(e) => out.push_str(arr3(e)?.as_str()),
+        None => out.push_str("null"),
+    }
+    out.push_str(", \"emission\": ");
+    out.push_str(opt_num(m.emission)?.as_str());
+    // Registered not-mapped channels stay visible in the export so
+    // a host cannot silently drop them (docs/WEBGPU.md gap table).
+    out.push_str(", \"subsurface\": ");
+    out.push_str(opt_num(m.subsurface)?.as_str());
+    out.push_str(", \"texture\": ");
+    out.push_str(opt_str(&m.texture).as_str());
+    out.push_str(", \"roughTex\": ");
+    out.push_str(opt_str(&m.rough_tex).as_str());
+    out.push_str(", \"bumpTex\": ");
+    out.push_str(opt_str(&m.bump_tex).as_str());
+    out.push_str(", \"normalTex\": ");
+    out.push_str(opt_str(&m.normal_tex).as_str());
+    out.push('}');
+    Ok(out)
+}
+
+fn light_json(s: &LightSpec) -> MountResult<String> {
+    // Snapshot sun vector = direction the light shines along (bob
+    // dir=); the export/shader convention is direction TO the sun,
+    // so negate here, once, instead of every host guessing.
+    let (kind, vector) = match s.kind {
+        LightKind::Sun => ("sun", hb_render::gpu_scene::to_y_up(
+            (-s.vector.0, -s.vector.1, -s.vector.2))),
+        LightKind::Point => ("point", hb_render::gpu_scene::to_y_up(s.vector)),
+        LightKind::Spot => ("spot", hb_render::gpu_scene::to_y_up(s.vector)),
+        LightKind::Area => ("area", hb_render::gpu_scene::to_y_up(s.vector)),
+    };
+    let mut out = String::from("{\"kind\": ");
+    out.push_str(quoted(kind).as_str());
+    // sun: vector = direction TO the sun; others: world position.
+    out.push_str(", \"vector\": ");
+    out.push_str(arr3(vector)?.as_str());
+    out.push_str(", \"look\": ");
+    match s.look {
+        Some(l) => out.push_str(arr3(hb_render::gpu_scene::to_y_up(l))?.as_str()),
+        None => out.push_str("null"),
+    }
+    out.push_str(", \"color\": ");
+    out.push_str(arr3(s.color)?.as_str());
+    out.push_str(", \"power\": ");
+    out.push_str(playcanvas::num(s.power)?.as_str());
+    out.push_str(", \"radius\": ");
+    out.push_str(opt_num(s.radius)?.as_str());
+    out.push_str(", \"size\": ");
+    match s.size {
+        Some((w, h)) => {
+            out.push('[');
+            out.push_str(playcanvas::num(w)?.as_str());
+            out.push_str(", ");
+            out.push_str(playcanvas::num(h)?.as_str());
+            out.push(']');
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(", \"angleDeg\": ");
+    out.push_str(opt_num(s.angle_deg)?.as_str());
+    out.push_str(", \"blend\": ");
+    out.push_str(opt_num(s.blend)?.as_str());
+    out.push('}');
+    Ok(out)
+}
+
+fn camera_json(c: &CameraSpec) -> MountResult<String> {
+    let mut out = String::from("{\"at\": ");
+    out.push_str(arr3(hb_render::gpu_scene::to_y_up(c.at))?.as_str());
+    out.push_str(", \"look\": ");
+    out.push_str(arr3(hb_render::gpu_scene::to_y_up(c.look))?.as_str());
+    out.push_str(", \"fovDeg\": ");
+    out.push_str(playcanvas::num(c.fov_deg)?.as_str());
+    out.push_str(", \"ortho\": ");
+    out.push_str(if c.ortho { "true" } else { "false" });
+    out.push_str(", \"aperture\": ");
+    out.push_str(opt_num(c.aperture)?.as_str());
+    out.push_str(", \"focus\": ");
+    out.push_str(opt_num(c.focus)?.as_str());
+    out.push('}');
+    Ok(out)
+}
+
+/// scene.json text (humanoc-webgpu-scene/1, docs/WEBGPU.md schema).
+/// Unknown/oversize input fails loudly: >16 lights is an error,
+/// never a silent truncation to the shader array size.
+pub fn scene_json(snap: &BuildSnapshot) -> MountResult<String> {
+    if snap.lights.len() > MAX_LIGHTS {
+        let mut msg = String::from("too many lights for pbr_lite array<Light,16>: ");
+        msg.push_str(snap.lights.len().to_string().as_str());
+        return Err(err(msg.as_str()));
+    }
+    let camera = match &snap.camera {
+        Some(c) => camera_json(c)?,
+        None => return Err(err("snapshot has no camera")),
+    };
+    let mut out = String::from("{\n  \"format\": ");
+    out.push_str(quoted(SCENE_FORMAT).as_str());
+    out.push_str(",\n  \"frame\": \"gltf-y-up\",\n  \"paramsHash\": ");
+    out.push_str(quoted(snap.params_hash.as_str()).as_str());
+    out.push_str(",\n  \"camera\": ");
+    out.push_str(camera.as_str());
+    out.push_str(",\n  \"world\": ");
+    match &snap.world {
+        Some(w) => {
+            out.push_str("{\"color\": ");
+            out.push_str(arr3(w.color)?.as_str());
+            out.push_str(", \"strength\": ");
+            out.push_str(opt_num(w.strength)?.as_str());
+            out.push('}');
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(",\n  \"fog\": ");
+    match &snap.fog {
+        Some(f) => {
+            out.push_str("{\"sigma\": ");
+            out.push_str(playcanvas::num(f.density)?.as_str());
+            out.push_str(", \"height\": ");
+            out.push_str(opt_num(f.height)?.as_str());
+            // Presentation approximations, registered (GPU_EVAL 3.2):
+            // albedo 0.5 = Bevy volumetric sigma_scat/sigma_ext,
+            // g 0.5 = Bevy HG default; bob has neither face.
+            out.push_str(", \"scatteringAlbedo\": 0.5, \"phaseG\": 0.5}");
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(",\n  \"render\": ");
+    match &snap.render {
+        Some(r) => {
+            out.push_str("{\"width\": ");
+            out.push_str(r.width.to_string().as_str());
+            out.push_str(", \"height\": ");
+            out.push_str(r.height.to_string().as_str());
+            out.push_str(", \"exposure\": ");
+            out.push_str(opt_num(r.exposure)?.as_str());
+            out.push_str(", \"bloom\": ");
+            out.push_str(opt_num(r.bloom)?.as_str());
+            out.push('}');
+        }
+        None => out.push_str("null"),
+    }
+    // Environment block: Extract environment semantics on the
+    // project exit (hb_render gpu_scene package is the Extract
+    // form). Every value copied verbatim from the same snapshot
+    // fields the world/fog/render blocks above read -- fogSigma
+    // is bob fog(amount=) sigma, NOT rescaled for the GPU -- and
+    // null where the project stated nothing (backend default
+    // stands; unstated is never invented as 0).
+    out.push_str(",\n  \"environment\": {\"fogSigma\": ");
+    out.push_str(match &snap.fog {
+        Some(f) => playcanvas::num(f.density)?,
+        None => String::from("null"),
+    }.as_str());
+    out.push_str(", \"fogHeight\": ");
+    out.push_str(match &snap.fog {
+        Some(f) => opt_num(f.height)?,
+        None => String::from("null"),
+    }.as_str());
+    out.push_str(", \"background\": ");
+    out.push_str(match &snap.world {
+        Some(w) => arr3(w.color)?,
+        None => String::from("null"),
+    }.as_str());
+    out.push_str(", \"backgroundStrength\": ");
+    out.push_str(match &snap.world {
+        Some(w) => opt_num(w.strength)?,
+        None => String::from("null"),
+    }.as_str());
+    out.push_str(", \"exposure\": ");
+    out.push_str(match &snap.render {
+        Some(r) => opt_num(r.exposure)?,
+        None => String::from("null"),
+    }.as_str());
+    out.push_str(", \"bloom\": ");
+    out.push_str(match &snap.render {
+        Some(r) => opt_num(r.bloom)?,
+        None => String::from("null"),
+    }.as_str());
+    out.push('}');
+    out.push_str(",\n  \"lights\": [");
+    let mut li = 0;
+    while li < snap.lights.len() {
+        if li > 0 { out.push_str(", "); }
+        out.push_str(light_json(&snap.lights[li])?.as_str());
+        li += 1;
+    }
+    out.push_str("],\n  \"parts\": [");
+    let mut pi = 0;
+    while pi < snap.parts.len() {
+        let p = &snap.parts[pi];
+        if pi > 0 { out.push_str(", "); }
+        let (file, _node) = project::split_gltf_node(p.source_file.as_str());
+        out.push_str("{\"name\": ");
+        out.push_str(quoted(p.name.as_str()).as_str());
+        out.push_str(", \"file\": ");
+        out.push_str(quoted(file.as_str()).as_str());
+        out.push_str(", \"visible\": ");
+        out.push_str(if p.visible { "true" } else { "false" });
+        out.push_str(", \"translation\": ");
+        out.push_str(arr3(hb_render::gpu_scene::to_y_up(p.transform.translation))?.as_str());
+        out.push_str(", \"rotationDeg\": ");
+        out.push_str(arr3(hb_render::gpu_scene::euler_to_y_up(p.transform.rotation_deg))?.as_str());
+        out.push_str(", \"scale\": ");
+        out.push_str(arr3(p.transform.scale)?.as_str());
+        out.push_str(", \"material\": ");
+        out.push_str(material_json(&p.material)?.as_str());
+        out.push_str(", \"fur\": ");
+        out.push_str(if p.fur.is_some() { "true" } else { "false" });
+        out.push('}');
+        pi += 1;
+    }
+    out.push_str("],\n  \"assets\": [");
+    let mut ai = 0;
+    while ai < snap.assets.len() {
+        if ai > 0 { out.push_str(", "); }
+        out.push_str(quoted(snap.assets[ai].as_str()).as_str());
+        ai += 1;
+    }
+    out.push_str("],\n  \"host\": {\"status\": \"missing\", \"gap\": ");
+    out.push_str(quoted(HOST_GAP).as_str());
+    out.push_str("}\n}\n");
+    Ok(out)
+}
+
+/// shaders.json: the asset registry a host builds pipelines from.
+pub fn shaders_json() -> String {
+    let mut out = String::from("{\n  \"format\": \"humanoc-webgpu-shaders/1\",\n");
+    out.push_str("  \"passes\": [\n");
+    out.push_str("    {\"name\": \"pbr_lite\", \"file\": \"pbr_lite.wgsl\", \"repoPath\": ");
+    out.push_str(quoted(SHADER_PBR).as_str());
+    out.push_str(", \"vertex\": \"vs_main\", \"fragment\": \"fs_main\", ");
+    out.push_str("\"target\": \"rgba16float\", \"msaa\": 4, \"depth\": \"depth32float\", ");
+    out.push_str("\"bindings\": [\"0:0 FrameUniforms\", \"0:1 array<Light,16>\", ");
+    out.push_str("\"1:0 DrawUniforms\", \"1:1 base texture\", \"1:2 sampler\"]},\n");
+    out.push_str("    {\"name\": \"fog_raymarch\", \"file\": \"fog_raymarch.wgsl\", \"repoPath\": ");
+    out.push_str(quoted(SHADER_FOG).as_str());
+    out.push_str(", \"vertex\": \"vs_main\", \"fragment\": \"fs_main\", ");
+    out.push_str("\"target\": \"canvas\", \"scale\": 0.5, ");
+    out.push_str("\"bindings\": [\"0:0 FogUniforms\", \"0:1 array<Light,16>\", ");
+    out.push_str("\"0:2 HDR colour\", \"0:3 depth\", \"0:4 shadow depth\", ");
+    out.push_str("\"0:5 linear sampler\", \"0:6 comparison sampler\"]}\n");
+    out.push_str("  ],\n  \"host\": {\"status\": \"missing\", \"gap\": ");
+    out.push_str(quoted(HOST_GAP).as_str());
+    out.push_str("}\n}\n");
+    out
+}
+
+pub fn readme(snap: &BuildSnapshot) -> String {
+    let mut out = String::from("# WebGPU scene export (generated, not rendered)\n\n");
+    out.push_str("Format `humanoc-webgpu-scene/1` (docs/WEBGPU.md): scene.json + ");
+    out.push_str("shaders.json + pbr_lite.wgsl + fog_raymarch.wgsl + one GLB per part.\n\n");
+    out.push_str("## BLOCKED: JS host missing\n\n");
+    out.push_str(HOST_GAP);
+    out.push_str(".\nA host must: request a WebGPU device, parse scene.json and the GLBs, ");
+    out.push_str("build the two registered pipelines, fill the uniform layouts in the ");
+    out.push_str("WGSL headers, render MSAA x4 HDR + fog/composite. Until then this ");
+    out.push_str("folder is an export, not a picture; bob remains the acceptance truth ");
+    out.push_str("and no similarity score may come from this path.\n\n");
+    out.push_str("## Scene\n\n- parts: ");
+    out.push_str(snap.parts.len().to_string().as_str());
+    out.push_str("\n- lights: ");
+    out.push_str(snap.lights.len().to_string().as_str());
+    out.push_str(" (shader cap 16, overflow fails loudly)\n");
+    out.push_str("- environment: scene.json environment block = Extract \
+        environment semantics (fogSigma verbatim bob sigma, null = \
+        unstated, backend default stands; docs/WEBGPU.md GPU scene \
+        package contract)\n");
+    out.push_str("\n## Registered gaps (not mapped, never silent)\n\n");
+    out.push_str("| feature | state |\n|---|---|\n");
+    out.push_str("| JS/browser host | missing (repo bans JS); export only |\n");
+    out.push_str("| area light shape | omni at centre in shader; size exported |\n");
+    out.push_str("| preset names | exported; host hint only, bob presets are mixes |\n");
+    out.push_str("| subsurface / sheen / transmission | exported, shader ignores |\n");
+    out.push_str("| textures | copied + named; binding needs host UV sampling |\n");
+    out.push_str("| fur / rig / clips | exported flags only; static pose |\n");
+    out.push_str("| bloom | strength exported; no blur pass yet |\n");
+    out.push_str("| shadows | fog pass samples a host shadow map; none bound yet |\n");
+    out
+}
+
+fn write_text(out_dir: &str, name: &str, text: &str) -> MountResult<()> {
+    match std::fs::write(format!("{}/{}", out_dir, name).as_str(), text.as_bytes()) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let mut msg = String::from("cannot write ");
+            msg.push_str(name);
+            Err(err(msg.as_str()))
+        }
+    }
+}
+
+fn copy_beside(out_dir: &str, file: &str, glb_only: bool) -> MountResult<()> {
+    let bytes = match std::fs::read(file) {
+        Ok(b) => b,
+        Err(_) => {
+            let mut msg = String::from("source missing beside the project: ");
+            msg.push_str(file);
+            return Err(err(msg.as_str()));
+        }
+    };
+    if glb_only {
+        let is_glb = bytes.len() >= 4 && bytes[0] == 0x67 && bytes[1] == 0x6C
+            && bytes[2] == 0x54 && bytes[3] == 0x46;
+        let is_json = bytes.len() > 0 && bytes[0] == b'{';
+        if !is_glb && !is_json {
+            let mut msg = String::from("part is neither a binary GLB nor glTF JSON: ");
+            msg.push_str(file);
+            return Err(err(msg.as_str()));
+        }
+    }
+    // Sidecars may live in subdirs (textures/a.png): create parents.
+    let b = file.as_bytes();
+    let mut last = 0;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'/' { last = i; }
+        i += 1;
+    }
+    if last > 0 {
+        let mut dir = String::new();
+        dir.push_str(out_dir);
+        dir.push('/');
+        let mut j = 0;
+        while j < last {
+            dir.push(b[j] as char);
+            j += 1;
+        }
+        match std::fs::create_dir_all(dir.as_str()) {
+            Ok(()) => {}
+            Err(_) => return Err(err("cannot create asset directory")),
+        }
+    }
+    match std::fs::write(format!("{}/{}", out_dir, file).as_str(), &bytes[..]) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let mut msg = String::from("cannot write ");
+            msg.push_str(file);
+            Err(err(msg.as_str()))
+        }
+    }
+}
+
+/// Write scene.json + shaders.json + README-WEBGPU.md + part GLBs +
+/// sidecars under out_dir. WGSL files are copied by the OCaml driver
+/// from webgpu/shaders/ (single source); returns files written here.
+pub fn write_export(snap: &BuildSnapshot, out_dir: &str) -> MountResult<usize> {
+    let scene = scene_json(snap)?;
+    write_text(out_dir, "scene.json", scene.as_str())?;
+    write_text(out_dir, "shaders.json", shaders_json().as_str())?;
+    write_text(out_dir, "README-WEBGPU.md", readme(snap).as_str())?;
+    let mut written = 3;
+    let mut ai = 0;
+    while ai < snap.assets.len() {
+        copy_beside(out_dir, snap.assets[ai].as_str(), false)?;
+        written += 1;
+        ai += 1;
+    }
+    let mut pi = 0;
+    while pi < snap.parts.len() {
+        let (file, _node) =
+            project::split_gltf_node(snap.parts[pi].source_file.as_str());
+        copy_beside(out_dir, file.as_str(), true)?;
+        written += 1;
+        pi += 1;
+    }
+    Ok(written)
+}
+
+pub fn selftest() -> MountResult<()> {
+    if quoted("a\"b\\c").as_str() != "\"a\\\"b\\\\c\"" {
+        return Err(err("selftest: quoted"));
+    }
+    if arr3((1.0, 2.5, 3.0))?.as_str() != "[1, 2.5, 3]" {
+        return Err(err("selftest: arr3"));
+    }
+    if opt_num(None)?.as_str() != "null" || opt_num(Some(0.5))?.as_str() != "0.5" {
+        return Err(err("selftest: opt_num"));
+    }
+    let reg = shaders_json();
+    if !reg.contains(SHADER_PBR) || !reg.contains(SHADER_FOG)
+        || !reg.contains("\"status\": \"missing\"") {
+        return Err(err("selftest: shaders registry"));
+    }
+    if !HOST_GAP.contains("JS host missing") {
+        return Err(err("selftest: host gap wording"));
+    }
+    // Environment block, stated: fog sigma verbatim (0.08, not
+    // rescaled), background/exposure/bloom copied; unstated
+    // strength stays null.
+    let stated = project::parse_project(
+        "schema=humanoc-project/1\ncharacter_id=66\n\
+         topology=bevy-volumetric-fog/1\nparams_hash=volumetric_fog\n\
+         rig=none\ncamera=-1.7,-4.5,1.5:-1.5,-3.5,1.7:45\n\
+         fog=0.08\nbloom=0.6\nexposure=0.2\n\
+         background=0.035,0.035,0.035\n\
+         light=point:-0.4,-1,1.9:1,0.08,0.05:5:0\n\
+         part=hall:hall.glb:matte:0.6,0.6,0.6\n")?;
+    let stated_json = scene_json(&stated)?;
+    if !stated_json.contains(
+        "\"environment\": {\"fogSigma\": 0.08, \"fogHeight\": null, \
+         \"background\": [0.035, 0.035, 0.035], \
+         \"backgroundStrength\": null, \"exposure\": 0.2, \
+         \"bloom\": 0.6}")
+    {
+        return Err(err("selftest: stated environment block"));
+    }
+    // Unstated environment: every field null, nothing invented
+    // (cornell-shaped project: no fog/background/exposure/bloom).
+    let plain = project::parse_project(
+        "schema=humanoc-project/1\ncharacter_id=2\n\
+         topology=cornell/1\nparams_hash=cornell\nrig=none\n\
+         camera=0,-2.4,0.5:0,0,0.5:40\n\
+         light=area:0,0,0.99:0,0,0:1,0.95,0.9:8:0.35,0.35\n\
+         part=floor:floor.glb:matte:0.73,0.73,0.73\n")?;
+    let plain_json = scene_json(&plain)?;
+    if !plain_json.contains(
+        "\"environment\": {\"fogSigma\": null, \"fogHeight\": null, \
+         \"background\": null, \"backgroundStrength\": null, \
+         \"exposure\": null, \"bloom\": null}")
+    {
+        return Err(err("selftest: unstated environment invented"));
+    }
+    Ok(())
+}

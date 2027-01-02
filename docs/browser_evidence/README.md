@@ -1,0 +1,248 @@
+# Browser evidence for the PlayCanvas export
+
+Real Chromium 154 (headless, SwiftShader WebGL 2, no GPU on this sandbox)
+rendering the projects `hb_cli playcanvas-project` writes.
+
+| File | Project | What it shows |
+|---|---|---|
+| `3d_scene.png` | `examples/3d_scene` | World background colour (0.169,0.173,0.184 at strength 1.35 -> rgb 58,60,63), ground disc and cube lit. |
+| `input_keyboard_input.png` | `examples/input_keyboard_input` | The scene with the exported input loop's `window.hbInput` after real KeyboardEvents. |
+| `uv_default.png` | checker slab, `uv=true` | Picture sampled on the part's UVs (no triplanar override). |
+| `box_default.png` | the same slab, `uv=false`, boxScale 2 | Picture through the triplanar `diffusePS` override on `vPositionW`. |
+| `box_scaled.png` | same page, boxScale changed to 8 | Same tab, same scene: the picture changes with the projection scale. |
+| `sss_on.png` | `examples/sheen_subsurface` | Wax material with `diffuseTransmission` 0.95 and thickness 0.36. |
+| `sss_off.png` | same page, transmission and thickness set to 0 | The picture changes: the subsurface channel is live. |
+| `fog_height_window.png` | a minimal project with `fog=0.12:2.5` | Linear fog window 6.41..8.33 as exported. |
+| `fog_height_widened.png` | same page, window 0..1000 | The picture changes: the fog window is live. |
+
+md5 of the captures (one tab each, read before the shot):
+
+```
+uv_default.png          85800ebf74db59872018455a92e04c29
+box_default.png         e2abcc2ffc8b3a90747d2a2f1af05ca8
+box_scaled.png          b2dd6cef828bc652db66a466bbefcaef
+sss_on.png              e90380240bf303622057f70b1320d440
+sss_off.png             79b0b661899d8c2f478afbbc4b162adc
+fog_height_window.png   63df0a5819e54c948cf79a351097347a
+fog_height_widened.png  ec1430e0c6e3fa255434189a357b3e8a
+```
+
+Reading: the boxed and UV projects render differently, and changing only
+the `boxScale` uniform of the triplanar material changes the boxed picture
+(`box_default` -> `box_scaled`), while the UV project has no `boxScale`
+parameter at all and re-captures identically (`uv_default` = a later
+re-capture, 85800ebf...). The subsurface channel changes the picture when
+switched off (`sss_on` -> `sss_off`), and the exported height-fog window
+changes it when widened (`fog_height_window` -> `fog_height_widened`). So
+the triplanar, subsurface and fog-height outputs all reach the framebuffer
+and are driven by their parameters.
+
+The fog-height check also found a real export bug, fixed in the same
+round: `app.scene.fog` is a `FogParams` object with a getter only, so
+assigning it threw and the app died; the export writes its fields
+(`fog.type`, `fog.density`, `fog.color`, `fog.start`, `fog.end`).
+
+Earlier captures of the same pair had equal md5 because the shot script
+picked the first tab matching the URL from a list of stale tabs, so it
+silently captured the wrong page; the drivers here attach to one tab at a
+time and the sequence script does navigation, read, capture, mutate and
+capture over a single WebSocket.
+
+The scripts here are the probe drivers used (no `--screenshot` flag: it
+never returns on a page whose render loop never idles):
+
+- `capture_seq.mjs` navigate, poll a value, capture, mutate, capture, on
+  one tab and one WebSocket.
+- `capture.mjs` a fresh tab, read, optional mutation, two captures.
+- `navwait.mjs` navigate a tab and poll an expression with short
+  per-call timeouts (the renderer only answers between frames).
+- `evalpage8.mjs`, `shot_tab.mjs`, `naverr.mjs` evaluate / capture /
+  read console events on an already open tab.
+
+Limit: these prove the scene loads, draws, and that the triplanar
+projection responds to its scale. They do not prove every mapped surface
+matches bob's rendering pixel for pixel -- the register of
+approximations (preset mixes as hints, subsurface as diffuse
+transmission, fog height as a linear window) stays in each project's
+README.
+
+## Preset pattern shader
+
+The `diffusePS` override that draws a preset's k* pattern (wood rings,
+marble veins, fbm noise) was compiled on its own in a real WebGL 2
+context (headless Chromium, SwiftShader):
+
+```
+RESULT frag_ok=true frag_log=""
+```
+
+Method: the chunk text is lifted from the exported `main.js`, prefixed
+with the declarations the engine frontend provides (`in vec3 vPositionW`,
+`in vec3 vNormalW`, `vec3 dAlbedo;`) and compiled as a fragment shader
+with `gl.getShaderParameter(shader, gl.COMPILE_STATUS)`; the result is
+written into the DOM and read with `chromium --dump-dom`. So the pattern
+shader is valid GLSL and the material carries it; what is still missing
+is a pixel capture of the lit scene with patternScale 1 vs 8, which the
+software renderer on this sandbox does not give back reliably
+(readPixels returns the clear colour, tab captures are stale).
+
+## Lit-scene readback (patternScale A/B)
+
+A page that reads the framebuffer once inside its own render loop and
+writes the histogram into the DOM (read with `chromium --dump-dom`,
+`--allow-file-access-from-files` for the module import) gives a
+pixel-reliable capture where tab screenshots were stale:
+
+```
+patternScale 1: INFO {"scale":1,"hasChunk":true}  REPORT parts=camera:0,light0:0,wood#0:1,marble#1:1 frames=2 size=500x73 opaque=36500 top=[["191,191,191",34948],["0,0,0",1414],["96,96,96",78],["48,48,48",32],["144,144,144",28]]
+patternScale 8: INFO {"scale":8,"hasChunk":true}  REPORT parts=camera:0,light0:0,wood#0:1,marble#1:1 frames=2 size=500x73 opaque=36500 top=[["191,191,191",34948],["0,0,0",1414],["96,96,96",78],["48,48,48",32],["144,144,144",28]]
+```
+
+What this proves: the parts are in the scene (`wood#0:1`, `marble#1:1`),
+the pattern material carries the `diffusePS` chunk, and the pattern
+scale uniform really reaches the material (`scale` 1 vs 8). What it
+does not prove: the two histograms are identical, so the rendered
+picture did not change with the pattern scale in this readback -- with
+the slabs small in a 500x73 software-rendered frame the histogram is
+dominated by background and few pixels differ. A larger on-screen slab
+is needed before the pattern can be called pixel-proven.
+
+## Larger slab, and bob's render of the same project
+
+With the slab filling more of the frame (camera 1.6 m away, 400x300
+window) the in-page readback is:
+
+```
+patternScale 1: REPORT scale=1 frames=2 size=500x213 opaque=106500 top=[["191,191,191",59387],["0,0,0",46563],["48,48,48",348],["144,144,144",104],["96,96,96",98]]
+patternScale 8: REPORT scale=8 frames=2 size=500x213 opaque=106500 top=[["191,191,191",59387],["0,0,0",46563],["48,48,48",348],["144,144,144",104],["96,96,96",98]]
+```
+
+Still identical. The same slab project through bob
+(`bob eval --fast --frames 1 --size 500x213`) is a shaded picture with
+352 colours (`patclose_bob.png`, most common rgb around 220-230) while
+the PlayCanvas readback is flat 191/0. So the PlayCanvas side draws the
+slab but its picture does not carry the pattern's shading, and the
+pattern A/B remains unproven; the bob render is the reference that the
+PlayCanvas picture does not yet match.
+
+## Why the pattern cannot be pixel-proven here (final probe)
+
+A readback taken in `app.on('postrender')` (read the frame after the
+mutation, stop the app from inside the loop) is reliable, but it shows
+the material's shader is never compiled in this environment:
+
+```
+REPORT shader={"hasShader":false,"fragLen":null,"boxInFrag":null,"patternInFrag":null,
+               "keys":["patternDark","patternScale","patternKind"]}
+       frames=3 slabMean=2,2,2 slabPx=10123
+```
+
+and an A/B that changes `patternScale` from 1 to 8 after the first frame
+reports exactly the same histogram as the control that changes nothing:
+
+```
+control:  frames=3 slabMean=1,1,1 slabPx=42354 top=[["191,191,191",298506],["0,0,0",41867],["48,48,48",257],["96,96,96",121],["144,144,144",109]]
+pattern8: frames=3 slabMean=1,1,1 slabPx=42354 top=[["191,191,191",298506],["0,0,0",41867],["48,48,48",257],["96,96,96",121],["144,144,144",109]]
+```
+
+So the uniform is bound and the chunk is attached, but the software
+renderer here never compiles the material's shader, and the slab reads
+near black while bob renders the same project as a shaded 352-colour
+picture. The pixel A/B needs a machine with a real GPU (or a working
+shader-compiling WebGL stack); it is registered as unproven, not
+claimed.
+
+## Readback method: do not re-navigate between set and read
+
+`navwait.mjs <tab> "" <expr>` evaluates on the tab as it is. Calling it
+with the page URL instead reloads the page, so every material change made
+in an earlier call is gone by the next one -- that is why an earlier
+emissive/gloss check looked like the engine ignored the change:
+
+```
+navwait <tab> <url> "mi.material.gloss = 0.9"        -> "gloss=0.9"
+navwait <tab> <url> "mi.material.gloss"              -> "gloss now 0.45"   (page reloaded)
+navwait <tab> ""    "mi.material.gloss = 0.9"        -> "gloss=0.9"
+navwait <tab> ""    "mi.material.gloss"              -> "gloss now 0.9"    (same page)
+```
+
+With that fixed, the remaining pattern gap is the environment, not the
+method: in this software renderer `app.renderer.library` is absent, so a
+material's compiled `shader` is never created (`marble` and `wood` both
+report `shader: false` after `update()`), and no uniform change can show
+up in the pixels. The pattern chunk itself compiles (see above), and the
+exported material carries it; a pixel A/B needs a renderer that compiles
+lit shaders.
+
+## The pattern itself, rendered and read back (A/B)
+
+The engine's Null device never compiles the lit shader (`impl:
+NullShader`), but the pattern is plain GLSL, so `pattern_ab.html` (the
+generated `presetPattern` source, unchanged, taken from the export)
+compiles the chunk in a real WebGL 2 context with a full-screen quad,
+draws it for `patternKind = 1` (wood) and `patternScale` 1 vs 8, and
+reads the pixels back:
+
+```
+RESULT scale=1 colours=166 top=[["38,15,5",948],["53,26,11",691],["45,20,8",670],["48,22,9",657]]
+    || scale=8 colours=168 top=[["38,15,5",1396],["53,26,11",611],["46,21,8",567],["56,28,12",549]]
+```
+
+The histograms differ (the dominant wood colour covers 948 pixels at
+scale 1 and 1396 at scale 8), so the pattern really renders and really
+responds to the scale -- this is the pixel A/B that the lit-scene probe
+could not give. Getting here also exposed a real export bug: the wood
+branch still called `hash13` after the helpers were renamed, which broke
+the shader; it is fixed in the exporter.
+
+What is still not proven: the pattern inside the complete lit scene
+(lighting, shadows, tonemap) against bob's render of the same example,
+because this sandbox's renderer never compiles the lit shader.
+
+## The complete lit frontend compiles, with and without the pattern
+
+The engine's generated fragment shader (24 KB, from
+`StandardMaterial.getShaderVariant(...).definition.fshader` on the Null
+device, which never compiles it itself) compiles in a real WebGL 2
+context:
+
+```
+RESULT lit-frontend ok=true log=""
+```
+
+and with the exported pattern spliced over the engine's `getAlbedo`
+(the same uniforms and helpers the export emits):
+
+```
+RESULT pattern-in-lit-frontend ok=true log=""
+```
+
+So `material.shader == null` in the sandbox is the Null device's lazy
+state, not a shader error: the lit shader, with the pattern, is valid
+GLSL for a real driver. What is still missing is a GPU that executes it
+and lets the lit picture be read back and compared with bob's render.
+
+## The pattern inside the lit shader, executed (A/B)
+
+The lit frontend compiles, and it can also be linked and run by hand in a
+real WebGL 2 context: the engine's own vertex and fragment sources, one
+`ClusterLightData` injected where the cluster loop evaluates a light, and
+the exported pattern spliced over `getAlbedo` (lit_pattern_ab.html; the
+query string picks `scale` and `kind`).
+
+```
+scale=1: colours=575 top=[["51,102,153",3072],["200,149,103",12],["178,127,84",11],["149,99,59",8]]
+scale=8: colours=637 top=[["51,102,153",3072],["181,134,92",7],["177,129,87",7],["143,93,54",6]]
+```
+
+The pattern runs inside the lit shader and the two scales give different
+histograms (575 vs 637 colours; the dominant lit colour covers 12 vs 7
+pixels). Along the way three probe bugs had to be fixed, all in the probe
+and none in the exporter: the GLB's vertex data is nested (flatten it),
+its indices are 32-bit (`UNSIGNED_INT`, not `UNSIGNED_SHORT`), and the
+element array buffer must be bound at draw time.
+
+What is still not proven: a match against bob's render. bob's
+patclose_bob.png is a 500x213 full-scene render with 352 colours, while
+this probe is a 64x64 quad with its own camera and light, so the two
+pictures are not comparable pixel by pixel yet.

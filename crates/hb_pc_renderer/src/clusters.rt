@@ -1,0 +1,306 @@
+// PlayCanvas world-clustered lighting assignment, copied from
+// playcanvas/engine (MIT) src/scene/lighting/world-clusters.js
+// at c76b6ff. Local (omni/spot) lights are bucketed into a
+// world-space 3D cell grid covering the union of their AABBs;
+// index 0 is the unused/no-light slot, real lights are 1..=N.
+//
+// Copied exactly: collectLights() filtering (enabled, not
+// directional, visible this frame, intensity > 0, runtime mask
+// MASK_AFFECT_DYNAMIC|MASK_AFFECT_LIGHTMAPPED, zero-angle spots
+// excluded; over maxLights ignored), evaluateBounds() (union of
+// light AABBs, empty scene = unit cube at origin),
+// evalLightCellMinMax() (min floor, max ceil, both clamped to
+// [0, cells-1] -- upstream clamps max to cellsLimit, not cells,
+// copied as-is), cluster index x + divX*(z + y*divZ), and the
+// per-cell cap maxLightsPerCell with overflow only warned.
+// Deviations, registered: dropped/overflow are counted and
+// returned (upstream warnOnce); inverted AABBs and duplicate ids
+// are loud errors. The lights-buffer texture layout
+// (lights-buffer.js / light-slot-uniforms.js) is not copied --
+// it is a GPU upload format with no bob counterpart, registered
+// blocked in docs/PC_RENDERER.md.
+
+use crate::error::{check_finite, check_finite3, PcError, PcResult};
+use crate::lighting::LightingParams;
+
+#[derive(Clone, Copy, Debug)]
+pub struct ClusterLight {
+    pub id: i64,
+    pub enabled: bool,
+    pub directional: bool,
+    pub visible_this_frame: bool,
+    pub intensity: f64,
+    /// mask & (MASK_AFFECT_DYNAMIC | MASK_AFFECT_LIGHTMAPPED) != 0.
+    pub runtime_mask: bool,
+    /// Spot with outerConeAngle == 0 (excluded upstream).
+    pub zero_angle_spot: bool,
+    /// World AABB of the light volume (getBoundingBox).
+    pub bounds_min: (f64, f64, f64),
+    pub bounds_max: (f64, f64, f64),
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct ClusterResult {
+    pub cells: (i64, i64, i64),
+    pub bounds_min: (f64, f64, f64),
+    pub bounds_max: (f64, f64, f64),
+    /// Light ids in cluster-index order; used_ids[0] is the
+    /// unused slot placeholder id -1, real lights start at 1.
+    pub used_ids: Vec<i64>,
+    /// Per-cell light cluster indices, cell order
+    /// x + divX*(z + y*divZ); each capped at maxLightsPerCell.
+    pub cell_lights: Vec<Vec<i64>>,
+    /// Eligible lights dropped by the maxLights cap.
+    pub dropped: Vec<i64>,
+    /// (cell, light) insertions refused by the per-cell cap.
+    pub overflow_insertions: usize,
+}
+
+fn cell_range(
+    light: &ClusterLight,
+    bounds_min: (f64, f64, f64),
+    bounds_delta: (f64, f64, f64),
+    cells: (i64, i64, i64),
+) -> ((i64, i64, i64), (i64, i64, i64)) {
+    // evalLightCellMinMax: (p - boundsMin) / boundsDelta * cells,
+    // floor for min, ceil for max, clamp to [0, cells-1]. A zero
+    // delta axis (all lights share a plane) yields NaN upstream;
+    // here it collapses to cell 0 on that axis, registered.
+    let axis = |p_min: f64, p_max: f64, b_min: f64, delta: f64, n: i64| -> (i64, i64) {
+        if delta <= 0.0 {
+            return (0, 0);
+        }
+        let lo = ((p_min - b_min) / delta * n as f64).floor() as i64;
+        let hi = ((p_max - b_min) / delta * n as f64).ceil() as i64;
+        let clamp = |v: i64| -> i64 {
+            if v < 0 {
+                0
+            } else if v > n - 1 {
+                n - 1
+            } else {
+                v
+            }
+        };
+        (clamp(lo), clamp(hi))
+    };
+    let x = axis(light.bounds_min.0, light.bounds_max.0, bounds_min.0, bounds_delta.0, cells.0);
+    let y = axis(light.bounds_min.1, light.bounds_max.1, bounds_min.1, bounds_delta.1, cells.1);
+    let z = axis(light.bounds_min.2, light.bounds_max.2, bounds_min.2, bounds_delta.2, cells.2);
+    ((x.0, y.0, z.0), (x.1, y.1, z.1))
+}
+
+pub fn build_clusters(
+    lights: &Vec<ClusterLight>,
+    params: &LightingParams,
+) -> PcResult<ClusterResult> {
+    let cells = params.cells;
+    // collectLights: index 0 unused, buffer holds maxLights+1.
+    let mut used: Vec<ClusterLight> = Vec::new();
+    let mut dropped: Vec<i64> = Vec::new();
+    let mut seen: Vec<i64> = Vec::new();
+    let mut i = 0;
+    while i < lights.len() {
+        let l = lights[i];
+        check_finite("intensity", l.intensity)?;
+        check_finite3("bounds_min", l.bounds_min)?;
+        check_finite3("bounds_max", l.bounds_max)?;
+        if l.bounds_min.0 > l.bounds_max.0 || l.bounds_min.1 > l.bounds_max.1
+            || l.bounds_min.2 > l.bounds_max.2
+        {
+            return Err(PcError::named("inverted light AABB", "cluster light"));
+        }
+        let mut dup = false;
+        let mut k = 0;
+        while k < seen.len() {
+            if seen[k] == l.id {
+                dup = true;
+            }
+            k += 1;
+        }
+        if dup {
+            return Err(PcError::new("duplicate cluster light id"));
+        }
+        seen.push(l.id);
+        let eligible = l.enabled && !l.directional && l.visible_this_frame
+            && l.intensity > 0.0 && l.runtime_mask && !l.zero_angle_spot;
+        if eligible {
+            // lightIndex (used.len()+1) < maxLights+1 buffer size.
+            if (used.len() as i64) < params.max_lights {
+                used.push(l);
+            } else {
+                dropped.push(l.id);
+            }
+        }
+        i += 1;
+    }
+    // evaluateBounds.
+    let (bounds_min, bounds_max) = if used.is_empty() {
+        ((0.0, 0.0, 0.0), (1.0, 1.0, 1.0))
+    } else {
+        let mut mn = used[0].bounds_min;
+        let mut mx = used[0].bounds_max;
+        let mut j = 1;
+        while j < used.len() {
+            if used[j].bounds_min.0 < mn.0 { mn.0 = used[j].bounds_min.0; }
+            if used[j].bounds_min.1 < mn.1 { mn.1 = used[j].bounds_min.1; }
+            if used[j].bounds_min.2 < mn.2 { mn.2 = used[j].bounds_min.2; }
+            if used[j].bounds_max.0 > mx.0 { mx.0 = used[j].bounds_max.0; }
+            if used[j].bounds_max.1 > mx.1 { mx.1 = used[j].bounds_max.1; }
+            if used[j].bounds_max.2 > mx.2 { mx.2 = used[j].bounds_max.2; }
+            j += 1;
+        }
+        (mn, mx)
+    };
+    let delta = (
+        bounds_max.0 - bounds_min.0,
+        bounds_max.1 - bounds_min.1,
+        bounds_max.2 - bounds_min.2,
+    );
+    let cell_total = (cells.0 * cells.1 * cells.2) as usize;
+    let mut cell_lights: Vec<Vec<i64>> = Vec::new();
+    let mut c = 0;
+    while c < cell_total {
+        cell_lights.push(Vec::new());
+        c += 1;
+    }
+    let mut overflow = 0usize;
+    let mut idx = 0;
+    while idx < used.len() {
+        let cluster_index = (idx + 1) as i64;
+        let (lo, hi) = cell_range(&used[idx], bounds_min, delta, cells);
+        let mut x = lo.0;
+        while x <= hi.0 {
+            let mut z = lo.2;
+            while z <= hi.2 {
+                let mut y = lo.1;
+                while y <= hi.1 {
+                    let cell = (x + cells.0 * (z + y * cells.2)) as usize;
+                    if (cell_lights[cell].len() as i64) < params.max_lights_per_cell {
+                        cell_lights[cell].push(cluster_index);
+                    } else {
+                        overflow += 1;
+                    }
+                    y += 1;
+                }
+                z += 1;
+            }
+            x += 1;
+        }
+        idx += 1;
+    }
+    let mut used_ids: Vec<i64> = Vec::new();
+    used_ids.push(-1);
+    let mut u = 0;
+    while u < used.len() {
+        used_ids.push(used[u].id);
+        u += 1;
+    }
+    Ok(ClusterResult {
+        cells,
+        bounds_min,
+        bounds_max,
+        used_ids,
+        cell_lights,
+        dropped,
+        overflow_insertions: overflow,
+    })
+}
+
+fn light(id: i64, mn: (f64, f64, f64), mx: (f64, f64, f64)) -> ClusterLight {
+    ClusterLight {
+        id,
+        enabled: true,
+        directional: false,
+        visible_this_frame: true,
+        intensity: 1.0,
+        runtime_mask: true,
+        zero_angle_spot: false,
+        bounds_min: mn,
+        bounds_max: mx,
+    }
+}
+
+pub fn selftest() -> PcResult<usize> {
+    let mut passed = 0usize;
+    let mut params = LightingParams::new(true, 8192)?;
+    params.set_cells((2, 1, 2))?;
+    // Two lights covering opposite x halves of a 2x1x2 grid over
+    // bounds [0,0,0]..[2,1,2]: light A x[0,1] -> cell x 0..1
+    // (ceil(0.5*2)=1, upstream inclusive max), light B x[1,2] ->
+    // x 1..1 (ceil(1*2)=2 clamped to cells-1=1).
+    let mut lights: Vec<ClusterLight> = Vec::new();
+    lights.push(light(10, (0.0, 0.0, 0.0), (1.0, 1.0, 2.0)));
+    lights.push(light(11, (1.0, 0.0, 0.0), (2.0, 1.0, 2.0)));
+    let r = build_clusters(&lights, &params)?;
+    if r.used_ids.len() != 3 || r.used_ids[0] != -1 || r.used_ids[1] != 10
+        || r.cell_lights.len() != 4 || r.bounds_max != (2.0, 1.0, 2.0)
+    {
+        return Err(PcError::new("selftest: cluster basics wrong"));
+    }
+    // cell (x=0,z=0): only A(1); cell (x=1,z=0): A and B(2).
+    if r.cell_lights[0].len() != 1 || r.cell_lights[0][0] != 1
+        || r.cell_lights[1].len() != 2 || r.cell_lights[1][1] != 2
+    {
+        return Err(PcError::new("selftest: cluster cell assignment wrong"));
+    }
+    passed += 1;
+    // Filtering: directional / disabled / zero intensity /
+    // zero-angle spot / no runtime mask never enter clusters.
+    let mut filtered: Vec<ClusterLight> = Vec::new();
+    let mut d = light(20, (0.0, 0.0, 0.0), (1.0, 1.0, 1.0));
+    d.directional = true;
+    filtered.push(d);
+    let mut e = light(21, (0.0, 0.0, 0.0), (1.0, 1.0, 1.0));
+    e.enabled = false;
+    filtered.push(e);
+    let mut f = light(22, (0.0, 0.0, 0.0), (1.0, 1.0, 1.0));
+    f.intensity = 0.0;
+    filtered.push(f);
+    let mut g = light(23, (0.0, 0.0, 0.0), (1.0, 1.0, 1.0));
+    g.zero_angle_spot = true;
+    filtered.push(g);
+    let mut h = light(24, (0.0, 0.0, 0.0), (1.0, 1.0, 1.0));
+    h.runtime_mask = false;
+    filtered.push(h);
+    let r2 = build_clusters(&filtered, &params)?;
+    if r2.used_ids.len() != 1 || r2.bounds_max != (1.0, 1.0, 1.0)
+        || !r2.dropped.is_empty()
+    {
+        return Err(PcError::new("selftest: cluster filtering wrong"));
+    }
+    passed += 1;
+    // maxLights cap: 1 allowed, second eligible dropped+reported.
+    params.set_max_lights(1);
+    let r3 = build_clusters(&lights, &params)?;
+    if r3.used_ids.len() != 2 || r3.dropped.len() != 1 || r3.dropped[0] != 11 {
+        return Err(PcError::new("selftest: maxLights cap wrong"));
+    }
+    passed += 1;
+    // Per-cell cap: maxLightsPerCell=1, overlapping cell refuses
+    // the second light and counts the overflow.
+    params.set_max_lights(255);
+    params.set_max_lights_per_cell(1);
+    let r4 = build_clusters(&lights, &params)?;
+    if r4.cell_lights[1].len() != 1 || r4.overflow_insertions == 0 {
+        return Err(PcError::new("selftest: per-cell cap wrong"));
+    }
+    passed += 1;
+    // Negative: inverted AABB, duplicate id, NaN intensity.
+    let mut bad: Vec<ClusterLight> = Vec::new();
+    bad.push(light(30, (1.0, 0.0, 0.0), (0.0, 1.0, 1.0)));
+    let mut dup: Vec<ClusterLight> = Vec::new();
+    dup.push(light(31, (0.0, 0.0, 0.0), (1.0, 1.0, 1.0)));
+    dup.push(light(31, (0.0, 0.0, 0.0), (1.0, 1.0, 1.0)));
+    let mut nan: Vec<ClusterLight> = Vec::new();
+    let mut nl = light(32, (0.0, 0.0, 0.0), (1.0, 1.0, 1.0));
+    nl.intensity = f64::NAN;
+    nan.push(nl);
+    if build_clusters(&bad, &params).is_ok()
+        || build_clusters(&dup, &params).is_ok()
+        || build_clusters(&nan, &params).is_ok()
+    {
+        return Err(PcError::new("selftest: cluster negative probe accepted"));
+    }
+    passed += 1;
+    Ok(passed)
+}

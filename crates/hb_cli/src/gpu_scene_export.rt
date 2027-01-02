@@ -1,0 +1,879 @@
+// GPU scene package producer (command `gpu-scene-export`, driven by
+// `ocaml tools/humanoc.ml example <name> --gpu-scene-out <path>` and
+// `render --project X.humanoc --gpu-scene-out <path>`).
+//
+// Chain: main.rt ECS -> host Extract (.humanoc project text) ->
+// project::parse_project BuildSnapshot (the same snapshot bob's
+// .pipe is built from) -> ExtractedScene -> hb_render::gpu_scene
+// writer (humanoc-gpu-scene/2) -> validate_gpu_scene_json consumer
+// gate on the exact bytes written -> scene.json file + part GLBs
+// copied beside it. Writing is atomic-ish: the package is built
+// and gate-validated in memory first, GLBs are copied, scene.json
+// is written last; any failure leaves no scene.json posing fresh
+// (a pre-existing target is removed up front by the driver path
+// check in write_package below).
+//
+// Conversion discipline (nothing invented, nothing silently
+// dropped):
+// - part bounds/center are derived from the real GLB: POSITION
+//   accessor min/max (glTF Y-up), selected node's TRS/matrix
+//   applied when @node is stated, converted to bob Z-up, then the
+//   part transform applied to the 8 corners. A GLB without
+//   POSITION min/max, an unknown @node, or a non-GLB part file
+//   refuses loudly -- bounds are never guessed.
+// - every material channel carries verbatim: emissive/
+//   emission pair + diffuse texture trio on
+//   ExtractedMaterial, clearcoat/sheen/sss/aniso/
+//   transmission/ior/rough/bump/normal maps in channels
+//   (extract_face); rig/clips/bind bones and camera
+//   aperture+focus likewise. Only fur still refuses,
+//   naming the part. Alpha<1 maps to Blend, alpha
+//   absent/1 to Opaque (bob mat() semantics).
+// - lights: point/area/spot verbatim (spot cone angleDeg/blend,
+//   package v2; area panel both extents size/sizeY, non-square
+//   carried, never squared away); sun dir= becomes at=-dir,
+//   look=origin (direction preserved exactly).
+// - environment verbatim (fog sigma identity, null = unstated).
+//   View clearColor = stated background, else (0,0,0) with a loud
+//   note in the report (environment.background stays null, so
+//   unstated is still distinguishable downstream).
+// - bob-only render knobs with no package face (bounces, ground,
+//   tonemap, lens, shutter, denoise, transparent, photo) are
+//   listed in the report notes, never silently dropped; they do
+//   not change the scene, only bob's estimator/presentation.
+// bob stays the sole acceptance truth; this package is a GPU
+// preview input, never preview/ledger/verify evidence.
+
+use hb_plugins_bob::project;
+use hb_plugins_bob::snapshot::{
+    BuildSnapshot, LightKind as BobLightKind, MountError, MountResult,
+};
+use hb_render::extract::{
+    AlphaMode, ExtractedCamera, ExtractedEnvironment, ExtractedLight,
+    ExtractedMaterial, ExtractedPart, ExtractedScene, ExtractedView,
+    LightKind,
+};
+
+fn err(msg: &str) -> MountError {
+    MountError::named("gpu-scene export", msg)
+}
+
+fn err_at(what: &str, name: &str) -> MountError {
+    let mut msg = String::from(what);
+    msg.push_str(": ");
+    msg.push_str(name);
+    MountError::named("gpu-scene export", msg.as_str())
+}
+
+use crate::glb_bounds::{glb_bounds_y_up, union_bounds, V3};
+
+fn euler_matrix(deg: V3) -> [[f64; 3]; 3] {
+    // Same XYZ convention as hb_render gpu_scene / bob rot().
+    let r = std::f64::consts::PI / 180.0;
+    let (rx, ry, rz) = (deg.0 * r, deg.1 * r, deg.2 * r);
+    let (sx, cx) = (rx.sin(), rx.cos());
+    let (sy, cy) = (ry.sin(), ry.cos());
+    let (sz, cz) = (rz.sin(), rz.cos());
+    [[cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx],
+     [sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx],
+     [-sy, cy * sx, cy * cx]]
+}
+
+/// GLB Y-up bounds -> Extract Z-up world bounds under part TRS.
+fn part_bounds_z_up(
+    lo_y: V3,
+    hi_y: V3,
+    transform: &hb_plugins_bob::snapshot::PartTransform,
+) -> (V3, V3) {
+    // Inverse of gpu_scene to_y_up (x,y,z)->(x,z,-y): (x,-z,y).
+    let lo = (lo_y.0, -hi_y.2, lo_y.1);
+    let hi = (hi_y.0, -lo_y.2, hi_y.1);
+    let m = euler_matrix(transform.rotation_deg);
+    let mut acc: Option<(V3, V3)> = None;
+    let mut mask = 0;
+    while mask < 8 {
+        let local = (
+            if mask & 1 == 0 { lo.0 } else { hi.0 },
+            if mask & 2 == 0 { lo.1 } else { hi.1 },
+            if mask & 4 == 0 { lo.2 } else { hi.2 },
+        );
+        let scaled = (local.0 * transform.scale.0,
+                      local.1 * transform.scale.1,
+                      local.2 * transform.scale.2);
+        let p = (
+            m[0][0] * scaled.0 + m[0][1] * scaled.1 + m[0][2] * scaled.2
+                + transform.translation.0,
+            m[1][0] * scaled.0 + m[1][1] * scaled.1 + m[1][2] * scaled.2
+                + transform.translation.1,
+            m[2][0] * scaled.0 + m[2][1] * scaled.1 + m[2][2] * scaled.2
+                + transform.translation.2,
+        );
+        union_bounds(&mut acc, p, p);
+        mask += 1;
+    }
+    match acc {
+        Some(b) => b,
+        None => (lo, hi),
+    }
+}
+
+/// BuildSnapshot + GLB bytes per part file -> ExtractedScene.
+/// `glb_for` supplies bytes by plain file name (beside project).
+/// A .gltf text part file normalizes to a self-contained
+/// GLB (gltf_normalize: external .bin/pictures embedded,
+/// fetched through the same reader) and the package part
+/// names the .glb; the normalized bytes return as assets
+/// for write_package to land beside scene.json (the
+/// package never names a .gltf or a sidecar).
+/// Returns the scene, loud notes (defaulted clear colour,
+/// bob-only render knobs not in the package), and the
+/// normalized assets (package file name -> GLB bytes).
+pub fn snapshot_to_extract<F>(
+    snap: &BuildSnapshot,
+    width: u32,
+    height: u32,
+    mut glb_for: F,
+) -> MountResult<(
+    ExtractedScene,
+    Vec<String>,
+    Vec<(String, Vec<u8>)>,
+)>
+where
+    F: FnMut(&str) -> MountResult<Vec<u8>> + Drop,
+{
+    let mut notes: Vec<String> = Vec::new();
+    // Rig/clips carry verbatim into Extract (extract_face):
+    // the package states the animation, never a bind pose.
+    let camera = match &snap.camera {
+        Some(c) => c,
+        None => return Err(err("snapshot has no camera")),
+    };
+    if width == 0 || height == 0 {
+        return Err(err("view size is zero"));
+    }
+
+    let mut materials: Vec<ExtractedMaterial> = Vec::new();
+    let mut parts: Vec<ExtractedPart> = Vec::new();
+    // Normalized .gltf assets, deduped by source file
+    // (six FlightHelmet parts share one .gltf).
+    let mut assets: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut normalized_from: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < snap.parts.len() {
+        let part = &snap.parts[i];
+        if part.fur.is_some() {
+            return Err(err_at("fur has no gpu-scene package face",
+                part.name.as_str()));
+        }
+        let m = &part.material;
+        let alpha = match m.alpha {
+            Some(a) => a,
+            None => 1.0,
+        };
+        let mut material = ExtractedMaterial::plain(
+            part.name.as_str(), m.color);
+        material.preset = m.preset.clone();
+        material.alpha = alpha;
+        material.alpha_mode = if alpha < 1.0 {
+            AlphaMode::Blend
+        } else {
+            AlphaMode::Opaque
+        };
+        material.metallic = m.metallic;
+        material.roughness = m.roughness;
+        material.emissive = m.emissive;
+        material.emission = m.emission;
+        material.texture = m.texture.clone();
+        material.texture_uv = m.texture_uv;
+        material.texture_tscale = m.texture_tscale;
+        // Channel face verbatim (extract_face); a consumer
+        // counts what it cannot execute, export drops none.
+        material.channels.clearcoat = m.clearcoat;
+        material.channels.sheen = m.sheen;
+        material.channels.subsurface = m.subsurface;
+        material.channels.sss_radius = m.sss_radius;
+        material.channels.aniso = m.aniso;
+        material.channels.transmission = m.transmission;
+        material.channels.ior = m.ior;
+        material.channels.rough_tex = m.rough_tex.clone();
+        material.channels.bump_tex = m.bump_tex.clone();
+        material.channels.normal_tex = m.normal_tex.clone();
+        // Dedup identical parameter sets (name aside):
+        // 118 car parts share one gltf-white material, and
+        // the consumer uniform array is capped, so parts
+        // reference the first identical material instead
+        // of minting one entry per part. Shading-identical
+        // by construction (every Extract field compared,
+        // channels included).
+        let mut material_name = part.name.clone();
+        let mut j = 0;
+        let mut merged = false;
+        while j < materials.len() {
+            let e = &materials[j];
+            if e.preset.as_str() == material.preset.as_str()
+                && e.color == material.color
+                && e.alpha == material.alpha
+                && e.alpha_mode == material.alpha_mode
+                && e.alpha_cutoff == material.alpha_cutoff
+                && e.metallic == material.metallic
+                && e.roughness == material.roughness
+                && e.emissive == material.emissive
+                && e.emission == material.emission
+                && e.texture == material.texture
+                && e.texture_uv == material.texture_uv
+                && e.texture_tscale == material.texture_tscale
+                && e.channels == material.channels
+                && e.double_sided == material.double_sided
+            {
+                material_name = e.name.clone();
+                merged = true;
+                break;
+            }
+            j += 1;
+        }
+        if !merged {
+            materials.push(material);
+        }
+
+        let (file, node) = project::split_gltf_node(part.source_file.as_str());
+        let (file, bytes) = if file.ends_with(".gltf") {
+            let glb_name = format!(
+                "{}.glb", &file[..file.len() - 5]);
+            let mut cached: Option<Vec<u8>> = None;
+            let mut a = 0;
+            while a < normalized_from.len() {
+                if normalized_from[a].as_str()
+                    == file.as_str()
+                {
+                    cached = Some(assets[a].1.clone());
+                }
+                a += 1;
+            }
+            let bytes = match cached {
+                Some(b) => b,
+                None => {
+                    let text = glb_for(file.as_str())?;
+                    let glb = crate::gltf_normalize::
+                        normalize_gltf(&text, |sidecar| {
+                            glb_for(sidecar)
+                        })
+                        .map_err(|e| err_at(
+                            e.message.as_str(),
+                            part.name.as_str()))?;
+                    normalized_from.push(file.clone());
+                    assets.push((
+                        glb_name.clone(), glb.clone()));
+                    notes.push(format!(
+                        "normalized {} -> {} ({} bytes, \
+                         sidecars embedded)",
+                        file, glb_name, glb.len()));
+                    glb
+                }
+            };
+            (glb_name, bytes)
+        } else {
+            let bytes = glb_for(file.as_str())?;
+            (file, bytes)
+        };
+        let (lo_y, hi_y) = glb_bounds_y_up(&bytes,
+            match &node { Some(n) => Some(n.as_str()), None => None })
+            .map_err(|e| err_at(e.message.as_str(), part.name.as_str()))?;
+        let (bounds_min, bounds_max) =
+            part_bounds_z_up(lo_y, hi_y, &part.transform);
+        let center = (
+            (bounds_min.0 + bounds_max.0) / 2.0,
+            (bounds_min.1 + bounds_max.1) / 2.0,
+            (bounds_min.2 + bounds_max.2) / 2.0,
+        );
+        parts.push(ExtractedPart {
+            name: part.name.clone(),
+            source_file: file,
+            node,
+            material: material_name,
+            transform: part.transform,
+            center,
+            bounds_min,
+            bounds_max,
+            visible: part.visible,
+            cast_shadow: true,
+            lod: part.lod,
+            bind_bones: part.bind_bones.clone(),
+        });
+        i += 1;
+    }
+
+    if materials.len() < snap.parts.len() {
+        notes.push(format!(
+            "materials deduplicated {} part materials -> {} \
+             identical parameter sets",
+            snap.parts.len(), materials.len()));
+    }
+    let mut lights: Vec<ExtractedLight> = Vec::new();
+    i = 0;
+    while i < snap.lights.len() {
+        let l = &snap.lights[i];
+        let mut name = String::from("light");
+        name.push_str(i.to_string().as_str());
+        let light = match l.kind {
+            BobLightKind::Point => ExtractedLight {
+                name, kind: LightKind::Point, at: l.vector, look: None,
+                color: l.color, power: l.power,
+                size: match l.radius { Some(r) => r, None => 0.0 },
+                size_y: None, angle_deg: None, blend: None,
+            },
+            BobLightKind::Area => {
+                let (size, size_y) = match l.size {
+                    Some((w, h)) => (w, Some(h)),
+                    None => return Err(err_at(
+                        "area light size not stated", name.as_str())),
+                };
+                ExtractedLight {
+                    name, kind: LightKind::Area, at: l.vector,
+                    look: l.look, color: l.color, power: l.power, size,
+                    size_y, angle_deg: None, blend: None,
+                }
+            }
+            BobLightKind::Spot => {
+                if l.look.is_none() {
+                    return Err(err_at("spot light look not stated",
+                        name.as_str()));
+                }
+                if l.angle_deg.is_none() {
+                    return Err(err_at("spot light angle not stated",
+                        name.as_str()));
+                }
+                ExtractedLight {
+                    name, kind: LightKind::Spot, at: l.vector,
+                    look: l.look, color: l.color, power: l.power,
+                    size: match l.radius { Some(r) => r, None => 0.0 },
+                    size_y: None,
+                    angle_deg: l.angle_deg, blend: l.blend,
+                }
+            }
+            BobLightKind::Sun => {
+                if l.vector == (0.0, 0.0, 0.0) {
+                    return Err(err_at("sun direction is zero",
+                        name.as_str()));
+                }
+                // dir= (shines along) -> at/look aim pair, exact.
+                ExtractedLight {
+                    name, kind: LightKind::Sun,
+                    at: (-l.vector.0, -l.vector.1, -l.vector.2),
+                    look: Some((0.0, 0.0, 0.0)),
+                    color: l.color, power: l.power, size: 0.0,
+                    size_y: None, angle_deg: None, blend: None,
+                }
+            }
+        };
+        lights.push(light);
+        i += 1;
+    }
+
+    let environment = ExtractedEnvironment {
+        fog_sigma: match &snap.fog { Some(f) => Some(f.density), None => None },
+        fog_height: match &snap.fog { Some(f) => f.height, None => None },
+        background: match &snap.world { Some(w) => Some(w.color), None => None },
+        background_strength: match &snap.world {
+            Some(w) => w.strength, None => None,
+        },
+        exposure: match &snap.render { Some(r) => r.exposure, None => None },
+        bloom: match &snap.render { Some(r) => r.bloom, None => None },
+        // EnvDecl (project environment=, line6) is not yet
+        // landed on BuildSnapshot, so the exporter cannot
+        // carry a stated env face yet (registered residual:
+        // atlas identifier vs envAtlas file naming to align
+        // when wiring): package carries useEnv=true + null
+        // env face = resolved procedural-studio/1 default.
+        ..ExtractedEnvironment::defaults()
+    };
+    let clear_color = match environment.background {
+        Some(c) => c,
+        None => {
+            notes.push(String::from(
+                "clearColor defaulted to [0, 0, 0]: project stated no \
+                 background (environment.background stays null)"));
+            (0.0, 0.0, 0.0)
+        }
+    };
+    if let Some(r) = &snap.render {
+        let mut knobs: Vec<String> = Vec::new();
+        if let Some(b) = r.bounces {
+            knobs.push(format!("bounces={}", b));
+        }
+        if let Some(g) = r.ground {
+            knobs.push(format!("ground={}", g));
+        }
+        if r.tonemap.is_some() {
+            knobs.push(String::from("tonemap"));
+        }
+        if r.lens.is_some() {
+            knobs.push(String::from("lens"));
+        }
+        if r.shutter.is_some() {
+            knobs.push(String::from("shutter"));
+        }
+        if r.denoise.is_some() {
+            knobs.push(String::from("denoise"));
+        }
+        if r.transparent {
+            knobs.push(String::from("transparent"));
+        }
+        if r.photo {
+            knobs.push(String::from("photo"));
+        }
+        if !knobs.is_empty() {
+            let mut note = String::from(
+                "bob-only render knobs not in package (estimator/\
+                 presentation, scene unchanged): ");
+            let mut k = 0;
+            while k < knobs.len() {
+                if k > 0 { note.push_str(", "); }
+                note.push_str(knobs[k].as_str());
+                k += 1;
+            }
+            notes.push(note);
+        }
+    }
+
+    let scene = ExtractedScene {
+        frame: 0,
+        views: vec![ExtractedView {
+            name: String::from("main"),
+            camera: String::from("main"),
+            width,
+            height,
+            clear_color,
+        }],
+        cameras: vec![ExtractedCamera {
+            name: String::from("main"),
+            at: camera.at,
+            look: camera.look,
+            fov_deg: camera.fov_deg,
+            ortho: camera.ortho,
+            active: true,
+            aperture: camera.aperture,
+            focus: camera.focus,
+        }],
+        lights,
+        parts,
+        materials,
+        environment,
+        rig: match &snap.rig {
+            Some(r) => Some(hb_render::extract_face::rig_from_bob(r)),
+            None => None,
+        },
+        clips: {
+            let mut out: Vec<hb_render::ExtractedClip> = Vec::new();
+            let mut ci = 0;
+            while ci < snap.clips.len() {
+                out.push(hb_render::extract_face::clip_from_bob(
+                    &snap.clips[ci]));
+                ci += 1;
+            }
+            out
+        },
+    };
+    scene.validate()
+        .map_err(|e| err(e.message.as_str()))?;
+    Ok((scene, notes, assets))
+}
+
+/// Write scene.json to `out_path` (a file path) with part GLBs
+/// copied beside it. GLBs are read from the current directory
+/// (driver runs hb_cli with cwd = project dir). The package text
+/// passes the consumer gate before anything is written; a stale
+/// target is removed first so a failed export cannot pose fresh.
+/// Returns (entity count from the gate, notes).
+pub fn write_package(
+    snap: &BuildSnapshot,
+    width: u32,
+    height: u32,
+    out_path: &str,
+) -> MountResult<(usize, Vec<String>)> {
+    if !out_path.ends_with(".json") {
+        return Err(err_at(
+            "--gpu-scene-out must name a .json file", out_path));
+    }
+    let parent = match out_path.rfind('/') {
+        Some(idx) if idx > 0 => &out_path[..idx],
+        Some(_) => "/",
+        None => ".",
+    };
+    match std::fs::create_dir_all(parent) {
+        Ok(()) => {}
+        Err(_) => return Err(err_at("cannot create output directory",
+            parent)),
+    }
+    // No stale package posing as this run's output.
+    match std::fs::remove_file(out_path) {
+        Ok(()) => {}
+        Err(_) => {}
+    }
+    let (scene, notes, assets) =
+        snapshot_to_extract(snap, width, height, |file| {
+        match std::fs::read(file) {
+            Ok(bytes) => Ok(bytes),
+            Err(_) => Err(err_at(
+                "part GLB not found beside the project", file)),
+        }
+    })?;
+    let text = hb_render::gpu_scene_json(&scene)
+        .map_err(|e| err(e.message.as_str()))?;
+    let entities = hb_render::validate_gpu_scene_json(text.as_str())
+        .map_err(|e| err(e.message.as_str()))?;
+    // Copy part GLBs and stated picture files (diffuse
+    // texture + rough/bump/normal maps) beside the package,
+    // deduped by name, scene.json last. A missing picture
+    // refuses like a missing GLB: the package must not name
+    // an asset it does not carry.
+    let mut files: Vec<String> = Vec::new();
+    let mut ai = 0;
+    while ai < scene.parts.len() {
+        if !files.contains(&scene.parts[ai].source_file) {
+            files.push(scene.parts[ai].source_file.clone());
+        }
+        ai += 1;
+    }
+    ai = 0;
+    while ai < scene.materials.len() {
+        if let Some(f) = &scene.materials[ai].texture {
+            if !files.contains(f) {
+                files.push(f.clone());
+            }
+        }
+        let maps = scene.materials[ai].channels.texture_files();
+        let mut fi = 0;
+        while fi < maps.len() {
+            if !files.contains(&maps[fi]) {
+                files.push(maps[fi].clone());
+            }
+            fi += 1;
+        }
+        ai += 1;
+    }
+    let mut i = 0;
+    while i < files.len() {
+        let file = files[i].as_str();
+        // Normalized .gltf assets land from memory;
+        // everything else copies from beside the
+        // project.
+        let mut asset_bytes: Option<Vec<u8>> = None;
+        let mut a = 0;
+        while a < assets.len() {
+            if assets[a].0.as_str() == file {
+                asset_bytes = Some(assets[a].1.clone());
+            }
+            a += 1;
+        }
+        let bytes = match asset_bytes {
+            Some(b) => b,
+            None => match std::fs::read(file) {
+                Ok(b) => b,
+                Err(_) => return Err(err_at(
+                    "package file not found beside the \
+                     project", file)),
+            },
+        };
+        let mut dst = String::from(parent);
+        dst.push('/');
+        dst.push_str(file);
+        if let Some(idx) = dst.rfind('/') {
+            match std::fs::create_dir_all(&dst[..idx]) {
+                Ok(()) => {}
+                Err(_) => return Err(err_at(
+                    "cannot create part directory", dst.as_str())),
+            }
+        }
+        match std::fs::write(dst.as_str(), &bytes[..]) {
+            Ok(()) => {}
+            Err(_) => return Err(err_at("cannot write package asset",
+                dst.as_str())),
+        }
+        i += 1;
+    }
+    match std::fs::write(out_path, text.as_bytes()) {
+        Ok(()) => {}
+        Err(_) => return Err(err_at("cannot write scene package",
+            out_path)),
+    }
+    // Read back what landed and gate it again: written bytes,
+    // not the in-memory text, are the deliverable.
+    let landed = match std::fs::read(out_path) {
+        Ok(b) => b,
+        Err(_) => return Err(err_at("cannot read back scene package",
+            out_path)),
+    };
+    let landed_text = String::from_utf8_lossy(&landed[..]).into_owned();
+    if landed_text != text {
+        return Err(err("scene package read-back differs from written text"));
+    }
+    hb_render::validate_gpu_scene_json(landed_text.as_str())
+        .map_err(|e| err(e.message.as_str()))?;
+    Ok((entities, notes))
+}
+
+pub fn selftest() -> MountResult<()> {
+    // Cornell-shaped snapshot: area light, matte parts, no env.
+    let snap = project::parse_project(
+        "schema=humanoc-project/1\ncharacter_id=2\n\
+         topology=cornell/1\nparams_hash=cornell\nrig=none\n\
+         camera=0,-2.4,0.5:0,0,0.5:40\n\
+         light=area:0,0,0.99:0,0,0:1,0.95,0.9:8:0.35,0.7\n\
+         part=floor:floor.glb:matte:0.73,0.73,0.73\n")?;
+    // Minimal GLB: one mesh, POSITION min/max [-0.5,0,-0.5]..[0.5,0,0.5]
+    // (Y-up floor plane). Built by hand: header + JSON chunk + BIN.
+    let glb = sample_glb();
+    let (scene, notes, _assets) = snapshot_to_extract(&snap, 854, 480, |_file| {
+        Ok(glb.clone())
+    })?;
+    if scene.parts.len() != 1 || scene.lights.len() != 1
+        || scene.environment.fog_sigma.is_some()
+        || scene.views[0].clear_color != (0.0, 0.0, 0.0)
+        || notes.is_empty()
+    {
+        return Err(err("selftest: cornell-shaped conversion"));
+    }
+    // Y-up plane y=0, z -0.5..0.5 -> Z-up bounds z=0, y -0.5..0.5.
+    let p = &scene.parts[0];
+    if p.bounds_min != (-0.5, -0.5, 0.0) || p.bounds_max != (0.5, 0.5, 0.0)
+        || p.center != (0.0, 0.0, 0.0) || p.node.is_some()
+    {
+        return Err(err("selftest: bounds frame conversion"));
+    }
+    let text = hb_render::gpu_scene_json(&scene)
+        .map_err(|e| err(e.message.as_str()))?;
+    hb_render::validate_gpu_scene_json(text.as_str())
+        .map_err(|e| err(e.message.as_str()))?;
+    if !text.contains("\"format\": \"humanoc-gpu-scene/2\"")
+        || !text.contains("\"angleDeg\": null")
+        || !text.contains("\"node\": null")
+        // Non-square area panel both extents verbatim
+        // (project parse float epsilon, writer text pinned).
+        || !text.contains("\"size\": 0.35, \"sizeY\": 0.7")
+        || (scene.lights[0].size - 0.35).abs() >= 1.0e-9
+        || match scene.lights[0].size_y {
+            Some(h) => (h - 0.7).abs() >= 1.0e-9,
+            None => true,
+        }
+    {
+        return Err(err("selftest: package text shape"));
+    }
+    // Volumetric-shaped: spot cone + sun + fog verbatim.
+    let fog = project::parse_project(
+        "schema=humanoc-project/1\ncharacter_id=66\n\
+         topology=bevy-volumetric-fog/1\nparams_hash=volumetric_fog\n\
+         rig=none\ncamera=-1.7,-4.5,1.5:-1.5,-3.5,1.7:45\n\
+         ground=false\nfog=0.08\nbloom=0.6\nbounces=2\nexposure=0.2\n\
+         light=point:-0.4,-1,1.9:1,0.08,0.05:5:0\n\
+         light=spot:-1.8,2.7,3.9:0,0,0:1,1,1:150:0:95:0.19\n\
+         light=sun:-0.544,-0.044,-0.838:1,0.989,0.871:55\n\
+         background=0.035,0.035,0.035\n\
+         part=hall:hall.glb:matte:0.8,0.8,0.8\n\
+         mat=hall;metallic=0;roughness=0.5;\
+         emissive=0.64,0.545,0.41;emission=0.5\n")?;
+    let (scene, notes, _assets) = snapshot_to_extract(&fog, 854, 480, |_file| {
+        Ok(glb.clone())
+    })?;
+    // Project-knob float arithmetic carries ~1e-16 epsilon; the
+    // writer's 6-decimal form is the pinned surface (checked
+    // below), values here compare within 1e-9.
+    let near = |a: Option<f64>, b: f64| match a {
+        Some(v) => (v - b).abs() < 1.0e-9,
+        None => false,
+    };
+    if !near(scene.environment.fog_sigma, 0.08)
+        || !near(scene.environment.bloom, 0.6)
+        || !near(scene.environment.exposure, 0.2)
+        || !near(scene.lights[1].angle_deg, 95.0)
+        || !near(scene.lights[1].blend, 0.19)
+        || (scene.lights[2].at.0 - 0.544).abs() >= 1.0e-9
+        || (scene.lights[2].at.2 - 0.838).abs() >= 1.0e-9
+        || scene.lights[2].look != Some((0.0, 0.0, 0.0))
+        || (scene.views[0].clear_color.0 - 0.035).abs() >= 1.0e-9
+    {
+        return Err(err("selftest: volumetric-shaped conversion"));
+    }
+    let mut knob_note = false;
+    let mut i = 0;
+    while i < notes.len() {
+        if notes[i].contains("bounces=2") {
+            knob_note = true;
+        }
+        i += 1;
+    }
+    if !knob_note {
+        return Err(err("selftest: bob-only knobs not noted"));
+    }
+    let text = hb_render::gpu_scene_json(&scene)
+        .map_err(|e| err(e.message.as_str()))?;
+    hb_render::validate_gpu_scene_json(text.as_str())
+        .map_err(|e| err(e.message.as_str()))?;
+    if !text.contains("\"fogSigma\": 0.08")
+        || !text.contains("\"angleDeg\": 95, \"blend\": 0.19")
+        || !text.contains("\"bloom\": 0.6")
+        // Emissive face verbatim (shafts shell values):
+        // Extract fields + package pair, never refused.
+        || !near(scene.materials[0].emission, 0.5)
+        || match scene.materials[0].emissive {
+            Some(e) => (e.0 - 0.64).abs() >= 1.0e-9
+                || (e.1 - 0.545).abs() >= 1.0e-9
+                || (e.2 - 0.41).abs() >= 1.0e-9,
+            None => true,
+        }
+        || !text.contains(
+            "\"emissive\": [0.64, 0.545, 0.41], \"emission\": 0.5")
+    {
+        return Err(err("selftest: volumetric package text"));
+    }
+    // Dedup: three identical gltf-white parts share one
+    // material entry (car shape), a glowing part keeps
+    // its own; parts reference the shared name.
+    let car = project::parse_project(
+        "schema=humanoc-project/1\nrig=none\n\
+         camera=0,-2.4,0.5:0,0,0.5:40\n\
+         light=point:0,0,2:1,1,1:10:0\n\
+         part=body_a:car.glb@body:gltf:1,1,1\n\
+         part=body_b:car.glb@body:gltf:1,1,1\n\
+         part=body_c:car.glb@body:gltf:1,1,1\n\
+         part=lamp:car.glb:matte:0,0,0\n\
+         mat=lamp;emissive=1,0.8,0.55;emission=1.6\n")?;
+    let (scene, notes, _assets) = snapshot_to_extract(&car, 854, 480, |_file| {
+        Ok(glb.clone())
+    })?;
+    let mut dedup_note = false;
+    let mut i = 0;
+    while i < notes.len() {
+        if notes[i].contains("deduplicated 4 part materials -> 2") {
+            dedup_note = true;
+        }
+        i += 1;
+    }
+    if scene.materials.len() != 2
+        || scene.parts[0].material.as_str() != "body_a"
+        || scene.parts[1].material.as_str() != "body_a"
+        || scene.parts[2].material.as_str() != "body_a"
+        || scene.parts[3].material.as_str() != "lamp"
+        || !dedup_note
+    {
+        return Err(err("selftest: material dedup"));
+    }
+    // Texture face: two cards identical but for their
+    // picture must NOT dedup into one material (the
+    // billboard shape), the trio carries verbatim into
+    // Extract + package text, and a boxed (uv unstated)
+    // picture keeps null uv, never defaulted to UV.
+    let cards = project::parse_project(
+        "schema=humanoc-project/1\nrig=none\n\
+         camera=0,-2.4,0.5:0,0,0.5:40\n\
+         light=point:0,0,2:1,1,1:10:0\n\
+         part=card_a:card.glb:matte:1,1,1\n\
+         texture=card_a;file=icon.png;tscale=1;uv=true\n\
+         part=card_b:card.glb:matte:1,1,1\n\
+         texture=card_b;file=bird.png;tscale=1;uv=true\n\
+         part=cube:cube.glb:matte:1,1,1\n\
+         texture=cube;file=panel.png;tscale=0.34\n")?;
+    let (scene, _notes, _assets) = snapshot_to_extract(
+        &cards, 854, 480, |_file| Ok(glb.clone()))?;
+    if scene.materials.len() != 3
+        || scene.materials[0].texture.as_deref()
+            != Some("icon.png")
+        || scene.materials[0].texture_uv != Some(true)
+        || scene.materials[1].texture.as_deref()
+            != Some("bird.png")
+        || scene.materials[2].texture_uv.is_some()
+        || match scene.materials[2].texture_tscale {
+            Some(t) => (t - 0.34).abs() >= 1.0e-9,
+            None => true,
+        }
+    {
+        return Err(err("selftest: texture material face"));
+    }
+    let text = hb_render::gpu_scene_json(&scene)
+        .map_err(|e| err(e.message.as_str()))?;
+    hb_render::validate_gpu_scene_json(text.as_str())
+        .map_err(|e| err(e.message.as_str()))?;
+    if !text.contains(
+            "\"texture\": \"icon.png\", \"textureUv\": true, \
+             \"textureTscale\": 1")
+        || !text.contains(
+            "\"texture\": \"panel.png\", \"textureUv\": null, \
+             \"textureTscale\": 0.34")
+    {
+        return Err(err("selftest: texture package text"));
+    }
+    // Rigged-shaped (welcome): custom rig + own clip +
+    // bind bone + clearcoat/texture + aperture/focus all
+    // carry verbatim; the package states the animation,
+    // never a bind pose, and passes the consumer gate.
+    let rigged = project::parse_project(
+        "schema=humanoc-project/1\ncharacter_id=901\n\
+         topology=playcanvas-welcome/1\nparams_hash=welcome\n\
+         rig=custom\nbone=cube:-:0,0,0:0,0,1\n\
+         clip=turn\nclipdecl=turn:5\n\
+         clippose=turn:cube:0,0,-18:0,0,18\n\
+         camera=0.85,-3.6,1.25:-0.12,0,0.48:34\n\
+         aperture=0.12\nfocus=2.25\n\
+         light=area:-2.7,2,1.3:0,0,0.5:0.75,1,0.95:70:0.5,2\n\
+         part=body:body.glb:plastic:1,1,1:cube\n\
+         mat=body;clearcoat=0.6;metallic=0;roughness=0.25\n\
+         texture=body;file=gradient.png;tscale=1\n")?;
+    let (scene, _notes, _assets) = snapshot_to_extract(
+        &rigged, 854, 480, |_file| Ok(glb.clone()))?;
+    if scene.rig.is_none() || scene.clips.len() != 1
+        || scene.clips[0].swings.len() != 1
+        || scene.parts[0].bind_bones.len() != 1
+        || scene.parts[0].bind_bones[0].as_str() != "cube"
+        || !near(scene.materials[0].channels.clearcoat, 0.6)
+        || scene.materials[0].texture.is_none()
+        || !near(scene.cameras[0].aperture, 0.12)
+        || !near(scene.cameras[0].focus, 2.25)
+    {
+        return Err(err("selftest: rigged-shaped conversion"));
+    }
+    let text = hb_render::gpu_scene_json(&scene)
+        .map_err(|e| err(e.message.as_str()))?;
+    hb_render::validate_gpu_scene_json(text.as_str())
+        .map_err(|e| err(e.message.as_str()))?;
+    if !text.contains("\"rig\": {\"kind\": \"custom\"")
+        || !text.contains("\"bindBones\": [\"cube\"]")
+        || !text.contains("\"clearcoat\": 0.6")
+        || !text.contains("\"texture\": \"gradient.png\"")
+        || !text.contains("\"aperture\": 0.12, \"focus\": 2.25")
+        || !text.contains("\"name\": \"turn\", \"seconds\": 5")
+    {
+        return Err(err("selftest: rigged package text"));
+    }
+    // Negative: unknown @node refuses; non-GLB refuses.
+    if glb_bounds_y_up(&glb, Some("Nope")).is_ok() {
+        return Err(err("selftest: unknown node accepted"));
+    }
+    if glb_bounds_y_up(b"not a glb at all........", None).is_ok() {
+        return Err(err("selftest: non-GLB accepted"));
+    }
+    Ok(())
+}
+
+fn sample_glb() -> Vec<u8> {
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"mesh\":0,\
+        \"name\":\"body\"}],\"meshes\":[{\"primitives\":\
+        [{\"attributes\":{\"POSITION\":0}}]}],\"accessors\":[{\"componentType\":\
+        5126,\"count\":3,\"type\":\"VEC3\",\"min\":[-0.5,0,-0.5],\
+        \"max\":[0.5,0,0.5]}],\"buffers\":[{\"byteLength\":4}]}";
+    let mut json_bytes = json.as_bytes().to_vec();
+    while json_bytes.len() % 4 != 0 {
+        json_bytes.push(b' ');
+    }
+    let bin: Vec<u8> = vec![0, 0, 0, 0];
+    let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(b"glTF");
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&(total as u32).to_le_bytes());
+    out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"JSON");
+    out.extend_from_slice(&json_bytes[..]);
+    out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"BIN\0");
+    out.extend_from_slice(&bin[..]);
+    out
+}

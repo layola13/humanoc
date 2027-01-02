@@ -1,0 +1,723 @@
+// hb_pc_fast::program — generic PlayCanvas lit program
+// for any gpu-scene/2 package (pc-fast line, 2027-01-01).
+// One standard-material variant per alpha class
+// (opaque / alpha-test mask / blend-opacity) assembled
+// by hb_pc_graphics (standard frontend + lit assembly),
+// lowered through hb_pc_spirv (contract door + subset,
+// word equality), gated + linked by hb_gpu. This is
+// the PlayCanvas render path made generic: the same
+// chain the welcome/hdr pc-renders proved per-example,
+// driven here only by package data (lights, materials,
+// environment), never per-example code.
+//
+// Package -> PlayCanvas mapping, named (bob traced is
+// the sole acceptance truth; this frame is fastpl,
+// never preview/gallery/ledger/verify):
+//   sun   -> DIRECTIONAL, colour = srgb-linear(color)
+//            * power/pi (hb_gpu package_shader SUN_ATTEN
+//            calibration, docs/LIGHT_CALIBRATION.md).
+//   point -> OMNI, spot -> SPOT, area -> SPOT aimed at
+//            look with a wide cone (RECT LTC shape is
+//            lowering-blocked, docs/PC_RENDER.md; the
+//            area gain 3.9 mirrors package_shader's
+//            rect calibration). Punctual colour =
+//            srgb-linear(color) * power/(4*pi^2)/16
+//            because PlayCanvas getFalloffInvSquared
+//            multiplies 16/(d^2+1) where the package
+//            calibration is power/(4*pi^2)/(d^2+size^2);
+//            radius = stated range, else 1e4 (window
+//            ~1, registered approximation).
+//   material baseColor (sRGB) -> material_diffuse
+//            linear; gloss = 1-roughness (unstated
+//            roughness = 0.6, metallic unstated = 0:
+//            the registered host defaults of
+//            docs/WEBGPU.md, never null-as-0-black);
+//            reflectivity = 1 for metals, 0.04-ish
+//            dielectric via metalness workflow.
+//   environment background*strength -> constant
+//            ambient (light_globalAmbient); fogSigma>0
+//            -> FOG=EXP2 density=sigma (bob exp(-sigma*d)
+//            vs PlayCanvas exp(-(density*d)^2): named
+//            approximation, no volumetric beams);
+//            exposure stops -> exposure uniform
+//            exp2(stops)*EXPOSURE_TRIM (hb_gpu
+//            hdr_present calibration) under
+//            TONEMAP=ACES/GAMMA=SRGB.
+//   env IBL (envKind/envIntensity/atlas) is NOT
+//   sampled in this variant (reflection NONE):
+//   counted in the report, registered residual, the
+//   constant ambient above is the only env term.
+//   Shadows are not executed (cast_shadow=false):
+//   counted, registered. Unknown uniform member /
+//   attribute / sampler is loud, never zero-fed.
+
+use hb_gpu::hdr_present::{srgb_to_linear, EXPOSURE_TRIM_FACTOR};
+use hb_gpu::scene_package::{
+    GpuScenePackage, SceneAlphaMode, SceneLightKind,
+    SceneMaterial,
+};
+use hb_gpu::spirv_consume::{
+    plan_spirv_module, require_create_version,
+};
+use hb_gpu::spirv_lit_gate::LitPair;
+use hb_gpu::spirv_lit_link::{link_lit_pair, LitLinkPlan};
+use hb_pc_graphics::{
+    apply_standard_frontend, assemble_lit_program,
+    LitAssemblyOptions, LitLightOptions,
+    StandardFrontendOptions, StandardMapOptions,
+};
+use hb_pc_render::math::{self, Mat4};
+use hb_pc_spirv::{
+    lower_glsl_subset, AssembledShader, AssemblyLanguage,
+    ShaderCompileUnit, ShaderStage, UniformMemberLayout,
+};
+
+fn s(v: &str) -> String {
+    String::from(v)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AlphaClass {
+    Opaque,
+    Mask,
+    Blend,
+}
+
+impl AlphaClass {
+    pub fn of(mode: SceneAlphaMode) -> AlphaClass {
+        match mode {
+            SceneAlphaMode::Opaque => AlphaClass::Opaque,
+            SceneAlphaMode::Mask => AlphaClass::Mask,
+            SceneAlphaMode::Blend => AlphaClass::Blend,
+        }
+    }
+    pub fn label(&self) -> &'static str {
+        match self {
+            AlphaClass::Opaque => "opaque",
+            AlphaClass::Mask => "mask",
+            AlphaClass::Blend => "blend",
+        }
+    }
+}
+
+/// Diffuse texture sampling mode of one program
+/// variant (texture line): none, TEXCOORD_0 uv, or
+/// bob boxed world-space triplanar (texture_uv
+/// unstated/false). The picture multiplies diffuse
+/// and its alpha multiplies opacity (bob texture
+/// semantics; GLB baseColorTexture the same shape).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TextureMode {
+    None,
+    Uv,
+    Boxed,
+}
+
+impl TextureMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            TextureMode::None => "notex",
+            TextureMode::Uv => "uvtex",
+            TextureMode::Boxed => "boxedtex",
+        }
+    }
+}
+
+/// One draw's resolved material values (linear
+/// diffuse/emissive), from the package material or
+/// from the GLB primitive material when the package
+/// preset is gltf (bob load() without mat()).
+#[derive(Drop, Clone, Debug)]
+pub struct ResolvedMaterial {
+    pub diffuse_lin: [f32; 3],
+    pub opacity: f32,
+    pub alpha_test: f32,
+    pub roughness: f32,
+    pub metallic: f32,
+    pub emissive_lin: [f32; 3],
+    pub emissive_intensity: f32,
+    pub double_sided: bool,
+    /// 1/tscale for boxed projection (1 otherwise).
+    pub box_scale: f32,
+}
+
+impl ResolvedMaterial {
+    pub fn from_package(
+        m: &SceneMaterial,
+        textured: bool,
+    ) -> ResolvedMaterial {
+        let glow = match (m.emissive, m.emission) {
+            (Some(c), _) => c,
+            (None, Some(_)) => m.base_color,
+            (None, None) => (0.0, 0.0, 0.0),
+        };
+        ResolvedMaterial {
+            diffuse_lin: lin3(m.base_color),
+            opacity: m.alpha as f32,
+            // Bob picture alpha masks: an opaque
+            // textured material alpha-tests at 0.5;
+            // mask class uses its stated cutoff.
+            alpha_test: match m.alpha_mode {
+                SceneAlphaMode::Mask => {
+                    m.alpha_cutoff as f32
+                }
+                SceneAlphaMode::Opaque if textured => 0.5,
+                _ => 0.0,
+            },
+            roughness: m.roughness.unwrap_or(0.6) as f32,
+            metallic: m.metallic.unwrap_or(0.0) as f32,
+            emissive_lin: lin3(glow),
+            emissive_intensity: match (m.emissive, m.emission) {
+                (_, Some(v)) => v as f32,
+                (Some(_), None) => 1.0,
+                (None, None) => 0.0,
+            },
+            double_sided: m.double_sided,
+            box_scale: match m.texture_tscale {
+                Some(t) if t > 0.0 => (1.0 / t) as f32,
+                _ => 1.0,
+            },
+        }
+    }
+}
+
+fn lit_options(
+    pkg: &GpuScenePackage,
+    class: AlphaClass,
+    mode: TextureMode,
+) -> Result<LitAssemblyOptions, String> {
+    let mut o = LitAssemblyOptions::new();
+    o.use_specular = true;
+    o.use_metalness = true;
+    o.enable_ggx_specular = true;
+    o.use_uv = vec![true];
+    o.use_unmodified_uv = vec![true];
+    // Env IBL face: ENVATLAS reflection/ambient over
+    // the shared device's cleared-neutral sampler
+    // (named compensation, same A/B face as welcome
+    // pc-render; true atlas bytes are not uploaded in
+    // the generic path yet, counted in the report).
+    // skyboxIntensity carries envIntensity (0 when
+    // useEnv=false), so env-off scenes stay dark.
+    o.reflection_source = s("ENVATLAS");
+    o.ambient_source = s("ENVALATLAS");
+    o.skybox_intensity_positive = true;
+    match class {
+        AlphaClass::Opaque => {
+            // Textured opaque alpha-tests (bob picture
+            // mask / GLB MASK-in-opaque resolved by
+            // the alphaTest uniform value: 0 passes
+            // everything for GLB OPAQUE).
+            if mode != TextureMode::None {
+                o.alpha_test = true;
+            }
+        }
+        AlphaClass::Mask => {
+            o.alpha_test = true;
+        }
+        AlphaClass::Blend => {
+            // Pipeline blend state is off in the shared
+            // device face (registered); the opacity
+            // uniform still feeds the fragment alpha.
+            o.blend_type = s("NORMAL");
+        }
+    }
+    let mut i = 0usize;
+    while i < pkg.lights.len() {
+        let kind = match pkg.lights[i].kind {
+            SceneLightKind::Sun => "DIRECTIONAL",
+            SceneLightKind::Point => "OMNI",
+            SceneLightKind::Spot => "SPOT",
+            // RECT shape lowering-blocked; punctual
+            // spot stand-in, named in the header.
+            SceneLightKind::Area => "SPOT",
+        };
+        let mut light = LitLightOptions::new(kind);
+        light.shape = s("PUNCTUAL");
+        light.cast_shadow = false;
+        o.lights.push(light);
+        i += 1;
+    }
+    let fog = match pkg.environment.fog_sigma {
+        Some(sigma) if sigma > 0.0 => "EXP2",
+        _ => "NONE",
+    };
+    o.scene_defines.push((s("TONEMAP"), s("ACES")));
+    o.scene_defines.push((s("FOG"), s(fog)));
+    o.scene_defines.push((s("GAMMA"), s("SRGB")));
+    let mut std = StandardFrontendOptions::new();
+    // Without the metalness constant uniform the
+    // frontend metalness stays 1.0 and diffuse dies
+    // (metalnessPS starts at 1.0; welcome pc-render
+    // sets this too). Package metallic feeds it.
+    std.metalness_tint = true;
+    if mode != TextureMode::None {
+        // Diffuse picture (sRGB, decodeGamma) + its
+        // alpha as the opacity map, one sampler
+        // (identifier aliasing). Boxed mode keeps
+        // the same allocation and overrides the two
+        // sampling chunks with triplanar projection.
+        let mut diffuse =
+            StandardMapOptions::textured("diffuse", "rgb");
+        diffuse.identifier = s("diffuseTex");
+        diffuse.decode = s("decodeGamma");
+        std.maps.push(diffuse);
+        let mut opacity =
+            StandardMapOptions::textured("opacity", "a");
+        opacity.identifier = s("diffuseTex");
+        std.maps.push(opacity);
+    }
+    apply_standard_frontend(&mut o, &std)
+        .map_err(|e| format!("standard frontend: {}", e.message))?;
+    if mode == TextureMode::Boxed {
+        // Bob boxed map: world-space triplanar at
+        // 1/tscale (boxScale uniform), the
+        // boxProject form of hb_cli playcanvas.rt.
+        // opacityPS is included before diffusePS, so
+        // it declares the sampler + boxScale.
+        o.chunk_overrides.push((
+            s("opacityPS"),
+            s("uniform float material_opacity;\n\
+               uniform float material_alphaDitherScale;\n\
+               uniform sampler2D texture_diffuseMap;\n\
+               uniform float boxScale;\n\
+               vec4 boxSample() {\n\
+                 vec3 p = vPositionW * boxScale;\n\
+                 vec3 w = abs(normalize(vNormalW));\n\
+                 w = pow(w, vec3(4.0));\n\
+                 w /= (w.x + w.y + w.z);\n\
+                 vec4 x = texture2D(texture_diffuseMap, p.yz);\n\
+                 vec4 y = texture2D(texture_diffuseMap, p.xz);\n\
+                 vec4 z = texture2D(texture_diffuseMap, p.xy);\n\
+                 return x * w.x + y * w.y + z * w.z;\n\
+               }\n\
+               void getOpacity() {\n\
+                 dAlpha = material_opacity * boxSample().a;\n\
+               }\n"),
+        ));
+        o.chunk_overrides.push((
+            s("diffusePS"),
+            s("uniform vec3 material_diffuse;\n\
+               void getAlbedo() {\n\
+                 dAlbedo = material_diffuse.rgb * \
+                   decodeGamma(boxSample()).rgb;\n\
+               }\n"),
+        ));
+    }
+    Ok(o)
+}
+
+fn lower_stage(
+    name: &str,
+    stage: ShaderStage,
+    source: &str,
+) -> Result<
+    (Vec<u32>, hb_gpu::spirv_consume::SpirvPlan,
+     hb_pc_spirv::LoweredGlsl),
+    String,
+> {
+    let assembled = AssembledShader::new(
+        name,
+        stage,
+        AssemblyLanguage::Glsl,
+        "main",
+        source,
+    )
+    .map_err(|e| format!("{} assemble: {}", name, e.message))?;
+    let mut unit = ShaderCompileUnit::new(assembled);
+    unit.try_lower().map_err(|e| {
+        format!(
+            "PCFAST-FAIL class=lowering {} blocked={}: {}",
+            name, e.blocked, e.message
+        )
+    })?;
+    if !unit.ready || unit.compile_blocked || unit.executed {
+        return Err(format!(
+            "PCFAST-FAIL class=lowering {} unit flags \
+             ready={} blocked={} executed={}",
+            name, unit.ready, unit.compile_blocked,
+            unit.executed
+        ));
+    }
+    let words = match &unit.compiled {
+        Some(m) => m.words.clone(),
+        None => {
+            return Err(format!(
+                "PCFAST-FAIL class=lowering {} no module",
+                name
+            ));
+        }
+    };
+    let lowered = lower_glsl_subset(source, stage).map_err(|e| {
+        format!(
+            "PCFAST-FAIL class=lowering {} subset: {}",
+            name, e.message
+        )
+    })?;
+    if lowered.words != words {
+        return Err(format!(
+            "PCFAST-FAIL class=lowering {} contract/subset \
+             words differ ({} vs {})",
+            name,
+            words.len(),
+            lowered.words.len()
+        ));
+    }
+    let plan = plan_spirv_module(&words[..], name).map_err(|e| {
+        format!("PCFAST-FAIL class=gate {}: {}", name, e)
+    })?;
+    require_create_version(&plan, name).map_err(|e| {
+        format!("PCFAST-FAIL class=gate {}: {}", name, e)
+    })?;
+    Ok((words, plan, lowered))
+}
+
+/// Assemble + lower + gate + link one variant
+/// (alpha class x texture mode).
+pub fn build_program(
+    pkg: &GpuScenePackage,
+    class: AlphaClass,
+    mode: TextureMode,
+) -> Result<LitLinkPlan, String> {
+    let label = format!("{}-{}", class.label(), mode.label());
+    let options = lit_options(pkg, class, mode)?;
+    let program = assemble_lit_program(&options).map_err(|e| {
+        format!(
+            "PCFAST-FAIL class=assemble {} blocked={}: {}",
+            label, e.blocked, e.message
+        )
+    })?;
+    if !program.plan.missing_chunks.is_empty() {
+        return Err(format!(
+            "PCFAST-FAIL class=assemble {} missing chunks {:?}",
+            label, program.plan.missing_chunks
+        ));
+    }
+    let (vw, vp, v) = lower_stage(
+        format!("pcfast {} vertex", label).as_str(),
+        ShaderStage::Vertex,
+        program.vertex_source.as_str(),
+    )?;
+    let (fw, fp, f) = lower_stage(
+        format!("pcfast {} fragment", label).as_str(),
+        ShaderStage::Fragment,
+        program.fragment_source.as_str(),
+    )?;
+    println!(
+        "pcfast program {}: vertex {}w fragment {}w lights={}",
+        label,
+        vw.len(),
+        fw.len(),
+        pkg.lights.len()
+    );
+    let pair = LitPair {
+        name: "pcfast",
+        vertex_words: vw,
+        vertex_plan: vp,
+        vertex: v,
+        fragment_words: fw,
+        fragment_plan: fp,
+        fragment: f,
+    };
+    let plan = link_lit_pair(&pair).map_err(|e| {
+        format!("PCFAST-FAIL class=link {}: {}", label, e)
+    })?;
+    let mut d = 0usize;
+    while d < plan.descriptors.len() {
+        let desc = &plan.descriptors[d];
+        let mut names: Vec<String> = Vec::new();
+        let mut m = 0usize;
+        while m < desc.members.len() {
+            names.push(format!(
+                "{}@{}:{}x{}",
+                desc.members[m].name,
+                desc.members[m].offset,
+                desc.members[m].ty.cols,
+                desc.members[m].ty.comps
+            ));
+            m += 1;
+        }
+        println!(
+            "pcfast descriptor {} set={} binding={} \
+             size={} members=[{}]",
+            desc.name,
+            desc.set,
+            desc.binding,
+            desc.block_size,
+            names.join(",")
+        );
+        d += 1;
+    }
+    Ok(plan)
+}
+
+/// Per-draw uniform values, by member name. Unknown
+/// member = loud Err (registration drift), never
+/// zero-fed silently.
+#[derive(Drop)]
+pub struct DrawUniforms<'a> {
+    pub pkg: &'a GpuScenePackage,
+    pub material: &'a ResolvedMaterial,
+    pub view_projection: Mat4,
+    pub model: Mat4,
+    /// Inverse-transpose upper 3x3, column-major.
+    pub normal: [f32; 9],
+    pub eye: [f32; 3],
+    pub clear_rgb: [f32; 3],
+}
+
+fn lin3(c: (f64, f64, f64)) -> [f32; 3] {
+    [
+        srgb_to_linear(c.0 as f32),
+        srgb_to_linear(c.1 as f32),
+        srgb_to_linear(c.2 as f32),
+    ]
+}
+
+fn light_color(u: &DrawUniforms, i: usize) -> [f32; 3] {
+    let l = &u.pkg.lights[i];
+    let base = lin3(l.color);
+    let pi = std::f32::consts::PI;
+    let scale = match l.kind {
+        SceneLightKind::Sun => l.power as f32 / pi,
+        SceneLightKind::Area => {
+            // Rect gain 3.9: package_shader calibration.
+            l.power as f32 * 3.9 / (4.0 * pi * pi * 16.0)
+        }
+        _ => l.power as f32 / (4.0 * pi * pi * 16.0),
+    };
+    [base[0] * scale, base[1] * scale, base[2] * scale]
+}
+
+fn light_direction(u: &DrawUniforms, i: usize) -> [f32; 3] {
+    let l = &u.pkg.lights[i];
+    match l.look {
+        Some(look) => math::normalize(math::sub(
+            [look.0 as f32, look.1 as f32, look.2 as f32],
+            [l.at.0 as f32, l.at.1 as f32, l.at.2 as f32],
+        )),
+        None => [0.0, -1.0, 0.0],
+    }
+}
+
+fn member_values(
+    u: &DrawUniforms,
+    name: &str,
+) -> Option<Vec<f32>> {
+    let m = u.material;
+    let env = &u.pkg.environment;
+    let roughness = m.roughness;
+    let metallic = m.metallic;
+    let diffuse = m.diffuse_lin;
+    let ambient = match env.background {
+        Some(bg) => {
+            let lin = lin3(bg);
+            let strength =
+                env.background_strength.unwrap_or(1.0) as f32;
+            [
+                lin[0] * strength,
+                lin[1] * strength,
+                lin[2] * strength,
+            ]
+        }
+        None => [0.0, 0.0, 0.0],
+    };
+    let exposure = env.exposure.unwrap_or(0.0) as f32;
+    let vals: Vec<f32> = match name {
+        "matrix_viewProjection" => {
+            return Some(u.view_projection.to_vec());
+        }
+        "matrix_model" => return Some(u.model.to_vec()),
+        "matrix_normal" => {
+            return Some(u.normal.to_vec());
+        }
+        "view_position" => u.eye.to_vec(),
+        "exposure" => {
+            vec![exposure.exp2() * EXPOSURE_TRIM_FACTOR]
+        }
+        "fog_color" => u.clear_rgb.to_vec(),
+        "fog_density" => {
+            vec![env.fog_sigma.unwrap_or(0.0) as f32]
+        }
+        "skyboxIntensity" => vec![if env.use_env {
+            env.env_intensity_resolved() as f32
+        } else {
+            0.0
+        }],
+        "textureBias" => vec![0.0],
+        "light_globalAmbient" => ambient.to_vec(),
+        "material_ambient" => vec![1.0, 1.0, 1.0],
+        "material_diffuse" => diffuse.to_vec(),
+        // Emissive resolved upstream (package
+        // emissive/emission pair or GLB
+        // emissiveFactor, linear either way).
+        "material_emissive" => m.emissive_lin.to_vec(),
+        "material_emissiveIntensity" => {
+            vec![m.emissive_intensity]
+        }
+        "boxScale" => vec![m.box_scale],
+        "material_gloss" => vec![(1.0 - roughness).clamp(0.0, 1.0)],
+        "material_metalness" => vec![metallic.clamp(0.0, 1.0)],
+        "material_reflectivity" => vec![1.0],
+        "material_refractionIndex" => vec![1.5],
+        "material_twoSidedLighting" => {
+            vec![if m.double_sided { 1.0 } else { 0.0 }]
+        }
+        "material_anisotropyIntensity" => vec![0.0],
+        "material_anisotropyRotation" => vec![1.0, 0.0],
+        "material_opacity" => vec![m.opacity],
+        "material_alphaTest" => vec![m.alpha_test],
+        // Alpha-test chunk's loose uniform name.
+        "alpha_ref" => vec![m.alpha_test],
+        // Blend variant declares the dither scale; the
+        // package has no alphaDither face (upstream
+        // default null = off), identity scale registered.
+        "material_alphaDitherScale" => vec![1.0],
+        _ => {
+            // light{i}_* from the package rows.
+            let bytes = name.as_bytes();
+            if bytes.len() > 7
+                && &name[0..5] == "light"
+                && bytes[5] >= b'0'
+                && bytes[5] <= b'9'
+            {
+                // One- or two-digit light index (0..=15),
+                // then '_': light9_color / light10_color.
+                // (The old guard demanded '_' at [6], so
+                // every two-digit index fell through loud.)
+                let (i, rest) = if bytes[6] >= b'0'
+                    && bytes[6] <= b'9'
+                    && bytes.len() > 8
+                    && bytes[7] == b'_'
+                {
+                    (
+                        ((bytes[5] - b'0') * 10
+                            + (bytes[6] - b'0'))
+                            as usize,
+                        &name[8..],
+                    )
+                } else if bytes[6] == b'_' {
+                    ((bytes[5] - b'0') as usize, &name[7..])
+                } else {
+                    return None;
+                };
+                if i >= u.pkg.lights.len() {
+                    return None;
+                }
+                let l = &u.pkg.lights[i];
+                return Some(match rest {
+                    "color" => light_color(u, i).to_vec(),
+                    "position" => vec![
+                        l.at.0 as f32,
+                        l.at.1 as f32,
+                        l.at.2 as f32,
+                    ],
+                    "direction" => {
+                        light_direction(u, i).to_vec()
+                    }
+                    "radius" => vec![
+                        l.range.unwrap_or(10000.0) as f32
+                    ],
+                    // Cone uniforms are cosines. Spot:
+                    // package angleDeg is the full cone,
+                    // blend the inner fraction. Area
+                    // stand-in: wide cone (named).
+                    "innerConeAngle" => vec![match l.kind {
+                        SceneLightKind::Spot => {
+                            let half = l.angle_deg
+                                .unwrap_or(90.0)
+                                * 0.5
+                                * (1.0
+                                    - l.blend.unwrap_or(0.0));
+                            (half * std::f64::consts::PI
+                                / 180.0)
+                                .cos() as f32
+                        }
+                        _ => (60.0f32
+                            * std::f32::consts::PI
+                            / 180.0)
+                            .cos(),
+                    }],
+                    "outerConeAngle" => vec![match l.kind {
+                        SceneLightKind::Spot => {
+                            let half = l.angle_deg
+                                .unwrap_or(90.0)
+                                * 0.5;
+                            (half * std::f64::consts::PI
+                                / 180.0)
+                                .cos() as f32
+                        }
+                        _ => (85.0f32
+                            * std::f32::consts::PI
+                            / 180.0)
+                            .cos(),
+                    }],
+                    _ => return None,
+                });
+            }
+            return None;
+        }
+    };
+    Some(vals)
+}
+
+/// Pack one uniform block (std140 offsets from the
+/// lowering reflection) for one draw.
+pub fn pack_uniform_block(
+    u: &DrawUniforms,
+    block_name: &str,
+    block_size: u32,
+    members: &[UniformMemberLayout],
+) -> Result<Vec<u8>, String> {
+    let mut bytes = vec![0u8; block_size as usize];
+    let mut m = 0usize;
+    while m < members.len() {
+        let member = &members[m];
+        let values = match member_values(u, member.name.as_str())
+        {
+            Some(v) => v,
+            None => {
+                return Err(format!(
+                    "PCFAST-FAIL class=uniform '{}.{}' has \
+                     no registered package value; register \
+                     it, never zero-feed silently",
+                    block_name, member.name
+                ));
+            }
+        };
+        let cols = member.ty.cols.max(1) as usize;
+        let comps = member.ty.comps as usize;
+        if values.len() != cols * comps {
+            return Err(format!(
+                "PCFAST-FAIL class=uniform '{}.{}' {} \
+                 values, want {}x{}",
+                block_name,
+                member.name,
+                values.len(),
+                cols,
+                comps
+            ));
+        }
+        let stride = if member.matrix_stride > 0 {
+            member.matrix_stride as usize
+        } else {
+            comps * 4
+        };
+        let mut c = 0usize;
+        while c < cols {
+            let mut r = 0usize;
+            while r < comps {
+                let off = member.offset as usize
+                    + c * stride
+                    + r * 4;
+                let word = values[c * comps + r].to_bits();
+                bytes[off..off + 4]
+                    .copy_from_slice(&word.to_le_bytes());
+                r += 1;
+            }
+            c += 1;
+        }
+        m += 1;
+    }
+    Ok(bytes)
+}

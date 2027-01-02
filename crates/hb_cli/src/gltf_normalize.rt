@@ -1,0 +1,510 @@
+// .gltf text asset normalization for the gpu-scene
+// producer (texture line, 2027-01-01): a loose glTF
+// (.gltf JSON + external .bin buffers + external
+// texture pictures, the FlightHelmet shape) becomes a
+// self-contained binary GLB with every buffer/image
+// embedded, so the package stays GLB-only and the
+// consumer never chases sidecars. Geometry/material
+// semantics are untouched: buffer bytes concatenate
+// verbatim (4-aligned), bufferViews relocate by their
+// buffer's base, images gain a bufferView + mimeType
+// and lose their uri. Anything unresolvable refuses
+// loudly naming the uri: absolute/escaping paths,
+// missing sidecars (the caller's reader errors),
+// non-2.0 assets, buffer byteLength mismatch.
+// Percent-escapes in uris decode (%20 etc.); a uri
+// with a scheme other than data: refuses.
+
+use hb_plugins_bob::snapshot::{MountError, MountResult};
+
+use crate::glb_bounds::{parse_json_text, Json};
+
+fn err(msg: &str) -> MountError {
+    MountError::named("gltf normalize", msg)
+}
+
+fn err_at(what: &str, name: &str) -> MountError {
+    let mut msg = String::from(what);
+    msg.push_str(": ");
+    msg.push_str(name);
+    MountError::named("gltf normalize", msg.as_str())
+}
+
+fn as_arr_mut<'a>(v: Option<&'a mut Json>, what: &str)
+    -> MountResult<&'a mut Vec<Json>>
+{
+    match v {
+        Some(Json::Arr(items)) => Ok(items),
+        _ => Err(err_at("missing or not an array", what)),
+    }
+}
+
+fn num_of(v: Option<&Json>, what: &str)
+    -> MountResult<f64>
+{
+    match v {
+        Some(Json::Num(n)) => Ok(*n),
+        _ => Err(err_at("missing or not a number", what)),
+    }
+}
+
+fn count_of(v: Option<&Json>, what: &str)
+    -> MountResult<usize>
+{
+    let n = num_of(v, what)?;
+    if n < 0.0 || n != n.floor() || n > 1.0e9 {
+        return Err(err_at("not a non-negative integer",
+                          what));
+    }
+    Ok(n as usize)
+}
+
+fn align4(bin: &mut Vec<u8>) {
+    while bin.len() % 4 != 0 {
+        bin.push(0);
+    }
+}
+
+/// Decode %XX escapes; a bare % or bad hex refuses.
+fn percent_decode(uri: &str) -> MountResult<String> {
+    let bytes = uri.as_bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(err_at("bad percent escape", uri));
+            }
+            let hex = |c: u8| -> MountResult<u8> {
+                match c {
+                    b'0'..=b'9' => Ok(c - b'0'),
+                    b'a'..=b'f' => Ok(c - b'a' + 10),
+                    b'A'..=b'F' => Ok(c - b'A' + 10),
+                    _ => Err(err_at(
+                        "bad percent escape", uri)),
+                }
+            };
+            out.push(hex(bytes[i + 1])? * 16
+                     + hex(bytes[i + 2])?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    match String::from_utf8(out) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(err_at("uri not utf-8", uri)),
+    }
+}
+
+/// Resolve one external uri to bytes: data: base64
+/// inline, else a relative path beside the .gltf via
+/// the caller's reader. Returns (bytes, mime-or-empty).
+fn resolve_uri<F>(
+    uri: &str,
+    read: &mut F,
+) -> MountResult<(Vec<u8>, String)>
+where
+    F: FnMut(&str) -> MountResult<Vec<u8>>,
+{
+    if let Some(rest) = uri.strip_prefix("data:") {
+        let comma = match rest.find(',') {
+            Some(c) => c,
+            None => return Err(err_at(
+                "data URI malformed", uri)),
+        };
+        let head = &rest[..comma];
+        let (mime, b64) = match head.strip_suffix(";base64") {
+            Some(m) => (m, true),
+            None => (head, false),
+        };
+        if !b64 {
+            return Err(err_at(
+                "data URI not base64", uri));
+        }
+        let bytes = base64_decode(&rest[comma + 1..])?;
+        return Ok((bytes, String::from(mime)));
+    }
+    if uri.contains("://") {
+        return Err(err_at(
+            "remote uri not fetched (pin the asset \
+             beside the project)", uri));
+    }
+    let path = percent_decode(uri)?;
+    if path.is_empty() || path.starts_with('/')
+        || path.starts_with("../") || path == ".."
+        || path.contains("/../")
+    {
+        return Err(err_at(
+            "uri must be a relative path beside the \
+             .gltf", uri));
+    }
+    let bytes = read(path.as_str())?;
+    Ok((bytes, String::new()))
+}
+
+fn base64_decode(text: &str) -> MountResult<Vec<u8>> {
+    let val = |c: u8| -> MountResult<u32> {
+        match c {
+            b'A'..=b'Z' => Ok((c - b'A') as u32),
+            b'a'..=b'z' => Ok((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Ok((c - b'0' + 52) as u32),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(err("base64 character invalid")),
+        }
+    };
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut acc: u32 = 0;
+    let mut nbits = 0u32;
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        i += 1;
+        if c == b'=' {
+            break;
+        }
+        if c == b'\n' || c == b'\r' || c == b' ' {
+            continue;
+        }
+        acc = (acc << 6) | val(c)?;
+        nbits += 6;
+        if nbits >= 8 {
+            nbits -= 8;
+            out.push((acc >> nbits) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn mime_of(path: &str) -> MountResult<&'static str> {
+    let lower = path.to_lowercase();
+    if lower.ends_with(".png") {
+        Ok("image/png")
+    } else if lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+    {
+        Ok("image/jpeg")
+    } else if lower.ends_with(".webp") {
+        Ok("image/webp")
+    } else if lower.ends_with(".ktx2") {
+        Ok("image/ktx2")
+    } else {
+        Err(err_at(
+            "image uri extension has no mime mapping",
+            path))
+    }
+}
+
+/// Normalize one .gltf text asset to GLB bytes.
+/// `read` fetches sidecar files by relative path
+/// (beside the project, the exporter's cwd rule).
+pub fn normalize_gltf<F>(
+    text: &[u8],
+    mut read: F,
+) -> MountResult<Vec<u8>>
+where
+    F: FnMut(&str) -> MountResult<Vec<u8>> + Drop,
+{
+    let mut root = parse_json_text(text)?;
+    let version = match root.get("asset")
+        .and_then(|a| a.get("version"))
+    {
+        Some(Json::Str(s)) => s.clone(),
+        _ => return Err(err(
+            "gltf asset.version missing")),
+    };
+    if version.as_str() != "2.0" {
+        return Err(err_at(
+            "gltf asset.version is not 2.0",
+            version.as_str()));
+    }
+    // Embed buffers in order; record each base offset.
+    let mut bin: Vec<u8> = Vec::new();
+    let mut bases: Vec<usize> = Vec::new();
+    let buffers = match root.get("buffers") {
+        Some(Json::Arr(items)) => items.clone(),
+        Some(_) => return Err(err("buffers not an array")),
+        None => Vec::new(),
+    };
+    let mut bi = 0;
+    while bi < buffers.len() {
+        let declared = count_of(
+            buffers[bi].get("byteLength"),
+            "buffers[].byteLength")?;
+        let uri = match buffers[bi].get("uri") {
+            Some(Json::Str(s)) => s.clone(),
+            Some(_) => return Err(err(
+                "buffer uri not a string")),
+            None => return Err(err(
+                "text gltf buffer without uri \
+                 (nothing to embed)")),
+        };
+        let (bytes, _mime) =
+            resolve_uri(uri.as_str(), &mut read)?;
+        if bytes.len() != declared {
+            return Err(err_at(
+                "buffer byteLength does not match \
+                 sidecar file", uri.as_str()));
+        }
+        align4(&mut bin);
+        bases.push(bin.len());
+        bin.extend_from_slice(&bytes[..]);
+        bi += 1;
+    }
+    // Relocate bufferViews onto the merged buffer.
+    if let Some(views) = root.get_mut("bufferViews") {
+        let views = as_arr_mut(Some(views),
+                               "bufferViews")?;
+        let mut vi = 0;
+        while vi < views.len() {
+            let buffer = match views[vi].get("buffer") {
+                Some(v) => count_of(
+                    Some(v), "bufferView.buffer")?,
+                None => 0,
+            };
+            if buffer >= bases.len() {
+                return Err(err(
+                    "bufferView buffer out of range"));
+            }
+            let offset = match views[vi]
+                .get("byteOffset")
+            {
+                Some(v) => count_of(
+                    Some(v), "bufferView.byteOffset")?,
+                None => 0,
+            };
+            views[vi].set("buffer", Json::Num(0.0));
+            views[vi].set(
+                "byteOffset",
+                Json::Num((bases[buffer] + offset) as f64));
+            vi += 1;
+        }
+    }
+    // Embed images: uri -> appended bytes + new
+    // bufferView + mimeType; bufferView images keep
+    // their (relocated) view.
+    let mut new_views: Vec<Json> = Vec::new();
+    let view_base = match root.get("bufferViews") {
+        Some(Json::Arr(items)) => items.len(),
+        _ => 0,
+    };
+    if let Some(images) = root.get_mut("images") {
+        let images = as_arr_mut(Some(images), "images")?;
+        let mut ii = 0;
+        while ii < images.len() {
+            let uri = match images[ii].get("uri") {
+                Some(Json::Str(s)) => Some(s.clone()),
+                Some(_) => return Err(err(
+                    "image uri not a string")),
+                None => None,
+            };
+            if let Some(uri) = uri {
+                if images[ii].get("bufferView").is_some() {
+                    return Err(err_at(
+                        "image has both uri and \
+                         bufferView", uri.as_str()));
+                }
+                let (bytes, mime) = resolve_uri(
+                    uri.as_str(), &mut read)?;
+                let mime = if mime.is_empty() {
+                    String::from(mime_of(uri.as_str())?)
+                } else {
+                    mime
+                };
+                align4(&mut bin);
+                let offset = bin.len();
+                bin.extend_from_slice(&bytes[..]);
+                new_views.push(Json::Obj(vec![
+                    (String::from("buffer"),
+                     Json::Num(0.0)),
+                    (String::from("byteOffset"),
+                     Json::Num(offset as f64)),
+                    (String::from("byteLength"),
+                     Json::Num(bytes.len() as f64)),
+                ]));
+                images[ii].remove("uri");
+                images[ii].set(
+                    "bufferView",
+                    Json::Num((view_base
+                               + new_views.len() - 1)
+                              as f64));
+                images[ii].set(
+                    "mimeType", Json::Str(mime));
+            }
+            ii += 1;
+        }
+    }
+    if !new_views.is_empty() {
+        match root.get_mut("bufferViews") {
+            Some(Json::Arr(items)) => {
+                let mut i = 0;
+                while i < new_views.len() {
+                    items.push(new_views[i].clone());
+                    i += 1;
+                }
+            }
+            _ => {
+                root.set("bufferViews",
+                         Json::Arr(new_views));
+            }
+        }
+    }
+    align4(&mut bin);
+    root.set("buffers", Json::Arr(vec![Json::Obj(vec![
+        (String::from("byteLength"),
+         Json::Num(bin.len() as f64)),
+    ])]));
+    // Serialize JSON + BIN into the GLB container.
+    let mut json_text = String::new();
+    write_json(&root, &mut json_text);
+    let mut json_bytes = json_text.into_bytes();
+    while json_bytes.len() % 4 != 0 {
+        json_bytes.push(b' ');
+    }
+    let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(b"glTF");
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&(total as u32).to_le_bytes());
+    out.extend_from_slice(
+        &(json_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"JSON");
+    out.extend_from_slice(&json_bytes[..]);
+    out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"BIN\0");
+    out.extend_from_slice(&bin[..]);
+    Ok(out)
+}
+
+fn write_json(v: &Json, out: &mut String) {
+    match v {
+        Json::Null => out.push_str("null"),
+        Json::Bool(true) => out.push_str("true"),
+        Json::Bool(false) => out.push_str("false"),
+        Json::Num(n) => {
+            if *n == n.floor() && n.abs() < 1.0e15 {
+                out.push_str(
+                    format!("{}", *n as i64).as_str());
+            } else {
+                // Shortest round-trip form; glTF
+                // factors/accessor min-max survive
+                // f64 text exactly.
+                out.push_str(format!("{}", n).as_str());
+            }
+        }
+        Json::Str(s) => write_json_string(s, out),
+        Json::Arr(items) => {
+            out.push('[');
+            let mut i = 0;
+            while i < items.len() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_json(&items[i], out);
+                i += 1;
+            }
+            out.push(']');
+        }
+        Json::Obj(pairs) => {
+            out.push('{');
+            let mut i = 0;
+            while i < pairs.len() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_json_string(pairs[i].0.as_str(), out);
+                out.push(':');
+                write_json(&pairs[i].1, out);
+                i += 1;
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn write_json_string(s: &str, out: &mut String) {
+    out.push('"');
+    let mut chars = s.chars();
+    loop {
+        match chars.next() {
+            None => break,
+            Some(c) => match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => {
+                    out.push_str(
+                        format!("\\u{:04x}", c as u32)
+                            .as_str());
+                }
+                c => out.push(c),
+            },
+        }
+    }
+    out.push('"');
+}
+
+pub fn selftest() -> MountResult<()> {
+    // Loose triangle: external bin + external png
+    // normalize to a GLB whose bounds read back and
+    // whose image/buffer uris are gone.
+    let gltf = "{\"asset\":{\"version\":\"2.0\"},\
+        \"scene\":0,\"scenes\":[{\"nodes\":[0]}],\
+        \"nodes\":[{\"name\":\"body\",\"mesh\":0}],\
+        \"meshes\":[{\"primitives\":[{\"attributes\":\
+        {\"POSITION\":0},\"material\":0}]}],\
+        \"materials\":[{\"pbrMetallicRoughness\":{\
+        \"baseColorTexture\":{\"index\":0}}}],\
+        \"textures\":[{\"source\":0}],\
+        \"images\":[{\"uri\":\"pic.png\"}],\
+        \"accessors\":[{\"bufferView\":0,\
+        \"componentType\":5126,\"count\":3,\
+        \"type\":\"VEC3\",\"min\":[0,0,0],\
+        \"max\":[1,1,0]}],\
+        \"bufferViews\":[{\"buffer\":0,\
+        \"byteLength\":36}],\
+        \"buffers\":[{\"uri\":\"tri.bin\",\
+        \"byteLength\":36}]}";
+    let bin = vec![0u8; 36];
+    let glb = normalize_gltf(gltf.as_bytes(), |path| {
+        match path {
+            "tri.bin" => Ok(bin.clone()),
+            "pic.png" => Ok(vec![0x89, b'P', b'N', b'G']),
+            other => Err(err_at("no sidecar", other)),
+        }
+    })?;
+    if &glb[0..4] != b"glTF" {
+        return Err(err("selftest: normalized not GLB"));
+    }
+    let (lo, hi) = crate::glb_bounds::glb_bounds_y_up(
+        &glb, Some("body"))?;
+    if lo != (0.0, 0.0, 0.0) || hi != (1.0, 1.0, 0.0) {
+        return Err(err("selftest: normalized bounds"));
+    }
+    let text = String::from_utf8_lossy(&glb[..])
+        .into_owned();
+    if text.contains("tri.bin") || text.contains("pic.png")
+        || !text.contains("image/png")
+    {
+        return Err(err(
+            "selftest: normalized uris not embedded"));
+    }
+    // Escaping uri refuses; missing sidecar refuses.
+    let bad = gltf.replace("tri.bin", "../tri.bin");
+    if normalize_gltf(bad.as_bytes(), |_p| {
+        Ok(vec![0u8; 36])
+    }).is_ok() {
+        return Err(err("selftest: escaping uri accepted"));
+    }
+    if normalize_gltf(gltf.as_bytes(), |p| {
+        Err(err_at("missing", p))
+    }).is_ok() {
+        return Err(err("selftest: missing sidecar accepted"));
+    }
+    Ok(())
+}

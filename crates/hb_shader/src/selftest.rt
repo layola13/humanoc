@@ -1,0 +1,176 @@
+// Selftests and negative probes for hb_shader.
+
+use crate::cache::{PipelineState, ShaderCache, ShaderLibrary};
+use crate::defs::{ShaderDefVal, ShaderDefs};
+use crate::error::{str_of, ShaderError, ShaderResult};
+use crate::params::{
+    BindGroupLayout, BindGroupLayoutEntry, BindingType, ShaderParameterSurface,
+    ShaderStages,
+};
+use crate::shader::{scan_imports, Shader, ShaderImport, ShaderRef, ValidateShader};
+
+fn check(ok: bool, what: &str) -> ShaderResult<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(ShaderError::named("selftest failed", what))
+    }
+}
+
+fn expect_err<T: Drop>(result: ShaderResult<T>, what: &str) -> ShaderResult<()> {
+    match result {
+        Ok(_) => Err(ShaderError::named("selftest expected failure", what)),
+        Err(_) => Ok(()),
+    }
+}
+
+pub fn run_all() -> ShaderResult<usize> {
+    let mut n = 0;
+
+    // Defs: canonical order independent of insertion, conflicts loud.
+    let a = ShaderDefs::from_vec(vec![
+        ShaderDefVal::UInt(str_of("MAX_LIGHTS"), 4),
+        ShaderDefVal::flag("VERTEX_UVS")?,
+    ])?;
+    let b = ShaderDefs::from_vec(vec![
+        ShaderDefVal::flag("VERTEX_UVS")?,
+        ShaderDefVal::UInt(str_of("MAX_LIGHTS"), 4),
+    ])?;
+    check(a == b, "defs canonical equality")?; n += 1;
+    check(a.canonical_key() == "MAX_LIGHTS=4u;VERTEX_UVS=true", "defs canonical key")?; n += 1;
+    expect_err(
+        ShaderDefs::from_vec(vec![
+            ShaderDefVal::Bool(str_of("X"), true),
+            ShaderDefVal::Bool(str_of("X"), false),
+        ]),
+        "conflicting def loud",
+    )?; n += 1;
+    expect_err(ShaderDefVal::flag("not a key"), "invalid def key loud")?; n += 1;
+    check(
+        ShaderDefs::from_vec(vec![
+            ShaderDefVal::flag("X")?,
+            ShaderDefVal::flag("X")?,
+        ])?.len() == 1,
+        "identical duplicate def dedups",
+    )?; n += 1;
+    expect_err(a.merged(&ShaderDefs::from_vec(vec![
+        ShaderDefVal::UInt(str_of("MAX_LIGHTS"), 8),
+    ])?), "merge conflict loud")?; n += 1;
+
+    // Import scanning: both syntaxes, dedup, malformed loud.
+    let imports = scan_imports("#import bevy_pbr::mesh_functions\n#import \"shaders/common.wgsl\"\nfn main() {}")?;
+    check(imports.len() == 2, "scan two imports")?; n += 1;
+    check(
+        imports[0] == ShaderImport::Custom(str_of("bevy_pbr::mesh_functions")),
+        "scan custom import",
+    )?; n += 1;
+    let wesl = scan_imports("import bevy_pbr::mesh_functions::{get_world_from_local};")?;
+    check(wesl.len() == 1, "scan wesl import")?; n += 1;
+    expect_err(scan_imports("#import"), "malformed import loud")?; n += 1;
+    expect_err(scan_imports("#import \"unterminated"), "unterminated import loud")?; n += 1;
+    expect_err(scan_imports("#import bad::seg-ment"), "invalid segment loud")?; n += 1;
+
+    // Shader construction and validation.
+    let shader = Shader::from_wgsl("fn main() {}", "shaders/skin.wgsl")?;
+    check(shader.import_path == ShaderImport::AssetPath(str_of("shaders/skin.wgsl")), "default import path")?; n += 1;
+    expect_err(Shader::from_wgsl("fn main() {}", "../escape.wgsl"), "dotdot path loud")?; n += 1;
+    expect_err(Shader::from_wgsl("fn main() {}", "/abs.wgsl"), "absolute path loud")?; n += 1;
+    expect_err(Shader::from_spirv(vec![1, 2, 3, 4], "s.spv"), "spirv magic loud")?; n += 1;
+    let mut spirv = Shader::from_spirv(vec![0x03, 0x02, 0x23, 0x07], "s.spv")?;
+    spirv.validate_shader = ValidateShader::Enabled;
+    expect_err(spirv.validate(), "spirv validation loud")?; n += 1;
+    expect_err(
+        Shader::from_wgsl("#import shaders/self.wgsl\nfn main() {}", "shaders/self.wgsl"),
+        "unquoted path import loud",
+    )?; n += 1;
+    let self_import2 = Shader::from_wgsl("#import \"shaders/self.wgsl\"\nfn main() {}", "shaders/self.wgsl")?;
+    expect_err(self_import2.validate(), "self import loud")?; n += 1;
+
+    // Library: duplicate, missing, cycle, order.
+    let mut lib = ShaderLibrary::new();
+    lib.register(Shader::from_wgsl("fn a() {}", "shaders/a.wgsl")?
+        .with_import_path(ShaderImport::Custom(str_of("lib::a")))?)?;
+    lib.register(Shader::from_wgsl("#import lib::a\nfn b() {}", "shaders/b.wgsl")?
+        .with_import_path(ShaderImport::Custom(str_of("lib::b")))?)?;
+    expect_err(
+        lib.register(Shader::from_wgsl("fn c() {}", "shaders/c.wgsl")?
+            .with_import_path(ShaderImport::Custom(str_of("lib::a")))?),
+        "duplicate import path loud",
+    )?; n += 1;
+    let order = lib.resolve_order(&ShaderImport::Custom(str_of("lib::b")))?;
+    check(order.len() == 2 && order[0] == "lib::a" && order[1] == "lib::b", "resolve order deps first")?; n += 1;
+    expect_err(
+        lib.resolve_order(&ShaderImport::Custom(str_of("lib::missing"))),
+        "missing import loud",
+    )?; n += 1;
+    let mut cyclic = ShaderLibrary::new();
+    cyclic.register(Shader::from_wgsl("#import lib::y\nfn x() {}", "shaders/x.wgsl")?
+        .with_import_path(ShaderImport::Custom(str_of("lib::x")))?)?;
+    cyclic.register(Shader::from_wgsl("#import lib::x\nfn y() {}", "shaders/y.wgsl")?
+        .with_import_path(ShaderImport::Custom(str_of("lib::y")))?)?;
+    expect_err(
+        cyclic.resolve_order(&ShaderImport::Custom(str_of("lib::x"))),
+        "import cycle loud",
+    )?; n += 1;
+
+    // Cache state machine.
+    let mut cache = ShaderCache::new();
+    let id1 = cache.request("shaders/skin.wgsl", &a)?;
+    let id2 = cache.request("shaders/skin.wgsl", &b)?;
+    check(id1 == id2, "cache dedups equal defs")?; n += 1;
+    let id3 = cache.request("shaders/skin.wgsl", &ShaderDefs::empty())?;
+    check(id3 != id1, "cache separates defs")?; n += 1;
+    check(cache.state(id1)? == PipelineState::Pending, "cache pending")?; n += 1;
+    cache.mark_failed(id1, "naga error")?;
+    expect_err(cache.mark_ready(id1), "failed then ready loud")?; n += 1;
+    cache.retry(id1)?;
+    cache.mark_ready(id1)?;
+    check(cache.state(id1)? == PipelineState::Ready, "cache ready after retry")?; n += 1;
+    expect_err(cache.retry(id1), "retry ready loud")?; n += 1;
+    expect_err(cache.state(999), "cache id oob loud")?; n += 1;
+    check(cache.invalidate("shaders/skin.wgsl") == 2, "invalidate count")?; n += 1;
+    check(cache.state(id1)? == PipelineState::Pending, "invalidate re-pends")?; n += 1;
+
+    // Parameter surface.
+    let mut layout = BindGroupLayout::new("material")?;
+    layout.add(BindGroupLayoutEntry {
+        binding: 0,
+        visibility: ShaderStages::FRAGMENT,
+        ty: BindingType::Uniform { min_binding_size: 64 },
+        name: Some(str_of("base_color")),
+    })?;
+    layout.add(BindGroupLayoutEntry {
+        binding: 1,
+        visibility: ShaderStages::FRAGMENT,
+        ty: BindingType::Texture {
+            dimension: str_of("d2"),
+            sample_kind: str_of("float"),
+        },
+        name: Some(str_of("base_color_texture")),
+    })?;
+    expect_err(layout.add(BindGroupLayoutEntry {
+        binding: 0,
+        visibility: ShaderStages::FRAGMENT,
+        ty: BindingType::Sampler { comparison: false },
+        name: None,
+    }), "duplicate binding loud")?; n += 1;
+    expect_err(layout.add(BindGroupLayoutEntry {
+        binding: 2,
+        visibility: ShaderStages::NONE,
+        ty: BindingType::Sampler { comparison: false },
+        name: None,
+    }), "empty visibility loud")?; n += 1;
+    expect_err(BindingType::Uniform { min_binding_size: 12 }.validate(), "uniform alignment loud")?; n += 1;
+    check(layout.describe() == "material: @binding(0) base_color:uniform @binding(1) base_color_texture:texture", "layout describe")?; n += 1;
+    let surface = ShaderParameterSurface {
+        name: str_of("skin_material"),
+        vertex_shader: ShaderRef::Default,
+        fragment_shader: ShaderRef::Path(str_of("shaders/skin.wgsl")),
+        bind_groups: vec![layout],
+        defs: ShaderDefs::empty(),
+    };
+    surface.validate()?; n += 1;
+    expect_err(ShaderRef::Path(str_of("../x.wgsl")).validate(), "shader ref path loud")?; n += 1;
+
+    Ok(n)
+}

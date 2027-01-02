@@ -1,0 +1,319 @@
+// Selftest: defaults, active rules, pass order, negative probes.
+
+use crate::chain::{
+    build_chain, chain_is_ordered, index_of, PassKind, BUILTIN_COUNT,
+    BUILTIN_ORDER,
+};
+use crate::params::{
+    post_err, CameraFrameConfig, HdrFormat, PostResult, SsaoType,
+};
+use crate::passes::{
+    bloom_needs_rebuild, bloom_plan, bloom_prefilter_scale,
+    effective_camera_jitter, fog_combine, fog_noise_offset,
+    fog_plan, frame_resources, halton, jitter_offset,
+    scaled_size, taa_blend_factor, taa_history_format, BlendMode,
+    Size, TaaHistory,
+};
+
+fn approx(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-9
+}
+
+fn check(cond: bool, msg: &'static str) -> PostResult<usize> {
+    if cond {
+        Ok(1)
+    } else {
+        Err(post_err(msg))
+    }
+}
+
+fn before(
+    cfg: &CameraFrameConfig,
+    a: PassKind,
+    b: PassKind,
+    msg: &'static str,
+) -> PostResult<usize> {
+    let r = build_chain(cfg)?;
+    match (index_of(&r.passes, a), index_of(&r.passes, b)) {
+        (Some(x), Some(y)) => check(x < y, msg),
+        _ => Err(post_err(msg)),
+    }
+}
+
+pub fn run_all() -> PostResult<usize> {
+    let mut n = 0usize;
+
+    // registration order table
+    n += check(BUILTIN_ORDER.len() == BUILTIN_COUNT
+                   && BUILTIN_COUNT == 11,
+               "builtin count 11")?;
+    n += check(BUILTIN_ORDER[0].0 == "taa"
+                   && BUILTIN_ORDER[5].0 == "volumetricFog"
+                   && BUILTIN_ORDER[6].0 == "bloom",
+               "builtin order taa..fog..bloom")?;
+
+    // defaults match upstream fields
+    let d = CameraFrameConfig::defaults();
+    n += check(d.rendering.render_target_scale == 1.0
+                   && d.rendering.samples == 1
+                   && d.rendering.sharpness == 0.0,
+               "rendering defaults")?;
+    n += check(!d.taa.enabled && d.taa.jitter == 1.0, "taa defaults")?;
+    n += check(d.bloom.intensity == 0.0 && d.bloom.blur_level == 16,
+               "bloom defaults inactive at intensity 0")?;
+    n += check(d.ssao.kind == SsaoType::None && d.ssao.samples == 12
+                   && d.ssao.radius == 30.0,
+               "ssao defaults")?;
+    n += check(d.vol_fog.steps == 24 && d.vol_fog.local_steps == 12
+                   && d.vol_fog.scale == 0.5
+                   && d.vol_fog.anisotropy == 0.6,
+               "volFog defaults")?;
+    n += check(d.validate().is_ok(), "defaults validate")?;
+
+    // default chain: scene + 5 compose + after, ordered
+    let r = build_chain(&d)?;
+    n += check(r.passes.len() == 7, "default chain 7 passes")?;
+    n += check(chain_is_ordered(&r.passes), "default chain ordered")?;
+    n += check(index_of(&r.passes, PassKind::BloomBlur).is_none(),
+               "no bloom pass at intensity 0")?;
+
+    // full chain: ssao combine + fog 3-pass + taa + bloom
+    let mut full = CameraFrameConfig::defaults();
+    full.ssao.kind = SsaoType::Combine;
+    full.vol_fog.enabled = true;
+    full.vol_fog.has_directional_light = true;
+    full.vol_fog.local_omni_lights = true;
+    full.vol_fog.clustered_lighting = true;
+    full.taa.enabled = true;
+    full.bloom.intensity = 0.05;
+    let fr = build_chain(&full)?;
+    n += check(chain_is_ordered(&fr.passes), "full chain ordered")?;
+    n += before(&full, PassKind::SsaoCombineBuffer,
+                PassKind::VolFogMainMarch, "ssao buffer before fog")?;
+    n += before(&full, PassKind::VolFogMainMarch,
+                PassKind::VolFogLocalMarch, "fog main before local")?;
+    n += before(&full, PassKind::VolFogLocalMarch,
+                PassKind::VolFogCombine, "fog local before combine")?;
+    n += before(&full, PassKind::VolFogCombine,
+                PassKind::TaaResolve, "fog before TAA resolve")?;
+    n += before(&full, PassKind::TaaResolve,
+                PassKind::BloomBlur, "TAA before bloom blur")?;
+    n += before(&full, PassKind::BloomBlur,
+                PassKind::ComposeHdr, "bloom blur before HDR compose")?;
+    n += before(&full, PassKind::ComposeScene,
+                PassKind::ComposeHdr, "scene slot before hdr slot")?;
+    n += before(&full, PassKind::ComposeHdr,
+                PassKind::ComposeToneMap, "hdr before tonemap")?;
+    n += before(&full, PassKind::ComposeToneMap,
+                PassKind::ComposeLdr, "tonemap before ldr")?;
+    // fog march at scale 0.5, combine full res
+    let mi = index_of(&fr.passes, PassKind::VolFogMainMarch).unwrap();
+    let ci = index_of(&fr.passes, PassKind::VolFogCombine).unwrap();
+    n += check(fr.passes[mi].scale == 0.5 && fr.passes[ci].scale == 1.0,
+               "fog march half res, combine full res")?;
+    n += check(fr.passes[mi].needs_depth, "fog march needs depth")?;
+
+    // lighting SSAO: prepass + preScene, before scene render
+    let mut lit = CameraFrameConfig::defaults();
+    lit.ssao.kind = SsaoType::Lighting;
+    n += before(&lit, PassKind::DepthPrepass,
+                PassKind::SsaoLighting, "prepass before ssao lighting")?;
+    n += before(&lit, PassKind::SsaoLighting,
+                PassKind::SceneRender, "ssao lighting before scene")?;
+
+    // bloom RGBA8 fallback: inactive + loud note
+    let mut ldr = full;
+    ldr.rendering.hdr_format = HdrFormat::Rgba8;
+    let lr = build_chain(&ldr)?;
+    n += check(index_of(&lr.passes, PassKind::BloomBlur).is_none()
+                   && !lr.notes.is_empty(),
+               "bloom off on RGBA8 with note")?;
+
+    // fog local without clustered: main only + note
+    let mut nc = full;
+    nc.vol_fog.clustered_lighting = false;
+    let nr = build_chain(&nc)?;
+    n += check(index_of(&nr.passes, PassKind::VolFogLocalMarch).is_none()
+                   && index_of(&nr.passes, PassKind::VolFogMainMarch)
+                       .is_some()
+                   && !nr.notes.is_empty(),
+               "local fog ignored without clustered, noted")?;
+
+    // fog non-perspective / no light: inactive
+    let mut ortho = full;
+    ortho.perspective = false;
+    let or = build_chain(&ortho)?;
+    n += check(index_of(&or.passes, PassKind::VolFogCombine).is_none(),
+               "fog off for ortho camera")?;
+
+    // disabled frame: scene + after only
+    let mut off = full;
+    off.enabled = false;
+    let ofr = build_chain(&off)?;
+    n += check(ofr.passes.len() == 2, "disabled frame 2 passes")?;
+
+    // negative probes: out-of-range + SSR blocked, loud
+    let mut bad = CameraFrameConfig::defaults();
+    bad.vol_fog.steps = 3;
+    n += check(build_chain(&bad).is_err(), "steps<4 rejected")?;
+    bad = CameraFrameConfig::defaults();
+    bad.vol_fog.anisotropy = 0.99;
+    n += check(build_chain(&bad).is_err(), "anisotropy>0.95 rejected")?;
+    bad = CameraFrameConfig::defaults();
+    bad.rendering.samples = 8;
+    n += check(build_chain(&bad).is_err(), "samples>4 rejected")?;
+    bad = CameraFrameConfig::defaults();
+    bad.rendering.render_target_scale = 0.05;
+    n += check(build_chain(&bad).is_err(), "rtScale<0.1 rejected")?;
+    bad = CameraFrameConfig::defaults();
+    bad.ssr.enabled = true;
+    n += check(build_chain(&bad).is_err(), "ssr enabled BLOCKED loud")?;
+    bad = CameraFrameConfig::defaults();
+    bad.bloom.intensity = f64::NAN;
+    n += check(build_chain(&bad).is_err(), "NaN rejected")?;
+    bad = CameraFrameConfig::defaults();
+    bad.taa.jitter = 1.5;
+    n += check(build_chain(&bad).is_err(),
+               "taa.jitter>1 rejected (upstream 0..=1)")?;
+    bad = CameraFrameConfig::defaults();
+    bad.bloom.intensity = 0.5;
+    n += check(build_chain(&bad).is_err(),
+               "bloom.intensity>0.1 rejected (upstream range)")?;
+
+    // ---- passes.rt deepening: sizes / resources / TAA ----
+    let out = Size::new(1920, 1080).unwrap();
+    n += check(scaled_size(out, 0.5).unwrap()
+                   == Size { width: 960, height: 540 },
+               "scaled_size half")?;
+    n += check(scaled_size(Size::new(853, 479).unwrap(), 0.5)
+                   .unwrap() == Size { width: 426, height: 239 },
+               "scaled_size floors odd sizes")?;
+    n += check(scaled_size(out, 0.0).is_err()
+                   && Size::new(0, 10).is_err(),
+               "zero scale/size rejected loud")?;
+    let res = frame_resources(&full);
+    n += check(res.depth && res.scene_color_half
+                   && res.scene_target && !res.prepass_depth,
+               "full frame resources depth+half+target")?;
+    let mut hq = full;
+    hq.bloom.high_quality = true;
+    n += check(!frame_resources(&hq).scene_color_half,
+               "bloom highQuality needs no half resource")?;
+    n += check(frame_resources(&off).depth == false,
+               "disabled frame demands no resources")?;
+    n += check(effective_camera_jitter(&full) == 1.0
+                   && effective_camera_jitter(&off) == 0.0,
+               "camera jitter from active TAA, reset disabled")?;
+    n += check(approx(halton(1, 2), 0.5)
+                   && approx(halton(2, 2), 0.25)
+                   && approx(halton(3, 2), 0.75)
+                   && approx(halton(1, 3), 1.0 / 3.0),
+               "halton(2,3) first entries")?;
+    let j0 = jitter_offset(0, 1.0, out);
+    n += check(approx(j0.0, 0.0)
+                   && approx(j0.1, (2.0 / 3.0 - 1.0) / 1080.0),
+               "jitter offset frame0 = (0,-1/3/height)")?;
+    n += check(jitter_offset(7, 0.0, out) == (0.0, 0.0),
+               "jitter 0 = no offset")?;
+    n += check(taa_history_format((true, true), HdrFormat::Rg11b10f)
+                   == HdrFormat::Rgba16f
+                   && taa_history_format((false, true),
+                                         HdrFormat::Rg11b10f)
+                       == HdrFormat::Rgba32f
+                   && taa_history_format((false, false),
+                                         HdrFormat::Rg11b10f)
+                       == HdrFormat::Rg11b10f,
+               "history at-least-half-float preference")?;
+    let mut hist = TaaHistory::new(&full, out, out, (true, false));
+    let f1 = hist.advance();
+    let f2 = hist.advance();
+    n += check(f1 == (1, 0) && f2 == (0, 1) && hist.frames == 2,
+               "history ping-pong write/read swap")?;
+    let mut up = full;
+    up.taa.upscale = true;
+    up.rendering.render_target_scale = 0.5;
+    let scene_half = scaled_size(out, 0.5).unwrap();
+    n += check(TaaHistory::new(&up, scene_half, out, (true, false))
+                   .size == out,
+               "upscale history at target size")?;
+    n += check(approx(taa_blend_factor(false, 1.0, 0.0, true), 0.05)
+                   && approx(taa_blend_factor(true, 0.5, 0.0, true),
+                             0.05)
+                   && approx(taa_blend_factor(false, 1.0, 32.0, true),
+                             0.5)
+                   && approx(taa_blend_factor(false, 1.0, 16.0, true),
+                             0.275)
+                   && taa_blend_factor(false, 1.0, 0.0, false) == 1.0,
+               "taa blend base/upscale/motion/outside")?;
+
+    // ---- bloom plan ----
+    let bp = bloom_plan(&full, out)?.unwrap();
+    n += check(bp.source == Size { width: 960, height: 540 }
+                   && bp.levels == 9 && bp.down_passes == 9
+                   && bp.up_passes == 8 && !bp.prefilter
+                   && !bp.remove_invalid,
+               "bloom half source, levels clamp log2(540)=9")?;
+    n += check(bp.level_sizes[0] == Size { width: 480, height: 270 }
+                   && bp.level_sizes[8].height == 1,
+               "bloom level sizes halve to 1px")?;
+    let bph = bloom_plan(&hq, out)?.unwrap();
+    n += check(bph.source == out && bph.effective_blur_level == 17
+                   && bph.levels == 10 && bph.remove_invalid,
+               "bloom HQ full source blurLevel+1 removeInvalid")?;
+    let mut thr = full;
+    thr.bloom.threshold = 2.0;
+    let bpt = bloom_plan(&thr, out)?.unwrap();
+    n += check(bpt.prefilter && approx(bpt.knee, 1.0)
+                   && bloom_needs_rebuild(&bp, &bpt)
+                   && !bloom_needs_rebuild(&bp, &bp),
+               "prefilter on first down, knee=threshold/2, rebuild")?;
+    n += check(bloom_plan(&d, out)?.is_none(),
+               "no bloom plan at intensity 0")?;
+    // bright texel keeps (lum-threshold)/lum of itself
+    n += check(approx(bloom_prefilter_scale((4.0, 0.0, 0.0), 2.0), 0.5)
+                   && approx(bloom_prefilter_scale((0.5, 0.0, 0.0), 2.0),
+                             0.0)
+                   && approx(bloom_prefilter_scale((0.1, 0.0, 0.0), 0.0),
+                             1.0),
+               "soft-knee scale above/below/zero threshold")?;
+
+    // ---- fog three-pass plan ----
+    let fp = fog_plan(&full, out, (true, false), 3)?.unwrap();
+    n += check(fp.passes.len() == 3
+                   && fp.fog_size == Size { width: 960, height: 540 }
+                   && fp.format == HdrFormat::Rgba16f
+                   && fp.passes[0].blend
+                       == BlendMode::ReplaceClearAlphaOne
+                   && fp.passes[1].blend
+                       == BlendMode::AdditiveRgbPreserveAlpha
+                   && fp.passes[2].size == out
+                   && fp.passes[0].steps == 24
+                   && fp.passes[1].steps == 12,
+               "fog 3 passes sizes/blends/steps")?;
+    n += check(approx(fp.noise_offset, 3.0 * 0.618034)
+                   && fp.temporal_dither
+                   && fog_noise_offset(3, false) == 0.0
+                   && approx(fog_noise_offset(16, true), 0.0),
+               "fog noise cycles 16 only with TAA")?;
+    // local-only fog: main pass still runs (ambient+alpha)
+    let mut local_only = full;
+    local_only.vol_fog.has_directional_light = false;
+    let fl = fog_plan(&local_only, out, (false, false), 0)?.unwrap();
+    n += check(fl.passes.len() == 3
+                   && fl.format == HdrFormat::Rgba8,
+               "local-only fog keeps main pass, RGBA8 fallback")?;
+    let lr2 = build_chain(&local_only)?;
+    n += check(index_of(&lr2.passes, PassKind::VolFogMainMarch)
+                   .is_some(),
+               "chain keeps fog main without directional light")?;
+    n += check(fog_combine((1.0, 2.0, 3.0), (0.1, 0.2, 0.3), 0.5)
+                   == (0.6, 1.2, 1.8),
+               "fog combine scene*T+inscatter")?;
+    n += check(fog_plan(&d, out, (true, false), 0)?.is_none(),
+               "no fog plan when disabled")?;
+
+    // exec-plan / uniform / CPU-reference / contract surface
+    n += crate::selftest_exec::run_exec()?;
+
+    Ok(n)
+}

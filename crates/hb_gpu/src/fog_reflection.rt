@@ -1,0 +1,812 @@
+// hb_gpu::fog_reflection — reflection-segment fog marching
+// on the GPU (docs/FOG_CHANNEL.md section 4 "reflection rays
+// also march", section 11 contract, section 14 GPU landing).
+// Pure: contract validation, uniform packing, CPU mirror of
+// the segment integrator, analytic closed form, probe cases
+// and readback criteria. No Vulkan, no extern (sys.rt stays
+// the only FFI surface); fog_reflection_frame.rt owns the
+// pipeline that consumes these bytes, fog_reflection_spirv.rt
+// owns the hand-assembled shader.
+//
+// Contract (identical to crates/hb_volumetric_fog
+// src/reflection.rt and shaders/volumetric_fog_reflection.*):
+// origin is the reflection point already offset off the
+// reflector by the caller (hit + normal * 0.001); direction
+// is the unit reflected direction and is the HG view
+// direction; segment_length d2 is metres to the reflected
+// hit, truncated to max_distance; environment reflection has
+// d2 == max_distance exactly and hit_radiance is the sky.
+// Output vec4(L_refl_fogged, T(d2)) with
+//   L_refl_fogged = L_ins_refl(d2) + T(d2) * L_hit.
+// The caller composites L_pixel = L_ins(d1) + T(d1) *
+// (surface + weight * L_refl_fogged); that composite is not
+// run here (probe frame has no primary segment yet).
+//
+// Bindings (registered GLSL form): set0/binding0 = 720B
+// FogParams (byte layout identical to the march uniform,
+// fog_pass offsets; camera fields unused and packed zero,
+// shadow_view_proj identity), set0/binding2 = 48B
+// ReflectionSegment. Binding1 (directional shadow) is
+// unbound in the hand SPIR-V form, same registered residual
+// as the primary march: shadow factor is 1, shafts are
+// cone-shaped only, no shadow atlas yet. Descriptor layout
+// declares bindings 0 and 2 only, so the numbering matches
+// the registered shader contract.
+//
+// Glossy / multi-bounce reflection inside bob is BLOCKED,
+// registered, not faked: bob exposes no per-bounce ray or
+// path-length surface, so there is no true segment to march.
+// pack_reflection_segment_uniform refuses Glossy loud (the
+// primary gate, before dispatch); the shader additionally
+// returns the fail-close sentinel vec4(0,0,0,-1) for kind 2
+// and any contract violation, probed by mutating packed
+// bytes past the CPU gate (defence in depth). The probe
+// readback is RGBA8, where alpha -1 clamps to 0, so the
+// sentinel gate there is the all-zero byte pattern; valid
+// probe cases keep T well above 0 so they cannot alias it.
+// A production RGBA16F reflection buffer would preserve -1
+// verbatim (registered residual, same form as the march
+// fog buffer).
+//
+// Sigma = 0 is packable here, unlike pack_march_uniform:
+// the reflection pass must be able to prove the no-fog
+// identity (inscatter exactly 0, fogged hit = hit, T = 1)
+// on the GPU, and a caller dispatching per-reflector may
+// not be able to skip the pass the way the primary march
+// skips a disabled plan. No default sigma is invented:
+// sigma is stated by the caller, verbatim, 0 included.
+//
+// bob remains the sole acceptance truth; GPU reflection
+// frames enter no preview/ledger/verify.
+
+use crate::fog_pass::{
+    fog_pass_err, validate_fog_lights, FogLightInput, FogPassResult,
+    FOG_EARLY_EXIT_T, FOG_LIGHT_BYTES, MARCH_UNIFORM_BYTES, OFF_AMBIENT,
+    OFF_HEIGHT, OFF_LIGHTS, OFF_LIGHT_COUNT,
+    OFF_SHADOW_VIEW_PROJ, OFF_SIGMA_ALBEDO_G_INTENSITY, OFF_TINT_FRAME,
+};
+
+/// Segment uniform: three vec4s, std140, registered layout.
+pub const REFLECTION_SEGMENT_UNIFORM_BYTES: usize = 48;
+pub const OFF_REFL_ORIGIN: usize = 0;
+pub const OFF_REFL_DIR_LENGTH: usize = 16;
+pub const OFF_REFL_HIT_KIND: usize = 32;
+/// Descriptor bindings, registered GLSL numbering. Binding1
+/// shadow is unbound in the SPIR-V form (header residual).
+pub const REFLECTION_FOG_PARAMS_BINDING: u32 = 0;
+pub const REFLECTION_SHADOW_BINDING: u32 = 1;
+pub const REFLECTION_SEGMENT_BINDING: u32 = 2;
+/// Registered origin offset off the reflector, metres
+/// (reflection.rt REFLECTION_ORIGIN_EPSILON, caller side).
+pub const REFLECTION_ORIGIN_EPSILON: f32 = 0.001;
+/// Fail-close sentinel alpha; a real march never returns
+/// negative transmittance.
+pub const REFLECTION_SENTINEL_ALPHA: f32 = -1.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ReflectionKind {
+    Planar,
+    Environment,
+    /// bob-internal glossy path: blocked, refused loud.
+    Glossy,
+}
+
+impl ReflectionKind {
+    pub fn code(&self) -> f32 {
+        match *self {
+            ReflectionKind::Planar => 0.0,
+            ReflectionKind::Environment => 1.0,
+            ReflectionKind::Glossy => 2.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReflectionSegmentInput {
+    pub kind: ReflectionKind,
+    /// Reflection point, already offset off the surface.
+    pub origin: [f32; 3],
+    /// Unit reflected direction (HG view direction).
+    pub direction: [f32; 3],
+    /// d2 metres to the reflected hit (Environment: exactly
+    /// max_distance). Planar d2 > max_distance truncates.
+    pub segment_length: f32,
+    /// Fog-off reflected hit radiance, linear HDR >= 0.
+    pub hit_radiance: [f32; 3],
+}
+
+/// Fog quantities for the reflection march. Same semantics
+/// and ranges as the primary march presentation/params;
+/// sigma stated verbatim, 0 allowed (header).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReflectionFogParams {
+    pub sigma: f32,
+    pub albedo: f32,
+    pub anisotropy_g: f32,
+    pub intensity: f32,
+    pub height_base: f32,
+    pub height_falloff: f32,
+    pub max_distance: f32,
+    pub steps: u32,
+    pub ambient_color: [f32; 3],
+    pub ambient_intensity: f32,
+    pub tint: [f32; 3],
+    /// IGN jitter enable (light_count.y); false = centre rule.
+    pub jitter: bool,
+}
+
+fn finite3(v: [f32; 3]) -> bool {
+    v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
+}
+
+fn len3(v: [f32; 3]) -> f32 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+pub fn validate_reflection_params(
+    p: &ReflectionFogParams,
+) -> FogPassResult<()> {
+    if !p.sigma.is_finite() || p.sigma < 0.0 {
+        return Err(fog_pass_err("reflection fog sigma must be finite >= 0"));
+    }
+    if !(p.albedo >= 0.0 && p.albedo <= 1.0) {
+        return Err(fog_pass_err("reflection fog albedo out of [0,1]"));
+    }
+    if !(p.anisotropy_g > -1.0 && p.anisotropy_g < 1.0) {
+        return Err(fog_pass_err("reflection fog g out of (-1,1)"));
+    }
+    if !p.height_base.is_finite() || !p.height_falloff.is_finite()
+        || p.height_falloff < 0.0
+    {
+        return Err(fog_pass_err(
+            "reflection fog height falloff must be finite >= 0"));
+    }
+    if !(p.max_distance > 0.0 && p.max_distance.is_finite()) {
+        return Err(fog_pass_err(
+            "reflection fog max_distance must be finite > 0"));
+    }
+    if p.steps < 4 || p.steps > 128 {
+        return Err(fog_pass_err("reflection fog steps out of 4..=128"));
+    }
+    if !p.intensity.is_finite() || p.intensity < 0.0
+        || !p.ambient_intensity.is_finite() || p.ambient_intensity < 0.0
+    {
+        return Err(fog_pass_err(
+            "reflection fog intensities must be finite >= 0"));
+    }
+    if !finite3(p.ambient_color) || !finite3(p.tint) {
+        return Err(fog_pass_err(
+            "reflection fog ambient/tint must be finite"));
+    }
+    let mut i = 0usize;
+    while i < 3 {
+        if p.tint[i] < 0.0 {
+            return Err(fog_pass_err("reflection fog tint must be >= 0"));
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+pub fn validate_reflection_segment(
+    seg: &ReflectionSegmentInput,
+    max_distance: f32,
+) -> FogPassResult<()> {
+    if seg.kind == ReflectionKind::Glossy {
+        return Err(fog_pass_err(
+            "glossy reflection fog blocked: bob exposes no \
+             per-bounce path length"));
+    }
+    if !finite3(seg.origin) || !finite3(seg.direction) {
+        return Err(fog_pass_err(
+            "reflection segment origin/direction must be finite"));
+    }
+    if (len3(seg.direction) - 1.0).abs() > 0.001 {
+        return Err(fog_pass_err(
+            "reflection direction must be unit (d2 is metres \
+             along it; never silently normalised)"));
+    }
+    if !seg.segment_length.is_finite() || seg.segment_length < 0.0 {
+        return Err(fog_pass_err(
+            "reflection segment_length d2 must be finite >= 0"));
+    }
+    if !finite3(seg.hit_radiance)
+        || seg.hit_radiance[0] < 0.0
+        || seg.hit_radiance[1] < 0.0
+        || seg.hit_radiance[2] < 0.0
+    {
+        return Err(fog_pass_err(
+            "reflection hit_radiance must be finite >= 0"));
+    }
+    if seg.kind == ReflectionKind::Environment
+        && (seg.segment_length - max_distance).abs() > 0.001
+    {
+        return Err(fog_pass_err(
+            "environment reflection d2 must equal max_distance"));
+    }
+    Ok(())
+}
+
+fn put_f32(buf: &mut [u8], offset: usize, v: f32) {
+    let bytes = v.to_le_bytes();
+    let mut i = 0usize;
+    while i < 4 {
+        buf[offset + i] = bytes[i];
+        i += 1;
+    }
+}
+
+fn put_vec4(buf: &mut [u8], offset: usize, v: [f32; 4]) {
+    let mut i = 0usize;
+    while i < 4 {
+        put_f32(buf, offset + i * 4, v[i]);
+        i += 1;
+    }
+}
+
+/// Pack the 720B FogParams block at binding0. Layout is
+/// pack_march_uniform's byte for byte (fog_pass offsets);
+/// camera vec4s are zero (unused by the reflection shader)
+/// and shadow_view_proj is identity (binding1 unbound).
+/// Sigma 0 packs fine (header); lights are validated by the
+/// shared fog_pass gate (cap 8, loud, never truncated).
+pub fn pack_reflection_fog_uniform(
+    p: &ReflectionFogParams,
+    lights: &[FogLightInput],
+    frame_index: u32,
+) -> FogPassResult<Vec<u8>> {
+    validate_reflection_params(p)?;
+    validate_fog_lights(lights)?;
+    let mut buf = vec![0u8; MARCH_UNIFORM_BYTES];
+    put_vec4(&mut buf, OFF_SIGMA_ALBEDO_G_INTENSITY,
+        [p.sigma, p.albedo, p.anisotropy_g, p.intensity]);
+    put_vec4(&mut buf, OFF_HEIGHT,
+        [p.height_base, p.height_falloff, p.max_distance,
+         p.steps as f32]);
+    put_vec4(&mut buf, OFF_AMBIENT,
+        [p.ambient_color[0], p.ambient_color[1],
+         p.ambient_color[2], p.ambient_intensity]);
+    put_vec4(&mut buf, OFF_TINT_FRAME,
+        [p.tint[0], p.tint[1], p.tint[2], frame_index as f32]);
+    // Camera offsets stay zero; shadow identity diagonal.
+    let mut c = 0usize;
+    while c < 4 {
+        put_f32(&mut buf, OFF_SHADOW_VIEW_PROJ + (c * 4 + c) * 4, 1.0);
+        c += 1;
+    }
+    put_vec4(&mut buf, OFF_LIGHT_COUNT,
+        [lights.len() as f32, if p.jitter { 1.0 } else { 0.0 },
+         0.0, 0.0]);
+    let mut li = 0usize;
+    while li < lights.len() {
+        let l = lights[li];
+        let base = OFF_LIGHTS + li * FOG_LIGHT_BYTES;
+        put_vec4(&mut buf, base,
+            [l.pos_or_dir[0], l.pos_or_dir[1], l.pos_or_dir[2],
+             l.kind as f32]);
+        put_vec4(&mut buf, base + 16,
+            [l.direction[0], l.direction[1], l.direction[2],
+             if l.volumetric { 1.0 } else { 0.0 }]);
+        put_vec4(&mut buf, base + 32,
+            [l.color_times_intensity[0],
+             l.color_times_intensity[1],
+             l.color_times_intensity[2], l.cos_outer]);
+        put_vec4(&mut buf, base + 48, [l.cos_inner, 0.0, 0.0, 0.0]);
+        li += 1;
+    }
+    Ok(buf)
+}
+
+/// Pack the 48B ReflectionSegment block at binding2.
+/// Glossy is refused here, loud, before any dispatch.
+pub fn pack_reflection_segment_uniform(
+    seg: &ReflectionSegmentInput,
+    max_distance: f32,
+) -> FogPassResult<Vec<u8>> {
+    validate_reflection_segment(seg, max_distance)?;
+    let mut buf = vec![0u8; REFLECTION_SEGMENT_UNIFORM_BYTES];
+    put_vec4(&mut buf, OFF_REFL_ORIGIN,
+        [seg.origin[0], seg.origin[1], seg.origin[2], 0.0]);
+    put_vec4(&mut buf, OFF_REFL_DIR_LENGTH,
+        [seg.direction[0], seg.direction[1], seg.direction[2],
+         seg.segment_length]);
+    put_vec4(&mut buf, OFF_REFL_HIT_KIND,
+        [seg.hit_radiance[0], seg.hit_radiance[1],
+         seg.hit_radiance[2], seg.kind.code()]);
+    Ok(buf)
+}
+
+/// Henyey-Greenstein phase, identical to params.rt /
+/// shaders (INV_4PI literal pinned by registry tokens).
+pub fn reflection_hg_phase(cos_theta: f32, g: f32) -> f32 {
+    let c = if cos_theta > 1.0 {
+        1.0
+    } else if cos_theta < -1.0 {
+        -1.0
+    } else {
+        cos_theta
+    };
+    let denom = 1.0 + g * g - 2.0 * g * c;
+    0.07957747 * (1.0 - g * g) / (denom * denom.sqrt())
+}
+
+/// Density at height z, identical to params.rt density_at.
+pub fn reflection_density_at(p: &ReflectionFogParams, z: f32) -> f32 {
+    if p.height_falloff == 0.0 {
+        return p.sigma;
+    }
+    let above = if p.height_base > 0.0 {
+        let d = z - p.height_base;
+        if d > 0.0 { d } else { 0.0 }
+    } else {
+        z
+    };
+    p.sigma * (-(p.height_falloff * above)).exp()
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = (x - edge0) / (edge1 - edge0);
+    let c = if t < 0.0 {
+        0.0
+    } else if t > 1.0 {
+        1.0
+    } else {
+        t
+    };
+    c * c * (3.0 - 2.0 * c)
+}
+
+/// One light's source contribution at a sample point, shader
+/// form (shadow factor 1: binding1 unbound, header).
+fn light_source(
+    p: &ReflectionFogParams,
+    light: &FogLightInput,
+    point: [f32; 3],
+    view_dir: [f32; 3],
+) -> [f32; 3] {
+    if !light.volumetric {
+        return [0.0, 0.0, 0.0];
+    }
+    if light.kind == 0 {
+        let l_len = len3(light.pos_or_dir);
+        let l = [
+            light.pos_or_dir[0] / l_len,
+            light.pos_or_dir[1] / l_len,
+            light.pos_or_dir[2] / l_len,
+        ];
+        let phase = reflection_hg_phase(dot3(view_dir, l), p.anisotropy_g);
+        return [
+            light.color_times_intensity[0] * phase,
+            light.color_times_intensity[1] * phase,
+            light.color_times_intensity[2] * phase,
+        ];
+    }
+    let to_light = [
+        light.pos_or_dir[0] - point[0],
+        light.pos_or_dir[1] - point[1],
+        light.pos_or_dir[2] - point[2],
+    ];
+    let d = len3(to_light);
+    if d <= 0.0 {
+        return [0.0, 0.0, 0.0];
+    }
+    let l = [to_light[0] / d, to_light[1] / d, to_light[2] / d];
+    let mut cone = 1.0f32;
+    if light.kind == 2 {
+        let dir_len = len3(light.direction);
+        let axis = [
+            light.direction[0] / dir_len,
+            light.direction[1] / dir_len,
+            light.direction[2] / dir_len,
+        ];
+        let cos_cone = dot3(axis, [-l[0], -l[1], -l[2]]);
+        if cos_cone <= light.cos_outer {
+            return [0.0, 0.0, 0.0];
+        }
+        cone = smoothstep(light.cos_outer, light.cos_inner, cos_cone);
+    }
+    let phase = reflection_hg_phase(dot3(view_dir, l), p.anisotropy_g);
+    let k = phase * cone / (d * d);
+    [
+        light.color_times_intensity[0] * k,
+        light.color_times_intensity[1] * k,
+        light.color_times_intensity[2] * k,
+    ]
+}
+
+/// CPU mirror of the shader segment march: same integrator,
+/// same early exit, jitter01 in [0,1) (0.5 = centre rule).
+/// Returns vec4(L_refl_fogged, T). Glossy/contract errors
+/// are loud, never a sentinel (the sentinel is shader-side
+/// defence in depth only).
+pub fn march_reflection_cpu(
+    p: &ReflectionFogParams,
+    seg: &ReflectionSegmentInput,
+    lights: &[FogLightInput],
+    jitter01: f32,
+) -> FogPassResult<[f32; 4]> {
+    validate_reflection_params(p)?;
+    validate_reflection_segment(seg, p.max_distance)?;
+    validate_fog_lights(lights)?;
+    if !jitter01.is_finite() || jitter01 < 0.0 || jitter01 >= 1.0 {
+        return Err(fog_pass_err("reflection jitter01 must be in [0,1)"));
+    }
+    let effective = if seg.segment_length > p.max_distance {
+        p.max_distance
+    } else {
+        seg.segment_length
+    };
+    if effective <= 0.0 || p.sigma == 0.0 {
+        return Ok([
+            seg.hit_radiance[0], seg.hit_radiance[1],
+            seg.hit_radiance[2], 1.0,
+        ]);
+    }
+    let ds = effective / (p.steps as f32);
+    let mut inscatter = [0.0f32; 3];
+    let mut t_acc = 1.0f32;
+    let mut i = 0u32;
+    while i < p.steps {
+        let s = ((i as f32) + jitter01) * ds;
+        let point = [
+            seg.origin[0] + seg.direction[0] * s,
+            seg.origin[1] + seg.direction[1] * s,
+            seg.origin[2] + seg.direction[2] * s,
+        ];
+        let sigma_i = reflection_density_at(p, point[2]);
+        let mut source = [
+            p.ambient_color[0] * p.ambient_intensity,
+            p.ambient_color[1] * p.ambient_intensity,
+            p.ambient_color[2] * p.ambient_intensity,
+        ];
+        let mut li = 0usize;
+        while li < lights.len() {
+            let add = light_source(p, &lights[li], point, seg.direction);
+            source = [
+                source[0] + add[0],
+                source[1] + add[1],
+                source[2] + add[2],
+            ];
+            li += 1;
+        }
+        let d_t = (-(sigma_i * ds)).exp();
+        let k = t_acc * p.albedo * p.intensity * (1.0 - d_t);
+        inscatter[0] += k * p.tint[0] * source[0];
+        inscatter[1] += k * p.tint[1] * source[1];
+        inscatter[2] += k * p.tint[2] * source[2];
+        t_acc *= d_t;
+        if t_acc < FOG_EARLY_EXIT_T {
+            break;
+        }
+        i += 1;
+    }
+    Ok([
+        inscatter[0] + t_acc * seg.hit_radiance[0],
+        inscatter[1] + t_acc * seg.hit_radiance[1],
+        inscatter[2] + t_acc * seg.hit_radiance[2],
+        t_acc,
+    ])
+}
+
+/// Closed form for uniform density (height_falloff = 0) and
+/// a constant source S along the segment (ambient +
+/// directional lights): the segment integral telescopes at
+/// any step count to albedo*intensity*(1-T)*tint*S with
+/// T = exp(-sigma * min(d2, max_distance)). This is the
+/// analytic the mirror/truncation/environment GPU probes
+/// are judged against; it is not the shader's algorithm.
+pub fn analytic_uniform_fogged(
+    p: &ReflectionFogParams,
+    seg: &ReflectionSegmentInput,
+    source: [f32; 3],
+) -> [f32; 4] {
+    let effective = if seg.segment_length > p.max_distance {
+        p.max_distance
+    } else {
+        seg.segment_length
+    };
+    let t = (-(p.sigma * effective)).exp();
+    let k = p.albedo * p.intensity * (1.0 - t);
+    [
+        k * p.tint[0] * source[0] + t * seg.hit_radiance[0],
+        k * p.tint[1] * source[1] + t * seg.hit_radiance[1],
+        k * p.tint[2] * source[2] + t * seg.hit_radiance[2],
+        t,
+    ]
+}
+
+/// One GPU probe case: packed uniforms + expected vec4.
+/// expected is analytic (mirror/no-fog/truncation/
+/// environment) or CPU-mirror (point/spot + height, where
+/// no closed form exists); `basis` says which, in the open.
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct ReflectionProbeCase {
+    pub name: &'static str,
+    pub basis: &'static str,
+    pub fog_uniform: Vec<u8>,
+    pub segment_uniform: Vec<u8>,
+    pub expected: [f32; 4],
+    /// True: shader must return the fail-close sentinel,
+    /// read back as all-zero RGBA8 bytes (header).
+    pub sentinel: bool,
+}
+
+pub fn probe_params(sigma: f32) -> ReflectionFogParams {
+    ReflectionFogParams {
+        sigma,
+        albedo: 0.5,
+        anisotropy_g: 0.5,
+        intensity: 1.0,
+        height_base: 0.0,
+        height_falloff: 0.0,
+        max_distance: 30.0,
+        steps: 32,
+        ambient_color: [0.25, 0.35, 0.55],
+        ambient_intensity: 0.8,
+        tint: [1.0, 1.0, 1.0],
+        jitter: false,
+    }
+}
+
+pub fn mirror_segment(
+    kind: ReflectionKind,
+    d2: f32,
+    hit: [f32; 3],
+) -> ReflectionSegmentInput {
+    ReflectionSegmentInput {
+        kind,
+        origin: [0.0, 5.0, 1.6],
+        direction: [0.0, 1.0, 0.0],
+        segment_length: d2,
+        hit_radiance: hit,
+    }
+}
+
+pub fn dir_light_ahead() -> FogLightInput {
+    FogLightInput {
+        kind: 0,
+        // Unit dir to light; dot with refl_dir (0,1,0) = 0.8,
+        // HG forward lobe at g = 0.5.
+        pos_or_dir: [0.0, 0.8, 0.6],
+        direction: [0.0, 0.0, 0.0],
+        cos_inner: 0.0,
+        cos_outer: 0.0,
+        color_times_intensity: [1.2, 0.9, 0.6],
+        volumetric: true,
+    }
+}
+
+/// Constant source for the analytic cases: ambient plus the
+/// directional light's HG term along the reflected ray.
+pub fn analytic_source(p: &ReflectionFogParams) -> [f32; 3] {
+    let light = dir_light_ahead();
+    let phase = reflection_hg_phase(0.8, p.anisotropy_g);
+    [
+        p.ambient_color[0] * p.ambient_intensity
+            + light.color_times_intensity[0] * phase,
+        p.ambient_color[1] * p.ambient_intensity
+            + light.color_times_intensity[1] * phase,
+        p.ambient_color[2] * p.ambient_intensity
+            + light.color_times_intensity[2] * phase,
+    ]
+}
+
+fn make_case(
+    name: &'static str,
+    basis: &'static str,
+    p: &ReflectionFogParams,
+    seg: &ReflectionSegmentInput,
+    lights: &[FogLightInput],
+    expected: [f32; 4],
+) -> FogPassResult<ReflectionProbeCase> {
+    Ok(ReflectionProbeCase {
+        name,
+        basis,
+        fog_uniform: pack_reflection_fog_uniform(p, lights, 0)?,
+        segment_uniform: pack_reflection_segment_uniform(
+            seg, p.max_distance)?,
+        expected,
+        sentinel: false,
+    })
+}
+
+/// The probe suite the GPU frame runs, in order. Values are
+/// chosen so every expected channel sits inside (0, 0.95):
+/// no UNORM clamping can mask a wrong march, and valid
+/// alpha (T) stays far from the sentinel's 0.
+pub fn reflection_probe_cases(
+) -> FogPassResult<Vec<ReflectionProbeCase>> {
+    let mut cases: Vec<ReflectionProbeCase> = Vec::new();
+    let hit = [0.10f32, 0.08, 0.06];
+    // 1. Mirror reflecting fog: sigma 0.06 over d2 = 15,
+    // ambient + directional HG source, dark hit wall.
+    let p = probe_params(0.06);
+    let seg = mirror_segment(ReflectionKind::Planar, 15.0, hit);
+    let expected = analytic_uniform_fogged(&p, &seg, analytic_source(&p));
+    cases.push(make_case(
+        "mirror-fog", "analytic uniform+dir-HG closed form",
+        &p, &seg, &[dir_light_ahead()], expected)?);
+    // 2. No fog: sigma 0, same segment. Inscattering must be
+    // exactly zero: fogged hit = hit, T = 1.
+    let p0 = probe_params(0.0);
+    let expected = analytic_uniform_fogged(&p0, &seg, analytic_source(&p0));
+    cases.push(make_case(
+        "no-fog-zero", "analytic sigma=0 identity",
+        &p0, &seg, &[dir_light_ahead()], expected)?);
+    // 3. d2 = 0 identity at full sigma.
+    let seg0 = mirror_segment(ReflectionKind::Planar, 0.0, hit);
+    let expected = analytic_uniform_fogged(&p, &seg0, analytic_source(&p));
+    cases.push(make_case(
+        "d2-zero", "analytic d2=0 identity",
+        &p, &seg0, &[dir_light_ahead()], expected)?);
+    // 4. Truncation: d2 = 1000 must march exactly
+    // max_distance = 30 and no further; the untruncated
+    // closed form sits ~9 B bytes + 42 alpha bytes away
+    // (selftest separation pin), so marching past the cap
+    // or ignoring d2 both fail the byte gate.
+    let seg_far = mirror_segment(ReflectionKind::Planar, 1000.0, hit);
+    let expected =
+        analytic_uniform_fogged(&p, &seg_far, analytic_source(&p));
+    cases.push(make_case(
+        "truncation", "analytic truncated at max_distance=30",
+        &p, &seg_far, &[dir_light_ahead()], expected)?);
+    // 5. Environment: d2 = max_distance exactly, sky hit.
+    let seg_env = mirror_segment(
+        ReflectionKind::Environment, 30.0, [0.30, 0.40, 0.60]);
+    let expected =
+        analytic_uniform_fogged(&p, &seg_env, analytic_source(&p));
+    cases.push(make_case(
+        "environment", "analytic environment d2=max_distance",
+        &p, &seg_env, &[dir_light_ahead()], expected)?);
+    // 6/7. Point and spot lights with height falloff along
+    // a rising reflected ray: source and density vary per
+    // step, no closed form; judged against the CPU mirror
+    // of the same integrator (centre rule, jitter off).
+    let mut ph = probe_params(0.08);
+    ph.height_falloff = 0.125;
+    let seg_rise = ReflectionSegmentInput {
+        kind: ReflectionKind::Planar,
+        origin: [0.0, 5.0, 1.0],
+        direction: [0.0, 0.8, 0.6],
+        segment_length: 12.0,
+        hit_radiance: [0.12, 0.10, 0.08],
+    };
+    let point = FogLightInput {
+        kind: 1,
+        pos_or_dir: [2.0, 11.0, 4.0],
+        direction: [0.0, 0.0, 0.0],
+        cos_inner: 0.0,
+        cos_outer: 0.0,
+        color_times_intensity: [36.0, 26.0, 16.0],
+        volumetric: true,
+    };
+    let expected = march_reflection_cpu(&ph, &seg_rise, &[point], 0.5)?;
+    cases.push(make_case(
+        "point-height", "CPU mirror point+height march",
+        &ph, &seg_rise, &[point], expected)?);
+    let spot = FogLightInput {
+        kind: 2,
+        pos_or_dir: [-3.0, 8.0, 5.0],
+        // normalize((3, 2, -0.5)), axis toward the segment.
+        direction: [0.824_0, 0.549_3, -0.137_3],
+        cos_inner: 0.965_9,
+        cos_outer: 0.866_0,
+        color_times_intensity: [60.0, 44.0, 28.0],
+        volumetric: true,
+    };
+    let expected = march_reflection_cpu(&ph, &seg_rise, &[spot], 0.5)?;
+    cases.push(make_case(
+        "spot-height", "CPU mirror spot-cone+height march",
+        &ph, &seg_rise, &[spot], expected)?);
+    // 8. Glossy sentinel: CPU pack refuses glossy (selftest
+    // pin); here the packed kind is mutated past that gate
+    // to prove the shader itself fails close instead of
+    // marching a guessed segment. Blocked, not faked.
+    let mut glossy = make_case(
+        "glossy-sentinel", "blocked glossy fail-close sentinel",
+        &p, &seg, &[dir_light_ahead()], [0.0, 0.0, 0.0, 0.0])?;
+    put_f32(&mut glossy.segment_uniform, OFF_REFL_HIT_KIND + 12, 2.0);
+    glossy.sentinel = true;
+    cases.push(glossy);
+    // 9. Contract-violation sentinel: non-unit direction
+    // mutated past the CPU gate must also fail close.
+    let mut nonunit = make_case(
+        "nonunit-sentinel", "contract violation fail-close sentinel",
+        &p, &seg, &[dir_light_ahead()], [0.0, 0.0, 0.0, 0.0])?;
+    put_f32(&mut nonunit.segment_uniform, OFF_REFL_DIR_LENGTH + 4, 2.0);
+    nonunit.sentinel = true;
+    cases.push(nonunit);
+    Ok(cases)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReflectionVerifyReport {
+    /// Mean readback bytes per channel (RGBA).
+    pub mean_bytes: [f32; 4],
+    /// Mean |readback - expected| per channel, bytes.
+    pub err_bytes: [f32; 4],
+}
+
+/// Judge one case's RGBA8 readback. The segment is uniform
+/// over the fullscreen pass, so every pixel must match the
+/// expected vec4: mean abs error <= 2.5 bytes per channel
+/// (same gate as the primary fog frame; march discretisation
+/// at 32 steps + UNORM rounding is < 1 byte, a 10% sigma
+/// rescale or a missing segment moves channels by > 10).
+/// Sentinel cases must read back all-zero, exactly.
+pub fn verify_reflection_pixels(
+    case: &ReflectionProbeCase,
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<ReflectionVerifyReport, String> {
+    let want_len = (width as usize) * (height as usize) * 4;
+    if width == 0 || height == 0 || pixels.len() != want_len {
+        return Err(format!(
+            "reflection verify {}: size {}x{} len {} want {}",
+            case.name, width, height, pixels.len(), want_len
+        ));
+    }
+    let mut mean = [0.0f32; 4];
+    let mut err = [0.0f32; 4];
+    let n = (width as f32) * (height as f32);
+    let mut i = 0usize;
+    while i < pixels.len() {
+        let c = i % 4;
+        let byte = pixels[i] as f32;
+        mean[c] += byte / n;
+        let want = {
+            let v = case.expected[c];
+            let clamped = if v < 0.0 {
+                0.0
+            } else if v > 1.0 {
+                1.0
+            } else {
+                v
+            };
+            clamped * 255.0
+        };
+        let d = byte - want;
+        err[c] += (if d < 0.0 { -d } else { d }) / n;
+        i += 1;
+    }
+    let report = ReflectionVerifyReport {
+        mean_bytes: mean,
+        err_bytes: err,
+    };
+    if case.sentinel {
+        let mut c = 0usize;
+        while c < 4 {
+            if mean[c] != 0.0 {
+                return Err(format!(
+                    "reflection verify {}: sentinel readback mean \
+                     ({:.1},{:.1},{:.1},{:.1}) bytes, want all zero \
+                     (shader marched a blocked/violating segment?)",
+                    case.name, mean[0], mean[1], mean[2], mean[3]
+                ));
+            }
+            c += 1;
+        }
+        return Ok(report);
+    }
+    let mut c = 0usize;
+    while c < 4 {
+        if !(err[c] <= 2.5) {
+            return Err(format!(
+                "reflection verify {} ({}): err \
+                 ({:.2},{:.2},{:.2},{:.2}) bytes gate 2.5, mean \
+                 ({:.0},{:.0},{:.0},{:.0})",
+                case.name, case.basis,
+                err[0], err[1], err[2], err[3],
+                mean[0], mean[1], mean[2], mean[3]
+            ));
+        }
+        c += 1;
+    }
+    Ok(report)
+}
+

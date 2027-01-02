@@ -1,0 +1,831 @@
+// Volumetric fog pass contract for the hb_gpu realtime-preview
+// backend (line 5, 2026-12-31). This file is the reachable
+// form of the fog pass until the Vulkan pipeline surface
+// lands: environment -> validated plan -> uniform bytes that
+// match the shader blocks byte for byte. It contains no
+// extern declarations (sys.rt stays the only FFI surface) and
+// no acceptance claim: bob traced fog is the sole acceptance
+// truth, GPU fog frames never enter preview/ or the ledger
+// (docs/GPU_EVAL.md section 2, docs/PLAYCANVAS_FOG_ANALYSIS.md).
+//
+// Single data source (GPU_EVAL 2.3 rule 1): scene quantities
+// arrive only through FogEnvironmentInput, a field-for-field
+// mirror of hb_render ExtractedEnvironment (the Extract
+// snapshot bob also consumes). hb_gpu does not depend on
+// hb_render in the gpu_build chain, so the mirror is pinned
+// by name/range here and the caller (line 3/4 Extract
+// consumption) copies fields verbatim; any Extract field
+// rename must update this mirror in the same section.
+//   fog_sigma          -> sigma, verbatim (bob fog(amount=),
+//                         T = exp(-sigma*d)); no rescaling,
+//                         no invented conversion, ever.
+//   fog_height         -> scale height h, density
+//                         rho(z) = sigma*exp(-z/h); the shader
+//                         takes falloff = 1/h, which is the
+//                         same formula, not a calibration.
+//                         height_base is pinned 0 on this path
+//                         so the bob formula holds letter for
+//                         letter (PlayCanvas heightBase clamp
+//                         is not reachable from Extract).
+//   background         -> ambient inscatter colour, verbatim
+//                         channels (registered residual: the
+//                         Extract colour is sRGB, the march
+//                         works in linear; no conversion is
+//                         invented here, see README).
+//   background_strength-> ambient intensity; absent = 1.0,
+//                         bob world(strength=) default
+//                         (hb_plugins_bob scene_spec).
+//   exposure / bloom   -> carried through untouched; the fog
+//                         pass does not consume them (fog sits
+//                         before bloom in the chain, as in
+//                         PlayCanvas CameraFrame order).
+// Presentation quantities (HG g, steps, resolution scale,
+// albedo, max distance, intensity, tint, jitter, temporal
+// alpha, depth sigma) are GPU-side approximation parameters
+// (GPU_EVAL 2.3 rule 2): registered defaults below, never
+// written back to the scene source.
+//
+// Real GPU fog frame landed (fog_frame.rt + fog_pipeline.rt
+// + fog_spirv.rt, hb_gpu_probe --fog): this contract's 720B
+// march uniform bound at set0/binding0, deterministic
+// screen-space raymarch at fog-buffer resolution (design:
+// docs/FOG_CHANNEL.md — symplect3d-form deterministic
+// stepping + HG phase, PlayCanvas-form half-res raymarch,
+// no Monte Carlo fog variance, no real ray tracing for
+// fog; surface/reflection stay bob path tracing, fog
+// composites by depth/transmittance, reflection rays step
+// too). Depth is truly bound (geometry depth pass ->
+// binding1 depth texture -> march truncation -> separate
+// composite L_surf*T+L_ins, fog_depth.rt). Per-light
+// shadow atlas is fed into the main march (line1,
+// 2026-12-31): binding2 D32 atlas + appendix uniform
+// (atlas_params + per-light view-proj/slot, below), one
+// golden-angle spiral tap per light per step, slot-clamped.
+// Probe-frame residuals registered in fog_spirv.rt:
+// atlas producer is CPU-uploaded (no shadow render pass
+// yet, package occluders do not shadow fog), same-
+// resolution composite (no bilateral upsample).
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FogPassError {
+    pub msg: &'static str,
+}
+
+pub type FogPassResult<T> = Result<T, FogPassError>;
+
+pub fn fog_pass_err(msg: &'static str) -> FogPassError {
+    FogPassError { msg }
+}
+
+/// Mirror of hb_render ExtractedEnvironment. Ranges mirror
+/// its validate() exactly, so a value Extract accepted is
+/// accepted here and a value it refused is refused here.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FogEnvironmentInput {
+    pub fog_sigma: Option<f64>,
+    pub fog_height: Option<f64>,
+    pub background: Option<(f64, f64, f64)>,
+    pub background_strength: Option<f64>,
+    pub exposure: Option<f64>,
+    pub bloom: Option<f64>,
+}
+
+impl FogEnvironmentInput {
+    pub fn defaults() -> FogEnvironmentInput {
+        FogEnvironmentInput {
+            fog_sigma: None,
+            fog_height: None,
+            background: None,
+            background_strength: None,
+            exposure: None,
+            bloom: None,
+        }
+    }
+
+    pub fn validate(&self) -> FogPassResult<()> {
+        if let Some(sigma) = self.fog_sigma {
+            if !(sigma >= 0.0 && sigma <= 1.0) {
+                return Err(fog_pass_err(
+                    "fog environment fog_sigma out of [0,1] (bob fog(amount=))"));
+            }
+        }
+        if let Some(height) = self.fog_height {
+            if self.fog_sigma.is_none() {
+                return Err(fog_pass_err(
+                    "fog environment fog_height stated without fog_sigma"));
+            }
+            if !(height > 0.0 && height <= 1000.0) {
+                return Err(fog_pass_err(
+                    "fog environment fog_height out of (0,1000] metres"));
+            }
+        }
+        if let Some(color) = self.background {
+            let channels = [color.0, color.1, color.2];
+            let mut i = 0usize;
+            while i < 3 {
+                if !(channels[i] >= 0.0 && channels[i] <= 1.0) {
+                    return Err(fog_pass_err(
+                        "fog environment background channel out of [0,1]"));
+                }
+                i += 1;
+            }
+        }
+        if let Some(strength) = self.background_strength {
+            if self.background.is_none() {
+                return Err(fog_pass_err(
+                    "fog environment background_strength stated without background"));
+            }
+            if !(strength >= 0.0 && strength <= 100.0) {
+                return Err(fog_pass_err(
+                    "fog environment background_strength out of [0,100]"));
+            }
+        }
+        if let Some(exposure) = self.exposure {
+            if !(exposure >= -16.0 && exposure <= 16.0) {
+                return Err(fog_pass_err(
+                    "fog environment exposure out of [-16,16] stops"));
+            }
+        }
+        if let Some(bloom) = self.bloom {
+            if !(bloom >= 0.0 && bloom <= 1.0) {
+                return Err(fog_pass_err("fog environment bloom out of [0,1]"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// PlayCanvas accepted step range; engine default 24,
+/// thin-fog examples run 12-16 (PLAYCANVAS_FOG_ANALYSIS).
+pub const FOG_STEPS_MIN: u32 = 4;
+pub const FOG_STEPS_MAX: u32 = 128;
+pub const FOG_STEPS_DEFAULT: u32 = 24;
+/// Shader light-array cap (MAX_LIGHTS in both march
+/// shaders); the CPU reference is uncapped, the GPU pass
+/// refuses more loudly instead of truncating silently.
+pub const FOG_MAX_LIGHTS: usize = 8;
+/// March early-exit transmittance, identical in the CPU
+/// reference and both shaders (registry-checked).
+pub const FOG_EARLY_EXIT_T: f32 = 0.01;
+
+/// GPU presentation parameters: approximation dials only,
+/// defaults anchored in GPU_EVAL 3.1 / PlayCanvas analysis.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FogPresentation {
+    /// sigma_scat/sigma_ext; bob has no such surface, 0.5 is
+    /// Bevy volumetric_fog's 0.03/0.06.
+    pub albedo: f32,
+    /// Henyey-Greenstein g. PlayCanvas clamps 0..=0.95
+    /// (default 0.6 there, shafts 0.6, car 0.5); Bevy
+    /// default 0.5. Default here 0.5; bob's measured phase
+    /// is side~=back, not HG (registered, not scored).
+    pub anisotropy_g: f32,
+    pub steps: u32,
+    /// Fog-buffer resolution scale; 0.5 half resolution
+    /// (PlayCanvas scale, clamped 0.25..=1 there).
+    pub scale: f32,
+    pub max_distance: f32,
+    pub intensity: f32,
+    pub tint: [f32; 3],
+    /// IGN sample jitter; false = segment-centre rule (the
+    /// CPU reference's jitter01 = 0.5), packed as the shader
+    /// jitter-enable flag.
+    pub jitter: bool,
+    /// Current-frame weight in temporal accumulation;
+    /// 1.0 = no history.
+    pub temporal_alpha: f32,
+    /// Bilateral upsample depth sigma in metres; must be
+    /// > 0 on the GPU path (the CPU reference's <= 0 plain-
+    /// bilinear control mode has no shader form).
+    pub depth_sigma: f32,
+}
+
+impl FogPresentation {
+    pub fn defaults() -> FogPresentation {
+        FogPresentation {
+            albedo: 0.5,
+            anisotropy_g: 0.5,
+            steps: FOG_STEPS_DEFAULT,
+            scale: 0.5,
+            max_distance: 100.0,
+            intensity: 1.0,
+            tint: [1.0, 1.0, 1.0],
+            jitter: true,
+            temporal_alpha: 1.0,
+            depth_sigma: 1.0,
+        }
+    }
+
+    pub fn validate(&self) -> FogPassResult<()> {
+        if !(self.albedo >= 0.0 && self.albedo <= 1.0) {
+            return Err(fog_pass_err("fog presentation albedo out of [0,1]"));
+        }
+        if !(self.anisotropy_g >= 0.0 && self.anisotropy_g <= 0.95) {
+            return Err(fog_pass_err(
+                "fog presentation anisotropy g out of [0,0.95] (PlayCanvas clamp)"));
+        }
+        if self.steps < FOG_STEPS_MIN || self.steps > FOG_STEPS_MAX {
+            return Err(fog_pass_err("fog presentation steps out of 4..=128"));
+        }
+        if !(self.scale > 0.0 && self.scale <= 1.0) {
+            return Err(fog_pass_err("fog presentation scale out of (0,1]"));
+        }
+        if !(self.max_distance > 0.0 && self.max_distance.is_finite()) {
+            return Err(fog_pass_err("fog presentation max_distance must be > 0"));
+        }
+        if !(self.intensity >= 0.0 && self.intensity.is_finite()) {
+            return Err(fog_pass_err("fog presentation intensity must be >= 0"));
+        }
+        let mut i = 0usize;
+        while i < 3 {
+            if !(self.tint[i] >= 0.0 && self.tint[i].is_finite()) {
+                return Err(fog_pass_err("fog presentation tint must be finite >= 0"));
+            }
+            i += 1;
+        }
+        if !(self.temporal_alpha > 0.0 && self.temporal_alpha <= 1.0) {
+            return Err(fog_pass_err(
+                "fog presentation temporal_alpha out of (0,1]"));
+        }
+        if !(self.depth_sigma > 0.0 && self.depth_sigma.is_finite()) {
+            return Err(fog_pass_err(
+                "fog presentation depth_sigma must be > 0 on the GPU path"));
+        }
+        Ok(())
+    }
+}
+
+/// A validated fog pass for one view size. enabled = false
+/// means the caller skips both passes entirely (no fog
+/// stated, or sigma stated as exactly 0): the plan never
+/// invents a default sigma.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FogPassPlan {
+    pub enabled: bool,
+    /// bob sigma verbatim, narrowed f64 -> f32 (checked).
+    pub sigma: f32,
+    /// Always 0.0 on the Extract path (bob formula verbatim).
+    pub height_base: f32,
+    /// 0 = uniform; else 1/height.
+    pub height_falloff: f32,
+    pub ambient_color: [f32; 3],
+    pub ambient_intensity: f32,
+    pub presentation: FogPresentation,
+    pub full_width: u32,
+    pub full_height: u32,
+    /// ceil(full * scale), at least 1.
+    pub fog_width: u32,
+    pub fog_height: u32,
+    /// Passthrough, not consumed by the fog pass.
+    pub exposure: Option<f64>,
+    pub bloom: Option<f64>,
+}
+
+fn narrow_sigma(sigma: f64) -> FogPassResult<f32> {
+    let s = sigma as f32;
+    if sigma > 0.0 && !(s > 0.0) {
+        return Err(fog_pass_err(
+            "fog sigma underflows f32; refusing to silently disable fog"));
+    }
+    Ok(s)
+}
+
+pub fn resolve_fog_pass(
+    env: &FogEnvironmentInput,
+    presentation: &FogPresentation,
+    full_width: u32,
+    full_height: u32,
+) -> FogPassResult<FogPassPlan> {
+    env.validate()?;
+    presentation.validate()?;
+    if full_width == 0 || full_height == 0 {
+        return Err(fog_pass_err("fog pass view size must be > 0"));
+    }
+    let sigma = match env.fog_sigma {
+        Some(s) => narrow_sigma(s)?,
+        None => 0.0,
+    };
+    let height_falloff = match env.fog_height {
+        Some(h) => (1.0f64 / h) as f32,
+        None => 0.0,
+    };
+    let (ambient_color, ambient_intensity) = match env.background {
+        Some(c) => (
+            [c.0 as f32, c.1 as f32, c.2 as f32],
+            env.background_strength.unwrap_or(1.0) as f32,
+        ),
+        None => ([0.0, 0.0, 0.0], 0.0),
+    };
+    let fog_width = ((full_width as f32) * presentation.scale).ceil() as u32;
+    let fog_height = ((full_height as f32) * presentation.scale).ceil() as u32;
+    Ok(FogPassPlan {
+        enabled: sigma > 0.0,
+        sigma,
+        height_base: 0.0,
+        height_falloff,
+        ambient_color,
+        ambient_intensity,
+        presentation: *presentation,
+        full_width,
+        full_height,
+        fog_width: if fog_width == 0 { 1 } else { fog_width },
+        fog_height: if fog_height == 0 { 1 } else { fog_height },
+        exposure: env.exposure,
+        bloom: env.bloom,
+    })
+}
+
+/// One light for the march uniform. Default volumetric =
+/// true for every kind: bob scatters all lights, the preview
+/// defaults to bob, not PlayCanvas/Bevy opt-in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FogLightInput {
+    /// 0 directional, 1 point, 2 spot (shader kind encoding).
+    pub kind: u32,
+    /// Position (point/spot) or direction to light (dir).
+    pub pos_or_dir: [f32; 3],
+    /// Direction a spot shines; ignored otherwise.
+    pub direction: [f32; 3],
+    pub cos_inner: f32,
+    pub cos_outer: f32,
+    /// Colour pre-multiplied by intensity by the caller,
+    /// using the shared 998 lux calibration constants
+    /// (GPU_EVAL 2.3 rule 2); this layer adds no coefficient.
+    pub color_times_intensity: [f32; 3],
+    pub volumetric: bool,
+}
+
+fn finite3(v: [f32; 3]) -> bool {
+    v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
+}
+
+fn len3(v: [f32; 3]) -> f32 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+pub fn validate_fog_lights(lights: &[FogLightInput]) -> FogPassResult<()> {
+    if lights.len() > FOG_MAX_LIGHTS {
+        return Err(fog_pass_err(
+            "fog pass lights exceed shader MAX_LIGHTS 8; refusing to truncate"));
+    }
+    let mut i = 0usize;
+    while i < lights.len() {
+        let l = lights[i];
+        if l.kind > 2 {
+            return Err(fog_pass_err("fog light kind must be 0 dir, 1 point, 2 spot"));
+        }
+        if !finite3(l.pos_or_dir) || !finite3(l.direction)
+            || !finite3(l.color_times_intensity)
+        {
+            return Err(fog_pass_err("fog light vectors must be finite"));
+        }
+        if l.kind == 0 && !(len3(l.pos_or_dir) > 0.0) {
+            return Err(fog_pass_err("fog directional light direction is zero"));
+        }
+        if l.kind == 2 {
+            if !(len3(l.direction) > 0.0) {
+                return Err(fog_pass_err("fog spot direction is zero"));
+            }
+            // cos_inner == cos_outer divides by zero in the
+            // CPU smoothstep and is undefined in GLSL/WGSL
+            // smoothstep; refuse instead of emitting NaN fog.
+            if !(l.cos_outer >= -1.0 && l.cos_inner <= 1.0
+                && l.cos_inner > l.cos_outer)
+            {
+                return Err(fog_pass_err(
+                    "fog spot needs -1 <= cos_outer < cos_inner <= 1"));
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Camera basis for ray reconstruction. right/up/forward
+/// must be unit (the shader scales ndc by them); z-up world.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FogCameraInput {
+    pub position: [f32; 3],
+    pub right: [f32; 3],
+    pub up: [f32; 3],
+    pub forward: [f32; 3],
+    pub tan_half_fov: f32,
+    pub aspect: f32,
+}
+
+pub fn validate_fog_camera(cam: &FogCameraInput) -> FogPassResult<()> {
+    if !finite3(cam.position) || !finite3(cam.right) || !finite3(cam.up)
+        || !finite3(cam.forward)
+    {
+        return Err(fog_pass_err("fog camera vectors must be finite"));
+    }
+    let basis = [cam.right, cam.up, cam.forward];
+    let mut i = 0usize;
+    while i < 3 {
+        let l = len3(basis[i]);
+        if !(l > 0.999 && l < 1.001) {
+            return Err(fog_pass_err("fog camera basis vectors must be unit"));
+        }
+        i += 1;
+    }
+    if !(cam.tan_half_fov > 0.0 && cam.tan_half_fov.is_finite()) {
+        return Err(fog_pass_err("fog camera tan_half_fov must be > 0"));
+    }
+    if !(cam.aspect > 0.0 && cam.aspect.is_finite()) {
+        return Err(fog_pass_err("fog camera aspect must be > 0"));
+    }
+    Ok(())
+}
+
+/// Per-light shadow-atlas slot for the main march: the
+/// contract the per-light quad pass proved (fog_local_*,
+/// docs/FOG_CHANNEL.md section 5/12) fed into the main
+/// march, where all lights march in one draw so the slot
+/// data rides the uniform appendix. view_proj is
+/// column-major; slot = (uv offset xy, uv scale zw) of
+/// this light's rect inside the atlas; the single tap per
+/// step is offset on the radius-1-texel golden-angle
+/// (2.39996 rad/step) spiral and clamped inside the slot,
+/// no normal offset. enabled=false = this light is
+/// unshadowed (visibility exactly 1, tap result discarded
+/// by select in the shader); intensity mixes visibility
+/// as 1-intensity+intensity*lit (shadow_atlas.rt CPU
+/// contract). Applies to every light kind (dir/point/
+/// spot): the CPU reference shadows all kinds, the old
+/// GLSL directional-only form is superseded.
+///
+/// Omni (point/area) form, line5 2026-12-31: cube slots.
+/// The appendix holds FOG_MAX_LIGHTS slot entries total;
+/// a single-slot light (sun/spot) owns one, a cube light
+/// owns FOG_CUBE_FACES consecutive entries (faces
+/// +X,-X,+Y,-Y,+Z,-Z in march Z-up space, cube_face
+/// below, mirrored in the march GLSL/WGSL/SPIR-V tap).
+/// FogShadowAtlas.lights[i] is the per-light head
+/// (enabled/intensity + slot_base/cube allocation;
+/// view_proj/slot mirror the first owned appendix entry
+/// for single-slot readers), FogShadowAtlas.slots[k] is
+/// the appendix entry actually packed. The head rides
+/// the light misc vec4: misc.y enable, misc.z intensity,
+/// misc.w = slot_base + (cube ? 16 : 0), exact small
+/// integers in f32. Allocation over the 8-entry budget
+/// is the caller's named downgrade, never a silent
+/// shrink (fog_package_shadow OmniCubeSlotBudget);
+/// validate() refuses overlapping allocations and
+/// appendix entries no enabled head owns.
+pub const FOG_CUBE_FACES: usize = 6;
+/// misc.w cube flag offset (slot_base stays < 16).
+pub const FOG_SHADOW_CUBE_FLAG: f32 = 16.0;
+
+/// Cube face for a march-space direction (point minus
+/// light position, Z-up): major axis, ties broken
+/// x then y then z, sign picks the face. The march
+/// shader tap implements this exact selection; the
+/// CPU mirror (fog_shadow sample_visibility) calls
+/// this. Zero direction reads +X (the tap point at the
+/// light itself contributes no inscatter, 1/d^2 guard).
+pub fn cube_face(dir: [f32; 3]) -> usize {
+    let ax = dir[0].abs();
+    let ay = dir[1].abs();
+    let az = dir[2].abs();
+    if ax >= ay && ax >= az {
+        if dir[0] >= 0.0 { 0 } else { 1 }
+    } else if ay >= az {
+        if dir[1] >= 0.0 { 2 } else { 3 }
+    } else if dir[2] >= 0.0 { 4 } else { 5 }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FogLightShadow {
+    pub enabled: bool,
+    pub intensity: f32,
+    pub view_proj: [f32; 16],
+    pub slot: [f32; 4],
+    /// First owned appendix entry (head form; appendix
+    /// entries themselves carry 0/false, unused).
+    pub slot_base: u32,
+    /// Head owns FOG_CUBE_FACES entries from slot_base.
+    pub cube: bool,
+}
+
+impl FogLightShadow {
+    pub fn disabled() -> FogLightShadow {
+        FogLightShadow {
+            enabled: false,
+            intensity: 1.0,
+            view_proj: [
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
+            slot: [0.0, 0.0, 1.0, 1.0],
+            slot_base: 0,
+            cube: false,
+        }
+    }
+
+    /// Appendix entries this head owns when enabled.
+    pub fn slot_count(&self) -> usize {
+        if self.cube { FOG_CUBE_FACES } else { 1 }
+    }
+
+    /// Light misc.w packing (see header).
+    pub fn misc_w(&self) -> f32 {
+        self.slot_base as f32
+            + if self.cube { FOG_SHADOW_CUBE_FLAG } else { 0.0 }
+    }
+}
+
+/// The atlas bound at march set0/binding2 (D32 comparison
+/// sampler): per-light heads plus the appendix slot
+/// entries they own (single slots and cube faces).
+/// Dimensions/bias ranges mirror hb_volumetric_fog
+/// shadow_atlas::validate (bias [0,0.1], intensity
+/// [0,1], dim cap 8192).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FogShadowAtlas {
+    pub width: u32,
+    pub height: u32,
+    pub bias: f32,
+    /// Per-light heads, march light order.
+    pub lights: [FogLightShadow; FOG_MAX_LIGHTS],
+    /// Appendix entries packed verbatim; enabled =
+    /// owned by an enabled head (validate enforces the
+    /// exact correspondence, no orphan face can leak).
+    pub slots: [FogLightShadow; FOG_MAX_LIGHTS],
+}
+
+fn validate_shadow_entry(s: &FogLightShadow) -> FogPassResult<()> {
+    if !(s.intensity >= 0.0 && s.intensity <= 1.0) {
+        return Err(fog_pass_err(
+            "fog shadow intensity out of [0,1]"));
+    }
+    let mut c = 0usize;
+    while c < 16 {
+        if !s.view_proj[c].is_finite() {
+            return Err(fog_pass_err(
+                "fog shadow view_proj must be finite"));
+        }
+        c += 1;
+    }
+    let slot = s.slot;
+    if !finite3([slot[0], slot[1], slot[2]])
+        || !slot[3].is_finite()
+        || !(slot[0] >= 0.0 && slot[1] >= 0.0
+            && slot[2] > 0.0 && slot[3] > 0.0
+            && slot[0] + slot[2] <= 1.0001
+            && slot[1] + slot[3] <= 1.0001)
+    {
+        return Err(fog_pass_err(
+            "fog shadow slot escapes the atlas"));
+    }
+    Ok(())
+}
+
+impl FogShadowAtlas {
+    /// No light shadowed; caller still binds a clear atlas
+    /// at binding2 (the march always samples it).
+    pub fn disabled() -> FogShadowAtlas {
+        FogShadowAtlas {
+            width: 256,
+            height: 128,
+            bias: 0.001,
+            lights: [FogLightShadow::disabled(); FOG_MAX_LIGHTS],
+            slots: [FogLightShadow::disabled(); FOG_MAX_LIGHTS],
+        }
+    }
+
+    pub fn validate(&self, light_count: usize) -> FogPassResult<()> {
+        if self.width == 0 || self.height == 0
+            || self.width > 8192 || self.height > 8192
+        {
+            return Err(fog_pass_err("fog shadow atlas dimensions out of range"));
+        }
+        if !(self.bias >= 0.0 && self.bias <= 0.1) {
+            return Err(fog_pass_err("fog shadow atlas bias out of [0,0.1]"));
+        }
+        // Heads: allocation inside the appendix budget,
+        // ranges pairwise disjoint.
+        let mut owned = [false; FOG_MAX_LIGHTS];
+        let mut i = 0usize;
+        while i < FOG_MAX_LIGHTS {
+            let s = self.lights[i];
+            validate_shadow_entry(&s)?;
+            if s.enabled {
+                if i >= light_count {
+                    return Err(fog_pass_err(
+                        "fog shadow slot enabled for absent light"));
+                }
+                let base = s.slot_base as usize;
+                if base + s.slot_count() > FOG_MAX_LIGHTS {
+                    return Err(fog_pass_err(
+                        "fog shadow allocation escapes appendix budget"));
+                }
+                let mut k = base;
+                while k < base + s.slot_count() {
+                    if owned[k] {
+                        return Err(fog_pass_err(
+                            "fog shadow allocations overlap"));
+                    }
+                    owned[k] = true;
+                    k += 1;
+                }
+            }
+            i += 1;
+        }
+        // Appendix entries: enabled exactly where owned.
+        let mut k = 0usize;
+        while k < FOG_MAX_LIGHTS {
+            validate_shadow_entry(&self.slots[k])?;
+            if self.slots[k].enabled != owned[k] {
+                return Err(fog_pass_err(
+                    "fog shadow appendix entry ownership mismatch"));
+            }
+            k += 1;
+        }
+        Ok(())
+    }
+}
+
+// Uniform block layout, std140 (GLSL) = WGSL uniform layout
+// for these all-vec4 blocks. Offsets are pinned by the
+// selftest readback probes and the shader registry tokens.
+// The 720B prefix is byte-identical to the pre-atlas block
+// (reflection pack keeps it); the shadow appendix follows:
+// atlas_params vec4 (width, height, bias, 0) then 8
+// per-light { mat4 view_proj; vec4 slot } at stride 80.
+pub const MARCH_UNIFORM_BYTES: usize = 720;
+pub const OFF_ATLAS_PARAMS: usize = 720;
+pub const OFF_SHADOW_LIGHTS: usize = 736;
+pub const FOG_SHADOW_LIGHT_BYTES: usize = 80;
+pub const MARCH_SHADOW_UNIFORM_BYTES: usize =
+    OFF_SHADOW_LIGHTS + FOG_MAX_LIGHTS * FOG_SHADOW_LIGHT_BYTES;
+pub const OFF_SIGMA_ALBEDO_G_INTENSITY: usize = 0;
+pub const OFF_HEIGHT: usize = 16;
+pub const OFF_AMBIENT: usize = 32;
+pub const OFF_TINT_FRAME: usize = 48;
+pub const OFF_CAMERA_POS: usize = 64;
+pub const OFF_CAMERA_RIGHT: usize = 80;
+pub const OFF_CAMERA_UP: usize = 96;
+pub const OFF_CAMERA_FORWARD: usize = 112;
+pub const OFF_SHADOW_VIEW_PROJ: usize = 128;
+pub const OFF_LIGHT_COUNT: usize = 192;
+pub const OFF_LIGHTS: usize = 208;
+pub const FOG_LIGHT_BYTES: usize = 64;
+pub const COMPOSITE_UNIFORM_BYTES: usize = 16;
+
+fn put_f32(buf: &mut [u8], offset: usize, v: f32) {
+    let bytes = v.to_le_bytes();
+    let mut i = 0usize;
+    while i < 4 {
+        buf[offset + i] = bytes[i];
+        i += 1;
+    }
+}
+
+fn put_vec4(buf: &mut [u8], offset: usize, v: [f32; 4]) {
+    let mut i = 0usize;
+    while i < 4 {
+        put_f32(buf, offset + i * 4, v[i]);
+        i += 1;
+    }
+}
+
+pub fn read_f32(buf: &[u8], offset: usize) -> f32 {
+    f32::from_le_bytes([buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]])
+}
+
+/// Pack the march uniform block exactly as
+/// volumetric_fog_march.{frag.glsl,wgsl} declare it:
+/// 720B prefix + shadow-atlas appendix (1376B total).
+/// shadow_view_proj is the legacy single directional
+/// matrix in the prefix, kept byte-compatible and now
+/// unused by the shader (per-light appendix supersedes
+/// it); identity is the registered value. The caller
+/// must bind the atlas texture at set0/binding2 whose
+/// dimensions match `shadow` (clear atlas when disabled).
+pub fn pack_march_uniform(
+    plan: &FogPassPlan,
+    cam: &FogCameraInput,
+    lights: &[FogLightInput],
+    frame_index: u32,
+    shadow_view_proj: &[f32; 16],
+) -> FogPassResult<Vec<u8>> {
+    pack_march_uniform_atlas(
+        plan, cam, lights, frame_index, shadow_view_proj,
+        &FogShadowAtlas::disabled(),
+    )
+}
+
+pub fn pack_march_uniform_atlas(
+    plan: &FogPassPlan,
+    cam: &FogCameraInput,
+    lights: &[FogLightInput],
+    frame_index: u32,
+    shadow_view_proj: &[f32; 16],
+    shadow: &FogShadowAtlas,
+) -> FogPassResult<Vec<u8>> {
+    if !plan.enabled {
+        return Err(fog_pass_err(
+            "fog pass disabled (no sigma stated); caller must skip the pass"));
+    }
+    validate_fog_camera(cam)?;
+    validate_fog_lights(lights)?;
+    shadow.validate(lights.len())?;
+    let mut i = 0usize;
+    while i < 16 {
+        if !shadow_view_proj[i].is_finite() {
+            return Err(fog_pass_err("fog shadow_view_proj must be finite"));
+        }
+        i += 1;
+    }
+    let p = plan.presentation;
+    let mut buf = vec![0u8; MARCH_SHADOW_UNIFORM_BYTES];
+    put_vec4(&mut buf, OFF_SIGMA_ALBEDO_G_INTENSITY,
+        [plan.sigma, p.albedo, p.anisotropy_g, p.intensity]);
+    put_vec4(&mut buf, OFF_HEIGHT,
+        [plan.height_base, plan.height_falloff, p.max_distance, p.steps as f32]);
+    put_vec4(&mut buf, OFF_AMBIENT,
+        [plan.ambient_color[0], plan.ambient_color[1],
+         plan.ambient_color[2], plan.ambient_intensity]);
+    put_vec4(&mut buf, OFF_TINT_FRAME,
+        [p.tint[0], p.tint[1], p.tint[2], frame_index as f32]);
+    put_vec4(&mut buf, OFF_CAMERA_POS,
+        [cam.position[0], cam.position[1], cam.position[2], cam.tan_half_fov]);
+    put_vec4(&mut buf, OFF_CAMERA_RIGHT,
+        [cam.right[0], cam.right[1], cam.right[2], cam.aspect]);
+    put_vec4(&mut buf, OFF_CAMERA_UP, [cam.up[0], cam.up[1], cam.up[2], 0.0]);
+    put_vec4(&mut buf, OFF_CAMERA_FORWARD,
+        [cam.forward[0], cam.forward[1], cam.forward[2], 0.0]);
+    let mut c = 0usize;
+    while c < 16 {
+        put_f32(&mut buf, OFF_SHADOW_VIEW_PROJ + c * 4, shadow_view_proj[c]);
+        c += 1;
+    }
+    put_vec4(&mut buf, OFF_LIGHT_COUNT,
+        [lights.len() as f32, if p.jitter { 1.0 } else { 0.0 }, 0.0, 0.0]);
+    let mut li = 0usize;
+    while li < lights.len() {
+        let l = lights[li];
+        let base = OFF_LIGHTS + li * FOG_LIGHT_BYTES;
+        put_vec4(&mut buf, base,
+            [l.pos_or_dir[0], l.pos_or_dir[1], l.pos_or_dir[2], l.kind as f32]);
+        put_vec4(&mut buf, base + 16,
+            [l.direction[0], l.direction[1], l.direction[2],
+             if l.volumetric { 1.0 } else { 0.0 }]);
+        put_vec4(&mut buf, base + 32,
+            [l.color_times_intensity[0], l.color_times_intensity[1],
+             l.color_times_intensity[2], l.cos_outer]);
+        // misc.y/z/w: shadow enable / intensity /
+        // appendix allocation (slot_base + cube flag;
+        // appendix entries below carry VP + rect).
+        let s = shadow.lights[li];
+        put_vec4(&mut buf, base + 48,
+            [l.cos_inner, if s.enabled { 1.0 } else { 0.0 },
+             s.intensity, s.misc_w()]);
+        li += 1;
+    }
+    put_vec4(&mut buf, OFF_ATLAS_PARAMS,
+        [shadow.width as f32, shadow.height as f32, shadow.bias, 0.0]);
+    let mut si = 0usize;
+    while si < FOG_MAX_LIGHTS {
+        let s = shadow.slots[si];
+        let base = OFF_SHADOW_LIGHTS + si * FOG_SHADOW_LIGHT_BYTES;
+        let mut c = 0usize;
+        while c < 16 {
+            put_f32(&mut buf, base + c * 4, s.view_proj[c]);
+            c += 1;
+        }
+        put_vec4(&mut buf, base + 64, s.slot);
+        si += 1;
+    }
+    Ok(buf)
+}
+
+/// Pack the composite uniform block:
+/// alpha_sigma_fogsize = (temporal_alpha, depth_sigma,
+/// fog_width, fog_height).
+pub fn pack_composite_uniform(plan: &FogPassPlan) -> FogPassResult<Vec<u8>> {
+    pack_composite_uniform_alpha(plan, plan.presentation.temporal_alpha)
+}
+
+/// Same block with a per-frame alpha override: the chain
+/// seed frame packs alpha = 1 (history replaced, case
+/// switch / cut) while later frames pack the plan's
+/// temporal_alpha EMA weight (fog_chain.rt).
+pub fn pack_composite_uniform_alpha(
+    plan: &FogPassPlan,
+    alpha: f32,
+) -> FogPassResult<Vec<u8>> {
+    if !plan.enabled {
+        return Err(fog_pass_err(
+            "fog pass disabled (no sigma stated); caller must skip the pass"));
+    }
+    if !(alpha > 0.0 && alpha <= 1.0) {
+        return Err(fog_pass_err(
+            "fog composite alpha out of (0,1]"));
+    }
+    let mut buf = vec![0u8; COMPOSITE_UNIFORM_BYTES];
+    put_vec4(&mut buf, 0,
+        [alpha, plan.presentation.depth_sigma,
+         plan.fog_width as f32, plan.fog_height as f32]);
+    Ok(buf)
+}

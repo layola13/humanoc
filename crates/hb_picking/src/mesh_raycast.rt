@@ -1,0 +1,228 @@
+// Mesh picking backend (bevy_picking mesh_picking + ray_cast
+// semantics): cast a world ray against entity triangle soups,
+// report PointerHits. SimplifiedMesh = positions + indices (bevy
+// SimplifiedMesh); visibility/backface settings mirror
+// MeshRayCastSettings. Bob has no raycast query: triangles come
+// from the CPU-side mesh (hb mesh/asset lines or bob export read
+// back), picking itself never calls bob — see track doc.
+
+use hb_ecs::Entity;
+use hb_math::transform::Transform;
+use hb_math::vec3::Vec3;
+use hb_shape::bounding::Aabb3d;
+use hb_shape::primitives3d::Triangle3d;
+use hb_shape::ray::Ray3d;
+use hb_shape::raycast::RayCast3d;
+
+use crate::backend::{HitData, HitExtra, PointerHits};
+use crate::pointer::PointerId;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Backfaces {
+    Cull,
+    Include,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RayCastVisibility {
+    /// Only entities marked visible are cast against.
+    Visible,
+    /// Visibility ignored.
+    Any,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeshRayCastSettings {
+    pub visibility: RayCastVisibility,
+    pub backfaces: Backfaces,
+}
+
+impl MeshRayCastSettings {
+    pub fn default_settings() -> MeshRayCastSettings {
+        MeshRayCastSettings {
+            visibility: RayCastVisibility::Visible,
+            backfaces: Backfaces::Cull,
+        }
+    }
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct SimplifiedMesh {
+    pub positions: Vec<Vec3>,
+    /// Triangle indices into positions, 3 per triangle.
+    pub indices: Vec<u32>,
+}
+
+impl SimplifiedMesh {
+    pub fn triangle_count(&self) -> usize {
+        self.indices.len() / 3
+    }
+    /// Structural validation: index count multiple of 3, indices in
+    /// range, positions finite. Invalid meshes are refused whole.
+    pub fn validate(&self) -> bool {
+        if self.indices.len() % 3 != 0 {
+            return false;
+        }
+        let mut i = 0usize;
+        while i < self.positions.len() {
+            if !self.positions[i].is_finite() {
+                return false;
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < self.indices.len() {
+            if (self.indices[i] as usize) >= self.positions.len() {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+    pub fn local_aabb(&self) -> Option<Aabb3d> {
+        if self.positions.is_empty() || !self.validate() {
+            return None;
+        }
+        let mut min = self.positions[0];
+        let mut max = self.positions[0];
+        let mut i = 1usize;
+        while i < self.positions.len() {
+            min = min.min_components(self.positions[i]);
+            max = max.max_components(self.positions[i]);
+            i += 1;
+        }
+        Aabb3d::from_min_max(min, max)
+    }
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct PickMesh {
+    pub entity: Entity,
+    pub mesh: SimplifiedMesh,
+    pub transform: Transform,
+    pub visible: bool,
+}
+
+/// Cast against all meshes; one HitData per hit entity (closest
+/// triangle), depth = ray distance. Early AABB rejection per mesh.
+/// Invalid meshes are skipped and counted in the return's second
+/// element — never silently treated as misses.
+pub fn cast_ray(
+    pointer: PointerId,
+    camera: Entity,
+    ray: Ray3d,
+    order: i32,
+    meshes: &[PickMesh],
+    settings: MeshRayCastSettings,
+) -> (PointerHits, usize) {
+    let mut hits = PointerHits::new(pointer, order);
+    let mut invalid = 0usize;
+    let cast = RayCast3d::new(ray);
+    let cull = settings.backfaces == Backfaces::Cull;
+    let mut m = 0usize;
+    while m < meshes.len() {
+        let pm = &meshes[m];
+        if settings.visibility == RayCastVisibility::Visible && !pm.visible {
+            m += 1;
+            continue;
+        }
+        if !pm.mesh.validate() || pm.entity.is_placeholder() {
+            invalid += 1;
+            m += 1;
+            continue;
+        }
+        // Broad phase: world AABB.
+        if let Some(local) = pm.mesh.local_aabb() {
+            let world = local.transformed(pm.transform);
+            if cast.aabb_intersection(world).is_none() {
+                m += 1;
+                continue;
+            }
+        }
+        let mut best: Option<(usize, hb_shape::raycast::RayHit)> = None;
+        let mut t = 0usize;
+        while t < pm.mesh.triangle_count() {
+            let tri = Triangle3d {
+                vertices: [
+                    pm.transform
+                        .transform_point(pm.mesh.positions[pm.mesh.indices[t * 3] as usize]),
+                    pm.transform.transform_point(
+                        pm.mesh.positions[pm.mesh.indices[t * 3 + 1] as usize],
+                    ),
+                    pm.transform.transform_point(
+                        pm.mesh.positions[pm.mesh.indices[t * 3 + 2] as usize],
+                    ),
+                ],
+            };
+            if let Some(hit) = cast.triangle_intersection(tri, cull) {
+                let better = match best {
+                    None => true,
+                    Some((_, b)) => hit.distance < b.distance,
+                };
+                if better {
+                    best = Some((t, hit));
+                }
+            }
+            t += 1;
+        }
+        if let Some((tri_index, hit)) = best {
+            hits.push(
+                pm.entity,
+                HitData {
+                    camera,
+                    depth: hit.distance,
+                    position: Some(hit.point),
+                    normal: Some(hit.normal),
+                    extra: HitExtra::Triangle {
+                        index: tri_index as u32,
+                        barycentric_u: hit.barycentric.0,
+                        barycentric_v: hit.barycentric.1,
+                    },
+                },
+            );
+        }
+        m += 1;
+    }
+    (hits, invalid)
+}
+
+/// Ray from camera through a pointer location. Camera basis is
+/// supplied explicitly (camera projection is render-line territory):
+/// forward/right/up unit vectors, vertical fov, viewport size.
+/// Returns None for degenerate inputs instead of a NaN ray.
+pub fn pointer_ray(
+    camera_origin: Vec3,
+    forward: Vec3,
+    right: Vec3,
+    up: Vec3,
+    fov_y_radians: f32,
+    viewport_width: f32,
+    viewport_height: f32,
+    pointer_x: f32,
+    pointer_y: f32,
+) -> Option<Ray3d> {
+    if !fov_y_radians.is_finite()
+        || fov_y_radians <= 0.0
+        || fov_y_radians >= 3.1415927
+        || !viewport_width.is_finite()
+        || !viewport_height.is_finite()
+        || viewport_width <= 0.0
+        || viewport_height <= 0.0
+        || !pointer_x.is_finite()
+        || !pointer_y.is_finite()
+    {
+        return None;
+    }
+    let f = forward.try_normalize()?;
+    let r = right.try_normalize()?;
+    let u = up.try_normalize()?;
+    let aspect = viewport_width / viewport_height;
+    let tan_half = (fov_y_radians * 0.5).tan();
+    // NDC: x right, y up (pointer y is down from top).
+    let ndc_x = (pointer_x / viewport_width) * 2.0 - 1.0;
+    let ndc_y = 1.0 - (pointer_y / viewport_height) * 2.0;
+    let dir = f
+        .add(r.mul_scalar(ndc_x * aspect * tan_half))
+        .add(u.mul_scalar(ndc_y * tan_half));
+    Ray3d::try_new(camera_origin, dir)
+}

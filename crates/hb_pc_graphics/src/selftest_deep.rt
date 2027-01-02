@@ -1,0 +1,995 @@
+// Deepening selftests: bind group / uniform buffer / shader
+// chunks / state overrides. Split from selftest.rt for the
+// 1000-line rule; run_all adds this count.
+
+use crate::bind_group::{
+    view_bind_group_format, BindFormat, BindGroup, BindGroupFormat,
+    BindSlotValue, UniformBufferSlot, ViewBindGroupFormatCache,
+};
+use crate::constants::{
+    BlendMode, SampleType, ShaderLanguage, TextureDimension,
+    SHADERSTAGE_COMPUTE, SHADERSTAGE_FRAGMENT, SHADERSTAGE_VERTEX,
+};
+use crate::error::GraphicsResult;
+use crate::pixel_format::PixelFormat;
+use crate::selftest::{check, expect_blocked, expect_err};
+use crate::chunk_bodies_clustered::CLUSTERED_BODIES;
+use crate::chunk_bodies_fog_env::FOG_ENV_BODIES;
+use crate::chunk_bodies_internal::INTERNAL_BODIES;
+use crate::chunk_bodies_light_function::LIGHT_FUNCTION_BODIES;
+use crate::chunk_bodies_lighting::LIGHTING_BODIES;
+use crate::chunk_bodies_lit_main::LIT_MAIN_BODIES;
+use crate::chunk_bodies_post::POST_BODIES;
+use crate::chunk_bodies_standard::STANDARD_BODIES;
+use crate::chunk_bodies_standard_surface::STANDARD_SURFACE_BODIES;
+use crate::chunk_bodies_std_frontend::STD_FRONTEND_BODIES;
+use crate::chunk_bodies_transform::TRANSFORM_BODIES;
+use crate::chunk_bodies_device::DEVICE_HEADER_BODIES;
+use crate::shader_chunks::{
+    builtin_has_chunk, chunk_body_ledger, collection_chunks,
+    device_header_ledger, has_conditional_directives,
+    transcribed_body, transcribed_body_in, transcribed_wgsl_body,
+    wgsl_chunk_body_ledger, ShaderChunkCollection,
+    CHUNK_COLLECTIONS,
+};
+use crate::state::{
+    single_attachment_blend_state, BlendState, DepthState,
+    StencilParameters,
+};
+use crate::uniform::{
+    ScopeSpace, ScopeValue, UniformBuffer, UniformBufferFormat,
+    UniformFormat, UniformType,
+};
+
+pub fn run_deep() -> GraphicsResult<usize> {
+    let mut n = 0usize;
+
+    // Uniform types + std140 layout + packing.
+    check(UniformType::Mat4.code() == 14, "uniformtype mat4 code")?;
+    n += 1;
+    check(
+        UniformType::from_code(49)? == UniformType::UTexture2dArray,
+        "uniformtype last code",
+    )?; n += 1;
+    expect_err(UniformType::from_code(50), "uniformtype unknown")?;
+    n += 1;
+    check(
+        UniformType::Vec3.glsl_name() == "vec3"
+            && UniformType::Vec3Array.glsl_name() == "",
+        "uniformtype glsl names",
+    )?; n += 1;
+    expect_err(
+        UniformFormat::new("tex", UniformType::Texture2d, 0),
+        "texture uniform in buffer loud",
+    )?; n += 1;
+    expect_err(
+        UniformFormat::new("m", UniformType::Mat3, 2),
+        "mat3 array loud",
+    )?; n += 1;
+    let layout = UniformBufferFormat::new(
+        vec![
+            UniformFormat::new("a", UniformType::Float, 0)?,
+            UniformFormat::new("b", UniformType::Vec3, 0)?,
+            UniformFormat::new("c", UniformType::Vec2, 0)?,
+            UniformFormat::new("d", UniformType::Mat4, 0)?,
+            UniformFormat::new("e", UniformType::Float, 0)?,
+        ],
+        false,
+    )?;
+    check(layout.uniforms[1].offset == 4, "std140 vec3 offset")?;
+    n += 1;
+    check(layout.uniforms[2].offset == 8, "std140 vec2 offset")?;
+    n += 1;
+    check(layout.uniforms[3].offset == 12, "std140 mat4 offset")?;
+    n += 1;
+    check(layout.byte_size == 128, "std140 byte size")?; n += 1;
+    check(
+        layout.key.as_str() == "a:2:0,b:4:0,c:3:0,d:14:0,e:2:0",
+        "uniform format key",
+    )?; n += 1;
+    let packed = UniformBufferFormat::new(
+        vec![
+            UniformFormat::new("f1", UniformType::Float, 0)?,
+            UniformFormat::new("v3", UniformType::Vec3, 0)?,
+            UniformFormat::new("v2", UniformType::Vec2, 0)?,
+            UniformFormat::new("v4", UniformType::Vec4, 0)?,
+            UniformFormat::new("f2", UniformType::Float, 0)?,
+        ],
+        true,
+    )?;
+    check(
+        packed.uniforms[0].short_name.as_str() == "v4"
+            && packed.uniforms[1].short_name.as_str() == "v3"
+            && packed.uniforms[2].short_name.as_str() == "f1"
+            && packed.uniforms[3].short_name.as_str() == "v2"
+            && packed.uniforms[4].short_name.as_str() == "f2",
+        "pack order",
+    )?; n += 1;
+    check(
+        packed.uniforms[2].offset == 7 && packed.byte_size == 48,
+        "pack scalar fills vec3 row",
+    )?; n += 1;
+    let array_format = UniformBufferFormat::new(
+        vec![UniformFormat::new("points", UniformType::Vec3, 2)?],
+        false,
+    )?;
+    check(
+        array_format.uniforms[0].name.as_str() == "points[0]"
+            && array_format.uniforms[0].byte_size == 32
+            && array_format.get("points").is_some()
+            && array_format.get("points[0]").is_some(),
+        "array uniform format",
+    )?; n += 1;
+    expect_err(
+        UniformBufferFormat::new(
+            vec![
+                UniformFormat::new("x", UniformType::Float, 0)?,
+                UniformFormat::new("x", UniformType::Float, 0)?,
+            ],
+            false,
+        ),
+        "duplicate uniform loud",
+    )?; n += 1;
+
+    // Uniform buffer CPU storage writes + blocked upload.
+    let mut ub = UniformBuffer::new(
+        UniformBufferFormat::new(
+            vec![
+                UniformFormat::new("points", UniformType::Vec3, 2)?,
+                UniformFormat::new("flag", UniformType::Bool, 0)?,
+                UniformFormat::new("mat", UniformType::Mat3, 0)?,
+            ],
+            false,
+        )?,
+        true,
+    );
+    ub.set(
+        "points",
+        &ScopeValue::Floats(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+    )?;
+    check(
+        ub.float_word(0)? == 1.0 && ub.float_word(3)? == 0.0
+            && ub.float_word(4)? == 4.0,
+        "vec3 array vec4 stride",
+    )?; n += 1;
+    ub.set("flag", &ScopeValue::Bools(vec![true]))?;
+    check(ub.word(8)? == 1, "bool stored as int32")?; n += 1;
+    ub.set(
+        "mat",
+        &ScopeValue::Floats(vec![
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0,
+        ]),
+    )?;
+    check(
+        ub.float_word(12)? == 1.0 && ub.float_word(15)? == 0.0
+            && ub.float_word(16)? == 4.0,
+        "mat3 column padding",
+    )?; n += 1;
+    expect_err(
+        ub.set("nope", &ScopeValue::Floats(vec![1.0])),
+        "unknown uniform set loud",
+    )?; n += 1;
+    expect_err(
+        ub.set("flag", &ScopeValue::Floats(vec![1.0])),
+        "uniform family mismatch loud",
+    )?; n += 1;
+    expect_err(
+        ub.set("points", &ScopeValue::Floats(vec![1.0])),
+        "uniform length mismatch loud",
+    )?; n += 1;
+    expect_blocked(ub.upload(), "uniform upload blocked")?; n += 1;
+
+    // Scope space: resolve, revision, removeValue, update path.
+    let mut scope = ScopeSpace::new("device");
+    let first_index = scope.resolve("uColor");
+    check(scope.resolve("uColor") == first_index, "scope resolve")?;
+    n += 1;
+    scope.set_value(
+        "uColor",
+        ScopeValue::Floats(vec![1.0, 0.0, 0.0, 1.0]),
+    );
+    check(scope.variables[first_index].revision == 1, "scope revision")?;
+    n += 1;
+    scope.set_value("uTex", ScopeValue::TextureId(42));
+    check(
+        scope.remove_value(&ScopeValue::TextureId(42)) == 1
+            && scope.get_value("uTex") == Some(&ScopeValue::None),
+        "scope remove value",
+    )?; n += 1;
+    let mut scoped_ub = UniformBuffer::new(
+        UniformBufferFormat::new(
+            vec![UniformFormat::new("uColor", UniformType::Vec4, 0)?],
+            false,
+        )?,
+        true,
+    );
+    expect_blocked(
+        scoped_ub.update_from_scope(&scope),
+        "scoped update upload blocked",
+    )?; n += 1;
+    check(
+        scoped_ub.float_word(0)? == 1.0
+            && scoped_ub.blocked_uploads == 1,
+        "scoped update wrote cpu storage",
+    )?; n += 1;
+    let empty_scope = ScopeSpace::new("empty");
+    expect_err(
+        scoped_ub.update_from_scope(&empty_scope),
+        "missing scope value loud",
+    )?; n += 1;
+    let mut dynamic_ub = UniformBuffer::new(
+        UniformBufferFormat::new(
+            vec![UniformFormat::new("uColor", UniformType::Vec4, 0)?],
+            false,
+        )?,
+        false,
+    );
+    expect_blocked(
+        dynamic_ub.update_from_scope(&scope),
+        "non-persistent ub blocked",
+    )?; n += 1;
+
+    // Bind group format slots, keys, coercions.
+    let bg_format = BindGroupFormat::new(vec![
+        BindFormat::uniform_buffer(
+            "default",
+            SHADERSTAGE_VERTEX | SHADERSTAGE_FRAGMENT,
+        )?,
+        BindFormat::texture_default("uDiffuse", SHADERSTAGE_FRAGMENT)?,
+        BindFormat::texture(
+            "uSceneDepthMap",
+            SHADERSTAGE_FRAGMENT,
+            TextureDimension::Dim2d,
+            SampleType::Depth,
+            false,
+            None,
+            false,
+        )?,
+        BindFormat::storage_buffer(
+            "particles",
+            SHADERSTAGE_COMPUTE,
+            false,
+        )?,
+        BindFormat::storage_texture(
+            "outTex",
+            PixelFormat::Rgba8,
+            TextureDimension::Dim2d,
+            true,
+            false,
+        )?,
+    ])?;
+    check(bg_format.slot_count == 6, "bind slot count")?; n += 1;
+    check(
+        bg_format.formats[1].slot() == 1
+            && bg_format.formats[2].slot() == 3,
+        "sampler consumes slot",
+    )?; n += 1;
+    check(
+        bg_format.key.starts_with(
+            "U0:default:3,T1:uDiffuse:2:2d:0:uDiffuse_sampler:0",
+        ),
+        "bind format key",
+    )?; n += 1;
+    check(
+        bg_format.texture_index("uSceneDepthMap") == Some(1)
+            && bg_format.uniform_buffer_index("default") == Some(0),
+        "bind format indices",
+    )?; n += 1;
+    match bg_format.get_texture("uSceneDepthMap") {
+        Some(BindFormat::Texture {
+            substitute_texture, ..
+        }) => check(
+            substitute_texture.as_str() == "white",
+            "depth substitute white",
+        )?,
+        _ => check(false, "depth substitute white")?,
+    }
+    n += 1;
+    let msaa = BindFormat::texture(
+        "uMsaa",
+        SHADERSTAGE_FRAGMENT,
+        TextureDimension::Dim2d,
+        SampleType::Float,
+        true,
+        None,
+        true,
+    )?;
+    match &msaa {
+        BindFormat::Texture {
+            has_sampler,
+            sampler_name,
+            sample_type,
+            ..
+        } => check(
+            !has_sampler
+                && sampler_name.is_none()
+                && *sample_type == SampleType::UnfilterableFloat,
+            "multisampled coercion",
+        )?,
+        _ => check(false, "multisampled coercion")?,
+    }
+    n += 1;
+    expect_err(
+        BindFormat::texture(
+            "uCube",
+            SHADERSTAGE_FRAGMENT,
+            TextureDimension::Cube,
+            SampleType::Float,
+            true,
+            None,
+            true,
+        ),
+        "multisampled cube loud",
+    )?; n += 1;
+    expect_err(
+        BindFormat::storage_buffer(
+            "sb",
+            SHADERSTAGE_VERTEX,
+            false,
+        ),
+        "vertex storage readwrite loud",
+    )?; n += 1;
+    expect_err(
+        BindFormat::uniform_buffer("x", 0),
+        "zero visibility loud",
+    )?; n += 1;
+    expect_err(
+        BindGroupFormat::new(vec![
+            BindFormat::texture_default("uTex", SHADERSTAGE_FRAGMENT)?,
+            BindFormat::texture_default("uTex", SHADERSTAGE_FRAGMENT)?,
+        ]),
+        "duplicate bind name loud",
+    )?; n += 1;
+    check(
+        BindGroupFormat::new(Vec::new())?.empty,
+        "empty bind format",
+    )?; n += 1;
+
+    // Bind group assignment, dirty tracking, scope update.
+    let mut group = BindGroup::new(bg_format.clone());
+    expect_err(group.commit(1), "unassigned ub slot loud")?; n += 1;
+    group.set_uniform_buffer(
+        "default",
+        UniformBufferSlot {
+            resource_id: 7,
+            offset: 256,
+            persistent: false,
+            container_id: 1,
+        },
+    )?;
+    group.set_texture(
+        "uDiffuse",
+        BindSlotValue {
+            resource_id: 10,
+            generation: 1,
+            render_version_dirty: 0,
+        },
+    )?;
+    let record = group.commit(1)?;
+    check(
+        !record.executed && record.rebuilt
+            && record.uniform_buffer_offsets[0] == 256,
+        "bind group commit record",
+    )?; n += 1;
+    check(!group.commit(2)?.rebuilt, "bind group clean commit")?;
+    n += 1;
+    group.set_texture(
+        "uDiffuse",
+        BindSlotValue {
+            resource_id: 10,
+            generation: 1,
+            render_version_dirty: 0,
+        },
+    )?;
+    check(!group.dirty, "same texture not dirty")?; n += 1;
+    group.set_texture(
+        "uDiffuse",
+        BindSlotValue {
+            resource_id: 10,
+            generation: 2,
+            render_version_dirty: 0,
+        },
+    )?;
+    check(group.dirty, "recreated texture dirty")?; n += 1;
+    expect_err(
+        group.set_texture(
+            "uMissing",
+            BindSlotValue {
+                resource_id: 1,
+                generation: 0,
+                render_version_dirty: 0,
+            },
+        ),
+        "unknown texture slot loud",
+    )?; n += 1;
+    let mut bg_scope = ScopeSpace::new("device");
+    bg_scope.set_value("particles", ScopeValue::StorageBufferId(3));
+    bg_scope.set_value("outTex", ScopeValue::TextureId(4));
+    let scoped = group.update_from_scope(&bg_scope, 3)?;
+    check(
+        scoped.substitutes.len() == 2
+            && scoped.substitutes[0].as_str() == "uDiffuse:pink"
+            && scoped.substitutes[1].as_str()
+                == "uSceneDepthMap:white",
+        "missing textures substitute record",
+    )?; n += 1;
+    let empty_bg_scope = ScopeSpace::new("empty");
+    expect_err(
+        group.update_from_scope(&empty_bg_scope, 4),
+        "missing storage slot loud",
+    )?; n += 1;
+
+    // View bind group format sorting + cache.
+    let view = view_bind_group_format(vec![
+        BindFormat::texture_default("bTex", SHADERSTAGE_FRAGMENT)?,
+        BindFormat::texture_default("aTex", SHADERSTAGE_FRAGMENT)?,
+    ])?;
+    check(
+        view.formats[0].name() == "default"
+            && view.formats[1].name() == "aTex"
+            && view.formats[2].slot() == 3,
+        "view format sorted",
+    )?; n += 1;
+    let mut cache = ViewBindGroupFormatCache::new();
+    let first = cache.get_or_create(vec![
+        BindFormat::texture_default("bTex", SHADERSTAGE_FRAGMENT)?,
+        BindFormat::texture_default("aTex", SHADERSTAGE_FRAGMENT)?,
+    ])?;
+    let second = cache.get_or_create(vec![
+        BindFormat::texture_default("aTex", SHADERSTAGE_FRAGMENT)?,
+        BindFormat::texture_default("bTex", SHADERSTAGE_FRAGMENT)?,
+    ])?;
+    check(
+        first.0 == second.0 && !first.1 && second.1
+            && cache.formats.len() == 1,
+        "view format cache hit",
+    )?; n += 1;
+
+    // Shader chunks manifest, registration, include expansion.
+    check(CHUNK_COLLECTIONS.len() == 22, "chunk collections")?; n += 1;
+    check(
+        builtin_has_chunk("webgpuChunksWGSL", "halfTypes")
+            && builtin_has_chunk(
+                "webgpuComputeChunksWGSL",
+                "dispatchThreadsCS",
+            )
+            && !builtin_has_chunk("webglChunksGLSL", "halfTypes"),
+        "chunk manifest names",
+    )?; n += 1;
+    check(
+        collection_chunks("webglChunksGLSL")?.len() == 3,
+        "chunk collection size",
+    )?; n += 1;
+    let mut chunks =
+        ShaderChunkCollection::builtin("webgpuChunksWGSL")?;
+    check(
+        chunks.get("vertexHeader")?.contains("#define VERTEXSHADER")
+            && chunks.get("fragmentHeader")? == "\n"
+            && chunks.get("halfTypes")?.contains("alias half = f16;"),
+        "device WGSL header real bodies",
+    )?; n += 1;
+    expect_err(chunks.get("nope"), "unknown chunk loud")?; n += 1;
+    chunks.register("common", "fn helper() {}\n")?;
+    chunks.register(
+        "mainChunk",
+        "#include \"common\"\nfn main() {}\n",
+    )?;
+    expect_err(
+        chunks.register("common", "again"),
+        "duplicate chunk loud",
+    )?; n += 1;
+    let expanded = chunks.expand_includes(
+        "#include \"mainChunk\"\n#include \"common\"\n// tail\n",
+    )?;
+    check(
+        expanded.contains("fn helper() {}")
+            && expanded.contains("fn main() {}")
+            && expanded.contains("// tail"),
+        "include expansion",
+    )?; n += 1;
+    chunks.register("cycleA", "#include \"cycleB\"\n")?;
+    chunks.register("cycleB", "#include \"cycleA\"\n")?;
+    expect_err(
+        chunks.expand_includes("#include \"cycleA\"\n"),
+        "include cycle loud",
+    )?; n += 1;
+    expect_err(
+        chunks.expand_includes("#include \"missing\"\n"),
+        "include unknown loud",
+    )?; n += 1;
+    let mut own = ShaderChunkCollection::new(ShaderLanguage::Wgsl);
+    own.register("shared", "own shared\n")?;
+    own.merge_under(&chunks)?;
+    check(
+        own.get("shared")? == "own shared\n" && own.has("common"),
+        "merge under precedence",
+    )?; n += 1;
+    check(
+        has_conditional_directives("#ifdef FOO\n#endif\n")
+            && !has_conditional_directives(
+                "#include \"common\"\n",
+            ),
+        "conditional directive detection",
+    )?; n += 1;
+
+    // Transcribed scene GLSL chunk bodies: ledger, real body
+    // symbols, device-header loud blocked, include expansion
+    // eating real (nested) bodies. Scene GLSL manifest is
+    // fully transcribed (residual-76 both halves landed).
+    check(
+        chunk_body_ledger() == (170, 170, 12, 0),
+        "chunk body ledger 170/170/12/0",
+    )?; n += 1;
+    check(
+        collection_chunks("shaderChunksGLSL")?.len() == 159
+            && collection_chunks("composeChunksGLSL")?.len() == 11,
+        "scene chunk manifest sizes",
+    )?; n += 1;
+    {
+        // Every transcribed name is unique across tables, is a
+        // manifest name, and non-empty bodies number 158.
+        let tables: [&[(&str, &str)]; 11] = [
+            FOG_ENV_BODIES, POST_BODIES, TRANSFORM_BODIES,
+            LIGHTING_BODIES, STANDARD_BODIES, CLUSTERED_BODIES,
+            LIGHT_FUNCTION_BODIES, LIT_MAIN_BODIES,
+            STANDARD_SURFACE_BODIES, STD_FRONTEND_BODIES,
+            INTERNAL_BODIES,
+        ];
+        let mut names: Vec<&str> = Vec::new();
+        let mut nonempty = 0usize;
+        let mut t = 0;
+        while t < tables.len() {
+            let mut i = 0;
+            while i < tables[t].len() {
+                names.push(tables[t][i].0);
+                if tables[t][i].1 != "" {
+                    nonempty += 1;
+                }
+                check(
+                    builtin_has_chunk(
+                        "shaderChunksGLSL", tables[t][i].0,
+                    ) || builtin_has_chunk(
+                        "composeChunksGLSL", tables[t][i].0,
+                    ),
+                    "transcribed name in manifest",
+                )?;
+                i += 1;
+            }
+            t += 1;
+        }
+        let mut unique = names.len() == 170 && nonempty == 158;
+        let mut a = 0;
+        while a < names.len() {
+            let mut b = a + 1;
+            while b < names.len() {
+                if names[a] == names[b] {
+                    unique = false;
+                }
+                b += 1;
+            }
+            a += 1;
+        }
+        check(unique, "transcribed names unique, 158 non-empty")?;
+        n += 1;
+    }
+    let scene =
+        ShaderChunkCollection::builtin("shaderChunksGLSL")?;
+    check(
+        scene.get("fogPS")?.contains("getFogFactor")
+            && scene.get("fogPS")?.contains("fog_color"),
+        "fogPS real body",
+    )?; n += 1;
+    check(
+        scene.get("reflectionPlanarPS")?
+            .contains("samplePlanarBicubic")
+            && scene.get("reflectionPlanarPS")?
+                .contains("planarReflectionMatrix"),
+        "reflectionPlanarPS real body",
+    )?; n += 1;
+    check(
+        scene.get("envAtlasPS")?.contains("mapRoughnessUv")
+            && scene.get("transformVS")?.contains("getPosition")
+            && scene.get("normalVS")?.contains("getNormalMatrix"),
+        "env/transform/normal real bodies",
+    )?; n += 1;
+    check(
+        scene.get("lightingPS")?
+            .contains("#include \"lightFunctionLightPS, LIGHT_COUNT\"")
+            && scene.get("ambientPS")?.contains("modifyAmbient"),
+        "lighting real bodies",
+    )?; n += 1;
+    check(
+        scene.get("alphaTestPS")?.contains("void alphaTest")
+            && scene.get("aoPS")?.contains("void getAO")
+            && scene.get("diffusePS")?.contains("void getAlbedo")
+            && scene.get("clipPlanesPS")?
+                .contains("isBehindClipPlane"),
+        "standard front-end real bodies",
+    )?; n += 1;
+    check(
+        scene.get("clusteredLightPS")?
+            .contains("evaluateClusterLight")
+            && scene.get("clusteredLightPS")?
+                .contains("clusterWorldTexture")
+            && scene.get("cookiePS")?.contains("getCookie"),
+        "clustered/cookie real bodies",
+    )?; n += 1;
+    check(
+        scene.get("lightFunctionLightPS")?
+            .contains("evaluateLight{i}")
+            && scene.get("lightFunctionShadowPS")?
+                .contains("getShadow{i}")
+            && scene.get("litForwardBackendPS")?
+                .contains("void evaluateBackend"),
+        "light function/backend real bodies",
+    )?; n += 1;
+    check(
+        scene.get("litForwardDeclarationPS")?
+            .contains("litArgs_worldPosition")
+            && scene.get("litMainPS")?
+                .contains("#include \"litForwardMainPS\"")
+            && scene.get("stdFrontEndPS")?
+                .contains("void evaluateFrontend()"),
+        "lit main/std front-end real bodies",
+    )?; n += 1;
+    check(
+        scene.get("metalnessPS")?.contains("void getMetalness()")
+            && scene.get("parallaxPS")?
+                .contains("void getParallax()")
+            && scene.get("transmissionPS")?
+                .contains("void getRefraction()"),
+        "standard surface real bodies",
+    )?; n += 1;
+    check(
+        scene.get("msdfPS")?.contains("applyMsdf")
+            && scene.get("pickPS")?.contains("encodePickOutput")
+            && scene.get("reprojectPS")?.contains("vec4 reproject()")
+            && scene.get("refractionDynamicPS")?
+                .contains("evalRefractionColor"),
+        "internal/refraction real bodies",
+    )?; n += 1;
+    check(
+        transcribed_body("tonemappingAcesPS")
+            .map(|b| b.contains("toneMap"))
+            .unwrap_or(false)
+            && transcribed_body("transmissionPS")
+                .map(|b| b.contains("dTransmission"))
+                .unwrap_or(false)
+            && transcribed_body("nopePS").is_none(),
+        "transcribed_body lookup",
+    )?; n += 1;
+    check(
+        scene.get("outputPS")? == "\n",
+        "outputPS upstream body is a single newline",
+    )?; n += 1;
+    // Device headers: ledger 14/14, same name resolves to a
+    // different body per collection, upstream aliases equal.
+    check(
+        device_header_ledger() == (14, 14, 0, 0)
+            && DEVICE_HEADER_BODIES.len() == 14,
+        "device header ledger 14/14/0/0",
+    )?; n += 1;
+    check(
+        ShaderChunkCollection::builtin("webglChunksGLSL")?
+            .get("vertexHeader")?
+            .contains("#define attribute in")
+            && ShaderChunkCollection::builtin("webgpuChunksGLSL")?
+                .get("vertexHeader")?
+                != ShaderChunkCollection::builtin("webglChunksGLSL")?
+                    .get("vertexHeader")?
+            && transcribed_body_in("webgpuChunksWGSL", "shared")
+                .map(|b| b.contains("fn getGrabScreenPos"))
+                .unwrap_or(false)
+            && transcribed_body_in("webglChunksGLSL", "halfTypes")
+                .is_none()
+            && transcribed_body_in("nopeChunks", "shared").is_none(),
+        "device header name collision scoped by collection",
+    )?; n += 1;
+    check(
+        transcribed_body_in("webglChunksGLSL", "shared")
+            == transcribed_body_in("webgpuChunksGLSL", "shared")
+            && transcribed_body_in("webgpuChunksWGSL", "halfTypes")
+                == transcribed_body_in(
+                    "webgpuComputeChunksWGSL", "halfTypesCS",
+                )
+            && ShaderChunkCollection::builtin(
+                "webgpuComputeChunksWGSL",
+            )?
+            .get("dispatchThreadsCS")?
+            .contains("fn dispatchThreadIndex")
+            && ShaderChunkCollection::builtin(
+                "webgpuComputeChunksWGSL",
+            )?
+            .get("sceneDepthCS")?
+            .contains("sceneDepth"),
+        "device header aliases and compute bodies",
+    )?; n += 1;
+    check(
+        scene.get("litUserCodePS")? == "",
+        "upstream empty user hook is empty by design",
+    )?; n += 1;
+    // Scene WGSL: manifest 162+11 fully transcribed
+    // (common/post + lit + standard/internal batches).
+    check(
+        collection_chunks("shaderChunksWGSL")?.len() == 162
+            && collection_chunks("composeChunksWGSL")?.len() == 11
+            && wgsl_chunk_body_ledger() == (173, 173, 12, 0),
+        "wgsl chunk ledger 173/173/12/0",
+    )?; n += 1;
+    {
+        // Every WGSL manifest name resolves, unique, 161 non-empty.
+        let mut names: Vec<&str> = Vec::new();
+        let mut nonempty = 0usize;
+        for coll in ["shaderChunksWGSL", "composeChunksWGSL"] {
+            for name in collection_chunks(coll)? {
+                names.push(name);
+                match transcribed_body_in(coll, name) {
+                    Some(body) => {
+                        if body != "" { nonempty += 1; }
+                    }
+                    None => check(false, "wgsl manifest name body")?,
+                }
+            }
+        }
+        let mut unique = names.len() == 173 && nonempty == 161;
+        let mut a = 0;
+        while a < names.len() {
+            let mut b = a + 1;
+            while b < names.len() {
+                if names[a] == names[b] { unique = false; }
+                b += 1;
+            }
+            a += 1;
+        }
+        check(unique, "wgsl names unique, 161 non-empty")?; n += 1;
+    }
+    {
+        let wgsl =
+            ShaderChunkCollection::builtin("shaderChunksWGSL")?;
+        check(
+            wgsl.get("fogPS")?.contains("fn getFogFactor")
+                && wgsl.get("fogPS")?.contains("var<private>")
+                && wgsl.get("transformVS")?.contains("fn ")
+                && transcribed_wgsl_body("fogMathPS").is_some()
+                && transcribed_wgsl_body("cookiePS").is_none()
+                && !builtin_has_chunk("shaderChunksWGSL", "cookiePS"),
+            "wgsl common real bodies, cookiePS absent upstream",
+        )?; n += 1;
+        let fog = wgsl.expand_includes("#include \"fogPS\"\n")?;
+        check(
+            fog.contains("fn getFogFactor")
+                && !fog.contains("#include \"fogMathPS\""),
+            "wgsl include expansion eats fogMath body",
+        )?; n += 1;
+        check(
+            wgsl.get("clusteredLightPS")?
+                .contains("fn evaluateClusterLight")
+                && wgsl.get("lightFunctionLightPS")?
+                    .contains("evaluateLight{i}")
+                && wgsl.get("litMainPS")?
+                    .contains("#include \"litForwardMainPS\"")
+                && wgsl.get("litUserCodePS")? == ""
+                && wgsl.get("reflectionPlanarPS")?
+                    .contains("planar"),
+            "wgsl lit real bodies and empty hooks",
+        )?; n += 1;
+        check(
+            wgsl.get("stdFrontEndPS")?
+                .contains("fn evaluateFrontend()")
+                && wgsl.get("metalnessPS")?.contains("fn getMetalness()")
+                && wgsl.get("outputPS")? == "\n"
+                && wgsl
+                    .expand_includes("#include \"stdFrontEndPS\"\n")?
+                    .contains("fn getMetalness()"),
+            "wgsl standard/internal real bodies, nested include",
+        )?; n += 1;
+        expect_err(
+            wgsl.expand_includes("#include \"litMainPS\"\n"),
+            "wgsl litMain runtime-generated include loud unknown",
+        )?; n += 1;
+        let compose_wgsl =
+            ShaderChunkCollection::builtin("composeChunksWGSL")?;
+        check(
+            compose_wgsl.get("composePS")?.contains("toneMap")
+                && compose_wgsl.get("composeDeclarationsPS")? == ""
+                && compose_wgsl.get("composeBloomPS")?
+                    .contains("bloom"),
+            "wgsl compose real bodies and empty hooks",
+        )?; n += 1;
+    }
+    let compose =
+        ShaderChunkCollection::builtin("composeChunksGLSL")?;
+    check(
+        compose.get("composeBloomPS")?.contains("applyBloom")
+            && compose.get("composeBloomPS")?
+                .contains("bloomIntensity")
+            && compose.get("composePS")?.contains("toneMap"),
+        "bloom/compose real bodies",
+    )?; n += 1;
+    let skybox = scene.expand_includes("#include \"skyboxPS\"\n")?;
+    check(
+        skybox.contains("gammaCorrectOutput")
+            && skybox.contains("decodeLinear")
+            && skybox.contains("texture_envAtlas")
+            && !skybox.contains("#include"),
+        "include expansion eats nested real bodies",
+    )?; n += 1;
+    let fog_transform = scene.expand_includes(
+        "#include \"fogPS\"\n#include \"transformVS\"\n",
+    )?;
+    check(
+        fog_transform.contains("addFog")
+            && fog_transform.contains("getWorldPosition"),
+        "include expansion fog+transform bodies",
+    )?; n += 1;
+    check(
+        scene
+            .expand_includes("#include \"stdFrontEndPS\"\n")?
+            .contains("void getMetalness()"),
+        "include expansion std front-end nested bodies",
+    )?; n += 1;
+    expect_err(
+        scene.expand_includes("#include \"litMainPS\"\n"),
+        "include runtime-generated chunk loud unknown",
+    )?; n += 1;
+    expect_err(
+        scene.expand_includes(
+            "#include \"uvSetVS, UV_SET_COUNT\"\n",
+        ),
+        "include count define needs preprocess loud",
+    )?; n += 1;
+    {
+        // Upstream adds both collections to one ShaderChunks
+        // map; merged, composePS expansion reaches its slot
+        // count-define includes and loud-fails there (the
+        // preprocess path with slot counts is covered in
+        // selftest_preprocess).
+        let mut merged_compose = compose.clone();
+        merged_compose.merge_under(&scene)?;
+        expect_err(
+            merged_compose
+                .expand_includes("#include \"composePS\"\n"),
+            "compose expansion count define needs preprocess",
+        )?; n += 1;
+    }
+    {
+        let mut filled = scene.clone();
+        expect_err(
+            filled.register("fogPS", "override"),
+            "re-register transcribed body loud",
+        )?; n += 1;
+        // Every built-in name is transcribed now, so register
+        // over a device header is a loud conflict; the fill
+        // path for a seeded-but-untranscribed name is exercised
+        // on a synthetic seed.
+        let mut device =
+            ShaderChunkCollection::builtin("webglChunksGLSL")?;
+        expect_err(
+            device.register("vertexHeader", "// caller body\n"),
+            "re-register transcribed device header loud",
+        )?; n += 1;
+        let mut seeded =
+            ShaderChunkCollection::new(ShaderLanguage::Glsl);
+        seeded
+            .chunks
+            .push((crate::error::str_of("pendingPS"), None));
+        expect_blocked(
+            seeded.get("pendingPS"),
+            "seeded untranscribed body loud blocked",
+        )?; n += 1;
+        seeded.register("pendingPS", "// caller body\n")?;
+        check(
+            seeded.get("pendingPS")? == "// caller body\n",
+            "register fills untranscribed name",
+        )?; n += 1;
+        let mut merged =
+            ShaderChunkCollection::new(ShaderLanguage::Glsl);
+        merged.merge_under(&scene)?;
+        check(
+            merged.get("fogPS")?.contains("getFogFactor"),
+            "merge under carries real bodies",
+        )?; n += 1;
+    }
+
+    // State deepening: packed layout, overrides, masking, keys.
+    check(
+        BlendState::noblend().attachment0()
+            == 0x3C00_0000 | (1 << 16) | (1 << 3),
+        "blend packed noblend",
+    )?; n += 1;
+    check(
+        BlendState::alphablend().key()
+            == BlendState::alphablend().attachment0() as u64,
+        "blend key without overrides",
+    )?; n += 1;
+    let mut overridden = BlendState::alphablend();
+    overridden
+        .set_attachment_override(2, Some(BlendState::addblend()))?;
+    check(
+        overridden.key() != BlendState::alphablend().key()
+            && overridden.get_attachment(2)?.equals(
+                &BlendState::addblend(),
+            ),
+        "blend override key/get",
+    )?; n += 1;
+    overridden.clear_attachment_override(2)?;
+    check(
+        !overridden.has_attachment_overrides()
+            && overridden.equals(&BlendState::alphablend()),
+        "blend override cleared",
+    )?; n += 1;
+    expect_err(
+        overridden.set_attachment_override(
+            0,
+            Some(BlendState::nowrite()),
+        ),
+        "blend override index 0 loud",
+    )?; n += 1;
+    expect_err(
+        overridden.set_attachment_override(
+            8,
+            Some(BlendState::nowrite()),
+        ),
+        "blend override index 8 loud",
+    )?; n += 1;
+    let mut zero_state = BlendState::new();
+    zero_state.set_color_write(false, false, false, false);
+    zero_state.set_color_blend(
+        crate::constants::BlendEquation::Add,
+        BlendMode::Zero,
+        BlendMode::Zero,
+    );
+    zero_state.set_alpha_blend(
+        crate::constants::BlendEquation::Add,
+        BlendMode::Zero,
+        BlendMode::Zero,
+    );
+    expect_err(
+        overridden.set_attachment_override(1, Some(zero_state)),
+        "blend override all-zero loud",
+    )?; n += 1;
+    let masked =
+        single_attachment_blend_state(&BlendState::alphablend(), 3)?;
+    check(
+        masked.get_attachment(0)?.all_write()
+            && !masked.get_attachment(1)?.all_write()
+            && !masked.get_attachment(2)?.all_write()
+            && masked.get_attachment(3)?.all_write(),
+        "single attachment masking",
+    )?; n += 1;
+    let mut dual = BlendState::with_color(
+        true,
+        crate::constants::BlendEquation::Add,
+        BlendMode::Src1Color,
+        BlendMode::One,
+    );
+    check(dual.uses_secondary_source(), "dual source detection")?;
+    n += 1;
+    expect_err(
+        single_attachment_blend_state(&dual, 2),
+        "dual source multi attachment loud",
+    )?; n += 1;
+    dual.set_attachment_override(1, Some(BlendState::nowrite()))?;
+    check(
+        single_attachment_blend_state(&dual, 3)?.equals(&dual),
+        "overrides left alone by masking",
+    )?; n += 1;
+    let mut stencil_ref = StencilParameters::default_state();
+    stencil_ref.ref_value = 7;
+    check(
+        stencil_ref.key() == StencilParameters::default_state().key()
+            && !stencil_ref.equals(
+                &StencilParameters::default_state(),
+            ),
+        "stencil key excludes ref",
+    )?; n += 1;
+    let mut biased = DepthState::new();
+    biased.depth_bias = 1.0;
+    check(
+        !biased.equals(&DepthState::new())
+            && biased.key() != DepthState::new().key(),
+        "depth bias identity",
+    )?; n += 1;
+
+    Ok(n)
+}

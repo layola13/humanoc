@@ -1,0 +1,322 @@
+// Line 5: morph blending — base mesh + sum of weighted sparse deltas.
+//
+// Data shape (counted from the CC0 tree): each `*.target.gz`
+// decompresses to text lines `vertex dx dy dz`, a sparse delta
+// list against `mpfb-base/1` (max vertex index seen: 19157, i.e.
+// the full range). 1,258 target files, 6,079,585 sparse entries,
+// 35,326 of them exactly zero (pack time drops zeros; the count is
+// ledgered so the drop is auditable, not silent).
+//
+// The runtime never parses that text (PLAN.md: packed binary in,
+// text only for small files). This module is the dense/sparse
+// arithmetic over the packed form: deterministic order (weights are
+// applied in caller order, deltas in stored order), no reflection,
+// every index and weight checked before it touches a vertex.
+
+use crate::topology::{check_vertex, TopologyError, VERTEX_COUNT};
+
+/// One sparse vertex displacement, in base-mesh units.
+#[derive(Clone, Copy)]
+pub struct SparseDelta {
+    pub vertex: u32,
+    pub dx: f32,
+    pub dy: f32,
+    pub dz: f32,
+}
+
+impl SparseDelta {
+    pub fn is_zero(&self) -> bool {
+        self.dx == 0.0 && self.dy == 0.0 && self.dz == 0.0
+    }
+    pub fn is_finite(&self) -> bool {
+        self.dx.is_finite() && self.dy.is_finite() && self.dz.is_finite()
+    }
+}
+
+/// A named morph target: sparse deltas sorted by vertex, unique
+/// vertices, no zero entries (invariants enforced by `validate`,
+/// produced by the pack tool).
+///
+/// Identity is the pair (`category`, `name`), never the name
+/// alone: expression units reuse the same 34 names under each of
+/// african/asian/caucasian, so a name-only key cannot hold the
+/// expression set at all (P2 round 2). The 1,156 morph-section
+/// stems happen to be globally unique, but they use the same
+/// pair key — one key rule for every target.
+#[derive(Drop, Clone)]
+pub struct MorphTarget {
+    pub name: String,
+    /// Source category directory (arms, eyes, macrodetails, ...).
+    /// Part of the target key. Expression units must carry a
+    /// race-qualified category (e.g. "expression/units/asian");
+    /// collapsing the three races into one category makes their
+    /// same-named units collide as `DuplicateTarget`, loudly.
+    pub category: String,
+    pub deltas: Vec<SparseDelta>,
+}
+
+#[derive(Drop, Clone, PartialEq)]
+pub enum BlendError {
+    Topology(TopologyError),
+    /// Base array length (interleaved floats) is not
+    /// `VERTEX_COUNT * 3`.
+    BaseLength { expected: u32, found: u32 },
+    /// Non-finite or out-of-policy weight. Macro/detail weights are
+    /// expected in [-1, 1] after slider resolution; extrapolation
+    /// beyond that is a caller decision that must opt in via
+    /// `BlendPolicy::allow_extrapolation`, never a default.
+    WeightOutOfRange { category: String, target: String, weight: f32 },
+    UnknownTarget { category: String, target: String },
+    /// BlendPolicy itself is malformed (epsilon non-finite or
+    /// negative): never silently reinterpreted.
+    InvalidPolicy { epsilon: f32 },
+    /// Two targets share the full (category, name) key. Same name
+    /// under different categories is legal (expression races).
+    DuplicateTarget { category: String, target: String },
+    /// Packed target violated its invariants (empty key part,
+    /// unsorted, duplicate vertex, zero or non-finite delta).
+    MalformedTarget { category: String, target: String, reason: &'static str },
+}
+
+/// One weighted target reference for blending, keyed by
+/// (category, target) like the set itself: a bare name cannot
+/// say which race's expression unit it means.
+#[derive(Drop, Clone)]
+pub struct MorphWeight {
+    pub category: String,
+    pub target: String,
+    pub weight: f32,
+}
+
+#[derive(Clone, Copy)]
+pub struct BlendPolicy {
+    pub allow_extrapolation: bool,
+    /// Weights with |w| below this are skipped and counted in the
+    /// report (macro corners can produce denormal shares).
+    pub epsilon: f32,
+}
+
+impl BlendPolicy {
+    pub fn strict() -> BlendPolicy {
+        BlendPolicy { allow_extrapolation: false, epsilon: 0.000001 }
+    }
+}
+
+impl MorphTarget {
+    fn malformed(&self, reason: &'static str) -> BlendError {
+        BlendError::MalformedTarget {
+            category: self.category.clone(),
+            target: self.name.clone(),
+            reason,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), BlendError> {
+        // Both key parts must be present: an empty category is
+        // how a race-qualified expression unit would silently
+        // lose its race, an empty name keys nothing.
+        if self.category.is_empty() {
+            return Err(self.malformed("empty category"));
+        }
+        if self.name.is_empty() {
+            return Err(self.malformed("empty name"));
+        }
+        let mut i = 0;
+        while i < self.deltas.len() {
+            let d = self.deltas[i];
+            check_vertex(d.vertex).map_err(BlendError::Topology)?;
+            if !d.is_finite() {
+                return Err(self.malformed("non-finite delta"));
+            }
+            if d.is_zero() {
+                return Err(self.malformed("zero delta not dropped at pack time"));
+            }
+            if i > 0 && d.vertex <= self.deltas[i - 1].vertex {
+                return Err(self.malformed("deltas not strictly increasing by vertex"));
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+}
+
+/// The packed target set: targets sorted by (category, name)
+/// (binary-search lookup), keys unique. Construction validates
+/// everything once, so blending can trust indices after its own
+/// weight checks.
+#[derive(Drop, Clone)]
+pub struct MorphTargetSet {
+    targets: Vec<MorphTarget>,
+}
+
+impl MorphTargetSet {
+    pub fn new(mut targets: Vec<MorphTarget>) -> Result<MorphTargetSet, BlendError> {
+        targets.sort_by(|a, b| {
+            a.category.cmp(&b.category).then_with(|| a.name.cmp(&b.name))
+        });
+        let mut i = 0;
+        while i < targets.len() {
+            targets[i].validate()?;
+            if i > 0
+                && targets[i].category == targets[i - 1].category
+                && targets[i].name == targets[i - 1].name
+            {
+                return Err(BlendError::DuplicateTarget {
+                    category: targets[i].category.clone(),
+                    target: targets[i].name.clone(),
+                });
+            }
+            i += 1;
+        }
+        Ok(MorphTargetSet { targets })
+    }
+
+    pub fn len(&self) -> u32 {
+        self.targets.len() as u32
+    }
+
+    pub fn get(&self, category: &str, name: &str) -> Option<&MorphTarget> {
+        let mut lo = 0;
+        let mut hi = self.targets.len();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let mid_category = self.targets[mid].category.as_str();
+            let mid_name = self.targets[mid].name.as_str();
+            if mid_category < category || (mid_category == category && mid_name < name) {
+                lo = mid + 1;
+            } else if mid_category > category || (mid_category == category && mid_name > name) {
+                hi = mid;
+            } else {
+                return Some(&self.targets[mid]);
+            }
+        }
+        None
+    }
+
+    /// All (category, name) keys in sorted order.
+    pub fn keys(&self) -> Vec<(&str, &str)> {
+        let mut out: Vec<(&str, &str)> = Vec::new();
+        let mut i = 0;
+        while i < self.targets.len() {
+            out.push((self.targets[i].category.as_str(), self.targets[i].name.as_str()));
+            i += 1;
+        }
+        out
+    }
+}
+
+/// What a blend actually did, for Doctor/reporting: applied vs
+/// epsilon-skipped weights are separate numbers (no netting).
+#[derive(Clone, Copy)]
+pub struct BlendReport {
+    pub applied: u32,
+    pub skipped_epsilon: u32,
+    pub delta_entries: u64,
+}
+
+/// Blend `weights` ((category, target) key + weight) over `base`
+/// (interleaved xyz, `VERTEX_COUNT * 3` floats) into a fresh
+/// array. The base is never mutated: identity bakes and previews
+/// share it.
+pub fn blend(
+    set: &MorphTargetSet,
+    base: &[f32],
+    weights: &[MorphWeight],
+    policy: BlendPolicy,
+) -> Result<(Vec<f32>, BlendReport), BlendError> {
+    if !policy.epsilon.is_finite() || policy.epsilon < 0.0 {
+        return Err(BlendError::InvalidPolicy { epsilon: policy.epsilon });
+    }
+    if base.len() != (VERTEX_COUNT as usize) * 3 {
+        // Counts are interleaved floats, not vertices: a length
+        // that is not a multiple of 3 must not truncate into a
+        // plausible vertex count in the report.
+        return Err(BlendError::BaseLength {
+            expected: VERTEX_COUNT * 3,
+            found: base.len() as u32,
+        });
+    }
+    // Validate every weight and name before touching any vertex:
+    // a blend either applies whole or fails whole.
+    let mut resolved: Vec<(&MorphTarget, f32)> = Vec::new();
+    let mut report = BlendReport { applied: 0, skipped_epsilon: 0, delta_entries: 0 };
+    let mut i = 0;
+    while i < weights.len() {
+        let (category, name, w) = (
+            weights[i].category.as_str(),
+            weights[i].target.as_str(),
+            weights[i].weight,
+        );
+        if !w.is_finite() || (!policy.allow_extrapolation && (w < -1.0 || w > 1.0)) {
+            return Err(BlendError::WeightOutOfRange {
+                category: String::from(category),
+                target: String::from(name),
+                weight: w,
+            });
+        }
+        // The full key is validated even for epsilon-skipped
+        // weights: an unknown (category, target) is a loud error
+        // at any weight, not a silent skip (P2 negative probe).
+        // A known name under the wrong category is unknown.
+        match set.get(category, name) {
+            Some(target) => {
+                if w.abs() < policy.epsilon {
+                    report.skipped_epsilon += 1;
+                } else {
+                    resolved.push((target, w));
+                }
+            }
+            None => {
+                return Err(BlendError::UnknownTarget {
+                    category: String::from(category),
+                    target: String::from(name),
+                })
+            }
+        }
+        i += 1;
+    }
+    let mut out: Vec<f32> = Vec::new();
+    out.extend_from_slice(base);
+    let mut r = 0;
+    while r < resolved.len() {
+        let (target, w) = resolved[r];
+        let mut d = 0;
+        while d < target.deltas.len() {
+            let delta = target.deltas[d];
+            let base_idx = (delta.vertex as usize) * 3;
+            out[base_idx] += delta.dx * w;
+            out[base_idx + 1] += delta.dy * w;
+            out[base_idx + 2] += delta.dz * w;
+            d += 1;
+        }
+        report.applied += 1;
+        report.delta_entries += target.deltas.len() as u64;
+        r += 1;
+    }
+    Ok((out, report))
+}
+
+/// Accumulate the same blend as sparse per-vertex deltas instead of
+/// a dense mesh (the `VertexDeltas` component form; used when only
+/// a region is re-baked or deltas ship in a sidecar). Output is
+/// sorted by vertex with exact zeros removed.
+pub fn accumulate_deltas(
+    set: &MorphTargetSet,
+    weights: &[MorphWeight],
+    policy: BlendPolicy,
+) -> Result<(Vec<SparseDelta>, BlendReport), BlendError> {
+    let mut dense: Vec<f32> = Vec::new();
+    dense.resize((VERTEX_COUNT as usize) * 3, 0.0);
+    let (blended, report) = blend(set, &dense, weights, policy)?;
+    let mut out: Vec<SparseDelta> = Vec::new();
+    let mut v = 0;
+    while v < VERTEX_COUNT {
+        let idx = (v as usize) * 3;
+        let d = SparseDelta { vertex: v, dx: blended[idx], dy: blended[idx + 1], dz: blended[idx + 2] };
+        if !d.is_zero() {
+            out.push(d);
+        }
+        v += 1;
+    }
+    Ok((out, report))
+}

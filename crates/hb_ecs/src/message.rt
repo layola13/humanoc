@@ -1,0 +1,213 @@
+// Buffered messages, transcribed from bevy_ecs `message/` (Messages,
+// MessageReader/MessageWriter, MessageCursor).
+//
+// Bevy keeps two buffers and swaps them on update: a message written in
+// one frame is readable that frame and the next, then dropped. Readers
+// hold a cursor (sequence number) instead of consuming, so every system
+// sees every message exactly once in write order. That model is copied
+// here; the payload itself lives in macro-generated staging
+// (macros.rt `messages!`), and the queue carries only the message id,
+// target entity and staging slot. No type erasure, no reflection.
+
+use crate::entity::Entity;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct MessageRecord {
+    /// Global write order within this World, starting at 0
+    /// (Bevy MessageId is a 0-based count; P2 scan fixed P1's 1).
+    pub seq: u64,
+    pub message: u32,
+    /// World tick at write time.
+    pub tick: u32,
+    /// Target entity for entity-directed messages, None for broadcast.
+    pub target: Option<Entity>,
+    /// Slot into the caller's macro-generated staging vec.
+    pub payload_slot: u32,
+}
+
+/// A reader's position. `next_seq` is the first sequence number not yet
+/// read; a fresh cursor starts at 0 and therefore sees everything still
+/// buffered (Bevy readers start from the oldest buffered message).
+/// `missed_messages` accumulates records that rotated out of the double
+/// buffer before this cursor read them (Bevy's missed-message count):
+/// it only grows, and only in `MessageQueue::read`, never on a peek.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct MessageCursor {
+    pub next_seq: u64,
+    pub missed_messages: u64,
+}
+
+impl MessageCursor {
+    pub fn new() -> MessageCursor {
+        MessageCursor {
+            next_seq: 0,
+            missed_messages: 0,
+        }
+    }
+
+    /// Cursor that only sees messages written from now on.
+    pub fn at_tail(queue: &MessageQueue) -> MessageCursor {
+        MessageCursor {
+            next_seq: queue.next_seq(),
+            missed_messages: 0,
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct MessageQueue {
+    current: Vec<MessageRecord>,
+    previous: Vec<MessageRecord>,
+    next_seq: u64,
+}
+
+impl MessageQueue {
+    pub fn new() -> MessageQueue {
+        MessageQueue {
+            current: Vec::new(),
+            previous: Vec::new(),
+            next_seq: 0,
+        }
+    }
+
+    pub fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    pub fn buffered_count(&self) -> usize {
+        self.current.len().saturating_add(self.previous.len())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.current.is_empty() && self.previous.is_empty()
+    }
+
+    /// Append a message and return its record (with sequence number).
+    pub fn write(
+        &mut self,
+        message: u32,
+        tick: u32,
+        target: Option<Entity>,
+        payload_slot: u32,
+    ) -> MessageRecord {
+        let record = MessageRecord {
+            seq: self.next_seq,
+            message,
+            tick,
+            target,
+            payload_slot,
+        };
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.current.push(record);
+        record
+    }
+
+    /// Rotate buffers: current becomes previous, the old previous is
+    /// dropped. Called once per frame/schedule run by the host
+    /// (Bevy `Messages::update`, driven from `World::clear_trackers` in
+    /// the app layer; here the host calls it explicitly so the timing is
+    /// visible and deterministic).
+    pub fn update(&mut self) {
+        self.previous.clear();
+        let mut i = 0usize;
+        while i < self.current.len() {
+            if let Some(record) = self.current.get(i) {
+                self.previous.push(*record);
+            }
+            i = i.saturating_add(1);
+        }
+        self.current.clear();
+    }
+
+    /// Oldest buffered sequence number, or the tail when both buffers
+    /// are empty (everything written so far has rotated out).
+    fn oldest_seq(&self) -> u64 {
+        if let Some(record) = self.previous.get(0) {
+            return record.seq;
+        }
+        if let Some(record) = self.current.get(0) {
+            return record.seq;
+        }
+        self.next_seq
+    }
+
+    /// Records this cursor has already missed: written, rotated out of
+    /// the double buffer, and never read. Peek only — does not move the
+    /// cursor or add to its accumulated `missed_messages`; `read` does
+    /// both. A cursor ahead of the tail has missed nothing (those
+    /// sequence numbers do not exist yet; `read` clamps it back).
+    pub fn missed_messages(&self, cursor: &MessageCursor) -> u64 {
+        let oldest = self.oldest_seq();
+        if cursor.next_seq < oldest {
+            oldest.saturating_sub(cursor.next_seq)
+        } else {
+            0
+        }
+    }
+
+    /// Read every buffered record at or after the cursor, oldest first,
+    /// advancing the cursor past them. A cursor that fell behind the
+    /// oldest buffered record jumps to it and the gap is added to
+    /// `cursor.missed_messages` (records rotated out are gone, exactly
+    /// as in Bevy, but no longer silently). A cursor ahead of the tail
+    /// — from another queue, or hand-set — is clamped back to the tail
+    /// (Bevy resets such a reader on read); without the clamp every
+    /// later message would be silently skipped until the sequence
+    /// caught up. Clamping is not counted as missed: nothing existed
+    /// at those sequence numbers.
+    pub fn read(&self, cursor: &mut MessageCursor) -> Vec<MessageRecord> {
+        let missed = self.missed_messages(cursor);
+        if missed > 0 {
+            cursor.missed_messages = cursor.missed_messages.saturating_add(missed);
+            cursor.next_seq = self.oldest_seq();
+        } else if cursor.next_seq > self.next_seq {
+            cursor.next_seq = self.next_seq;
+        }
+        let mut out = Vec::new();
+        self.read_from(&self.previous, cursor, &mut out);
+        self.read_from(&self.current, cursor, &mut out);
+        out
+    }
+
+    fn read_from(
+        &self,
+        buffer: &Vec<MessageRecord>,
+        cursor: &mut MessageCursor,
+        out: &mut Vec<MessageRecord>,
+    ) {
+        let mut i = 0usize;
+        while i < buffer.len() {
+            if let Some(record) = buffer.get(i) {
+                if record.seq >= cursor.next_seq {
+                    out.push(*record);
+                    cursor.next_seq = record.seq.saturating_add(1);
+                }
+            }
+            i = i.saturating_add(1);
+        }
+    }
+
+    /// Count buffered records of one message type without consuming.
+    pub fn count_of(&self, message: u32) -> usize {
+        let mut n = 0usize;
+        let mut i = 0usize;
+        while i < self.previous.len() {
+            if let Some(record) = self.previous.get(i) {
+                if record.message == message {
+                    n = n.saturating_add(1);
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        let mut j = 0usize;
+        while j < self.current.len() {
+            if let Some(record) = self.current.get(j) {
+                if record.message == message {
+                    n = n.saturating_add(1);
+                }
+            }
+            j = j.saturating_add(1);
+        }
+        n
+    }
+}

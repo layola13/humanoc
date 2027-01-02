@@ -1,0 +1,902 @@
+// Callback observer probes (ledger #46): OnAdd/OnInsert/OnRemove/
+// OnDespawn handlers as plain fn pointers declared in an observers!
+//清单, entity-targeted vs global, deferred Commands applied after
+// the outermost dispatch (never mid-dispatch), deferred chains
+// re-triggering observers, unregister, and loud negatives
+// (duplicate registration, unknown component, dead target,
+// unknown unregister id, deferred round limit).
+//
+// Handlers capture nothing (SystemFn constraint): effects are
+// observed through the World (presence/Dirty/alive) and the
+// dispatch log (names in firing order).
+
+use crate::commands::Commands;
+use crate::entity::Entity;
+use crate::error::EcsResult;
+use crate::observer::{
+    ObserverDescriptor, ObserverEvent, ObserverPayload, ObserverReaction,
+    ObserverTrigger,
+};
+use crate::selftest::{check, expect_err, fixture_world};
+use crate::world::World;
+
+// Fixture component ids (fixture.rt清单).
+const LABEL: u32 = 100;
+const WEIGHT: u32 = 101;
+const SELECTED: u32 = 102;
+const NEEDS_SOLVE: u32 = 103;
+
+fn on_add_label_select(
+    _world: &mut World,
+    trigger: &mut ObserverTrigger,
+    commands: &mut Commands,
+) -> EcsResult<()> {
+    if let Some(entity) = trigger.entity {
+        commands.insert(entity, SELECTED, 0);
+    }
+    Ok(())
+}
+
+fn on_add_selected_solve(
+    _world: &mut World,
+    trigger: &mut ObserverTrigger,
+    commands: &mut Commands,
+) -> EcsResult<()> {
+    if let Some(entity) = trigger.entity {
+        commands.insert(entity, NEEDS_SOLVE, 0);
+    }
+    Ok(())
+}
+
+fn on_insert_weight_dirty(
+    world: &mut World,
+    trigger: &mut ObserverTrigger,
+    _commands: &mut Commands,
+) -> EcsResult<()> {
+    if let Some(entity) = trigger.entity {
+        world.mark_dirty(entity, 7, false)?;
+    }
+    Ok(())
+}
+
+fn noop(
+    _world: &mut World,
+    _trigger: &mut ObserverTrigger,
+    _commands: &mut Commands,
+) -> EcsResult<()> {
+    Ok(())
+}
+
+fn on_custom_despawn(
+    _world: &mut World,
+    trigger: &mut ObserverTrigger,
+    commands: &mut Commands,
+) -> EcsResult<()> {
+    if let Some(entity) = trigger.entity {
+        commands.despawn(entity);
+    }
+    Ok(())
+}
+
+fn on_custom_spawn_child(
+    world: &mut World,
+    trigger: &mut ObserverTrigger,
+    commands: &mut Commands,
+) -> EcsResult<()> {
+    if let Some(parent) = trigger.entity {
+        let child = commands.spawn(world);
+        commands.insert(child, SELECTED, 0);
+        commands.set_parent(child, Some(parent));
+    }
+    Ok(())
+}
+
+fn self_unregister(
+    world: &mut World,
+    trigger: &mut ObserverTrigger,
+    _commands: &mut Commands,
+) -> EcsResult<()> {
+    world.unregister_observer(trigger.observer_id)
+}
+
+// Ping-pong pair for the deferred round limit: each Insert handler
+// deferred-inserts the other component (replacing counts as Insert),
+// so flush rounds never quiesce.
+fn insert_weight_deferred(
+    _world: &mut World,
+    trigger: &mut ObserverTrigger,
+    commands: &mut Commands,
+) -> EcsResult<()> {
+    if let Some(entity) = trigger.entity {
+        commands.insert(entity, WEIGHT, 0);
+    }
+    Ok(())
+}
+
+fn insert_label_deferred(
+    _world: &mut World,
+    trigger: &mut ObserverTrigger,
+    commands: &mut Commands,
+) -> EcsResult<()> {
+    if let Some(entity) = trigger.entity {
+        commands.insert(entity, LABEL, 0);
+    }
+    Ok(())
+}
+
+crate::observers! {
+    register fn register_probe_observers;
+    names const PROBE_OBSERVER_NAMES;
+    "add_label_select" => on_add_label_select
+        @ (ObserverEvent::Add) component (Some(LABEL));
+    "add_selected_solve" => on_add_selected_solve
+        @ (ObserverEvent::Add) component (Some(SELECTED));
+    "insert_weight_dirty" => on_insert_weight_dirty
+        @ (ObserverEvent::Insert) component (Some(WEIGHT));
+}
+
+fn log_names(world: &mut World) -> Vec<&'static str> {
+    let log = world.drain_observer_log();
+    let mut names = Vec::new();
+    let mut i = 0usize;
+    while i < log.len() {
+        if let Some(record) = log.get(i) {
+            names.push(record.name);
+        }
+        i = i.saturating_add(1);
+    }
+    names
+}
+
+pub fn run_observer_probes() -> Result<u32, &'static str> {
+    let mut passed = 0u32;
+    let mut world = fixture_world()?;
+
+    // --清单 registration + duplicate清单 refused --------------------
+    check(PROBE_OBSERVER_NAMES.len() == 3, "observers! name table")?;
+    passed = passed.saturating_add(1);
+    register_probe_observers(&mut world).map_err(|_| "register清单")?;
+    check(world.observer_count() == 3, "清单 registered 3")?;
+    passed = passed.saturating_add(1);
+    expect_err(
+        register_probe_observers(&mut world),
+        "duplicate清单 registration must fail",
+    )?;
+    passed = passed.saturating_add(1);
+    check(world.observer_count() == 3, "duplicate added nothing")?;
+    passed = passed.saturating_add(1);
+
+    // -- spawn/insert journey: deferred chain re-triggers ------------
+    let e = world.spawn_empty();
+    world
+        .insert_component(e, LABEL)
+        .map_err(|_| "insert Label")?;
+    check(
+        world.has_component(e, SELECTED),
+        "deferred insert applied after dispatch",
+    )?;
+    passed = passed.saturating_add(1);
+    check(
+        world.has_component(e, NEEDS_SOLVE),
+        "deferred chain second round applied",
+    )?;
+    passed = passed.saturating_add(1);
+    check(
+        world.pending_observer_commands() == 0,
+        "deferred queue quiesced",
+    )?;
+    passed = passed.saturating_add(1);
+    let names = log_names(&mut world);
+    check(
+        names.len() == 2
+            && names.get(0) == Some(&"add_label_select")
+            && names.get(1) == Some(&"add_selected_solve"),
+        "deferred re-trigger order in log",
+    )?;
+    passed = passed.saturating_add(1);
+
+    // -- OnInsert fires on insert and replace; handler marks Dirty ---
+    world
+        .insert_component(e, WEIGHT)
+        .map_err(|_| "insert Weight")?;
+    world
+        .insert_component(e, WEIGHT)
+        .map_err(|_| "replace Weight")?;
+    let names = log_names(&mut world);
+    check(
+        names.len() == 2
+            && names.get(0) == Some(&"insert_weight_dirty")
+            && names.get(1) == Some(&"insert_weight_dirty"),
+        "Insert handler fired on insert and replace",
+    )?;
+    passed = passed.saturating_add(1);
+    check(world.dirty_reason(e) == Some(7), "handler marked Dirty")?;
+    passed = passed.saturating_add(1);
+
+    // -- registration order + entity target vs global ----------------
+    let f = world.spawn_empty();
+    world
+        .add_observer_fn_for_entity(f, "only_f", ObserverEvent::Add, Some(WEIGHT), noop)
+        .map_err(|_| "entity observer")?;
+    world
+        .add_observer_fn("global_weight", ObserverEvent::Add, Some(WEIGHT), noop)
+        .map_err(|_| "global observer")?;
+    let g = world.spawn_empty();
+    world
+        .insert_component(g, WEIGHT)
+        .map_err(|_| "insert Weight g")?;
+    let names = log_names(&mut world);
+    check(
+        names.len() == 2
+            && names.get(0) == Some(&"global_weight")
+            && names.get(1) == Some(&"insert_weight_dirty"),
+        "entity observer ignores other entities",
+    )?;
+    passed = passed.saturating_add(1);
+    world
+        .insert_component(f, WEIGHT)
+        .map_err(|_| "insert Weight f")?;
+    let names = log_names(&mut world);
+    check(
+        names.len() == 3
+            && names.get(0) == Some(&"only_f")
+            && names.get(1) == Some(&"global_weight")
+            && names.get(2) == Some(&"insert_weight_dirty"),
+        "registration order: targeted before later global",
+    )?;
+    passed = passed.saturating_add(1);
+
+    // -- OnRemove + OnDespawn counts ---------------------------------
+    world
+        .add_observer_fn("remove_watch", ObserverEvent::Remove, None, noop)
+        .map_err(|_| "remove observer")?;
+    world
+        .add_observer_fn("despawn_watch", ObserverEvent::Despawn, None, noop)
+        .map_err(|_| "despawn observer")?;
+    world
+        .remove_component(g, WEIGHT)
+        .map_err(|_| "remove Weight g")?;
+    let names = log_names(&mut world);
+    check(
+        names.len() == 1 && names.get(0) == Some(&"remove_watch"),
+        "Remove handler fired once",
+    )?;
+    passed = passed.saturating_add(1);
+    // e carries Label/Selected/NeedsSolve/Weight (+Dirty presence):
+    // Despawn fires per component, then Discard, then Remove.
+    let component_count = world.components_of(e).len();
+    world.despawn(e).map_err(|_| "despawn e")?;
+    let log = world.drain_observer_log();
+    let mut despawns = 0usize;
+    let mut removes = 0usize;
+    let mut i = 0usize;
+    while i < log.len() {
+        if let Some(record) = log.get(i) {
+            if record.name == "despawn_watch" {
+                despawns = despawns.saturating_add(1);
+            }
+            if record.name == "remove_watch" {
+                removes = removes.saturating_add(1);
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    check(
+        despawns == component_count && removes == component_count,
+        "Despawn/Remove handlers fire per component",
+    )?;
+    passed = passed.saturating_add(1);
+    check(!world.is_alive(e), "despawned entity dead")?;
+    passed = passed.saturating_add(1);
+
+    // -- deferred despawn + deferred spawn via custom triggers -------
+    world
+        .add_observer_fn("custom_despawn", ObserverEvent::Custom(5), None, on_custom_despawn)
+        .map_err(|_| "custom despawn observer")?;
+    world
+        .trigger_custom(5, Some(f))
+        .map_err(|_| "trigger custom despawn")?;
+    check(!world.is_alive(f), "deferred despawn applied")?;
+    passed = passed.saturating_add(1);
+    world
+        .add_observer_fn(
+            "custom_spawn_child",
+            ObserverEvent::Custom(6),
+            None,
+            on_custom_spawn_child,
+        )
+        .map_err(|_| "custom spawn observer")?;
+    world
+        .trigger_custom(6, Some(g))
+        .map_err(|_| "trigger custom spawn")?;
+    let children = world.children(g);
+    check(children.len() == 1, "deferred spawn child parented")?;
+    passed = passed.saturating_add(1);
+    if let Some(child) = children.get(0) {
+        check(
+            world.has_component(*child, SELECTED),
+            "deferred spawn child got component",
+        )?;
+        passed = passed.saturating_add(1);
+    }
+    let _ = log_names(&mut world);
+
+    // -- unregister: effect, double-unregister loud, self-unregister -
+    let temp = world
+        .add_observer_fn("temp_watch", ObserverEvent::Add, Some(LABEL), noop)
+        .map_err(|_| "temp observer")?;
+    world
+        .unregister_observer(temp)
+        .map_err(|_| "unregister temp")?;
+    expect_err(
+        world.unregister_observer(temp),
+        "double unregister must fail",
+    )?;
+    passed = passed.saturating_add(1);
+    expect_err(
+        world.unregister_observer(9999),
+        "unknown unregister id must fail",
+    )?;
+    passed = passed.saturating_add(1);
+    let h = world.spawn_empty();
+    world
+        .add_observer_fn("once_watch", ObserverEvent::Add, Some(WEIGHT), self_unregister)
+        .map_err(|_| "once observer")?;
+    world
+        .insert_component(h, WEIGHT)
+        .map_err(|_| "insert Weight h")?;
+    world
+        .remove_component(h, WEIGHT)
+        .map_err(|_| "remove Weight h")?;
+    world
+        .insert_component(h, WEIGHT)
+        .map_err(|_| "re-insert Weight h")?;
+    let names = log_names(&mut world);
+    let mut once_count = 0usize;
+    let mut temp_count = 0usize;
+    let mut i = 0usize;
+    while i < names.len() {
+        if let Some(name) = names.get(i) {
+            if *name == "once_watch" {
+                once_count = once_count.saturating_add(1);
+            }
+            if *name == "temp_watch" {
+                temp_count = temp_count.saturating_add(1);
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    check(once_count == 1, "self-unregistering handler fired once")?;
+    passed = passed.saturating_add(1);
+    check(temp_count == 0, "unregistered handler never fired")?;
+    passed = passed.saturating_add(1);
+
+    // -- negatives: unknown component, dead target -------------------
+    expect_err(
+        world.add_observer_fn("bogus", ObserverEvent::Add, Some(9999), noop),
+        "unknown component observer must fail",
+    )?;
+    passed = passed.saturating_add(1);
+    expect_err(
+        world.add_observer_fn_for_entity(e, "dead_watch", ObserverEvent::Add, None, noop),
+        "observer on dead entity must fail",
+    )?;
+    passed = passed.saturating_add(1);
+
+    // -- deferred round limit: ping-pong fails loudly, tail kept -----
+    let mut world2 = fixture_world()?;
+    world2
+        .add_observer_fn(
+            "ping",
+            ObserverEvent::Insert,
+            Some(LABEL),
+            insert_weight_deferred,
+        )
+        .map_err(|_| "ping observer")?;
+    world2
+        .add_observer_fn(
+            "pong",
+            ObserverEvent::Insert,
+            Some(WEIGHT),
+            insert_label_deferred,
+        )
+        .map_err(|_| "pong observer")?;
+    let p = world2.spawn_empty();
+    expect_err(
+        world2.insert_component(p, LABEL),
+        "deferred ping-pong must hit round limit",
+    )?;
+    passed = passed.saturating_add(1);
+    check(
+        world2.pending_observer_commands() > 0,
+        "deferred tail kept after limit",
+    )?;
+    passed = passed.saturating_add(1);
+    world2
+        .clear_observer_commands()
+        .map_err(|_| "clear deferred tail")?;
+    check(
+        world2.pending_observer_commands() == 0,
+        "deferred tail cleared",
+    )?;
+    passed = passed.saturating_add(1);
+
+    passed = passed.saturating_add(run_propagation_probes()?);
+    Ok(passed)
+}
+
+// -- propagation probes ----------------------------------------------
+// Custom events bubble origin -> parent -> grandparent for
+// propagating entity observers only; stop semantics, payload
+// mutation across hops, snapshot chain (reparent/despawn
+// mid-dispatch), deferred flush after the whole propagation,
+// nested-trigger stop isolation, and loud negatives.
+
+fn stop_here(
+    _world: &mut World,
+    trigger: &mut ObserverTrigger,
+    _commands: &mut Commands,
+) -> EcsResult<()> {
+    trigger.stop_propagation();
+    Ok(())
+}
+
+fn bump_payload(
+    _world: &mut World,
+    trigger: &mut ObserverTrigger,
+    _commands: &mut Commands,
+) -> EcsResult<()> {
+    trigger.payload.a = trigger.payload.a.saturating_add(1);
+    Ok(())
+}
+
+// Payload a/b carry an entity index/generation to reparent the
+// origin onto (snapshot-chain probe).
+fn reparent_origin(
+    world: &mut World,
+    trigger: &mut ObserverTrigger,
+    _commands: &mut Commands,
+) -> EcsResult<()> {
+    if let Some(origin) = trigger.original_entity {
+        let target = Entity::new(trigger.payload.a, trigger.payload.b);
+        world.set_parent(origin, Some(target))?;
+    }
+    Ok(())
+}
+
+// Payload a/b carry an entity index/generation to despawn.
+fn despawn_payload_entity(
+    world: &mut World,
+    trigger: &mut ObserverTrigger,
+    _commands: &mut Commands,
+) -> EcsResult<()> {
+    let target = Entity::new(trigger.payload.a, trigger.payload.b);
+    world.despawn(target)?;
+    Ok(())
+}
+
+fn deferred_select_origin(
+    _world: &mut World,
+    trigger: &mut ObserverTrigger,
+    commands: &mut Commands,
+) -> EcsResult<()> {
+    if let Some(origin) = trigger.original_entity {
+        commands.insert(origin, SELECTED, 0);
+    }
+    Ok(())
+}
+
+// Marks the current node Dirty 55, or 99 if the origin already has
+// SELECTED (i.e. a deferred command leaked mid-propagation).
+fn check_deferred_not_applied(
+    world: &mut World,
+    trigger: &mut ObserverTrigger,
+    _commands: &mut Commands,
+) -> EcsResult<()> {
+    if let (Some(node), Some(origin)) = (trigger.entity, trigger.original_entity) {
+        let reason = if world.has_component(origin, SELECTED) {
+            99
+        } else {
+            55
+        };
+        world.mark_dirty(node, reason, false)?;
+    }
+    Ok(())
+}
+
+// Payload a/b carry an entity to fire a nested Custom(43) on.
+fn nested_trigger(
+    world: &mut World,
+    trigger: &mut ObserverTrigger,
+    _commands: &mut Commands,
+) -> EcsResult<()> {
+    let target = Entity::new(trigger.payload.a, trigger.payload.b);
+    world.trigger_custom(43, Some(target))
+}
+
+fn chain3(world: &mut World) -> Result<(Entity, Entity, Entity), &'static str> {
+    let grandparent = world.spawn_empty();
+    let parent = world.spawn_empty();
+    let child = world.spawn_empty();
+    world
+        .set_parent(parent, Some(grandparent))
+        .map_err(|_| "chain parent")?;
+    world
+        .set_parent(child, Some(parent))
+        .map_err(|_| "chain child")?;
+    Ok((grandparent, parent, child))
+}
+
+pub fn run_propagation_probes() -> Result<u32, &'static str> {
+    let mut passed = 0u32;
+    let mut world = fixture_world()?;
+    let (grandparent, parent, child) = chain3(&mut world)?;
+    let aunt = world.spawn_empty();
+    world
+        .set_parent(aunt, Some(grandparent))
+        .map_err(|_| "aunt parent")?;
+
+    // -- bubbling order, hops/original/payload in log, isolation -----
+    world
+        .add_observer_fn("origin_watch", ObserverEvent::Custom(40), None, bump_payload)
+        .map_err(|_| "origin observer")?;
+    world
+        .add_observer_fn_for_entity(parent, "parent_plain", ObserverEvent::Custom(40), None, noop)
+        .map_err(|_| "parent plain observer")?;
+    world
+        .add_observer_fn_for_entity_propagating(
+            parent, "parent_prop", ObserverEvent::Custom(40), None, noop,
+        )
+        .map_err(|_| "parent prop observer")?;
+    world
+        .add_observer_fn_for_entity_propagating(
+            grandparent, "grand_prop", ObserverEvent::Custom(40), None, noop,
+        )
+        .map_err(|_| "grand prop observer")?;
+    world
+        .add_observer_fn_for_entity_propagating(
+            aunt, "aunt_prop", ObserverEvent::Custom(40), None, noop,
+        )
+        .map_err(|_| "aunt prop observer")?;
+    world
+        .trigger_custom_with_payload(40, Some(child), ObserverPayload::new(10, 2, 3))
+        .map_err(|_| "trigger bubbling")?;
+    let log = world.drain_observer_log();
+    check(
+        log.len() == 3
+            && log.get(0).map(|r| r.name) == Some("origin_watch")
+            && log.get(1).map(|r| r.name) == Some("parent_prop")
+            && log.get(2).map(|r| r.name) == Some("grand_prop"),
+        "bubbles origin->parent->grandparent, plain/aunt skipped",
+    )?;
+    passed = passed.saturating_add(1);
+    check(
+        log.get(0).map(|r| r.hops) == Some(0)
+            && log.get(1).map(|r| r.hops) == Some(1)
+            && log.get(2).map(|r| r.hops) == Some(2)
+            && log.get(2).map(|r| r.entity) == Some(Some(grandparent))
+            && log.get(2).map(|r| r.original_entity) == Some(Some(child)),
+        "log carries hops, node, original entity",
+    )?;
+    passed = passed.saturating_add(1);
+    check(
+        log.get(0).map(|r| r.payload.a) == Some(10)
+            && log.get(1).map(|r| r.payload.a) == Some(11)
+            && log.get(2).map(|r| r.payload.b) == Some(2),
+        "payload mutation visible to later hops",
+    )?;
+    passed = passed.saturating_add(1);
+    // Global trigger: no origin, no bubbling, entity observers skip.
+    world.trigger_custom(40, None).map_err(|_| "global custom")?;
+    let names = log_names(&mut world);
+    check(
+        names.len() == 1 && names.get(0) == Some(&"origin_watch"),
+        "global trigger fires global observer once, no bubbling",
+    )?;
+    passed = passed.saturating_add(1);
+    // Lifecycle does not bubble: parent Add observer stays silent
+    // when the child gains a component.
+    world
+        .add_observer_fn_for_entity(parent, "parent_add", ObserverEvent::Add, None, noop)
+        .map_err(|_| "parent add observer")?;
+    world
+        .insert_component(child, LABEL)
+        .map_err(|_| "insert label child")?;
+    check(
+        log_names(&mut world).is_empty(),
+        "lifecycle Add on child does not bubble to parent",
+    )?;
+    passed = passed.saturating_add(1);
+
+    // -- stop at parent: same-node remainder runs, grandparent not ---
+    let mut world = fixture_world()?;
+    let (grandparent, parent, child) = chain3(&mut world)?;
+    world
+        .add_observer_fn_for_entity_propagating(
+            parent, "parent_stop", ObserverEvent::Custom(41), None, stop_here,
+        )
+        .map_err(|_| "parent stop observer")?;
+    world
+        .add_observer_fn_for_entity_propagating(
+            parent, "parent_after_stop", ObserverEvent::Custom(41), None, noop,
+        )
+        .map_err(|_| "parent after-stop observer")?;
+    world
+        .add_observer_fn_for_entity_propagating(
+            grandparent, "grand_blocked", ObserverEvent::Custom(41), None, noop,
+        )
+        .map_err(|_| "grand blocked observer")?;
+    world.trigger_custom(41, Some(child)).map_err(|_| "trigger stop")?;
+    let names = log_names(&mut world);
+    check(
+        names.len() == 2
+            && names.get(0) == Some(&"parent_stop")
+            && names.get(1) == Some(&"parent_after_stop"),
+        "stop: same node finishes, ancestors skipped",
+    )?;
+    passed = passed.saturating_add(1);
+    // Stop at origin prevents all bubbling.
+    world
+        .add_observer_fn_for_entity(child, "origin_stop", ObserverEvent::Custom(41), None, stop_here)
+        .map_err(|_| "origin stop observer")?;
+    world.trigger_custom(41, Some(child)).map_err(|_| "trigger origin stop")?;
+    let names = log_names(&mut world);
+    check(
+        names.len() == 1 && names.get(0) == Some(&"origin_stop"),
+        "stop at origin prevents bubbling",
+    )?;
+    passed = passed.saturating_add(1);
+
+    // -- reaction-only propagating observer marks the ancestor -------
+    world
+        .add_observer_for_entity_propagating(
+            grandparent,
+            ObserverEvent::Custom(42),
+            None,
+            ObserverReaction::MarkDirty(31),
+        )
+        .map_err(|_| "reaction prop observer")?;
+    world.trigger_custom(42, Some(child)).map_err(|_| "trigger reaction")?;
+    check(
+        world.dirty_reason(grandparent) == Some(31)
+            && world.dirty_reason(child) != Some(31),
+        "propagating reaction marks ancestor, not origin",
+    )?;
+    passed = passed.saturating_add(1);
+    let _ = log_names(&mut world);
+
+    // -- snapshot chain: reparent mid-dispatch changes nothing -------
+    let mut world = fixture_world()?;
+    let (grandparent, parent, child) = chain3(&mut world)?;
+    let new_root = world.spawn_empty();
+    world
+        .add_observer_fn_for_entity(child, "reparenter", ObserverEvent::Custom(44), None, reparent_origin)
+        .map_err(|_| "reparenter observer")?;
+    world
+        .add_observer_fn_for_entity_propagating(
+            parent, "old_parent", ObserverEvent::Custom(44), None, noop,
+        )
+        .map_err(|_| "old parent observer")?;
+    world
+        .add_observer_fn_for_entity_propagating(
+            grandparent, "old_grand", ObserverEvent::Custom(44), None, noop,
+        )
+        .map_err(|_| "old grand observer")?;
+    world
+        .add_observer_fn_for_entity_propagating(
+            new_root, "new_root", ObserverEvent::Custom(44), None, noop,
+        )
+        .map_err(|_| "new root observer")?;
+    world
+        .trigger_custom_with_payload(
+            44,
+            Some(child),
+            ObserverPayload::new(new_root.index(), new_root.generation(), 0),
+        )
+        .map_err(|_| "trigger reparent")?;
+    let names = log_names(&mut world);
+    check(
+        world.parent(child) == Some(new_root)
+            && names.len() == 3
+            && names.get(1) == Some(&"old_parent")
+            && names.get(2) == Some(&"old_grand"),
+        "snapshot chain: old ancestors fire, new parent does not",
+    )?;
+    passed = passed.saturating_add(1);
+
+    // -- ancestor despawned mid-dispatch: skipped, chain continues ---
+    let mut world = fixture_world()?;
+    let (grandparent, parent, child) = chain3(&mut world)?;
+    world
+        .add_observer_fn_for_entity(child, "killer", ObserverEvent::Custom(45), None, despawn_payload_entity)
+        .map_err(|_| "killer observer")?;
+    world
+        .add_observer_fn_for_entity_propagating(
+            parent, "dead_parent", ObserverEvent::Custom(45), None, noop,
+        )
+        .map_err(|_| "dead parent observer")?;
+    world
+        .add_observer_fn_for_entity_propagating(
+            grandparent, "live_grand", ObserverEvent::Custom(45), None, noop,
+        )
+        .map_err(|_| "live grand observer")?;
+    world
+        .trigger_custom_with_payload(
+            45,
+            Some(child),
+            ObserverPayload::new(parent.index(), parent.generation(), 0),
+        )
+        .map_err(|_| "trigger despawn ancestor")?;
+    let names = log_names(&mut world);
+    check(
+        !world.is_alive(parent)
+            && names.len() == 2
+            && names.get(0) == Some(&"killer")
+            && names.get(1) == Some(&"live_grand"),
+        "despawned ancestor skipped, grandparent still fires",
+    )?;
+    passed = passed.saturating_add(1);
+
+    // -- deferred commands flush after whole propagation -------------
+    let mut world = fixture_world()?;
+    let (grandparent, parent, child) = chain3(&mut world)?;
+    world
+        .add_observer_fn_for_entity_propagating(
+            parent, "parent_defer", ObserverEvent::Custom(46), None, deferred_select_origin,
+        )
+        .map_err(|_| "parent defer observer")?;
+    world
+        .add_observer_fn_for_entity_propagating(
+            grandparent, "grand_check", ObserverEvent::Custom(46), None, check_deferred_not_applied,
+        )
+        .map_err(|_| "grand check observer")?;
+    world.trigger_custom(46, Some(child)).map_err(|_| "trigger deferred")?;
+    check(
+        world.dirty_reason(grandparent) == Some(55),
+        "deferred command not applied between hops",
+    )?;
+    passed = passed.saturating_add(1);
+    check(
+        world.has_component(child, SELECTED),
+        "deferred command applied after propagation",
+    )?;
+    passed = passed.saturating_add(1);
+    let _ = log_names(&mut world);
+
+    // -- nested trigger stop does not stop the outer propagation -----
+    let mut world = fixture_world()?;
+    let (grandparent, parent, child) = chain3(&mut world)?;
+    let other_parent = world.spawn_empty();
+    let other_child = world.spawn_empty();
+    world
+        .set_parent(other_child, Some(other_parent))
+        .map_err(|_| "other chain")?;
+    world
+        .add_observer_fn_for_entity(child, "nester", ObserverEvent::Custom(47), None, nested_trigger)
+        .map_err(|_| "nester observer")?;
+    world
+        .add_observer_fn_for_entity(other_child, "nested_stop", ObserverEvent::Custom(43), None, stop_here)
+        .map_err(|_| "nested stop observer")?;
+    world
+        .add_observer_fn_for_entity_propagating(
+            other_parent, "nested_blocked", ObserverEvent::Custom(43), None, noop,
+        )
+        .map_err(|_| "nested blocked observer")?;
+    world
+        .add_observer_fn_for_entity_propagating(
+            parent, "outer_parent", ObserverEvent::Custom(47), None, noop,
+        )
+        .map_err(|_| "outer parent observer")?;
+    world
+        .add_observer_fn_for_entity_propagating(
+            grandparent, "outer_grand", ObserverEvent::Custom(47), None, noop,
+        )
+        .map_err(|_| "outer grand observer")?;
+    world
+        .trigger_custom_with_payload(
+            47,
+            Some(child),
+            ObserverPayload::new(other_child.index(), other_child.generation(), 0),
+        )
+        .map_err(|_| "trigger nested")?;
+    let names = log_names(&mut world);
+    check(
+        names.len() == 4
+            && names.get(1) == Some(&"nested_stop")
+            && names.get(2) == Some(&"outer_parent")
+            && names.get(3) == Some(&"outer_grand"),
+        "nested stop isolated from outer propagation",
+    )?;
+    passed = passed.saturating_add(1);
+
+    // -- negatives: propagate misuse refused loudly ------------------
+    expect_err(
+        world.register_observer(
+            ObserverDescriptor::new("global_prop", ObserverEvent::Custom(48), None, noop)
+                .propagating(),
+        ),
+        "propagating without entity must fail",
+    )?;
+    passed = passed.saturating_add(1);
+    expect_err(
+        world.add_observer_fn_for_entity_propagating(
+            parent, "add_prop", ObserverEvent::Add, None, noop,
+        ),
+        "propagating on lifecycle event must fail",
+    )?;
+    passed = passed.saturating_add(1);
+    expect_err(
+        world.add_observer_for_entity_propagating(
+            parent,
+            ObserverEvent::Remove,
+            None,
+            ObserverReaction::None,
+        ),
+        "propagating reaction on lifecycle must fail",
+    )?;
+    passed = passed.saturating_add(1);
+    expect_err(
+        world.add_observer_fn_for_entity_propagating(
+            parent, "outer_parent", ObserverEvent::Custom(47), None, noop,
+        ),
+        "duplicate propagating observer must fail",
+    )?;
+    passed = passed.saturating_add(1);
+    expect_err(
+        world.add_observer_fn_for_entity(
+            parent, "outer_parent", ObserverEvent::Custom(47), None, stop_here,
+        ),
+        "non-propagating twin of propagating observer must fail",
+    )?;
+    passed = passed.saturating_add(1);
+    let dead = world.spawn_empty();
+    world.despawn(dead).map_err(|_| "despawn dead")?;
+    expect_err(
+        world.add_observer_fn_for_entity_propagating(
+            dead, "dead_prop", ObserverEvent::Custom(48), None, noop,
+        ),
+        "propagating observer on dead entity must fail",
+    )?;
+    passed = passed.saturating_add(1);
+    let _ = log_names(&mut world);
+
+    // -- hop cap: deep chain, loud before firing; no prop, no walk ---
+    let mut world = fixture_world()?;
+    let root = world.spawn_empty();
+    let mut leaf = root;
+    let mut depth = 0u32;
+    while depth < 70 {
+        let node = world.spawn_empty();
+        world.set_parent(node, Some(leaf)).map_err(|_| "deep chain")?;
+        leaf = node;
+        depth = depth.saturating_add(1);
+    }
+    world
+        .add_observer_fn("deep_global", ObserverEvent::Custom(49), None, noop)
+        .map_err(|_| "deep global observer")?;
+    world
+        .trigger_custom(49, Some(leaf))
+        .map_err(|_| "deep trigger without propagating observer")?;
+    check(
+        log_names(&mut world).len() == 1,
+        "deep chain without propagating observer fires normally",
+    )?;
+    passed = passed.saturating_add(1);
+    world
+        .add_observer_fn_for_entity_propagating(
+            root, "root_prop", ObserverEvent::Custom(49), None, noop,
+        )
+        .map_err(|_| "root prop observer")?;
+    expect_err(
+        world.trigger_custom(49, Some(leaf)),
+        "propagation past hop cap must fail",
+    )?;
+    passed = passed.saturating_add(1);
+    check(
+        log_names(&mut world).is_empty(),
+        "hop-cap failure fires nothing (no half delivery)",
+    )?;
+    passed = passed.saturating_add(1);
+
+    Ok(passed)
+}

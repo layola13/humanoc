@@ -1,0 +1,845 @@
+// PlayCanvas StandardMaterialValues -> bob mat() chain op
+// (line 5: material lands on bob). Fragment text only:
+// hb_plugins_bob pipe_writer remains the sole whole-script
+// .pipe writer; the host splices this op after the part it
+// materials (`part = load(...) | mat(...)`). No file IO, no
+// rendering here -- bob traced is the sole acceptance, and
+// this lowering is what a traced render would consume.
+//
+// Mapping rule, same contract as hb_pbr::bob_mat: exact or
+// loud. Every value-face field is carried into mat(),
+// proven inert/default, named in `dropped` (a scalar
+// refinement bob has no knob for, e.g. clearCoatGloss), or
+// refused by name. Nothing is silently approximated; the
+// two declared approximations carry `notes`:
+//   - useLighting=false (welcome backdrop/sparkle/glow):
+//     bob has no unlit knob, so diffuse is carried as
+//     emission over a black base colour;
+//   - anisotropyIntensity -> aniso= (bob brush frame, not
+//     PlayCanvas tangent-space anisotropy; same declared
+//     frame difference as hb_pbr).
+//
+// Carried: diffuse -> color=, useMetalness ? metalness :
+// 0 -> metallic=, roughness() (1-gloss, or gloss itself
+// under glossInvert) -> roughness=, clearCoat>0 ->
+// clearcoat=, emissive*emissiveIntensity decomposed into
+// emissive= (unit colour) + emission= (peak), BLEND_NORMAL
+// opacity -> alpha=, cull NONE -> double_sided=true (bob
+// accepts and ignores it on closed solids, noted).
+// Colour space: bob color= is sRGB (spec @materials); the
+// caller declares diffuse already in bob's sRGB terms at
+// this boundary, no gamma conversion is done silently
+// here (same stance as hb_pbr::bob_mat).
+//
+// Refused by name (bob has no equivalent, or the value
+// face cannot express it): any map presence (values.rt
+// stores presence only, no asset name -- the asset face
+// must supply names before maps can land), material env
+// textures / planar / cubeMapProjection (bob environment
+// is scene-level, owned by the env line), useSkybox=false,
+// specular-workflow F0 colour, specularityFactor != 1,
+// sheen / iridescence / diffuseTransmission / dispersion /
+// refraction / shadowCatcher, alphaTest>0 (no bob cutout),
+// blend modes other than NONE/NORMAL, depthTest=false,
+// cull FRONT/FRONTANDBACK, negative clearCoat, and any
+// carried scalar outside bob's [0,1] (PlayCanvas setters
+// do not clamp; bob does not accept gloss 1.5 either).
+
+use crate::error::{str_of, PcMaterialError, PcMaterialResult};
+use crate::options::{
+    BLEND_NONE, BLEND_NORMAL, CULLFACE_BACK, CULLFACE_NONE,
+    FUNC_LESSEQUAL, SPECOCC_AO,
+};
+use crate::values::{StandardMaterialValues, CUBEPROJ_NONE};
+
+/// Asset names for the maps bob mat() can carry, supplied
+/// by the asset face (values.rt stores presence only).
+/// diffuseMap -> texture=, glossMap -> rough_tex= (only
+/// under glossInvert, where the map stores roughness;
+/// otherwise it stores gloss and needs an invert bake),
+/// clearCoatMap -> clearcoat_tex=. Every other map slot
+/// refuses by name even when named: bob has no
+/// emissive/opacity/metalness/specular texture knob.
+/// Names are identifiers; the baked file is "<name>.png"
+/// beside the .pipe (hb_pbr convention, noted in output).
+#[derive(Drop, Clone, Debug)]
+pub struct BobMapNames {
+    pub diffuse: Option<String>,
+    pub gloss: Option<String>,
+    pub clear_coat: Option<String>,
+}
+
+impl BobMapNames {
+    pub fn empty() -> BobMapNames {
+        BobMapNames { diffuse: None, gloss: None, clear_coat: None }
+    }
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct BobMaterialFragment {
+    /// Chain-op text, e.g.
+    /// `| mat(color=(1, 1, 1), metallic=0, roughness=0.75)\n`.
+    pub text: String,
+    /// Non-default fields bob mat() cannot carry (not in
+    /// text), in audit order. Empty means nothing dropped.
+    pub dropped: Vec<&'static str>,
+    /// Declared approximations in the text (unlit carry,
+    /// aniso frame, double_sided). Empty means exact.
+    pub notes: Vec<&'static str>,
+}
+
+fn unsupported(field: &str) -> PcMaterialError {
+    PcMaterialError::named(
+        "StandardMaterial field has no bob mat() equivalent",
+        field,
+    )
+}
+
+fn unit(field: &str, v: f32) -> PcMaterialResult<f64> {
+    if v != v || v < 0.0 || v > 1.0 {
+        Err(PcMaterialError::named(
+            "bob mat() scalar out of [0,1]",
+            field,
+        ))
+    } else {
+        Ok(v as f64)
+    }
+}
+
+/// Fixed 6-decimal formatting, trailing zeros trimmed,
+/// -0 -> 0. Same algorithm as hb_material::bob_pipe.
+fn fmt_num(v: f64) -> PcMaterialResult<String> {
+    if !v.is_finite() || v > 1.0e12 || v < -1.0e12 {
+        return Err(PcMaterialError::new(
+            "non-finite or oversize number for .pipe",
+        ));
+    }
+    let mut out = String::new();
+    let neg = v < 0.0;
+    let a = if neg { -v } else { v };
+    let scaled = (a * 1000000.0 + 0.5) as u64;
+    if scaled == 0 {
+        out.push_str("0");
+        return Ok(out);
+    }
+    if neg {
+        out.push_str("-");
+    }
+    push_u64(&mut out, scaled / 1000000);
+    let frac = scaled % 1000000;
+    if frac != 0 {
+        out.push_str(".");
+        let mut digits = [0u8; 6];
+        let mut f = frac;
+        let mut i = 6;
+        while i > 0 {
+            i -= 1;
+            digits[i] = b'0' + (f % 10) as u8;
+            f /= 10;
+        }
+        let mut last = 6;
+        while last > 0 && digits[last - 1] == b'0' {
+            last -= 1;
+        }
+        let mut k = 0;
+        while k < last {
+            out.push(digits[k] as char);
+            k += 1;
+        }
+    }
+    Ok(out)
+}
+
+fn push_u64(out: &mut String, mut v: u64) {
+    if v == 0 {
+        out.push_str("0");
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut n = 0;
+    while v > 0 {
+        buf[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        out.push(buf[n] as char);
+    }
+}
+
+fn push_key(
+    text: &mut String, key: &str, value: f64,
+) -> PcMaterialResult<()> {
+    text.push_str(", ");
+    text.push_str(key);
+    text.push_str("=");
+    text.push_str(fmt_num(value)?.as_str());
+    Ok(())
+}
+
+fn push_triple(
+    text: &mut String, key: &str, v: [f64; 3],
+) -> PcMaterialResult<()> {
+    text.push_str(", ");
+    text.push_str(key);
+    text.push_str("=(");
+    text.push_str(fmt_num(v[0])?.as_str());
+    text.push_str(", ");
+    text.push_str(fmt_num(v[1])?.as_str());
+    text.push_str(", ");
+    text.push_str(fmt_num(v[2])?.as_str());
+    text.push_str(")");
+    Ok(())
+}
+
+fn is_identifier(name: &str) -> bool {
+    let b = name.as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    let first = b[0];
+    if !(first == b'_' || (first >= b'a' && first <= b'z')) {
+        return false;
+    }
+    let mut i = 1;
+    while i < b.len() {
+        let c = b[i];
+        if !(c == b'_' || (c >= b'a' && c <= b'z')
+            || (c >= b'0' && c <= b'9'))
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn check_map_name(
+    field: &str, present: bool, name: &Option<String>,
+) -> PcMaterialResult<()> {
+    match name {
+        Some(n) => {
+            if !present {
+                return Err(PcMaterialError::named(
+                    "map asset name without map presence",
+                    field,
+                ));
+            }
+            if !is_identifier(n.as_str()) {
+                return Err(PcMaterialError::named(
+                    "map asset name is not an identifier",
+                    n.as_str(),
+                ));
+            }
+            Ok(())
+        }
+        None => {
+            if present {
+                Err(unsupported(field))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Lower one typed PlayCanvas material to its bob mat()
+/// chain op, exact-or-loud per the header contract. Any
+/// map presence refuses here: use
+/// bob_material_fragment_with_maps with asset names.
+pub fn bob_material_fragment(
+    v: &StandardMaterialValues,
+) -> PcMaterialResult<BobMaterialFragment> {
+    lower(v, &BobMapNames::empty())
+}
+
+/// As bob_material_fragment, with asset names for the
+/// maps bob can carry (see BobMapNames).
+pub fn bob_material_fragment_with_maps(
+    v: &StandardMaterialValues,
+    maps: &BobMapNames,
+) -> PcMaterialResult<BobMaterialFragment> {
+    lower(v, maps)
+}
+
+fn lower(
+    v: &StandardMaterialValues,
+    map_names: &BobMapNames,
+) -> PcMaterialResult<BobMaterialFragment> {
+    let state = v.to_material_state();
+    let unlit = !v.use_lighting();
+
+    // Map presence: the three bob-carriable slots need an
+    // asset name from the asset face (and a name without
+    // presence is an orphan); every other slot refuses by
+    // parameter name instead of dropping silently.
+    check_map_name("diffuseMap", v.diffuse_map(), &map_names.diffuse)?;
+    check_map_name("glossMap", v.gloss_map(), &map_names.gloss)?;
+    check_map_name(
+        "clearCoatMap", v.clear_coat_map(), &map_names.clear_coat,
+    )?;
+    if v.gloss_map() && !v.gloss_invert() {
+        return Err(unsupported(
+            "glossMap stores gloss; bob rough_tex reads roughness (invert bake required)",
+        ));
+    }
+    if v.clear_coat_map() && v.clear_coat() <= 0.0 {
+        // clearcoat_tex replaces clearcoat in bob; with no
+        // coat declared it would invent one (hb_pbr rule)
+        return Err(unsupported("clearCoatMap with clearCoat=0"));
+    }
+    let maps: [(&str, bool); 9] = [
+        ("specularMap", state.specular_map),
+        ("metalnessMap", v.metalness_map()),
+        ("emissiveMap", v.emissive_map()),
+        ("opacityMap", v.opacity_map()),
+        ("clearCoatGlossMap", v.clear_coat_gloss_map()),
+        ("clearCoatNormalMap", v.clear_coat_normal_map()),
+        ("specularityFactorMap", state.specularity_factor_map),
+        ("anisotropyMap", state.anisotropy_map),
+        ("refractionMap", state.refraction_map),
+    ];
+    let mut i = 0;
+    while i < maps.len() {
+        if maps[i].1 {
+            return Err(unsupported(maps[i].0));
+        }
+        i += 1;
+    }
+
+    // Environment is scene-level in bob; a material-side
+    // env layer has nowhere to land here.
+    if v.env_atlas().present {
+        return Err(unsupported("envAtlas"));
+    }
+    if v.cube_map().present {
+        return Err(unsupported("cubeMap"));
+    }
+    if v.sphere_map().present {
+        return Err(unsupported("sphereMap"));
+    }
+    if v.planar_reflection_map().present {
+        return Err(unsupported("planarReflectionMap"));
+    }
+    if v.cube_map_projection() != CUBEPROJ_NONE {
+        return Err(unsupported("cubeMapProjection"));
+    }
+    if !v.use_skybox() {
+        return Err(unsupported("useSkybox=false"));
+    }
+
+    // Layers bob mat() has no knob for.
+    if state.shadow_catcher {
+        return Err(unsupported("shadowCatcher"));
+    }
+    if state.use_sheen {
+        return Err(unsupported("useSheen"));
+    }
+    if state.use_iridescence && state.iridescence > 0.0 {
+        return Err(unsupported("iridescence"));
+    }
+    if state.diffuse_transmission > 0.0 {
+        return Err(unsupported("diffuseTransmission"));
+    }
+    if state.dispersion > 0.0 {
+        return Err(unsupported("dispersion"));
+    }
+    if state.refraction > 0.0 {
+        return Err(unsupported("refraction"));
+    }
+    if v.alpha_test() > 0.0 {
+        return Err(unsupported("alphaTest"));
+    }
+    if unlit && v.clear_coat() > 0.0 {
+        return Err(unsupported("clearCoat with useLighting=false"));
+    }
+    if v.clear_coat() < 0.0 {
+        return Err(unsupported("clearCoat<0"));
+    }
+
+    // Specular workflow: bob metallic= carries the
+    // metalness workflow only. An effective non-black
+    // specular F0 colour (specular workflow, or metalness
+    // with useMetalnessSpecularColor) refuses; an inert
+    // one is dropped by name below.
+    let specular_effective = !v.use_metalness()
+        || state.use_metalness_specular_color;
+    let specular = v.specular();
+    let specular_non_black = specular != [0.0, 0.0, 0.0];
+    if specular_effective && specular_non_black && !unlit {
+        return Err(unsupported("specular"));
+    }
+    if state.specularity_factor != 1.0 && !unlit {
+        return Err(unsupported("specularityFactor"));
+    }
+
+    // Render state bob cannot express structurally.
+    if v.blend_type() != BLEND_NONE
+        && v.blend_type() != BLEND_NORMAL
+    {
+        return Err(unsupported("blendType"));
+    }
+    if !v.depth_test() {
+        return Err(unsupported("depthTest=false"));
+    }
+    if v.cull() != CULLFACE_BACK && v.cull() != CULLFACE_NONE {
+        return Err(unsupported("cull"));
+    }
+
+    // Carried scalars, range-checked against bob.
+    let diffuse = v.diffuse();
+    let color = [
+        unit("diffuse r", diffuse[0])?,
+        unit("diffuse g", diffuse[1])?,
+        unit("diffuse b", diffuse[2])?,
+    ];
+    let metallic = if unlit || !v.use_metalness() {
+        0.0
+    } else {
+        unit("metalness", v.metalness())?
+    };
+    let roughness = if unlit {
+        1.0
+    } else {
+        unit("roughness (from gloss)", v.roughness())?
+    };
+    let opacity = unit("opacity", v.opacity())?;
+    let clearcoat = if v.clear_coat() > 0.0 {
+        Some(unit("clearCoat", v.clear_coat())?)
+    } else {
+        None
+    };
+    let aniso = if state.anisotropy_intensity > 0.0 && !unlit {
+        Some(unit("anisotropyIntensity", state.anisotropy_intensity)?)
+    } else {
+        None
+    };
+
+    // Emissive: emissive*intensity, plus diffuse itself
+    // when unlit (declared carry). Negative light refuses.
+    let emissive = v.emissive();
+    let intensity = v.emissive_intensity();
+    if intensity < 0.0
+        || emissive[0] < 0.0
+        || emissive[1] < 0.0
+        || emissive[2] < 0.0
+    {
+        return Err(unsupported("negative emissive"));
+    }
+    let mut glow = [
+        emissive[0] as f64 * intensity as f64,
+        emissive[1] as f64 * intensity as f64,
+        emissive[2] as f64 * intensity as f64,
+    ];
+    if unlit {
+        glow[0] += color[0];
+        glow[1] += color[1];
+        glow[2] += color[2];
+    }
+    let peak = glow[0].max(glow[1]).max(glow[2]);
+
+    // Dropped refinements, named in audit order.
+    let mut dropped: Vec<&'static str> = Vec::new();
+    if v.ambient() != [1.0, 1.0, 1.0] && !unlit {
+        dropped.push("ambient");
+    }
+    if specular_non_black && (!specular_effective || unlit) {
+        dropped.push("specular (inert)");
+    }
+    if !v.use_metalness() && v.metalness() != 1.0 && !unlit {
+        dropped.push("metalness (inert without useMetalness)");
+    }
+    if unlit && v.use_metalness() && v.metalness() > 0.0 {
+        dropped.push("metalness (unlit)");
+    }
+    if state.specularity_factor != 1.0 && unlit {
+        dropped.push("specularityFactor (unlit)");
+    }
+    if clearcoat.is_some()
+        && (v.clear_coat_gloss() != 1.0
+            || state.clear_coat_gloss_invert)
+    {
+        dropped.push("clearCoatGloss");
+    }
+    if v.reflectivity() != 1.0 && !unlit {
+        dropped.push("reflectivity");
+    }
+    if !v.enable_ggx_specular() && !unlit {
+        dropped.push("enableGGXSpecular=false");
+    }
+    if v.occlude_specular() != SPECOCC_AO && !unlit {
+        dropped.push("occludeSpecular");
+    }
+    if v.diffuse_vertex_color() {
+        dropped.push("diffuseVertexColor");
+    }
+    if state.use_iridescence && state.iridescence <= 0.0 {
+        dropped.push("useIridescence (zero strength)");
+    }
+    if state.anisotropy_intensity > 0.0 && unlit {
+        dropped.push("anisotropyIntensity (unlit)");
+    }
+    if v.alpha_test() < 0.0 {
+        dropped.push("alphaTest<0 (inert)");
+    }
+    if v.alpha_to_coverage() {
+        dropped.push("alphaToCoverage");
+    }
+    if !v.depth_write() {
+        dropped.push("depthWrite=false");
+    }
+    if v.depth_func() != FUNC_LESSEQUAL {
+        dropped.push("depthFunc");
+    }
+    if !v.use_fog() {
+        dropped.push("useFog=false");
+    }
+    if !v.use_tonemap() {
+        dropped.push("useTonemap=false");
+    }
+    if v.cube_map_projection_box().is_some() {
+        dropped.push("cubeMapProjectionBox (inert)");
+    }
+    let alpha = if v.blend_type() == BLEND_NORMAL {
+        if opacity < 1.0 {
+            if !v.opacity_fades_specular() {
+                dropped.push("opacityFadesSpecular=false");
+            }
+            Some(opacity)
+        } else {
+            dropped.push("blendType=NORMAL at opacity 1");
+            None
+        }
+    } else {
+        if opacity < 1.0 {
+            dropped.push("opacity (no blendType)");
+        }
+        None
+    };
+
+    let mut notes: Vec<&'static str> = Vec::new();
+    if unlit {
+        notes.push(
+            "useLighting=false: bob has no unlit; diffuse carried as emission",
+        );
+    }
+    if aniso.is_some() {
+        notes.push(
+            "aniso: bob brush frame, not PlayCanvas tangent-space anisotropy",
+        );
+    }
+    if v.cull() == CULLFACE_NONE {
+        notes.push("double_sided: bob accepts and ignores it (closed solids)");
+    }
+    if map_names.diffuse.is_some()
+        || map_names.gloss.is_some()
+        || map_names.clear_coat.is_some()
+    {
+        notes.push("texture files: <asset>.png beside the .pipe");
+    }
+    if map_names.gloss.is_some() {
+        notes.push(
+            "rough_tex: glossMap under glossInvert stores roughness; bob reads roughness only",
+        );
+    }
+    if map_names.clear_coat.is_some() {
+        notes.push(
+            "clearcoat_tex: replaces clearcoat in bob, PlayCanvas multiplies",
+        );
+    }
+
+    let base = if unlit { [0.0, 0.0, 0.0] } else { color };
+    let mut text = str_of("| mat(color=(");
+    text.push_str(fmt_num(base[0])?.as_str());
+    text.push_str(", ");
+    text.push_str(fmt_num(base[1])?.as_str());
+    text.push_str(", ");
+    text.push_str(fmt_num(base[2])?.as_str());
+    text.push_str(")");
+    push_key(&mut text, "metallic", metallic)?;
+    push_key(&mut text, "roughness", roughness)?;
+    if let Some(c) = clearcoat {
+        push_key(&mut text, "clearcoat", c)?;
+    }
+    if let Some(a) = aniso {
+        push_key(&mut text, "aniso", a)?;
+    }
+    if peak > 0.0 {
+        push_triple(
+            &mut text,
+            "emissive",
+            [glow[0] / peak, glow[1] / peak, glow[2] / peak],
+        )?;
+        push_key(&mut text, "emission", peak)?;
+    }
+    if let Some(a) = alpha {
+        push_key(&mut text, "alpha", a)?;
+    }
+    let tex_keys: [(&str, &Option<String>); 3] = [
+        ("texture", &map_names.diffuse),
+        ("rough_tex", &map_names.gloss),
+        ("clearcoat_tex", &map_names.clear_coat),
+    ];
+    let mut ti = 0;
+    while ti < tex_keys.len() {
+        if let Some(name) = tex_keys[ti].1 {
+            text.push_str(", ");
+            text.push_str(tex_keys[ti].0);
+            text.push_str("=\"");
+            text.push_str(name.as_str());
+            text.push_str(".png\"");
+        }
+        ti += 1;
+    }
+    if v.cull() == CULLFACE_NONE {
+        text.push_str(", double_sided=true");
+    }
+    text.push_str(")\n");
+    Ok(BobMaterialFragment { text, dropped, notes })
+}
+
+fn contains(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i + n.len() <= h.len() {
+        let mut j = 0;
+        let mut same = true;
+        while j < n.len() {
+            if h[i + j] != n[j] {
+                same = false;
+            }
+            j += 1;
+        }
+        if same {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn expect(cond: bool, what: &str) -> PcMaterialResult<()> {
+    if cond {
+        Ok(())
+    } else {
+        Err(PcMaterialError::named("selftest: bob_lower", what))
+    }
+}
+
+pub fn selftest() -> PcMaterialResult<usize> {
+    let mut passed = 0usize;
+    // Defaults: white dielectric, gloss 0.25 -> roughness
+    // 0.75, metalness inert (useMetalness off) -> metallic
+    // 0; only the Blinn default is dropped, by name.
+    let frag = bob_material_fragment(
+        &StandardMaterialValues::defaults(),
+    )?;
+    expect(
+        frag.text.as_str()
+            == "| mat(color=(1, 1, 1), metallic=0, roughness=0.75)\n"
+            && frag.dropped.len() == 1
+            && frag.dropped[0] == "enableGGXSpecular=false"
+            && frag.notes.is_empty(),
+        "defaults fragment",
+    )?;
+    passed += 1;
+    // Welcome body shape: clearCoat 0.6 / clearCoatGloss
+    // 0.9 -- coat lands, coat gloss dropped by name.
+    let mut body = StandardMaterialValues::defaults();
+    body.set_diffuse([0.9, 0.85, 0.8])?;
+    body.set_use_metalness(true);
+    body.set_metalness(0.0)?;
+    body.set_gloss(0.85)?;
+    body.set_clear_coat(0.6)?;
+    body.set_clear_coat_gloss(0.9)?;
+    body.set_enable_ggx_specular(true);
+    let frag = bob_material_fragment(&body)?;
+    expect(
+        contains(frag.text.as_str(), "clearcoat=0.6")
+            && contains(frag.text.as_str(), "roughness=0.15")
+            && frag.dropped.len() == 1
+            && frag.dropped[0] == "clearCoatGloss",
+        "welcome body clearcoat",
+    )?;
+    passed += 1;
+    // Car glass shape: BLEND_NORMAL + opacity 0.35 +
+    // opacityFadesSpecular=false + depthWrite=false --
+    // alpha lands, the two render-state refinements are
+    // dropped by name, never silently.
+    let mut glass = StandardMaterialValues::defaults();
+    glass.set_blend_type(BLEND_NORMAL)?;
+    glass.set_opacity(0.35)?;
+    glass.set_opacity_fades_specular(false);
+    glass.set_depth_write(false);
+    glass.set_enable_ggx_specular(true);
+    let frag = bob_material_fragment(&glass)?;
+    expect(
+        contains(frag.text.as_str(), "alpha=0.35")
+            && frag.dropped.len() == 2,
+        "car glass alpha + dropped render state",
+    )?;
+    passed += 1;
+    // Emissive decomposition: emissive (1, 0.95, 0.9) x
+    // intensity 8 (welcome logo) -> unit colour + peak 8.
+    let mut logo = StandardMaterialValues::defaults();
+    logo.set_emissive([1.0, 0.95, 0.9])?;
+    logo.set_emissive_intensity(8.0)?;
+    let frag = bob_material_fragment(&logo)?;
+    expect(
+        contains(frag.text.as_str(), "emissive=(1, 0.95, 0.9)")
+            && contains(frag.text.as_str(), "emission=8"),
+        "emissive decomposition",
+    )?;
+    passed += 1;
+    // Unlit carry (welcome glow): diffuse becomes emission
+    // over black, declared in notes.
+    let mut glow = StandardMaterialValues::defaults();
+    glow.set_diffuse([1.0, 0.5, 0.25])?;
+    glow.set_use_lighting(false);
+    let frag = bob_material_fragment(&glow)?;
+    expect(
+        contains(frag.text.as_str(), "color=(0, 0, 0)")
+            && contains(frag.text.as_str(), "emissive=(1, 0.5, 0.25)")
+            && contains(frag.text.as_str(), "emission=1")
+            && frag.notes.len() == 1,
+        "unlit diffuse-as-emission",
+    )?;
+    passed += 1;
+    // glossInvert (glTF import): gloss stores roughness.
+    let mut gltf = StandardMaterialValues::defaults();
+    gltf.set_gloss_invert(true);
+    gltf.set_gloss(0.3)?;
+    let frag = bob_material_fragment(&gltf)?;
+    expect(
+        contains(frag.text.as_str(), "roughness=0.3"),
+        "glossInvert roughness",
+    )?;
+    passed += 1;
+    // Negative probes: every refused class by name.
+    let mut bad = StandardMaterialValues::defaults();
+    bad.set_diffuse_map(true);
+    expect(bob_material_fragment(&bad).is_err(), "diffuseMap refused")?;
+    bad = StandardMaterialValues::defaults();
+    bad.set_gloss_map(true);
+    expect(bob_material_fragment(&bad).is_err(), "glossMap refused")?;
+    bad = StandardMaterialValues::defaults();
+    bad.set_env_atlas(crate::values::EnvTex {
+        present: true,
+        encoding: 0,
+    });
+    expect(bob_material_fragment(&bad).is_err(), "envAtlas refused")?;
+    bad = StandardMaterialValues::defaults();
+    bad.set_use_skybox(false);
+    expect(bob_material_fragment(&bad).is_err(), "useSkybox refused")?;
+    bad = StandardMaterialValues::defaults();
+    bad.set_specular([0.5, 0.5, 0.5])?;
+    expect(bob_material_fragment(&bad).is_err(), "specular refused")?;
+    bad = StandardMaterialValues::defaults();
+    bad.set_specularity_factor(0.5)?;
+    expect(
+        bob_material_fragment(&bad).is_err(),
+        "specularityFactor refused",
+    )?;
+    bad = StandardMaterialValues::defaults();
+    bad.set_use_sheen(true);
+    expect(bob_material_fragment(&bad).is_err(), "sheen refused")?;
+    bad = StandardMaterialValues::defaults();
+    bad.set_alpha_test(0.5)?;
+    expect(bob_material_fragment(&bad).is_err(), "alphaTest refused")?;
+    bad = StandardMaterialValues::defaults();
+    bad.set_blend_type(crate::options::BLEND_ADDITIVE)?;
+    expect(bob_material_fragment(&bad).is_err(), "additive refused")?;
+    bad = StandardMaterialValues::defaults();
+    bad.set_cull(crate::options::CULLFACE_FRONT)?;
+    expect(bob_material_fragment(&bad).is_err(), "cull front refused")?;
+    bad = StandardMaterialValues::defaults();
+    bad.set_clear_coat(-0.5)?;
+    expect(
+        bob_material_fragment(&bad).is_err(),
+        "negative clearCoat refused",
+    )?;
+    bad = StandardMaterialValues::defaults();
+    bad.set_gloss(1.5)?;
+    expect(
+        bob_material_fragment(&bad).is_err(),
+        "gloss 1.5 roughness out of range refused",
+    )?;
+    bad = StandardMaterialValues::defaults();
+    bad.set_diffuse([2.0, 1.0, 1.0])?;
+    expect(
+        bob_material_fragment(&bad).is_err(),
+        "diffuse > 1 refused",
+    )?;
+    passed += 13;
+    // Named maps land: diffuseMap -> texture=, glossMap
+    // under glossInvert -> rough_tex=, clearCoatMap ->
+    // clearcoat_tex=, each noted; orphans and the
+    // gloss-storing glossMap refuse.
+    let mut mapped = StandardMaterialValues::defaults();
+    mapped.set_diffuse_map(true);
+    mapped.set_gloss_map(true);
+    mapped.set_gloss_invert(true);
+    mapped.set_clear_coat(0.6)?;
+    mapped.set_clear_coat_map(true);
+    let names = BobMapNames {
+        diffuse: Some(str_of("body_albedo")),
+        gloss: Some(str_of("body_rough")),
+        clear_coat: Some(str_of("coat_mask")),
+    };
+    let frag = bob_material_fragment_with_maps(&mapped, &names)?;
+    expect(
+        contains(frag.text.as_str(), "texture=\"body_albedo.png\"")
+            && contains(frag.text.as_str(), "rough_tex=\"body_rough.png\"")
+            && contains(
+                frag.text.as_str(), "clearcoat_tex=\"coat_mask.png\"",
+            )
+            && frag.notes.len() == 3,
+        "named maps land with notes",
+    )?;
+    expect(
+        bob_material_fragment(&mapped).is_err(),
+        "unnamed maps still refuse",
+    )?;
+    let orphan = BobMapNames {
+        diffuse: Some(str_of("body_albedo")),
+        gloss: None,
+        clear_coat: None,
+    };
+    expect(
+        bob_material_fragment_with_maps(
+            &StandardMaterialValues::defaults(), &orphan,
+        )
+        .is_err(),
+        "orphan map name refused",
+    )?;
+    let mut gloss_storing = StandardMaterialValues::defaults();
+    gloss_storing.set_gloss_map(true);
+    let gloss_name = BobMapNames {
+        diffuse: None,
+        gloss: Some(str_of("body_gloss")),
+        clear_coat: None,
+    };
+    expect(
+        bob_material_fragment_with_maps(&gloss_storing, &gloss_name)
+            .is_err(),
+        "gloss-storing glossMap refused (invert bake)",
+    )?;
+    let mut coatless = StandardMaterialValues::defaults();
+    coatless.set_clear_coat_map(true);
+    let coat_name = BobMapNames {
+        diffuse: None,
+        gloss: None,
+        clear_coat: Some(str_of("coat_mask")),
+    };
+    expect(
+        bob_material_fragment_with_maps(&coatless, &coat_name).is_err(),
+        "clearCoatMap without coat refused",
+    )?;
+    passed += 5;
+    Ok(passed)
+}

@@ -1,0 +1,267 @@
+// Generic typed component/resource columns: the reusable storage
+// half of the清单 macros, one type at a time.
+//
+// The清单 macros (macros.rt) are #[macro_export] with $crate paths
+// (gap G1 closed), so a downstream crate declares its清单 directly
+// and gets closed ComponentValue/ComponentColumns storage. This
+// module remains for the single-type case — one component or
+// resource declared by hand (a plugin's lone resource, a probe) —
+// where a whole清单 module would be ceremony: TypedColumn<T> /
+// TypedResource<T> implement the same typed contracts the macro
+// columns implement, so presence/value sync discipline is identical
+// either way and no crate hand-rolls parallel storage.
+//
+// TypedColumn<T> is that column, once, in the kernel: one per
+// component type, generation-stamped slots indexed by entity index,
+// implementing the same TypedComponentColumn<T> contract the macro
+// columns implement. TypedQuery/TypedQuery2 therefore fetch from it
+// unchanged, and a downstream清单 struct holding one TypedColumn
+// per component plus a closed value enum can implement
+// bundle::ComponentStore by delegation and use Bundle spawn/insert
+// instead of manual presence+value two-steps. No reflection, no
+// type erasure: T is named at compile time by the清单 owner.
+//
+// Semantics mirror the macro columns exactly:
+//   * insert_typed writes World presence and the value together;
+//   * set_typed syncs a value into presence that already exists
+//     (Commands apply path) and is loud when presence is absent —
+//     never a value without presence;
+//   * remove_typed removes presence and value together, returning
+//     the value only if presence was actually removed (a stale
+//     value behind already-gone presence is dropped, None returned);
+//   * a slot records the entity generation it was written for, so
+//     a despawned entity's leftover value never reads as the entity
+//     that reused its index;
+//   * get_mut_changed marks the World changed tick (Bevy Mut).
+
+use crate::component::{Component, Resource, FIRST_USER_COMPONENT_ID};
+use crate::entity::Entity;
+use crate::error::{EcsError, EcsResult};
+use crate::macros::{
+    TypedComponentColumn, TypedComponentColumnTake, TypedResourceColumn,
+};
+use crate::world::World;
+
+#[derive(Drop)]
+pub struct TypedColumn<T: Component + Drop> {
+    values: Vec<Option<(u32, T)>>,
+}
+
+impl<T: Component + Drop> TypedColumn<T> {
+    pub fn new() -> TypedColumn<T> {
+        TypedColumn { values: Vec::new() }
+    }
+
+    /// Live value for this exact entity generation, if any. Column
+    /// only: presence agreement is the caller's sync contract (or
+    /// TypedQuery's loud ColumnValueMissing in the other direction).
+    pub fn contains(&self, entity: Entity) -> bool {
+        self.get_typed(entity).is_some()
+    }
+
+    fn store(&mut self, entity: Entity, value: T) {
+        let index = entity.index() as usize;
+        while self.values.len() <= index {
+            self.values.push(None);
+        }
+        if let Some(place) = self.values.get_mut(index) {
+            *place = Some((entity.generation(), value));
+        }
+    }
+
+    /// Drop the column value without touching World presence
+    /// (despawn/remove sync, where presence is already gone).
+    /// A stale previous-generation value is dropped and never
+    /// handed to the entity that reused the index.
+    pub fn take(&mut self, entity: Entity) -> Option<T> {
+        match self.values.get_mut(entity.index() as usize) {
+            Some(place) => match std::mem::replace(place, None) {
+                Some((generation, value)) if generation == entity.generation() => {
+                    Some(value)
+                }
+                _ => None,
+            },
+            None => None,
+        }
+    }
+}
+
+impl<T: Component + Drop> TypedComponentColumn<T> for TypedColumn<T> {
+    fn get_typed(&self, entity: Entity) -> Option<&T> {
+        match self.values.get(entity.index() as usize) {
+            Some(Some((generation, value)))
+                if *generation == entity.generation() =>
+            {
+                Some(value)
+            }
+            _ => None,
+        }
+    }
+
+    fn get_typed_mut(&mut self, entity: Entity) -> Option<&mut T> {
+        match self.values.get_mut(entity.index() as usize) {
+            Some(Some((generation, value)))
+                if *generation == entity.generation() =>
+            {
+                Some(value)
+            }
+            _ => None,
+        }
+    }
+
+    fn insert_typed(
+        &mut self,
+        world: &mut World,
+        entity: Entity,
+        value: T,
+    ) -> EcsResult<bool> {
+        let was_present = world.insert_component(entity, T::component_id())?;
+        self.store(entity, value);
+        Ok(was_present)
+    }
+
+    fn set_typed(
+        &mut self,
+        world: &World,
+        entity: Entity,
+        value: T,
+    ) -> EcsResult<bool> {
+        let component = T::component_id();
+        if component < FIRST_USER_COMPONENT_ID {
+            return Err(EcsError::ReservedComponentId(component));
+        }
+        if !world.registry().has_component(component) {
+            return Err(EcsError::UnknownComponentId(component));
+        }
+        if !world.is_alive(entity) {
+            return Err(EcsError::EntityNotAlive {
+                index: entity.index(),
+                generation: entity.generation(),
+            });
+        }
+        if !world.has_component(entity, component) {
+            return Err(EcsError::ComponentNotPresent {
+                entity_index: entity.index(),
+                component,
+            });
+        }
+        let replaced = self.contains(entity);
+        self.store(entity, value);
+        Ok(replaced)
+    }
+
+    fn remove_typed(
+        &mut self,
+        world: &mut World,
+        entity: Entity,
+    ) -> EcsResult<Option<T>> {
+        let was_present = world.remove_component(entity, T::component_id())?;
+        let value = self.take(entity);
+        if was_present {
+            Ok(value)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn get_mut_changed(
+        &mut self,
+        world: &mut World,
+        entity: Entity,
+    ) -> EcsResult<Option<&mut T>> {
+        if !world.has_component(entity, T::component_id()) {
+            return Ok(None);
+        }
+        world.mark_component_changed(entity, T::component_id())?;
+        Ok(self.get_typed_mut(entity))
+    }
+}
+
+/// Take/restore split surface (multi-`&mut` fetch): column-only,
+/// presence/ticks untouched, same generation discipline as the
+/// macro columns. See `TypedComponentColumnTake`.
+impl<T: Component + Drop> TypedComponentColumnTake<T> for TypedColumn<T> {
+    fn take_typed(&mut self, entity: Entity) -> Option<T> {
+        self.take(entity)
+    }
+
+    fn restore_typed(&mut self, entity: Entity, value: T) {
+        self.store(entity, value);
+    }
+}
+
+/// Generic typed resource singleton: TypedColumn's resource form.
+/// One value, World presence + change ticks beside it, same sync
+/// contract as the resources! macro columns: insert_typed writes
+/// presence and value together (this is what makes
+/// HumanApp::insert_resource_typed store a true value, hb_app
+/// params.rt), set_typed only syncs into existing presence and is
+/// loud without it, remove_typed returns the value only if
+/// presence was actually removed (a stale value behind already-gone
+/// presence is dropped, None returned — never presented as live).
+#[derive(Drop)]
+pub struct TypedResource<T: Resource + Drop> {
+    value: Option<T>,
+}
+
+impl<T: Resource + Drop> TypedResource<T> {
+    pub fn new() -> TypedResource<T> {
+        TypedResource { value: None }
+    }
+
+    /// Column-only presence; agreement with World presence is the
+    /// caller's sync contract (hb_app Res param checks both and
+    /// fails loudly on desync).
+    pub fn contains(&self) -> bool {
+        self.value.is_some()
+    }
+
+    /// Drop the column value without touching World presence
+    /// (despawn/remove sync, where presence is already gone).
+    pub fn take(&mut self) -> Option<T> {
+        std::mem::replace(&mut self.value, None)
+    }
+}
+
+impl<T: Resource + Drop> TypedResourceColumn<T> for TypedResource<T> {
+    fn get_typed(&self) -> Option<&T> {
+        self.value.as_ref()
+    }
+
+    fn get_typed_mut(&mut self) -> Option<&mut T> {
+        self.value.as_mut()
+    }
+
+    fn insert_typed(
+        &mut self,
+        world: &mut World,
+        value: T,
+    ) -> EcsResult<bool> {
+        let replaced = world.insert_resource(T::resource_id())?;
+        self.value = Some(value);
+        Ok(replaced)
+    }
+
+    fn set_typed(&mut self, world: &World, value: T) -> EcsResult<bool> {
+        let resource = T::resource_id();
+        if !world.registry().has_resource(resource) {
+            return Err(EcsError::UnknownResourceId(resource));
+        }
+        if !world.has_resource(resource) {
+            return Err(EcsError::ResourceNotPresent(resource));
+        }
+        let replaced = self.value.is_some();
+        self.value = Some(value);
+        Ok(replaced)
+    }
+
+    fn remove_typed(&mut self, world: &mut World) -> EcsResult<Option<T>> {
+        let was_present = world.remove_resource(T::resource_id())?;
+        let value = self.take();
+        if was_present {
+            Ok(value)
+        } else {
+            Ok(None)
+        }
+    }
+}

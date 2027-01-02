@@ -1,0 +1,641 @@
+// hb_gpu::fog_scene — probe scene + readback criteria for the
+// real GPU fog frame (fog_frame.rt). Pure: no Vulkan, no extern.
+//
+// The probe scene is a registered synthetic, not scene truth:
+// camera/light/environment values below are chosen so the two
+// quantities the frame must prove are measurable in readback
+// bytes, and they enter the GPU only through the fog_pass
+// contract (FogEnvironmentInput -> resolve_fog_pass ->
+// pack_march_uniform, sigma verbatim, falloff = 1/height).
+// bob traced fog remains the sole acceptance truth; this frame
+// never enters preview/ or the similarity ledger.
+//
+// What readback must prove (verify_fog_pixels):
+//   1. sigma mapping: in a bottom-left wall region the spot
+//      cone cannot reach, inscatter source is the constant
+//      ambient, so the closed form holds per pixel even with
+//      height falloff: out = albedo*(1-T)*ambient + T*wall,
+//      T = exp(-tau), tau = integral of sigma*exp(-z/h) along
+//      the ray (z linear in s, closed form below). Two frames
+//      at sigma 0.025 / 0.075 must both match their closed
+//      form; a rescaled, ignored or swapped sigma fails.
+//   2. light shaft visible: the spot cone crosses the upper
+//      frame; its region must be brighter in R than a mirrored
+//      control region at the same height, in both frames, by
+//      a margin far above byte noise (CPU mirror of the march
+//      predicts +15 / +27 bytes; the gate asks +6).
+//   3. depth truncation (negative probe): the foreground
+//      occluder box is real geometry in the depth pass
+//      (fog_depth.rt); its interior must match the closed
+//      form truncated at the box front (forward 9.8m) and
+//      sit far from the wall-distance (18m) closed form in
+//      B at high sigma — fog accumulating behind the
+//      occluder (depth ignored / analytic wall) fails by
+//      ~10 bytes. It also reads darker than the wall beside
+//      it (silhouette).
+// Region boxes are fractions of the fog-buffer size so the
+// criteria hold at any --size; they were placed from the CPU
+// mirror and are pinned by fog_selftest negative probes
+// (swapped sigmas / flat frames must fail).
+//
+// 4. shadow atlas occlusion (verify_fog_shadow_pixels,
+//    line1): a third frame at high sigma with the
+//    occluded atlas (fog_shadow.rt slot0 left columns)
+//    must collapse the shaft gain vs the clear-atlas
+//    high frame, kill the shaft left subregion, keep
+//    the right subregion lit, and leave the ambient
+//    wall/control regions byte-stable (ambient is
+//    unshadowed; a tap bleeding slots or shadowing
+//    ambient fails). CPU mirror: clear gain +23.9,
+//    occluded +3.0, left 66.0->31.8, right 44.8->40.0,
+//    wall unchanged.
+
+use crate::fog_pass::{
+    FogCameraInput, FogEnvironmentInput, FogLightInput, FogPassPlan,
+    FogPresentation,
+};
+
+pub const FOG_SIGMA_LOW: f64 = 0.025;
+pub const FOG_SIGMA_HIGH: f64 = 0.075;
+pub const FOG_HEIGHT: f64 = 8.0;
+pub const FOG_BACKGROUND: (f64, f64, f64) = (0.25, 0.35, 0.55);
+pub const FOG_BACKGROUND_STRENGTH: f64 = 0.8;
+pub const FOG_STEPS: u32 = 32;
+
+/// Probe geometry constants: the geometry depth pass draws
+/// these triangles (probe_vertices), the march truncates at
+/// the depth texture they produce, and the closed form below
+/// judges readback against the same forwards/colours. No
+/// analytic depth remains in any shader.
+pub const PROBE_WALL_FORWARD: f32 = 18.0;
+pub const PROBE_WALL_COLOR: [f32; 3] = [0.16, 0.13, 0.10];
+/// Foreground occluder box: x [1.0, 5.4], y [9.8, 14.2],
+/// z [-0.6, 3.8] (camera at origin-ish looking +Y, Z up).
+pub const PROBE_OCCLUDER_FRONT: f32 = 9.8;
+pub const PROBE_OCCLUDER_COLOR: [f32; 3] = [0.03, 0.03, 0.04];
+pub const PROBE_VERTEX_STRIDE: usize = 24; // pos vec3 + colour vec3
+pub const PROBE_VERTEX_COUNT: usize = 36; // wall quad + 5 box faces
+pub const PROBE_MVP_UNIFORM_BYTES: usize = 96;
+
+fn push_f32(buf: &mut Vec<u8>, v: f32) {
+    let b = v.to_le_bytes();
+    let mut i = 0;
+    while i < 4 {
+        buf.push(b[i]);
+        i += 1;
+    }
+}
+
+fn push_quad(
+    buf: &mut Vec<u8>,
+    corners: [[f32; 3]; 4],
+    color: [f32; 3],
+) {
+    // Two triangles (0,1,2)(0,2,3); cull mode NONE + D32
+    // depth test in the geometry pass, winding is not load-
+    // bearing for the probe.
+    let order = [0usize, 1, 2, 0, 2, 3];
+    let mut i = 0;
+    while i < order.len() {
+        let p = corners[order[i]];
+        push_f32(buf, p[0]);
+        push_f32(buf, p[1]);
+        push_f32(buf, p[2]);
+        push_f32(buf, color[0]);
+        push_f32(buf, color[1]);
+        push_f32(buf, color[2]);
+        i += 1;
+    }
+}
+
+/// Probe triangles, interleaved pos+colour f32 LE. Wall quad
+/// at y=18 covering the frame; occluder box five faces (back
+/// face omitted, it can never win depth).
+pub fn probe_vertices() -> Vec<u8> {
+    let mut buf: Vec<u8> = Vec::new();
+    let y = PROBE_WALL_FORWARD;
+    push_quad(
+        &mut buf,
+        [[-20.0, y, -10.0], [20.0, y, -10.0], [20.0, y, 13.0], [-20.0, y, 13.0]],
+        PROBE_WALL_COLOR,
+    );
+    let (x0, x1) = (1.0f32, 5.4f32);
+    let (y0, y1) = (PROBE_OCCLUDER_FRONT, 14.2f32);
+    let (z0, z1) = (-0.6f32, 3.8f32);
+    let c = PROBE_OCCLUDER_COLOR;
+    // front, left, right, top, bottom
+    push_quad(&mut buf, [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]], c);
+    push_quad(&mut buf, [[x0, y0, z0], [x0, y1, z0], [x0, y1, z1], [x0, y0, z1]], c);
+    push_quad(&mut buf, [[x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]], c);
+    push_quad(&mut buf, [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]], c);
+    push_quad(&mut buf, [[x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0]], c);
+    buf
+}
+
+/// Geometry-pass uniform: column-major MVP for the probe
+/// camera (pos [0,0,1.6], right +X, up +Z, forward +Y,
+/// tan_half_fov 0.5) + cam_pos + cam_forward vec4s. Clip:
+/// x = x/(aspect*tan), y = -(z-1.6)/tan (Vulkan y-down),
+/// z = a*y+b with near 0.5 / far 60, w = y (forward).
+pub fn probe_mvp_uniform(aspect: f32) -> Vec<u8> {
+    let tan = 0.5f32;
+    let (near, far) = (0.5f32, 60.0f32);
+    let a = far / (far - near);
+    let b = -near * far / (far - near);
+    let cols: [[f32; 4]; 4] = [
+        [1.0 / (aspect * tan), 0.0, 0.0, 0.0],
+        [0.0, 0.0, a, 1.0],
+        [0.0, -1.0 / tan, 0.0, 0.0],
+        [0.0, 1.6 / tan, b, 0.0],
+    ];
+    let mut buf: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < 4 {
+        let mut j = 0;
+        while j < 4 {
+            push_f32(&mut buf, cols[i][j]);
+            j += 1;
+        }
+        i += 1;
+    }
+    let tail = [0.0f32, 0.0, 1.6, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut i = 0;
+    while i < tail.len() {
+        push_f32(&mut buf, tail[i]);
+        i += 1;
+    }
+    buf
+}
+
+pub fn probe_environment(sigma: f64) -> FogEnvironmentInput {
+    FogEnvironmentInput {
+        fog_sigma: Some(sigma),
+        fog_height: Some(FOG_HEIGHT),
+        background: Some(FOG_BACKGROUND),
+        background_strength: Some(FOG_BACKGROUND_STRENGTH),
+        exposure: None,
+        bloom: None,
+    }
+}
+
+/// Presentation for the probe frame: contract defaults except
+/// steps 32 (march accuracy for the closed-form gate) and
+/// jitter off (segment-centre rule, deterministic readback).
+/// Scale stays 0.5: geometry/march/composite all render at
+/// fog-buffer resolution, PlayCanvas half-res style;
+/// depth-aware upsample to full res is a registered
+/// residual (fog_spirv.rt).
+pub fn probe_presentation() -> FogPresentation {
+    let mut p = FogPresentation::defaults();
+    p.steps = FOG_STEPS;
+    p.jitter = false;
+    p
+}
+
+pub fn probe_camera(aspect: f32) -> FogCameraInput {
+    FogCameraInput {
+        position: [0.0, 0.0, 1.6],
+        right: [1.0, 0.0, 0.0],
+        up: [0.0, 0.0, 1.0],
+        forward: [0.0, 1.0, 0.0],
+        tan_half_fov: 0.5,
+        aspect,
+    }
+}
+
+/// One warm spot whose cone crosses the upper frame diagonally
+/// (the shaft). Colour*intensity is caller-side calibration in
+/// the contract; these probe values put the shaft ~15-27 R
+/// bytes above the ambient fog at the two sigmas (CPU mirror).
+pub fn probe_lights() -> [FogLightInput; 1] {
+    [FogLightInput {
+        kind: 2,
+        pos_or_dir: [-6.0, 14.0, 7.0],
+        // normalize((2,20,0) - (-6,14,7)) = (8,6,-7)/sqrt(149)
+        direction: [0.655_398, 0.491_548, -0.573_473],
+        cos_inner: 0.984_808, // cos 10 deg
+        cos_outer: 0.951_057, // cos 18 deg
+        color_times_intensity: [1300.0, 940.0, 550.0],
+        volumetric: true,
+    }]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FogVerifyReport {
+    /// Mean |readback - closed form| per channel, bytes,
+    /// bottom-left wall region, low / high sigma.
+    pub sigma_err_low: [f32; 3],
+    pub sigma_err_high: [f32; 3],
+    /// Shaft minus control region mean R, bytes, low / high.
+    pub shaft_gain_low: f32,
+    pub shaft_gain_high: f32,
+    /// Wall-right minus occluder region mean R, bytes, low.
+    pub occluder_contrast_low: f32,
+    /// Mean |readback - truncated closed form| per channel,
+    /// bytes, occluder interior, high sigma.
+    pub occluder_err_high: [f32; 3],
+    /// |readback - wall-distance closed form| minus
+    /// |readback - truncated closed form|, B channel mean,
+    /// bytes, occluder interior, high sigma. Large positive
+    /// = fog truly truncated at the occluder front.
+    pub truncation_sep_b_high: f32,
+    /// Region mean colours (bytes) for the report line.
+    pub wall_low: [f32; 3],
+    pub wall_high: [f32; 3],
+    pub shaft_low_r: f32,
+    pub shaft_high_r: f32,
+}
+
+fn region_mean(
+    pixels: &[u8],
+    width: u32,
+    x0: f32,
+    x1: f32,
+    y0: f32,
+    y1: f32,
+) -> [f32; 3] {
+    let height = (pixels.len() / 4) as u32 / width;
+    let xa = (x0 * width as f32) as u32;
+    let xb = ((x1 * width as f32) as u32).min(width - 1);
+    let ya = (y0 * height as f32) as u32;
+    let yb = ((y1 * height as f32) as u32).min(height - 1);
+    let mut sum = [0.0f32; 3];
+    let mut n = 0.0f32;
+    let mut y = ya;
+    while y <= yb {
+        let mut x = xa;
+        while x <= xb {
+            let o = ((y * width + x) * 4) as usize;
+            sum[0] += pixels[o] as f32;
+            sum[1] += pixels[o + 1] as f32;
+            sum[2] += pixels[o + 2] as f32;
+            n += 1.0;
+            x += 1;
+        }
+        y += 1;
+    }
+    [sum[0] / n, sum[1] / n, sum[2] / n]
+}
+
+/// Closed-form ambient-only surface colour (bytes) at one pixel,
+/// for a surface at the given forward distance with the given
+/// L_surf colour (wall or occluder front).
+/// centre, for the plan's sigma/height/albedo/ambient. The
+/// ray is rebuilt exactly as the fragment shader rebuilds it.
+fn expected_bytes(
+    plan: &FogPassPlan,
+    cam: &FogCameraInput,
+    width: u32,
+    height: u32,
+    px: u32,
+    py: u32,
+    forward: f32,
+    color: [f32; 3],
+) -> [f32; 3] {
+    let u = (px as f32 + 0.5) / width as f32;
+    let v = (py as f32 + 0.5) / height as f32;
+    let ndcx = u * 2.0 - 1.0;
+    let ndcy = 1.0 - v * 2.0;
+    let mut dir = [0.0f32; 3];
+    let mut i = 0usize;
+    while i < 3 {
+        dir[i] = cam.forward[i]
+            + cam.right[i] * ndcx * cam.aspect * cam.tan_half_fov
+            + cam.up[i] * ndcy * cam.tan_half_fov;
+        i += 1;
+    }
+    let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+    dir = [dir[0] / len, dir[1] / len, dir[2] / len];
+    let fwd_dot = dir[0] * cam.forward[0] + dir[1] * cam.forward[1]
+        + dir[2] * cam.forward[2];
+    let denom = if fwd_dot > 1e-4 { fwd_dot } else { 1e-4 };
+    let dist = forward / denom;
+    // tau = integral_0^dist sigma*exp(-(z0+dz*s)/h) ds
+    let z0 = cam.position[2];
+    let dz = dir[2];
+    let tau = if plan.height_falloff == 0.0 {
+        plan.sigma * dist
+    } else {
+        let h = 1.0 / plan.height_falloff;
+        if dz.abs() < 1e-6 {
+            plan.sigma * (-z0 / h).exp() * dist
+        } else {
+            plan.sigma * h
+                * ((-z0 / h).exp() - (-(z0 + dz * dist) / h).exp())
+                / dz
+        }
+    };
+    let t = (-tau).exp();
+    let albedo = plan.presentation.albedo;
+    let mut out = [0.0f32; 3];
+    let mut c = 0usize;
+    while c < 3 {
+        let ambient = plan.ambient_color[c] * plan.ambient_intensity;
+        let v = albedo * (1.0 - t) * ambient + t * color[c];
+        let vc = if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v };
+        out[c] = vc * 255.0;
+        c += 1;
+    }
+    out
+}
+
+fn region_error(
+    pixels: &[u8],
+    plan: &FogPassPlan,
+    cam: &FogCameraInput,
+    width: u32,
+    height: u32,
+    box_frac: [f32; 4],
+    forward: f32,
+    color: [f32; 3],
+) -> [f32; 3] {
+    let xa = (box_frac[0] * width as f32) as u32;
+    let xb = (box_frac[1] * width as f32) as u32;
+    let ya = (box_frac[2] * height as f32) as u32;
+    let yb = (box_frac[3] * height as f32) as u32;
+    let mut err = [0.0f32; 3];
+    let mut n = 0.0f32;
+    let mut y = ya;
+    while y <= yb {
+        let mut x = xa;
+        while x <= xb {
+            let want = expected_bytes(plan, cam, width, height, x, y, forward, color);
+            let o = ((y * width + x) * 4) as usize;
+            let mut c = 0usize;
+            while c < 3 {
+                let d = pixels[o + c] as f32 - want[c];
+                err[c] += if d < 0.0 { -d } else { d };
+                c += 1;
+            }
+            n += 1.0;
+            x += 1;
+        }
+        y += 1;
+    }
+    [err[0] / n, err[1] / n, err[2] / n]
+}
+
+/// Verify the two readback frames (low sigma, high sigma) at
+/// fog-buffer size. Gates: closed-form mean error <= 2.5 bytes
+/// per channel (march discretisation at 32 steps + UNORM
+/// rounding is < 1 byte in the CPU mirror; 2.5 leaves driver
+/// float slack while a 10% sigma rescale moves B by ~4 bytes
+/// at high sigma and fails), shaft gain >= 6 R bytes in both
+/// frames, occluder contrast >= 4 R bytes at low sigma,
+/// occluder-interior truncated closed-form error <= 2.5 bytes
+/// and B truncation separation >= 6 bytes at high sigma
+/// (closed forms differ by ~10 B bytes there; depth ignored
+/// lands on the wall-distance form and fails both).
+pub fn verify_fog_pixels(
+    low: &[u8],
+    high: &[u8],
+    plan_low: &FogPassPlan,
+    plan_high: &FogPassPlan,
+    cam: &FogCameraInput,
+    width: u32,
+    height: u32,
+) -> Result<FogVerifyReport, String> {
+    let want_len = (width as usize) * (height as usize) * 4;
+    if width < 64 || height < 64 || low.len() != want_len || high.len() != want_len {
+        return Err(format!(
+            "fog verify: frame size {}x{} lens {}/{} want {}",
+            width, height, low.len(), high.len(), want_len
+        ));
+    }
+    let wall_box = [0.02f32, 0.14, 0.79, 0.96];
+    let occ_box = [0.65f32, 0.72, 0.45, 0.55];
+    let err_low = region_error(low, plan_low, cam, width, height,
+        wall_box, PROBE_WALL_FORWARD, PROBE_WALL_COLOR);
+    let err_high = region_error(high, plan_high, cam, width, height,
+        wall_box, PROBE_WALL_FORWARD, PROBE_WALL_COLOR);
+    let occ_err_high = region_error(high, plan_high, cam, width, height,
+        occ_box, PROBE_OCCLUDER_FRONT, PROBE_OCCLUDER_COLOR);
+    let occ_walldist_err_high = region_error(
+        high, plan_high, cam, width, height,
+        occ_box, PROBE_WALL_FORWARD, PROBE_OCCLUDER_COLOR);
+    let shaft_low = region_mean(low, width, 0.274, 0.321, 0.137, 0.221);
+    let ctl_low = region_mean(low, width, 0.702, 0.749, 0.137, 0.221);
+    let shaft_high = region_mean(high, width, 0.274, 0.321, 0.137, 0.221);
+    let ctl_high = region_mean(high, width, 0.702, 0.749, 0.137, 0.221);
+    let occ_low = region_mean(low, width, 0.65, 0.72, 0.45, 0.55);
+    let wall_right_low = region_mean(low, width, 0.866, 0.984, 0.45, 0.55);
+    let report = FogVerifyReport {
+        sigma_err_low: err_low,
+        sigma_err_high: err_high,
+        shaft_gain_low: shaft_low[0] - ctl_low[0],
+        shaft_gain_high: shaft_high[0] - ctl_high[0],
+        occluder_contrast_low: wall_right_low[0] - occ_low[0],
+        occluder_err_high: occ_err_high,
+        truncation_sep_b_high: occ_walldist_err_high[2] - occ_err_high[2],
+        wall_low: region_mean(low, width, 0.02, 0.14, 0.79, 0.96),
+        wall_high: region_mean(high, width, 0.02, 0.14, 0.79, 0.96),
+        shaft_low_r: shaft_low[0],
+        shaft_high_r: shaft_high[0],
+    };
+    let mut c = 0usize;
+    while c < 3 {
+        if !(err_low[c] <= 2.5) || !(err_high[c] <= 2.5) {
+            return Err(format!(
+                "fog verify: sigma mapping off closed form \
+                 err_low=({:.2},{:.2},{:.2}) err_high=({:.2},{:.2},{:.2}) \
+                 bytes, gate 2.5",
+                err_low[0], err_low[1], err_low[2],
+                err_high[0], err_high[1], err_high[2]
+            ));
+        }
+        c += 1;
+    }
+    if !(report.shaft_gain_low >= 6.0) || !(report.shaft_gain_high >= 6.0) {
+        return Err(format!(
+            "fog verify: light shaft not visible, gain low {:.1} \
+             high {:.1} R bytes, gate 6",
+            report.shaft_gain_low, report.shaft_gain_high
+        ));
+    }
+    if !(report.occluder_contrast_low >= 4.0) {
+        return Err(format!(
+            "fog verify: occluder silhouette contrast {:.1} R bytes, gate 4",
+            report.occluder_contrast_low
+        ));
+    }
+    let mut c = 0usize;
+    while c < 3 {
+        if !(report.occluder_err_high[c] <= 2.5) {
+            return Err(format!(
+                "fog verify: occluder interior off truncated closed form \
+                 err=({:.2},{:.2},{:.2}) bytes, gate 2.5 (depth not truncating?)",
+                report.occluder_err_high[0], report.occluder_err_high[1],
+                report.occluder_err_high[2]
+            ));
+        }
+        c += 1;
+    }
+    if !(report.truncation_sep_b_high >= 6.0) {
+        return Err(format!(
+            "fog verify: depth truncation separation {:.1} B bytes, gate 6 \
+             (fog penetrating foreground occluder?)",
+            report.truncation_sep_b_high
+        ));
+    }
+    Ok(report)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FogShadowReport {
+    /// Shaft minus control R gain, clear / occluded atlas.
+    pub clear_gain: f32,
+    pub occ_gain: f32,
+    /// Shaft left/right subregion R gain over control,
+    /// clear / occluded (left killed, right stays lit).
+    pub clear_left_gain: f32,
+    pub occ_left_gain: f32,
+    pub clear_right_gain: f32,
+    pub occ_right_gain: f32,
+    /// Max |occluded - clear| region-mean delta, bytes,
+    /// ambient wall box (all channels) and control R.
+    pub wall_delta: f32,
+    pub control_delta: f32,
+}
+
+/// Judge the occluded-atlas frame against the clear-atlas
+/// high-sigma frame (same uniform, only binding2 texels
+/// differ). Gates sit between the CPU mirror (header
+/// item 4) and the no-shadow failure shape (occ == clear,
+/// gain ratio 1.0): occ gain <= 35% of clear, left gain
+/// <= 25% of clear left, right gain >= 40% of clear
+/// right and >= 4 bytes, wall/control stable <= 1.5
+/// bytes (ambient unshadowed, no slot bleed).
+pub fn verify_fog_shadow_pixels(
+    clear: &[u8],
+    occ: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<FogShadowReport, String> {
+    let want_len = (width as usize) * (height as usize) * 4;
+    if width < 64 || height < 64
+        || clear.len() != want_len || occ.len() != want_len
+    {
+        return Err(format!(
+            "fog shadow verify: frame size {}x{} lens {}/{} want {}",
+            width, height, clear.len(), occ.len(), want_len
+        ));
+    }
+    let shaft = |px: &[u8]| region_mean(px, width, 0.274, 0.321, 0.137, 0.221)[0];
+    let left = |px: &[u8]| region_mean(px, width, 0.274, 0.29, 0.137, 0.221)[0];
+    let right = |px: &[u8]| region_mean(px, width, 0.305, 0.321, 0.137, 0.221)[0];
+    let ctl = |px: &[u8]| region_mean(px, width, 0.702, 0.749, 0.137, 0.221)[0];
+    let wall_clear = region_mean(clear, width, 0.02, 0.14, 0.79, 0.96);
+    let wall_occ = region_mean(occ, width, 0.02, 0.14, 0.79, 0.96);
+    let mut wall_delta = 0.0f32;
+    let mut c = 0usize;
+    while c < 3 {
+        let d = wall_occ[c] - wall_clear[c];
+        let d = if d < 0.0 { -d } else { d };
+        if d > wall_delta { wall_delta = d; }
+        c += 1;
+    }
+    let ctl_delta = ctl(occ) - ctl(clear);
+    let report = FogShadowReport {
+        clear_gain: shaft(clear) - ctl(clear),
+        occ_gain: shaft(occ) - ctl(occ),
+        clear_left_gain: left(clear) - ctl(clear),
+        occ_left_gain: left(occ) - ctl(occ),
+        clear_right_gain: right(clear) - ctl(clear),
+        occ_right_gain: right(occ) - ctl(occ),
+        wall_delta,
+        control_delta: if ctl_delta < 0.0 { -ctl_delta } else { ctl_delta },
+    };
+    if !(report.clear_gain >= 6.0) {
+        return Err(format!(
+            "fog shadow verify: clear-atlas shaft gain {:.1} R bytes, \
+             gate 6 (no shaft to occlude)",
+            report.clear_gain
+        ));
+    }
+    if !(report.occ_gain <= 0.35 * report.clear_gain) {
+        return Err(format!(
+            "fog shadow verify: occluded shaft gain {:.1} vs clear {:.1} \
+             R bytes (atlas tap not shadowing main march)",
+            report.occ_gain, report.clear_gain
+        ));
+    }
+    if !(report.occ_left_gain <= 0.25 * report.clear_left_gain + 1.0) {
+        return Err(format!(
+            "fog shadow verify: left shaft gain {:.1} vs clear {:.1} \
+             (occluded columns not killing inscatter)",
+            report.occ_left_gain, report.clear_left_gain
+        ));
+    }
+    if !(report.occ_right_gain >= 4.0
+        && report.occ_right_gain >= 0.40 * report.clear_right_gain)
+    {
+        return Err(format!(
+            "fog shadow verify: right shaft gain {:.1} vs clear {:.1} \
+             (lit side shadowed too, slot bleed?)",
+            report.occ_right_gain, report.clear_right_gain
+        ));
+    }
+    if !(report.wall_delta <= 1.5 && report.control_delta <= 1.5) {
+        return Err(format!(
+            "fog shadow verify: ambient moved wall delta {:.2} \
+             control delta {:.2} bytes (ambient must be unshadowed)",
+            report.wall_delta, report.control_delta
+        ));
+    }
+    Ok(report)
+}
+
+/// Shaft-minus-control R gain (bytes), the same boxes
+/// verify_fog_pixels / verify_fog_shadow_pixels judge.
+/// Exported for the chain TAA lag/recovery gates
+/// (fog_chain.rt), which compare this gain across
+/// history-transition frames.
+pub fn fog_shaft_gain(pixels: &[u8], width: u32) -> f32 {
+    region_mean(pixels, width, 0.274, 0.321, 0.137, 0.221)[0]
+        - region_mean(pixels, width, 0.702, 0.749, 0.137, 0.221)[0]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FogEdgeReport {
+    /// Mean |readback - truncated closed form| per
+    /// channel, bytes, band just inside the occluder
+    /// left silhouette (x 0.565..0.585 of width; the
+    /// silhouette projects to u ~= 0.557).
+    pub err: [f32; 3],
+    /// Wall-distance minus truncated closed-form B
+    /// error in the same band; large positive = edge
+    /// pixels carry truncated fog, not leaked wall fog.
+    pub sep_b: f32,
+}
+
+/// Bilateral-upsample edge metrics (fog_chain.rt): the
+/// band sits 1-3 full-res pixels inside the occluder
+/// silhouette, where plain bilinear taps on the
+/// half-resolution fog buffer would mix wall-distance
+/// fog across the depth step; depth-aware taps must
+/// keep the band on the truncated closed form.
+pub fn occluder_edge_report(
+    pixels: &[u8],
+    plan: &FogPassPlan,
+    cam: &FogCameraInput,
+    width: u32,
+    height: u32,
+) -> Result<FogEdgeReport, String> {
+    let want_len = (width as usize) * (height as usize) * 4;
+    if width < 64 || height < 64 || pixels.len() != want_len {
+        return Err(format!(
+            "fog edge verify: frame size {}x{} len {} want {}",
+            width, height, pixels.len(), want_len
+        ));
+    }
+    let edge_box = [0.565f32, 0.585, 0.45, 0.55];
+    let err = region_error(
+        pixels, plan, cam, width, height, edge_box,
+        PROBE_OCCLUDER_FRONT, PROBE_OCCLUDER_COLOR,
+    );
+    let walldist_err = region_error(
+        pixels, plan, cam, width, height, edge_box,
+        PROBE_WALL_FORWARD, PROBE_OCCLUDER_COLOR,
+    );
+    Ok(FogEdgeReport { err, sep_b: walldist_err[2] - err[2] })
+}

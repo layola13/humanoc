@@ -1,0 +1,558 @@
+// hb_gpu::fog_local_pipeline — Vulkan resources for the
+// per-light bounding-quad fog pass (line2, 2026-12-31):
+// additive quad pipeline, shadow-atlas comparison
+// sampler + descriptor, CPU atlas upload, one-scenario
+// submission (clear fog buffer -> quad draws -> readback
+// copy). fog_local_frame.rt owns device bring-up and
+// scenario orchestration; fog_local_scene.rt owns the
+// probe scene and readback criteria. bob remains the
+// sole acceptance truth; GPU frames enter no
+// preview/ledger/verify.
+
+use crate::fog_depth::{
+    buffer_write, create_pass_descriptor, image_write,
+    DescriptorImageInfo, FogImage, PassDescriptor,
+    SamplerCreateInfo,
+};
+use crate::geometry::{DescriptorBufferInfo, HostBuffer};
+use crate::pipeline::err_at;
+use crate::probe::ProbeOutcome;
+use crate::scene_setup::{
+    VertexInputAttributeDescription, VertexInputBindingDescription,
+};
+use crate::sys::*;
+
+/// Nearest/clamp comparison sampler for the D32 shadow
+/// atlas: one tap per march step, LESS_OR_EQUAL against
+/// the stored occluder depth (clear 1.0 lit, occluder
+/// 0.2 shadowed at dref ~0.5). Nearest matches the CPU
+/// reference single tap; hardware PCF (linear) is the
+/// registered shader-form difference, not run here.
+pub unsafe fn create_compare_sampler(
+    device: VkHandle,
+) -> Result<VkHandle, ProbeOutcome> {
+    let info = SamplerCreateInfo {
+        s_type: ST_SAMPLER_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        mag_filter: VK_FILTER_NEAREST,
+        min_filter: VK_FILTER_NEAREST,
+        mipmap_mode: VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        address_mode_u: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        address_mode_v: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        address_mode_w: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        mip_lod_bias: 0.0,
+        anisotropy_enable: 0,
+        max_anisotropy: 1.0,
+        compare_enable: 1,
+        compare_op: VK_COMPARE_OP_LESS_OR_EQUAL,
+        min_lod: 0.0,
+        max_lod: 0.0,
+        border_color: VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+        unnormalized_coordinates: 0,
+    };
+    let mut sampler: VkHandle = 0;
+    let r = vkCreateSampler(
+        device,
+        &info as *const SamplerCreateInfo as *const u8,
+        std::ptr::null(),
+        &mut sampler,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateSampler(fog local shadow)", r));
+    }
+    Ok(sampler)
+}
+
+/// Local descriptor: binding0 240B uniform, binding1
+/// shadow atlas combined comparison sampler, both
+/// fragment stage (registered local shader bindings;
+/// the registered depth binding is not run in probe
+/// form, fog_local_scene.rt header).
+pub unsafe fn create_local_descriptor(
+    device: VkHandle,
+    uniform: &HostBuffer,
+    sampler: VkHandle,
+    atlas_view: VkHandle,
+) -> Result<PassDescriptor, ProbeOutcome> {
+    let buffer_info = DescriptorBufferInfo {
+        buffer: uniform.buffer,
+        offset: 0,
+        range: uniform.size,
+    };
+    let image_info = DescriptorImageInfo {
+        sampler,
+        image_view: atlas_view,
+        image_layout: VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+    };
+    let bindings = [
+        (0u32, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_SHADER_STAGE_FRAGMENT),
+        (
+            1u32,
+            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            VK_SHADER_STAGE_FRAGMENT,
+        ),
+    ];
+    let writes = [buffer_write(0, &buffer_info), image_write(1, &image_info)];
+    create_pass_descriptor(device, &bindings, &writes, sampler)
+}
+
+/// Graphics pipeline for the bounding-quad draw: vertex
+/// input pos vec2 loc0 + uv vec2 loc1 (stride 16), no
+/// depth, additive ONE/ONE colour blend with RGB-only
+/// write mask — inscatter accumulates, the fog buffer
+/// alpha (transmittance) physically cannot be written.
+pub unsafe fn create_additive_quad_pipeline(
+    device: VkHandle,
+    vertex_module: VkHandle,
+    fragment_module: VkHandle,
+    layout: VkHandle,
+    render_pass: VkHandle,
+    width: u32,
+    height: u32,
+) -> Result<VkHandle, ProbeOutcome> {
+    let entry_name = b"main\0";
+    let stages = [
+        PipelineShaderStageCreateInfo {
+            s_type: ST_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            stage: VK_SHADER_STAGE_VERTEX,
+            module: vertex_module,
+            p_name: entry_name.as_ptr(),
+            p_specialization_info: std::ptr::null(),
+        },
+        PipelineShaderStageCreateInfo {
+            s_type: ST_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            stage: VK_SHADER_STAGE_FRAGMENT,
+            module: fragment_module,
+            p_name: entry_name.as_ptr(),
+            p_specialization_info: std::ptr::null(),
+        },
+    ];
+    let binding = VertexInputBindingDescription {
+        binding: 0,
+        stride: 16,
+        input_rate: 0,
+    };
+    let attributes = [
+        VertexInputAttributeDescription {
+            location: 0,
+            binding: 0,
+            format: VK_FORMAT_R32G32_SFLOAT,
+            offset: 0,
+        },
+        VertexInputAttributeDescription {
+            location: 1,
+            binding: 0,
+            format: VK_FORMAT_R32G32_SFLOAT,
+            offset: 8,
+        },
+    ];
+    let vertex_input_state = PipelineVertexInputStateCreateInfo {
+        s_type: ST_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        vertex_binding_description_count: 1,
+        p_vertex_binding_descriptions:
+            &binding as *const VertexInputBindingDescription as *const u8,
+        vertex_attribute_description_count: 2,
+        p_vertex_attribute_descriptions: attributes.as_ptr() as *const u8,
+    };
+    let input_assembly = PipelineInputAssemblyStateCreateInfo {
+        s_type: ST_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        topology: VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+        primitive_restart_enable: 0,
+    };
+    let viewport = Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: width as f32,
+        height: height as f32,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    };
+    let scissor = Rect2D {
+        offset: Offset2D { x: 0, y: 0 },
+        extent: Extent2D { width, height },
+    };
+    let viewport_state = PipelineViewportStateCreateInfo {
+        s_type: ST_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        viewport_count: 1,
+        p_viewports: &viewport,
+        scissor_count: 1,
+        p_scissors: &scissor,
+    };
+    let rasterization = PipelineRasterizationStateCreateInfo {
+        s_type: ST_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        depth_clamp_enable: 0,
+        rasterizer_discard_enable: 0,
+        polygon_mode: VK_POLYGON_MODE_FILL,
+        cull_mode: VK_CULL_MODE_NONE,
+        front_face: VK_FRONT_FACE_COUNTER_CLOCKWISE,
+        depth_bias_enable: 0,
+        depth_bias_constant_factor: 0.0,
+        depth_bias_clamp: 0.0,
+        depth_bias_slope_factor: 0.0,
+        line_width: 1.0,
+    };
+    let multisample = PipelineMultisampleStateCreateInfo {
+        s_type: ST_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        rasterization_samples: VK_SAMPLE_COUNT_1,
+        sample_shading_enable: 0,
+        min_sample_shading: 0.0,
+        p_sample_mask: std::ptr::null(),
+        alpha_to_coverage_enable: 0,
+        alpha_to_one_enable: 0,
+    };
+    let stencil_off = StencilOpState {
+        fail_op: 0,
+        pass_op: 0,
+        depth_fail_op: 0,
+        compare_op: 0,
+        compare_mask: 0,
+        write_mask: 0,
+        reference: 0,
+    };
+    let depth_stencil = PipelineDepthStencilStateCreateInfo {
+        s_type: ST_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        depth_test_enable: 0,
+        depth_write_enable: 0,
+        depth_compare_op: 0,
+        depth_bounds_test_enable: 0,
+        stencil_test_enable: 0,
+        front: stencil_off,
+        back: stencil_off,
+        min_depth_bounds: 0.0,
+        max_depth_bounds: 1.0,
+    };
+    let blend = PipelineColorBlendAttachmentState {
+        blend_enable: 1,
+        src_color_blend_factor: VK_BLEND_FACTOR_ONE,
+        dst_color_blend_factor: VK_BLEND_FACTOR_ONE,
+        color_blend_op: VK_BLEND_OP_ADD,
+        src_alpha_blend_factor: VK_BLEND_FACTOR_ZERO,
+        dst_alpha_blend_factor: VK_BLEND_FACTOR_ONE,
+        alpha_blend_op: VK_BLEND_OP_ADD,
+        color_write_mask: VK_COLOR_COMPONENT_RGB,
+    };
+    let color_blend = PipelineColorBlendStateCreateInfo {
+        s_type: ST_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        logic_op_enable: 0,
+        logic_op: 0,
+        attachment_count: 1,
+        p_attachments: &blend,
+        blend_constants: [0.0; 4],
+    };
+    let info = GraphicsPipelineCreateInfo {
+        s_type: ST_GRAPHICS_PIPELINE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        stage_count: 2,
+        p_stages: stages.as_ptr(),
+        p_vertex_input_state: &vertex_input_state,
+        p_input_assembly_state: &input_assembly,
+        p_tessellation_state: std::ptr::null(),
+        p_viewport_state: &viewport_state,
+        p_rasterization_state: &rasterization,
+        p_multisample_state: &multisample,
+        p_depth_stencil_state: &depth_stencil,
+        p_color_blend_state: &color_blend,
+        p_dynamic_state: std::ptr::null(),
+        layout,
+        render_pass,
+        subpass: 0,
+        base_pipeline_handle: 0,
+        base_pipeline_index: -1,
+    };
+    let mut pipeline: VkHandle = 0;
+    let r = vkCreateGraphicsPipelines(
+        device, 0, 1, &info, std::ptr::null(), &mut pipeline,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateGraphicsPipelines(fog local)", r));
+    }
+    Ok(pipeline)
+}
+
+unsafe fn begin_one_shot(
+    device: VkHandle,
+    family: u32,
+) -> Result<(VkHandle, VkHandle), ProbeOutcome> {
+    let pool_info = CommandPoolCreateInfo {
+        s_type: ST_COMMAND_POOL_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        queue_family_index: family,
+    };
+    let mut pool: VkHandle = 0;
+    let r = vkCreateCommandPool(device, &pool_info, std::ptr::null(), &mut pool);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateCommandPool(fog local)", r));
+    }
+    let alloc_info = CommandBufferAllocateInfo {
+        s_type: ST_COMMAND_BUFFER_ALLOCATE_INFO,
+        p_next: std::ptr::null(),
+        command_pool: pool,
+        level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        command_buffer_count: 1,
+    };
+    let mut cmd: VkHandle = 0;
+    let r = vkAllocateCommandBuffers(device, &alloc_info, &mut cmd);
+    if r != VK_SUCCESS {
+        vkDestroyCommandPool(device, pool, std::ptr::null());
+        return Err(err_at("vkAllocateCommandBuffers(fog local)", r));
+    }
+    let begin_info = CommandBufferBeginInfo {
+        s_type: ST_COMMAND_BUFFER_BEGIN_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        p_inheritance_info: std::ptr::null(),
+    };
+    let r = vkBeginCommandBuffer(cmd, &begin_info);
+    if r != VK_SUCCESS {
+        vkDestroyCommandPool(device, pool, std::ptr::null());
+        return Err(err_at("vkBeginCommandBuffer(fog local)", r));
+    }
+    Ok((pool, cmd))
+}
+
+unsafe fn finish_one_shot(
+    device: VkHandle,
+    queue: VkHandle,
+    pool: VkHandle,
+    cmd: VkHandle,
+) -> Result<(), ProbeOutcome> {
+    let r = vkEndCommandBuffer(cmd);
+    if r != VK_SUCCESS {
+        vkDestroyCommandPool(device, pool, std::ptr::null());
+        return Err(err_at("vkEndCommandBuffer(fog local)", r));
+    }
+    let fence_info = FenceCreateInfo {
+        s_type: ST_FENCE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+    };
+    let mut fence: VkHandle = 0;
+    let r = vkCreateFence(device, &fence_info, std::ptr::null(), &mut fence);
+    if r != VK_SUCCESS {
+        vkDestroyCommandPool(device, pool, std::ptr::null());
+        return Err(err_at("vkCreateFence(fog local)", r));
+    }
+    let submit_info = SubmitInfo {
+        s_type: ST_SUBMIT_INFO,
+        p_next: std::ptr::null(),
+        wait_semaphore_count: 0,
+        p_wait_semaphores: std::ptr::null(),
+        p_wait_dst_stage_mask: std::ptr::null(),
+        command_buffer_count: 1,
+        p_command_buffers: &cmd,
+        signal_semaphore_count: 0,
+        p_signal_semaphores: std::ptr::null(),
+    };
+    let r = vkQueueSubmit(queue, 1, &submit_info, fence);
+    if r != VK_SUCCESS {
+        vkDestroyFence(device, fence, std::ptr::null());
+        vkDestroyCommandPool(device, pool, std::ptr::null());
+        return Err(err_at("vkQueueSubmit(fog local)", r));
+    }
+    // 30 s fence timeout, same discipline as fog_depth:
+    // SwiftShader marches on CPU; a hang fails loudly.
+    let r = vkWaitForFences(device, 1, &fence, 1, 30_000_000_000);
+    vkDestroyFence(device, fence, std::ptr::null());
+    vkDestroyCommandPool(device, pool, std::ptr::null());
+    if r != VK_SUCCESS {
+        return Err(err_at("vkWaitForFences(fog local)", r));
+    }
+    Ok(())
+}
+
+fn image_barrier(
+    image: VkHandle,
+    aspect: u32,
+    src_access: u32,
+    dst_access: u32,
+    old_layout: u32,
+    new_layout: u32,
+) -> ImageMemoryBarrier {
+    ImageMemoryBarrier {
+        s_type: ST_IMAGE_MEMORY_BARRIER,
+        p_next: std::ptr::null(),
+        src_access_mask: src_access,
+        dst_access_mask: dst_access,
+        old_layout,
+        new_layout,
+        src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        image,
+        subresource_range: ImageSubresourceRange {
+            aspect_mask: aspect,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+    }
+}
+
+/// Upload CPU atlas texels into the D32 atlas image and
+/// leave it depth-stencil-read-only for the comparison
+/// sampler. The atlas producer (shadow render pass) is
+/// the registered residual; the texture, format, layout
+/// and tap semantics are the real ones.
+pub unsafe fn upload_atlas(
+    device: VkHandle,
+    queue: VkHandle,
+    family: u32,
+    staging: &HostBuffer,
+    atlas: &FogImage,
+    width: u32,
+    height: u32,
+) -> Result<(), ProbeOutcome> {
+    let (pool, cmd) = begin_one_shot(device, family)?;
+    let to_dst = image_barrier(
+        atlas.image, VK_IMAGE_ASPECT_DEPTH, 0,
+        VK_ACCESS_TRANSFER_WRITE, VK_IMAGE_LAYOUT_UNDEFINED,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    );
+    vkCmdPipelineBarrier(
+        cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE, VK_PIPELINE_STAGE_TRANSFER,
+        0, 0, std::ptr::null(), 0, std::ptr::null(), 1, &to_dst,
+    );
+    let region = BufferImageCopy {
+        buffer_offset: 0,
+        buffer_row_length: 0,
+        buffer_image_height: 0,
+        image_subresource: ImageSubresourceLayers {
+            aspect_mask: VK_IMAGE_ASPECT_DEPTH,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+        image_offset: Offset3D { x: 0, y: 0, z: 0 },
+        image_extent: Extent3D { width, height, depth: 1 },
+    };
+    vkCmdCopyBufferToImage(
+        cmd, staging.buffer, atlas.image,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region,
+    );
+    let to_read = image_barrier(
+        atlas.image, VK_IMAGE_ASPECT_DEPTH,
+        VK_ACCESS_TRANSFER_WRITE, VK_ACCESS_SHADER_READ,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+    );
+    vkCmdPipelineBarrier(
+        cmd, VK_PIPELINE_STAGE_TRANSFER,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER,
+        0, 0, std::ptr::null(), 0, std::ptr::null(), 1, &to_read,
+    );
+    finish_one_shot(device, queue, pool, cmd)
+}
+
+/// One scenario: clear the fog buffer to (base_rgb, T0),
+/// draw each (descriptor set, first_vertex) quad additively,
+/// copy the RGBA16F buffer to the readback buffer and
+/// return its bytes.
+pub unsafe fn submit_scenario(
+    device: VkHandle,
+    queue: VkHandle,
+    family: u32,
+    render_pass: VkHandle,
+    framebuffer: VkHandle,
+    pipeline: VkHandle,
+    layout: VkHandle,
+    vertex_buffer: VkHandle,
+    fog_image: VkHandle,
+    draws: &[(VkHandle, u32)],
+    clear: [f32; 4],
+    width: u32,
+    height: u32,
+    readback_buffer: VkHandle,
+    readback_memory: VkHandle,
+) -> Result<Vec<u8>, ProbeOutcome> {
+    let (pool, cmd) = begin_one_shot(device, family)?;
+    let rp_begin = RenderPassBeginInfo {
+        s_type: ST_RENDER_PASS_BEGIN_INFO,
+        p_next: std::ptr::null(),
+        render_pass,
+        framebuffer,
+        render_area: Rect2D {
+            offset: Offset2D { x: 0, y: 0 },
+            extent: Extent2D { width, height },
+        },
+        clear_value_count: 1,
+        p_clear_values: clear.as_ptr(),
+    };
+    vkCmdBeginRenderPass(cmd, &rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    let offset: u64 = 0;
+    vkCmdBindVertexBuffers(cmd, 0, 1, &vertex_buffer, &offset);
+    let mut i = 0;
+    while i < draws.len() {
+        vkCmdBindDescriptorSets(
+            cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1,
+            &draws[i].0, 0, std::ptr::null(),
+        );
+        vkCmdDraw(cmd, 6, 1, draws[i].1, 0);
+        i += 1;
+    }
+    vkCmdEndRenderPass(cmd);
+    let to_src = image_barrier(
+        fog_image, VK_IMAGE_ASPECT_COLOR,
+        VK_ACCESS_COLOR_ATTACHMENT_WRITE, VK_ACCESS_TRANSFER_READ,
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    );
+    vkCmdPipelineBarrier(
+        cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
+        VK_PIPELINE_STAGE_TRANSFER,
+        0, 0, std::ptr::null(), 0, std::ptr::null(), 1, &to_src,
+    );
+    let region = BufferImageCopy {
+        buffer_offset: 0,
+        buffer_row_length: 0,
+        buffer_image_height: 0,
+        image_subresource: ImageSubresourceLayers {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+        image_offset: Offset3D { x: 0, y: 0, z: 0 },
+        image_extent: Extent3D { width, height, depth: 1 },
+    };
+    vkCmdCopyImageToBuffer(
+        cmd, fog_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        readback_buffer, 1, &region,
+    );
+    finish_one_shot(device, queue, pool, cmd)?;
+    let byte_len = (width as usize) * (height as usize) * 8;
+    let mut mapped: *mut u8 = std::ptr::null_mut();
+    let r = vkMapMemory(device, readback_memory, 0, VK_WHOLE_SIZE, 0, &mut mapped);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkMapMemory(fog local readback)", r));
+    }
+    let mut pixels: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < byte_len {
+        pixels.push(*mapped.add(i));
+        i += 1;
+    }
+    vkUnmapMemory(device, readback_memory);
+    Ok(pixels)
+}

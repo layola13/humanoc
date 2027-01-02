@@ -1,0 +1,854 @@
+// hb_cli groom-bake: groom parameters -> baked hair GLB (+ bust).
+//
+// This wires hb_plugins_hair into the project build path (the
+// registered gap examples/hair/gen.ml used to carry as an OCaml
+// mirror of groom.rt/strand_mesh.rt): strand generation and the
+// tube-on-scalp-cap bake are hb_plugins_hair semantics, consumed
+// here unchanged; this module owns only the IO around them --
+// --params parsing against the groom_params registry, the
+// authored lock placement, the mannequin bust parts the groom
+// sits on, and GLB writing (glb_bake.rt). The OCaml glue
+// (examples/hair/gen.ml) only spawns this command with presets,
+// same shape as examples/human/gen.ml -> solve-human.
+//
+// Command shape (args.rt):
+//   hb_cli groom-bake --out PART.glb
+//       [--params "length=55,density=3800,frizz=14,seed=42"]
+//       [--offset-x -0.30] [--label A] [--radius-mm 0.8]
+//       [--bust-prefix a]
+// --params layers over GroomSettings::waves_default(); only the
+// keys the bake actually consumes are accepted (length, density,
+// frizz, plus the groom seed). Other registered groom keys
+// (coverage/volume/part/curl/...) are refused loudly rather than
+// silently ignored -- they are not wired into the bake yet (see
+// hb_plugins_hair bob_drive.rt). Repeated keys layer later-wins
+// (the gen.ml preset + env-override merge, same as solve-human);
+// unknown keys and out-of-range values (registry ranges:
+// length 35..160,
+// density 1..20000 whole, frizz 0..100) fail loudly, never
+// clamped. density reaches the bake as the render subset
+// strands_per_lock = density / 200, so density < 200 is a loud
+// error here even though the registry range starts at 1.
+//
+// Authored groom: rings of locks over the scalp ellipsoid
+// (85,115,95)mm, front locks shortened to a fringe, low front
+// sector open (face), centreline bowing out then draping down.
+// This is example placement data, moved here from the old gen.ml
+// so the command is self-contained; scalp fitting to the real
+// base mesh is a later section. The bust (head/neck/shoulders/
+// eyes/stand) shares the scalp radii and head centre, so it is
+// baked here too when --bust-prefix is given: head_<p>.glb,
+// neck_<p>.glb, shoulders_<p>.glb, eye_l<p>.glb, eye_r<p>.glb,
+// stand_<p>.glb, written next to --out. One component per part
+// (project verify rejects multi-component parts).
+//
+// Coordinates: groom mm (x right, y up, z front) -> scene metres
+// (Z up, face toward -y) inside strand_mesh; head centre is
+// (offset_x, 0, 1.45). --offset-x arrives as f32 (args.rt, same
+// as solve-human), so baked x differs from the old OCaml f64
+// pipeline by ~1e-8 m; strand geometry is f64 in both. GLB
+// bytes differ anyway (glb_bake generator string).
+
+use hb_plugins_hair::{
+    bake_strand_mesh, cap_outer_triangles, expected_counts, rl, validate_groom, vf,
+    BakeParams, Family, Fringe, Groom, GroomParam, GroomSettings, Guide, Lock,
+    StrandMeshError, Tuck, V3,
+};
+
+use crate::glb_bake::{self, Vertex};
+
+/// Scalp ellipsoid radii, groom mm (x right, y up, z front).
+fn scalp_radii_mm() -> V3 {
+    vf(85.0, 115.0, 95.0)
+}
+/// Head centre height in scene metres.
+const HEAD_Z_M: f64 = 1.45;
+/// Authored lock cross-section, mm.
+const LOCK_WIDTH_MM: f64 = 24.0;
+const LOCK_DEPTH_MM: f64 = 9.0;
+/// density -> strands_per_lock render-subset divisor.
+const DENSITY_DIVISOR: usize = 200;
+/// Default strand tube radius at the root, mm (strand_mesh range
+/// 0.05..3, enforced there).
+const DEFAULT_RADIUS_MM: f64 = 0.8;
+/// Default groom seed (the example presets' seed).
+const DEFAULT_SEED: u32 = 42;
+
+fn err(msg: String) -> String {
+    let mut out = String::new();
+    out.push_str("groom-bake: ");
+    out.push_str(msg.as_str());
+    out
+}
+
+/// Parse "key=value,key=value" over `base` + `seed`. Consumed
+/// keys only (see header); everything else is a loud error
+/// naming the item, never a silent ignore or clamp.
+pub fn parse_params(
+    base: GroomSettings,
+    seed: u32,
+    text: &str,
+) -> Result<(GroomSettings, u32), String> {
+    let mut settings = base;
+    let mut seed = seed;
+    if text.is_empty() {
+        return Err(err(String::from("empty --params")));
+    }
+    let items: Vec<&str> = text.split(',').collect();
+    let mut i = 0;
+    while i < items.len() {
+        let item = items[i];
+        if item.is_empty() {
+            return Err(err(format!("empty item in --params {:?}", text)));
+        }
+        let mut split = item.splitn(2, '=');
+        let key = match split.next() {
+            Some(k) => k,
+            None => return Err(err(format!("want key=value, got {:?}", item))),
+        };
+        let value_text = match split.next() {
+            Some(v) => v,
+            None => return Err(err(format!("want key=value, got {:?}", item))),
+        };
+        if split.next().is_some() || key.is_empty() || value_text.is_empty() {
+            return Err(err(format!("want key=value, got {:?}", item)));
+        }
+        if key == "seed" {
+            seed = match value_text.parse::<u32>() {
+                Ok(v) => v,
+                Err(_) => {
+                    return Err(err(format!(
+                        "seed must be a u32, got {:?}",
+                        value_text
+                    )))
+                }
+            };
+        } else if key == "length" || key == "density" || key == "frizz" {
+            let value = match value_text.parse::<f64>() {
+                Ok(v) if v.is_finite() => v,
+                _ => {
+                    return Err(err(format!(
+                        "{} must be a finite number, got {:?}",
+                        key, value_text
+                    )))
+                }
+            };
+            let mut registry_key = String::new();
+            registry_key.push_str("hair.");
+            registry_key.push_str(key);
+            let param = match GroomParam::from_key(registry_key.as_str()) {
+                Ok(p) => p,
+                Err(_) => {
+                    return Err(err(format!("unknown --params key {:?}", key)))
+                }
+            };
+            match param.set(&mut settings, rl(value)) {
+                Ok(()) => {}
+                Err(e) => {
+                    let d = param.desc();
+                    return Err(err(format!(
+                        "{}={} rejected ({:?}); registry range {}..{}{}",
+                        d.key,
+                        value_text,
+                        e,
+                        d.min,
+                        d.max,
+                        if d.integer { ", whole number" } else { "" }
+                    )));
+                }
+            }
+        } else {
+            // A registered groom key the bake does not consume
+            // must not pass silently; an unknown key is a typo.
+            let mut registry_key = String::new();
+            registry_key.push_str("hair.");
+            registry_key.push_str(key);
+            if GroomParam::from_key(registry_key.as_str()).is_ok() {
+                return Err(err(format!(
+                    "{} is registered but not consumed by groom-bake yet \
+                     (consumed: length, density, frizz, seed); refusing \
+                     to silently ignore it",
+                    registry_key
+                )));
+            }
+            return Err(err(format!(
+                "unknown --params key {:?} (consumed: length, density, \
+                 frizz, seed)",
+                key
+            )));
+        }
+        i += 1;
+    }
+    Ok((settings, seed))
+}
+
+fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn lock_name(index: usize) -> String {
+    let mut name = String::from("lock-");
+    if index < 10 {
+        name.push('0');
+    }
+    name.push_str(index.to_string().as_str());
+    name
+}
+
+/// The authored groom: rings of locks over the scalp ellipsoid.
+/// Azimuth theta from the front (+z groom); polar phi from the
+/// crown. Front locks sweep less (fringe above the brow), the
+/// low front sector stays open (face), centreline bows out
+/// (volume) then drapes down.
+pub fn authored_groom(settings: GroomSettings, seed: u32) -> Groom {
+    let radii = scalp_radii_mm();
+    let rings: [(f64, usize); 4] =
+        [(16.0, 8), (36.0, 12), (56.0, 16), (76.0, 18)];
+    let mut guides: Vec<Guide> = Vec::new();
+    let mut locks: Vec<Lock> = Vec::new();
+    let mut r = 0;
+    while r < rings.len() {
+        let phi0_deg = rings[r].0;
+        let count = rings[r].1;
+        let mut j = 0;
+        while j < count {
+            let theta = 6.283185307179586 * j as f64 / count as f64;
+            let frontness = theta.cos();
+            if !(phi0_deg > 60.0 && frontness > 0.55) {
+                let sweep_deg =
+                    78.0 - 66.0 * smoothstep(0.3, 0.95, frontness);
+                let mut points: Vec<V3> = Vec::new();
+                let mut k = 0;
+                while k < 6 {
+                    let s = k as f64 / 5.0;
+                    let phi =
+                        (phi0_deg + sweep_deg * s) * 3.141592653589793 / 180.0;
+                    let scale =
+                        1.03 + 0.09 * (3.141592653589793 * (s * 1.2).min(1.0)).sin();
+                    points.push(vf(
+                        radii.x.0 * phi.sin() * theta.sin() * scale,
+                        radii.y.0 * phi.cos() * scale - 20.0 * s * s,
+                        radii.z.0 * phi.sin() * theta.cos() * scale,
+                    ));
+                    k += 1;
+                }
+                let index = locks.len();
+                let name = lock_name(index);
+                let mut guide = Guide::authored(name.clone(), points.clone());
+                guide.width_mm = rl(LOCK_WIDTH_MM);
+                guide.depth_mm = rl(LOCK_DEPTH_MM);
+                guide.weight = rl(LOCK_WIDTH_MM);
+                guides.push(guide);
+                locks.push(Lock {
+                    guide: index,
+                    name,
+                    points_mm: points,
+                    width_mm: rl(LOCK_WIDTH_MM),
+                    depth_mm: rl(LOCK_DEPTH_MM),
+                    curl: None,
+                });
+            }
+            j += 1;
+        }
+        r += 1;
+    }
+    Groom {
+        family: Family::Waves,
+        seed,
+        fringe: Fringe::Open,
+        tuck: Tuck::None,
+        settings,
+        guides,
+        locks,
+    }
+}
+
+/// Signed volume of a scene-frame mesh (f64 positions); the
+/// winding guard the old gen.ml applied to every part.
+fn signed_volume(positions: &[[f64; 3]], triangles: &[[u32; 3]]) -> f64 {
+    let mut volume = 0.0f64;
+    let mut t = 0;
+    while t < triangles.len() {
+        let a = positions[triangles[t][0] as usize];
+        let b = positions[triangles[t][1] as usize];
+        let c = positions[triangles[t][2] as usize];
+        volume += (a[0] * (b[1] * c[2] - b[2] * c[1])
+            - a[1] * (b[0] * c[2] - b[2] * c[0])
+            + a[2] * (b[0] * c[1] - b[1] * c[0]))
+            / 6.0;
+        t += 1;
+    }
+    volume
+}
+
+/// Write one part after the volume guard; returns
+/// (verts, tris, volume, bytes).
+fn write_part(
+    path: &str,
+    positions: &[[f64; 3]],
+    normals: &[[f64; 3]],
+    triangles: &[[u32; 3]],
+) -> Result<(usize, usize, f64, usize), String> {
+    let volume = signed_volume(positions, triangles);
+    if !(volume > 0.0) {
+        return Err(err(format!(
+            "{}: signed volume {} <= 0 (inside-out winding)",
+            path, volume
+        )));
+    }
+    let mut vertices: Vec<Vertex> = Vec::new();
+    let mut i = 0;
+    while i < positions.len() {
+        vertices.push(Vertex {
+            pos: [
+                positions[i][0] as f32,
+                positions[i][1] as f32,
+                positions[i][2] as f32,
+            ],
+            normal: [
+                normals[i][0] as f32,
+                normals[i][1] as f32,
+                normals[i][2] as f32,
+            ],
+        });
+        i += 1;
+    }
+    let written = glb_bake::write_glb(path, &vertices, triangles)?;
+    Ok((positions.len(), triangles.len(), volume, written))
+}
+
+type Mesh = (Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<[u32; 3]>);
+
+fn norm3(v: [f64; 3]) -> [f64; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if len <= 1e-12 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [v[0] / len, v[1] / len, v[2] / len]
+    }
+}
+
+/// Ellipsoid (centre, radii) with gradient normals; pole fans +
+/// latitude rings, CCW from outside.
+fn ellipsoid(
+    centre: [f64; 3],
+    radii: [f64; 3],
+    n_lon: usize,
+    n_lat: usize,
+) -> Mesh {
+    let pi = 3.141592653589793f64;
+    let mut positions: Vec<[f64; 3]> = Vec::new();
+    let mut normals: Vec<[f64; 3]> = Vec::new();
+    let mut triangles: Vec<[u32; 3]> = Vec::new();
+    let mut add_vert = |positions: &mut Vec<[f64; 3]>,
+                        normals: &mut Vec<[f64; 3]>,
+                        p: [f64; 3],
+                        n: [f64; 3]|
+     -> u32 {
+        positions.push(p);
+        normals.push(n);
+        (positions.len() - 1) as u32
+    };
+    let bottom = add_vert(
+        &mut positions,
+        &mut normals,
+        [centre[0], centre[1], centre[2] - radii[2]],
+        [0.0, 0.0, -1.0],
+    );
+    let mut rings: Vec<Vec<u32>> = Vec::new();
+    let mut i = 0;
+    while i < n_lat {
+        let phi = -pi / 2.0 + pi * (i + 1) as f64 / (n_lat + 1) as f64;
+        let mut ring: Vec<u32> = Vec::new();
+        let mut j = 0;
+        while j < n_lon {
+            let theta = 2.0 * pi * j as f64 / n_lon as f64;
+            let p = [
+                centre[0] + radii[0] * phi.cos() * theta.cos(),
+                centre[1] + radii[1] * phi.cos() * theta.sin(),
+                centre[2] + radii[2] * phi.sin(),
+            ];
+            let n = norm3([
+                (p[0] - centre[0]) / (radii[0] * radii[0]),
+                (p[1] - centre[1]) / (radii[1] * radii[1]),
+                (p[2] - centre[2]) / (radii[2] * radii[2]),
+            ]);
+            ring.push(add_vert(&mut positions, &mut normals, p, n));
+            j += 1;
+        }
+        rings.push(ring);
+        i += 1;
+    }
+    let top = add_vert(
+        &mut positions,
+        &mut normals,
+        [centre[0], centre[1], centre[2] + radii[2]],
+        [0.0, 0.0, 1.0],
+    );
+    let mut j = 0;
+    while j < n_lon {
+        let j1 = (j + 1) % n_lon;
+        triangles.push([bottom, rings[0][j1], rings[0][j]]);
+        triangles.push([rings[n_lat - 1][j], rings[n_lat - 1][j1], top]);
+        j += 1;
+    }
+    let mut i = 0;
+    while i + 1 < n_lat {
+        let mut j = 0;
+        while j < n_lon {
+            let j1 = (j + 1) % n_lon;
+            triangles.push([rings[i][j], rings[i][j1], rings[i + 1][j1]]);
+            triangles.push([rings[i][j], rings[i + 1][j1], rings[i + 1][j]]);
+            j += 1;
+        }
+        i += 1;
+    }
+    (positions, normals, triangles)
+}
+
+/// Vertical cylinder (neck), capped.
+fn cylinder(
+    centre_xy: [f64; 2],
+    radius: f64,
+    z0: f64,
+    z1: f64,
+    n: usize,
+) -> Mesh {
+    let pi = 3.141592653589793f64;
+    let mut positions: Vec<[f64; 3]> = Vec::new();
+    let mut normals: Vec<[f64; 3]> = Vec::new();
+    let mut triangles: Vec<[u32; 3]> = Vec::new();
+    let mut rings: Vec<Vec<u32>> = Vec::new();
+    let zs = [z0, z1];
+    let mut r = 0;
+    while r < 2 {
+        let mut ring: Vec<u32> = Vec::new();
+        let mut j = 0;
+        while j < n {
+            let theta = 2.0 * pi * j as f64 / n as f64;
+            positions.push([
+                centre_xy[0] + radius * theta.cos(),
+                centre_xy[1] + radius * theta.sin(),
+                zs[r],
+            ]);
+            normals.push([theta.cos(), theta.sin(), 0.0]);
+            ring.push((positions.len() - 1) as u32);
+            j += 1;
+        }
+        rings.push(ring);
+        r += 1;
+    }
+    positions.push([centre_xy[0], centre_xy[1], z0]);
+    normals.push([0.0, 0.0, -1.0]);
+    let cb = (positions.len() - 1) as u32;
+    positions.push([centre_xy[0], centre_xy[1], z1]);
+    normals.push([0.0, 0.0, 1.0]);
+    let ct = (positions.len() - 1) as u32;
+    let lo = &rings[0];
+    let hi = &rings[1];
+    let mut j = 0;
+    while j < n {
+        let j1 = (j + 1) % n;
+        triangles.push([lo[j], lo[j1], hi[j1]]);
+        triangles.push([lo[j], hi[j1], hi[j]]);
+        triangles.push([cb, lo[j1], lo[j]]);
+        triangles.push([hi[j], hi[j1], ct]);
+        j += 1;
+    }
+    (positions, normals, triangles)
+}
+
+fn check_bust_prefix(prefix: &str) -> Result<(), String> {
+    if prefix.is_empty() {
+        return Err(err(String::from("--bust-prefix must not be empty")));
+    }
+    let bytes = prefix.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        let ok = (c >= b'a' && c <= b'z')
+            || (c >= b'A' && c <= b'Z')
+            || (c >= b'0' && c <= b'9')
+            || c == b'-'
+            || c == b'_';
+        if !ok {
+            return Err(err(format!(
+                "--bust-prefix must be a plain name fragment, got {:?}",
+                prefix
+            )));
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Directory part of `path` including the trailing '/', or "".
+fn dir_of(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' {
+            start = i + 1;
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&bytes[0..start]).into_owned()
+}
+
+/// Bake the mannequin bust parts next to the hair part; returns
+/// the stats fragment naming every file written.
+fn bake_bust(
+    dir: &str,
+    prefix: &str,
+    x: f64,
+) -> Result<String, String> {
+    check_bust_prefix(prefix)?;
+    let radii = scalp_radii_mm();
+    let mut written: Vec<String> = Vec::new();
+    let parts: Vec<(String, Mesh)> = vec![
+        (
+            format!("head_{}.glb", prefix),
+            ellipsoid(
+                [x, 0.0, HEAD_Z_M],
+                [radii.x.0 / 1000.0, radii.z.0 / 1000.0, radii.y.0 / 1000.0],
+                36,
+                24,
+            ),
+        ),
+        (
+            format!("neck_{}.glb", prefix),
+            cylinder([x, 0.0], 0.042, 1.22, 1.40, 20),
+        ),
+        (
+            format!("shoulders_{}.glb", prefix),
+            ellipsoid([x, 0.0, 1.16], [0.21, 0.10, 0.09], 36, 18),
+        ),
+        (
+            format!("eye_l{}.glb", prefix),
+            ellipsoid(
+                [x - 0.032, -0.088, 1.47],
+                [0.011, 0.011, 0.011],
+                16,
+                10,
+            ),
+        ),
+        (
+            format!("eye_r{}.glb", prefix),
+            ellipsoid(
+                [x + 0.032, -0.088, 1.47],
+                [0.011, 0.011, 0.011],
+                16,
+                10,
+            ),
+        ),
+    ];
+    let mut i = 0;
+    while i < parts.len() {
+        let (name, mesh) = &parts[i];
+        let mut path = String::from(dir);
+        path.push_str(name.as_str());
+        let (verts, tris, volume, bytes) =
+            write_part(path.as_str(), &mesh.0, &mesh.1, &mesh.2)?;
+        written.push(format!(
+            "{} ({} verts, {} tris, volume {:.5} m3, {} bytes)",
+            path, verts, tris, volume, bytes
+        ));
+        i += 1;
+    }
+    let mut stand_path = String::from(dir);
+    stand_path.push_str(format!("stand_{}.glb", prefix).as_str());
+    let stand_bytes = glb_bake::write_box(
+        stand_path.as_str(),
+        [x as f32, 0.0, 0.55],
+        [0.16, 0.16, 1.10],
+        0.0,
+    )?;
+    written.push(format!("{} ({} bytes)", stand_path, stand_bytes));
+    let mut out = String::from("bust ");
+    out.push_str(prefix);
+    out.push_str(": ");
+    let mut j = 0;
+    while j < written.len() {
+        if j > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(written[j].as_str());
+        j += 1;
+    }
+    Ok(out)
+}
+
+fn strand_mesh_error_text(e: StrandMeshError, strands: usize) -> String {
+    match e {
+        StrandMeshError::CapExhausted => format!(
+            "{} strands exceed {} assignable cap outer triangles \
+             (strand_mesh CapExhausted); lower density",
+            strands,
+            cap_outer_triangles()
+        ),
+        StrandMeshError::BadRadius => {
+            String::from("strand radius outside 0.05..3mm (strand_mesh)")
+        }
+        other => format!("strand_mesh bake failed: {:?}", other),
+    }
+}
+
+pub fn groom_bake(
+    params_text: Option<&str>,
+    offset_x: f32,
+    label: &str,
+    radius_mm: Option<f32>,
+    bust_prefix: Option<&str>,
+    out_path: &str,
+) -> Result<String, String> {
+    if !offset_x.is_finite() {
+        return Err(err(String::from("--offset-x must be finite")));
+    }
+    // Validate the bust prefix before writing anything: a bad
+    // prefix must not leave a fresh hair part beside stale bust
+    // parts.
+    if let Some(prefix) = bust_prefix {
+        check_bust_prefix(prefix)?;
+    }
+    let mut settings = GroomSettings::waves_default();
+    let mut seed = DEFAULT_SEED;
+    if let Some(text) = params_text {
+        let parsed = parse_params(settings, seed, text)?;
+        settings = parsed.0;
+        seed = parsed.1;
+    }
+    let radius_mm = match radius_mm {
+        Some(v) => v as f64,
+        None => DEFAULT_RADIUS_MM,
+    };
+    let per_lock = settings.density / DENSITY_DIVISOR;
+    if per_lock < 1 {
+        return Err(err(format!(
+            "density={} too low for the render subset: \
+             strands_per_lock = density/{} = 0 (need density >= {})",
+            settings.density, DENSITY_DIVISOR, DENSITY_DIVISOR
+        )));
+    }
+    let groom = authored_groom(settings, seed);
+    if let Err(e) = validate_groom(&groom) {
+        return Err(err(format!("authored groom invalid: {:?}", e)));
+    }
+    let strands = groom.locks.len() * per_lock;
+    let params = BakeParams {
+        strands_per_lock: per_lock,
+        radius_mm: rl(radius_mm),
+        origin_m: vf(offset_x as f64, 0.0, HEAD_Z_M),
+        scalp_radii_mm: scalp_radii_mm(),
+    };
+    let mesh = match bake_strand_mesh(&groom, &params) {
+        Ok(m) => m,
+        Err(e) => return Err(err(strand_mesh_error_text(e, strands))),
+    };
+    if mesh.strand_count != strands {
+        return Err(err(format!(
+            "internal: baked {} strands, expected {}",
+            mesh.strand_count, strands
+        )));
+    }
+    let (want_verts, want_tris) = expected_counts(strands);
+    if mesh.vertices.len() != want_verts || mesh.triangles.len() != want_tris {
+        return Err(err(format!(
+            "internal: mesh {} verts/{} tris, expected_counts {}/{}",
+            mesh.vertices.len(),
+            mesh.triangles.len(),
+            want_verts,
+            want_tris
+        )));
+    }
+    let mut positions: Vec<[f64; 3]> = Vec::new();
+    let mut normals: Vec<[f64; 3]> = Vec::new();
+    let mut i = 0;
+    while i < mesh.vertices.len() {
+        let (p, n) = mesh.vertices[i];
+        positions.push([p.x.0, p.y.0, p.z.0]);
+        normals.push([n.x.0, n.y.0, n.z.0]);
+        i += 1;
+    }
+    let mut triangles: Vec<[u32; 3]> = Vec::new();
+    let mut t = 0;
+    while t < mesh.triangles.len() {
+        let (a, b, c) = mesh.triangles[t];
+        triangles.push([a as u32, b as u32, c as u32]);
+        t += 1;
+    }
+    let (verts, tris, volume, written) =
+        write_part(out_path, &positions, &normals, &triangles)?;
+    let mut stats = format!(
+        "hair {}: locks={} strands={} ({}/lock, density={}) \
+         length={}% frizz={} seed={} radius_mm={}\n  \
+         verts={} tris={} volume={:.5} m3 -> {} ({} bytes)",
+        label,
+        groom.locks.len(),
+        strands,
+        per_lock,
+        settings.density,
+        settings.length.0,
+        settings.frizz.0,
+        seed,
+        radius_mm,
+        verts,
+        tris,
+        volume,
+        out_path,
+        written
+    );
+    if let Some(prefix) = bust_prefix {
+        let bust = bake_bust(dir_of(out_path).as_str(), prefix, offset_x as f64)?;
+        stats.push_str("\n  ");
+        stats.push_str(bust.as_str());
+    }
+    Ok(stats)
+}
+
+pub fn selftest() -> Result<(), String> {
+    // Parameter parsing: layering over waves defaults, seed,
+    // repeated keys later-wins (preset + env override merge);
+    // unknown / unconsumed-registered / out-of-range /
+    // fractional density / empty -- all loud.
+    let base = GroomSettings::waves_default();
+    let (s, seed) =
+        parse_params(base, DEFAULT_SEED, "length=55,density=3800,frizz=14,seed=42")?;
+    if s.length.0 != 55.0 || s.density != 3800 || s.frizz.0 != 14.0 || seed != 42 {
+        return Err(err(String::from("selftest: params parsed wrong")));
+    }
+    let (s2, seed2) = parse_params(base, DEFAULT_SEED, "length=150")?;
+    if s2.length.0 != 150.0 || s2.density != 12_000 || seed2 != DEFAULT_SEED {
+        return Err(err(String::from("selftest: param layering wrong")));
+    }
+    let (s3, _) = parse_params(base, DEFAULT_SEED, "length=55,length=60")?;
+    if s3.length.0 != 60.0 {
+        return Err(err(String::from("selftest: repeated key not later-wins")));
+    }
+    if parse_params(base, DEFAULT_SEED, "length=200").is_ok()
+        || parse_params(base, DEFAULT_SEED, "length=20").is_ok()
+        || parse_params(base, DEFAULT_SEED, "density=3800.5").is_ok()
+        || parse_params(base, DEFAULT_SEED, "density=0").is_ok()
+        || parse_params(base, DEFAULT_SEED, "frizz=101").is_ok()
+        || parse_params(base, DEFAULT_SEED, "curl=50").is_ok()
+        || parse_params(base, DEFAULT_SEED, "coverage=80").is_ok()
+        || parse_params(base, DEFAULT_SEED, "nope=1").is_ok()
+        || parse_params(base, DEFAULT_SEED, "length=abc").is_ok()
+        || parse_params(base, DEFAULT_SEED, "length").is_ok()
+        || parse_params(base, DEFAULT_SEED, "seed=-1").is_ok()
+        || parse_params(base, DEFAULT_SEED, "seed=4.2").is_ok()
+        || parse_params(base, DEFAULT_SEED, "").is_ok()
+        || parse_params(base, DEFAULT_SEED, "length=55,").is_ok()
+    {
+        return Err(err(String::from("selftest: bad params accepted")));
+    }
+    // Authored groom shape: 49 locks (rings 8+12+16+18 minus the
+    // 5 low-front face-sector locks), guides in lockstep, valid.
+    let groom_a = authored_groom(s, seed);
+    if groom_a.locks.len() != 49 || groom_a.guides.len() != 49 {
+        return Err(err(format!(
+            "selftest: authored groom {} locks/{} guides, want 49/49",
+            groom_a.locks.len(),
+            groom_a.guides.len()
+        )));
+    }
+    if validate_groom(&groom_a).is_err() {
+        return Err(err(String::from("selftest: authored groom invalid")));
+    }
+    // Bake A (55%/3800) and B (150%/8800) through the real
+    // hb_plugins_hair path: strand counts, exact mesh counts,
+    // positive volume, B tips reaching lower than A (the A/B
+    // contrast the example renders), determinism.
+    let bake = |settings: GroomSettings, per_lock: usize| {
+        let groom = authored_groom(settings, DEFAULT_SEED);
+        bake_strand_mesh(
+            &groom,
+            &BakeParams {
+                strands_per_lock: per_lock,
+                radius_mm: rl(DEFAULT_RADIUS_MM),
+                origin_m: vf(0.0, 0.0, HEAD_Z_M),
+                scalp_radii_mm: scalp_radii_mm(),
+            },
+        )
+    };
+    let (settings_b, _) =
+        parse_params(base, DEFAULT_SEED, "length=150,density=8800,frizz=14")?;
+    let mesh_a = match bake(s, 19) {
+        Ok(m) => m,
+        Err(e) => {
+            return Err(err(format!("selftest: bake A failed {:?}", e)));
+        }
+    };
+    let mesh_b = match bake(settings_b, 44) {
+        Ok(m) => m,
+        Err(e) => {
+            return Err(err(format!("selftest: bake B failed {:?}", e)));
+        }
+    };
+    if mesh_a.strand_count != 49 * 19 || mesh_b.strand_count != 49 * 44 {
+        return Err(err(String::from("selftest: strand counts wrong")));
+    }
+    let (av, at) = expected_counts(mesh_a.strand_count);
+    let (bv, bt) = expected_counts(mesh_b.strand_count);
+    if mesh_a.vertices.len() != av || mesh_a.triangles.len() != at
+        || mesh_b.vertices.len() != bv || mesh_b.triangles.len() != bt
+    {
+        return Err(err(String::from("selftest: mesh counts wrong")));
+    }
+    let min_z = |vertices: &Vec<(V3, V3)>| {
+        let mut m = f64::INFINITY;
+        let mut i = 0;
+        while i < vertices.len() {
+            if vertices[i].0.z.0 < m {
+                m = vertices[i].0.z.0;
+            }
+            i += 1;
+        }
+        m
+    };
+    if !(min_z(&mesh_b.vertices) < min_z(&mesh_a.vertices) - 0.05) {
+        return Err(err(format!(
+            "selftest: B tips not lower than A ({} vs {})",
+            min_z(&mesh_b.vertices),
+            min_z(&mesh_a.vertices)
+        )));
+    }
+    let mesh_a2 = match bake(s, 19) {
+        Ok(m) => m,
+        Err(e) => {
+            return Err(err(format!("selftest: rebake A failed {:?}", e)));
+        }
+    };
+    if mesh_a2.vertices.len() != mesh_a.vertices.len()
+        || mesh_a2.vertices[0].0.x.0 != mesh_a.vertices[0].0.x.0
+        || mesh_a2.vertices[mesh_a.vertices.len() - 1].0.z.0
+            != mesh_a.vertices[mesh_a.vertices.len() - 1].0.z.0
+    {
+        return Err(err(String::from("selftest: bake not deterministic")));
+    }
+    // Bust primitives: counts and outward winding.
+    let head = ellipsoid([0.0, 0.0, HEAD_Z_M], [0.085, 0.095, 0.115], 36, 24);
+    if head.0.len() != 2 + 24 * 36 || head.2.len() != 36 * 2 + 23 * 36 * 2
+        || !(signed_volume(&head.0, &head.2) > 0.0)
+    {
+        return Err(err(String::from("selftest: head ellipsoid wrong")));
+    }
+    let neck = cylinder([0.0, 0.0], 0.042, 1.22, 1.40, 20);
+    if neck.0.len() != 42 || neck.2.len() != 80
+        || !(signed_volume(&neck.0, &neck.2) > 0.0)
+    {
+        return Err(err(String::from("selftest: neck cylinder wrong")));
+    }
+    if check_bust_prefix("a").is_err()
+        || check_bust_prefix("").is_ok()
+        || check_bust_prefix("../a").is_ok()
+        || check_bust_prefix("a/b").is_ok()
+    {
+        return Err(err(String::from("selftest: bust prefix check wrong")));
+    }
+    if dir_of("hair_a.glb") != "" || dir_of("examples/hair/hair_a.glb") != "examples/hair/" {
+        return Err(err(String::from("selftest: dir_of wrong")));
+    }
+    Ok(())
+}
