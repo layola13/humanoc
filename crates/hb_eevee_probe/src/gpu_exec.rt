@@ -5,9 +5,10 @@
 // (gpu_shaders.rt) lowered through hb_pc_spirv, read back
 // and asserted against the CPU reference (exec.rt /
 // mirror.rt). This replaces the CPU-round "GPU loud
-// blocked" for these faces; what remains blocked is
-// registered in docs/EEVEE_PROBE_EXEC.md (SH extraction/
-// mix shader, probe select, volume bake, parallax).
+// blocked" for these faces; SH extraction, mix-to-SH
+// specular, probe select, volume bake and parallax
+// have since landed (welcome face); what remains
+// blocked is registered in README.md.
 // GGX convolve round: the atlas mip chain is a GGX
 // importance prefilter from mip 0 (ggx_convolve.rt),
 // not the old 2x2 box downsample.
@@ -15,8 +16,8 @@
 // PPMs land in build/eevee-probe-gpu*, never preview/.
 
 use hb_eevee_probe::exec::{
-    capture_atlas, project_sh, sample_roughness, ATLAS_EXTENT,
-    RENDER_H, RENDER_W,
+    capture_atlas, project_sh, sample_probe, sample_roughness,
+    ATLAS_EXTENT, RENDER_H, RENDER_W,
 };
 use hb_eevee_probe::mirror::{ppm_bytes, render_planar};
 use hb_eevee_probe::types::{vec3, Vec3};
@@ -569,7 +570,14 @@ unsafe fn run_chain(
     chain.images.push(sample_img);
     let sample_frag = lower_module(
         chain, device, "atlas-sample", ShaderStage::Fragment,
-        gpu_shaders::sample_atlas_glsl().as_str(), stats,
+        gpu_shaders::sample_atlas_glsl([
+            cpu_sh.l0_m0.xyz(),
+            cpu_sh.l1_mn1.xyz(),
+            cpu_sh.l1_m0.xyz(),
+            cpu_sh.l1_mp1.xyz(),
+        ])
+        .as_str(),
+        stats,
     )?;
     let (sample_layout, sample_set) =
         sampler_layout(chain, device, &[atlas_view])?;
@@ -607,7 +615,17 @@ unsafe fn run_chain(
     )))?;
     let gpu_sample = decode_hdr(&bytes, SAMPLE_W * SAMPLE_H)
         .map_err(|f| ProbeOutcome::Err(f.msg))?;
+    // Mix-to-SH round: sweep roughness 0 -> 0.95 and
+    // assert against CPU sample_probe (atlas blended
+    // to SH E/pi 0.7 -> 0.9). The old lod-clamp form
+    // (sample_roughness at the same roughness, lod
+    // pinned at the 0.7 texel) is recomputed over the
+    // roughness > 0.9 columns: the mix must move
+    // those texels measurably, else the shader mix
+    // silently regressed to the clamp.
     let mut cpu_sample: Vec<Vec3> = Vec::new();
+    let mut mix_delta_sum = 0.0f64;
+    let mut mix_delta_px = 0usize;
     let mut py = 0usize;
     while py < SAMPLE_H {
         let mut px = 0usize;
@@ -616,14 +634,43 @@ unsafe fn run_chain(
             let v = (py as f64 + 0.5) / SAMPLE_H as f64;
             let dir = vec3((u * 2.0 - 1.0) * 1.6, (0.5 - v) * 1.2, 1.0)
                 .normalize();
-            cpu_sample.push(
-                sample_roughness(&cpu_atlas, dir, u * 0.7)
-                    .unwrap_or(Vec3::ZERO),
-            );
+            let rough = u * 0.95;
+            let mixed = sample_probe(
+                &cpu_atlas, cpu_sh, dir, rough,
+            )
+            .unwrap_or(Vec3::ZERO);
+            if rough > 0.9 {
+                let clamped = sample_roughness(
+                    &cpu_atlas, dir, rough,
+                )
+                .unwrap_or(Vec3::ZERO);
+                mix_delta_sum += (mixed.x - clamped.x).abs()
+                    + (mixed.y - clamped.y).abs()
+                    + (mixed.z - clamped.z).abs();
+                mix_delta_px += 1;
+            }
+            cpu_sample.push(mixed);
             px += 1;
         }
         py += 1;
     }
+    let mix_delta_mean = if mix_delta_px > 0 {
+        mix_delta_sum / mix_delta_px as f64 / 3.0
+    } else {
+        0.0
+    };
+    println!(
+        "gpu: probe mix-to-SH rough>0.9 columns {} px \
+         mean |mixed - lod-clamp| {:.5}",
+        mix_delta_px, mix_delta_mean
+    );
+    if mix_delta_px == 0 || mix_delta_mean <= 0.001 {
+        return Err(ProbeOutcome::Err(format!(
+            "probe gpu mix-to-SH missing: delta {} over {} px",
+            mix_delta_mean, mix_delta_px
+        )));
+    }
+    stats.checks += 1;
     let (smean, smax) = err_stats(&gpu_sample, &cpu_sample);
     stats.sample_mean_err = smean;
     stats.sample_max_err = smax;

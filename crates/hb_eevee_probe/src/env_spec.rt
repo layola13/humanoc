@@ -31,12 +31,46 @@
 // through ENV_ON. Own formulation, Eevee GPL
 // nothing copied. Bob traced sole acceptance;
 // frames build/ only.
+//
+// Mix-to-SH specular round (line 4): diagnosis
+// first, reflect not trimmed. Baseline selftest
+// 149, welcome reflect+bloom zone 41.59 vs bob
+// traced 39.59, factorial on/planar-off/env-off/
+// both-off 40.79/22.96/35.60/21.79 (f017a5e1).
+// The CPU probe sample (exec sample_probe) blends
+// the prefiltered atlas toward SH irradiance
+// radiance E/pi between roughness 0.7 and 0.9
+// (sphere roughness_mix_factor; the mip chain is
+// only built to roughness 0.7), but every GPU
+// env-specular read clamped lod at roughness 0.7
+// and never mixed -- gpu_shaders registered the
+// mix shader loud blocked, welcome sampleAtlas /
+// sampleAtlasSelect carry the same clamp. A rough
+// 0.95 surface therefore read the rough-0.7 texel
+// (analytic sun lum 0.764) instead of the SH
+// radiance: the panel streak stayed sharp in
+// rough reflections. Landed env_spec_mix CPU +
+// envSpecMix GLSL single source here; welcome
+// floor/body env-spec mix toward the volume
+// shDiffuse radiance (E/pi, gain divided back
+// out), gpu_probe synthetic sweep extends to
+// roughness 0.95 against CPU sample_probe. Every
+// welcome material is roughness <= 0.6 (cheeks;
+// floor 0.07, body 0.25), so the mix factor is
+// exactly 0 there and the welcome frame/factorial
+// must stay bit-unchanged -- reflect neither
+// trimmed nor lifted. Own formulation, Eevee
+// GPL/BSL nothing copied.
 
 use crate::reflect_core::{
     body_env_spec_weight, BODY_CLEARCOAT_SPEC_GAIN,
     BODY_ENV_SPEC_F0,
 };
-use crate::types::clamp;
+use crate::sphere::roughness_mix_factor;
+use crate::types::{
+    clamp, Vec3, SPHERE_PROBE_MIX_END_ROUGHNESS,
+    SPHERE_PROBE_MIX_START_ROUGHNESS,
+};
 
 /// Env-specular weight at view cosine `ndv`:
 /// roughness-aware Schlick over the old F0 share,
@@ -57,11 +91,54 @@ pub fn env_spec_fresnel(
         * env_intensity
 }
 
+/// Roughness mix of prefiltered atlas specular
+/// toward SH irradiance radiance (E/pi): exact
+/// atlas at roughness <= mix start, exact SH at
+/// >= mix end, smoothstep between (sphere
+/// roughness_mix_factor, the exec sample_probe
+/// form). Non-finite roughness reads the atlas
+/// term only through the clamped factor path --
+/// callers gate finiteness (sample_probe loud).
+pub fn env_spec_mix(
+    atlas: Vec3,
+    sh_radiance: Vec3,
+    roughness: f64,
+) -> Vec3 {
+    let mix = roughness_mix_factor(roughness);
+    if mix <= 0.0 {
+        return atlas;
+    }
+    if mix >= 1.0 {
+        return sh_radiance;
+    }
+    atlas
+        .mul_scalar(1.0 - mix)
+        .add_scaled(sh_radiance, mix)
+}
+
+/// GLSL single source for env_spec_mix: smoothstep
+/// between the shared mix constants (types.rt),
+/// exact atlas below the start and exact SH above
+/// the end by smoothstep's own clamping.
+pub fn env_spec_mix_glsl() -> String {
+    format!(
+        "vec3 envSpecMix(vec3 atlas, vec3 shRad,\n\
+             float rough) {{\n\
+             float m = smoothstep({:.6}, {:.6},\n\
+                 clamp(rough, 0.0, 1.0));\n\
+             return mix(atlas, shRad, m);\n\
+         }}\n",
+        SPHERE_PROBE_MIX_START_ROUGHNESS,
+        SPHERE_PROBE_MIX_END_ROUGHNESS,
+    )
+}
+
 /// GLSL single source for env_spec_fresnel (ENV_I
 /// applied by the caller, matching the old specW
-/// form). Constants injected from reflect_core.
+/// form) plus envSpecMix. Constants injected from
+/// reflect_core / types.
 pub fn env_spec_glsl() -> String {
-    format!(
+    let mut s = format!(
         "float envSpecWeight(float ndv, float rough,\n\
              float cc) {{\n\
              float f0 = {:.6} + clamp(cc, 0.0, 1.0)\n\
@@ -72,7 +149,9 @@ pub fn env_spec_glsl() -> String {
              return f0 + (cap - f0) * t * t * t * t * t;\n\
          }}\n",
         BODY_ENV_SPEC_F0, BODY_CLEARCOAT_SPEC_GAIN,
-    )
+    );
+    s.push_str(env_spec_mix_glsl().as_str());
+    s
 }
 
 /// CPU selftest: head-on is exactly the old constant
@@ -81,6 +160,12 @@ pub fn env_spec_glsl() -> String {
 /// ndv, env 0 exact zero, GLSL carries the form. A
 /// constant-weight regression trips the grazing arm;
 /// a full-Schlick cap trips the roughness arm.
+/// Mix arms: exact atlas at/below mix start (every
+/// welcome roughness), exact SH at/above mix end,
+/// midpoint is the exact average, monotone toward
+/// SH, GLSL carries envSpecMix smoothstep. An
+/// atlas-only (lod-clamp) regression trips the
+/// mix-end arm; a hard switch trips the midpoint.
 pub fn selftest_env_spec() -> Result<usize, &'static str> {
     let head_on = env_spec_fresnel(1.0, 0.25, 0.6, 0.25);
     let grazing = env_spec_fresnel(0.0, 0.25, 0.6, 0.25);
@@ -97,5 +182,25 @@ pub fn selftest_env_spec() -> Result<usize, &'static str> {
     {
         return Err("env spec fresnel");
     }
-    Ok(1)
+    let atlas = crate::types::vec3(0.8, 0.4, 0.2);
+    let sh = crate::types::vec3(0.1, 0.2, 0.3);
+    let mid = env_spec_mix(atlas, sh, 0.8);
+    if !env_spec_mix(atlas, sh, 0.6).equals_approx(atlas, 0.0)
+        || !env_spec_mix(atlas, sh, 0.7)
+            .equals_approx(atlas, 0.0)
+        || !env_spec_mix(atlas, sh, 0.9).equals_approx(sh, 0.0)
+        || !env_spec_mix(atlas, sh, 1.0).equals_approx(sh, 0.0)
+        || !mid.equals_approx(
+            atlas.add_scaled(sh, 1.0).mul_scalar(0.5),
+            1e-12,
+        )
+        || !(env_spec_mix(atlas, sh, 0.75).x > mid.x
+            && mid.x > env_spec_mix(atlas, sh, 0.85).x)
+        || !env_spec_mix_glsl().contains("envSpecMix")
+        || !env_spec_mix_glsl().contains("smoothstep")
+        || !env_spec_glsl().contains("envSpecMix")
+    {
+        return Err("env spec mix to SH");
+    }
+    Ok(2)
 }

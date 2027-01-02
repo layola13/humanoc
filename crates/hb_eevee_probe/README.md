@@ -12,7 +12,7 @@ no code copied verbatim). Constants are anchored in
 
 Probe: `ocaml -I tools crates/hb_eevee_probe/probe.ml`
 (rattle `--unproved`, precompiled std `.rti` reuse via
-`tools/rattle_std.ml`). Selftest: 147 checks (semantic +
+`tools/rattle_std.ml`). Selftest: 150 checks (semantic +
 exec + planar blur + aniso GGX + reflection bloom +
 bright core + lit diffuse + cubemap + GGX convolve +
 planar coverage/Smith lobe/GGX mip kernel).
@@ -930,14 +930,40 @@ short, surfel/mix-to-SH/sunlight blocked, real
 GPU unverified; frames build/ only, bob traced
 sole acceptance.
 
+Mix-to-SH specular round (line 4): diagnosis first --
+baseline selftest 149, zone 41.59 vs bob 39.59,
+factorial 40.79/22.96/35.60/21.79. CPU sample_probe
+blends atlas toward SH E/pi at roughness 0.7-0.9
+(mip chain built to 0.7), but every GPU env-spec
+read clamped lod at 0.7 and never mixed
+(gpu_shaders loud blocked; welcome select same),
+so rough 0.95 read the rough-0.7 texel. Landed
+env_spec env_spec_mix CPU + envSpecMix GLSL single
+source; welcome floor/body mix toward volume
+shDiffuse E/pi, gpu sweep 0 -> 0.95 vs sample_probe.
+SwiftShader software Vulkan: sample err mean
+0.00018 max 0.0008, max lum gpu=cpu 0.977,
+rough>0.9 1872px mean |mixed-clamp| 0.08665, gpu
+checks 6 -> 7, reflect contrib 0.1159 held. Welcome
+roughness <= 0.6, mix exactly 0: checks 22,
+zone/factorial/glow bit-unchanged (md5 identical,
+41.59 vs bob 39.59, planar +17.83 env +5.19,
+planar-off p999 102.1 vs 155.0), reflect untrimmed.
+Selftest 149 -> 150; atlas-only reversion trips
+mix selftest, bad ICD BLOCKED exit 3 mtime held;
+welcome segfault x2 memory pressure, attempt3 ok.
+Residual centre -14.1, left streak, right-mid halo,
+surfel/sunlight/volume-visibility blocked, real GPU
+unverified; build/ only, bob sole acceptance.
+
 ## Loud blocked / residuals
 
 - GPU execution still blocked:
-  roughness mix-to-SH specular shader (SH
-  extraction/diffuse landed, sh_extract.rt;
-  irradiance volume grid bake landed,
-  volume_bake.rt),
   sunlight extraction, irradiance atlas composition,
+  (SH extraction/diffuse landed, sh_extract.rt;
+  irradiance volume grid bake landed,
+  volume_bake.rt; roughness mix-to-SH specular
+  landed, env_spec.rt),
   surfel bake passes
   (LightEval/RayBuild/LightPropagate/IrradianceCapture/
   IrradianceOffset/Bounds), viewport display passes.
