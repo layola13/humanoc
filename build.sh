@@ -1,6 +1,6 @@
 #!/bin/sh
 # rtaengine chain (no custom generator, no py):
-#   host/pc.rt + main.rt --cat--> assembled.rt
+#   host/pc.rt + crates/hb_pc_bevy/src/lib.rt + main.rt --cat--> assembled.rt
 #   assembled.rt --rt2sla_rt (rt2sa-handover f3b6b700)--> main.sla
 #   main.sla --xiaomao-sla frontend build --dump-sa--> main.sa
 #   main.sa --sa_utf8--> main.sa --sa build-js --lib--> logic.mjs
@@ -14,7 +14,7 @@ SA_UTF8=${SA_UTF8:-$HOME/workspace/.rta-build/test/rt2sa/rt2sla_rt/sa_utf8}
 SLA_FRONTEND=${SLA_FRONTEND:-$HOME/workspace/.rta-build/xiaomao/_build/default/bin/main.exe}
 SA=${SA:-$HOME/workspace/.rta-build/sart-next14/sart/canonical/bin/sa-cold}
 cd "$ROOT/$DIR"
-cat "$ROOT/host/pc.rt" main.rt > assembled.rt
+cat "$ROOT/host/pc.rt" "$ROOT/crates/hb_pc_bevy/src/lib.rt" main.rt > assembled.rt
 "$RT2SLA" assembled.rt main.sla --p0
 "$SLA_FRONTEND" build main.sla --dump-sa -o main.frontend_bin
 "$SA_UTF8" main.sa main.sa.esc && mv main.sa.esc main.sa

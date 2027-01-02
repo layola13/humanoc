@@ -6,13 +6,31 @@ No custom generator, no py generator.
 
 ## Chain (welcome, verified 2027-01-02)
 
-    host/pc.rt + examples/demos/welcome/main.rt --cat--> assembled.rt
+    host/pc.rt + crates/hb_pc_bevy/src/lib.rt
+      + examples/demos/welcome/main.rt --cat--> assembled.rt
     assembled.rt --rt2sla_rt --p0--> main.sla
     main.sla --xiaomao-sla frontend build --dump-sa--> main.sa
     main.sa --sa_utf8--> main.sa --sa build-js --lib--> logic.mjs
 
     ./build.sh examples/demos/welcome
+    ./build.sh examples/demos/car-showcase
     node test/mock.mjs        # fake pc + real host + real logic, init+120 ticks
+
+## Bevy encapsulation (rattle-engine = playcanvas merged in)
+
+This branch merged humanoc `playcanvas` (crates/ hb_app/hb_ecs/
+hb_pc_* etc; the `playcanvas` branch itself is untouched).
+Examples are written bevy-style over the pc bottom:
+`crates/hb_pc_bevy/src/lib.rt` is the rt2sa-subset surface with
+hb_app/hb_ecs shapes — App + `app_add_plugins_pc()`, Startup
+system `setup()`, Update system `animate(dt_micros)`, PostUpdate
+Transform sync, `commands_spawn(parent)`,
+`commands_insert_transform(e,x,y,z)`, `transform_set_*`.
+Exported `init`/`tick` only run the schedules. Full hb_app/
+hb_ecs are complete Rattle and do not pass the rt2sa subset.
+Preview: `node serve.mjs` (no .py in own tree, per AGENTS.md);
+local `assets/*` symlinks to the PlayCanvas engine assets and
+`vendor/` stay out of git.
 
 ## Coordinates
 
