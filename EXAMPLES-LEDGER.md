@@ -148,13 +148,13 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 - [done] graphics/model-asset
 - [done] graphics/model-textured-box
 - [todo] graphics/multi-view
-- [todo] graphics/outlines-colored
+- [done] graphics/outlines-colored
 - [todo] graphics/probe-volume
-- [todo] graphics/procedural-sky
-- [todo] graphics/reflection-box
+- [done] graphics/procedural-sky
+- [done] graphics/reflection-box
 - [done] graphics/reflection-cubemap
 - [done] graphics/reflection-planar-blurred
-- [todo] graphics/reflection-planar
+- [done] graphics/reflection-planar
 - [done] graphics/render-asset
 - [todo] graphics/shader-precompile
 - [done] graphics/shapes
@@ -190,20 +190,20 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 
 ### lights-and-shadows (15)
 - [done] lights-and-shadows/area-lights
-- [todo] lights-and-shadows/clustered-area-lights
+- [done] lights-and-shadows/clustered-area-lights
 - [todo] lights-and-shadows/clustered-light-cookies
 - [done] lights-and-shadows/clustered-lighting
 - [done] lights-and-shadows/clustered-omni-shadows
 - [done] lights-and-shadows/clustered-spot-shadows
-- [todo] lights-and-shadows/light-physical-units
+- [done] lights-and-shadows/light-physical-units
 - [todo] lights-and-shadows/lights-baked-a-o
 - [todo] lights-and-shadows/lights-baked
 - [todo] lights-and-shadows/lights-non-clustered
 - [done] lights-and-shadows/lights
 - [done] lights-and-shadows/shadow-bounds
-- [todo] lights-and-shadows/shadow-cascades
+- [done] lights-and-shadows/shadow-cascades
 - [todo] lights-and-shadows/shadow-catcher
-- [todo] lights-and-shadows/shadow-soft
+- [done] lights-and-shadows/shadow-soft
 
 ### loaders (6)
 - [todo] loaders/bundle
@@ -230,7 +230,7 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 - [done] materials/material-transparency
 - [done] materials/normals-and-tangents
 - [done] materials/parallax-mapping
-- [todo] materials/parallax-terrain
+- [done] materials/parallax-terrain
 - [done] materials/transmission-roughness
 
 ### misc (10)
@@ -246,10 +246,10 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 - [todo] misc/sprite-platformer
 
 ### particles (6)
-- [todo] particles/anim-index
-- [todo] particles/impact-effects
+- [done] particles/anim-index
+- [done] particles/impact-effects
 - [done] particles/mesh
-- [todo] particles/random-sprites
+- [done] particles/random-sprites
 - [done] particles/snow
 - [done] particles/spark
 
@@ -381,15 +381,15 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 
 - [done] bevy/3d_scene
 - [done] bevy/3d_shapes
-- [todo] bevy/3d_viewport_to_world
-- [todo] bevy/animated_material
-- [todo] bevy/animated_mesh
+- [done] bevy/3d_viewport_to_world
+- [done] bevy/animated_material
+- [done] bevy/animated_mesh
 - [todo] bevy/animated_mesh_control
 - [todo] bevy/animated_mesh_events
 - [done] bevy/animated_transform
 - [todo] bevy/animation_events
 - [todo] bevy/animation_masks
-- [todo] bevy/anisotropy
+- [done] bevy/anisotropy
 - [todo] bevy/anti_aliasing
 - [todo] bevy/app_custom_loop
 - [todo] bevy/app_drag_and_drop

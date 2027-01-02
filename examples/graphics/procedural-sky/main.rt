@@ -1,0 +1,156 @@
+// graphics/procedural-sky: bevy-style App over pc bottom,
+// all logic in RT.
+// Original: playcanvas/engine
+// examples/src/examples/graphics/procedural-sky/example.mjs
+// Day/night cycle over a desert: laboratory scale
+// (100,100,100) at the origin, dry-sand terrain scaled to
+// span ~3000 units, groundLevel -40, warm omni torch lights
+// (1.0,0.55,0.2) range 480 at each Fackel* flame, intensity
+// 60 * (1 - smoothstep(-3,3,elevation)). Sun directional
+// light castShadows, shadowDistance 2400, driven by the
+// DynamicSkyEffect (sunIntensity 6, haze, hazeBaseHeight
+// -40, lightingInterpolation). Camera farClip 3000 fov 80
+// toneMapping TONEMAP_NEUTRAL at (240,85,240),
+// CameraControls focus (0,25,0) zoomRange (1,500).
+// CameraFrame toneMapping TONEMAP_NEUTRAL, renderFormats
+// [PIXELFORMAT_RGBA16F], SSAO type LIGHTING blurEnabled
+// intensity 0.55 power 6 radius 30 samples 12 minAngle 10,
+// bloom intensity 0 blurLevel 16. Defaults: hour 9 animate
+// (1 hour/sec, >=20 wraps -15 to 05:00), turbidity 7,
+// rayleigh 1, exposure 1.8, sky rotation 0, haze enabled
+// density 0.33 * 0.0005 height 40, ssao/bloom effects on,
+// moon intensity 1.0 color (0.792,0.918,1.0) direction
+// (-1.53,0.85,0.35), night color (0.114,0.247,0.408)
+// brightness 0.052 starBrightness 0.05 starDensity 0.8
+// starSize 0.5 twilight 0.52 moonSize 0.6 moonGlow 3.
+// Curves (CURVE_SMOOTHSTEP): elevation(hour) keys
+// [0,-60][6,0][12,60][18,0][24,-90]; bloom(elevation) keys
+// [0,0.005][5,0.001][8,0.001][90,0.002]. Per frame the
+// original sets sky elevation/azimuth (hour/24*360),
+// rotation/turbidity/rayleigh, scene exposure, moon and
+// night fields, haze fields, bloom intensity from the
+// curve, SSAO type, then cameraFrame.update() and the
+// torch intensities. The time/curve/exposure/bloom/SSAO
+// logic below is that update, in RT.
+// GAPS (honest, not faked):
+// - DynamicSkyEffect itself: no host extern; the sky, its
+//   env lighting, sun sync (direction/color/intensity of
+//   the sun light), haze, moonlight and procedural night
+//   sky are all omitted -- every sky.* field above has
+//   nowhere to land. The sun light keeps the pc default
+//   direction/intensity; only castShadows and
+//   shadowDistance 2400 are set. Its shadowType
+//   SHADOW_PCSS_32F, penumbraSize 0.03, penumbraFalloff
+//   2.1, shadowSamples 16, shadowBlockerSamples 16,
+//   shadowResolution 2048, numCascades 4,
+//   cascadeDistribution 0.35, shadowBias 0.18,
+//   normalOffsetBias 0.82, shadowUpdateMode
+//   SHADOWUPDATE_REALTIME: no host externs.
+// - Laboratory model laboratory.glb and terrain model
+//   dry-sand-terrain.glb: no pc_load_model_* externs
+//   (pc_load_model_terrain is a different terrain.glb and
+//   is not substituted); omitted, so the scene is empty
+//   but for the sun and camera. The lab material pass
+//   (DepthState.DEFAULT, BLEND_NONE, aoMap null), terrain
+//   bounds/scale/position math, terrain diffuse dimmed
+//   x0.5, castShadows/receiveShadows and the Fackel*
+//   torches (falloffMode LIGHTFALLOFF_INVERSESQUARED,
+//   night intensity curve) go with the models. Draco
+//   WasmModule config likewise has no host surface.
+// - CameraFrame renderFormats [PIXELFORMAT_RGBA16F] and
+//   SSAO blurEnabled/power/radius/samples/minAngle: no
+//   host externs. SSAO type LIGHTING is approximated by
+//   ssao.enabled true (the only SSAO switch declared);
+//   ssao.intensity 0.55 is set exactly.
+// - CameraControls orbit: no host surface in this port;
+//   static camera at the original pose looking at the focus.
+// - Settings UI (time/sky/haze/effects/moon/night/curves):
+//   no host surface; the defaults above are baked.
+pub static mut HOUR: f64 = 9.0;
+pub static mut FRAME: i32 = 0;
+// CURVE_SMOOTHSTEP segment interpolation between two keys.
+pub fn smooth_key(x: f64, x0: f64, y0: f64,
+        x1: f64, y1: f64) -> f64 {
+    let t: f64 = (x - x0) / (x1 - x0);
+    let s: f64 = t * t * (3.0 - 2.0 * t);
+    return y0 + (y1 - y0) * s;
+}
+// Elevation curve: [0,-60][6,0][12,60][18,0][24,-90].
+pub fn elevation_at(hour: f64) -> f64 {
+    if hour < 6.0 {
+        return smooth_key(hour, 0.0, 0.0 - 60.0, 6.0, 0.0);
+    }
+    if hour < 12.0 {
+        return smooth_key(hour, 6.0, 0.0, 12.0, 60.0);
+    }
+    if hour < 18.0 {
+        return smooth_key(hour, 12.0, 60.0, 18.0, 0.0);
+    }
+    return smooth_key(hour, 18.0, 0.0, 24.0, 0.0 - 90.0);
+}
+// Bloom curve: [0,0.005][5,0.001][8,0.001][90,0.002];
+// outside the key range the curve holds its end values.
+pub fn bloom_at(elevation: f64) -> f64 {
+    if elevation < 0.0 { return 0.005; }
+    if elevation < 5.0 {
+        return smooth_key(elevation, 0.0, 0.005, 5.0, 0.001);
+    }
+    if elevation < 8.0 {
+        return smooth_key(elevation, 5.0, 0.001, 8.0, 0.001);
+    }
+    if elevation < 90.0 {
+        return smooth_key(elevation, 8.0, 0.001, 90.0, 0.002);
+    }
+    return 0.002;
+}
+pub fn scene(dt_micros: i32) -> i32 {
+    let root: i32 = unsafe { pc_app_root() };
+    // Sun directional light (direction/intensity are the
+    // sky effect's to drive: see GAPS), castShadows,
+    // shadowDistance 2400.
+    let sun: i32 = commands_spawn_directional_light(root,
+        0.0, 0.0, 0.0);
+    unsafe { pc_light_castShadows(sun, 1.0); }
+    unsafe { pc_light_shadowDistance(sun, 2400.0); }
+    // Camera3d fov 80 at (240,85,240) looking at focus
+    // (0,25,0); farClip 3000, TONEMAP_NEUTRAL = 5.
+    let camera: i32 = commands_spawn_camera3d(root,
+        240.0, 85.0, 240.0, 0.0, 25.0, 0.0, 80.0);
+    unsafe { pc_camera_farClip(camera, 3000.0); }
+    unsafe { pc_camera_toneMapping(camera, 5.0); }
+    // CameraFrame: TONEMAP_NEUTRAL = 5, SSAO on intensity
+    // 0.55, bloom intensity 0 blurLevel 16.
+    FRAME = unsafe { pc_new_CameraFrame(camera) };
+    unsafe { pc_frame_rendering_toneMapping(FRAME, 5.0); }
+    unsafe { pc_frame_ssao_enabled(FRAME, 1.0); }
+    unsafe { pc_frame_ssao_intensity(FRAME, 0.55); }
+    unsafe { pc_frame_bloom_intensity(FRAME, 0.0); }
+    unsafe { pc_frame_bloom_blurLevel(FRAME, 16.0); }
+    unsafe { pc_frame_update(FRAME); }
+    return 0;
+}
+pub fn update_system(dt_micros: i32) -> i32 {
+    // Advance the time of day at 1 hour/sec, skipping the
+    // night by jumping from 20:00 back to 05:00.
+    HOUR = HOUR + dt_micros as f64 * 0.000001 * 1.0;
+    if HOUR >= 20.0 { HOUR = HOUR - 15.0; }
+    let elevation: f64 = elevation_at(HOUR);
+    // Scene exposure from the sky defaults.
+    unsafe { pc_scene_exposure(pc_app_root(), 1.8); }
+    // Bloom intensity from the elevation curve (effects.
+    // bloom defaults on); SSAO type LIGHTING (on).
+    unsafe { pc_frame_bloom_intensity(FRAME,
+        bloom_at(elevation)); }
+    unsafe { pc_frame_ssao_enabled(FRAME, 1.0); }
+    unsafe { pc_frame_update(FRAME); }
+    return 1;
+}
+pub fn main() -> i32 {
+    return App::new()
+        .add_plugins(DefaultPlugins)
+        .add_systems(Startup, scene)
+        .add_systems(Update, update_system)
+        .run();
+}
+pub fn init() -> i32 { return main(); }
+pub fn tick(dt_micros: i32) -> i32 { return app_tick(dt_micros); }
