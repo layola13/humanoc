@@ -44,6 +44,30 @@
 // ratio. poly <= 1, so tile pruning stays exact;
 // blades=0 is the circular legacy form bit-exact.
 //
+// Background hole fill (line6): where the bg layer
+// weight is exactly 0 -- a foreground center whose
+// kernel holds only fg and sharp (coc ~ 0, zero
+// coverage at every tap) background -- the legacy
+// composite fell back to the center pixel, i.e. the
+// foreground color itself, so a defocused fg edge
+// over sharp background never revealed the background
+// it is semi-transparent over (alpha < 1 mixed fg
+// with fg). Hole fill extrapolates the bg color from
+// visible bg-layer texels in the same kernel with a
+// cone weight clamp(1 - dist/(max_radius+0.5), 0, 1)
+// (locality without inventing blur: a constant bg
+// fills exact, a gradient fills from its nearest
+// visible part). Only exact holes (bg_w == 0) are
+// touched, so every pixel with any bg coverage is
+// bit-exact legacy; a hole with no bg texel in the
+// kernel (solid fg interior, alpha = 1 there) keeps
+// the center color and is counted unfilled, loud in
+// stats. The fallback scan ignores the tile bound
+// (sharp bg prunes to bound ~ 0; the fill must still
+// reach it), identically on the GPU face
+// (gpu_dof_shader u.c.z), so tile-on stays exact.
+// hole_fill=false is the legacy control arm.
+//
 // Tile flatten/dilate (line6): per-tile max |coc|
 // (flatten), dilated over the tile ring the gather
 // kernel can reach, gives a per-pixel bound B on every
@@ -91,6 +115,10 @@ pub struct DofExecParams {
     /// (upstream DOF_TILES_SIZE = 8); 0 = legacy full
     /// gather. Exact pruning either way (file header).
     pub tile_size: u32,
+    /// Background hole fill (file header): exact
+    /// bg_w == 0 holes extrapolate visible bg;
+    /// false = legacy center-color fallback.
+    pub hole_fill: bool,
 }
 
 impl DofExecParams {
@@ -103,6 +131,7 @@ impl DofExecParams {
             blades: 0.0,
             rotation: 0.0,
             tile_size: 8,
+            hole_fill: true,
         }
     }
     pub fn validate(self) -> PostResult<()> {
@@ -163,6 +192,13 @@ pub struct DofExecStats {
     /// Pixels whose fg layer rescanned pruned taps
     /// for an exact max_fg (alpha denominator).
     pub tile_fallback_pixels: u64,
+    /// Pixels with exact bg-layer hole (bg_w == 0).
+    pub hole_pixels: u64,
+    /// Hole pixels filled from visible bg texels
+    /// (hole_pixels - this = unfilled, center color
+    /// kept; alpha = 1 solid-fg interior by
+    /// construction when the kernel holds no bg).
+    pub hole_filled_pixels: u64,
 }
 
 /// Dilated per-tile |coc| bound field (flatten +
@@ -611,6 +647,53 @@ fn in_bokeh(
     }
 }
 
+/// Background hole fill (file header): cone-weighted
+/// extrapolation from bg-layer texels (coc >= -0.5)
+/// over the full spiral kernel, tile bound ignored.
+/// Returns (color, weight); weight 0 = no visible bg
+/// in reach, caller keeps the center color.
+fn hole_fill_bg(
+    img: &Image,
+    coc: &Vec<f64>,
+    x: u32,
+    y: u32,
+    offsets: &Vec<[f64; 3]>,
+    p: DofExecParams,
+) -> ([f64; 3], f64) {
+    let mut acc = [0.0; 3];
+    let mut w_sum = 0.0;
+    let mut i = 0usize;
+    while i < offsets.len() {
+        let o = offsets[i];
+        let sx = (x as f64 + o[0]).round() as i32;
+        let sy = (y as f64 + o[1]).round() as i32;
+        if sx >= 0
+            && sy >= 0
+            && sx < img.width as i32
+            && sy < img.height as i32
+            && coc[img.index(sx as u32, sy as u32)] >= -0.5
+        {
+            let w = clamp_f(
+                1.0 - o[2] / (p.max_radius + 0.5),
+                0.0, 1.0);
+            if w > 0.0 {
+                let col = img.get(sx as u32, sy as u32);
+                acc[0] += w * col[0];
+                acc[1] += w * col[1];
+                acc[2] += w * col[2];
+                w_sum += w;
+            }
+        }
+        i += 1;
+    }
+    if w_sum > 0.0 {
+        acc[0] /= w_sum;
+        acc[1] /= w_sum;
+        acc[2] /= w_sum;
+    }
+    (acc, w_sum)
+}
+
 /// Full CPU DOF: bg gather, fg gather + alpha composite,
 /// scatter added on top. Input image/coc are not mutated.
 pub fn execute_dof_cpu(
@@ -656,6 +739,8 @@ pub fn execute_dof_cpu(
         tile_taps_examined: 0,
         tile_taps_pruned: 0,
         tile_fallback_pixels: 0,
+        hole_pixels: 0,
+        hole_filled_pixels: 0,
     };
     let mut y = 0u32;
     while y < img.height {
@@ -684,12 +769,27 @@ pub fn execute_dof_cpu(
             if fb {
                 stats.tile_fallback_pixels += 1;
             }
-            // Background hole (solid fg): bg layer empty,
-            // composite is pure fg via alpha below.
+            // Background hole: bg layer weight exactly
+            // 0. Hole fill extrapolates visible bg
+            // (file header); unfilled / legacy keeps
+            // the center color (pure fg via alpha = 1
+            // in solid fg interior).
             let bg_col = if bg_w > 0.0 {
                 bg
             } else {
-                img.get(x, y)
+                stats.hole_pixels += 1;
+                if p.hole_fill {
+                    let (fill, fill_w) = hole_fill_bg(
+                        img, coc, x, y, &offsets, p);
+                    if fill_w > 0.0 {
+                        stats.hole_filled_pixels += 1;
+                        fill
+                    } else {
+                        img.get(x, y)
+                    }
+                } else {
+                    img.get(x, y)
+                }
             };
             let alpha = if fg_w > 0.0 && max_fg > 0.0 {
                 let denom =
