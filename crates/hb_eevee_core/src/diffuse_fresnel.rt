@@ -1,0 +1,173 @@
+// hb_eevee_core diffuse_fresnel: base-interface
+// diffuse Fresnel attenuation + underside coupling
+// (eevee branch, line 1/8, s38).
+//
+// Diagnosis: the compose lighting attenuated diffuse
+// through the clearcoat (s37) but never through the
+// base specular interface itself (registered
+// COMPOSE_BLOCKED "diffuse Fresnel attenuation"):
+// diffuse_rad carried only the ad-hoc glossy ramp
+// (1 - 0.8*clamp((0.3-roughness)/0.3)) and the
+// metallic kill, angle-independent. A dielectric
+// diffuse substrate sits UNDER its specular
+// interface: at grazing view (welcome body
+// silhouette ndv ~0.2, F ~0.36) the interface
+// reflects that share before diffuse light can exit,
+// and likewise on entry -- the unattenuated form
+// overstates silhouette diffuse by ~1/(1-F) and
+// feeds the halo band (s37 frame halo 8.62% vs bob
+// traced 6.19%, body texels piled in 96-128).
+// hb_eevee_material bxdf eval already executes this
+// (base_diffuse_attenuation T_total(NoL)*T_total(NoV)
+// + diffuse_coupling); core compose/shade_pixel did
+// not.
+//
+// Model (public radiometry, own semantics; Eevee
+// GPL/BSL nothing copied): compose prices the
+// material line's E_total/T_total forms directly
+// (hb_eevee_env faces via hb_eevee_material::env:
+// base_diffuse_attenuation, diffuse_coupling,
+// diffuse_env_factor). This module's Schlick form
+// serves the lib reflection layer (shade_pixel, no
+// material dependency), same split as coat_layer:
+// F(mu) dielectric F0 = 0.04, direct transmission
+// (1-F(NoL))*(1-F(NoV)), env/bounce exit
+// (1-F(NoV))*(1-sr) (hemisphere-average entry
+// transmission st = 1-sr), underside-return coupling
+// 1/(1-rho*sr) per channel with sr the
+// hemisphere-average interface exit share (smooth
+// value 0.0864 registered in hb_eevee_material
+// coat/env, used here as 0.085) so white diffuse
+// under the interface stays furnace-exact:
+// E + T(NoV)*st/(1-sr) = E + T(NoV) = 1. Metallic
+// diffuse is killed by the caller (1-metallic);
+// rho here is effective diffuse albedo. The glossy
+// ramp stays as its own named calibration in
+// compose (factorial mode separates the two); this
+// module is angle physics only. bob traced sole
+// acceptance; eevee frames stay in build/, never
+// preview/ledger.
+
+use crate::defines::{eevee_err, EeveeResult};
+
+/// Base dielectric F0: IOR 1.5, ((1.5-1)/(1.5+1))^2.
+pub const BASE_F0: f64 = 0.04;
+/// Hemisphere-average base-interface exit share sr
+/// (underside return series; smooth-interface value,
+/// registered approximation at high roughness where
+/// the material line's interface_ms_avg drops toward
+/// 0.0465 at roughness 1).
+pub const BASE_SR: f64 = 0.085;
+
+/// Schlick Fresnel of the base interface at cosine
+/// mu (clamped): F0 head-on, 1 grazing.
+pub fn base_fresnel(mu: f64) -> f64 {
+    let m = mu.clamp(0.0, 1.0);
+    let t = 1.0 - m;
+    BASE_F0 + (1.0 - BASE_F0) * t * t * t * t * t
+}
+
+/// Direct-light diffuse transmission through the
+/// base interface, in and out: reciprocal, head-on
+/// (1-F0)^2, grazing -> 0 (silhouette diffuse dies
+/// where the interface mirrors).
+pub fn diffuse_attenuation(no_l: f64, no_v: f64) -> f64 {
+    (1.0 - base_fresnel(no_l)) * (1.0 - base_fresnel(no_v))
+}
+
+/// Env/bounce diffuse exit factor: exit transmission
+/// (1-F(NoV)) times hemisphere-average entry
+/// transmission st = 1-sr (irradiance already
+/// hemisphere-integrated by the caller).
+pub fn diffuse_env_exit(no_v: f64) -> f64 {
+    (1.0 - base_fresnel(no_v)) * (1.0 - BASE_SR)
+}
+
+/// Diffuse underside-return coupling per channel:
+/// 1/(1-rho_c*sr), rho = effective diffuse albedo
+/// under the interface. Exactly 1 at rho 0; white
+/// rho returns the masked share (furnace).
+pub fn diffuse_coupling(rho: [f64; 3]) -> [f64; 3] {
+    let mut out = [1.0f64; 3];
+    let mut c = 0usize;
+    while c < 3 {
+        out[c] = 1.0
+            / (1.0 - rho[c].clamp(0.0, 1.0) * BASE_SR).max(1e-4);
+        c += 1;
+    }
+    out
+}
+
+fn check(cond: bool, msg: &'static str) -> EeveeResult<usize> {
+    if cond {
+        Ok(1)
+    } else {
+        Err(eevee_err(msg))
+    }
+}
+
+pub fn selftest() -> EeveeResult<usize> {
+    let mut n = 0usize;
+    // Fresnel endpoints + grazing rise (negative
+    // probe: a flat F0 interface fails grazing).
+    n += check(
+        (base_fresnel(1.0) - BASE_F0).abs() < 1e-12
+            && (base_fresnel(0.0) - 1.0).abs() < 1e-12
+            && base_fresnel(0.2) > 0.3
+            && base_fresnel(0.9) < 0.05,
+        "base fresnel endpoints grazing",
+    )?;
+    // Attenuation: head-on (1-F0)^2, silhouette
+    // (ndv 0.2, ndl 0.5) ~0.60 not 1, reciprocal,
+    // grazing both sides near 0.
+    n += check(
+        (diffuse_attenuation(1.0, 1.0) - 0.9216).abs() < 1e-12
+            && diffuse_attenuation(0.5, 0.2) > 0.55
+            && diffuse_attenuation(0.5, 0.2) < 0.65
+            && diffuse_attenuation(0.25, 0.5)
+                == diffuse_attenuation(0.5, 0.25)
+            && diffuse_attenuation(0.05, 0.05) < 0.05,
+        "diffuse attenuation head silhouette grazing",
+    )?;
+    // Env exit: head-on (1-F0)*st, grazing -> 0,
+    // monotone in ndv.
+    n += check(
+        (diffuse_env_exit(1.0)
+            - (1.0 - BASE_F0) * (1.0 - BASE_SR))
+            .abs()
+            < 1e-12
+            && diffuse_env_exit(0.05) < 0.25
+            && diffuse_env_exit(0.8) > diffuse_env_exit(0.4)
+            && diffuse_env_exit(0.4) > diffuse_env_exit(0.1),
+        "diffuse env exit bounds monotone",
+    )?;
+    // Coupling: exact 1 at rho 0, white furnace
+    // factor 1/(1-sr), channel order follows rho.
+    let white = diffuse_coupling([1.0, 1.0, 1.0]);
+    let body = diffuse_coupling([0.94, 0.27, 0.045]);
+    n += check(
+        diffuse_coupling([0.0, 0.0, 0.0]) == [1.0, 1.0, 1.0]
+            && (white[0] - 1.0 / (1.0 - BASE_SR)).abs() < 1e-12
+            && body[0] > body[1]
+            && body[1] > body[2]
+            && body[2] > 1.0,
+        "diffuse coupling furnace channel order",
+    )?;
+    // Furnace stack: white diffuse env exit x
+    // coupling + interface reflection = 1 at every
+    // view cosine (masked share returned, not lost);
+    // without coupling it sits a share below.
+    let mut furnace_ok = true;
+    let mut k = 0usize;
+    while k <= 10 {
+        let mu = k as f64 / 10.0;
+        let stack = base_fresnel(mu)
+            + diffuse_env_exit(mu) * white[0];
+        if (stack - 1.0).abs() > 1e-12 {
+            furnace_ok = false;
+        }
+        k += 1;
+    }
+    n += check(furnace_ok, "diffuse white stack furnace exact")?;
+    Ok(n)
+}

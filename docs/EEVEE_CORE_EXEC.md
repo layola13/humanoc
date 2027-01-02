@@ -1716,6 +1716,66 @@ glare loud blocked、真 GPU 未验；eevee 帧只
 落 build/，不进 preview/台账，bob traced
 唯一验收。
 
+## diffuse Fresnel 衰减 + 耦合 + env 出口（线1 s38，2027-01-02）
+
+诊断先行（s37 帧 welcome halo 8.62% vs bob
+6.19%、body texel 堆 96-128 带）：coat 已衰减
+（s37），base specular 界面本身从未衰减 diffuse
+（COMPOSE_BLOCKED 登记项）——diffuse 只有角度无关
+的 glossy ramp + metallic kill；body 轮廓 ndv~0.2
+界面 F~0.36 的反射份额从未扣 diffuse，轮廓
+diffuse 高估 ~1/(1-F)。material bxdf eval 早已
+执行 base_diffuse_attenuation+coupling，core
+compose/shade_pixel 没接。另修 s37 遗留：
+main.rt 漏 mod coat_layer（lib 绿 main root 红）；
+welcome_scene 超 1000 行语义拆 welcome_shade
+（re-export，API 不变，selftest 245 复绿）。
+
+机制（Eevee GPL/BSL 一行不抄）：compose 直射逐
+sample diffuse 乘 material env
+base_diffuse_attenuation T_total(NoL)*T_total(NoV)
+逐通道 + diffuse_coupling 下表面回耦合（白
+diffuse furnace 精确）；env/bounce diffuse 出口乘
+diffuse_env_factor T_total(NoV)*st × coupling；
+反射层 shade_pixel 同式 Schlick 形（新 lib 模块
+diffuse_fresnel，sr=0.085 注册近似）。cfg
+diffuse_fresnel_mode + CLI factorial arg19
+（0=旧 ramp only、1=Fresnel 叠 ramp、2=Fresnel
+替 ramp）。mode2 否决登记：welcome halo
+8.64->9.57、MAE 全涨（ramp 承载 floor glossy
+抑制，Fresnel 单独不够，勿重试替 ramp）。
+
+真编译真跑（SwiftShader 软件 Vulkan 非真 GPU，
+854x480 2 samples 同二进制 factorial、core
+selftest 240->245、GPU/CPU exact 100%
+max_byte_diff 1、bloom mean_added G
+0.03658->0.03630 welcome reflect 39379px、car
+reflect 153958px 双 present 未削、坏 ICD exit3
+loud BLOCKED 帧 mtime 不变）：welcome mode0
+(71.9,69.7,63.4) 12.41/4.98/8.64/28.35 MAE
+(28.07,27.68,28.65) -> mode1 (70.5,67.8,61.9)
+bright 12.10/core 4.95/halo 5.87/dark 31.10 MAE
+(28.34,27.72,27.96)：halo 8.64->5.87 向 bob
+6.19（微过冲 -0.32）、mean R/B 向 bob、MAE B
+降；bright -0.31、G 缺口 -1.7->-3.6、dark
++2.75、MAE R/G 小涨如实登记（标定此前补偿无
+衰减 diffuse，不以全局 gain 追数）。car mode0
+(60.1,47.5,38.6) 13.02/2.08/4.89/59.61 MAE
+(32.77,25.97,22.32) -> mode1 (59.6,47.0,38.2)
+13.01/2.07/4.88/60.16 向 bob dark、MAE 微涨
+登记。mode0 与 s37 数小漂移（他线 WIP + post
+AoExecParams thickness 0.5 接入 + shade_pixel
+常开），factorial 同二进制内可比。全 probe 八线
+selftest 被他线 WIP 编译挡住登记（light
+gated_subdiv_terms 参数、post thickness 字段），
+筛选口径 sibling SKIPPED 不冒充全 probe。残余：
+bright -2.85 面板偶极、halo -0.32、core +0.26、
+G -3.6、dark +2.81、base GGX ms lobe + sheen
+层未接（COMPOSE_BLOCKED 更新）、LTC/真
+GGX/envAtlas/GPU glare loud blocked、真 GPU
+未验；eevee 帧只落 build/，不进 preview/台账，
+bob traced 唯一验收。
+
 ## blocked 残余（不注水）
 
 - GPU shading/capture/postfx 步执行（deferred/background/volume/
