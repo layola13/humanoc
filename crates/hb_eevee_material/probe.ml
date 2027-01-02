@@ -218,13 +218,14 @@ let () =
        (value "nest_env_grey_sheen_r1")
        (value "nest_env_grey_coat_r025")
        (value "nest_env_white_both_head"));
-  (* Stack diffuse coupling (nesting.rt two-flux
-     combine): white both-layers r0.35 combined
-     1.4444 vs product form 1.4893 (ratio 1.031,
-     double-counted inter-layer bounce); direct
-     both-layers furnace mu0.1 1.0121 -> 1.0020 *)
+  (* Stack diffuse coupling (coupling.rt true
+     per-direction series): white both-layers
+     r0.35 coup 1.4796 (separable two-flux form
+     1.4444 under-read diffuse escape, product
+     form 1.4893 double-counted bounce); direct
+     both-layers furnace mu0.1 near 1 *)
   check "stack diffuse coupling combined, furnace tight"
-    (near (value "stack_coup_white_both") 1.4444 0.002
+    (near (value "stack_coup_white_both") 1.4796 0.002
      && value "underside_both_r035_mu01" > 0.99
      && value "underside_both_r035_mu01" <= 1.01)
     (Printf.sprintf "stackCoup %.4f both01 %.4f"
@@ -234,18 +235,19 @@ let () =
      (underside.rt cnd_sheen): mirror form white
      both-layers coat rough0.35 furnace was
      1.0704/1.0288/0.9767 mu0.1/0.25/head, lobe
-     form near 1; smooth-coat head 0.9812->0.9902
-     (smooth grazing quadrature-contaminated,
-     coat-only 0.4799, not pinned as furnace) *)
+     form near 1; entry-factor/Jacobi/true-series
+     fixes: coat035 mu0.1 1.0046->0.9972, head
+     0.9839->1.0014 (smooth grazing quadrature-
+     contaminated, coat-only 0.4799 not pinned) *)
   check "cnd_sheen lobe coat035 furnace"
     (value "underside_both_coat035_mu01" > 0.99
-     && value "underside_both_coat035_mu01" <= 1.01
+     && value "underside_both_coat035_mu01" <= 1.005
      && value "underside_both_coat035_mu025" > 0.99
      && value "underside_both_coat035_mu025" <= 1.01
-     && value "underside_both_coat035_head" > 0.97
-     && value "underside_both_coat035_head" <= 1.0
+     && value "underside_both_coat035_head" > 0.99
+     && value "underside_both_coat035_head" <= 1.01
      && value "underside_both_smoothcoat_head" > 0.985
-     && value "underside_both_smoothcoat_head" <= 1.0)
+     && value "underside_both_smoothcoat_head" <= 1.01)
     (Printf.sprintf "coat035 mu01 %.4f mu025 %.4f head %.4f smoothHead %.4f"
        (value "underside_both_coat035_mu01")
        (value "underside_both_coat035_mu025")
@@ -254,16 +256,16 @@ let () =
   (* Sheen-return-under-coat cross term
      (underside_cross.rt): C_cross white coat0.35
      mu0.1 positive but bounded by the ret_s
-     albedo (< 0.05); both-layers furnace at or
-     above the pre-cross baselines 0.9948 rough
-     coat mu0.1 / 0.9992 coat0.35 mu0.1, passive *)
+     albedo (< 0.05); both-layers furnace near 1
+     (rough coat mu0.1 0.9997, coat0.35 mu0.1
+     0.9972 after entry-factor fix), passive *)
   check "underside cross sheen-return under coat"
     (value "underside_cross_coat035_mu01" > 0.002
      && value "underside_cross_coat035_mu01" < 0.05
      && value "underside_both_r035_mu01" >= 0.9948
      && value "underside_both_r035_mu01" <= 1.01
-     && value "underside_both_coat035_mu01" >= 0.9992
-     && value "underside_both_coat035_mu01" <= 1.01)
+     && value "underside_both_coat035_mu01" >= 0.99
+     && value "underside_both_coat035_mu01" <= 1.005)
     (Printf.sprintf "cross %.6f both01 %.4f coat035_01 %.4f"
        (value "underside_cross_coat035_mu01")
        (value "underside_both_r035_mu01")

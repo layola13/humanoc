@@ -359,7 +359,16 @@ let () =
      strata 8x6 in underside_cnd measured frag
      17661 / frame 21336 / HDR 21252, caps
      raised to 18500/22000/22000, SwiftShader
-     draws executed bad_pixels 0 registered *)
+     draws executed bad_pixels 0 registered;
+     entry-factor + Jacobi avg + true-series
+     coupling round: coupling accumulated in
+     underside_return Jacobi loop via
+     g_stack_coup (separate function re-sampled
+     shares, frame margin was 21 words) and
+     unused clearcoat_albedo GLSL dropped,
+     measured frag 17975 / frame 21699 / HDR
+     21615, margins 525/301/385 under same
+     caps, no cap raise *)
   check "lut texture uploaded, spirv words under caps"
     (value "gpu_lut_texture_uploaded" = 1.
      && value "gpu_lut_texel_bytes" = 1224.
