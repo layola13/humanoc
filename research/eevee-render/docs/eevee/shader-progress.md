@@ -5236,3 +5236,362 @@ Zero new source items/mappings/layouts/templates/pipelines/placeholders; only me
 synchronization lowering cross-owner links execution gaps retained. No proof/no improve; no compile/
 test execution/render/extra LUT/merge/push/agents/other-owner edits; disabled blocks inactive;
 std rti/rtc/rtg/rts --unproved unchanged. Not humanoc/no execution1:1.
+
+## Bxdf LUT source inventory and first constructor
+Preceding provenance62024911af684401bf105f7631064cea4e8563f6;older provenance retained.
+Source source/blender/draw/engines/eevee/shaders/eevee_bxdf_lut_gen.bsl.hh;target src/eevee/shaders/eevee_bxdf_lut_gen.rt
+All enabled inventory items (no preprocessor condition;whole-file audit pending):
+GGXBrdfClosure.fields Source41..43 layout
+struct GGXBrdfClosure {
+  float roughness;
+  float3 V;
+from_coords@45 Source45..57 method
+  static GGXBrdfClosure from_coords(float3 coords)
+
+eval@59 Source59..89 method
+  GGXBrdfData eval(float3 Xi) const
+
+GGXBsdfClosure.fields Source108..111 layout
+struct GGXBsdfClosure {
+  float roughness;
+  float ior;
+  float3 V;
+from_coords@113 Source113..136 method
+  static GGXBsdfClosure from_coords(float3 coords)
+
+eval@138 Source138..179 method
+  GGXBsdfData eval(float3 Xi) const
+
+OrenNayarClosure.fields Source202..204 layout
+struct OrenNayarClosure {
+  OrenNayar closure;
+  float3 V;
+from_coords@206 Source206..213 method
+  static OrenNayarClosure from_coords(const float3 coords)
+
+from_ltc_coords@215 Source215..225 method
+  static OrenNayarClosure from_ltc_coords(const float3 coords)
+
+eval@227 Source227..235 method
+  OrenNayarData eval(const float3 rand) const
+
+GGXBtdfGt1Closure.fields Source252..255 layout
+struct GGXBtdfGt1Closure {
+  float roughness;
+  float ior;
+  float3 V;
+from_coords@257 Source257..272 method
+  static GGXBtdfGt1Closure from_coords(float3 coords)
+
+eval@274 Source274..297 method
+  GGXBtdfGt1Data eval(float3 Xi) const
+
+burley_sss_translucency@312 Source312..332 method
+float4 burley_sss_translucency(float3 coords)
+
+random_walk_sss_translucency@335 Source335..357 method
+float4 random_walk_sss_translucency(float3 coords)
+
+integrate@365 Source365..383 method
+template<typename F> float4 integrate(const F &func)
+
+integrate@384 Source384..384 declaration
+template float4 integrate<GGXBrdfClosure>(const GGXBrdfClosure &);
+integrate@385 Source385..385 declaration
+template float4 integrate<GGXBsdfClosure>(const GGXBsdfClosure &);
+integrate@386 Source386..386 declaration
+template float4 integrate<GGXBtdfGt1Closure>(const GGXBtdfGt1Closure &);
+integrate@387 Source387..387 declaration
+template float4 integrate<OrenNayarClosure>(const OrenNayarClosure &);
+LUT Source389..407 layout
+struct LUT {
+  [[image(0, read_write, SFLOAT_32_32_32_32)]] image3D image;
+  [[push_constant]] const int type;
+  [[push_constant]] const int3 extent;
+};
+
+/**
+ * Fit an isotropic BSDF to LTC.
+ *
+ * Based on the original code from
+ * [Real-Time Polygonal-Light Shading with Linearly Transformed Cosines]
+ * (https://eheitzresearch.wordpress.com/415-2/)
+ * by Eric Heitz et. al, with modifications:
+ * 1. LTC matrices are initialized with identity matrix instead of with results from neighboring
+ *    pixels, so that we can fit them all in parallel. This works fine for diffuse BSDFs such as
+ *    Oren-Nayar.
+ * 2. Instead of m23, which will amount to 0 in the end, the following code fits with parameters at
+ *    the 4 corners as described in the paper, and ensures that the determinant of M is 1, so that
+ *    we don't need to compute and store `det(M)` additionally.
+LTCFitter.fields Source409..418 layout
+struct LTCFitter {
+  /* Parametric representation. */
+  float m11, m31, m13, m33;
+  float3 X, Y, Z;
+
+  /* Matrix Representation. */
+  float3x3 M;
+  float3x3 invM;
+
+  bool isotropic;
+pack@420 Source420..423 method
+  float4 pack() const
+
+pack_inverse@425 Source425..428 method
+  float4 pack_inverse() const
+
+update@431 Source431..437 method
+  void update()
+
+update@439 Source439..456 method
+  void update(const float4 params)
+
+sample@464 Source464..467 method
+  float3 sample(const float2 rand) const
+
+average_light_dir@470 Source470..491 method
+template<typename T> float3 average_light_dir(const T &lut)
+
+average_light_dir@492 Source492..492 declaration
+template float3 average_light_dir<OrenNayarClosure>(const OrenNayarClosure &);
+init_ltc_fit@494 Source494..513 method
+template<typename BSDF> LTCFitter init_ltc_fit(const BSDF &bsdf)
+
+init_ltc_fit@514 Source514..514 declaration
+template LTCFitter init_ltc_fit<OrenNayarClosure>(const OrenNayarClosure &);
+error_@516 Source516..527 method
+template<typename BSDF> float error_(const LTCFitter &fitter, const BSDF &bsdf, const float3 L)
+
+error_@528 Source528..528 declaration
+template float error_<OrenNayarClosure>(const LTCFitter &, const OrenNayarClosure &, const float3);
+compute_error@530 Source530..553 method
+template<typename BSDF>
+float compute_error(LTCFitter &fitter, const float4 params, const BSDF &bsdf)
+
+compute_error@554 Source554..556 declaration
+template float compute_error<OrenNayarClosure>(LTCFitter &,
+                                               const float4,
+                                               const OrenNayarClosure &);
+NelderMead@561 Source561..674 method
+template<typename Destination>
+float NelderMead(float4 &result,
+                 const float4 start,
+                 const float delta,
+                 const float tolerance,
+                 const int max_iters,
+                 LTCFitter objective_fn,
+                 const Destination &dest)
+
+NelderMead@675 Source675..676 declaration
+template float NelderMead<OrenNayarClosure>(
+    float4 &, const float4, float, float, int, LTCFitter, const OrenNayarClosure &);
+fit_ltc@678 Source678..690 method
+template<typename BSDF> float4 fit_ltc(const float3 coords, const float epsilon = 0.05f)
+
+fit_ltc@691 Source691..691 declaration
+template float4 fit_ltc<OrenNayarClosure>(const float3, const float);
+local_size@693 Source693..726 method
+[[compute]] [[local_size(LUT_WORKGROUP_SIZE, LUT_WORKGROUP_SIZE)]] [[no_fast_math]]
+void comp_main([[global_invocation_id]] const uint3 global_id, [[resource_table]] LUT &lut)
+
+comp@730 Source730..730 declaration
+PipelineCompute comp(comp_main);
+Completed layout41..43 and method45..57,exact reverse aggregate/body text comparison.
+Square/clamp1e-4f..0.9999f/sqrt/source comments/return order retained.1 layout/1 body mapping;0 LUT products.
+2/41 inventory items,39 remaining;partial/no index. Debug dependencies/pragma not retried.
+134 baseline129 complete,2 partial,3 missing;external3 independent. GPL fixed SHA
+0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a/old provenance/native/generation/execution gaps retained.
+No proof/no improve;no compile/test execution/render/extra LUT/merge/push/agents/cross-owner edits;
+std rti/rtc/rtg/rts --unproved unchanged;not humanoc/no execution1:1.
+
+## GGX BRDF evaluation source body:3/41 partial
+Preceding provenance0e155290fe893a5e3b1f82b27b9478ff9c84790b;older provenance retained.
+GGXBrdfData GGXBrdfClosure::eval(float3 Xi) const59..89,no preprocessor condition.
+Full body reverse member-read text comparison exact. Const receiver→&self,Float3 parameter,
+GGXBrdfData return;source constexpr N/value-init brdf={}/local declarations retained verbatim,
+native lowering unresolved. Sample reflection→H→NL>0→weight/VH→Schlick/F82→scale/bias/metal_bias
+assignments exact;no invented values/guards/defaults/approximations. One method/zero layouts;
+existing2 unchanged;3/41 transcribed,38 missing;whole-file audit pending,partial/no index.
+134 baseline129 complete,2 partial,3 missing;external3 independent. Debug dependency gaps not retried.
+GPL fixed SHA0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a/old provenance/generation/native GPU ABI/
+execution gaps retained. No proof/no improve;no compile/test execution/render/LUT products/merge/
+push/agents/cross-owner edits;std rti/rtc/rtg/rts --unproved unchanged;not humanoc/no execution1:1.
+
+## GGX BSDF fields and coordinate constructor:5/41 partial
+Preceding provenanceb683080e1bcef97e984ca33199929fe747d4650d;older provenance retained.
+GGXBsdfClosure fields108..111 float roughness/float ior/float3 V exact order and mapped types.
+static GGXBsdfClosure from_coords(float3 coords)113..136,no preprocessor condition;full body
+reverse aggregate text comparison exact. Parameter mutable copy for source coords assignments;
+source local declarations and ternary retained verbatim,native lowering unverified. square(z),
+clamp sqrt(x)1e-4f..0.9999f,critical_cos, y*2-1,strict y>0 conditional scale,add critical_cos,
+NV clamp/sqrt and roughness→ior→V return exact. No invented guards/defaults/values.
+One method body mapping/one layout;existing3 unchanged;5/41 transcribed,36 missing;partial/no index.
+134 baseline129 complete,2 partial,3 missing;external3 independent. GPL fixed SHA
+0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a/old provenance/generation/native GPU ABI/execution gaps
+retained. Debug dependency gaps not retried. No proof/no improve;no compile/test execution/render/
+LUT products/merge/push/agents/cross-owner edits;std rti/rtc/rtg/rts --unproved unchanged;
+not humanoc/no execution1:1.
+
+## Oren Nayar layout and two coordinate constructors:8/41 partial
+Preceding provenance77d22e77ad31f4852fd3a2b3934ebfb8d988783b;older provenance retained.
+OrenNayarClosure fields202..204 OrenNayar closure/float3 V exact type/order. Static constructors
+from_coords(const float3 coords)206..213/from_ltc_coords(const float3 coords)215..225 unconditional;
+both full reverse aggregate/body text comparisons exact. Raw source const locals retained, value
+const parameter maps immutable Float3. coords x/y/sin_from_cos and ltc from_isotropic_coords→
+roughness/cos_theta→max1e-4f→V→OrenNayar::init closure/V return order unchanged. No invented
+values/guards/defaults. Two methods/one layout;existing5 not duplicated;8/41 transcribed,33 remain,
+partial/no index.134 baseline129 complete,2 partial,3 missing;external3 independent. GPL fixed SHA
+0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a/old provenance/generation/native const/aggregate/GPU ABI/
+execution gaps retained. No proof/no improve;no compile/test execution/render/LUT products/merge/
+push/agents/cross-owner edits;std rti/rtc/rtg/rts --unproved unchanged;not humanoc/no execution1:1.
+
+## GGX BTDF greater-than-one layout/constructor:10/41 partial
+Preceding provenance7b5d9897c9e23836b0c464c49894f303c2ab43f9;older provenance retained.
+GGXBtdfGt1Closure fields252..255 float roughness/float ior/float3 V exact type/order.
+static GGXBtdfGt1Closure from_coords(float3 coords)257..272,no preprocessor condition.
+Full body reverse aggregate text comparison exact;parameter Float3/return type/static receiver
+mapping explicit. Raw source locals/comment preserved, native syntax/aggregate lowering unresolved.
+Square(coords.z),F0 clamp(square(coords.x),1e-4f,0.9999f),ior=(1+F0)/(1-F0),
+NV clamp(1-square(coords.y),1e-4f,0.9999f),sqrt(1-square(NV)),roughness/ior/V return order unchanged.
+One method/one layout;existing8 unchanged;10/41 transcribed,31 remaining;partial/no index.
+134 baseline129 complete,2 partial,3 missing;external3 independent. GPL fixed SHA
+0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a/old provenance/generation/native GPU ABI/execution gaps
+retained. Debug dependency gaps not retried. No proof/no improve;no compile/test execution/render/
+LUT products/merge/push/agents/cross-owner edits;std rti/rtc/rtg/rts --unproved unchanged;
+not humanoc/no execution1:1.
+
+## Burley translucency source function:11/41 partial
+Preceding provenanceefb67c1b66342ee03176248581cec781099ca491;older provenance retained.
+float4 burley_sss_translucency(float3 coords)312..332,no preprocessor condition;target signature
+Float3 parameter/Float4 return,zero receiver. Complete target body byte-identical to source,
+including source local declarations and all comments. radii1/0.2/0.1,SSS_TRANSMIT_LUT_RADIUS,
+exp(-3.6*pow(r,1.11)),exp(-pow(3.4*r,1.6)),square(saturate(0.5+r/0.6)),mix order,
+profile*=saturate(1-pow5f(coords.x)),float4(profile,0) exact source coefficients/operations/order.
+Source fitted formula not newly approximated;no evaluation/LUT data generated. Native declarations/
+intrinsics/constant binding/lowering unverified. One method/zero layouts;existing10 unchanged;
+11/41 transcribed,30 remaining;whole-file audit pending,partial/no index.
+134 baseline129 complete,2 partial,3 missing;external3 independent. GPL fixed SHA
+0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a/old provenance/generation/native GPU ABI/execution gaps
+retained. Debug dependency gaps not retried. No proof/no improve;no compile/test execution/render/
+LUT products/merge/push/agents/cross-owner edits;std rti/rtc/rtg/rts --unproved unchanged;
+not humanoc/no execution1:1.
+
+## Random-walk translucency newly transcribed:12/41 partial
+Preceding provenance9bbeedaa3140385c330c07ed4d65d6cb2a3619c2;older provenance retained.
+float4 random_walk_sss_translucency(float3 coords)335..357,no preprocessor condition.
+Target method absent before write;NEW source-to-target writing,not pre-existing equal body exemption.
+After write full captured target body exact source comparison. Float3 parameter/Float4 return;
+raw source local declarations/comments retained, native syntax/intrinsics/constant binding unresolved.
+Source radii1/0.2/0.1,scale0.31/0.47/0.32,exponent-22/-5.8/-0.5,three ordered r.r/r.g/r.b
+exp-dot operations,saturate(profile-0.1),pow5f mask,float4(profile,0) unchanged. Source manual fit
+not new approximation;no evaluation or LUT products. Prior Burley similarly newly written then
+compared,not existing target reuse. One new method/zero layouts;existing11 not duplicated;
+12/41 transcribed,29 remain;whole-file audit pending,partial/no index.
+134 baseline129 complete,2 partial,3 missing;external3 independent. GPL fixed SHA
+0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a/old provenance/generation/native GPU ABI/execution gaps
+retained. Debug dependency gaps not retried. No proof/no improve;no compile/test execution/render/
+LUT products/merge/push/agents/cross-owner edits;std rti/rtc/rtg/rts --unproved unchanged;
+not humanoc/no execution1:1.
+
+## GGX BTDF greater-than-one evaluation newly written:13/41 partial
+Preceding provenance072b510c10bd3efb3f864d2d0b8726c99fdcdfd9;older provenance retained.
+GGXBtdfGt1Data GGXBtdfGt1Closure::eval(float3 Xi) const274..297,unconditional.
+NEW source writing,not existing-body exemption;const receiver→&self/Float3 parameter/return unchanged.
+Complete body reverse text comparison exact after four precise full-expression member-read changes:
+sample_refraction V/roughness/ior;normalize ior*L+V;dot(H,V);eval_refraction V/roughness/ior.
+All non-edit text unchanged;source constexpr N/btdf={}/Thickness{} retained,not invented initializers.
+Strict NL<0,half vector/HV,Schlick saturate pow5f,refraction weight/transmission_factor sequence exact.
+Raw syntax/intrinsics/native reference/aggregate lowering unverified. One method/zero layouts;
+existing12 unchanged;13/41 transcribed,28 remaining;whole-file audit pending,partial/no index.
+134 baseline129 complete,2 partial,3 missing;external3 independent. GPL fixed SHA
+0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a/old provenance/generation/native GPU ABI/execution gaps
+retained. Debug dependency gaps not retried. No proof/no improve;no compile/test execution/render/
+LUT products/merge/push/agents/cross-owner edits;std rti/rtc/rtg/rts --unproved unchanged;
+not humanoc/no execution1:1.
+
+## Oren Nayar evaluation newly written:14/41 partial
+Preceding provenance219ce6845d9711ce66cf166b3e37bb473031b76e;older provenance retained.
+OrenNayarData OrenNayarClosure::eval(const float3 rand) const227..235,no preprocessor condition.
+NEW source-to-target writing,not existing-body exemption. Const receiver→&self,immutable Float3
+parameter,OrenNayarData return. Four exact member-read edits: max(V.z),single_scatter closure/V,
+E(nv),E(nl). Full reverse body comparison exact,all non-edit text retained. Raw const locals and
+positional two-expression aggregate return unchanged;native syntax/aggregate lowering unverified.
+Sample hemisphere→max(L.z,0)→max(V.z,0)→single_scatter(L,V,nl,nv) then product
+saturate(1-E(nv))*saturate(1-E(nl)) exact;no invented values or altered boundaries.
+One method/zero layouts;existing13 unchanged;14/41 transcribed,27 remain;partial/no index.
+134 baseline129 complete,2 partial,3 missing;external3 independent. GPL fixed SHA
+0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a/old provenance/generation/native GPU ABI/execution gaps
+retained. Debug dependency gaps not retried. No proof/no improve;no compile/test execution/render/
+LUT products/merge/push/agents/cross-owner edits;std rti/rtc/rtg/rts --unproved unchanged;
+not humanoc/no execution1:1.
+
+## LUT resource layout newly written:15/41 partial
+Preceding provenanceb708d17a31c850e6e5d000f587e42b8528fe9297;older provenance retained.
+struct LUT389..393,no preprocessor condition. Old inventory range389..407 erroneously included
+subsequent LTC description;corrected to exact layout,description remains whole-file audit pending.
+NEW source-to-target layout writing,not existing-body exemption. Three fields in exact source order:
+image3D→Image3D image, image(0,read_write,SFLOAT_32_32_32_32);const int type→Int lut_type
+explicit reserved-name mapping,push_constant;const int3 extent→Int3 extent,push_constant.
+All qualifiers/format/access/index retained per-field metadata. Native const/resource format/
+push-constant ABI unverified;原生聚合适配未验 retained unchanged. No allocation/writes/LUT products.
+Zero methods/one layout;existing14 unchanged;15/41 transcribed,26 remaining;partial/no index.
+134 baseline129 complete,2 partial,3 missing;external3 independent. GPL fixed SHA
+0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a/old provenance/generation/native GPU ABI/execution gaps
+retained. Debug dependency gaps not retried. No proof/no improve;no compile/test execution/render/
+LUT products/merge/push/agents/cross-owner edits;std rti/rtc/rtg/rts --unproved unchanged;
+not humanoc/no execution1:1.
+
+## LTC fitter layout and two pack methods newly written:18/41 partial
+Preceding provenance0a7a8b307aa8e48bd2d4e75a9c03cc89c70f94fe;older provenance retained.
+LTCFitter fields409..418, float4 pack() const420..423,float4 pack_inverse() const425..428,
+no preprocessor conditions. ALL THREE NEW source-to-target writing,not existing-body exemption.
+Comma fields expanded in source order m11/m31/m13/m33/X/Y/Z/M/invM/isotropic;Float/Float3/
+Float3x3/bool types exact,source comments retained;no invented initialization. Const receiver→&self,
+Float4 return;pack four arguments unchanged order,pack_inverse same ltc call. Each full body reverse
+member-read comparison exact. 原生聚合适配未验 and native matrix/member/constructor/GPU ABI/
+generation/execution gaps retained. Two methods/one layout;existing15 unchanged;18/41 transcribed,
+23 remaining;whole-file audit pending,partial/no index.134 baseline129 complete,2 partial,3 missing;
+external3 independent. GPL fixed SHA0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a/old provenance
+retained. Debug dependencies not retried. No proof/no improve;no compile/test execution/render/LUT
+products/merge/push/agents/cross-owner edits;std rti/rtc/rtg/rts --unproved unchanged;
+not humanoc/no execution1:1.
+
+## LTC fitter update newly written:19/41 partial
+Preceding provenance3bce5729377f2f159ab93d192acb8a746fd1baea;older provenance retained.
+void LTCFitter::update()431..437,no preprocessor condition. NEW source writing,not exemption.
+Nonconst receiver→&mut self,void→unit. Exact positional member-read/write edits reverse to complete
+source body;all non-edit intervals unchanged. Source const m22=1/(m11*m33-m31*m13),float3x3(X,Y,Z)
+times float3x3(m11,0,m31,0,m22,0,m13,0,m33),M then invM=inverse(M) order exact;no guard/initial
+value introduced. 原生聚合适配未验/native const/matrix constructor/GPU ABI/generation/execution gaps
+retained. One method/zero layouts;existing18 unchanged;19/41 transcribed,22 remain;partial/no index.
+134 baseline129 complete,2 partial,3 missing;external3 independent. GPL fixed SHA
+0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a/old provenance retained;Debug dependencies not retried.
+No proof/no improve;no compile/test execution/render/LUT products/merge/push/agents/cross-owner
+edits;std rti/rtc/rtg/rts --unproved unchanged;not humanoc/no execution1:1.
+
+## LTC sample newly written:20/41 partial
+Preceding provenancec08972b804dd8fdf23d423d087c8ff3f1f2165ac;older provenance retained.
+float3 LTCFitter::sample(const float2 rand) const464..467,no preprocessor condition.
+NEW source writing,not existing-body exemption;const receiver→&self,immutable Float2 argument,
+Float3 return. Full body reverse member-read comparison exact,ltc::sample(M,rand) argument order
+unchanged;only M→self.M. No new values/branches. 原生聚合适配未验/native ltc sampling/matrix ABI/
+generation/execution gaps retained. One method/zero layouts;existing19 unchanged;20/41 transcribed,
+21 remain;whole-file audit pending,partial/no index.134 baseline129 complete,2 partial,3 missing;
+external3 independent. GPL fixed SHA0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a/old provenance
+retained;Debug dependencies not retried. No proof/no improve;no compile/test execution/render/LUT
+products/merge/push/agents/cross-owner edits;std rti/rtc/rtg/rts --unproved unchanged;
+not humanoc/no execution1:1.
+
+## LTC parameter update newly written:21/41 partial
+Preceding provenanced47a8527c2ca3b1bff93b42a4b30edc590ef3af8;older provenance retained.
+void LTCFitter::update(const float4 params)439..456,unconditional;NEW source writing,not exemption.
+Target update_params explicit overload suffix,mutable receiver/immutable Float4 value/void→unit.
+Full positional reverse member-read/write and update-call body comparison exact;all non-edit text
+unchanged. Source constexpr MIN_ALPHA=0.0001f/max(params.x,MIN_ALPHA),isotropic inverse square
+m33/m13=0/m31=0 versus params.y/z/w order,final update() unchanged. No values/guards added.
+原生聚合适配未验/native constexpr/overload caller adaptation/GPU ABI/generation/execution gaps
+retained. One method/zero layouts;existing20 unchanged;21/41 transcribed,20 remain;partial/no index.
+134 baseline129 complete,2 partial,3 missing;external3 independent. GPL fixed SHA
+0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a/old provenance retained;Debug dependencies not retried.
+No proof/no improve;no compile/test execution/render/LUT products/merge/push/agents/cross-owner
+edits;std rti/rtc/rtg/rts --unproved unchanged;not humanoc/no execution1:1.

@@ -1,0 +1,424 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/shaders/eevee_shadow_tracing.bsl.hh
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+// PARTIAL: text transcription only; native types/ABI/bindings/lowering/execution unverified.
+use super::gpu_types::*;
+use super::gpu_intrinsics::*;
+use super::shared::*;
+use super::eevee_shadow::*;
+use super::eevee_light_lib::*;
+use super::eevee_uniform::*;
+use super::eevee_sampling_lib::*;
+use super::eevee_thickness_lib::*;
+use super::eevee_shadow_tilemap_lib::*;
+
+// Source L31; static constexpr is a module constant spelling, binding unverified.
+pub const SHADOW_TRACING_INVALID_HISTORY: Float = FLT_MAX;
+
+// Source L33..44
+pub struct ShadowMapTracingState {
+    pub occluder_history: Float2,
+    pub occluder_slope: Float,
+    pub ray_step_mul: Float,
+    pub ray_step_bias: Float,
+    pub ray_time: Float,
+    pub hit: bool,
+}
+
+// Source L58..66
+pub struct ShadowTracingSample {
+    pub occluder: Float2,
+    pub skip_sample: bool,
+}
+
+// Source L145..152
+pub struct ShadowRayDirectional {
+    pub origin: Float3,
+    pub direction: Float3,
+    pub local_ray_up: Float3,
+    pub light: LightData,
+}
+
+// Source L221..230
+pub struct ShadowRayPunctual {
+    pub origin: Float3,
+    pub direction: Float3,
+    pub local_ray_up: Float3,
+    pub light_tilemap_index: Int,
+    pub light: LightData,
+}
+
+// Source L46..56
+pub fn shadow_map_trace_init(mut sample_count: Int, mut step_offset: Float) -> ShadowMapTracingState {
+    let mut state: ShadowMapTracingState = source_uninitialized::<ShadowMapTracingState>();
+    state.occluder_history = float2(SHADOW_TRACING_INVALID_HISTORY);
+    state.occluder_slope = SHADOW_TRACING_INVALID_HISTORY;
+    /* We trace the ray in reverse. From 1.0 (light) to 0.0f (shading point). */
+    state.ray_step_mul = - 1.0f / float(sample_count);
+    state.ray_step_bias = 1.0f + step_offset * state.ray_step_mul;
+    state.hit = false;
+    return state;
+}
+
+// Source L74..113
+pub fn shadow_map_trace_hit_check(state: &mut ShadowMapTracingState, mut samp: ShadowTracingSample, mut is_last_sample: bool) {
+    let mut is_behind_occluder: bool = samp.occluder.y > 1e-6f;
+    if samp.skip_sample {
+        /* Skip empty tiles since they do not contain actual depth information.
+     * Not doing so would change the z gradient history. */
+    } else if state.occluder_history.x == SHADOW_TRACING_INVALID_HISTORY {
+        /* First sample, regular depth compare since we do not have history values. */
+        state.hit = is_behind_occluder || (is_last_sample && (samp.occluder.x > state.ray_time));
+        state.occluder_history = samp.occluder;
+    } else if is_behind_occluder && (state.occluder_slope != SHADOW_TRACING_INVALID_HISTORY) {
+        /* Extrapolate last known valid occluder and check if it crossed the ray.
+     * Note that we only want to check if the extrapolated occluder is above the ray at a certain
+     * time value, we don't actually care about the correct value. So we replace the complex
+     * problem of trying to get the extrapolation in shadow map space into the extrapolation at
+     * ray_time in ray space. This is equivalent as both functions have the same roots. */
+        let mut delta_time: Float = state.ray_time - state.occluder_history.x;
+        let mut extrapolated_occluder_y: Float = abs(state.occluder_history.y) + state.occluder_slope * delta_time;
+        /* NOTE: We use the absolute of the function to account for all occluders configurations.
+     * The test just checks if it doesn't extrapolate in the other Y region. */
+        state.hit = extrapolated_occluder_y < 0.0f;
+    } else {
+        /* Compute current occluder slope and record history for when the ray goes behind a surface. */
+        let mut delta: Float2 = samp.occluder - state.occluder_history;
+        /* Clamping the slope to a minimum avoid light leaking. */
+        /* TODO(@fclem): Expose as parameter? */
+        let min_slope: Float = tan(M_PI * 0.25f);
+        state.occluder_slope = max(min_slope, abs(delta.y / delta.x));
+        state.occluder_history = samp.occluder;
+        /* Intersection test. Intersect if above the ray time. */
+        state.hit = is_behind_occluder || (is_last_sample && (samp.occluder.x > state.ray_time));
+    }
+}
+
+// Source L155..185
+pub fn shadow_ray_generate_directional(mut light: LightData, mut random_2d: Float2, mut lP: Float3, mut texel_radius: Float, mut soft_shadow_scale: Float) -> ShadowRayDirectional {
+    let mut clip_near: Float = orderedIntBitsToFloat(light.clip_near);
+    /* Assumed to be non-null. */
+    let mut dist_to_near_plane: Float = - lP.z - clip_near;
+    /* Trace in a radius that is covered by low resolution page inflation. */
+    let mut max_tracing_distance: Float = texel_radius * float(SHADOW_PAGE_RES << SHADOW_TILEMAP_LOD);
+    let mut max_tracing_angle_cos: Float = cos_from_tan(max_tracing_distance / dist_to_near_plane);
+    /* Taking max of cosines to get the minimum of the angles. */
+    let mut shadow_angle_cos: Float = max(light.sun.shadow_angle_cos, max_tracing_angle_cos);
+    /* Light shape is 1 unit away from the shading point. */
+    let mut direction: Float3 = sample_uniform_cone(random_2d, shadow_angle_cos);
+    let mut shadow_space_light_direction: Float3 = transform_direction_transposed(light.object_to_world, float3(light.sun.direction));
+    direction = spherical_interpolate(shadow_space_light_direction, direction, soft_shadow_scale);
+    /* It only make sense to trace where there can be occluder. Clamp by distance to near plane. */
+    direction *= max(texel_radius, dist_to_near_plane / direction.z);
+    let mut ray: ShadowRayDirectional = source_uninitialized::<ShadowRayDirectional>();
+    ray.origin = lP;
+    ray.direction = direction;
+    ray.light = light;
+    /* TODO(fclem): We can simplify this using the ray direction construction. */
+    ray.local_ray_up = safe_normalize(cross(cross(float3(0.0f, 0.0f, - 1.0f), ray.direction), ray.direction));
+    return ray;
+}
+
+// Source L187..208
+pub fn shadow_map_trace_sample_directional(srd: &mut ShadowRenderData, mut state: ShadowMapTracingState, ray: &mut ShadowRayDirectional) -> ShadowTracingSample {
+    /* Ray position is ray local position with origin at light origin. */
+    let mut ray_pos: Float3 = ray.origin + ray.direction * state.ray_time;
+    let mut coord: ShadowCoordinates = shadow_directional_coordinates(ray.light, ray_pos);
+    let mut depth: Float = srd.read_depth(coord);
+    /* Distance from near plane. */
+    let mut clip_near: Float = orderedIntBitsToFloat(ray.light.clip_near);
+    let mut occluder_pos: Float3 = float3(ray_pos.xy, - depth - clip_near);
+    /* Transform to ray local space. */
+    let mut ray_local_occluder: Float3 = occluder_pos - ray.origin;
+    let mut samp: ShadowTracingSample = source_uninitialized::<ShadowTracingSample>();
+    samp.occluder.x = dot(ray_local_occluder, ray.direction) / length_squared(ray.direction);
+    samp.occluder.y = dot(ray_local_occluder, ray.local_ray_up);
+    samp.skip_sample = (depth == - 1.0f);
+    return samp;
+}
+
+// Source L233..296
+pub fn shadow_ray_generate_punctual(mut light: LightData, mut random_2d: Float2, mut lP: Float3, mut soft_shadow_scale: Float) -> ShadowRayPunctual {
+    if light.type_ == LIGHT_RECT {
+        random_2d = random_2d * 2.0f - 1.0f;
+    } else {
+        random_2d = sample_disk(random_2d);
+    }
+    random_2d *= soft_shadow_scale;
+    let mut clip_near: Float = intBitsToFloat(light.clip_near);
+    let mut shape_radius: Float = light.spot.local.shadow_radius;
+    /* Clamp to a minimum value to avoid `local_ray_up` being degenerate. Could be revisited as the
+   * issue might reappear at different zoom level. */
+    shape_radius = max(0.00002f, shape_radius);
+    let mut point_on_light_shape: Float3 = source_uninitialized::<Float3>();
+    if is_area_light(light.type_) {
+        random_2d *= light.area.size * light.area.shadow_scale;
+        point_on_light_shape = float3(random_2d, 0.0f);
+    } else {
+        let mut dist: Float = source_uninitialized::<Float>();
+        let mut lL: Float3 = normalize_and_get_length(lP, &mut dist);
+        /* Disk rotated towards light vector. */
+        let mut right: Float3 = source_uninitialized::<Float3>();
+        let mut up: Float3 = source_uninitialized::<Float3>();
+        make_orthonormal_basis(lL, &mut right, &mut up);
+        if is_sphere_light(light.type_) {
+            shape_radius = light_sphere_disk_radius(shape_radius, dist);
+        }
+        random_2d *= shape_radius;
+        point_on_light_shape = right * random_2d.x + up * random_2d.y;
+    }
+    /* Avoid numerical issue when random point is exactly on the light center. */
+    if length_squared(point_on_light_shape) < 1e-8f {
+        point_on_light_shape = float3(1e-6f);
+    }
+    let mut direction: Float3 = point_on_light_shape - lP;
+    let mut shadow_position: Float3 = light.local.local.shadow_position;
+    /* Clip the ray to not cross the near plane.
+   * Avoid traces that starts on tiles that have not been queried, creating noise. */
+    let mut clip_distance: Float = max(0.0f, length(lP - shadow_position) - clip_near);
+    /* Still clamp to a minimal size to avoid issue with zero length vectors. */
+    direction *= saturate(1e-6f + clip_distance * inversesqrt(length_squared(direction)));
+    /* Compute the ray again. */
+    let mut ray: ShadowRayPunctual = source_uninitialized::<ShadowRayPunctual>();
+    /* Transform to shadow local space. */
+    ray.origin = lP - shadow_position;
+    ray.direction = direction + shadow_position * soft_shadow_scale;
+    ray.light_tilemap_index = light.tilemap_index;
+    ray.local_ray_up = safe_normalize(cross(cross(ray.origin, ray.direction), ray.direction));
+    ray.light = light;
+    return ray;
+}
+
+// Source L298..318
+pub fn shadow_map_trace_sample_punctual(srd: &mut ShadowRenderData, mut state: ShadowMapTracingState, ray: &mut ShadowRayPunctual) -> ShadowTracingSample {
+    let mut receiver_pos: Float3 = ray.origin + ray.direction * state.ray_time;
+    let mut face_id: Int = shadow_punctual_face_index_get(receiver_pos);
+    let mut face_pos: Float3 = shadow_punctual_local_position_to_face_local(face_id, receiver_pos);
+    let mut coord: ShadowCoordinates = shadow_punctual_coordinates(ray.light, face_pos, face_id);
+    let mut radial_occluder_depth: Float = srd.read_depth(coord);
+    let mut occluder_pos: Float3 = receiver_pos * (radial_occluder_depth / length(receiver_pos));
+    /* Transform to ray local space. */
+    let mut ray_local_occluder: Float3 = occluder_pos - ray.origin;
+    let mut samp: ShadowTracingSample = source_uninitialized::<ShadowTracingSample>();
+    samp.occluder.x = dot(ray_local_occluder, ray.direction) / length_squared(ray.direction);
+    samp.occluder.y = dot(ray_local_occluder, ray.local_ray_up);
+    samp.skip_sample = (radial_occluder_depth == - 1.0f);
+    return samp;
+}
+
+// Source L333..353
+pub fn shadow_pcf_offset(mut L: Float3, mut Ng: Float3, mut random: Float2) -> Float3 {
+    /* Angle between Light and normal. */
+    let mut cos_theta: Float = abs(dot(L, Ng));
+    let mut sin_theta: Float = sin_from_cos(cos_theta);
+    /* Slope of the receiver plane with respect to light direction. Equal to `tan(theta)`.
+   * Stop at 45 degrees angle to avoid large bias and peter panning artifacts. */
+    let mut cone_height: Float = saturate(sin_theta * safe_rcp(cos_theta));
+    /* We choose a random disk distribution because it is rotationally invariant.
+   * This saves us the trouble of getting the correct orientation for punctual. */
+    let mut distance_to_center: Float = sqrt(random.x);
+    let mut disk_sample: Float2 = sample_circle(random.y) * distance_to_center;
+    /* Set the samples on a cone up to 45 degree. */
+    let mut cone_sample: Float3 = float3(disk_sample, distance_to_center * cone_height);
+    /* Setup the cone around the light vector. */
+    let mut pcf_offset: Float3 = from_up_axis(L) * cone_sample;
+    /* Offset the cone in normal direction to avoid self shadowing
+   * when angle is greater than 45 degrees. */
+    pcf_offset += Ng * saturate(sin_theta - cos_theta);
+    return pcf_offset;
+}
+
+// Source L360..410
+pub fn shadow_texel_radius_at_position(uni: &Uniform, views: &View, mut light: LightData, is_directional: bool, mut P: Float3) -> Float {
+    /* For direction, footprint of the sampled clipmap (or cascade) at the given position.
+   * For punctual, footprint of the tilemap at given position scaled by the LOD level.
+   * Each of these a smooth upper bound estimation (will transition smoothly to the next level). */
+    let mut scale: Float = 1.0f;
+    if is_directional {
+        let mut lP: Float3 = transform_direction_transposed(light.object_to_world, P);
+        lP -= light.position();
+        let mut sun: LightSunData = light.sun;
+        if light.type_ == LIGHT_SUN {
+            /* Simplification of `coverage_get(shadow_directional_level_fractional)`.
+       * Do not apply the narrowing since we want the size of the tilemap (not its application
+       * radius). */
+            scale = length(lP) * 2.0f;
+            scale = max(scale * exp2(light.lod_bias), exp2(light.lod_min));
+            scale = clamp(scale, exp2(float(sun.clipmap_lod_min)), exp2(float(sun.clipmap_lod_max)));
+        } else {
+            /* Uniform distribution everywhere. No distance scaling.
+       * shadow_directional_level_fractional returns the cascade level, but all levels have the
+       * same density as the level 0. So the effective density only depends on the `lod_bias`. */
+            scale = exp2(float(sun.clipmap_lod_min));
+        }
+    } else {
+        let view: ViewMatrices = views.get(0);
+        let mut lP: Float3 = light_world_to_local_point(light, P);
+        lP -= light.local.local.shadow_position;
+        /* Simplification of `exp2(shadow_punctual_level_fractional)`. */
+        scale = shadow_punctual_pixel_ratio(light, lP, view.is_perspective(), view.z_distance(P), uni.uniform_buf.shadow.film_pixel_radius);
+        /* This gives the size of pixels at Z = 1. */
+        scale = 1.0f / scale;
+        scale = min(scale, float(1 << SHADOW_TILEMAP_LOD));
+        /* Now scale by distance to the light. */
+        scale *= reduce_max(abs(lP));
+    }
+    /* Pixel bounding radius inside a tilemap of unit scale.
+   * Take only half of it because we want the radius and not the diameter. */
+    let texel_radius: Float = M_SQRT2 / SHADOW_MAP_MAX_RES;
+    return texel_radius * scale;
+}
+
+// Source L419..434
+pub fn shadow_normal_offset(mut Ng: Float3, mut L: Float3, mut texel_radius: Float) -> Float {
+    /* Attenuate depending on light angle. */
+    let mut cos_theta: Float = abs(dot(Ng, L));
+    let mut slope_offset: Float = sin_from_cos(cos_theta);
+    /* Ng might have been quantized. Compensate the error by scaling the offset. */
+    let max_angular_quantization_error: Float = 0.534f;
+    /* Radians. */
+    let max_error_cos_inv: Float = 1.0f / cos(max_angular_quantization_error);
+    /* The scaling is only to fix the self shadowing we need another bias for shadowing of adjacent
+   * polygons. */
+    let max_error_adjacent_polygon: Float = 0.195f;
+    /* Eye-balled. */
+    let mut biased_offset: Float = slope_offset * max_error_cos_inv + max_error_adjacent_polygon;
+    return biased_offset * texel_radius;
+}
+
+// Source L436..450
+pub fn shadow_terminator_offset(mut N: Float3, mut L: Float3, mut shadow_terminator_normal_offset: Float, mut shadow_terminator_geometry_offset: Float) -> Float {
+    let offset_cutoff: Float = shadow_terminator_geometry_offset;
+    if shadow_terminator_geometry_offset == 0.0f {
+        return 0.0f;
+    }
+    let mut cos_theta: Float = dot(N, L);
+    let offset_amount: Float = saturate(1.0f - cos_theta / offset_cutoff);
+    return offset_amount * shadow_terminator_normal_offset;
+}
+
+// Source L456..553
+pub fn shadow_eval(srd: &mut ShadowRenderData, mut light: LightData, is_directional: bool, is_transmission: bool, mut is_translucent_with_thickness: bool, mut frag_co: Float2, mut thickness: Thickness, mut P: Float3, mut Ng: Float3, mut N: Float3, mut terminator_normal_offset: Float, mut terminator_geometry_offset: Float, mut soft_shadow_scale: Float, mut ray_count: Int, mut ray_step_count: Int) -> Float {
+    /* Case of surfel light eval. */
+    let mut random_shadow_3d: Float3 = float3(0.5f);
+    let mut random_pcf_2d: Float2 = float2(0.0f);
+    if srd.constants.shadow_random /* [[static_branch]] */ {
+        random_shadow_3d = srd.util_tx.fetch(frag_co, UTIL_BLUE_NOISE_LAYER).rgb;
+        random_pcf_2d = random_shadow_3d.xy;
+        if ! srd.constants.shadow_static_noise /* [[static_branch]] */ {
+            random_shadow_3d = fract(random_shadow_3d + srd.sampling.rng_3D_get(SAMPLING_SHADOW_U));
+            random_pcf_2d = fract(random_pcf_2d + srd.sampling.rng_2D_get(SAMPLING_SHADOW_X));
+        }
+    }
+    let mut distance_to_shadow: Float = source_uninitialized::<Float>();
+    /* Direction towards the shadow center (punctual) or direction (direction).
+   * Not the same as the light vector if the shadow is jittered. */
+    let mut L: Float3 = source_uninitialized::<Float3>();
+    if is_directional {
+        L = light.z_axis();
+    } else {
+        L = light.position() + light.local.local.shadow_position - P;
+        L = normalize_and_get_length(L, &mut distance_to_shadow);
+    }
+    let mut is_facing_light: bool = (dot(Ng, L) > 0.0f);
+    /* Still bias the transmission surfaces towards the light if they are facing away. */
+    let mut N_bias: Float3 = if (is_transmission && ! is_facing_light) { reflect(Ng, L) } else { Ng };
+    /* Shadow map texel radius at the receiver position. */
+    let mut texel_radius: Float = shadow_texel_radius_at_position(&srd.uniforms, &srd.views, light, is_directional, P);
+    if is_transmission && ! is_facing_light {
+        /* Ideally, we should bias using the chosen ray direction. In practice, this conflict with our
+     * shadow tile usage tagging system as the sampling position becomes heavily shifted from the
+     * tagging position. This is the same thing happening with missing tiles with large radii. */
+        P += abs(if is_directional { thickness.value() } else { min(thickness.value(), distance_to_shadow - 0.01f) }) * L;
+    }
+    /* Avoid self intersection with respect to numerical precision. */
+    P = offset_ray(P, N_bias);
+    /* Stochastic Percentage Closer Filtering. */
+    P += (light.filter_radius * texel_radius) * shadow_pcf_offset(L, Ng, random_pcf_2d);
+    /* Add normal bias to avoid aliasing artifacts. */
+    P += N_bias * shadow_normal_offset(Ng, L, texel_radius);
+    /* Bias more to avoid terminator artifacts. */
+    P += N * shadow_terminator_offset(N, L, terminator_normal_offset, terminator_geometry_offset);
+    let mut lP: Float3 = if is_directional { light_world_to_local_direction(light, P) } else { light_world_to_local_point(light, P) };
+    let mut lNg: Float3 = light_world_to_local_direction(light, Ng);
+    /* Invert horizon clipping. */
+    lNg = if (is_transmission) { - lNg } else { lNg };
+    /* Don't do a any horizon clipping in this case as the closure is lit from both sides. */
+    lNg = if (is_transmission && is_translucent_with_thickness) { float3(0.0f) } else { lNg };
+    let mut surface_hit: Float = 0.0f;
+    {
+        let mut ray_index: Int = 0;
+        while ray_index < ray_count && ray_index < SHADOW_MAX_RAY {
+            let mut random_ray_2d: Float2 = fract(random::hammersley_2d(ray_index, ray_count) + random_shadow_3d.xy);
+            let mut has_hit: bool = source_uninitialized::<bool>();
+            if is_directional {
+                let mut clip_ray: ShadowRayDirectional = shadow_ray_generate_directional(light, random_ray_2d, lP, texel_radius, soft_shadow_scale);
+                has_hit = shadow_map_trace_directional(srd, clip_ray, ray_step_count, random_shadow_3d.z);
+            } else {
+                let mut clip_ray: ShadowRayPunctual = shadow_ray_generate_punctual(light, random_ray_2d, lP, soft_shadow_scale);
+                has_hit = shadow_map_trace_punctual(srd, clip_ray, ray_step_count, random_shadow_3d.z);
+            }
+            surface_hit += float(has_hit);
+            ray_index += 1;
+        }
+    }
+    /* Average samples. */
+    return saturate(1.0f - surface_hit / float(ray_count));
+}
+
+// Source L121..137
+pub fn shadow_map_trace_directional(srd: &mut ShadowRenderData, mut ray: ShadowRayDirectional, mut sample_count: Int, mut step_offset: Float) -> bool {
+    let mut state: ShadowMapTracingState = shadow_map_trace_init(sample_count, step_offset);
+    {
+        let mut i: Int = 0;
+        while (i <= sample_count) && (i <= SHADOW_MAX_STEP) && (state.hit == false) {
+            /* Saturate to always cover the shading point position when i == sample_count. */
+            state.ray_time = square(saturate(float(i) * state.ray_step_mul + state.ray_step_bias));
+            let mut samp: ShadowTracingSample = shadow_map_trace_sample_directional(srd, state, &mut ray);
+            shadow_map_trace_hit_check(&mut state, samp, i == sample_count);
+            i += 1;
+        }
+    }
+    return state.hit;
+}
+
+// Source L121..137
+pub fn shadow_map_trace_punctual(srd: &mut ShadowRenderData, mut ray: ShadowRayPunctual, mut sample_count: Int, mut step_offset: Float) -> bool {
+    let mut state: ShadowMapTracingState = shadow_map_trace_init(sample_count, step_offset);
+    {
+        let mut i: Int = 0;
+        while (i <= sample_count) && (i <= SHADOW_MAX_STEP) && (state.hit == false) {
+            /* Saturate to always cover the shading point position when i == sample_count. */
+            state.ray_time = square(saturate(float(i) * state.ray_step_mul + state.ray_step_bias));
+            let mut samp: ShadowTracingSample = shadow_map_trace_sample_punctual(srd, state, &mut ray);
+            shadow_map_trace_hit_check(&mut state, samp, i == sample_count);
+            i += 1;
+        }
+    }
+    return state.hit;
+}
+
+// Source L210..213; source-only declaration, not executable.
+pub const SOURCE_INSTANCE_SHADOW_MAP_TRACE_DIRECTIONAL: &str = "template bool shadow_map_trace<ShadowRayDirectional>(ShadowRenderData &,\n                                                     ShadowRayDirectional,\n                                                     int,\n                                                     float);";
+// Source L320..323; source-only declaration, not executable.
+pub const SOURCE_INSTANCE_SHADOW_MAP_TRACE_PUNCTUAL: &str = "template bool shadow_map_trace<ShadowRayPunctual>(ShadowRenderData &,\n                                                  ShadowRayPunctual,\n                                                  int,\n                                                  float);";
+// Source header directives; provenance only, not executable dependencies.
+pub const SOURCE_HEADER_DIRECTIVES: &str = "#pragma once\n#include \"draw_math_geom.bsl.hh\"\n#include \"draw_view.bsl.hh\"\n#include \"eevee_light_lib.bsl.hh\"\n#include \"eevee_sampling_lib.bsl.hh\"\n#include \"eevee_shadow.bsl.hh\"\n#include \"eevee_thickness_lib.bsl.hh\"\n#include \"eevee_uniform.bsl.hh\"\n#include \"gpu_shader_math_base.bsl.hh\"\n#include \"gpu_shader_math_matrix_construct.bsl.hh\"\n#include \"gpu_shader_math_rotation.bsl.hh\"\n#include \"gpu_shader_math_vector_safe.bsl.hh\"\n#include \"gpu_shader_ray_utils.bsl.hh\"\n#include \"gpu_shader_sampling.bsl.hh\"";
+
+// Deviations required by target text structure:
+// The template expands only at the two source-declared ray types; overloads get
+// directional/punctual names. Source non-const references retain &mut, including
+// srd and sample ray; value ray parameters become mutable local parameter values.
+// C++ local declarations become typed let; no-init declarations remain symbolic
+// source_uninitialized without helper implementations or invented values. ray_time
+// is deliberately not initialized in shadow_map_trace_init (the source does not).
+// Scoped signed while loops retain exact bounds/update order, including both source
+// caps SHADOW_MAX_STEP/SHADOW_MAX_RAY and state.hit stopping condition; no new caps.
+// Ternaries become if expressions; output arguments use explicit mutable references.
+// Source P remains a mutable value parameter, no extra P_in copy/initialization.
+// Native bit conversions retain source spellings; LightData.type uses existing
+// target field type_. static_branch attributes are source metadata only.
+// Resource aliases, value copies, GPU vector/swizzle operations, output-intrinsic
+// conventions (normalize_and_get_length/make_orthonormal_basis), native linking,
+// constant binding and ABI/lowering/execution remain blocked or unverified.

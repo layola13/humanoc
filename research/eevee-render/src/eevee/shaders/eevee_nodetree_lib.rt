@@ -1,0 +1,1653 @@
+// SPDX-FileCopyrightText: 2022-2023 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/shaders/eevee_nodetree_lib.bsl.hh
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+// PARTIAL: source inventory present; text correspondence only; no proof / no improve.
+// Source ranges and representation status: docs/eevee/nodetree-inventory.json.
+use super::gpu_types::*;
+use super::gpu_intrinsics::*;
+use super::shared::*;
+use super::eevee_nodetree::*;
+use super::eevee_nodetree_closures_lib::*;
+use super::eevee_pipeline::*;
+use super::eevee_uniform::*;
+use super::eevee_sampling_lib::*;
+use super::eevee_shadow::*;
+use super::eevee_utility_tx::*;
+use super::eevee_thickness_lib::*;
+use super::eevee_hiz::*;
+use super::eevee_renderpass::*;
+use super::eevee_light_data::*;
+use super::eevee_light_eval::*;
+use super::eevee_light_lib::*;
+use super::eevee_lightprobe::*;
+use super::eevee_lightprobe_plane::*;
+use super::eevee_bxdf_lut_lib::*;
+use super::eevee_bxdf_diffuse::*;
+use super::eevee_bxdf_sheen::*;
+use super::eevee_ltc_lib::*;
+use super::eevee_ltc_lut_lib::*;
+use super::eevee_ray_trace_screen_lib::*;
+use super::eevee_fast_gi::eval_ao;
+use super::eevee_camera_lib::uv_from_world;
+use super::eevee_light_iter::VisibleLightIterator;
+use super::eevee_shadow_tracing::shadow_eval;
+
+// Source L35..44 places Raycast in eevee; other items are global. Target namespace
+// flattening follows adjacent shader files; native symbol linking is unverified.
+
+/** \name Raycast node resource
+ * \{ */
+
+// Source38..42, inside `namespace eevee`.
+pub struct Raycast {
+    pub prepass_normal_tx: Sampler2D, // sampler(PREPASS_NORMAL_TEX_SLOT)
+    pub raycast_depth_tx: Sampler2D, // sampler(RAYCAST_DEPTH_TEX_SLOT)
+    pub object_id_tx: UintSampler2D, // sampler(OBJECT_ID_TEX_SLOT), usampler2D
+}
+
+/** \} */
+
+/** \name Shading data
+ * \{ */
+
+// Source46..54.
+pub struct LightAccumulation {
+    pub diffuse_light: Float3, // packed_float3
+    pub diffuse_color: Float3, // packed_float3
+    pub glossy_light: Float3, // packed_float3
+    pub glossy_color: Float3, // packed_float3
+    pub transmission_light: Float3, // packed_float3
+    pub transmission_color: Float3, // packed_float3
+    pub light_accumulation_count: Int,
+}
+
+// Source56..139.
+pub struct ShadingData {
+    /** Fragment coordinate. */
+    pub frag_co: Float4,
+    /** World position. */
+    pub P: Float3, // packed_float3
+    /** Surface Normal. Normalized, overridden by bump displacement. */
+    pub N: Float3, // packed_float3
+    /** Raw interpolated normal (non-normalized) data. */
+    pub Ni: Float3, // packed_float3
+    /** Geometric Normal. */
+    pub Ng: Float3, // packed_float3
+    /** Curve Tangent Space. */
+    pub curve_T: Float3, // packed_float3
+    pub curve_B: Float3, // packed_float3
+    pub curve_N: Float3, // packed_float3
+    /** Barycentric coordinates. */
+    pub barycentric_coords: Float2, // packed_float2
+    pub barycentric_dists: Float3, // packed_float3
+    /** Hair thickness in world space. */
+    pub hair_diameter: Float,
+    /** Index of the strand for per strand effects. */
+    pub hair_strand_id: Int,
+    /** Point-cloud infos. */
+    pub point_position: Float3, // packed_float3
+    pub point_radius: Float,
+    pub point_id: Int,
+    /** Ray properties (approximation). */
+    pub ray_depth: Float,
+    pub ray_length: Float,
+    pub ray_type: u8, // uchar: eight-bit width retained; GPU ABI unverified.
+    /** Is hair. */
+    pub is_strand: bool,
+    /** Fragment front_facing value or true for other stages. */
+    pub front_facing: bool,
+
+    pub light_accum: LightAccumulation,
+
+    pub emission: Float3, // packed_float3
+    pub transmittance: Float3, // packed_float3
+    pub holdout: Float,
+
+    pub volume_scattering: Float3, // packed_float3
+    pub volume_anisotropy: Float,
+    pub volume_absorption: Float3, // packed_float3
+
+    /* Global thickness set after nodetree_thickness evaluation. Otherwise set to 0.0f. */
+    pub thickness: Thickness,
+
+    pub resource_id_raw: Uint,
+
+    /* Sampled closure parameters. */
+    pub closure_bins: [Reservoir<ClosureUndetermined>; 3], // capacity(closure_bin_len)
+
+    pub closure_reflection_bin: bool,
+}
+
+impl ShadingData {
+    // Source109..128. Const receiver and eight-bit argument retained.
+    pub fn closure_get(&self, pipe: &PipelineConstants, i: u8) -> Reservoir<ClosureUndetermined> {
+        match i {
+            0 => {
+                return self.closure_bins[0];
+            }
+            1 => {
+                if pipe.closure_bin_count > 1 /* source static_branch */ {
+                    return self.closure_bins[1];
+                }
+            }
+            2 => {
+                if pipe.closure_bin_count > 2 /* source static_branch */ {
+                    return self.closure_bins[2];
+                }
+            }
+            _ => {}
+        }
+        /* Unreachable. */
+        gpu_assert(false);
+        return self.closure_bins[0];
+    }
+
+    // Source130..138.
+    pub fn closure_get_resolved(&self,
+                                pipe: &PipelineConstants,
+                                i: u8,
+                                additional_weight: Float) -> ClosureUndetermined {
+        let r: Reservoir<ClosureUndetermined> = self.closure_get(pipe, i);
+        let mut cl: ClosureUndetermined = r.data;
+        cl.color *= r.get_final_weight() * additional_weight;
+        return cl;
+    }
+}
+
+
+/** \name Kernel globals
+ * \{ */
+
+// Source141..226.
+pub struct KernelGlobals<'a> {
+    pub nt: NodeTreeRes<'a>, // resource_table
+
+    pub view: View, // resource_table draw::View
+    pub model: Model, // resource_table draw::Model
+    pub infos: Infos, // resource_table draw::Infos
+    pub ob_attr: Attributes, // resource_table draw::Attributes
+    pub vl_attr: ViewLayerAttributes, // resource_table draw::ViewLayerAttributes
+
+    pub pipe: PipelineConstants, // resource_table eevee::PipelineConstants
+    pub uniforms: Uniform, // resource_table eevee::Uniform
+    pub sampling: Sampling, // resource_table eevee::Sampling
+
+    pub volume: Volume, // resource_table condition(is_volume_pipe) draw::Volume
+
+    pub util_tx: UtilityTexture, // resource_table condition(!is_occupancy_pipe)
+
+    pub hiz: HiZ, // resource_table condition(use_ambient_occlusion)
+
+    pub renderpass_out: RenderPassOutput, // resource_table condition(use_aov_output)
+
+    pub raycast: Raycast, // resource_table condition(use_raycast)
+    pub view_culling: ViewCulling, // resource_table condition(use_raycast)
+
+    pub light_eval: LightEvalIterator, // resource_table condition(use_forward_lighting)
+    pub lightprobes: LightprobeRenderData, // resource_table condition(use_forward_lighting)
+    pub lightprobe_planes: LightprobePlaneRenderData, // resource_table condition(use_forward_lighting)
+
+    pub previous_layer_hiz: PreviousLayerHiZ, // resource_table condition(use_forward_lighting && use_transparency)
+    pub previous_layer_radiance: PreviousLayerRadiance, // resource_table condition(use_forward_lighting && use_transparency)
+
+    pub lrd: LightRenderData, // resource_table condition(use_lighting_nodes)
+    pub srd: ShadowRenderData, // resource_table condition(use_lighting_nodes)
+}
+
+
+impl<'a> KernelGlobals<'a> {
+    // Source178..185.
+    pub fn resource_id_get(&mut self, sd: &ShadingData) -> Uint {
+        let id = ID { raw_id: sd.resource_id_raw };
+        if self.pipe.is_shadow_pipe {
+            return id.resource_id::<64>();
+        }
+        return id.resource_id::<1>();
+    }
+
+    // Source187..194.
+    pub fn view_id_get(&mut self, sd: &ShadingData) -> Uint {
+        let id = ID { raw_id: sd.resource_id_raw };
+        if self.pipe.is_shadow_pipe {
+            return id.view_id::<64>();
+        }
+        return id.view_id::<1>();
+    }
+
+    // Source196..199.
+    pub fn object_matrices_get(&mut self, sd: &ShadingData) -> ObjectMatrices {
+        return self.model.get(self.resource_id_get(sd));
+    }
+
+    // Source201..204.
+    pub fn object_infos_get(&mut self, sd: &ShadingData) -> ObjectInfos {
+        return self.infos.get(self.resource_id_get(sd));
+    }
+
+    // Source206..209.
+    pub fn view_matrices_get(&mut self, sd: &ShadingData) -> ViewMatrices {
+        return self.view.get(self.view_id_get(sd));
+    }
+
+    // Source211..217.
+    pub fn camera_matrices_get(&mut self, _sd: &ShadingData) -> ViewMatrices {
+        return ViewMatrices {
+            viewmat: self.uniforms.uniform_buf.camera.shading_viewmat,
+            viewinv: self.uniforms.uniform_buf.camera.shading_viewinv,
+            winmat: self.uniforms.uniform_buf.camera.winmat,
+            wininv: self.uniforms.uniform_buf.camera.wininv,
+        };
+    }
+
+    // Source219..225.
+    pub fn light_matrices_get(&mut self, light_index: Int) -> ObjectMatrices {
+        if self.pipe.use_lighting_nodes /* source static_branch */ {
+            return self.model.get(self.lrd.light_buf[light_index].resource_id);
+        }
+        return source_value_initialize::<ObjectMatrices>();
+    }
+}
+
+
+/** \name Closure weight tracking
+ * \{ */
+
+// Source228..252.
+pub fn closure_weights_reset(kg: &mut KernelGlobals, sd: &mut ShadingData, closure_rand: Float) {
+    sd.closure_bins[0].reset(closure_rand);
+    if kg.pipe.closure_bin_count > 1 /* source static_branch */ {
+        sd.closure_bins[1].reset(closure_rand);
+    }
+    if kg.pipe.closure_bin_count > 2 /* source static_branch */ {
+        sd.closure_bins[2].reset(closure_rand);
+    }
+
+    sd.volume_scattering = float3(0.0f);
+    sd.volume_anisotropy = 0.0f;
+    sd.volume_absorption = float3(0.0f);
+
+    sd.emission = float3(0.0f);
+    sd.transmittance = float3(0.0f);
+    sd.volume_scattering = float3(0.0f);
+    sd.volume_absorption = float3(0.0f);
+    sd.holdout = 0.0f;
+    sd.closure_reflection_bin = true;
+
+    if kg.pipe.use_lighting_nodes /* source static_branch */ {
+        sd.light_accum = source_value_initialize::<LightAccumulation>();
+    }
+}
+
+
+/** \name Closure base copy
+ * \{ */
+
+// Source254..259: expanded only to the eight source-declared instances.
+pub fn closure_base_copy_diffuse(cl: &mut ClosureUndetermined, in_cl: ClosureDiffuse) {
+    cl.color = in_cl.color;
+    cl.N = in_cl.N;
+    cl.closure_type = closure_type_get_diffuse(in_cl);
+}
+pub fn closure_base_copy_oren_nayar(cl: &mut ClosureUndetermined, in_cl: ClosureOrenNayar) {
+    cl.color = in_cl.color;
+    cl.N = in_cl.N;
+    cl.closure_type = closure_type_get_oren_nayar(in_cl);
+}
+pub fn closure_base_copy_subsurface(cl: &mut ClosureUndetermined, in_cl: ClosureSubsurface) {
+    cl.color = in_cl.color;
+    cl.N = in_cl.N;
+    cl.closure_type = closure_type_get_subsurface(in_cl);
+}
+pub fn closure_base_copy_translucent(cl: &mut ClosureUndetermined, in_cl: ClosureTranslucent) {
+    cl.color = in_cl.color;
+    cl.N = in_cl.N;
+    cl.closure_type = closure_type_get_translucent(in_cl);
+}
+pub fn closure_base_copy_reflection(cl: &mut ClosureUndetermined, in_cl: ClosureReflection) {
+    cl.color = in_cl.color;
+    cl.N = in_cl.N;
+    cl.closure_type = closure_type_get_reflection(in_cl);
+}
+pub fn closure_base_copy_refraction(cl: &mut ClosureUndetermined, in_cl: ClosureRefraction) {
+    cl.color = in_cl.color;
+    cl.N = in_cl.N;
+    cl.closure_type = closure_type_get_refraction(in_cl);
+}
+pub fn closure_base_copy_thin_refraction(cl: &mut ClosureUndetermined, in_cl: ClosureThinRefraction) {
+    cl.color = in_cl.color;
+    cl.N = in_cl.N;
+    cl.closure_type = closure_type_get_thin_refraction(in_cl);
+}
+pub fn closure_base_copy_sheen(cl: &mut ClosureUndetermined, in_cl: ClosureSheen) {
+    cl.color = in_cl.color;
+    cl.N = in_cl.N;
+    cl.closure_type = closure_type_get_sheen(in_cl);
+}
+pub const SOURCE_INSTANCE_CLOSURE_BASE_COPY_DIFFUSE: &str =
+    "template void closure_base_copy<ClosureDiffuse>(ClosureUndetermined &, ClosureDiffuse);"; // L261
+pub const SOURCE_INSTANCE_CLOSURE_BASE_COPY_OREN_NAYAR: &str =
+    "template void closure_base_copy<ClosureOrenNayar>(ClosureUndetermined &, ClosureOrenNayar);"; // L262
+pub const SOURCE_INSTANCE_CLOSURE_BASE_COPY_SUBSURFACE: &str =
+    "template void closure_base_copy<ClosureSubsurface>(ClosureUndetermined &, ClosureSubsurface);"; // L263
+pub const SOURCE_INSTANCE_CLOSURE_BASE_COPY_TRANSLUCENT: &str =
+    "template void closure_base_copy<ClosureTranslucent>(ClosureUndetermined &, ClosureTranslucent);"; // L264
+pub const SOURCE_INSTANCE_CLOSURE_BASE_COPY_REFLECTION: &str =
+    "template void closure_base_copy<ClosureReflection>(ClosureUndetermined &, ClosureReflection);"; // L265
+pub const SOURCE_INSTANCE_CLOSURE_BASE_COPY_REFRACTION: &str =
+    "template void closure_base_copy<ClosureRefraction>(ClosureUndetermined &, ClosureRefraction);"; // L266
+pub const SOURCE_INSTANCE_CLOSURE_BASE_COPY_THIN_REFRACTION: &str =
+    "template void closure_base_copy<ClosureThinRefraction>(ClosureUndetermined &,\n                                                       ClosureThinRefraction);"; // L267..268
+pub const SOURCE_INSTANCE_CLOSURE_BASE_COPY_SHEEN: &str =
+    "template void closure_base_copy<ClosureSheen>(ClosureUndetermined &, ClosureSheen);"; // L269
+pub const SOURCE_INSTANCE_NODE_LIGHT_EVAL_TRUE: &str =
+    "template void node_light_evaluation_impl<true>(\n    KernelGlobals &, const ShadingData &, int, float3, float3, float, float &);"; // L1263..1264
+pub const SOURCE_INSTANCE_NODE_LIGHT_EVAL_FALSE: &str =
+    "template void node_light_evaluation_impl<false>(\n    KernelGlobals &, const ShadingData &, int, float3, float3, float, float &);"; // L1266..1267
+pub const SOURCE_INSTANCE_F_BRDF_SINGLE_BRDF: &str =
+    "template float3 F_brdf_single_scatter<eevee::lut::GGXBrdfData>(float3,\n                                                               float3,\n                                                               eevee::lut::GGXBrdfData);"; // L704..706
+pub const SOURCE_INSTANCE_F_BRDF_SINGLE_BSDF: &str =
+    "template float3 F_brdf_single_scatter<eevee::lut::GGXBsdfData>(float3,\n                                                               float3,\n                                                               eevee::lut::GGXBsdfData);"; // L707..709
+pub const SOURCE_INSTANCE_F_BRDF_MULTI_BRDF: &str =
+    "template float3 F_brdf_multi_scatter<eevee::lut::GGXBrdfData>(float3,\n                                                              float3,\n                                                              eevee::lut::GGXBrdfData);"; // L731..733
+pub const SOURCE_INSTANCE_F_BRDF_MULTI_BSDF: &str =
+    "template float3 F_brdf_multi_scatter<eevee::lut::GGXBsdfData>(float3,\n                                                              float3,\n                                                              eevee::lut::GGXBsdfData);"; // L734..736
+
+
+/** \} */
+
+/** \name Closure evaluation, one overload per closure type
+ * \{ */
+
+/* Single BSDFs. */
+// Source272..289.
+pub fn closure_eval_diffuse(kg: &mut KernelGlobals, sd: &mut ShadingData, diffuse: ClosureDiffuse) -> Closure {
+    if kg.pipe.use_diffuse /* source static_branch */ {
+        let mut cl: ClosureUndetermined = source_uninitialized::<ClosureUndetermined>();
+        closure_base_copy_diffuse(&mut cl, diffuse);
+        if !kg.pipe.use_clearcoat && kg.pipe.use_translucent && kg.pipe.closure_bin_count > 1
+            /* source static_branch */
+        {
+            /* Use second slot so we can have diffuse + translucent without noise. */
+            closure_select(&mut sd.closure_bins[1], cl);
+        }
+        else {
+            /* Either is single closure or use same bin as transmission bin. */
+            closure_select(&mut sd.closure_bins[0], cl);
+        }
+    }
+    return Closure(0);
+}
+
+// Source291..309.
+pub fn closure_eval_oren_nayar(kg: &mut KernelGlobals, sd: &mut ShadingData, oren_nayar: ClosureOrenNayar) -> Closure {
+    if kg.pipe.use_diffuse /* source static_branch */ {
+        let mut cl: ClosureUndetermined = source_uninitialized::<ClosureUndetermined>();
+        closure_base_copy_oren_nayar(&mut cl, oren_nayar);
+        cl.data.x = oren_nayar.roughness;
+        if !kg.pipe.use_clearcoat && kg.pipe.use_translucent && kg.pipe.closure_bin_count > 1
+            /* source static_branch */
+        {
+            /* Use second slot so we can have diffuse + translucent without noise. */
+            closure_select(&mut sd.closure_bins[1], cl);
+        }
+        else {
+            /* Either is single closure or use same bin as transmission bin. */
+            closure_select(&mut sd.closure_bins[0], cl);
+        }
+    }
+    return Closure(0);
+}
+
+// Source311..321.
+pub fn closure_eval_subsurface(kg: &mut KernelGlobals, sd: &mut ShadingData, subsurface: ClosureSubsurface) -> Closure {
+    if kg.pipe.use_sss /* source static_branch */ {
+        let mut cl: ClosureUndetermined = source_uninitialized::<ClosureUndetermined>();
+        closure_base_copy_subsurface(&mut cl, subsurface);
+        cl.data.rgb = subsurface.sss_radius;
+        /* Transmission Closures are always in first bin. */
+        closure_select(&mut sd.closure_bins[0], cl);
+    }
+    return Closure(0);
+}
+
+// Source323..332.
+pub fn closure_eval_translucent(kg: &mut KernelGlobals, sd: &mut ShadingData, translucent: ClosureTranslucent) -> Closure {
+    if kg.pipe.use_translucent /* source static_branch */ {
+        let mut cl: ClosureUndetermined = source_uninitialized::<ClosureUndetermined>();
+        closure_base_copy_translucent(&mut cl, translucent);
+        /* Transmission Closures are always in first bin. */
+        closure_select(&mut sd.closure_bins[0], cl);
+    }
+    return Closure(0);
+}
+
+// Source334..389.
+pub fn closure_eval_reflection(kg: &mut KernelGlobals, sd: &mut ShadingData, reflection: ClosureReflection) -> Closure {
+    if kg.pipe.use_reflection /* source static_branch */ {
+        let mut cl: ClosureUndetermined = source_uninitialized::<ClosureUndetermined>();
+        closure_base_copy_reflection(&mut cl, reflection);
+        cl.data.r = reflection.roughness;
+        if kg.pipe.use_clearcoat /* source static_branch */ {
+            /* Alternate between two bins on a per closure basis.
+             * Allow clearcoat layer without noise.
+             * Choosing the bin with the least weight can choose a
+             * different bin for the same closure and
+             * produce issue with ray-tracing denoiser.
+             * Always start with the second bin, this one doesn't
+             * overlap with other closure. */
+            if kg.pipe.closure_bin_count == 2 /* source static_branch */ {
+                /* Multiple reflection closures. */
+                if sd.closure_reflection_bin {
+                    closure_select(&mut sd.closure_bins[1], cl);
+                }
+                else {
+                    closure_select(&mut sd.closure_bins[0], cl);
+                }
+            }
+            else if kg.pipe.closure_bin_count == 3 /* source static_branch */ {
+                /* Multiple reflection closures and one other closure. */
+                if sd.closure_reflection_bin {
+                    closure_select(&mut sd.closure_bins[2], cl);
+                }
+                else {
+                    closure_select(&mut sd.closure_bins[1], cl);
+                }
+            }
+            else {
+                /* Clearcoat should always have at least 2 bins. */
+                gpu_assert(false);
+            }
+            sd.closure_reflection_bin = !sd.closure_reflection_bin;
+        }
+        else {
+            if kg.pipe.closure_bin_count == 1 /* source static_branch */ {
+                /* Only one reflection closure is present in the whole tree. */
+                closure_select(&mut sd.closure_bins[0], cl);
+            }
+            else if kg.pipe.closure_bin_count == 2 /* source static_branch */ {
+                /* Only one reflection and one other closure. */
+                closure_select(&mut sd.closure_bins[1], cl);
+            }
+            else if kg.pipe.closure_bin_count == 3 /* source static_branch */ {
+                /* Only one reflection and two other closures. */
+                closure_select(&mut sd.closure_bins[2], cl);
+            }
+        }
+    }
+
+    return Closure(0);
+}
+
+// Source391..402.
+pub fn closure_eval_refraction(kg: &mut KernelGlobals, sd: &mut ShadingData, refraction: ClosureRefraction) -> Closure {
+    if kg.pipe.use_refraction /* source static_branch */ {
+        let mut cl: ClosureUndetermined = source_uninitialized::<ClosureUndetermined>();
+        closure_base_copy_refraction(&mut cl, refraction);
+        cl.data.r = refraction.roughness;
+        cl.data.g = refraction.ior;
+        /* Transmission Closures are always in first bin. */
+        closure_select(&mut sd.closure_bins[0], cl);
+    }
+    return Closure(0);
+}
+
+// Source404..414.
+pub fn closure_eval_thin_refraction(kg: &mut KernelGlobals, sd: &mut ShadingData, refraction: ClosureThinRefraction) -> Closure {
+    if kg.pipe.use_refraction /* source static_branch */ {
+        let mut cl: ClosureUndetermined = source_uninitialized::<ClosureUndetermined>();
+        closure_base_copy_thin_refraction(&mut cl, refraction);
+        cl.data.r = refraction.roughness;
+        /* Transmission Closures are always in first bin. */
+        closure_select(&mut sd.closure_bins[0], cl);
+    }
+    return Closure(0);
+}
+
+// Source416..420.
+pub fn closure_eval_emission(_kg: &mut KernelGlobals, sd: &mut ShadingData, emission: ClosureEmission) -> Closure {
+    sd.emission += emission.emission;
+    return Closure(0);
+}
+
+// Source422..427.
+pub fn closure_eval_transparency(_kg: &mut KernelGlobals, sd: &mut ShadingData, transparency: ClosureTransparency) -> Closure {
+    sd.transmittance += transparency.transmittance;
+    sd.holdout += transparency.holdout;
+    return Closure(0);
+}
+
+// Source429..434.
+pub fn closure_eval_volume_scatter(_kg: &mut KernelGlobals, sd: &mut ShadingData, volume_scatter: ClosureVolumeScatter) -> Closure {
+    sd.volume_scattering += volume_scatter.scattering;
+    sd.volume_anisotropy += volume_scatter.anisotropy;
+    return Closure(0);
+}
+
+// Source436..442.
+pub fn closure_eval_volume_absorption(_kg: &mut KernelGlobals, sd: &mut ShadingData, volume_absorption: ClosureVolumeAbsorption) -> Closure {
+    sd.volume_absorption += volume_absorption.absorption;
+    return Closure(0);
+}
+
+// Source444..448.
+pub fn closure_eval_hair(_kg: &mut KernelGlobals, _sd: &mut ShadingData, _hair: ClosureHair) -> Closure {
+    /* TODO */
+    return Closure(0);
+}
+
+// Source451..459. /* Glass BSDF. */
+pub fn closure_eval_glass(kg: &mut KernelGlobals,
+                          sd: &mut ShadingData,
+                          reflection: ClosureReflection,
+                          refraction: ClosureRefraction) -> Closure {
+    closure_eval_reflection(kg, sd, reflection);
+    closure_eval_refraction(kg, sd, refraction);
+    return Closure(0);
+}
+
+// Source462..470. /* Dielectric BSDF. */
+pub fn closure_eval_dielectric(kg: &mut KernelGlobals,
+                               sd: &mut ShadingData,
+                               diffuse: ClosureDiffuse,
+                               reflection: ClosureReflection) -> Closure {
+    closure_eval_diffuse(kg, sd, diffuse);
+    closure_eval_reflection(kg, sd, reflection);
+    return Closure(0);
+}
+
+// Source473..481. /* Coat BSDF. */
+pub fn closure_eval_coat(kg: &mut KernelGlobals,
+                         sd: &mut ShadingData,
+                         reflection: ClosureReflection,
+                         coat: ClosureReflection) -> Closure {
+    closure_eval_reflection(kg, sd, reflection);
+    closure_eval_reflection(kg, sd, coat);
+    return Closure(0);
+}
+
+// Source484..494. /* Volume BSDF. */
+pub fn closure_eval_volume(kg: &mut KernelGlobals,
+                           sd: &mut ShadingData,
+                           volume_scatter: ClosureVolumeScatter,
+                           volume_absorption: ClosureVolumeAbsorption,
+                           emission: ClosureEmission) -> Closure {
+    closure_eval_volume_scatter(kg, sd, volume_scatter);
+    closure_eval_volume_absorption(kg, sd, volume_absorption);
+    closure_eval_emission(kg, sd, emission);
+    return Closure(0);
+}
+
+// Source497..507. /* Specular BSDF. */
+pub fn closure_eval_specular(kg: &mut KernelGlobals,
+                             sd: &mut ShadingData,
+                             diffuse: ClosureDiffuse,
+                             reflection: ClosureReflection,
+                             coat: ClosureReflection) -> Closure {
+    closure_eval_diffuse(kg, sd, diffuse);
+    closure_eval_reflection(kg, sd, reflection);
+    closure_eval_reflection(kg, sd, coat);
+    return Closure(0);
+}
+
+// Source510..528. /* Sheen BSDF. */
+pub fn closure_eval_sheen(kg: &mut KernelGlobals, sd: &mut ShadingData, sheen: ClosureSheen) -> Closure {
+    if kg.pipe.use_diffuse /* source static_branch */ {
+        let mut cl: ClosureUndetermined = source_uninitialized::<ClosureUndetermined>();
+        closure_base_copy_sheen(&mut cl, sheen);
+        cl.data.x = sheen.roughness;
+        if !kg.pipe.use_clearcoat && kg.pipe.use_translucent && kg.pipe.closure_bin_count > 1
+            /* source static_branch */
+        {
+            /* Use second slot so we can have sheen + translucent without noise. */
+            closure_select(&mut sd.closure_bins[1], cl);
+        }
+        else {
+            /* Either is single closure or use same bin as transmission bin. */
+            closure_select(&mut sd.closure_bins[0], cl);
+        }
+    }
+    return Closure(0);
+}
+
+/* NOP since we are sampling closures. */
+// Source531..538.
+pub fn closure_add(_cl1: Closure, _cl2: Closure) -> Closure {
+    return Closure(0);
+}
+pub fn closure_mix(_cl1: Closure, _cl2: Closure, _fac: Float) -> Closure {
+    return Closure(0);
+}
+
+
+/** \} */
+
+/** \name Ambient occlusion
+ * \{ */
+
+// Source540..586.
+pub fn ambient_occlusion_eval(kg: &KernelGlobals,
+                              sd: &ShadingData,
+                              normal: Float3,
+                              max_distance: Float,
+                              inverted: Float,
+                              sample_count: Float) -> Float {
+    // Source `#if defined(GPU_FRAGMENT_SHADER) || defined(GLSL_CPP_STUBS)`.
+    #[cfg(any(gpu_fragment_shader, glsl_cpp_stubs))]
+    {
+        if kg.pipe.use_ambient_occlusion /* source static_branch */ {
+            if !kg.pipe.is_occupancy_pipe /* source static_branch */ {
+                let samp = &kg.sampling;
+                let util_tx = &kg.util_tx;
+                let hiz = &kg.hiz;
+                let uni = &kg.uniforms;
+                let views = &kg.view;
+
+                let view: ViewMatrices = views.get(0);
+
+                let vP: Float3 = view.point_world_to_view(sd.P);
+                let vN: Float3 = view.normal_world_to_view(normal);
+
+                let mut noise: Float4 = util_tx.fetch(sd.frag_co.xy(), UTIL_BLUE_NOISE_LAYER);
+                noise = fract(noise + samp.rng_3D_get(SAMPLING_AO_U).xyzx());
+
+                let result: Float = eval_ao(uni,
+                                            view,
+                                            uni.raytrace_buf.fast_gi_thickness,
+                                            &hiz.hiz_tx,
+                                            &hiz.hiz_tx, /* Dummy. */
+                                            &hiz.hiz_tx, /* Dummy. */
+                                            vP,
+                                            vN,
+                                            noise,
+                                            uni.uniform_buf.ao.pixel_size,
+                                            max_distance,
+                                            uni.uniform_buf.ao.angle_bias,
+                                            2,
+                                            int_from_float(sample_count),
+                                            inverted != 0.0f,
+                                            true);
+
+                return saturate(result);
+            }
+        }
+    }
+    return 1.0f;
+}
+
+
+/** \} */
+
+/** \name Screen space raycast
+ * \{ */
+
+// Source588..668.
+pub fn raycast_eval(kg: &mut KernelGlobals,
+                    sd: &ShadingData,
+                    position: Float3,
+                    mut direction: Float3,
+                    max_distance: Float,
+                    self_only: bool,
+                    is_hit: &mut bool,
+                    self_hit: &mut bool,
+                    hit_distance: &mut Float,
+                    hit_position: &mut Float3,
+                    hit_normal: &mut Float3) {
+    *is_hit = false;
+    *self_hit = false;
+    *hit_distance = max_distance;
+    *hit_position = float3(0.0f);
+    *hit_normal = float3(0.0f);
+
+    direction = normalize(direction);
+
+    if kg.pipe.use_raycast /* source static_branch */ {
+        if !kg.uniforms.pipeline_buf.can_raycast {
+            /* We can't ray-cast on pre-pass for ray-cast visible objects.
+             * We use a UBO property to avoid compiling more shader variants. */
+            return;
+        }
+
+        let mut ws_start: Float3 = position;
+        let mut ws_end: Float3 = position + direction * max_distance;
+        if !clip_ray(&mut ws_start,
+                     &mut ws_end,
+                     direction,
+                     max_distance,
+                     kg.view_culling.get(0).frustum_planes.planes)
+        {
+            return;
+        }
+
+        {
+            let raycast = &kg.raycast;
+            let view: ViewMatrices = kg.view.get(0);
+
+            {
+                /* Offset the start to prevent wrong intersection due to depth precision. */
+                let vs_start: Float3 = view.point_world_to_view(ws_start);
+                let start_depth: Float = view.depth_view_to_screen(vs_start.z);
+                let offset_depth: Float = uint_bits_to_float(float_bits_to_uint(start_depth) + 2);
+                let offset_delta: Float = abs(view.depth_screen_to_view(offset_depth) - vs_start.z);
+                ws_start += direction * offset_delta;
+            }
+
+            let noise_offset: Float = kg.sampling.rng_1D_get(SAMPLING_RAYTRACE_W);
+            let jitter: Float = interleaved_gradient(sd.frag_co.xy(), 1.0f, noise_offset);
+
+            let mut hit_uv: Float2 = float2(0.0f);
+            let self_id: Uint = kg.resource_id_get(sd) & uint(0xFFFF);
+
+            let result: Float = raytrace_screen_2(view,
+                                                  view.point_world_to_view(ws_start),
+                                                  view.point_world_to_view(ws_end),
+                                                  view.normal_world_to_view(direction),
+                                                  &raycast.raycast_depth_tx,
+                                                  kg.uniforms.raytrace_buf,
+                                                  64,
+                                                  jitter,
+                                                  &raycast.object_id_tx,
+                                                  if self_only { self_id } else { 0u },
+                                                  &mut hit_uv);
+            if result >= 0.0f {
+                *is_hit = true;
+                *hit_position = ws_start + direction * result;
+                *hit_distance = distance(position, *hit_position);
+                *hit_normal = normalize(texture(raycast.prepass_normal_tx, hit_uv).xyz() * 2.0f - 1.0f);
+                let hit_texel: Int2 = int2(hit_uv * float2(textureSize(raycast.object_id_tx, 0)));
+                let hit_id: Uint = texelFetch(raycast.object_id_tx, hit_texel, 0).x;
+                *self_hit = self_only || (hit_id == self_id);
+            }
+        }
+    }
+}
+
+
+/** \} */
+
+/** \name Fresnel helpers
+ * \{ */
+
+// Source670..671: forward declarations only, not executable bodies here.
+// closure_to_rgba is in the surface module; nodetree_displacement is generated.
+pub const SOURCE_DECL_NODETREE_DISPLACEMENT: &str =
+    "float3 nodetree_displacement(KernelGlobals &kg, ShadingData &sd);"; // L670
+pub const SOURCE_DECL_CLOSURE_TO_RGBA: &str =
+    "float4 closure_to_rgba(KernelGlobals &kg, ShadingData &sd, Closure cl);"; // L671
+
+/**
+ * Used for packing.
+ * This is the reflection coefficient also denoted r.
+ * https://en.wikipedia.org/wiki/Fresnel_equations#Complex_amplitude_reflection_and_transmission_coefficients
+ */
+// Source678..681.
+pub fn f0_from_ior(eta: Float) -> Float {
+    return (eta - 1.0f) / (eta + 1.0f);
+}
+
+/**
+ * Simplified form of F_eta(eta, 1.0f).
+ * This is the power reflection coefficient also denoted R.
+ * https://en.wikipedia.org/wiki/Fresnel_equations#Complex_amplitude_reflection_and_transmission_coefficients
+ */
+// Source688..691.
+pub fn F0_from_ior(eta: Float) -> Float {
+    return square(f0_from_ior(eta));
+}
+// Source692..695.
+pub fn F0_from_f0(f0: Float) -> Float {
+    return square(f0);
+}
+
+/**
+ * Return the fresnel color from a precomputed LUT value.
+ */
+// Source700..703: expanded only to its two source-declared instances.
+pub fn F_brdf_single_scatter_brdf(f0: Float3, f90: Float3, lut: GGXBrdfData) -> Float3 {
+    return f0 * lut.scale + f90 * lut.bias;
+}
+pub fn F_brdf_single_scatter_bsdf(f0: Float3, f90: Float3, lut: GGXBsdfData) -> Float3 {
+    return f0 * lut.scale + f90 * lut.bias;
+}
+
+/* Multi-scattering brdf approximation from
+ * "A Multiple-Scattering Microfacet Model for Real-Time Image-based Lighting"
+ * https://jcgt.org/published/0008/01/03/paper.pdf by Carmelo J. Fdez-Agüera. */
+// Source714..730, expanded to its two source-declared instances (L731..733, L734..736).
+pub fn F_brdf_multi_scatter_brdf(f0: Float3, f90: Float3, lut: GGXBrdfData) -> Float3 {
+    let FssEss: Float3 = F_brdf_single_scatter_brdf(f0, f90, lut);
+
+    let Ess: Float = lut.scale + lut.bias;
+    let Ems: Float = 1.0f - Ess;
+    let Favg: Float3 = f0 + (f90 - f0) / 21.0f;
+
+    /* The original paper uses `FssEss * radiance + Fms*Ems * irradiance`, but
+     * "A Journey Through Implementing Multi-scattering BRDFs and Area Lights" by Steve McAuley
+     * suggests to use `FssEss * radiance + Fms*Ems * radiance` which results in comparable quality.
+     * We handle `radiance` outside of this function, so the result simplifies to:
+     * `FssEss + Fms*Ems = FssEss * (1 + Ems*Favg / (1 - Ems*Favg)) = FssEss / (1 - Ems*Favg)`.
+     * This is a simple albedo scaling very similar to the approach used by Cycles:
+     * "Practical multiple scattering compensation for microfacet model". */
+    return FssEss / (1.0f - Ems * Favg);
+}
+pub fn F_brdf_multi_scatter_bsdf(f0: Float3, f90: Float3, lut: GGXBsdfData) -> Float3 {
+    let FssEss: Float3 = F_brdf_single_scatter_bsdf(f0, f90, lut);
+
+    let Ess: Float = lut.scale + lut.bias;
+    let Ems: Float = 1.0f - Ess;
+    let Favg: Float3 = f0 + (f90 - f0) / 21.0f;
+
+    /* The original paper uses `FssEss * radiance + Fms*Ems * irradiance`, but
+     * "A Journey Through Implementing Multi-scattering BRDFs and Area Lights" by Steve McAuley
+     * suggests to use `FssEss * radiance + Fms*Ems * radiance` which results in comparable quality.
+     * We handle `radiance` outside of this function, so the result simplifies to:
+     * `FssEss + Fms*Ems = FssEss * (1 + Ems*Favg / (1 - Ems*Favg)) = FssEss / (1 - Ems*Favg)`.
+     * This is a simple albedo scaling very similar to the approach used by Cycles:
+     * "Practical multiple scattering compensation for microfacet model". */
+    return FssEss / (1.0f - Ems * Favg);
+}
+
+
+/** \name BSDF/BRDF LUT evaluation
+ * \{ */
+
+// Source738..767.
+pub fn brdf_f82_tint_lut(kg: &mut KernelGlobals,
+                         F0: Float3,
+                         F82: Float3,
+                         cos_theta: Float,
+                         roughness: Float,
+                         do_multiscatter: bool,
+                         reflectance: &mut Float3) {
+    if !kg.pipe.is_occupancy_pipe /* source static_branch */ {
+        let lut: GGXBrdfData = GGXBrdfData::sample_utility_tx(&kg.util_tx, cos_theta, roughness);
+
+        *reflectance = if do_multiscatter { F_brdf_multi_scatter_brdf(F0, float3(1.0f), lut) }
+                       else { F_brdf_single_scatter_brdf(F0, float3(1.0f), lut) };
+
+        /* Precompute the F82 term factor for the Fresnel model.
+         * In the classic F82 model, the F82 input directly determines the value of the Fresnel
+         * model at ~82 degrees, similar to F0 and F90.
+         * With F82-Tint, on the other hand, the value at 82 degrees is the value of the classic
+         * Schlick model multiplied by the tint input. Therefore, the factor follows by setting
+         * `F82Tint(cosI) = FSchlick(cosI) - b*cosI*(1-cosI)^6` and `F82Tint(acos(1/7)) =
+         * FSchlick(acos(1/7)) * f82_tint` and solving for `b`. */
+        let f: Float = 6.0f / 7.0f;
+        let f5: Float = (f * f) * (f * f) * f;
+        let f6: Float = (f * f) * (f * f) * (f * f);
+        let F_schlick: Float3 = mix(F0, float3(1.0f), f5);
+        let b: Float3 = F_schlick * (7.0f / f6) * (1.0f - F82);
+        *reflectance -= b * lut.metal_bias;
+    }
+}
+
+
+// Source771..831.
+pub fn bsdf_lut_full(kg: &mut KernelGlobals,
+                     F0: Float3,
+                     mut F90: Float3,
+                     transmission_tint: Float3,
+                     cos_theta: Float,
+                     roughness: Float,
+                     ior: Float,
+                     do_multiscatter: bool,
+                     reflectance: &mut Float3,
+                     transmittance: &mut Float3) {
+    if ior == 1.0f {
+        *reflectance = float3(0.0f);
+        *transmittance = transmission_tint;
+        return;
+    }
+
+    /* TODO(not_mark): strip namespaces on BSL port. */
+    let mut lut: GGXBsdfData = source_value_initialize::<GGXBsdfData>();
+
+    let f0: Float = f0_from_ior(ior);
+
+    if !kg.pipe.is_occupancy_pipe /* source static_branch */ {
+        if ior > 1.0f {
+            /* Gradually increase `f90` from 0 to 1 when IOR is in the range of [1.0f, 1.33f], to avoid
+             * harsh transition at `IOR == 1`. */
+            if all(equal(F90, float3(1.0f))) {
+                F90 = float3(saturate(2.33f / 0.33f * f0));
+            }
+
+            let brdf_lut: GGXBrdfData = GGXBrdfData::sample_utility_tx(&kg.util_tx, cos_theta, roughness);
+            let btdf_lut: GGXBtdfGt1Data = GGXBtdfGt1Data::sample_utility_tx(&kg.util_tx, cos_theta, roughness, f0);
+
+            lut.scale = brdf_lut.scale;
+            lut.bias = brdf_lut.bias;
+            lut.transmission_factor = btdf_lut.transmission_factor;
+        }
+        else {
+            lut = GGXBsdfData::sample_utility_tx(&kg.util_tx, cos_theta, roughness, ior);
+        }
+    }
+
+    *reflectance = F_brdf_single_scatter_bsdf(F0, F90, lut);
+    *transmittance = (float3(1.0f) - F0) * lut.transmission_factor * transmission_tint;
+
+    if do_multiscatter {
+        let real_F0: Float = F0_from_f0(f0);
+        let Ess: Float = real_F0 * lut.scale + lut.bias + (1.0f - real_F0) * lut.transmission_factor;
+        let Ems: Float = 1.0f - Ess;
+        /* Assume that the transmissive tint makes up most of the overall color if it's not zero. */
+        let Favg: Float3 = if all(equal(transmission_tint, float3(0.0f))) { F0 + (F90 - F0) / 21.0f }
+                           else { transmission_tint };
+
+        let scale: Float3 = 1.0f / (1.0f - Ems * Favg);
+        *reflectance *= scale;
+        *transmittance *= scale;
+    }
+}
+
+
+/* Computes the reflectance and transmittance based on the BSDF LUT. */
+// Source834..851.
+pub fn bsdf_lut(kg: &mut KernelGlobals,
+                cos_theta: Float,
+                roughness: Float,
+                ior: Float,
+                do_multiscatter: bool) -> Float2 {
+    let F0: Float = F0_from_ior(ior);
+    let color: Float3 = float3(1.0f);
+    let mut reflectance: Float3 = source_uninitialized_float3();
+    let mut transmittance: Float3 = source_uninitialized_float3();
+    bsdf_lut_full(kg,
+                  float3(F0),
+                  color,
+                  color,
+                  cos_theta,
+                  roughness,
+                  ior,
+                  do_multiscatter,
+                  &mut reflectance,
+                  &mut transmittance);
+    return float2(reflectance.r, transmittance.r);
+}
+
+// Source853..868.
+pub fn brdf_lut(kg: &mut KernelGlobals,
+                F0: Float3,
+                F90: Float3,
+                cos_theta: Float,
+                roughness: Float,
+                do_multiscatter: bool) -> Float3 {
+    if !kg.pipe.is_occupancy_pipe /* source static_branch */ {
+        let lut: GGXBrdfData = GGXBrdfData::sample_utility_tx(&kg.util_tx, cos_theta, roughness);
+
+        return if do_multiscatter { F_brdf_multi_scatter_brdf(F0, F90, lut) }
+               else { F_brdf_single_scatter_brdf(F0, F90, lut) };
+    }
+    return float3(0.0f);
+}
+
+// Source870..890.
+pub fn oren_nayar_lut(kg: &KernelGlobals,
+                      color: Float3,
+                      cos_theta: Float,
+                      roughness: Float) -> Float3 {
+    if !kg.pipe.is_occupancy_pipe /* source static_branch */ {
+        let lut: OrenNayarData = OrenNayarData::sample_utility_tx(&kg.util_tx, cos_theta, roughness);
+
+        let oren_nayar: OrenNayar = OrenNayar::init(saturate(roughness));
+
+        /* Average albedo, [portsmouth2024] Eq. (15). */
+        let Eavg: Float = oren_nayar.A + ((2.0f - 5.6f * M_1_PI) / 3.0f) * oren_nayar.B;
+        /* Multiscatter lobe, [portsmouth2024] Eq. (19). */
+        let albedo: Float3 = saturate(color);
+        let Fms: Float3 = albedo * Eavg * safe_rcp((1.0f - Eavg) * (1.0f - albedo * (1.0f - Eavg)));
+
+        return max(color, float3(0.0f)) * (lut.Ess + Fms * lut.Ems);
+    }
+    return float3(0.0f);
+}
+
+// Source892..898.
+pub fn sheen_albedo(kg: &KernelGlobals, cos_theta: Float, roughness: Float) -> Float {
+    if !kg.pipe.is_occupancy_pipe /* source static_branch */ {
+        return Sheen::init(&kg.util_tx, roughness, cos_theta).R;
+    }
+    return 0.0f;
+}
+
+// Source const value parameters remain immutable owned values in the signatures.
+
+/** \} */
+
+/** \name Mixed render resolution
+ *
+ * Callbacks image texture sampling.
+ *
+ * \{ */
+
+// Source907..911.
+pub fn texture_lod_bias_get(kg: &mut KernelGlobals) -> Float {
+    let uni = &kg.uniforms;
+    return uni.uniform_buf.film.texture_lod_bias;
+}
+
+/**
+ * Scale hardware derivatives depending on render resolution.
+ * This is because the distance between pixels increases as we lower the resolution. The hardware
+ * uses neighboring pixels to compute derivatives and thus the value increases as we lower the
+ * resolution. So we compensate by scaling them back to the expected amplitude at full resolution.
+ */
+// Source919..923.
+pub fn derivative_scale_get(kg: &mut KernelGlobals) -> Float {
+    let uni = &kg.uniforms;
+    return 1.0f / float(uni.uniform_buf.film.scaling_factor);
+}
+
+/** \} */
+
+/** \name Fragment Displacement
+ *
+ * Displacement happening in the fragment shader.
+ * Can be used in conjunction with a per vertex displacement.
+ *
+ * \{ */
+
+// Source `#if defined(MAT_DISPLACEMENT_BUMP) || defined(GLSL_CPP_STUBS)` (L935).
+/* Return new shading normal. */
+// Source937..965.
+#[cfg(any(mat_displacement_bump, glsl_cpp_stubs))]
+pub fn displacement_bump(kg: &mut KernelGlobals, sd: &mut ShadingData) -> Float3 { // kg: maybe_unused
+    if !kg.pipe.is_curves /* source static_branch */ {
+        /* This is the filter width for automatic displacement + bump mapping, which is fixed.
+         * NOTE: keep the same as default bump node filter width. */
+        let bump_filter_width: Float = 0.1f;
+
+        let mut dHd: Float2 = source_uninitialized_float2();
+        dF_branch(dot(nodetree_displacement(kg, sd), sd.N + dF_impl(sd.N)), bump_filter_width, &mut dHd);
+
+        let dPdx: Float3 = gpu_dfdx(sd.P) * derivative_scale_get(kg);
+        let dPdy: Float3 = gpu_dfdy(sd.P) * derivative_scale_get(kg);
+
+        /* Get surface tangents from normal. */
+        let Rx: Float3 = cross(dPdy, sd.N);
+        let Ry: Float3 = cross(sd.N, dPdx);
+
+        /* Compute surface gradient and determinant. */
+        let det: Float = dot(dPdx, Rx);
+
+        let surfgrad: Float3 = dHd.x * Rx + dHd.y * Ry;
+
+        let facing: Float = if FrontFacing { 1.0f } else { -1.0f };
+        return normalize(bump_filter_width * abs(det) * sd.N - facing * sign(det) * surfgrad);
+    }
+    else {
+        return sd.N;
+    }
+}
+
+// Source968..973.
+pub fn fragment_displacement(kg: &mut KernelGlobals, sd: &mut ShadingData) { // kg, sd: maybe_unused
+    // Source `#ifdef MAT_DISPLACEMENT_BUMP`.
+    #[cfg(mat_displacement_bump)]
+    {
+        sd.N = displacement_bump(kg, sd);
+    }
+}
+
+/** \} */
+
+
+/** \name Coordinate implementations
+ *
+ * Callbacks for the texture coordinate node.
+ *
+ * \{ */
+
+// Source984..989.
+pub struct Coordinates {
+    pub camera: Float3,
+    pub screen: Float3,
+    pub reflect: Float3,
+    pub incoming: Float3,
+}
+
+// Source991..1050.
+pub fn coordinate_impl(kg: &mut KernelGlobals, sd: &ShadingData, P: Float3, N: Float3) -> Coordinates {
+    let view: ViewMatrices = kg.view_matrices_get(sd);
+
+    let mut coords: Coordinates = source_value_initialize::<Coordinates>();
+
+    if false /* Probe. */ {
+        /* Unsupported. It would make the probe camera-dependent. */
+        coords.camera = P;
+        coords.screen = float3_from_2(float2(0.5f), coords.screen.z);
+    }
+    else {
+        let uni = &kg.uniforms;
+        let cam: CameraData = uni.uniform_buf.camera;
+        let camera_matrices: ViewMatrices = kg.camera_matrices_get(sd);
+        if kg.pipe.is_world /* source static_branch */ {
+            coords.camera = camera_matrices.normal_world_to_view(P);
+            if is_panoramic(cam.type_) {
+                coords.screen = float3_from_2(uv_from_world(cam, P) * cam.uv_scale + cam.uv_bias,
+                                              coords.screen.z);
+            }
+            else {
+                if kg.pipe.is_volume_pipe /* source static_branch */ {
+                    /* World volume: P is the froxel position and N is zero. */
+                    coords.screen = float3_from_2(view.point_world_to_screen(P).xy(), coords.screen.z);
+                }
+                else {
+                    /* World background: P is the view direction, transform it as a direction for
+                     * precision when the camera is far from the origin. */
+                    coords.screen = float3_from_2(view.point_view_to_screen(view.normal_world_to_view(P)).xy(),
+                                                  coords.screen.z);
+                }
+                coords.screen = float3_from_2(coords.screen.xy() * cam.uv_scale + cam.uv_bias,
+                                              coords.screen.z);
+            }
+        }
+        else {
+            coords.camera = camera_matrices.point_world_to_view(P);
+            if is_panoramic(cam.type_) {
+                /* Panoramic camera render through per-face sub-views.
+                 * Can't use `view` here because that's only one sub-view, not the camera. */
+                let dir: Float3 = P - cam.viewinv[3].xyz();
+                coords.screen = float3_from_2(uv_from_world(cam, dir) * cam.uv_scale + cam.uv_bias,
+                                              coords.screen.z);
+            }
+            else {
+                let view: ViewMatrices = kg.view_matrices_get(sd);
+                coords.screen = float3_from_2(view.point_world_to_screen(P).xy(), coords.screen.z);
+                coords.screen = float3_from_2(coords.screen.xy() * cam.uv_scale + cam.uv_bias,
+                                              coords.screen.z);
+            }
+        }
+    }
+    coords.camera.z = -coords.camera.z;
+
+    if kg.pipe.is_world /* source static_branch */ {
+        coords.reflect = N;
+        coords.incoming = -P;
+    }
+    else {
+        coords.reflect = -reflect(view.world_incident_vector(P), N);
+        coords.incoming = view.world_incident_vector(P);
+    }
+    return coords;
+}
+
+
+/** \} */
+
+/** \name Volume Attribute post
+ *
+ * TODO(@fclem): These implementation details should concern the DRWContext and not be a fix on
+ * the engine side. But as of now, the engines are responsible for loading the attributes.
+ *
+ * \{ */
+
+/* Point clouds and curves and splats are not compatible with volume grids.
+ * They will fall back to their own attributes loading. */
+
+// Source1065..1075.
+pub fn attr_load_temperature_post(kg: &mut KernelGlobals, mut attr: Float) -> Float {
+    if kg.pipe.is_volume_pipe /* source static_branch */ {
+        let vol = &kg.volume;
+        /* Bring the value into standard range without having to modify the grid values */
+        attr = if attr > 0.01f { attr * vol.drw_volume.temperature_mul + vol.drw_volume.temperature_bias }
+               else { 0.0f };
+    }
+    return attr;
+}
+// Source1076..1086.
+pub fn attr_load_color_post(kg: &mut KernelGlobals, mut attr: Float4) -> Float4 {
+    if kg.pipe.is_volume_pipe /* source static_branch */ {
+        let vol = &kg.volume;
+        /* Density is premultiplied for interpolation, divide it out here. */
+        attr.rgb *= safe_rcp(attr.a);
+        attr.rgb *= vol.drw_volume.color_mul.rgb();
+        attr.a = 1.0f;
+    }
+    return attr;
+}
+
+/** \} */
+
+
+/** \name Uniform Attributes
+ *
+ * TODO(@fclem): These implementation details should concern the DRWContext and not be a fix on
+ * the engine side. But as of now, the engines are responsible for loading the attributes.
+ *
+ * \{ */
+
+// Source1098..1105.
+pub fn attr_load_uniform(kg: &mut KernelGlobals,
+                         sd: &ShadingData,
+                         _attr: Float4,
+                         attr_hash: Uint) -> Float4 {
+    let ob_attributes = &kg.ob_attr;
+    return ob_attributes.get(kg.object_infos_get(sd), attr_hash);
+}
+
+// Source1107..1111.
+pub fn node_attribute_layer_impl(kg: &mut KernelGlobals, attr_hash: Uint) -> Float4 {
+    let vl_attributes = &kg.vl_attr;
+    return vl_attributes.get(attr_hash);
+}
+
+// Source1113..1119.
+pub fn scene_time_uniforms(kg: &mut KernelGlobals, seconds: &mut Float, frame: &mut Float) {
+    let uni = &kg.uniforms;
+
+    *seconds = uni.uniform_buf.scene.time;
+    *frame = uni.uniform_buf.scene.frame;
+}
+
+/** \} */
+
+
+/** \name Light iteration
+ * \{ */
+
+// Source1121..1134.
+pub fn light_iter_init(kg: &mut KernelGlobals, sd: &ShadingData, iter: &mut VisibleLightIterator) {
+    if kg.pipe.use_lighting_nodes /* source static_branch */ {
+        // Source `#if defined(GPU_FRAGMENT_SHADER) || defined(GLSL_CPP_STUBS)`.
+        #[cfg(any(gpu_fragment_shader, glsl_cpp_stubs))]
+        {
+            let view: ViewMatrices = kg.view_matrices_get(sd);
+            let forward: Float3 = view.forward();
+            let linear_view_z: Float = dot(forward, sd.P) - dot(forward, view.position());
+            iter.init(&kg.lrd,
+                      sd.frag_co.xy(),
+                      linear_view_z,
+                      receiver_light_set_get(kg.object_infos_get(sd)));
+        }
+    }
+}
+
+// Source1136..1144.
+pub fn light_iter_next(kg: &mut KernelGlobals, iter: &mut VisibleLightIterator) -> bool {
+    if kg.pipe.use_lighting_nodes /* source static_branch */ {
+        #[cfg(any(gpu_fragment_shader, glsl_cpp_stubs))]
+        {
+            return iter.next(&kg.lrd);
+        }
+    }
+    return false;
+}
+
+// Source1146..1154.
+pub fn light_iter_should_skip(kg: &mut KernelGlobals, iter: &mut VisibleLightIterator, P: Float3) -> bool {
+    if kg.pipe.use_lighting_nodes /* source static_branch */ {
+        #[cfg(any(gpu_fragment_shader, glsl_cpp_stubs))]
+        {
+            return iter.should_skip(&kg.lrd, P);
+        }
+    }
+    return true;
+}
+
+/** \} */
+
+
+// Source L1156..1184: exact macro provenance only; expansion remains blocked.
+pub const SOURCE_MACRO_LIGHT_ITER_BEGIN_GUARDED: &str =
+    "#  define LIGHT_ITER_BEGIN(light_index) \\\n    { \\\n      eevee_light_VisibleLightIterator iter; \\\n      light_iter_init(kg, sd, iter); \\\n      while (light_iter_next(kg, iter)) { \\\n        if (light_iter_should_skip(kg, iter, sd.P)) { \\\n          continue; \\\n        } \\\n        light_index = iter.index;"; // L1159..1167
+pub const SOURCE_MACRO_LIGHT_ITER_BEGIN_UNGUARDED: &str =
+    "#  define LIGHT_ITER_BEGIN(light_index) \\\n    { \\\n      if (false) {"; // L1176..1178
+pub const SOURCE_MACRO_LIGHT_ITER_END: &str =
+    "#define LIGHT_ITER_END() \\\n  } \\\n  }"; // L1182..1184
+
+
+/** \name Light node implementations
+ * \{ */
+
+// Source1186..1203.
+pub fn node_light_info_impl(kg: &mut KernelGlobals,
+                            light_index: Int,
+                            color: &mut Float4,
+                            power: &mut Float,
+                            position: &mut Float3) {
+    if kg.pipe.use_lighting_nodes /* source static_branch */ {
+        let lrd = &kg.lrd;
+        let models = &kg.model;
+
+        let light: LightData = lrd.light_buf[light_index];
+
+        *color = float4_from_3(light.color, 1.0f);
+        /* Pre-divide power by PI,
+         * so users get a closer match to physically correct energy by default. */
+        *power = light.point_power * M_1_PI;
+        /* Retrieve the data from the draw manager matrix, since Sun lights object_to_world doesn't
+         * store the actual position. */
+        *position = models.get(light.resource_id).model[3].xyz();
+    }
+}
+
+// Source1205..1223.
+pub fn node_light_evaluation_common_impl(kg: &mut KernelGlobals,
+                                         light_index: Int,
+                                         position: Float3,
+                                         direction: &mut Float3,
+                                         distance: &mut Float,
+                                         mask: &mut Float) {
+    if kg.pipe.use_lighting_nodes /* source static_branch */ {
+        let lrd = &kg.lrd;
+
+        let light: LightData = lrd.light_buf[light_index];
+        let is_directional: bool = (light.type_ == LIGHT_SUN) || (light.type_ == LIGHT_SUN_ORTHO);
+        let lv: LightVector = LightVector::get(light, is_directional, position);
+
+        *direction = lv.L;
+        *distance = lv.dist;
+        *mask = light_attenuation_surface(light, is_directional, lv);
+    }
+}
+
+// Source1225..1261: expanded only to the two declared boolean instances.
+pub fn node_light_evaluation_impl_diffuse(kg: &mut KernelGlobals,
+                                          sd: &ShadingData,
+                                          light_index: Int,
+                                          position: Float3,
+                                          normal: Float3,
+                                          roughness: Float,
+                                          factor: &mut Float) {
+    if kg.pipe.use_lighting_nodes /* source static_branch */ {
+        let lrd = &kg.lrd;
+        let util_tx = &mut kg.util_tx; // Source UtilityTexture &: non-const alias.
+
+        let light: LightData = lrd.light_buf[light_index];
+        let is_directional: bool = (light.type_ == LIGHT_SUN) || (light.type_ == LIGHT_SUN_ORTHO);
+        let lv: LightVector = LightVector::get(light, is_directional, position);
+        let light_shape_vertices: LightShape = LightShape::get(light, lv);
+
+        let view: ViewMatrices = kg.view_matrices_get(sd);
+        let V: Float3 = view.world_incident_vector(position);
+
+        /* TODO(not_mark): remove, and update tests as this causes precision change. */
+        let mut ltc_data: LTCData = source_uninitialized::<LTCData>();
+        // Source `if constexpr (use_diffuse)` with use_diffuse = true.
+        {
+            ltc_data = LTCData::identity(normal, V, LTCFormFactorType::OneSidedCosineSphereClipped);
+        }
+        *factor = evaluate(util_tx.utility_tx, light, light_shape_vertices, lv, ltc_data);
+
+        *factor *= light.shape_power;
+        /* Remove the base power (exposed in Light Info).
+         * The goal is to get a somewhat normalized factor. */
+        *factor /= (light.point_power * M_1_PI);
+    }
+}
+
+pub fn node_light_evaluation_impl_specular(kg: &mut KernelGlobals,
+                                           sd: &ShadingData,
+                                           light_index: Int,
+                                           position: Float3,
+                                           normal: Float3,
+                                           roughness: Float,
+                                           factor: &mut Float) {
+    if kg.pipe.use_lighting_nodes /* source static_branch */ {
+        let lrd = &kg.lrd;
+        let util_tx = &mut kg.util_tx; // Source UtilityTexture &: non-const alias.
+
+        let light: LightData = lrd.light_buf[light_index];
+        let is_directional: bool = (light.type_ == LIGHT_SUN) || (light.type_ == LIGHT_SUN_ORTHO);
+        let lv: LightVector = LightVector::get(light, is_directional, position);
+        let light_shape_vertices: LightShape = LightShape::get(light, lv);
+
+        let view: ViewMatrices = kg.view_matrices_get(sd);
+        let V: Float3 = view.world_incident_vector(position);
+
+        /* TODO(not_mark): remove, and update tests as this causes precision change. */
+        let mut ltc_data: LTCData = source_uninitialized::<LTCData>();
+        // Source `if constexpr (use_diffuse)` with use_diffuse = false.
+        {
+            ltc_data = LTCData::sample_ggx_lut(util_tx, normal, V, dot(normal, V), roughness);
+        }
+        *factor = evaluate(util_tx.utility_tx, light, light_shape_vertices, lv, ltc_data);
+
+        *factor *= light.shape_power;
+        /* Remove the base power (exposed in Light Info).
+         * The goal is to get a somewhat normalized factor. */
+        *factor /= (light.point_power * M_1_PI);
+    }
+}
+
+
+// Source1269..1310.
+pub fn node_shadow_raycast_impl(kg: &mut KernelGlobals,
+                                sd: &ShadingData,
+                                light_index: Int,
+                                position: Float3,
+                                softness: Float,
+                                color: &mut Float4) {
+    if kg.pipe.use_lighting_nodes /* source static_branch */ {
+        *color = float4(1.0f);
+
+        // Source `#if defined(GPU_FRAGMENT_SHADER) || defined(GLSL_CPP_STUBS)`.
+        #[cfg(any(gpu_fragment_shader, glsl_cpp_stubs))]
+        {
+            let light: LightData = kg.lrd.light_buf[light_index];
+
+            if light.tilemap_index == LIGHT_NO_SHADOW {
+                return;
+            }
+
+            let ray_count: Int = kg.uniforms.uniform_buf.shadow.ray_count;
+            let ray_step_count: Int = kg.uniforms.uniform_buf.shadow.step_count;
+
+            let object_infos: ObjectInfos = kg.object_infos_get(sd);
+
+            let shadow: Float = shadow_eval(&kg.srd,
+                                            light,
+                                            (light.type_ == LIGHT_SUN) || (light.type_ == LIGHT_SUN_ORTHO),
+                                            false,
+                                            false,
+                                            sd.frag_co.xy(),
+                                            sd.thickness,
+                                            position,
+                                            sd.Ng,
+                                            sd.N,
+                                            object_infos.shadow_terminator_normal_offset,
+                                            object_infos.shadow_terminator_geometry_offset,
+                                            softness,
+                                            ray_count,
+                                            ray_step_count);
+
+            (*color).rgb = float3(shadow);
+        }
+    }
+}
+
+// Source1312..1319.
+pub fn node_attribute_light_impl(kg: &mut KernelGlobals, light_index: Int, attr_hash: Uint) -> Float4 {
+    if kg.pipe.use_lighting_nodes /* source static_branch */ {
+        let light: LightData = kg.lrd.light_buf[light_index];
+        return kg.ob_attr.get(kg.infos.get(light.resource_id), attr_hash);
+    }
+    return float4(0.0f);
+}
+
+// Source1321..1328.
+pub fn node_attribute_light_is_sun_impl(kg: &mut KernelGlobals, light_index: Int) -> bool {
+    if kg.pipe.use_lighting_nodes /* source static_branch */ {
+        let light: LightData = kg.lrd.light_buf[light_index];
+        return is_sun_light(light.type_);
+    }
+    return false;
+}
+
+// Source1330..1337.
+pub fn node_attribute_light_is_point_impl(kg: &mut KernelGlobals, light_index: Int) -> bool {
+    if kg.pipe.use_lighting_nodes /* source static_branch */ {
+        let light: LightData = kg.lrd.light_buf[light_index];
+        return is_point_light(light.type_) && !is_spot_light(light.type_);
+    }
+    return false;
+}
+
+// Source1339..1346.
+pub fn node_attribute_light_is_spot_impl(kg: &mut KernelGlobals, light_index: Int) -> bool {
+    if kg.pipe.use_lighting_nodes /* source static_branch */ {
+        let light: LightData = kg.lrd.light_buf[light_index];
+        return is_spot_light(light.type_);
+    }
+    return false;
+}
+
+// Source1348..1355.
+pub fn node_attribute_light_is_area_impl(kg: &mut KernelGlobals, light_index: Int) -> bool {
+    if kg.pipe.use_lighting_nodes /* source static_branch */ {
+        let light: LightData = kg.lrd.light_buf[light_index];
+        return is_area_light(light.type_);
+    }
+    return false;
+}
+
+// Source1357..1367.
+pub fn node_attribute_light_cutoff_distance_impl(kg: &mut KernelGlobals, light_index: Int) -> Float {
+    if kg.pipe.use_lighting_nodes /* source static_branch */ {
+        let light: LightData = kg.lrd.light_buf[light_index];
+        if is_sun_light(light.type_) {
+            return 1e20f;
+        }
+        return inversesqrt(light.local.local.influence_radius_invsqr_surface);
+    }
+    return 1.0f;
+}
+
+// Source1369..1401.
+pub fn node_light_accumulation_impl(kg: &mut KernelGlobals,
+                                    sd: &mut ShadingData,
+                                    light_index: Int,
+                                    diffuse_light: Float3,
+                                    diffuse_color: Float3,
+                                    glossy_light: Float3,
+                                    glossy_color: Float3,
+                                    transmission_light: Float3,
+                                    transmission_color: Float3,
+                                    weight: Float,
+                                    result: &mut Closure) {
+    // Source `#if defined(GPU_FRAGMENT_SHADER) || defined(GLSL_CPP_STUBS)`.
+    #[cfg(any(gpu_fragment_shader, glsl_cpp_stubs))]
+    {
+        if kg.pipe.use_lighting_nodes /* source static_branch */ {
+            let light: LightData = kg.lrd.light_buf[light_index];
+            let diffuse_color_weight: Float3 = diffuse_color * weight;
+            let glossy_color_weight: Float3 = glossy_color * weight;
+            let transmission_color_weight: Float3 = transmission_color * weight;
+            sd.light_accum.diffuse_light += diffuse_color_weight * diffuse_light *
+                                            light.power_factor[LIGHT_DIFFUSE];
+            sd.light_accum.glossy_light += glossy_color_weight * glossy_light *
+                                           light.power_factor[LIGHT_SPECULAR];
+            sd.light_accum.transmission_light += transmission_color_weight * transmission_light *
+                                                 light.power_factor[LIGHT_TRANSMISSION];
+            sd.light_accum.diffuse_color += diffuse_color_weight;
+            sd.light_accum.glossy_color += glossy_color_weight;
+            sd.light_accum.transmission_color += transmission_color_weight;
+            sd.light_accum.light_accumulation_count += 1;
+        }
+    }
+
+    *result = Closure(0);
+}
+
+
+/** \} */
+
+/** \name AOV output
+ * \{ */
+
+// Source1405..1456.
+pub fn output_aov(kg: &mut KernelGlobals,
+                  texel: Int2,
+                  color: Float4,
+                  value: Float,
+                  hash: Uint,
+                  mut holdout: Float,
+                  ob_flag: eObjectInfoFlag) {
+    // Source `#if defined(GPU_FRAGMENT_SHADER) || defined(GLSL_CPP_STUBS)`.
+    #[cfg(any(gpu_fragment_shader, glsl_cpp_stubs))]
+    {
+        if kg.pipe.use_aov_output /* source static_branch */ {
+            let render_pass: &RenderBuffersInfoData = &kg.uniforms.uniform_buf.render_pass;
+
+            let total_len: Uint = render_pass.aovs.color_len + render_pass.aovs.value_len;
+
+            /* Search hashes in uint4 packs with 4 comparisons to find the index of a matching AOV hash. */
+            let mut hash_index: Uint = 0u;
+            while hash_index < AOV_MAX && hash_index < total_len {
+                let cmp_mask: Bool4 = equal(render_pass.aovs.hash[hash_index >> 2u], uint4_from_uint(hash));
+                if any(cmp_mask) {
+                    /* Left-reduce `cmp_mask` to find the index of the matching AOV hash. */
+                    hash_index += if cmp_mask[0] { 0u }
+                                  else if cmp_mask[1] { 1u }
+                                  else if cmp_mask[2] { 2u }
+                                  else { 3u };
+                    break;
+                }
+                hash_index += 4u;
+            }
+
+            /* If a candidate was found by hash, output to texture array layer. */
+            if hash_index < total_len {
+                /* Object holdout. */
+                if flag_test(ob_flag, OBJECT_HOLDOUT) {
+                    holdout = 1.0f;
+                }
+                holdout = saturate(holdout);
+
+                /* Value hashes are stored after color hashes, so the index tells us the AOV type. */
+                let is_value: bool = hash_index >= uint(render_pass.aovs.color_len);
+                let aov_index: Uint = hash_index - (if is_value { render_pass.aovs.color_len } else { 0u });
+
+                /* Apply holdout to relevant AOV type. */
+                let mut out_aov: Float4 = if is_value { float4(value) } else { color };
+                out_aov *= 1.0f - holdout;
+
+                let rp_out = &kg.renderpass_out;
+                if is_value {
+                    rp_out.store_value(texel, int_from_uint(render_pass.value_len + aov_index), out_aov.r);
+                }
+                else {
+                    rp_out.store_color(texel, int_from_uint(render_pass.color_len + aov_index), out_aov);
+                }
+            }
+        }
+    }
+}
+
+
+/** \} */
+
+
+
+
+pub const SOURCE_HEADER_DIRECTIVES: &str = "#pragma once\n#include \"draw_intersect.bsl.hh\"\n#include \"draw_model.bsl.hh\"\n#include \"draw_view.bsl.hh\"\n#include \"draw_viewlayer.bsl.hh\"\n#include \"draw_volume.bsl.hh\"\n#include \"eevee_bxdf_lut_lib.bsl.hh\"\n#include \"eevee_camera_lib.bsl.hh\"\n#include \"eevee_fast_gi.bsl.hh\"\n#include \"eevee_hiz.bsl.hh\"\n#include \"eevee_light_data.bsl.hh\"\n#include \"eevee_light_eval.bsl.hh\"\n#include \"eevee_light_iter.bsl.hh\"\n#include \"eevee_lightprobe.bsl.hh\"\n#include \"eevee_lightprobe_plane.bsl.hh\"\n#include \"eevee_nodetree.bsl.hh\"\n#include \"eevee_nodetree_closures_lib.bsl.hh\"\n#include \"eevee_pipeline.bsl.hh\"\n#include \"eevee_ray_trace_screen_lib.bsl.hh\"\n#include \"eevee_renderpass.bsl.hh\"\n#include \"eevee_sampling_lib.bsl.hh\"\n#include \"eevee_shadow.bsl.hh\"\n#include \"eevee_uniform.bsl.hh\"\n#include \"eevee_utility_tx.bsl.hh\"\n#include \"gpu_shader_codegen_lib.bsl.hh\"\n#include \"gpu_shader_math_base.bsl.hh\"\n#include \"gpu_shader_sampling.bsl.hh\"\n#include \"gpu_shader_utildefines.bsl.hh\"";
+pub const SOURCE_LIGHT_ITER_PREPROCESSOR: &str = "#if (defined(GPU_FRAGMENT_SHADER) && defined(SRT_CONSTANT_use_lighting_nodes)) || \\\n    defined(GLSL_CPP_STUBS)\n\n#  define LIGHT_ITER_BEGIN(light_index) \\\n    { \\\n      eevee_light_VisibleLightIterator iter; \\\n      light_iter_init(kg, sd, iter); \\\n      while (light_iter_next(kg, iter)) { \\\n        if (light_iter_should_skip(kg, iter, sd.P)) { \\\n          continue; \\\n        } \\\n        light_index = iter.index;\n\n#else\n\n/* Avoid double definition warning (GPU_SHADER_CREATE_INFO shenanigans).  */\n#  ifdef LIGHT_ITER_BEGIN\n#    undef LIGHT_ITER_BEGIN\n#  endif\n\n#  define LIGHT_ITER_BEGIN(light_index) \\\n    { \\\n      if (false) {\n\n#endif\n\n#define LIGHT_ITER_END() \\\n  } \\\n  }";
+
+// Correspondence deviations (source ranges in docs/eevee/nodetree-inventory.json):
+// - Source layouts become pub fields; packed_floatN -> FloatN retains a packed-ABI
+//   obligation, not a verified layout. uchar -> u8 preserves width. resource_table,
+//   sampler, condition, capacity and static_branch attributes remain metadata only.
+// - C++ member methods become impl methods with self qualification; draw::ID's
+//   actual raw_id field is explicit (draw_model.bsl.hh:18). Const template calls
+//   use ::<1>/::<64>, following eevee_geom_mesh.rt. Source reference outputs are
+//   &mut with explicit dereferences; table aliases are reborrows, not moved values.
+// - Four templates expand only the fourteen instances the source declares.
+//   Eighteen closure_eval overloads and two bsdf_lut overloads have unique names;
+//   all local calls select the source-resolved type. No new trait or instance.
+// - closure_type/type_ are keyword member renames. Known intrinsic names follow
+//   adjacent files. Scalar casts, literal spelling and arithmetic order retained.
+// - switch becomes match with the same assert/fallthrough path; ternaries become
+//   if expressions. output_aov's for becomes while with the same increments and
+//   early break. ++ becomes += 1. xy writes rebuild Float3, retaining old z.
+// - Source value-init/default-init use existing symbolic source_value_initialize
+//   and source_uninitialized spellings; no helper body or field values invented.
+// - LTCData::identity's omitted argument is explicitly the default declared at
+//   eevee_ltc_lut_lib.bsl.hh:167..170: OneSidedCosineSphereClipped, not DIFFUSE.
+// - Preprocessor guards map to cfg blocks with matching source predicates.
+//   maybe_unused is metadata only. Forward declarations and macro text remain
+//   source-only strings, NOT executable implementations or macro expansion.
+// Blocked: gpu_types/gpu_intrinsics/shared and draw resources have no local
+// definitions; symbolic initialization, packed ABI, cfg/attributes, generated
+// callbacks, macro expansion and native linking/lowering/execution unverified.
