@@ -1776,6 +1776,61 @@ GGX/envAtlas/GPU glare loud blocked、真 GPU
 未验；eevee 帧只落 build/，不进 preview/台账，
 bob traced 唯一验收。
 
+## base GGX multiscatter 直射瓣 + rect cap E_total（线1 s39，2027-01-02）
+
+诊断先行（基线复现 s38：welcome (70.5,67.8,61.9)
+bright 12.10/core 4.95/halo 5.87/dark 31.10 MAE
+(28.34,27.72,27.96) vs bob traced (70.4,71.4,60.1)
+14.95/4.69/6.19/28.29，checksum 与 s38 同）：
+COMPOSE_BLOCKED 登记项 base GGX ms lobe 未消费
+——compose 直射 spec 只有 ggx_brdf 单散射，
+roughness 0.25+ 的 masked share D(NoL)D(NoV)
+被丢弃，而 diffuse 已付界面透射（s38）、coat
+已回收自身 ms 瓣（s37），能量账单边。material
+bxdf eval 早已执行 env ggx_ms_brdf，core 没接；
+rect cap 界亦为单散射 LUT 份额，ms 瓣即使加入
+也会被旧界截掉。量级预估小（welcome rough
+0.25 sr~0.079、D_avg~0.012），不以 gain 凑数。
+
+机制（Eevee GPL/BSL 一行不抄）：compose 直射逐
+sample spec += material env ggx_ms_brdf(NoL,NoV,
+rough,f0,1)（积分 D(NoL)*sr、光滑精确 0、coat
+衰减同单散射瓣），rect cap 界改 E_total
+（specular_albedo_total 逐通道）。cfg
+base_ms_mode + CLI factorial arg20（0=旧单散射
+精确 legacy、1=直射 ms+cap E_total、2=+env
+specular share E_total 替点 Schlick）。mode2
+否决登记：welcome MAE (28.36,27.73,27.97) 全
+高于 mode1（spec_weight 标定按 Schlick 定价），
+勿重试 env E_total 除非重标 spec_weight。
+
+真编译真跑（SwiftShader 软件 Vulkan 非真 GPU，
+854x480 2 samples 同二进制 factorial、core
+selftest 245->246、终帧全八线 selftest 绿
+core246 light55 deferred69 material159
+probe150 volume237 post270 shader110、
+GPU/CPU exact 100% max_byte_diff 1 双场景、
+bloom mean_added G 0.03630->0.03631 welcome
+reflect 39379px car reflect 153958px 双
+present 未削、mode0 checksum 与基线精确一致、
+坏 ICD exit3 loud BLOCKED 帧 mtime 不变）：
+welcome mode0 12.10/4.95/5.87/31.10 -> mode1
+bright 12.11/halo 5.89/dark 31.08 MAE
+(28.34,27.71,27.96) body lum 95.9->96.1 向
+bob 99.2（小步、如实）；car mode0
+(59.6,47.0,38.2) 13.01/2.07/4.88/60.16 MAE
+(32.85,26.00,22.33) -> mode1 (60.3,47.5,38.7)
+bright 13.24/core 2.13/halo 4.95 向 bob
+15.81/2.63/7.91，dark 59.79 与 MAE
+(33.18,26.26,22.63) 回退登记（标定此前补偿
+无 ms 车漆）。默认 mode1 双场景。残余：
+bright -2.84 面板偶极、core +0.26、halo
+-0.30、G -3.6、dark +2.79、sheen 无 GBuffer
+通道、env share Schlick 形、反射 shade_pixel
+Blinn 无 ms 瓣、LTC/envAtlas/GPU glare loud
+blocked、真 GPU 未验；eevee 帧只落 build/，
+不进 preview/台账，bob traced 唯一验收。
+
 ## blocked 残余（不注水）
 
 - GPU shading/capture/postfx 步执行（deferred/background/volume/
