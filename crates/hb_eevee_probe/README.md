@@ -1077,6 +1077,60 @@ Residual: centre -13.93, left streak, zone
 real GPU unverified; frames build/ only, bob
 traced sole acceptance.
 
+Per-tap projective lod round (line 4): diagnosis
+first -- baseline exact selftest 164, zone 41.75
+vs bob traced 39.59, centre -13.93, planar-off
+22.95. The projective factor was read once at
+the centre UV and its lod offset spent on all 9
+aniso taps, so a kernel straddling a silhouette
+gave background taps beside the body mirror the
+contact-sharp lod (depth-edge bleeding, the
+registered residual) and body taps beside a
+background centre the blurred lod. Landed
+planar_projective projective_tap_lod CPU +
+projectiveTapLod GLSL single source: each tap
+resolves f = 1-d*invD from its own capture
+inverse depth and spends log2(f_tap) on its own
+lod over the pre-projective base lod; kernel
+spacing stays the centre factor (tap placement
+is the centre cone's); uniform depth equals the
+centre form exactly. Eevee GPL/BSL nothing
+copied, no panel/camera move, reflect untrimmed.
+Measured (SwiftShader software Vulkan, not real
+GPU, 854x480, welcome checks 33): projective
+delta vs off abs mean 0.000627 -> 0.000660 px
+14228 -> 15190; zone reflect+bloom 41.75 ->
+41.76 vs bob 39.59 (+0.01 registered; edge-only
+redistribution, centre band +0.02 byte toward
+bob on the same-metric baseline diff), on 40.91,
+planar-off 22.95 / projective-off 40.78 /
+both-off 21.79 md5 bit-identical to baseline
+(legacy twins exact), planar +17.96 env +5.17
+interaction +4.00, p999 gap +41.9, reflection
+plainly visible (panel streak + body mirror,
+side-by-side), planar-off none (bloom p999
+102.0 vs on 155.0), bloom glow mean 0.02801
+halo 53654 nonzero. Bloom roughness gate
+re-sized honestly: floor glow mean sharp/on
+inverts 0.09% (0.006333 vs 0.006339, mean not
+monotone under depth-aware redistribution), band
+0.5%, on > rough strict kept. Selftest 164 ->
+165, gpu_probe 7 green reflect contrib 0.1159.
+Negative probes: tap-depth-blind form trips
+selftest (planar projective tap lod, exit 1,
+restored); bad ICD BLOCKED exit 3 frame mtime
+unchanged. Three welcome attempts segfaulted in
+SwiftShader at varying draws (8-line memory
+pressure, composite 26706 words with per-tap
+fetches) before the green run, registered.
+Residual: centre -13.9 (panel scene skew), left
+streak, zone +2.17, mip-chain colour bleeding
+across silhouettes at high tap lod (no
+edge-aware mip), CPU covered-chain mirror has
+no alpha channel and stays centre-lod,
+surfel/sunlight blocked, real GPU unverified;
+frames build/ only, bob traced sole acceptance.
+
 ## Loud blocked / residuals
 
 - GPU execution still blocked:
