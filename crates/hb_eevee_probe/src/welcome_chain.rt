@@ -38,6 +38,17 @@ pub struct Chain {
     pub pipelines: Vec<VkHandle>,
     pub framebuffers: Vec<VkHandle>,
     pub modules: Vec<VkHandle>,
+    /// Shader module cache keyed by stage + exact
+    /// GLSL source (module-cache round): the volume
+    /// bake alone lowered the same background frag
+    /// 72x and each node frag 6x, 305 lowerings /
+    /// ~1.9M words per welcome run, and SwiftShader
+    /// segfaulted at the composite draw under 8-line
+    /// memory pressure. Identical source reuses the
+    /// one VkShaderModule; per-pass pipelines are
+    /// destroyed after their synchronous fence wait
+    /// instead of accumulating to teardown.
+    pub module_cache: Vec<(String, VkHandle)>,
     pub layouts: Vec<VkHandle>,
     pub descriptors: Vec<PassDescriptor>,
     pub render_passes: Vec<VkHandle>,
@@ -54,6 +65,7 @@ impl Chain {
             pipelines: Vec::new(),
             framebuffers: Vec::new(),
             modules: Vec::new(),
+            module_cache: Vec::new(),
             layouts: Vec::new(),
             descriptors: Vec::new(),
             render_passes: Vec::new(),
@@ -139,6 +151,23 @@ pub unsafe fn lower_module(
     source: &str,
     stats: &mut WelcomeStats,
 ) -> Result<VkHandle, ProbeOutcome> {
+    // Module cache: identical stage + source reuses
+    // the already-lowered module (no re-lowering, no
+    // second VkShaderModule). Key is the exact
+    // source text, so a changed constant can never
+    // hit a stale module.
+    let mut key = String::from(stage.name());
+    key.push('\n');
+    key.push_str(source);
+    let mut ci = 0usize;
+    while ci < chain.module_cache.len() {
+        if chain.module_cache[ci].0 == key {
+            stats.shader_cache_hits += 1;
+            return Ok(chain.module_cache[ci].1);
+        }
+        ci += 1;
+    }
+    stats.shader_lowerings += 1;
     let lowered = match lower_glsl_subset(source, stage) {
         Ok(l) => l,
         Err(e) => {
@@ -167,14 +196,22 @@ pub unsafe fn lower_module(
     );
     let module = create_shader_module(device, &lowered.words[..], name)?;
     chain.modules.push(module);
+    chain.module_cache.push((key, module));
     Ok(module)
 }
 
+/// Descriptor + pipeline layout for one pass. Not
+/// registered in the chain: the caller destroys
+/// both after the pass's synchronous fence wait
+/// (module-cache round; accumulating every pass's
+/// pipeline/layout/descriptor to teardown is what
+/// grew SwiftShader memory until the composite
+/// segfault under 8-line pressure).
 unsafe fn sampler_layout(
     chain: &mut Chain,
     device: VkHandle,
     views: &[VkHandle],
-) -> Result<(VkHandle, VkHandle), ProbeOutcome> {
+) -> Result<(VkHandle, PassDescriptor), ProbeOutcome> {
     let mut infos: Vec<DescriptorImageInfo> = Vec::new();
     let mut i = 0usize;
     while i < views.len() {
@@ -200,10 +237,8 @@ unsafe fn sampler_layout(
     let desc = create_pass_descriptor(
         device, &bindings[..], &writes[..], chain.sampler,
     )?;
-    chain.descriptors.push(desc);
     let layout = create_pipeline_layout(device, desc.layout)?;
-    chain.layouts.push(layout);
-    Ok((layout, desc.set))
+    Ok((layout, desc))
 }
 
 fn decode_hdr(bytes: &[u8], count: usize) -> Result<Vec<Vec3>, WelcomeFail> {
@@ -257,24 +292,30 @@ pub unsafe fn run_pass(
         chain, device, name, ShaderStage::Fragment,
         frag_glsl, stats,
     )?;
-    let (layout, set) = if sample_views.is_empty() {
-        let layout = create_empty_layout(device)?;
-        chain.layouts.push(layout);
-        (layout, 0)
+    let (layout, desc) = if sample_views.is_empty() {
+        (create_empty_layout(device)?, None)
     } else {
-        sampler_layout(chain, device, sample_views)?
+        let (layout, desc) =
+            sampler_layout(chain, device, sample_views)?;
+        (layout, Some(desc))
+    };
+    let set = match &desc {
+        Some(d) => d.set,
+        None => 0,
     };
     let rp = if sampled_after { rp_sampled } else { rp_color };
     let pipe = create_pass_pipeline(
         device, vertex, frag, layout, rp, width, height, 1,
         false, false,
     )?;
-    chain.pipelines.push(pipe);
     let fb = create_framebuffer(
         device, rp, &[target_view], width, height,
     )?;
-    chain.framebuffers.push(fb);
-    let bytes = submit_draw(
+    // submit_draw fence-waits synchronously, so the
+    // pipeline/framebuffer/layout/descriptor are
+    // dead on return: destroy now, do not accumulate
+    // (module-cache round).
+    let submitted = submit_draw(
         device, dev.queue, dev.family,
         &PassDraw {
             render_pass: rp,
@@ -298,7 +339,14 @@ pub unsafe fn run_pass(
             buffer: rb_buffer,
             memory: rb_memory,
         }),
-    )?
+    );
+    vkDestroyPipeline(device, pipe, std::ptr::null());
+    vkDestroyFramebuffer(device, fb, std::ptr::null());
+    vkDestroyPipelineLayout(device, layout, std::ptr::null());
+    if let Some(d) = &desc {
+        d.destroy(device);
+    }
+    let bytes = submitted?
     .ok_or_else(|| ProbeOutcome::Err(format!(
         "welcome probe {}: no readback", name
     )))?;
@@ -374,17 +422,19 @@ pub unsafe fn run_raster_frame_sized(
         chain, device, name, ShaderStage::Fragment,
         frag_glsl, stats,
     )?;
-    let (layout, set) =
+    let (layout, desc) =
         sampler_layout(chain, device, sample_views)?;
     let pass = create_raster_pass(
         device, &dev.type_flags, raster_vertex, frag,
         layout, target_view,
         width as u32, height as u32,
     )?;
-    chain.raster_passes.push(pass);
-    let pass = &chain.raster_passes[chain.raster_passes.len() - 1];
-    let bytes = submit_raster(
-        device, dev.queue, dev.family, pass, layout, set,
+    // submit_raster fence-waits synchronously; the
+    // raster pass (pipeline/render pass/depth image)
+    // and layout/descriptor die on return.
+    let submitted = submit_raster(
+        device, dev.queue, dev.family, &pass, layout,
+        desc.set,
         vertex_buffer, vertex_count,
         width as u32, height as u32,
         Some(Readback {
@@ -396,7 +446,11 @@ pub unsafe fn run_raster_frame_sized(
             buffer: rb_buffer,
             memory: rb_memory,
         }),
-    )?
+    );
+    pass.destroy(device);
+    vkDestroyPipelineLayout(device, layout, std::ptr::null());
+    desc.destroy(device);
+    let bytes = submitted?
     .ok_or_else(|| ProbeOutcome::Err(format!(
         "welcome probe {}: no raster readback", name
     )))?;

@@ -1,0 +1,242 @@
+// Env-atlas iterative bake (eevee line 4, envAtlas
+// bake round): the scene cubemap atlas was baked
+// single-bounce -- capture faces shaded with the env
+// term exactly off, so surfaces in the atlas never
+// received the environment the atlas itself carries
+// (body in the atlas had direct light only, no env
+// specular/diffuse bounce). A lightcache bake
+// iterates: bounce 1 captures direct-only radiance,
+// bounce 2 re-captures the same faces with bounce
+// 1's atlas + SH feeding the env term, so the final
+// atlas carries one true indirect bounce. The
+// iteration is a contraction (env weights are
+// albedo/F0-scale, well under 1), so bounce 2 is a
+// correction term: its mean-radiance gain over
+// bounce 1 must be positive but small. A gain near
+// or above the direct term would mean feedback /
+// double counting, and the welcome gate rejects it
+// loud instead of shipping a brighter atlas.
+// CPU reference here (fully-mixed enclosure oracle
+// with closed-form fixed point); GPU face is
+// welcome_cube::capture_scene_atlas with the bounce
+// env binding (SwiftShader software Vulkan). Own
+// formulation, GPL/BSL reference read-only, no code
+// copied. Bob traced remains sole acceptance;
+// frames build/ only.
+
+use crate::types::{vec3, Vec3};
+
+/// Bake iterations the welcome env atlas runs:
+/// bounce 1 direct-only, bounce 2 env-fed. More
+/// iterations converge geometrically (oracle below)
+/// but each costs a full six-face capture; two is
+/// the registered depth, the tail is residual.
+pub const ENV_BAKE_BOUNCES: usize = 2;
+
+/// Largest physical bounce-2 mean gain: the env
+/// term re-entering the capture is scaled by
+/// surface albedo / F0 / ENV_I shares, so a second
+/// bounce adding half the direct mean again would
+/// already be feedback, not indirect light.
+pub const ENV_BAKE_MAX_GAIN: f64 = 0.5;
+
+fn lum(c: Vec3) -> f64 {
+    0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z
+}
+
+/// Mean luminance of a texel set; empty is 0.
+pub fn mean_lum(texels: &[Vec3]) -> f64 {
+    if texels.is_empty() {
+        return 0.0;
+    }
+    let mut sum = 0.0f64;
+    let mut i = 0usize;
+    while i < texels.len() {
+        sum += lum(texels[i]);
+        i += 1;
+    }
+    sum / texels.len() as f64
+}
+
+/// Relative mean-radiance gain of one bake bounce
+/// over the previous: (next - prev) / prev. Loud
+/// None on a non-positive previous mean or a
+/// negative/non-finite next mean -- a bake that
+/// cannot state its gain does not pass silently.
+pub fn bounce_gain(prev_mean: f64, next_mean: f64) -> Option<f64> {
+    if !prev_mean.is_finite()
+        || !next_mean.is_finite()
+        || prev_mean <= 0.0
+        || next_mean < 0.0
+    {
+        return None;
+    }
+    Some((next_mean - prev_mean) / prev_mean)
+}
+
+/// Physical second bounce: strictly positive (the
+/// env term really re-entered the capture; zero
+/// means the bounce binding is dead) and below
+/// ENV_BAKE_MAX_GAIN (a correction, not feedback).
+pub fn bounce_is_physical(gain: f64) -> bool {
+    gain.is_finite() && gain > 0.0 && gain < ENV_BAKE_MAX_GAIN
+}
+
+/// CPU oracle step: fully-mixed diffuse enclosure.
+/// Every texel's next radiance is its direct term
+/// plus albedo times the previous bounce's mean
+/// radiance (the gather a sphere probe performs,
+/// idealised to one shared mean so the fixed point
+/// is closed-form: mean* = mean(direct)/(1-albedo)).
+/// Loud None on empty input or albedo outside
+/// [0, 1): albedo 1 never converges, above 1 is
+/// energy creation.
+pub fn enclosure_bounce(
+    direct: &[Vec3],
+    albedo: f64,
+    prev_mean: Vec3,
+) -> Option<Vec<Vec3>> {
+    if direct.is_empty()
+        || !albedo.is_finite()
+        || albedo < 0.0
+        || albedo >= 1.0
+    {
+        return None;
+    }
+    let mut out: Vec<Vec3> = Vec::new();
+    let mut i = 0usize;
+    while i < direct.len() {
+        out.push(direct[i].add_scaled(prev_mean, albedo));
+        i += 1;
+    }
+    Some(out)
+}
+
+fn mean_rgb(texels: &[Vec3]) -> Vec3 {
+    if texels.is_empty() {
+        return vec3(0.0, 0.0, 0.0);
+    }
+    let mut sum = vec3(0.0, 0.0, 0.0);
+    let mut i = 0usize;
+    while i < texels.len() {
+        sum = sum.add(texels[i]);
+        i += 1;
+    }
+    sum.mul_scalar(1.0 / texels.len() as f64)
+}
+
+/// CPU selftest: enclosure iteration converges to
+/// the closed-form fixed point with geometrically
+/// shrinking gains, bounce 2 gain equals albedo in
+/// the oracle, dead/feedback gains are rejected,
+/// bad input is loud.
+pub fn selftest_env_bake() -> Result<usize, &'static str> {
+    let mut n = 0usize;
+    if ENV_BAKE_BOUNCES != 2 {
+        return Err("env bake bounces");
+    }
+    n += 1;
+    // Oracle enclosure: varied direct texels,
+    // albedo 0.3. Bounce 1 is direct-only.
+    let direct: Vec<Vec3> = vec![
+        vec3(0.8, 0.4, 0.2),
+        vec3(0.1, 0.3, 0.6),
+        vec3(0.05, 0.05, 0.05),
+        vec3(1.2, 1.1, 1.0),
+    ];
+    let albedo = 0.3f64;
+    let m1 = mean_lum(&direct[..]);
+    let b2 = match enclosure_bounce(
+        &direct[..],
+        albedo,
+        mean_rgb(&direct[..]),
+    ) {
+        Some(v) => v,
+        None => return Err("env bake oracle bounce2"),
+    };
+    let g2 = match bounce_gain(m1, mean_lum(&b2[..])) {
+        Some(g) => g,
+        None => return Err("env bake oracle gain2"),
+    };
+    // Fully-mixed oracle: bounce-2 gain is exactly
+    // the albedo share, and it is physical.
+    if (g2 - albedo).abs() > 1e-12
+        || !bounce_is_physical(g2)
+    {
+        return Err("env bake oracle gain form");
+    }
+    n += 1;
+    // Bounce 3 gain shrinks below bounce 2
+    // (contraction), and iterating reaches the
+    // closed-form fixed point mean/(1-albedo).
+    let b3 = match enclosure_bounce(
+        &direct[..],
+        albedo,
+        mean_rgb(&b2[..]),
+    ) {
+        Some(v) => v,
+        None => return Err("env bake oracle bounce3"),
+    };
+    let g3 = match bounce_gain(
+        mean_lum(&b2[..]),
+        mean_lum(&b3[..]),
+    ) {
+        Some(g) => g,
+        None => return Err("env bake oracle gain3"),
+    };
+    let mut cur = b3;
+    let mut iter = 0usize;
+    while iter < 60 {
+        cur = match enclosure_bounce(
+            &direct[..],
+            albedo,
+            mean_rgb(&cur[..]),
+        ) {
+            Some(v) => v,
+            None => return Err("env bake oracle iterate"),
+        };
+        iter += 1;
+    }
+    let fixed = m1 / (1.0 - albedo);
+    if !(g3 > 0.0 && g3 < g2)
+        || (mean_lum(&cur[..]) - fixed).abs() > 1e-9
+    {
+        return Err("env bake oracle convergence");
+    }
+    n += 1;
+    // Dead bounce (gain 0: env binding never fed
+    // the capture) and feedback (gain at/above the
+    // cap) are both unphysical; negative gain too.
+    if bounce_is_physical(0.0)
+        || bounce_is_physical(ENV_BAKE_MAX_GAIN)
+        || bounce_is_physical(1.5)
+        || bounce_is_physical(-0.1)
+    {
+        return Err("env bake gain gate");
+    }
+    n += 1;
+    // Loud bad input: empty enclosure, albedo 1
+    // (no fixed point), albedo above 1 (energy
+    // creation), non-positive previous mean.
+    if enclosure_bounce(&[], 0.3, vec3(0.0, 0.0, 0.0))
+        .is_some()
+        || enclosure_bounce(
+            &direct[..],
+            1.0,
+            mean_rgb(&direct[..]),
+        )
+        .is_some()
+        || enclosure_bounce(
+            &direct[..],
+            1.2,
+            mean_rgb(&direct[..]),
+        )
+        .is_some()
+        || bounce_gain(0.0, 0.1).is_some()
+        || bounce_gain(0.1, -0.1).is_some()
+    {
+        return Err("env bake bad input loud");
+    }
+    n += 1;
+    Ok(n)
+}

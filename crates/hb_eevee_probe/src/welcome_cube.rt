@@ -1,9 +1,10 @@
 // True scene cubemap capture (eevee line 4,
 // cubemap round): rasterise the real 18-part GLB
 // welcome scene from the probe position into six
-// 90-degree faces (256x256, explicit face basis,
-// env term off so the analytic lobe does not feed
-// back into the capture), remap the faces into the
+// 90-degree faces (256x256, explicit face basis;
+// bounce 1 env term off so the analytic lobe does
+// not feed back, bounce 2 env-fed from bounce 1's
+// atlas + SH, env_bake.rt), remap the faces into the
 // 128x128 octahedral atlas and GGX-convolve the
 // same 5-mip chain the analytic atlas uses (each
 // level importance-prefiltered from mip 0 at its
@@ -34,12 +35,20 @@ use crate::welcome_exec::WelcomeStats;
 use crate::welcome_shaders;
 use crate::welcome_shaders::WelcomeParams;
 
+#[derive(Drop)]
 pub struct CubeCapture {
     pub atlas_view: VkHandle,
     /// L0+L1 SH extracted from the captured faces
     /// (sh_extract.rt), feeding env diffuse.
     pub sh: hb_eevee_probe::sh_extract::ShCoeffs,
     pub evidence: Vec<(String, Vec<u8>)>,
+    /// Atlas mip0 mean/peak luminance and SH E/pi
+    /// up: the env-bake bounce gain gate reads
+    /// these across bounce 1 -> bounce 2
+    /// (env_bake.rt).
+    pub mean0: f64,
+    pub peak0: f64,
+    pub sh_up_lum: f64,
 }
 
 fn lum(c: Vec3) -> f64 {
@@ -61,8 +70,14 @@ fn peak_mean(texels: &[Vec3]) -> (f64, f64) {
 
 /// Capture the scene cubemap and build the scene
 /// octahedral atlas. `dummy_atlas_view` binds the
-/// fragment atlas sampler during face shading
-/// (env_on = false, so it contributes exactly 0);
+/// fragment atlas sampler during bounce-1 face
+/// shading (env_on = false, so it contributes
+/// exactly 0); `bounce_env` is the env-bake
+/// second bounce (env_bake.rt): Some((atlas1,
+/// atlas2, sh_glsl)) re-captures the faces with
+/// bounce 1's atlases + SH feeding the env term,
+/// so the final atlas carries one true indirect
+/// bounce instead of direct-only radiance.
 /// `analytic_mean` is the analytic atlas mip0 mean
 /// the captured mean must measurably differ from
 /// (a capture that reproduces the fitted lobe is
@@ -88,6 +103,7 @@ pub unsafe fn capture_scene_atlas(
     main_vc: u32,
     probe_pos: [f64; 3],
     primary: bool,
+    bounce_env: Option<(VkHandle, VkHandle, String)>,
     stats: &mut WelcomeStats,
 ) -> Result<CubeCapture, ProbeOutcome> {
     let device = dev.device;
@@ -96,15 +112,22 @@ pub unsafe fn capture_scene_atlas(
     cube_params.fov_deg = 90.0;
     cube_params.cam = probe_pos;
     let extent = CUBEMAP_FACE_EXTENT;
+    let (env_on, env_views, sh_glsl) = match &bounce_env {
+        Some((v1, v2, sh)) => (true, [*v1, *v2], sh.clone()),
+        None => (
+            false,
+            [dummy_atlas_view, dummy_atlas_view],
+            hb_eevee_probe::sh_extract::sh_diffuse_glsl(
+                hb_eevee_probe::sh_extract::SH_ZERO,
+                hb_eevee_probe::sh_extract::SH_ZERO, true,
+            ),
+        ),
+    };
     let frag = welcome_shaders::raster_fragment_glsl(
-        &cube_params, probe_pos, 1.0, false,
+        &cube_params, probe_pos, 1.0, env_on,
         false, false, false, 1.0, 1.0, true, true, 0.0,
         1.0,
-        hb_eevee_probe::sh_extract::sh_diffuse_glsl(
-            hb_eevee_probe::sh_extract::SH_ZERO,
-            hb_eevee_probe::sh_extract::SH_ZERO, true,
-        )
-        .as_str(),
+        sh_glsl.as_str(),
     );
     let bg =
         welcome_shaders::background_cube_glsl(params, 1.0);
@@ -138,7 +161,7 @@ pub unsafe fn capture_scene_atlas(
             chain, dev, vertex, vs, rp_sampled, rp_color,
             rb_buffer, rb_memory, "welcome-cube-face",
             bg.as_str(), frag.as_str(),
-            &[dummy_atlas_view, dummy_atlas_view],
+            &env_views[..],
             image, view, main_vb,
             main_vc, extent, extent, stats,
         )?);
@@ -419,6 +442,9 @@ pub unsafe fn capture_scene_atlas(
     Ok(CubeCapture {
         atlas_view,
         sh,
+        mean0,
+        peak0,
+        sh_up_lum,
         evidence: vec![
             (
                 String::from(if primary {
@@ -438,4 +464,131 @@ pub unsafe fn capture_scene_atlas(
             ),
         ],
     })
+}
+
+/// Env-atlas iterative bake orchestration
+/// (env_bake.rt): bounce 1 direct-only for both
+/// probes, bounce 2 re-captures with bounce 1's
+/// atlases + SH feeding the env term. Gain gate:
+/// bounce 2 mean must rise by a physical
+/// correction share (positive, below cap) for
+/// both probes -- zero means the env binding is
+/// dead, at/above cap means feedback double
+/// count. Returns (scene atlas, scene atlas 2,
+/// evidence with bounce-1 frames under -bounce1
+/// names). Split from welcome_exec.rt for the
+/// 1000-line rule.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn capture_env_bake(
+    chain: &mut Chain,
+    dev: &hb_gpu::fog_device::FogDevice,
+    vertex: VkHandle,
+    rp_sampled: VkHandle,
+    rp_color: VkHandle,
+    rb_buffer: VkHandle,
+    rb_memory: VkHandle,
+    params: &WelcomeParams,
+    atlas_view: VkHandle,
+    analytic_mean: f64,
+    main_vb: VkHandle,
+    main_vc: u32,
+    stats: &mut WelcomeStats,
+) -> Result<
+    (VkHandle, VkHandle, Vec<(String, Vec<u8>)>),
+    ProbeOutcome,
+> {
+    let cube_b1 = capture_scene_atlas(
+        chain, dev, vertex, rp_sampled, rp_color,
+        rb_buffer, rb_memory, params, atlas_view,
+        analytic_mean, main_vb, main_vc,
+        hb_eevee_probe::cubemap::CUBEMAP_PROBE_POS, true,
+        None, stats,
+    )?;
+    // Second probe: influence-blended (cubemap select).
+    let cube2_b1 = capture_scene_atlas(
+        chain, dev, vertex, rp_sampled, rp_color,
+        rb_buffer, rb_memory, params, atlas_view,
+        analytic_mean, main_vb, main_vc,
+        hb_eevee_probe::cubemap::CUBEMAP_PROBE2_POS,
+        false, None, stats,
+    )?;
+    let bounce_sh = hb_eevee_probe::sh_extract::
+        sh_diffuse_glsl(cube_b1.sh, cube2_b1.sh, true);
+    let bounce_env = Some((
+        cube_b1.atlas_view,
+        cube2_b1.atlas_view,
+        bounce_sh,
+    ));
+    let cube = capture_scene_atlas(
+        chain, dev, vertex, rp_sampled, rp_color,
+        rb_buffer, rb_memory, params, atlas_view,
+        analytic_mean, main_vb, main_vc,
+        hb_eevee_probe::cubemap::CUBEMAP_PROBE_POS, true,
+        bounce_env.clone(), stats,
+    )?;
+    let cube2 = capture_scene_atlas(
+        chain, dev, vertex, rp_sampled, rp_color,
+        rb_buffer, rb_memory, params, atlas_view,
+        analytic_mean, main_vb, main_vc,
+        hb_eevee_probe::cubemap::CUBEMAP_PROBE2_POS,
+        false, bounce_env, stats,
+    )?;
+    let gain1 = hb_eevee_probe::env_bake::bounce_gain(
+        cube_b1.mean0, cube.mean0,
+    );
+    let gain2 = hb_eevee_probe::env_bake::bounce_gain(
+        cube2_b1.mean0, cube2.mean0,
+    );
+    let (gain1, gain2) = match (gain1, gain2) {
+        (Some(a), Some(b)) => (a, b),
+        _ => {
+            return Err(ProbeOutcome::Err(String::from(
+                "welcome probe env bake gain unstateable",
+            )));
+        }
+    };
+    println!(
+        "gpu: welcome env bake bounce1 mean0 {:.4}/{:.4} \
+         bounce2 mean0 {:.4}/{:.4} gain {:+.4}/{:+.4} \
+         sh_up {:.4}->{:.4}",
+        cube_b1.mean0, cube2_b1.mean0,
+        cube.mean0, cube2.mean0, gain1, gain2,
+        cube_b1.sh_up_lum, cube.sh_up_lum
+    );
+    if !hb_eevee_probe::env_bake::bounce_is_physical(gain1)
+        || !hb_eevee_probe::env_bake::bounce_is_physical(gain2)
+        || cube.sh_up_lum <= cube_b1.sh_up_lum
+    {
+        return Err(ProbeOutcome::Err(format!(
+            "welcome probe env bake bounce unphysical: \
+             gain {} {} sh_up {} -> {}",
+            gain1, gain2, cube_b1.sh_up_lum, cube.sh_up_lum
+        )));
+    }
+    stats.checks += 1;
+    stats.env_bake_b1_mean0 = cube_b1.mean0;
+    stats.env_bake_gain = gain1;
+    stats.env_bake2_b1_mean0 = cube2_b1.mean0;
+    stats.env_bake2_gain = gain2;
+    stats.env_bake_sh_up_b1 = cube_b1.sh_up_lum;
+    stats.env_bake_sh_up = cube.sh_up_lum;
+    let scene_atlas_view = cube.atlas_view;
+    let scene_atlas2_view = cube2.atlas_view;
+    // Bounce-1 evidence kept under -bounce1 names;
+    // final atlas evidence keeps the canonical names.
+    let mut cube_evidence: Vec<(String, Vec<u8>)> =
+        Vec::new();
+    for (name, bytes) in cube_b1.evidence
+        .into_iter()
+        .chain(cube2_b1.evidence.into_iter())
+    {
+        cube_evidence.push((
+            name.replace(".ppm", "-bounce1.ppm"),
+            bytes,
+        ));
+    }
+    cube_evidence.extend(cube.evidence);
+    cube_evidence.extend(cube2.evidence);
+    Ok((scene_atlas_view, scene_atlas2_view,
+        cube_evidence))
 }

@@ -1341,3 +1341,69 @@ traced 唯一验收）。同树基线先精确复现 42.09。
   +12.85/+8.94、mid halo、surfel/sunlight
   extraction blocked、真 GPU 未验。帧只落
   build/，bob traced 唯一验收。
+
+## EnvAtlas 二次反弹烘焙 + module cache（线4，2027-01-02 本地实测）
+- 诊断：同树基线 welcome 在 composite draw
+  （25762 words）SwiftShader segfault 复现
+  （exit 139，8 线内存压 available ~0G），与上轮
+  登记一致；地板带旧帧 centre -14.13、左 streak
+  +12.85/+8.94 为 panel 场景版本 skew（场景
+  softbox -2.7/camera 0.85,-3.6 vs bob preview
+  -1.9/1.1,-5），不移 panel/camera 凑数。本节选
+  envAtlas 真烘焙：scene atlas 此前单次反弹
+  （capture face env 恰关，atlas 内 body 只有
+  direct、无 env bounce），且 305 次 lowering /
+  1905272 words 中大量重复源（volume bg 同源
+  72 次、node frag 每节点 6 次），pipeline/
+  layout/descriptor 累积到 teardown 不销毁。
+- 落地：`src/env_bake.rt`（CPU 参考：迭代烘焙
+  收敛 oracle 全混合 enclosure 闭式不动点
+  mean/(1-albedo)、bounce gain 物理门
+  0<gain<0.5、坏输入 loud）；welcome 双探针
+  bounce1 direct-only -> bounce2 以 bounce1
+  atlas+SH 喂 env term 真重捕获六面
+  （welcome_cube::capture_env_bake，编排自
+  welcome_exec 拆出守 1000 行，exec 975 行）；
+  `welcome_chain` module cache（stage+精确源
+  文本键，改常量不可能命中旧 module）+
+  per-pass pipeline/fb/layout/descriptor/
+  raster pass 在同步 fence wait 后即销毁。
+  GPL/BSL 未抄，未削 reflect、未抬曝光。
+- 实测（SwiftShader 软件 Vulkan 非真 GPU
+  854×480）：env bake bounce1 mean0
+  0.0423/0.0535 -> bounce2 0.0424/0.0536，
+  gain +0.0022/+0.0024（小如实登记：face
+  shading env 权重小、panel emitter 门控、
+  floor face 固定 diffuse 分支），sh_up
+  0.0481->0.0481（4 位同、门内严格大于）；
+  lowerings 305->139、cache_hits 252、
+  shader_words 1905272->590243（pass 请求
+  总数 391 含 bounce2 新增），welcome 首跑
+  exit 0 全程跑完（基线 composite 同点
+  segfault）；拆分后重跑在更晚的 parallax-off
+  draw 又 segfault 一次（8 线内存压间歇，
+  available ~0G），cache 降压未根治，登记。
+  reflect+bloom zone 41.58 vs bob traced
+  39.59 持平、on 40.78、planar-off 22.95、
+  env-off 35.60、both-off 21.79、planar
+  +17.83、env +5.18、interaction +4.01、
+  bloom glow mean 0.02789/halo 52958 非零，
+  reflect 肉眼可见（并排目检 panel streak +
+  body 镜像）、planar-off 无反射（bloom
+  p999 102.0 vs on 155.0）；地板带
+  +12.87/+8.93/centre -14.13/-1.99/+3.36
+  基本不变（本节不治 skew）。selftest
+  154->159、welcome checks 23->32（bounce
+  双捕获各 +4 门 + gain 门）、gpu_probe 7
+  全绿。
+- 负向探针：ENV_BAKE_BOUNCES 改 1 自测挂
+  （env bake bounces，exit 1，已还原）；坏
+  ICD exit 3 loud BLOCKED、帧 mtime 不变。
+- 残余：centre -14.13/左 streak +12.87/
+  +8.93（panel 场景 skew）、zone +2.00 over
+  bob、bounce 深度 2（尾项几何收敛登记）、
+  volume grid 仍单次反弹、floor face 在
+  cubemap capture 内固定 diffuse 分支不吃
+  env、surfel/sunlight extraction blocked、
+  真 GPU 未验。帧只落 build/，bob traced
+  唯一验收。
