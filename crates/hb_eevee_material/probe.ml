@@ -251,6 +251,23 @@ let () =
        (value "underside_both_coat035_mu025")
        (value "underside_both_coat035_head")
        (value "underside_both_smoothcoat_head"));
+  (* Sheen-return-under-coat cross term
+     (underside_cross.rt): C_cross white coat0.35
+     mu0.1 positive but bounded by the ret_s
+     albedo (< 0.05); both-layers furnace at or
+     above the pre-cross baselines 0.9948 rough
+     coat mu0.1 / 0.9992 coat0.35 mu0.1, passive *)
+  check "underside cross sheen-return under coat"
+    (value "underside_cross_coat035_mu01" > 0.002
+     && value "underside_cross_coat035_mu01" < 0.05
+     && value "underside_both_r035_mu01" >= 0.9948
+     && value "underside_both_r035_mu01" <= 1.01
+     && value "underside_both_coat035_mu01" >= 0.9992
+     && value "underside_both_coat035_mu01" <= 1.01)
+    (Printf.sprintf "cross %.6f both01 %.4f coat035_01 %.4f"
+       (value "underside_cross_coat035_mu01")
+       (value "underside_both_r035_mu01")
+       (value "underside_both_coat035_mu01"));
   (* Shares face (core compose two-flux sync):
      welcome body R combined below the old product
      of base/coat couplings; independent closed
@@ -654,6 +671,7 @@ let () =
       "src/transmission_lut.rt"; "src/multiscatter.rt";
       "src/coat.rt"; "src/sheen.rt"; "src/nesting.rt";
       "src/underside.rt"; "src/underside_glsl.rt";
+      "src/underside_cross.rt";
       "probe.ml";
       "gpu_probe.ml" ]
   in
