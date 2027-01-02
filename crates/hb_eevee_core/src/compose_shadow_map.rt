@@ -1,0 +1,324 @@
+// compose_shadow_map: mesh shadow depth maps for
+// cone lights (eevee branch, line 1 core,
+// volumetric_fog round). Standalone-root module
+// only (not lib.rt).
+//
+// Diagnosis: the fog hall sun/spot surface light
+// and froxel scatter ran with the analytic far-box
+// no-occluder shadow, so the floor sat fully
+// sunlit (eevee core 32.5% vs bob traced fog
+// 2.5%, mean 115.9 vs 78.9) and no roof-slat
+// shaft stripes could form. Eevee shadow is a
+// depth map per shadow-casting light; this is the
+// CPU reference form: rasterise every scene part
+// triangle into a 512^2 depth map from the light
+// (orthographic for the far-point sun encoding,
+// perspective for spots), PCF 3x3 sample with a
+// normal-offset receiver lift in the caller
+// (compose_visibility::shadow_factor_cfg).
+// Only cone lights (cfg spot_cones angle > 0) get
+// a map; the compose root builds maps for the fog
+// scene only, welcome/car cfg carries an empty
+// vec and their shadow faces stay bit-exact.
+// Point-light cube shadow is registered blocked
+// (COMPOSE_FOG_BLOCKED red point face). Eevee
+// GPL; nothing copied. bob traced sole
+// acceptance; frames build/ only.
+
+use hb_eevee_core::welcome_scene::WelcomeScene;
+
+use crate::compose_stages::{cross, dot, normalize, sub};
+
+pub const SHADOW_MAP_SIZE: usize = 512;
+/// Depth compare bias in light-space metres,
+/// paired with the caller normal lift.
+pub const SHADOW_MAP_BIAS: f64 = 0.03;
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct ShadowMap {
+    pub origin: [f64; 3],
+    pub right: [f64; 3],
+    pub up: [f64; 3],
+    pub fwd: [f64; 3],
+    /// Perspective tan(half-angle); 0 = ortho.
+    pub tan_half: f64,
+    /// Ortho half extent in metres (persp unused).
+    pub half_extent: f64,
+    pub size: usize,
+    /// Light-space depth per texel, far = +inf
+    /// stored as f32::MAX.
+    pub depth: Vec<f32>,
+    pub covered_texels: usize,
+}
+
+fn project(
+    map: &ShadowMap,
+    p: [f64; 3],
+) -> Option<(f64, f64, f64)> {
+    let rel = sub(p, map.origin);
+    let z = dot(rel, map.fwd);
+    if !(z > 0.05) {
+        return None;
+    }
+    let (u, v) = if map.tan_half > 0.0 {
+        (
+            dot(rel, map.right) / (z * map.tan_half),
+            dot(rel, map.up) / (z * map.tan_half),
+        )
+    } else {
+        (
+            dot(rel, map.right) / map.half_extent,
+            dot(rel, map.up) / map.half_extent,
+        )
+    };
+    Some((u, v, z))
+}
+
+/// PCF 3x3 visibility in [0,1]: 1 = fully lit.
+/// Outside the map frustum = lit (the cone factor
+/// owns the beam edge; the map owns occlusion).
+pub fn shadow_map_factor(
+    map: &ShadowMap,
+    world: [f64; 3],
+) -> f64 {
+    let (u, v, z) = match project(map, world) {
+        Some(t) => t,
+        None => return 1.0,
+    };
+    if u < -1.0 || u > 1.0 || v < -1.0 || v > 1.0 {
+        return 1.0;
+    }
+    let size = map.size as f64;
+    let cx = ((u * 0.5 + 0.5) * size) as i64;
+    let cy = ((0.5 - v * 0.5) * size) as i64;
+    let mut lit = 0.0f64;
+    let mut taps = 0.0f64;
+    let mut dy = -1i64;
+    while dy <= 1 {
+        let mut dx = -1i64;
+        while dx <= 1 {
+            let x = cx + dx;
+            let y = cy + dy;
+            if x >= 0
+                && y >= 0
+                && (x as usize) < map.size
+                && (y as usize) < map.size
+            {
+                let d = map.depth
+                    [y as usize * map.size + x as usize]
+                    as f64;
+                if z - SHADOW_MAP_BIAS <= d {
+                    lit += 1.0;
+                }
+                taps += 1.0;
+            }
+            dx += 1;
+        }
+        dy += 1;
+    }
+    if taps <= 0.0 {
+        1.0
+    } else {
+        lit / taps
+    }
+}
+
+fn rasterize_triangle(
+    map: &mut ShadowMap,
+    tri: [[f64; 3]; 3],
+) {
+    let mut pts = [[0.0f64; 3]; 3];
+    let mut i = 0usize;
+    while i < 3 {
+        match project(map, tri[i]) {
+            Some((u, v, z)) => {
+                pts[i] = [u, v, z];
+            }
+            None => return,
+        }
+        i += 1;
+    }
+    let size = map.size as f64;
+    let mut px = [[0.0f64; 2]; 3];
+    let mut i = 0usize;
+    while i < 3 {
+        px[i] = [
+            (pts[i][0] * 0.5 + 0.5) * size,
+            (0.5 - pts[i][1] * 0.5) * size,
+        ];
+        i += 1;
+    }
+    let min_x = px[0][0].min(px[1][0]).min(px[2][0]);
+    let max_x = px[0][0].max(px[1][0]).max(px[2][0]);
+    let min_y = px[0][1].min(px[1][1]).min(px[2][1]);
+    let max_y = px[0][1].max(px[1][1]).max(px[2][1]);
+    let x0 = (min_x.floor() as i64).max(0);
+    let x1 = (max_x.ceil() as i64).min(map.size as i64 - 1);
+    let y0 = (min_y.floor() as i64).max(0);
+    let y1 = (max_y.ceil() as i64).min(map.size as i64 - 1);
+    if x1 < x0 || y1 < y0 {
+        return;
+    }
+    let denom = (px[1][1] - px[2][1]) * (px[0][0] - px[2][0])
+        + (px[2][0] - px[1][0]) * (px[0][1] - px[2][1]);
+    if denom.abs() < 1e-12 {
+        return;
+    }
+    // Perspective-correct depth via 1/z weights;
+    // ortho z is affine and 1/z interp still lands
+    // within bias at hall scale.
+    let inv_z = [
+        1.0 / pts[0][2],
+        1.0 / pts[1][2],
+        1.0 / pts[2][2],
+    ];
+    let mut y = y0;
+    while y <= y1 {
+        let mut x = x0;
+        while x <= x1 {
+            let fx = x as f64 + 0.5;
+            let fy = y as f64 + 0.5;
+            let w0 = ((px[1][1] - px[2][1]) * (fx - px[2][0])
+                + (px[2][0] - px[1][0]) * (fy - px[2][1]))
+                / denom;
+            let w1 = ((px[2][1] - px[0][1]) * (fx - px[2][0])
+                + (px[0][0] - px[2][0]) * (fy - px[2][1]))
+                / denom;
+            let w2 = 1.0 - w0 - w1;
+            if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                let iz = w0 * inv_z[0]
+                    + w1 * inv_z[1]
+                    + w2 * inv_z[2];
+                if iz > 0.0 {
+                    let z = (1.0 / iz) as f32;
+                    let idx =
+                        y as usize * map.size + x as usize;
+                    if z < map.depth[idx] {
+                        if map.depth[idx] == f32::MAX {
+                            map.covered_texels += 1;
+                        }
+                        map.depth[idx] = z;
+                    }
+                }
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+/// Build one shadow map per cone light (angle > 0
+/// in `cones`, aligned with scene.lights); other
+/// lights get None. Far lights (distance to scene
+/// centre > 25 m, the sun far-point encoding) get
+/// an ortho map sized to the scene bounds; spots
+/// get a perspective map at their cone angle.
+pub fn build_shadow_maps(
+    scene: &WelcomeScene,
+    cones: &[[f64; 2]],
+) -> Vec<Option<ShadowMap>> {
+    let mut centre = [0.0f64; 3];
+    let mut extent = 1.0f64;
+    let mut pi = 0usize;
+    let mut count = 0usize;
+    while pi < scene.parts.len() {
+        let part = &scene.parts[pi];
+        let mut vi = 0usize;
+        while vi < part.positions.len() {
+            let p = part.positions[vi];
+            centre[0] += p[0];
+            centre[1] += p[1];
+            centre[2] += p[2];
+            count += 1;
+            vi += 1;
+        }
+        pi += 1;
+    }
+    if count > 0 {
+        centre[0] /= count as f64;
+        centre[1] /= count as f64;
+        centre[2] /= count as f64;
+        let mut pi = 0usize;
+        while pi < scene.parts.len() {
+            let part = &scene.parts[pi];
+            let mut vi = 0usize;
+            while vi < part.positions.len() {
+                let d = sub(part.positions[vi], centre);
+                let r = dot(d, d).sqrt();
+                if r > extent {
+                    extent = r;
+                }
+                vi += 1;
+            }
+            pi += 1;
+        }
+    }
+    let mut maps: Vec<Option<ShadowMap>> = Vec::new();
+    let mut li = 0usize;
+    while li < scene.lights.len() {
+        let angle = if li < cones.len() {
+            cones[li][0]
+        } else {
+            0.0
+        };
+        if angle <= 0.0 {
+            maps.push(None);
+            li += 1;
+            continue;
+        }
+        let light = &scene.lights[li];
+        let fwd = normalize(sub(light.target, light.pos));
+        let helper = if fwd[2].abs() < 0.9 {
+            [0.0, 0.0, 1.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let right = normalize(cross(fwd, helper));
+        let up = cross(right, fwd);
+        let to_centre = sub(centre, light.pos);
+        let dist = dot(to_centre, to_centre).sqrt();
+        let (tan_half, half_extent) = if dist > 25.0 {
+            (0.0, extent * 1.05)
+        } else {
+            (
+                (angle.to_radians() * 0.5).tan() * 1.05,
+                0.0,
+            )
+        };
+        let mut map = ShadowMap {
+            origin: light.pos,
+            right,
+            up,
+            fwd,
+            tan_half,
+            half_extent,
+            size: SHADOW_MAP_SIZE,
+            depth: vec![
+                f32::MAX;
+                SHADOW_MAP_SIZE * SHADOW_MAP_SIZE
+            ],
+            covered_texels: 0,
+        };
+        let mut pi = 0usize;
+        while pi < scene.parts.len() {
+            let part = &scene.parts[pi];
+            let mut ti = 0usize;
+            while ti + 2 < part.indices.len() {
+                let tri = [
+                    part.positions
+                        [part.indices[ti] as usize],
+                    part.positions
+                        [part.indices[ti + 1] as usize],
+                    part.positions
+                        [part.indices[ti + 2] as usize],
+                ];
+                rasterize_triangle(&mut map, tri);
+                ti += 3;
+            }
+            pi += 1;
+        }
+        maps.push(Some(map));
+        li += 1;
+    }
+    maps
+}

@@ -2016,3 +2016,35 @@ GPU glare loud blocked、真 GPU 未验；eevee
   raycast 面未接 welcome 输入。量化对照是差异报告，
   不进相似度台账。
 - 真 GPU（非 SwiftShader）帧率/驱动差异未验。
+
+## s48 volumetric_fog 第三场景 + 网格阴影图（线1，2027-01-02）
+
+用户指 volumetric_fog 例子上 eevee、car 头灯光束补齐。
+fog_scene 解析（f4467a6c 已推）+ compose_fog 接线：真
+VolumetricFogExample.glb hall（gen.ml pinned 拉取不进仓）、
+point/spot/sun 三灯（sun 远点编码 power×dist²、cone
+70/0.3 入 froxel）、sigma_ext 0.06、ambient 0 如实。
+诊断：无网格阴影时地板全日照 mean 115.9/core 32.5 vs
+bob fog 78.9/2.5；落 compose_shadow_map（512² CPU
+光栅、PCF 3x3、cone 灯、lighting+froxel 共用）后地板
+光柱池成立；sun 体积散射被 car beam range 16 清零
+（sun 远点 40m），cfg.volume_beam_range 按场景（car 16
+exact/fog 无界）后光柱条纹成立。定版 2-sample screening
+（sibling selftest 超时 900s 登记，非 probe 证据）：
+mean (79.8,77.6,75.0) bright 12.9/core 3.4/halo
+13.2/dark 17.5 vs bob (78.9,72.4,67.0) 21.5/2.5/
+5.2/28.9；bloom bright_px 25335 非零、volume delta
+0.043 非零、bad ICD exit3 帧 md5 不变。welcome 逐数
+复现 s47（71.26,68.72,62.77 bright 12.15 halo 6.16
+dark 30.36，bloom bright_px 22472、reflect 39379px
+非零）无回退。car 头灯：线3 s49 spot-only froxel 接线
+联合落码，density->extinction 0.25x 标定（sigma 0.04
+mean 40.5/bright 4.6/dark 71.3 vs bob 63.6/15.8/62.2，
+sigma 0.01 mean 61.3/13.5/58.6）；beam 散射 delta
+~0.00001 可忽略、光束条纹未成立如实登记（gain
+0/2.67/8 皆然，additive 形同）。残余：fog 墙面
+normal/base 纹理 unconsumed、红 point 体积散射+
+cube 阴影、halo/dark 分布、TonyMcMapface/skybox；
+welcome bright -2.80 面板偶极/G -2.73/dark +2.07
+不变；真 GPU 未验，SwiftShader 软件 Vulkan，eevee
+帧只落 build/，bob traced 唯一验收。
