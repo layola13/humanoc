@@ -7,13 +7,13 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 
 ### animation (10)
 - [done] animation/blend-trees-1d
-- [todo] animation/blend-trees-2d-cartesian
-- [todo] animation/blend-trees-2d-directional
+- [done] animation/blend-trees-2d-cartesian
+- [done] animation/blend-trees-2d-directional
 - [done] animation/component-properties
 - [todo] animation/crowd
 - [done] animation/events
 - [done] animation/layer-masks
-- [todo] animation/locomotion
+- [done] animation/locomotion
 - [done] animation/tween
 - [todo] animation/vat-characters
 
@@ -24,17 +24,17 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 - [done] camera/orbit
 
 ### camera-frame (14)
-- [todo] camera-frame/ambient-occlusion
-- [todo] camera-frame/anti-aliasing
-- [todo] camera-frame/auto-exposure
+- [done] camera-frame/ambient-occlusion
+- [done] camera-frame/anti-aliasing
+- [done] camera-frame/auto-exposure
 - [todo] camera-frame/custom-compose-shader
-- [todo] camera-frame/depth-of-field
-- [todo] camera-frame/dynamic-sky
+- [done] camera-frame/depth-of-field
+- [done] camera-frame/dynamic-sky
 - [done] camera-frame/hdr
 - [todo] camera-frame/ink-outline
 - [todo] camera-frame/lens-flare
 - [todo] camera-frame/post-processing
-- [todo] camera-frame/taa
+- [done] camera-frame/taa
 - [done] camera-frame/volumetric-fog-local-lights
 - [done] camera-frame/volumetric-fog-shafts
 - [done] camera-frame/volumetric-fog
@@ -50,12 +50,12 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 - [todo] compute/vertex-update
 
 ### debug (7)
-- [todo] debug/frustum-culling
+- [done] debug/frustum-culling
 - [done] debug/grid
 - [todo] debug/inspector
 - [done] debug/lines
-- [todo] debug/mini-stats
-- [todo] debug/texture-renderer
+- [done] debug/mini-stats
+- [done] debug/texture-renderer
 - [done] debug/wire-shapes
 
 ### demos (6)
@@ -390,10 +390,10 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 - [done] bevy/animation_events
 - [done] bevy/animation_masks
 - [done] bevy/anisotropy
-- [todo] bevy/anti_aliasing
+- [done] bevy/anti_aliasing
 - [todo] bevy/app_custom_loop
 - [todo] bevy/app_drag_and_drop
-- [todo] bevy/app_empty
+- [done] bevy/app_empty
 - [todo] bevy/app_empty_defaults
 - [todo] bevy/app_externally_driven_headless_renderer
 - [todo] bevy/app_headless
@@ -402,11 +402,11 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 - [todo] bevy/app_log_layers_ecs
 - [todo] bevy/app_logs
 - [todo] bevy/app_no_renderer
-- [todo] bevy/app_plugin
+- [done] bevy/app_plugin
 - [todo] bevy/app_plugin_group
 - [todo] bevy/app_render_recovery
 - [todo] bevy/app_return_after_run
-- [todo] bevy/app_settings
+- [done] bevy/app_settings
 - [todo] bevy/app_thread_pool_resources
 - [todo] bevy/app_without_winit
 - [todo] bevy/asset_alter_mesh
