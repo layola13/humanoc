@@ -580,6 +580,10 @@ pub fn raster_vertex_basis_glsl(
 /// inverse mirrored-camera distance, RGB same.
 /// projective_on: centre f scales spacing, each
 /// tap lod from its own depth; off = legacy exact.
+/// partition_on: env fallback + sharp preserve
+/// weight by the tap-covered fraction (planar_blur
+/// env_fallback_weight), not centre coverage;
+/// off = legacy centre form exact.
 #[allow(clippy::too_many_arguments)]
 pub fn raster_fragment_glsl(
     p: &WelcomeParams,
@@ -597,6 +601,7 @@ pub fn raster_fragment_glsl(
     sh_glsl: &str,
     depth_alpha: bool,
     projective_on: bool,
+    partition_on: bool,
 ) -> String {
     let mut s = String::from(
         "#version 450\n\
@@ -700,12 +705,18 @@ pub fn raster_fragment_glsl(
                      1.0, tuv.y));\n\
                      reflected += textureLod(planarTex, \
                      tuv, {}).rgb * ({:.6} * tcov);\n\
-                     anisoW += {:.6}; }}\n",
+                     {}anisoW += {:.6}; }}\n",
                     ti as f64,
                     if projective_on {
                         "projectiveTapLod(anisoBaseLod, tuv, projFloorDist)"
                     } else { "anisoLod" },
-                    w, w
+                    w,
+                    if partition_on {
+                        format!("anisoCov += {:.6} * tcov;\n", w)
+                    } else {
+                        String::new()
+                    },
+                    w
                 )
                 .as_str(),
             );
@@ -796,9 +807,10 @@ pub fn raster_fragment_glsl(
                  vec3 reflected = vec3(0.0, 0.0, 0.0);\n\
                  float anisoW = 0.0;\n\
                  {}\
+                 {}\
                  reflected = reflected / anisoW;\n\
-                 vec3 reflectedSharp = textureLod(\n\
-                     planarTex, puv, 0.0).rgb * coverage;\n\
+                 {}vec3 reflectedSharp = textureLod(\n\
+                     planarTex, puv, 0.0).rgb * {};\n\
                  float blurLum = 0.2126 * reflected.x\n\
                      + 0.7152 * reflected.y\n\
                      + 0.0722 * reflected.z;\n\
@@ -815,7 +827,7 @@ pub fn raster_fragment_glsl(
                          FLOOR_ROUGH),\n\
                      shDiffuse(vWorld, reflDir) / {:.6},\n\
                      FLOOR_ROUGH) * ENV_ON\n\
-                     * ENV_I * (1.0 - coverage);\n\
+                     * ENV_I * (1.0 - {});\n\
                  float smithTan2 = (1.0 - cosView\n\
                      * cosView)\n\
                      / max(cosView * cosView, 0.000001);\n\
@@ -845,13 +857,25 @@ pub fn raster_fragment_glsl(
                 blur_scale, proj_spacing_factor,
                 (hb_eevee_probe::planar_blur::ANISO_TAPS
                     / 2) as f64,
+                if partition_on {
+                    "float anisoCov = 0.0;\n"
+                } else {
+                    ""
+                },
                 taps,
+                if partition_on {
+                    "float tapCoverage = anisoCov / anisoW;\n"
+                } else {
+                    ""
+                },
+                if partition_on { "tapCoverage" } else { "coverage" },
                 hb_eevee_probe::reflect_core::CORE_PRESERVE_LO,
                 hb_eevee_probe::reflect_core::CORE_PRESERVE_HI,
                 hb_eevee_probe::reflect_core::CORE_PRESERVE_LO,
                 hb_eevee_probe::reflect_core::CORE_PRESERVE_STRENGTH,
                 hb_eevee_probe::reflect_core::CORE_BOOST,
                 hb_eevee_probe::sh_extract::SH_DIFFUSE_GAIN,
+                if partition_on { "tapCoverage" } else { "coverage" },
                 hb_eevee_probe::reflect_core::FLOOR_ENV_SPEC_GAIN
             )
             .as_str(),
@@ -929,61 +953,10 @@ pub fn raster_fragment_glsl(
     s
 }
 
-/// Bloom bright-pass extraction (bloom+reflect
-/// round): binding 0 = scene HDR frame, binding 1 =
-/// matched reflect-off control frame. Energy-
-/// partitioned extraction (reflect_bloom
-/// extract_pixel mirror): base min(scene, off) at
-/// the generic soft-threshold weight, reflection
-/// part max(scene - off, 0) at max(generic,
-/// reflection weight x gain) -- each texel extracted
-/// once, never above scene. Constants injected
-/// from hb_eevee_probe::reflect_bloom (single
-/// source). Own GLSL.
+/// Bloom bright-pass extraction (reflect_bloom
+/// single source; split out at the line cap).
 pub fn bloom_extract_glsl() -> String {
-    use hb_eevee_probe::reflect_bloom as rb;
-    let mut s = String::from(FRAG_HEAD);
-    s.push_str(
-        "layout(binding = 0) uniform sampler2D sceneTex;\n\
-         layout(binding = 1) uniform sampler2D reflOffTex;\n",
-    );
-    s.push_str(
-        format!(
-            "float softW(float lum, float thr, float knee) {{\n\
-                 float t = clamp(\n\
-                     (lum - (thr - knee)) / (2.0 * knee),\n\
-                     0.0, 1.0);\n\
-                 return t * t * (3.0 - 2.0 * t);\n\
-             }}\n\
-             float lumOf(vec3 c) {{\n\
-                 return 0.2126 * c.x + 0.7152 * c.y\n\
-                     + 0.0722 * c.z;\n\
-             }}\n\
-             void main() {{\n\
-                 vec3 scene = texture(sceneTex, vUv).rgb;\n\
-                 vec3 off = texture(reflOffTex, vUv).rgb;\n\
-                 vec3 refl = vec3(\n\
-                     max(scene.x - off.x, 0.0),\n\
-                     max(scene.y - off.y, 0.0),\n\
-                     max(scene.z - off.z, 0.0));\n\
-                 float wGen = softW(\n\
-                         lumOf(scene), {:.6}, {:.6});\n\
-                 float wRefl = max(wGen, softW(\n\
-                         lumOf(refl), {:.6}, {:.6})\n\
-                         * {:.6});\n\
-                 vec3 bright = (scene - refl) * wGen\n\
-                     + refl * wRefl;\n\
-                 outColor = vec4(bright, 1.0);\n\
-             }}\n",
-            rb::BLOOM_THRESHOLD,
-            rb::BLOOM_KNEE,
-            rb::BLOOM_REFL_THRESHOLD,
-            rb::BLOOM_REFL_KNEE,
-            rb::BLOOM_REFL_GAIN
-        )
-        .as_str(),
-    );
-    s
+    hb_eevee_probe::reflect_bloom::bloom_extract_glsl()
 }
 
 /// Bloom composite: tent-upsample pyramid sum

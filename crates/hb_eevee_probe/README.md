@@ -1131,6 +1131,70 @@ no alpha channel and stays centre-lod,
 surfel/sunlight blocked, real GPU unverified;
 frames build/ only, bob traced sole acceptance.
 
+Coverage-partition round (line 4): diagnosis
+first -- baseline exact selftest 165, welcome
+33, reflect+bloom zone 41.76 vs bob traced
+39.59, planar +17.96 env +5.17 interaction
++4.00; bands y>=300 bloom vs bob x0-150 +12.9
+/ x150-300 +9.6 / centre x300-450 -13.9 /
+x450-600 -1.9 / x600-854 +3.4 byte lum. Left
+band both-off 15.70 already on bob 16.33, so
+the excess is planar+env stacking
+(interaction +8.6 there), not base diffuse.
+One stacking term was a true partition
+defect: the CPU covered sample
+(sample_aniso_chain_covered) returns the
+tap-weighted covered fraction and the caller
+fills exactly the complement from env, but
+the GPU face weighted the env fallback (and
+sharp preserve) by the CENTRE UV coverage
+while the reflected sum carried per-tap
+coverage -- near the capture border the two
+disagree and where tap fraction exceeded
+centre coverage the specular lobe counted
+twice (env-lit capture reflection plus env
+fallback over the same solid angle). Landed
+planar_blur env_fallback_weight (covered +
+fallback = 1 exactly, CPU + GLSL anisoCov
+accumulation single source): env fallback
+and sharp preserve weight by tapCoverage;
+partition-off twin keeps the legacy centre
+form. bloom_extract_glsl moved to
+reflect_bloom (1000-line split, same GLSL).
+Eevee GPL/BSL nothing copied, no panel/camera
+move, reflect untrimmed. Measured
+(SwiftShader software Vulkan, not real GPU,
+854x480): partition delta mean -0.000006 abs
+mean 0.000012 px 535 -- the border
+population only, centre fade already wide,
+so the defect was real but small and is NOT
+the left-band excess; zone reflect+bloom
+41.76 -> 41.75 vs bob 39.59, on 40.91,
+planar-off 22.95 -> 22.97, env-off 35.74,
+both-off 21.79 md5 bit-identical,
+partition-off md5 = baseline composite
+exact (legacy form), planar +17.94 env
++5.17 interaction +3.98 bloom_planar +18.67
+p999 gap +41.9, reflection plainly visible,
+planar-off none, bloom glow mean 0.02800
+halo 53592 nonzero; bands unchanged within
+0.02 (left +12.9, centre -13.9). Selftest
+165 -> 166, welcome checks 33 -> 34.
+Negative probes: env_fallback_weight
+constant 1.0 trips selftest (planar coverage
+partition, exit 1, restored), bad ICD
+BLOCKED exit 3 frame mtime unchanged.
+Residual: left-band excess is the env-fed
+capture skybox reflection (planar alone
++3.4 there, +12.0 with env in capture;
+fitted halo radiance reflecting at full
+strength where bob traced is dark),
+centre -13.9 panel scene skew, zone +2.16,
+mip-chain colour bleeding across
+silhouettes, surfel/sunlight blocked, real
+GPU unverified; frames build/ only, bob
+traced sole acceptance.
+
 ## Loud blocked / residuals
 
 - GPU execution still blocked:
