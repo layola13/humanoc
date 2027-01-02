@@ -719,7 +719,16 @@ let () =
      && value "temporal_resident_valid_froxels"
         < value "temporal_total_froxels"
      && value "temporal_resident_max_source_delta" > 0.
-     && value "temporal_resident_delta_mean_g" <> 0.)
+     && value "temporal_resident_delta_mean_g" <> 0.
+     && value "temporal_resident_chain_ok" = 1.
+     && value "temporal_resident_opacity3" = 0.
+     && value "temporal_reset_exact" = 1.
+     && value "temporal_reset_valid_froxels" = 0.
+     && value "temporal_reset_max_source_delta" = 0.
+     && near (value "temporal_resident_opacity5")
+          (2. /. 3.) 1e-6
+     && value "temporal_resident_f5_valid_froxels" > 0.
+     && value "temporal_resident_f5_delta_mean_g" <> 0.)
     (Printf.sprintf
        "linear mae %.8f valid %.0f/%.0f maxdelta %.8f \
         dmean_g %.8f"

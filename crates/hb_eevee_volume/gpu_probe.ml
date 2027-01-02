@@ -902,10 +902,10 @@ let () =
        (tv "cpu_temporal_max_source_delta")
        (tv "cpu_temporal_delta_mean_g")
        (tv "gpu_mean_g") (tv "cpu_mean_g"));
-  (* Resident history: 3 frames, one device, ping-pong
-     history never CPU-uploaded (sentinel-init only),
-     opacity 0 -> 1/2 -> 2/3, GPU = CPU chain, final
-     history exact scatter copy + CPU grid, bloom > 0. *)
+  (* Resident history: 6 frames, one device, ping-pong
+     never CPU-uploaded, opacity 0/1/2/2/3/reset 0
+     (unsampled, CPU bit-identical twin)/1/2/2/3,
+     GPU = CPU chain, history copy exact, bloom > 0. *)
   let r_ppm = "build/eevee-volume-welcome-temporal-resident-gpu.ppm" in
   let r_report = "build/eevee-volume-welcome-temporal-resident-gpu.txt" in
   let r_txt = Filename.temp_file "hb_eevee_volume_resident" ".txt" in
@@ -925,17 +925,26 @@ let () =
   end;
   let rv = value_in r_output in
   check "welcome_temporal_resident ping-pong history gpu=cpu"
-    (rv "resident_frames" = 3. && rv "resident_history_cpu_uploads" = 0.
+    (rv "resident_frames" = 6. && rv "resident_history_cpu_uploads" = 0.
      && rv "resident_opacity0" = 0. && rv "resident_opacity1" = 0.5
      && near (rv "resident_opacity2") (2. /. 3.) 1e-6
+     && rv "resident_opacity3" = 0. && rv "resident_opacity4" = 0.5
+     && near (rv "resident_opacity5") (2. /. 3.) 1e-6
+     && rv "resident_cpu_reset_exact" = 1.
+     && rv "resident_cpu_f3_valid_froxels" = 0. && rv "resident_cpu_f3_max_source_delta" = 0.
      && rv "resident_cpu_f1_valid_froxels" > 0.
      && rv "resident_cpu_f2_valid_froxels" > 0.
      && rv "resident_cpu_f2_valid_froxels" < rv "resident_cpu_f2_total_froxels"
-     && rv "resident_cpu_f2_max_source_delta" > 0.
-     && rv "resident_cpu_f2_delta_mean_g" <> 0.
+     && rv "resident_cpu_f2_max_source_delta" > 0. && rv "resident_cpu_f2_delta_mean_g" <> 0.
+     && rv "resident_cpu_f5_valid_froxels" > 0.
+     && rv "resident_cpu_f5_valid_froxels" < rv "resident_cpu_f5_total_froxels"
+     && rv "resident_cpu_f5_max_source_delta" > 0. && rv "resident_cpu_f5_delta_mean_g" <> 0.
      && near (rv "resident_gpu_f1_mean_g") (rv "resident_cpu_f1_mean_g") 0.001
      && near (rv "resident_gpu_f2_mean_r") (rv "resident_cpu_f2_mean_r") 0.001
      && near (rv "resident_gpu_f2_mean_g") (rv "resident_cpu_f2_mean_g") 0.001
+     && near (rv "resident_gpu_f3_mean_g") (rv "resident_twin_f3_mean_g") 0.001
+     && near (rv "resident_gpu_f5_mean_r") (rv "resident_cpu_f5_mean_r") 0.001
+     && near (rv "resident_gpu_f5_mean_g") (rv "resident_cpu_f5_mean_g") 0.001
      && rv "resident_history_copy_max_diff" = 0.
      && rv "resident_history_cpu_grid_max_diff" < 0.01
      && rv "resident_history_sentinel_left" = 0.
@@ -948,8 +957,7 @@ let () =
        (rv "resident_opacity1") (rv "resident_opacity2")
        (rv "resident_cpu_f2_valid_froxels") (rv "resident_cpu_f2_total_froxels")
        (rv "resident_gpu_f2_mean_g") (rv "resident_cpu_f2_mean_g")
-       (rv "resident_history_cpu_grid_max_diff")
-       (rv "resident_gpu_bloom_bright_px"));
+       (rv "resident_history_cpu_grid_max_diff") (rv "resident_gpu_bloom_bright_px"));
   (* Negative probe: unknown scene fails loudly (exit 1),
      never a silent substitute scene. *)
   let bad_code =

@@ -161,11 +161,17 @@ stage 8 `history_store` copies the blended scatter
 grid into a ping-pong history-out buffer every frame
 (exact copy, sentinel-audited, registered opacity-0
 frames bit-identical), and `welcome_temporal_resident`
-runs three frames on one device (previous/current/
-next descriptor, opacity 0 -> 1/2 -> 2/3) reading
-only the previous frame's stored buffer -- history
-never CPU-uploaded between frames, GPU frames and
-final history grid vs the CPU chain),
+runs six frames on one device planned by one
+`HistoryAccumulator` state machine (`resident_plan`:
+opacity 0 -> 1/2 -> 2/3 -> sampling-reset exactly 0
+with resident history present but unsampled, CPU
+reset frame bit-identical to its no-history twin ->
+1/2 -> 2/3, accumulation restarted from the reset
+frame's stored grid; cap-0 render/panoramic/no-
+reprojection and explicit invalidate share the
+restart) reading only the previous frame's stored
+buffer -- history never CPU-uploaded between frames,
+GPU frames and final history grid vs the CPU chain),
 and the GPU
 compute face: `gpu_plan` (own GLSL for occupancy /
 scatter / integrate / sss_resolve / resolve /
@@ -181,8 +187,9 @@ compute/SSBO), `gpu_kernels` (four kernel bodies) +
 `gpu_bloom` (bloom halo gather + centre core kernel,
 taps unrolled from bloom.rt constants) +
 `gpu_temporal` (reprojection blend + history-store
-kernels + GLSL), `gpu_resident` (three-frame
-ping-pong sequence runner, gpu_main only).
+kernels + GLSL), `gpu_resident` (six-frame
+ping-pong sequence runner with reset frame,
+gpu_main only).
 The Vulkan runner (`gpu_sys`/`gpu_device`/`gpu_run`)
 is reachable only from the `gpu_main` binary root, so
 the library and hb_cli never link libvulkan.

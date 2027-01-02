@@ -1,18 +1,23 @@
 // GPU-resident temporal history sequence (eevee
-// line 5): three frames on one Vulkan device with
+// line 5): six frames on one Vulkan device with
 // ping-pong history buffers that never leave the
-// GPU between frames. Frame 0 renders the previous
-// descriptor at opacity 0 and the history_store
-// stage (id 8) writes its blended scatter grid into
-// history buffer B; frame 1 (current descriptor,
-// opacity 1/2) reads B and stores into A; frame 2
-// (next descriptor, opacity 2/3) reads A and stores
-// into B. Only scene inputs (params / shadow atlas /
-// G-buffer) are re-uploaded per frame; history is
-// sentinel-filled once at start and read back only
-// after the last frame, so a CPU-uploaded history
-// cannot fake the chain. CPU oracle is the same
-// three-frame chain through temporal.rt. Registered
+// GPU between frames, planned by
+// temporal::resident_plan (one HistoryAccumulator):
+// opacities 0, 1/2, 2/3, then a sampling-reset
+// frame at opacity exactly 0 -- resident history
+// present in the ping-pong buffer but never sampled
+// (kernel branch skips, no ghosting) -- then 1/2,
+// 2/3 proving accumulation restarted from the reset
+// frame's stored grid. Even frames read buffer A /
+// store B, odd frames read B / store A
+// (history_store stage id 8). Only scene inputs
+// (params / shadow atlas / G-buffer) are
+// re-uploaded per frame; history is sentinel-filled
+// once at start and read back only after the last
+// frame, so a CPU-uploaded history cannot fake the
+// chain. CPU oracle is the same six-frame chain
+// through temporal.rt, reset frame asserted
+// bit-identical to its no-history twin. Registered
 // welcome/car single-frame path is untouched
 // (gpu_run, opacity exactly 0). SwiftShader software
 // Vulkan; bob traced sole acceptance; build/ only.
@@ -30,10 +35,7 @@ use crate::gpu_sys::*;
 use crate::scene::{bake_scene_shadow, welcome_temporal_scene};
 use crate::shadow_map::SHADOW_ATLAS_FLOATS;
 use crate::sss_kernel;
-use crate::temporal::{
-    next_desc, previous_desc, welcome_temporal_blend_frame,
-    TemporalBlend,
-};
+use crate::temporal::{resident_plan, TemporalBlend};
 
 fn tonemap_byte(c: f32) -> u8 {
     let x = c.max(0.0);
@@ -58,65 +60,68 @@ fn mean_rgb(pixels: &Vec<f32>) -> [f32; 3] {
     ]
 }
 
-/// Three-frame resident sequence at the preview
-/// frame; PPM = frame 2 tonemap(pixels + bloom halo).
+/// Six-frame resident sequence at the preview frame
+/// (resident_plan: reset at frame 3); PPM = frame 5
+/// tonemap(pixels + bloom halo).
 pub fn run_gpu_resident(
     ppm_path: &str,
     report_path: &str,
 ) -> GpuOutcome {
     let frame = preview_frame();
     let desc = welcome_temporal_scene();
-    let blend1 = welcome_temporal_blend_frame(1);
-    let blend2 = welcome_temporal_blend_frame(2);
-    let descs = [
-        previous_desc(&desc, blend1.shift, blend1.basis),
-        desc,
-        next_desc(&desc, blend1.shift, blend1.basis),
-    ];
-    let blends = [
-        TemporalBlend {
-            opacity: 0.0,
-            shift: blend1.shift,
-            basis: blend1.basis,
-        },
-        blend1,
-        blend2,
-    ];
+    let (descs, blends) = resident_plan(&desc);
     // CPU oracle: identical chain, history grid handed
     // frame to frame on CPU (the GPU side must match
-    // without ever receiving it).
-    let cpu0 = match crate::sss_frame::render_scene_sss_frame_temporal(
-        &descs[0], frame, 1.0, 1.0, None,
-    ) {
-        Ok(v) => v,
-        Err(e) => {
-            return GpuOutcome::Failed(format!("cpu resident f0: {}", e))
+    // without ever receiving it). Frame 0 has no
+    // history; the reset frame 3 receives the grid at
+    // opacity exactly 0.
+    let mut cpu: Vec<CpuFrame> = Vec::new();
+    let mut fi = 0usize;
+    while fi < descs.len() {
+        let rendered = if fi == 0 {
+            crate::sss_frame::render_scene_sss_frame_temporal(
+                &descs[fi], frame, 1.0, 1.0, None,
+            )
+        } else {
+            crate::sss_frame::render_scene_sss_frame_temporal(
+                &descs[fi],
+                frame,
+                1.0,
+                1.0,
+                Some((&cpu[fi - 1].2, blends[fi])),
+            )
+        };
+        match rendered {
+            Ok(v) => cpu.push(v),
+            Err(e) => {
+                return GpuOutcome::Failed(format!(
+                    "cpu resident f{}: {}",
+                    fi, e
+                ))
+            }
         }
-    };
-    let cpu1 = match crate::sss_frame::render_scene_sss_frame_temporal(
-        &descs[1], frame, 1.0, 1.0, Some((&cpu0.2, blends[1])),
-    ) {
-        Ok(v) => v,
-        Err(e) => {
-            return GpuOutcome::Failed(format!("cpu resident f1: {}", e))
+        fi += 1;
+    }
+    // No-history twins: frame 2 (pre-reset blend
+    // delta), frame 3 (reset must equal it exactly),
+    // frame 5 (post-reset blend delta).
+    let mut twins: Vec<CpuFrame> = Vec::new();
+    let twin_at = [2usize, 3, 5];
+    let mut ti = 0usize;
+    while ti < twin_at.len() {
+        match crate::sss_frame::render_scene_sss_frame_temporal(
+            &descs[twin_at[ti]], frame, 1.0, 1.0, None,
+        ) {
+            Ok(v) => twins.push(v),
+            Err(e) => {
+                return GpuOutcome::Failed(format!(
+                    "cpu resident twin{}: {}",
+                    twin_at[ti], e
+                ))
+            }
         }
-    };
-    let cpu2 = match crate::sss_frame::render_scene_sss_frame_temporal(
-        &descs[2], frame, 1.0, 1.0, Some((&cpu1.2, blends[2])),
-    ) {
-        Ok(v) => v,
-        Err(e) => {
-            return GpuOutcome::Failed(format!("cpu resident f2: {}", e))
-        }
-    };
-    let twin2 = match crate::sss_frame::render_scene_sss_frame_temporal(
-        &descs[2], frame, 1.0, 1.0, None,
-    ) {
-        Ok(v) => v,
-        Err(e) => {
-            return GpuOutcome::Failed(format!("cpu resident twin: {}", e))
-        }
-    };
+        ti += 1;
+    }
     let sss_d = match sss_kernel::burley_d(1.0, 1.0) {
         Ok(v) => v,
         Err(e) => return GpuOutcome::Failed(format!("sss d: {}", e)),
@@ -145,7 +150,7 @@ pub fn run_gpu_resident(
     };
     let outcome = unsafe {
         run_resident_on_device(
-            &dev, frame, &descs, &blends, &cpu1, &cpu2, &twin2,
+            &dev, frame, &descs, &blends, &cpu, &twins,
             sss_d, &samples, &modules, ppm_path, report_path,
         )
     };
@@ -167,11 +172,10 @@ type CpuFrame = (
 unsafe fn run_resident_on_device(
     dev: &Device,
     frame: crate::composite::FrameDesc,
-    descs: &[crate::scene_desc::SceneDesc; 3],
-    blends: &[TemporalBlend; 3],
-    cpu1: &CpuFrame,
-    cpu2: &CpuFrame,
-    twin2: &CpuFrame,
+    descs: &Vec<crate::scene_desc::SceneDesc>,
+    blends: &Vec<TemporalBlend>,
+    cpu: &Vec<CpuFrame>,
+    twins: &Vec<CpuFrame>,
     sss_d: f32,
     samples: &Vec<sss_kernel::DiskSample>,
     modules: &[Vec<u32>; 9],
@@ -281,11 +285,11 @@ unsafe fn run_resident_on_device(
         return err_at("vkCreateCommandPool", r);
     }
 
-    let mut gpu_means = [[0.0f32; 3]; 3];
+    let mut gpu_means = [[0.0f32; 3]; 6];
     let mut pixels: Vec<f32> = Vec::new();
     let mut halo: Vec<f32> = Vec::new();
     let mut fi = 0usize;
-    while fi < 3 {
+    while fi < descs.len() {
         let desc = &descs[fi];
         let mut params = match gpu_params_frame(
             desc, frame, sss_d, 0.7, desc.sss_channel,
@@ -442,16 +446,29 @@ unsafe fn run_resident_on_device(
         vkDestroyFence(dev.device, fence, std::ptr::null());
         pixels = readback(&buffers[4]);
         gpu_means[fi] = mean_rgb(&pixels);
-        if fi == 2 {
+        if fi == descs.len() - 1 {
             halo = readback(&buffers[9]);
         }
         fi += 1;
     }
 
-    // Final history (buffer 14) vs CPU frame-2 grid +
+    let cpu1 = &cpu[1];
+    let cpu2 = &cpu[2];
+    let cpu3 = &cpu[3];
+    let cpu5 = &cpu[5];
+    let twin2 = &twins[0];
+    let twin3 = &twins[1];
+    let twin5 = &twins[2];
+    // Final history (last frame's store buffer: frame
+    // 5 is odd, stores into 13) vs CPU frame-5 grid +
     // exact scatter-copy + sentinel census; bloom
     // nonzero on the resident frame.
-    let hist_out = readback(&buffers[14]);
+    let hist_buf = if (descs.len() - 1) % 2 == 0 {
+        14usize
+    } else {
+        13usize
+    };
+    let hist_out = readback(&buffers[hist_buf]);
     let scatter_buf = readback(&buffers[2]);
     let mut hist_copy_max_diff = 0.0f32;
     let mut hist_cpu_max_diff = 0.0f32;
@@ -464,7 +481,7 @@ unsafe fn run_resident_on_device(
         if d > hist_copy_max_diff {
             hist_copy_max_diff = d;
         }
-        let dc = (hist_out[hk] - cpu2.2.values[hk]).abs();
+        let dc = (hist_out[hk] - cpu5.2.values[hk]).abs();
         if dc > hist_cpu_max_diff {
             hist_cpu_max_diff = dc;
         }
@@ -487,13 +504,25 @@ unsafe fn run_resident_on_device(
     }
     let cpu_delta_g =
         cpu2.0.stats.mean_rgb[1] - twin2.0.stats.mean_rgb[1];
+    let cpu5_delta_g =
+        cpu5.0.stats.mean_rgb[1] - twin5.0.stats.mean_rgb[1];
+    // Reset frame exactness: CPU frame 3 received the
+    // history grid at opacity 0, so pixels/hdr must be
+    // bit-identical to the no-history twin.
+    let reset_exact = if cpu3.0.pixels == twin3.0.pixels
+        && cpu3.0.hdr == twin3.0.hdr
+    {
+        1
+    } else {
+        0
+    };
 
     let mut lines: Vec<String> = Vec::new();
     lines.push(String::from("scene=welcome_temporal_resident"));
     lines.push(format!("frame={}", frame.name));
     lines.push(format!("gpu_device={}", dev.name));
     lines.push(format!("gpu_device_type={}", dev.device_type));
-    lines.push(String::from("resident_frames=3"));
+    lines.push(String::from("resident_frames=6"));
     lines.push(String::from("resident_history_cpu_uploads=0"));
     lines.push(format!(
         "resident_opacity0={:.6}", blends[0].opacity
@@ -503,6 +532,66 @@ unsafe fn run_resident_on_device(
     ));
     lines.push(format!(
         "resident_opacity2={:.6}", blends[2].opacity
+    ));
+    lines.push(format!(
+        "resident_opacity3={:.6}", blends[3].opacity
+    ));
+    lines.push(format!(
+        "resident_opacity4={:.6}", blends[4].opacity
+    ));
+    lines.push(format!(
+        "resident_opacity5={:.6}", blends[5].opacity
+    ));
+    lines.push(format!(
+        "resident_cpu_reset_exact={}", reset_exact
+    ));
+    lines.push(format!(
+        "resident_cpu_f3_valid_froxels={}",
+        cpu3.3.valid_froxels
+    ));
+    lines.push(format!(
+        "resident_cpu_f3_max_source_delta={:.8}",
+        cpu3.3.max_source_delta
+    ));
+    lines.push(format!(
+        "resident_gpu_f3_mean_g={:.6}", gpu_means[3][1]
+    ));
+    lines.push(format!(
+        "resident_cpu_f3_mean_g={:.6}",
+        cpu3.0.stats.mean_rgb[1]
+    ));
+    lines.push(format!(
+        "resident_twin_f3_mean_g={:.6}",
+        twin3.0.stats.mean_rgb[1]
+    ));
+    lines.push(format!(
+        "resident_cpu_f5_valid_froxels={}",
+        cpu5.3.valid_froxels
+    ));
+    lines.push(format!(
+        "resident_cpu_f5_total_froxels={}",
+        cpu5.3.total_froxels
+    ));
+    lines.push(format!(
+        "resident_cpu_f5_max_source_delta={:.8}",
+        cpu5.3.max_source_delta
+    ));
+    lines.push(format!(
+        "resident_cpu_f5_delta_mean_g={:.8}", cpu5_delta_g
+    ));
+    lines.push(format!(
+        "resident_gpu_f5_mean_r={:.6}", gpu_means[5][0]
+    ));
+    lines.push(format!(
+        "resident_cpu_f5_mean_r={:.6}",
+        cpu5.0.stats.mean_rgb[0]
+    ));
+    lines.push(format!(
+        "resident_gpu_f5_mean_g={:.6}", gpu_means[5][1]
+    ));
+    lines.push(format!(
+        "resident_cpu_f5_mean_g={:.6}",
+        cpu5.0.stats.mean_rgb[1]
     ));
     lines.push(format!(
         "resident_cpu_f1_valid_froxels={}",
@@ -575,6 +664,9 @@ unsafe fn run_resident_on_device(
     if blends[0].opacity != 0.0
         || blends[1].opacity != 0.5
         || (blends[2].opacity - 2.0 / 3.0).abs() > 1.0e-7
+        || blends[3].opacity != 0.0
+        || blends[4].opacity != 0.5
+        || (blends[5].opacity - 2.0 / 3.0).abs() > 1.0e-7
     {
         fail.push_str("resident opacity sequence; ");
     }
@@ -583,12 +675,28 @@ unsafe fn run_resident_on_device(
         || cpu2.3.valid_froxels >= cpu2.3.total_froxels
         || !(cpu2.3.max_source_delta > 0.0)
         || cpu_delta_g == 0.0
+        || cpu5.3.valid_froxels == 0
+        || cpu5.3.valid_froxels >= cpu5.3.total_froxels
+        || !(cpu5.3.max_source_delta > 0.0)
+        || cpu5_delta_g == 0.0
     {
         fail.push_str("resident cpu blend not live; ");
+    }
+    // Reset negative probe: history resident but
+    // opacity 0 -- CPU frame bit-identical to the
+    // no-history twin, census exactly zero.
+    if reset_exact != 1
+        || cpu3.3.valid_froxels != 0
+        || cpu3.3.max_source_delta != 0.0
+    {
+        fail.push_str("resident reset frame ghosted history; ");
     }
     if (gpu_means[1][1] - cpu1.0.stats.mean_rgb[1]).abs() > 0.001
         || (gpu_means[2][0] - cpu2.0.stats.mean_rgb[0]).abs() > 0.001
         || (gpu_means[2][1] - cpu2.0.stats.mean_rgb[1]).abs() > 0.001
+        || (gpu_means[3][1] - twin3.0.stats.mean_rgb[1]).abs() > 0.001
+        || (gpu_means[5][0] - cpu5.0.stats.mean_rgb[0]).abs() > 0.001
+        || (gpu_means[5][1] - cpu5.0.stats.mean_rgb[1]).abs() > 0.001
     {
         fail.push_str("resident gpu frame off cpu chain; ");
     }
