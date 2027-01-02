@@ -482,10 +482,10 @@ let () =
      && near (cv "gpu_shaft_ratio") (cv "cpu_shaft_ratio")
           (cv "cpu_shaft_ratio" *. 0.10)
      && abs_float (cv "cpu_volume_delta_b") > 1e-5
-     && cv "cpu_sss_delta_r" > 0.001
-     && cv "cpu_sss_delta_r" > cv "cpu_sss_delta_g"
-     && cv "cpu_sss_delta_g" >= cv "cpu_sss_delta_b"
-     && cv "cpu_sss_delta_b" >= 0.)
+     && cv "cpu_sss_delta_r" = 0.
+     && cv "cpu_sss_delta_g" = 0.
+     && cv "cpu_sss_delta_b" = 0.
+     && cv "sss_frame_delta_max_r" = 0.)
     (Printf.sprintf
        "beam gpu %.4f cpu %.4f vol_delta_b %.6f sss_delta %.6f %.6f %.6f"
        (cv "gpu_shaft_ratio") (cv "cpu_shaft_ratio")
@@ -597,23 +597,23 @@ let () =
        (fv "gpu_sss_rgb_field_max_diff_r")
        (fv "gpu_sss_rgb_field_max_diff_g")
        (fv "gpu_sss_rgb_field_max_diff_b"));
-  check "car full sss rgb convolve body-only + gpu twin"
+  check "car full sss rgb convolve cone-zero + gpu twin"
     (cv "sss_rgb_body_px" > 0.
      && cv "sss_rgb_silhouette_body_px" > 0.
-     && cv "cpu_sss_rgb_plain_bleed_max_r" > 0.
-     && cv "cpu_sss_rgb_plain_bleed_max_g" > 0.
-     && cv "cpu_sss_rgb_plain_bleed_max_b" > 0.
+     && cv "cpu_sss_rgb_plain_bleed_max_r" = 0.
+     && cv "cpu_sss_rgb_plain_bleed_max_g" = 0.
+     && cv "cpu_sss_rgb_plain_bleed_max_b" = 0.
      && cv "cpu_sss_rgb_bound_violations" = 0.
      && cv "cpu_sss_rgb_const_max_err_r" <= 1e-5
-     && cv "sss_rgb_body_changed_px" > 0.
+     && cv "sss_rgb_body_changed_px" = 0.
      && cv "sss_rgb_nonbody_changed_px" = 0.
-     && cv "cpu_sss_rgb_max_delta_r" > 0.
+     && cv "cpu_sss_rgb_max_delta_r" = 0.
      && cv "gpu_sss_rgb_field_max_diff_r" <= 1e-4
      && cv "gpu_sss_rgb_field_max_diff_g" <= 1e-4
      && cv "gpu_sss_rgb_field_max_diff_b" <= 1e-4
      && cv "gpu_sss_rgb_const_max_diff_r" <= 1e-5
      && cv "gpu_sss_rgb_const_err_max_b" <= 1e-5
-     && cv "cpu_sss_split_sss_mean_before_r" > 0.
+     && cv "cpu_sss_split_sss_mean_before_r" = 0.
      && abs_float (cv "cpu_sss_split_sss_mean_after_r"
                      -. cv "cpu_sss_split_sss_mean_before_r")
         <= 0.001
@@ -640,17 +640,17 @@ let () =
     (Printf.sprintf "delta max %.8f diff %.8f"
        (fv "sss_frame_delta_max_r")
        (fv "sss_frame_delta_max_diff_r"));
-  check "car full sss frame delta gpu=cpu body-only"
+  check "car full sss frame delta gpu=cpu cone-zero"
     (cv "sss_frame_delta_max_diff_r" <= 1e-5
      && cv "sss_frame_delta_max_diff_g" <= 1e-5
      && cv "sss_frame_delta_max_diff_b" <= 1e-5
-     && cv "sss_frame_gpu_body_changed_px" > 0.
+     && cv "sss_frame_gpu_body_changed_px" = 0.
      && cv "sss_frame_gpu_body_changed_px"
         = cv "sss_frame_cpu_body_changed_px"
      && cv "sss_frame_gpu_nonbody_changed_px" = 0.
-     && cv "sss_frame_delta_max_r" > cv "sss_frame_delta_max_g"
-     && cv "sss_frame_delta_max_g" > cv "sss_frame_delta_max_b"
-     && cv "sss_frame_delta_max_b" > 0.)
+     && cv "sss_frame_delta_max_r" = 0.
+     && cv "sss_frame_delta_max_g" = 0.
+     && cv "sss_frame_delta_max_b" = 0.)
     (Printf.sprintf
        "diff rgb %.8f/%.8f/%.8f delta max %.6f/%.6f/%.6f mean r %.8f changed %.0f"
        (cv "sss_frame_delta_max_diff_r")
@@ -760,6 +760,45 @@ let () =
     (Printf.sprintf "ppm mean %.2f %.2f %.2f"
        (c_sums.(0) /. f_npix) (c_sums.(1) /. f_npix)
        (c_sums.(2) /. f_npix));
+  (* Cone-aimed variant preview: nonzero SSS wiring
+     GPU=CPU (registered car entry cone-zeroed above;
+     SPIR-V cone proven by car zero + variant live). *)
+  let k_ppm = "build/eevee-volume-car-sss-cone-gpu.ppm" in
+  let k_report = "build/eevee-volume-car-sss-cone-gpu.txt" in
+  let k_txt = Filename.temp_file "hb_eevee_volume_cone" ".txt" in
+  let k_cmd =
+    Printf.sprintf
+      "VK_ICD_FILENAMES=%s %s --scene car_sss_cone \
+       --frame preview --out %s --report %s > %s 2>&1"
+      (Filename.quote icd) (Filename.quote out_bin)
+      (Filename.quote k_ppm) (Filename.quote k_report)
+      (Filename.quote k_txt)
+  in
+  Printf.printf "+ %s\n%!" k_cmd;
+  let k_code = Sys.command k_cmd in
+  let k_output = read_file k_txt in
+  print_string k_output;
+  if k_code <> 0 then begin
+    Printf.eprintf "gpu_probe: car_sss_cone gpu failed (%d)\n%!" k_code;
+    exit 1
+  end;
+  let kv = value_in k_output in
+  check "car_sss_cone preview sss live gpu=cpu"
+    (kv "cpu_sss_delta_r" > 0.001
+     && kv "cpu_sss_delta_r" > kv "cpu_sss_delta_g"
+     && kv "sss_frame_delta_max_r" > kv "sss_frame_delta_max_b"
+     && kv "sss_frame_delta_max_b" > 0.
+     && kv "sss_frame_delta_max_diff_r" <= 1e-5
+     && kv "sss_frame_gpu_body_changed_px" > 0.
+     && kv "sss_frame_gpu_body_changed_px"
+        = kv "sss_frame_cpu_body_changed_px"
+     && kv "cpu_sss_rgb_plain_bleed_max_r" > 0.
+     && near (kv "gpu_mean_r") (kv "cpu_mean_r") 0.01)
+    (Printf.sprintf
+       "sss_delta r %.6f frame delta %.6f diff %.8f changed %.0f"
+       (kv "cpu_sss_delta_r") (kv "sss_frame_delta_max_r")
+       (kv "sss_frame_delta_max_diff_r")
+       (kv "sss_frame_gpu_body_changed_px"));
   (* Negative probe: unknown scene fails loudly (exit 1),
      never a silent substitute scene. *)
   let bad_code =

@@ -97,7 +97,10 @@ diffusion kernel + disk gather + formula-generated
 64-entry transmit LUT, no table copied; SSS scattering
 channel consumed in composite resolve, surface-coupled:
 entry irradiance at the hit point/face normal
-(colour*intensity/dist^2 * max(ndl,0) * shadow
+(colour*intensity/dist^2 * max(ndl,0) * spot cone
+smoothstep(cos_outer, cos_inner, cos(dir, light->hit))
+-- same cone form as froxel scatter, CPU + GLSL +
+SPIR-V -- * shadow
 visibility * path T_light exp(-avg_density *
 (albedo+absorption) * dist) per light,
 back face exactly 0) + grazing slab
@@ -107,10 +110,16 @@ per-light visibility from the same dispatch scatter
 uses (off exact twin / analytic occluder sphere /
 PCSS atlas at a normal-offset point, GPU resolve
 atlas binding 5; car body outside both headlight
-frustums so car visibility is exactly 1 and the car
-frame is unchanged, welcome light-facing entry
-0.779/1.000, analytic occluder field ratio 0.4045);
-cone exclusion registered, test channel only;
+frustums so car visibility is exactly 1, welcome
+light-facing entry 0.779/1.000, analytic occluder
+field ratio on the cone variant);
+cone coupling executed -- registered car body sits
+behind both headlight cones (cone cos -0.83/-0.98 vs
+outer 0.883) so its SSS entry/delta is now exactly 0
+(was an unphysical positive tint, full-frame delta_r
+0.004881), and the nonzero SSS wiring coverage runs
+on the cone-aimed `car_sss_cone` descriptor variant
+(headlight dirs aimed at the body, test only);
 object-id/depth rejection gather with renormalisation,
 CPU + GPU taps 64..128 sharp-edge/constant-preserved;
 rejection now also runs over the materialised scene
@@ -130,7 +139,8 @@ wired into the frame loop as a body-only delta before
 the volume blend: CPU `render_scene_sss_frame`, GPU
 `sss_resolve` stage writing the full-frame delta
 resolve consumes; welcome weight 0 delta exactly 0 /
-frame bit-identical, car body changed, non-body 0,
+frame bit-identical, cone variant body changed,
+registered car delta exactly 0, non-body 0,
 scatter/bloom feed untouched),
 and the GPU
 compute face: `gpu_plan` (own GLSL for occupancy /
@@ -210,9 +220,9 @@ atlas likewise analytic occluder proxies, not true
 GLB depth; PCSS penumbra cap 8 texels still truncates
 wider true penumbrae -- cap2-geometry (radius 14)
 oracle audit mae/max/jump 0.1206/0.1769/0.109,
-registered), SSS cone-
-coupled entry (shadow-coupled entry executed, see
-above; rejection executes over the
+registered), SSS entry indirect/ambient term (direct
+cone+shadow+volume entry executed, see above; no
+probe/ambient SSS entry yet; rejection executes over the
 materialised analytic-geometry G-buffer; cross-line
 deferred/GLB G-buffer merge not wired -- body is still
 the analytic cube proxy), history reprojection

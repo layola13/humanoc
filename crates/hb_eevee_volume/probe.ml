@@ -213,6 +213,12 @@ let () =
      SSS component): car plain SSS bleed real, welcome
      SSS field exactly zero (bleed 0, identity), bound
      zero, constant conserved, diffuse drift rounding. *)
+  check "sss rgb convolve welcome/cone body-only + car cone-zero"
+    (value "car_sss_rgb_plain_bleed_max_r" = 0.
+     && value "car_sss_rgb_body_changed_px" = 0.
+     && value "car_sss_split_sss_mean_before_r" = 0.
+     && value "car_sss_frame_delta_max_r" = 0.
+     && value "car_sss_frame_body_changed_px" = 0.) "";
   check "sss rgb convolve welcome/car body-only + const"
     (value "welcome_sss_rgb_body_px" > 0.
      && value "welcome_sss_rgb_plain_bleed_max_r" = 0.
@@ -223,31 +229,31 @@ let () =
      && value "welcome_sss_rgb_const_max_err_b" <= 1e-5
      && value "welcome_sss_rgb_body_changed_px" = 0.
      && value "welcome_sss_rgb_nonbody_changed_px" = 0.
-     && value "car_sss_rgb_body_px" > 0.
-     && value "car_sss_rgb_plain_bleed_max_r" > 0.
-     && value "car_sss_rgb_plain_bleed_max_g" > 0.
-     && value "car_sss_rgb_plain_bleed_max_b" > 0.
-     && value "car_sss_rgb_bound_violations" = 0.
-     && value "car_sss_rgb_const_max_err_g" <= 1e-5
-     && value "car_sss_rgb_body_changed_px" > 0.
-     && value "car_sss_rgb_nonbody_changed_px" = 0.
-     && value "car_sss_rgb_max_delta_r" > 0.
-     && value "car_sss_split_sss_mean_before_r" > 0.
-     && abs_float (value "car_sss_split_sss_mean_after_r"
-                     -. value "car_sss_split_sss_mean_before_r")
+     && value "car_sss_cone_sss_rgb_body_px" > 0.
+     && value "car_sss_cone_sss_rgb_plain_bleed_max_r" > 0.
+     && value "car_sss_cone_sss_rgb_plain_bleed_max_g" > 0.
+     && value "car_sss_cone_sss_rgb_plain_bleed_max_b" > 0.
+     && value "car_sss_cone_sss_rgb_bound_violations" = 0.
+     && value "car_sss_cone_sss_rgb_const_max_err_g" <= 1e-5
+     && value "car_sss_cone_sss_rgb_body_changed_px" > 0.
+     && value "car_sss_cone_sss_rgb_nonbody_changed_px" = 0.
+     && value "car_sss_cone_sss_rgb_max_delta_r" > 0.
+     && value "car_sss_cone_sss_split_sss_mean_before_r" > 0.
+     && abs_float (value "car_sss_cone_sss_split_sss_mean_after_r"
+                     -. value "car_sss_cone_sss_split_sss_mean_before_r")
         <= 0.001
-     && value "car_sss_split_diffuse_max_drift_r" <= 1e-6
-     && value "car_sss_split_diffuse_max_drift_g" <= 1e-6
-     && value "car_sss_split_diffuse_max_drift_b" <= 1e-6)
+     && value "car_sss_cone_sss_split_diffuse_max_drift_r" <= 1e-6
+     && value "car_sss_cone_sss_split_diffuse_max_drift_g" <= 1e-6
+     && value "car_sss_cone_sss_split_diffuse_max_drift_b" <= 1e-6)
     (Printf.sprintf
        "welcome bleed r %.6f car bleed rgb %.6f/%.6f/%.6f changed %.0f mean r %.8f->%.8f"
        (value "welcome_sss_rgb_plain_bleed_max_r")
-       (value "car_sss_rgb_plain_bleed_max_r")
-       (value "car_sss_rgb_plain_bleed_max_g")
-       (value "car_sss_rgb_plain_bleed_max_b")
-       (value "car_sss_rgb_body_changed_px")
-       (value "car_sss_rgb_body_mean_before_r")
-       (value "car_sss_rgb_body_mean_after_r"));
+       (value "car_sss_cone_sss_rgb_plain_bleed_max_r")
+       (value "car_sss_cone_sss_rgb_plain_bleed_max_g")
+       (value "car_sss_cone_sss_rgb_plain_bleed_max_b")
+       (value "car_sss_cone_sss_rgb_body_changed_px")
+       (value "car_sss_cone_sss_rgb_body_mean_before_r")
+       (value "car_sss_cone_sss_rgb_body_mean_after_r"));
   (* SSS convolve frame-loop delta census (preview):
      welcome weight 0 delta exactly 0, car body-only
      red-widest delta. *)
@@ -256,20 +262,20 @@ let () =
      && value "welcome_sss_frame_body_changed_px" = 0.
      && value "welcome_sss_frame_nonbody_changed_px" = 0.
      && value "welcome_sss_frame_delta_max_r" = 0.
-     && value "car_sss_frame_weight" > 0.
-     && value "car_sss_frame_body_changed_px" > 0.
-     && value "car_sss_frame_nonbody_changed_px" = 0.
-     && value "car_sss_frame_delta_max_r"
-        > value "car_sss_frame_delta_max_g"
-     && value "car_sss_frame_delta_max_g"
-        > value "car_sss_frame_delta_max_b"
-     && value "car_sss_frame_delta_max_b" > 0.)
+     && value "car_sss_cone_sss_frame_weight" > 0.
+     && value "car_sss_cone_sss_frame_body_changed_px" > 0.
+     && value "car_sss_cone_sss_frame_nonbody_changed_px" = 0.
+     && value "car_sss_cone_sss_frame_delta_max_r"
+        > value "car_sss_cone_sss_frame_delta_max_g"
+     && value "car_sss_cone_sss_frame_delta_max_g"
+        > value "car_sss_cone_sss_frame_delta_max_b"
+     && value "car_sss_cone_sss_frame_delta_max_b" > 0.)
     (Printf.sprintf "car delta max rgb %.6f/%.6f/%.6f mean r %.8f changed %.0f"
-       (value "car_sss_frame_delta_max_r")
-       (value "car_sss_frame_delta_max_g")
-       (value "car_sss_frame_delta_max_b")
-       (value "car_sss_frame_delta_mean_r")
-       (value "car_sss_frame_body_changed_px"));
+       (value "car_sss_cone_sss_frame_delta_max_r")
+       (value "car_sss_cone_sss_frame_delta_max_g")
+       (value "car_sss_cone_sss_frame_delta_max_b")
+       (value "car_sss_cone_sss_frame_delta_mean_r")
+       (value "car_sss_cone_sss_frame_body_changed_px"));
   (* Exec frame: stat lines + independent PPM byte audit *)
   check "exec grid 80x45x64"
     (value "exec_tex_x" = 80. && value "exec_tex_y" = 45.
@@ -393,11 +399,10 @@ let () =
        (value "car_full_beam_ratio")
        (value "car_full_mean_transmittance")
        (value "car_full_occupied"));
-  check "car full sss twin delta red-deep positive"
-    (value "car_full_sss_delta_r" > 0.001
-     && value "car_full_sss_delta_r" > value "car_full_sss_delta_g"
-     && value "car_full_sss_delta_g" >= value "car_full_sss_delta_b"
-     && value "car_full_sss_delta_b" >= 0.)
+  check "car full sss cone twin delta exact zero"
+    (value "car_full_sss_delta_r" = 0.
+     && value "car_full_sss_delta_g" = 0.
+     && value "car_full_sss_delta_b" = 0.)
     (Printf.sprintf "delta rgb %.6f %.6f %.6f"
        (value "car_full_sss_delta_r") (value "car_full_sss_delta_g")
        (value "car_full_sss_delta_b"));
@@ -572,11 +577,11 @@ let () =
         > value "welcome_probe_l1_rel_max"
      && value "welcome_probe_l1_rel_mean"
         > value "welcome_probe_l2_rel_max"
-     && value "car_sss_front_incident_b"
-        > value "car_sss_front_incident_g"
-     && value "car_sss_front_incident_g"
-        > value "car_sss_front_incident_r"
-     && value "car_sss_front_incident_r" > 0.
+     && value "car_sss_front_incident_r" = 0.
+     && value "car_sss_front_incident_b" = 0.
+     && value "car_sss_cone_front_incident_b"
+        > value "car_sss_cone_front_incident_r"
+     && value "car_sss_cone_front_incident_r" > 0.
      && value "car_sss_back_incident_b" = 0.)
     (Printf.sprintf
        "pcss welcome %.3f car %.3f texels dc_span %.3f \
