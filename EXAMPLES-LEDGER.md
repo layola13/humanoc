@@ -51,9 +51,9 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 
 ### debug (7)
 - [todo] debug/frustum-culling
-- [todo] debug/grid
+- [done] debug/grid
 - [todo] debug/inspector
-- [todo] debug/lines
+- [done] debug/lines
 - [todo] debug/mini-stats
 - [todo] debug/texture-renderer
 - [todo] debug/wire-shapes
@@ -157,7 +157,7 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 - [todo] graphics/reflection-planar
 - [done] graphics/render-asset
 - [todo] graphics/shader-precompile
-- [todo] graphics/shapes
+- [done] graphics/shapes
 - [todo] graphics/sky
 - [todo] graphics/texture-basis
 - [todo] graphics/video-texture
@@ -178,8 +178,8 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 
 ### input (3)
 - [todo] input/gamepad
-- [todo] input/keyboard
-- [todo] input/mouse
+- [done] input/keyboard
+- [done] input/mouse
 
 ### integrations (5)
 - [todo] integrations/helsinki-3d-tiles
@@ -199,7 +199,7 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 - [todo] lights-and-shadows/lights-baked-a-o
 - [todo] lights-and-shadows/lights-baked
 - [todo] lights-and-shadows/lights-non-clustered
-- [todo] lights-and-shadows/lights
+- [done] lights-and-shadows/lights
 - [todo] lights-and-shadows/shadow-bounds
 - [todo] lights-and-shadows/shadow-cascades
 - [todo] lights-and-shadows/shadow-catcher
@@ -221,13 +221,13 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 - [done] materials/clear-coat
 - [done] materials/diffuse-transmission
 - [done] materials/dispersion
-- [todo] materials/lit-material
+- [done] materials/lit-material
 - [todo] materials/material-anisotropic
 - [todo] materials/material-clear-coat
 - [todo] materials/material-physical
 - [todo] materials/material-refraction
 - [todo] materials/material-translucent-specular
-- [todo] materials/material-transparency
+- [done] materials/material-transparency
 - [done] materials/normals-and-tangents
 - [todo] materials/parallax-mapping
 - [todo] materials/parallax-terrain
@@ -386,7 +386,7 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 - [todo] bevy/animated_mesh
 - [todo] bevy/animated_mesh_control
 - [todo] bevy/animated_mesh_events
-- [todo] bevy/animated_transform
+- [done] bevy/animated_transform
 - [todo] bevy/animation_events
 - [todo] bevy/animation_masks
 - [todo] bevy/anisotropy
@@ -498,7 +498,7 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 - [todo] bevy/eye
 - [todo] bevy/face_parts
 - [todo] bevy/first_person_view_model
-- [todo] bevy/fog
+- [done] bevy/fog
 - [todo] bevy/fog_volumes
 - [todo] bevy/free_camera_controller
 - [todo] bevy/fur
@@ -542,7 +542,7 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 - [todo] bevy/irradiance_volumes
 - [todo] bevy/light_probe_blending
 - [todo] bevy/light_textures
-- [todo] bevy/lighting
+- [done] bevy/lighting
 - [todo] bevy/lightmaps
 - [todo] bevy/lines
 - [todo] bevy/math_bounding_2d
@@ -651,7 +651,7 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 - [todo] bevy/specular_tint
 - [todo] bevy/spherical_area_lights
 - [todo] bevy/split_screen
-- [todo] bevy/spotlight
+- [done] bevy/spotlight
 - [todo] bevy/ssao
 - [todo] bevy/ssr
 - [todo] bevy/state_computed_states
@@ -664,17 +664,17 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 - [todo] bevy/time_virtual_time
 - [todo] bevy/tonemapping
 - [todo] bevy/transforms_3d_rotation
-- [todo] bevy/transforms_align
-- [todo] bevy/transforms_scale
+- [done] bevy/transforms_align
+- [done] bevy/transforms_scale
 - [todo] bevy/transforms_transform
-- [todo] bevy/transforms_translation
+- [done] bevy/transforms_translation
 - [todo] bevy/transmission
 - [todo] bevy/transparency_3d
 - [todo] bevy/two_passes
 - [todo] bevy/vertex_colors
 - [todo] bevy/visibility_range
 - [todo] bevy/volumetric_fog
-- [todo] bevy/window_clear_color
+- [done] bevy/window_clear_color
 - [todo] bevy/window_custom_cursor_image
 - [todo] bevy/window_framepace
 - [todo] bevy/window_low_power

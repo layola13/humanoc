@@ -27,6 +27,9 @@ export function run(pc, logic) {
   addEventListener('mouseup', () => drag = null);
   addEventListener('mousemove', e => { if (drag) { input.dx += e.clientX - drag[0]; input.dy += e.clientY - drag[1]; drag = [e.clientX, e.clientY]; } });
   addEventListener('wheel', e => input.wheel += Math.sign(e.deltaY));
+  const keys = new Set();
+  addEventListener('keydown', e => keys.add(e.keyCode));
+  addEventListener('keyup', e => keys.delete(e.keyCode));
   const host = {
     pc_new_Entity: args => ret(new pc.Entity()),
     pc_new_Entity_ReflectionCamera: args => ret(new pc.Entity('ReflectionCamera')),
@@ -238,6 +241,8 @@ export function run(pc, logic) {
     pc_mouse_dy: args => ret((() => { const v = input.dy; input.dy = 0; return v; })()),
     pc_wheel: args => ret((() => { const v = input.wheel; input.wheel = 0; return v; })()),
     pc_aspect_milli: args => ret((Math.round(innerWidth / innerHeight * 1000))),
+    pc_key_pressed: args => ret((keys.has(i32(args[0])) ? 1 : 0)),
+    pc_camera_toneMapping: args => ret((get(args[0]).camera.toneMapping = f64(args[1]), 0)),
   };
   for (const [name, fn] of Object.entries(host)) { logic.sa_set_host(name, fn); logic.sa_set_host(name + '__rt2sa_bits', fn); }
   logic.init();
