@@ -1391,3 +1391,69 @@ hemi spec 在 reflector 未抑制、coat 粗糙度
 firefly-Karis/anamorphic loud blocked、真 GPU
 未验（SwiftShader 软件 Vulkan），帧只进 build/
 不进 preview/台账，bob traced 唯一验收。
+
+## mirror light-panel emissive 去重轮（线 7）
+
+诊断先行（同树 SwiftShader 软件 Vulkan 非真 GPU
+854×480，基线复现 all 70.33 vs bob traced 70.41
+（-0.1%），mean_rgb [68.7,71.5,63.7] B +3.7，
+MAE [26.31,26.75,26.56] 均值 26.54，三槽 byte
+reflection +5.51/env +1.22/bloom +1.23、线性
++0.0062/+0.0002/+0.0168 双口径全 >0）：空间抵消
+签名——左地板 none 已近 bob（[21.2,40.5,41.4]
+vs [24.9,38.3,35.6]）planar 再叠 +19.5/+23.1/
++15.6（r3c0/r4c0/r5c0），主体地板反射反不足
+（bodyfloor all [31.0,29.5,26.1] vs bob
+[49.8,37.9,27.7]）。机制缺陷：Extract 把每个
+softbox 声明两次——rect area light（combine
+有限矩形 spec/coat strata 已积分其 specular
+路径）+ 同中心同尺寸 emissive panel 几何
+（gen obox 中心 = 灯位、0.5×2 = 灯 size）；
+mirror capture 的 panel emissive 经 planar
+net-delta 把同一 specular 路径再计一次，
+PLANAR_GAIN 0.45 为此标定又压主体反射。
+
+本轮落地：`composite::mirror_emissive_scale`
+（质心距任一 area-light 中心 ≤0.05m 且
+emission>0 的 part，mirror emissive 精确 0；
+主视图保留、logo 等非灯 emissive 反射保留），
+scene loader 以真 GLB 质心判定并在 part
+report 大声登记 `light-panel-mirror-emissive0`
+（softbox_l/r 双命中）。GPL/BSL 一行不抄。
+供资臂全拒登记：PLANAR_GAIN 0.52（MAE 25.34、
+env 线性 ~0 转负）/0.60（MAE 25.48、env 线性
+-0.0003 违双口径）/COMPOSITE_GAIN 0.85（all
+70.44 齐 bob 但 MAE 25.76、B 回 +3.72）/
+WELCOME_LIGHT_SCALE 0.98（all 70.48、MAE
+25.81）——均值供资全以空间/B 回退为价，拒。
+
+ship 实测（dedup 单变量）：all **68.91 vs bob
+traced 70.41（-2.1%，±3% band 内如实登记）**，
+mean_rgb [67.6,70.0,62.3]（B +3.7→+2.2），
+MAE [25.17,25.35,25.18] 均值 **26.54→25.23
+三通道全降**，none 62.56 不变，三槽 byte
+reflection **+4.09** / env **+1.22** / bloom
+**+1.23**、线性 +0.0037/+0.0002/+0.0168 双口径
+全 >0 未修没，左地板 planar r3c0/r4c0/r5c0
++19.5/+23.1/+15.6→+8.8/+15.5/+8.7、leftfloor
+delta [15.1,25.3,27.5]→[7.6,16.2,18.6] 向 bob，
+nonbg12 0.8480→0.8465/nonbg24 0.7051→0.6997
+微退登记，corner [49,68,72] 不变。不拿 MAE
+冒充均值收敛：all -2.1% 与主体带不足仍在。
+
+selftest 69（mirror dedup 断言折入 fog 检查：
+灯位质心精确 0、logo 位 1、emission0 为 1），
+320×180 CPU exec 同轮绿（coverage 0.897、
+combine mean 0.1524 不变）。负向探针：未知槽
+ssao exit 1、坏 ICD exit 3 BLOCKED 且 welcome
+帧 mtime 不变无假帧。
+
+残余（loud/简化登记）：SSR hit panel radiance
+同型重复计（march 无 emissive binding，未接）、
+mirrored panel 漫反射着色仍在、侧地板 planar
+仍 +8.7~15.5、TR/顶 B、面板位置差跨线、
+hemi spec reflector 未抑制、coat 粗糙度 0.1
+命名默认、TAA/jitter/envAtlas 资产/
+firefly-Karis/anamorphic loud blocked、真 GPU
+未验（SwiftShader 软件 Vulkan），帧只进 build/
+不进 preview/台账，bob traced 唯一验收。
