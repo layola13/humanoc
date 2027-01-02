@@ -664,13 +664,14 @@ let () =
        (cv "sss_frame_delta_max_b") (cv "sss_frame_delta_mean_r")
        (cv "sss_frame_gpu_body_changed_px"));
   (* Light-probe SH chain: welcome mode 3 with nonzero
-     L1+L2 payload in the 2165-float params (temporal
+     L1+L2 payload in the 2166-float params (temporal
      opacity/shift/basis appended); car mode 0 zero. *)
   check "welcome full probe sh2 params chain"
     (fv "probe_mode" = 3. && fv "probe_sh_max_abs" > 0.
      && fv "probe_sh2_max_abs" > 0.
-     && fv "probe_param_floats" = 2165.
+     && fv "probe_param_floats" = 2166.
      && fv "temporal_opacity" = 0.
+     && fv "slice_quad" = 0.
      && fv "temporal_basis_sin" = 0.
      && near (fv "temporal_basis_det") 1. 1e-6)
     (Printf.sprintf
@@ -680,8 +681,9 @@ let () =
   check "car full probe off zero sh payload"
     (cv "probe_mode" = 0. && cv "probe_sh_max_abs" = 0.
      && cv "probe_sh2_max_abs" = 0.
-     && cv "probe_param_floats" = 2165.
+     && cv "probe_param_floats" = 2166.
      && cv "temporal_opacity" = 0.
+     && cv "slice_quad" = 0.
      && cv "temporal_basis_sin" = 0.)
     (Printf.sprintf
        "mode %.0f sh_max_abs %.6f sh2_max_abs %.6f floats %.0f"
@@ -758,8 +760,7 @@ let () =
   let c_sums = Array.make 3 0. in
   for i = 0 to 854 * 480 - 1 do
     for c = 0 to 2 do
-      c_sums.(c) <- c_sums.(c)
-        +. float_of_int (Char.code cppm.[f_hlen + i * 3 + c])
+      c_sums.(c) <- c_sums.(c) +. float_of_int (Char.code cppm.[f_hlen + i * 3 + c])
     done
   done;
   check "car full ppm mean bytes match readback"
@@ -767,8 +768,7 @@ let () =
      && near (c_sums.(1) /. f_npix) (cv "gpu_bloom_mean_byte_g") 0.01
      && near (c_sums.(2) /. f_npix) (cv "gpu_bloom_mean_byte_b") 0.01)
     (Printf.sprintf "ppm mean %.2f %.2f %.2f"
-       (c_sums.(0) /. f_npix) (c_sums.(1) /. f_npix)
-       (c_sums.(2) /. f_npix));
+       (c_sums.(0) /. f_npix) (c_sums.(1) /. f_npix) (c_sums.(2) /. f_npix));
   (* Cone-aimed variant preview: nonzero SSS wiring
      GPU=CPU (registered car entry cone-zeroed above;
      SPIR-V cone proven by car zero + variant live). *)
@@ -793,21 +793,15 @@ let () =
   end;
   let kv = value_in k_output in
   check "car_sss_cone preview sss live gpu=cpu"
-    (kv "cpu_sss_delta_r" > 0.001
-     && kv "cpu_sss_delta_r" > kv "cpu_sss_delta_g"
-     && kv "sss_frame_delta_max_r" > kv "sss_frame_delta_max_b"
-     && kv "sss_frame_delta_max_b" > 0.
-     && kv "sss_frame_delta_max_diff_r" <= 1e-5
-     && kv "sss_frame_gpu_body_changed_px" > 0.
-     && kv "sss_frame_gpu_body_changed_px"
-        = kv "sss_frame_cpu_body_changed_px"
+    (kv "cpu_sss_delta_r" > 0.001 && kv "cpu_sss_delta_r" > kv "cpu_sss_delta_g"
+     && kv "sss_frame_delta_max_r" > kv "sss_frame_delta_max_b" && kv "sss_frame_delta_max_b" > 0.
+     && kv "sss_frame_delta_max_diff_r" <= 1e-5 && kv "sss_frame_gpu_body_changed_px" > 0.
+     && kv "sss_frame_gpu_body_changed_px" = kv "sss_frame_cpu_body_changed_px"
      && kv "cpu_sss_rgb_plain_bleed_max_r" > 0.
      && near (kv "gpu_mean_r") (kv "cpu_mean_r") 0.01)
-    (Printf.sprintf
-       "sss_delta r %.6f frame delta %.6f diff %.8f changed %.0f"
+    (Printf.sprintf "sss_delta r %.6f frame delta %.6f diff %.8f changed %.0f"
        (kv "cpu_sss_delta_r") (kv "sss_frame_delta_max_r")
-       (kv "sss_frame_delta_max_diff_r")
-       (kv "sss_frame_gpu_body_changed_px"));
+       (kv "sss_frame_delta_max_diff_r") (kv "sss_frame_gpu_body_changed_px"));
   (* SSS-live welcome variant preview: direct + probe
      indirect SSS entry live GPU=CPU (registered
      welcome channel exactly 0 above). *)
@@ -832,22 +826,15 @@ let () =
   end;
   let wv = value_in w_output in
   check "welcome_sss preview sss indirect live gpu=cpu"
-    (wv "cpu_sss_delta_r" > 0.
-     && wv "cpu_sss_delta_b" > 0.
-     && wv "sss_frame_delta_max_r" > 0.
-     && wv "sss_frame_delta_max_b" > 0.
-     && wv "sss_frame_delta_max_diff_r" <= 1e-5
-     && wv "sss_frame_gpu_body_changed_px" > 0.
-     && wv "sss_frame_gpu_body_changed_px"
-        = wv "sss_frame_cpu_body_changed_px"
+    (wv "cpu_sss_delta_r" > 0. && wv "cpu_sss_delta_b" > 0.
+     && wv "sss_frame_delta_max_r" > 0. && wv "sss_frame_delta_max_b" > 0.
+     && wv "sss_frame_delta_max_diff_r" <= 1e-5 && wv "sss_frame_gpu_body_changed_px" > 0.
+     && wv "sss_frame_gpu_body_changed_px" = wv "sss_frame_cpu_body_changed_px"
      && wv "cpu_sss_rgb_plain_bleed_max_r" > 0.
-     && near (wv "gpu_mean_r") (wv "cpu_mean_r") 0.01
-     && wv "gpu_bloom_bright_px" > 0.)
-    (Printf.sprintf
-       "sss_delta r %.6f b %.6f frame delta %.6f diff %.8f"
+     && near (wv "gpu_mean_r") (wv "cpu_mean_r") 0.01 && wv "gpu_bloom_bright_px" > 0.)
+    (Printf.sprintf "sss_delta r %.6f b %.6f frame delta %.6f diff %.8f"
        (wv "cpu_sss_delta_r") (wv "cpu_sss_delta_b")
-       (wv "sss_frame_delta_max_r")
-       (wv "sss_frame_delta_max_diff_r"));
+       (wv "sss_frame_delta_max_r") (wv "sss_frame_delta_max_diff_r"));
   (* Temporal history variant preview: two-frame basis
      reprojection blend live GPU=CPU at opacity 1/2,
      yaw sin nonzero, disoccluded strip valid<total
@@ -873,35 +860,24 @@ let () =
   end;
   let tv = value_in t_output in
   check "welcome_temporal preview history blend gpu=cpu"
-    (tv "temporal_opacity" = 0.5
-     && tv "temporal_basis_sin" > 0.009
+    (tv "temporal_opacity" = 0.5 && tv "temporal_basis_sin" > 0.009
      && near (tv "temporal_basis_det") 1. 1e-6
      && tv "cpu_temporal_valid_froxels" > 0.
-     && tv "cpu_temporal_valid_froxels"
-        < tv "cpu_temporal_total_froxels"
-     && tv "cpu_temporal_max_source_delta" > 0.
-     && tv "cpu_temporal_delta_mean_g" <> 0.
-     && tv "gpu_stage_temporal_groups" = 3600.
-     && tv "gpu_stage_history_store_groups" = 3600.
-     && tv "history_store_copy_max_diff" = 0.
-     && tv "history_store_sentinel_left" = 0.
-     && tv "history_store_cpu_grid_max_diff" >= 0.
-     && tv "history_store_cpu_grid_max_diff" < 0.01
+     && tv "cpu_temporal_valid_froxels" < tv "cpu_temporal_total_froxels"
+     && tv "cpu_temporal_max_source_delta" > 0. && tv "cpu_temporal_delta_mean_g" <> 0.
+     && tv "gpu_stage_temporal_groups" = 3600. && tv "gpu_stage_history_store_groups" = 3600.
+     && tv "history_store_copy_max_diff" = 0. && tv "history_store_sentinel_left" = 0.
+     && tv "history_store_cpu_grid_max_diff" >= 0. && tv "history_store_cpu_grid_max_diff" < 0.01
      && tv "gpu_sentinel_left" = 0.
      && near (tv "gpu_mean_r") (tv "cpu_mean_r") 0.001
      && near (tv "gpu_mean_g") (tv "cpu_mean_g") 0.001
-     && near (tv "gpu_mean_transmittance")
-          (tv "cpu_mean_transmittance") 0.001
+     && near (tv "gpu_mean_transmittance") (tv "cpu_mean_transmittance") 0.001
      && tv "gpu_bloom_bright_px" > 0.)
     (Printf.sprintf
-       "opacity %.3f valid %.0f/%.0f maxdelta %.8f \
-        dmean_g %.8f gpu/cpu mean_g %.6f/%.6f"
-       (tv "temporal_opacity")
-       (tv "cpu_temporal_valid_froxels")
-       (tv "cpu_temporal_total_froxels")
-       (tv "cpu_temporal_max_source_delta")
-       (tv "cpu_temporal_delta_mean_g")
-       (tv "gpu_mean_g") (tv "cpu_mean_g"));
+       "opacity %.3f valid %.0f/%.0f maxdelta %.8f dmean_g %.8f gpu/cpu mean_g %.6f/%.6f"
+       (tv "temporal_opacity") (tv "cpu_temporal_valid_froxels")
+       (tv "cpu_temporal_total_froxels") (tv "cpu_temporal_max_source_delta")
+       (tv "cpu_temporal_delta_mean_g") (tv "gpu_mean_g") (tv "cpu_mean_g"));
   (* Resident history: 6 frames, one device, ping-pong
      never CPU-uploaded, opacity 0/1/2/2/3/reset 0
      (unsampled, CPU bit-identical twin)/1/2/2/3,
@@ -929,11 +905,9 @@ let () =
      && rv "resident_opacity0" = 0. && rv "resident_opacity1" = 0.5
      && near (rv "resident_opacity2") (2. /. 3.) 1e-6
      && rv "resident_opacity3" = 0. && rv "resident_opacity4" = 0.5
-     && near (rv "resident_opacity5") (2. /. 3.) 1e-6
-     && rv "resident_cpu_reset_exact" = 1.
+     && near (rv "resident_opacity5") (2. /. 3.) 1e-6 && rv "resident_cpu_reset_exact" = 1.
      && rv "resident_cpu_f3_valid_froxels" = 0. && rv "resident_cpu_f3_max_source_delta" = 0.
-     && rv "resident_cpu_f1_valid_froxels" > 0.
-     && rv "resident_cpu_f2_valid_froxels" > 0.
+     && rv "resident_cpu_f1_valid_froxels" > 0. && rv "resident_cpu_f2_valid_froxels" > 0.
      && rv "resident_cpu_f2_valid_froxels" < rv "resident_cpu_f2_total_froxels"
      && rv "resident_cpu_f2_max_source_delta" > 0. && rv "resident_cpu_f2_delta_mean_g" <> 0.
      && rv "resident_cpu_f5_valid_froxels" > 0.
@@ -945,12 +919,9 @@ let () =
      && near (rv "resident_gpu_f3_mean_g") (rv "resident_twin_f3_mean_g") 0.001
      && near (rv "resident_gpu_f5_mean_r") (rv "resident_cpu_f5_mean_r") 0.001
      && near (rv "resident_gpu_f5_mean_g") (rv "resident_cpu_f5_mean_g") 0.001
-     && rv "resident_history_copy_max_diff" = 0.
-     && rv "resident_history_cpu_grid_max_diff" < 0.01
-     && rv "resident_history_sentinel_left" = 0.
-     && rv "resident_pixel_sentinel_left" = 0.
-     && rv "resident_gpu_bloom_bright_px" > 0.
-     && rv "resident_gpu_bloom_mean_halo_g" > 0.
+     && rv "resident_history_copy_max_diff" = 0. && rv "resident_history_cpu_grid_max_diff" < 0.01
+     && rv "resident_history_sentinel_left" = 0. && rv "resident_pixel_sentinel_left" = 0.
+     && rv "resident_gpu_bloom_bright_px" > 0. && rv "resident_gpu_bloom_mean_halo_g" > 0.
      && rv "gpu_stage_history_store_groups" = 3600.)
     (Printf.sprintf
        "opacity %.3f/%.3f valid2 %.0f/%.0f gpu/cpu f2 mean_g %.6f/%.6f histdiff %.8f bloom %.0f"
@@ -958,6 +929,43 @@ let () =
        (rv "resident_cpu_f2_valid_froxels") (rv "resident_cpu_f2_total_froxels")
        (rv "resident_gpu_f2_mean_g") (rv "resident_cpu_f2_mean_g")
        (rv "resident_history_cpu_grid_max_diff") (rv "resident_gpu_bloom_bright_px"));
+  (* Slice-quadrature variant preview: Gauss segment
+     source live GPU=CPU, mode 1 in params (registered
+     car/welcome above mode exactly 0), bloom > 0. *)
+  let q_ppm = "build/eevee-volume-car-slicequad-gpu.ppm" in
+  let q_report = "build/eevee-volume-car-slicequad-gpu.txt" in
+  let q_txt = Filename.temp_file "hb_eevee_volume_slicequad" ".txt" in
+  let q_cmd = Printf.sprintf
+      "VK_ICD_FILENAMES=%s %s --scene car_slicequad \
+       --frame preview --out %s --report %s > %s 2>&1"
+      (Filename.quote icd) (Filename.quote out_bin)
+      (Filename.quote q_ppm) (Filename.quote q_report)
+      (Filename.quote q_txt) in
+  Printf.printf "+ %s\n%!" q_cmd;
+  let q_code = Sys.command q_cmd in
+  let q_output = read_file q_txt in
+  print_string q_output;
+  if q_code <> 0 then begin
+    Printf.eprintf "gpu_probe: car_slicequad gpu failed (%d)\n%!" q_code;
+    exit 1
+  end;
+  let qv = value_in q_output in
+  check "car_slicequad preview gauss source gpu=cpu"
+    (qv "slice_quad" = 1.
+     && qv "probe_param_floats" = 2166.
+     && qv "gpu_sentinel_left" = 0.
+     && near (qv "gpu_mean_r") (qv "cpu_mean_r") 0.001
+     && near (qv "gpu_mean_g") (qv "cpu_mean_g") 0.001
+     && near (qv "gpu_mean_b") (qv "cpu_mean_b") 0.001
+     && near (qv "gpu_mean_transmittance")
+          (qv "cpu_mean_transmittance") 0.001
+     && qv "gpu_bloom_bright_px" > 0.
+     && qv "gpu_bloom_halo_max_lum" > 0.)
+    (Printf.sprintf
+       "slice_quad %.0f gpu/cpu mean_b %.6f/%.6f meanT %.6f/%.6f bloom %.0f"
+       (qv "slice_quad") (qv "gpu_mean_b") (qv "cpu_mean_b")
+       (qv "gpu_mean_transmittance") (qv "cpu_mean_transmittance")
+       (qv "gpu_bloom_bright_px"));
   (* Negative probe: unknown scene fails loudly (exit 1),
      never a silent substitute scene. *)
   let bad_code =
@@ -971,29 +979,20 @@ let () =
   check "unknown scene loud failure" (bad_code = 1 || bad_code = 256)
     (Printf.sprintf "exit status %d" bad_code);
   let files =
-    [ "src/composite.rt"; "src/selftest_composite.rt";
-      "src/selftest_car_sss.rt"; "src/shadow_map.rt";
-      "src/selftest_shadow.rt"; "src/sss_kernel.rt";
-      "src/scene.rt"; "src/gpu_plan.rt"; "src/gpu_spirv.rt";
-      "src/gpu_kernels.rt"; "src/gpu_sys.rt";
-      "src/gpu_device.rt"; "src/gpu_run.rt";
-      "src/bloom.rt"; "src/gpu_bloom.rt";
-      "src/selftest_bloom.rt"; "src/gpu_sss.rt";
-      "src/gpu_shadow.rt";
-      "src/selftest_sss_reject.rt";
-      "src/sss_frame.rt"; "src/selftest_sss_frame.rt"; "src/selftest_sss_split.rt"; "src/scene_desc.rt"; "src/temporal.rt"; "src/gpu_temporal.rt"; "src/selftest_temporal.rt";
-      "src/gpu_resident.rt"; "src/gpu_main.rt"; "gpu_probe.ml" ]
+    [ "src/composite.rt"; "src/selftest_composite.rt"; "src/selftest_car_sss.rt"; "src/shadow_map.rt";
+      "src/selftest_shadow.rt"; "src/sss_kernel.rt"; "src/scene.rt"; "src/gpu_plan.rt"; "src/gpu_spirv.rt";
+      "src/gpu_kernels.rt"; "src/gpu_sys.rt"; "src/gpu_device.rt"; "src/gpu_run.rt";
+      "src/bloom.rt"; "src/gpu_bloom.rt"; "src/selftest_bloom.rt"; "src/gpu_sss.rt"; "src/gpu_shadow.rt";
+      "src/selftest_sss_reject.rt"; "src/sss_frame.rt"; "src/selftest_sss_frame.rt"; "src/selftest_sss_split.rt";
+      "src/scene_desc.rt"; "src/temporal.rt"; "src/gpu_temporal.rt"; "src/selftest_temporal.rt";
+      "src/gpu_resident.rt"; "src/gpu_main.rt"; "src/slice_quad.rt"; "src/selftest_slice_quad.rt"; "gpu_probe.ml" ]
   in
   List.iter
     (fun f ->
       let n = count_lines (crate ^ "/" ^ f) in
-      check ("<=1000 lines " ^ f) (n <= 1000)
-        (Printf.sprintf "%d" n))
+      check ("<=1000 lines " ^ f) (n <= 1000) (Printf.sprintf "%d" n))
     files;
   if !failures > 0 then begin
-    Printf.printf "gpu_probe FAILED: %d failures\n" !failures;
-    exit 1
+    Printf.printf "gpu_probe FAILED: %d failures\n" !failures; exit 1
   end;
-  print_endline
-    "gpu_probe ok: SwiftShader compute dispatch readback \
-     matches CPU (shaft/off, meanT, SSS gather, bloom halo)"
+  print_endline "gpu_probe ok: SwiftShader compute dispatch readback matches CPU (shaft/off, meanT, SSS gather, bloom halo)"

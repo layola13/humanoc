@@ -737,6 +737,32 @@ let () =
        (value "temporal_total_froxels")
        (value "temporal_max_source_delta")
        (value "temporal_delta_mean_g"));
+  check "slice quadrature gauss source vs centre twin"
+    (value "slice_quad_cubic_gauss_err" < 1e-5
+     && value "slice_quad_cubic_centre_err" > 0.01
+     && near (value "slice_quad_invsq_exact") (1. /. 3.) 1e-6
+     && value "slice_quad_invsq_centre_err" > 0.08
+     && value "slice_quad_invsq_gauss_err"
+        < value "slice_quad_invsq_centre_err" /. 5.
+     && near (value "slice_quad_offset") 0.28867513 1e-6
+     && value "slice_quad_delta_mean_b" <> 0.
+     && value "slice_quad_delta_shaft" <> 0.
+     && near (value "slice_quad_mean_transmittance")
+          (value "slice_quad_twin_mean_transmittance") 1e-9
+     && value "slice_quad_occupied"
+        = value "slice_quad_twin_occupied"
+     && value "car_slicequad_bloom_bright_px" > 0.
+     && value "car_slicequad_bloom_halo_max_lum" > 0.)
+    (Printf.sprintf
+       "cubic gauss %.8f centre %.6f invsq gauss %.6f \
+        centre %.6f dmean_b %.8f dshaft %.8f bloom %.0f"
+       (value "slice_quad_cubic_gauss_err")
+       (value "slice_quad_cubic_centre_err")
+       (value "slice_quad_invsq_gauss_err")
+       (value "slice_quad_invsq_centre_err")
+       (value "slice_quad_delta_mean_b")
+       (value "slice_quad_delta_shaft")
+       (value "car_slicequad_bloom_bright_px"));
   (* House rules inside the new crate *)
   let files =
     [ "src/lib.rt"; "src/main.rt"; "src/grid.rt"; "src/depth.rt";
@@ -758,7 +784,8 @@ let () =
       "src/sss_rgb.rt"; "src/selftest_sss_rgb.rt"; "src/sss_frame.rt"; "src/selftest_sss_frame.rt"; "src/selftest_sss_split.rt"; "src/selftest_sss_shadow.rt"; "src/scene_desc.rt";
       "src/temporal.rt"; "src/gpu_temporal.rt";
       "src/gpu_resident.rt";
-      "src/selftest_temporal.rt";
+      "src/selftest_temporal.rt"; "src/slice_quad.rt";
+      "src/selftest_slice_quad.rt";
       "src/gpu_main.rt"; "probe.ml"; "gpu_probe.ml" ]
   in
   List.iter

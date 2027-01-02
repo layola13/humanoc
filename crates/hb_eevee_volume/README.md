@@ -176,9 +176,23 @@ and the GPU
 compute face: `gpu_plan` (own GLSL for occupancy /
 scatter / integrate / sss_resolve / resolve /
 sss_gather / bloom / temporal +
-stage and buffer plan, params 2165 floats with bloom
+stage and buffer plan, params 2166 floats with bloom
 chain at 118..125 + light-probe DC 127..352 + SH L1
-352..1027 + SH L2 1027..2152 + temporal 2152..2165),
+352..1027 + SH L2 1027..2152 + temporal 2152..2165 +
+slice_quad 2165), `slice_quad` (two-point Gauss-
+Legendre slice-integrated scatter source: lighting
+averaged over each slice's ray segment at nodes
+mid +- span/(2*sqrt(3)), exact for cubics, props/
+extinction stay the segment average so transmittance
+is untouched; mode exactly 0 centre / 1 quadrature,
+partial loud; registered scenes 0 bit-identical,
+`car_slicequad` variant 1 live CPU + GLSL + SPIR-V
+scatter emission-select, audit cubic Gauss err
+9.5e-7 vs centre 2.70, inverse-square segment Gauss
+err 0.0110 vs centre 0.0833; car preview delta vs
+registered twin mean_b +4.85e-5 / shaft +6.91e-4,
+occupied 138780 and meanT 0.547146 exact both,
+bloom bright 148 nonzero),
 `gpu_spirv` (own SPIR-V 1.0 compute
 emitter; hb_pc_spirv's GLSL frontend loud-blocks
 compute/SSBO), `gpu_kernels` (four kernel bodies) +
@@ -217,9 +231,12 @@ carry their in-support fraction instead of centre-
 parity full/zero (optical depth was off by up to half
 the slice; car far slices are metres thick), varying
 fields are segment-averaged instead of centre-sampled,
-and occupancy is avg > 0 on all faces. Lighting still
-evaluates at the slice centre (registered: source
-variation across the slice is not integrated).
+and occupancy is avg > 0 on all faces. Lighting is
+centre-sampled in registered scenes; slice_quad mode
+1 (car_slicequad variant) integrates the source over
+the segment by two-point Gauss quadrature instead
+(source variation across thick far slices averaged,
+extinction unchanged).
 
 Volumetric light transmittance T_light =
 exp(-avg_density * (albedo+absorption) * dist) now
@@ -270,4 +287,10 @@ SSBO ping-pong across frames, not yet a 3D-texture
 image with hardware trilinear), 3D-texture froxel
 layout and real-GPU frame rate are not wired/verified
 (analytic spot/occluder shadow, SSBO form, SwiftShader
-software Vulkan only).
+software Vulkan only); slice quadrature is live only
+on the car_slicequad variant -- enabling it in a
+registered scene changes that frame and needs its own
+bob-side calibration call, the synthetic exec oracle
+stays centre-form, and two-point Gauss does not
+integrate shadow/cone discontinuities inside a slice
+exactly (smooth variation only).
