@@ -1,0 +1,211 @@
+// DOF gather/scatter fragment shader (line6, split
+// from gpu_shaders for the 1000-line rule;
+// gpu_shaders re-exports DOF_FRAGMENT_GLSL so the
+// public face is unchanged). Own GLSL, semantic
+// mirror of exec_dof; upstream GPL shader code not
+// copied. SwiftShader software Vulkan execution;
+// bob traced remains sole acceptance truth.
+
+// DOF: u.a=(w,h,max_radius,gather_samples),
+// u.b=(scatter_coc_threshold, scatter_color_threshold,
+// scatter_enable,blades), u.c.x=rotation,
+// u.c.y=tile_size (0 = legacy full gather); tex3 is
+// the host flatten/dilate tile bound field
+// (exec_dof::dof_tile_bounds, tiles_w x tiles_h R32F)
+// consumed when tile_size > 0: taps with spiral
+// radius > bound + 0.501 are pruned (zero coverage
+// by construction; 0.001 margin over the CPU 0.5
+// threshold absorbs f32 bound/coc rounding), with
+// an fg max_fg fallback rescan mirroring the CPU
+// executor so alpha stays exact. Tile-on is thus
+// the same image as legacy, fewer taps;
+// scatter_enable=0 skips the scatter
+// loop entirely (welcome LDR traced frame: no HDR
+// excess above the color threshold, CPU-counted in
+// gpu_welcome; synthetic scene keeps it enabled).
+// tex1=color rgb, tex2=coc in r (signed px radius, >0 bg,
+// <0 fg, CPU convention). Gather mirrors exec_dof: golden
+// spiral, coverage weight clamp(|coc|-dist+0.5,0,1), fg/bg
+// split, fg alpha = fg weight / full-coverage weight.
+// Scatter is the inverse (gather-form) of the CPU splat:
+// each pixel sums the excess of bright defocused sources
+// whose CoC disk covers it, normalized by the source disk
+// pixel count. blades>=3 polygonizes gather coverage
+// too (exec_dof::aperture_factor: effective radius
+// |coc|*poly(theta), theta direction sample->center =
+// atan2(-off.y,-off.x)-rotation; fg alpha denominator
+// carries the same per-tap factor) and the scatter
+// sprite exactly like exec_dof::in_bokeh (circle-to-polygon
+// radius cos(pi/sides)/cos(theta-side*floor((sides*theta
+// +pi)/2pi)), theta=atan2(dy,dx)-rotation normalized to
+// [0,2pi), deposit offset target-source so the gather
+// form tests (-dx,-dy); disk count over the same polygon
+// offsets, energy preserved). blades=0 (chain/welcome
+// declared profile) is the exact circular legacy form;
+// blades in (0,3) is rejected CPU-side in validate,
+// never silently circularized on either face.
+pub const DOF_FRAGMENT_GLSL: &str = "#version 450\n\
+layout(location = 0) out vec4 outColor;\n\
+layout(std140, set = 0, binding = 0) uniform Params {\n\
+    vec4 a; vec4 b; vec4 c;\n\
+} u;\n\
+layout(set = 0, binding = 1) uniform sampler2D texColor;\n\
+layout(set = 0, binding = 2) uniform sampler2D texCoc;\n\
+layout(set = 0, binding = 3) uniform sampler2D texTile;\n\
+float polyRadius(float sides, float theta) {\n\
+    float pi = 3.14159265;\n\
+    float sideAngle = 2.0 * pi / sides;\n\
+    float denom = cos(theta - sideAngle\n\
+        * floor((sides * theta + pi) / (2.0 * pi)));\n\
+    return cos(sideAngle * 0.5) / denom;\n\
+}\n\
+float inBokeh(float dx, float dy, float radius,\n\
+        float blades, float rotation) {\n\
+    float dist = length(vec2(dx, dy));\n\
+    if (blades >= 3.0) {\n\
+        float theta = atan(dy, dx) - rotation;\n\
+        theta = theta - 6.28318531\n\
+            * floor(theta / 6.28318531);\n\
+        if (dist <= radius * polyRadius(blades, theta)\n\
+                + 0.5) { return 1.0; }\n\
+        return 0.0;\n\
+    }\n\
+    if (dist <= radius + 0.5) { return 1.0; }\n\
+    return 0.0;\n\
+}\n\
+float apertureFactor(vec2 off, float blades,\n\
+        float rotation) {\n\
+    if (blades >= 3.0) {\n\
+        float theta = atan(-off.y, -off.x) - rotation;\n\
+        theta = theta - 6.28318531\n\
+            * floor(theta / 6.28318531);\n\
+        return polyRadius(blades, theta);\n\
+    }\n\
+    return 1.0;\n\
+}\n\
+void main() {\n\
+    ivec2 px = ivec2(gl_FragCoord.xy);\n\
+    int w = int(u.a.x);\n\
+    int h = int(u.a.y);\n\
+    float maxRadius = u.a.z;\n\
+    int samples = int(u.a.w);\n\
+    vec3 bgAcc = vec3(0.0);\n\
+    vec3 fgAcc = vec3(0.0);\n\
+    float bgW = 0.0;\n\
+    float fgW = 0.0;\n\
+    float maxFg = 0.0;\n\
+    float bound = -1.0;\n\
+    float pruned = 0.0;\n\
+    if (u.c.y > 0.5) {\n\
+        ivec2 tp = ivec2(int(float(px.x) / u.c.y),\n\
+            int(float(px.y) / u.c.y));\n\
+        bound = texelFetch(texTile, tp, 0).r;\n\
+    }\n\
+    float centerCoc = texelFetch(texCoc, px, 0).r;\n\
+    vec3 centerCol = texelFetch(texColor, px, 0).rgb;\n\
+    float centerW = clamp(abs(centerCoc) + 0.5, 0.0, 1.0);\n\
+    if (centerCoc < -0.5) {\n\
+        fgAcc += centerW * centerCol;\n\
+        fgW += centerW;\n\
+        maxFg = abs(centerCoc);\n\
+    } else {\n\
+        bgAcc += centerW * centerCol;\n\
+        bgW += centerW;\n\
+    }\n\
+    for (int i = 0; i < samples; i++) {\n\
+        float r = maxRadius * sqrt((float(i) + 0.5) / float(samples));\n\
+        if (bound >= 0.0 && r > bound + 0.501) {\n\
+            pruned = 1.0;\n\
+        } else {\n\
+        float theta = 2.39996323 * float(i);\n\
+        vec2 off = vec2(cos(theta), sin(theta)) * r;\n\
+        ivec2 sp = px + ivec2(\n\
+            int(sign(off.x) * floor(abs(off.x) + 0.5)),\n\
+            int(sign(off.y) * floor(abs(off.y) + 0.5)));\n\
+        if (sp.x >= 0 && sp.y >= 0 && sp.x < w && sp.y < h) {\n\
+            float c = texelFetch(texCoc, sp, 0).r;\n\
+            if (c < -0.5 && abs(c) > maxFg) { maxFg = abs(c); }\n\
+            float weight = clamp(abs(c)\n\
+                * apertureFactor(off, u.b.w, u.c.x)\n\
+                - r + 0.5, 0.0, 1.0);\n\
+            if (weight > 0.0) {\n\
+                vec3 col = texelFetch(texColor, sp, 0).rgb;\n\
+                if (c < -0.5) {\n\
+                    fgAcc += weight * col;\n\
+                    fgW += weight;\n\
+                } else {\n\
+                    bgAcc += weight * col;\n\
+                    bgW += weight;\n                }\n\
+            }\n\
+        }\n\
+        }\n\
+    }\n\
+    if (pruned > 0.5 && fgW > 0.0 && bound > maxFg) {\n\
+        for (int i = 0; i < samples; i++) {\n\
+            float r = maxRadius * sqrt((float(i) + 0.5) / float(samples));\n\
+            if (r > bound + 0.501) {\n\
+                float theta = 2.39996323 * float(i);\n\
+                vec2 off = vec2(cos(theta), sin(theta)) * r;\n\
+                ivec2 sp = px + ivec2(\n\
+                    int(sign(off.x) * floor(abs(off.x) + 0.5)),\n\
+                    int(sign(off.y) * floor(abs(off.y) + 0.5)));\n\
+                if (sp.x >= 0 && sp.y >= 0 && sp.x < w && sp.y < h) {\n\
+                    float c = texelFetch(texCoc, sp, 0).r;\n\
+                    if (c < -0.5 && abs(c) > maxFg) { maxFg = abs(c); }\n\
+                }\n\
+            }\n\
+        }\n\
+    }\n\
+    vec3 bgCol = centerCol;\n\
+    if (bgW > 0.0) { bgCol = bgAcc / bgW; }\n\
+    vec3 fgCol = vec3(0.0);\n\
+    if (fgW > 0.0) { fgCol = fgAcc / fgW; }\n\
+    float alpha = 0.0;\n\
+    if (fgW > 0.0 && maxFg > 0.0) {\n\
+        float denom = clamp(maxFg + 0.5, 0.0, 1.0);\n\
+        for (int i = 0; i < samples; i++) {\n\
+            float r = maxRadius * sqrt((float(i) + 0.5) / float(samples));\n\
+            float theta = 2.39996323 * float(i);\n\
+            vec2 off = vec2(cos(theta), sin(theta)) * r;\n\
+            denom += clamp(maxFg\n\
+                * apertureFactor(off, u.b.w, u.c.x)\n\
+                - r + 0.5, 0.0, 1.0);\n\
+        }\n\
+        if (denom > 0.0) { alpha = clamp(fgW / denom, 0.0, 1.0); }\n\
+    }\n\
+    vec3 result = fgCol * alpha + bgCol * (1.0 - alpha);\n\
+    int reach = int(ceil(maxRadius));\n\
+    if (u.b.z > 0.5) {\n\
+    for (int dy = -reach; dy <= reach; dy++) {\n\
+        for (int dx = -reach; dx <= reach; dx++) {\n\
+            ivec2 sp = px + ivec2(dx, dy);\n\
+            if (sp.x >= 0 && sp.y >= 0 && sp.x < w && sp.y < h) {\n\
+                float c = texelFetch(texCoc, sp, 0).r;\n\
+                vec3 col = texelFetch(texColor, sp, 0).rgb;\n\
+                float lum = 0.2126 * col.r + 0.7152 * col.g + 0.0722 * col.b;\n\
+                if (abs(c) > u.b.x && lum > u.b.y && lum > 0.0) {\n\
+                    float radius = min(abs(c), maxRadius);\n\
+                    if (inBokeh(float(-dx), float(-dy), radius,\n\
+                            u.b.w, u.c.x) > 0.5) {\n\
+                        int rr = int(ceil(radius));\n\
+                        float diskN = 0.0;\n\
+                        for (int oy = -rr; oy <= rr; oy++) {\n\
+                            for (int ox = -rr; ox <= rr; ox++) {\n\
+                                diskN += inBokeh(float(ox),\n\
+                                    float(oy), radius,\n\
+                                    u.b.w, u.c.x);\n\
+                            }\n\
+                        }\n\
+                        if (diskN > 0.0) {\n\
+                            result += col * ((lum - u.b.y) / lum) / diskN;\n\
+                        }\n\
+                    }\n\
+                }\n\
+            }\n\
+        }\n\
+    }\n\
+    }\n\
+    outColor = vec4(result, 1.0);\n\
+}\n";
+
+// AO composite: tex1=color rgb, tex2=AO in r. Applies

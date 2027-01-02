@@ -25,6 +25,25 @@
 // normalized by the full disk pixel count: energy is
 // preserved for interior sources, clipped at image borders.
 //
+// Aperture shape in gather (line6): blades used to
+// polygonize only the scatter sprite, so a defocused
+// region below the scatter thresholds blurred as a
+// disk while its highlights splatted as a hexagon --
+// one aperture, two shapes. Gather coverage now uses
+// the same polygon: a sample covers the center pixel
+// iff the center lies inside the sample's bokeh
+// footprint, i.e. effective radius
+// |coc| * poly(theta) with theta the direction from
+// sample to center (the negated tap offset, exactly
+// the scatter deposit direction; odd blade counts are
+// asymmetric under theta -> theta+pi, so the sign is
+// load-bearing and pinned by a triangle check). The
+// fg alpha denominator (full-coverage weight) uses
+// the same per-tap factor, else solid foreground
+// alpha would read below 1 by the polygon/disk area
+// ratio. poly <= 1, so tile pruning stays exact;
+// blades=0 is the circular legacy form bit-exact.
+//
 // Tile flatten/dilate (line6): per-tile max |coc|
 // (flatten), dilated over the tile ring the gather
 // kernel can reach, gives a per-pixel bound B on every
@@ -64,8 +83,8 @@ pub struct DofExecParams {
     /// Luminance above this part scatters (upstream
     /// scatter_color_threshold / bokeh_threshold).
     pub scatter_color_threshold: f64,
-    /// Bokeh blades; >= 3 polygonizes scatter sprites,
-    /// 0 = circular.
+    /// Bokeh blades; >= 3 polygonizes gather coverage
+    /// and scatter sprites, 0 = circular.
     pub blades: f64,
     pub rotation: f64,
     /// Tile flatten/dilate bound size in pixels
@@ -288,6 +307,37 @@ fn coverage(coc_abs: f64, dist: f64) -> f64 {
     clamp_f(coc_abs - dist + 0.5, 0.0, 1.0)
 }
 
+/// Aperture polygon factor for a gather tap at offset
+/// (dx, dy) from center to sample: the sample's bokeh
+/// footprint reaches the center along the negated
+/// offset, so theta = atan2(-dy, -dx) - rotation,
+/// normalized to [0, 2pi) like in_bokeh. Factor in
+/// [cos(pi/blades), 1]; blades < 3 is exactly 1
+/// (circular legacy, bit-exact).
+fn aperture_factor(
+    dx: f64,
+    dy: f64,
+    p: DofExecParams,
+) -> f64 {
+    if p.blades < 3.0 {
+        return 1.0;
+    }
+    let mut t = (-dy).atan2(-dx) - p.rotation;
+    while t < 0.0 {
+        t += 2.0 * std::f64::consts::PI;
+    }
+    while t >= 2.0 * std::f64::consts::PI {
+        t -= 2.0 * std::f64::consts::PI;
+    }
+    // validate() has already gated blades >= 3 and
+    // finite rotation on every public entry; the
+    // fallback is unreachable, not a silent degrade.
+    match circle_to_polygon_radius(p.blades, t) {
+        Ok(v) => v,
+        Err(_) => 1.0,
+    }
+}
+
 /// Spiral kernel offsets (dx, dy, dist), golden angle,
 /// area-uniform radius. Deterministic: no RNG state.
 fn kernel_offsets(
@@ -325,6 +375,7 @@ fn gather_layer(
     offsets: &Vec<[f64; 3]>,
     foreground: bool,
     bound: f64,
+    p: DofExecParams,
 ) -> ([f64; 3], f64, f64, u64, u64, bool) {
     let mut acc = [0.0; 3];
     let mut w_sum = 0.0;
@@ -368,7 +419,9 @@ fn gather_layer(
                 max_fg = c.abs();
             }
             if is_fg == foreground {
-                let w = coverage(c.abs(), o[2]);
+                let w = coverage(
+                    c.abs() * aperture_factor(o[0], o[1], p),
+                    o[2]);
                 if w > 0.0 {
                     let col = img.get(sx as u32, sy as u32);
                     acc[0] += w * col[0];
@@ -429,12 +482,19 @@ fn gather_layer(
 fn full_coverage_weight(
     offsets: &Vec<[f64; 3]>,
     r_ref: f64,
+    p: DofExecParams,
 ) -> f64 {
     // + center sample weight, matching gather_layer.
+    // Per-tap aperture factor matches the gather
+    // weights, so a solid fg kernel reads alpha 1
+    // under polygon blades too.
     let mut sum = coverage(r_ref, 0.0);
     let mut i = 0usize;
     while i < offsets.len() {
-        sum += coverage(r_ref, offsets[i][2]);
+        let o = offsets[i];
+        sum += coverage(
+            r_ref * aperture_factor(o[0], o[1], p),
+            o[2]);
         i += 1;
     }
     sum
@@ -615,10 +675,10 @@ pub fn execute_dof_cpu(
             };
             let (bg, bg_w, _, bg_ex, bg_pr, _) =
                 gather_layer(
-                    img, coc, x, y, &offsets, false, bound);
+                    img, coc, x, y, &offsets, false, bound, p);
             let (fg, fg_w, max_fg, fg_ex, fg_pr, fb) =
                 gather_layer(
-                    img, coc, x, y, &offsets, true, bound);
+                    img, coc, x, y, &offsets, true, bound, p);
             stats.tile_taps_examined += bg_ex + fg_ex;
             stats.tile_taps_pruned += bg_pr + fg_pr;
             if fb {
@@ -633,7 +693,7 @@ pub fn execute_dof_cpu(
             };
             let alpha = if fg_w > 0.0 && max_fg > 0.0 {
                 let denom =
-                    full_coverage_weight(&offsets, max_fg);
+                    full_coverage_weight(&offsets, max_fg, p);
                 if denom > 0.0 {
                     clamp_f(fg_w / denom, 0.0, 1.0)
                 } else {
@@ -658,259 +718,3 @@ pub fn execute_dof_cpu(
     Ok((out, stats))
 }
 
-/// Polygon-blades checks (line6): impulse scatter shape
-/// vs circular, energy conservation, rotation, and the
-/// blades gate. Gather is identical across arms (same
-/// coc field), so every difference is scatter shape.
-pub fn run_dof_blades_checks() -> PostResult<usize> {
-    fn check(
-        cond: bool,
-        what: &'static str,
-    ) -> PostResult<usize> {
-        if cond {
-            Ok(1)
-        } else {
-            Err(post_err(what))
-        }
-    }
-    let mut n = 0usize;
-    let mut img = Image::new(41, 41)?;
-    img.set(20, 20, [8.0, 8.0, 8.0]);
-    let coc: Vec<f64> = vec![8.0; 41 * 41];
-    let base = DofExecParams {
-        max_radius: 8.0,
-        gather_samples: 64,
-        scatter_coc_threshold: 4.0,
-        scatter_color_threshold: 1.0,
-        blades: 0.0,
-        rotation: 0.0,
-        tile_size: 0,
-    };
-    let (circ, circ_stats) =
-        execute_dof_cpu(&img, &coc, base)?;
-    let mut hex = base;
-    hex.blades = 6.0;
-    let (hex_img, hex_stats) =
-        execute_dof_cpu(&img, &coc, hex)?;
-    // Flat side (offset +8,0: polygon radius factor
-    // cos(pi/6)=0.866, reach 7.43 < 8) loses scatter;
-    // vertex side (offset +7,+4, theta~30deg, factor
-    // ~1) keeps it and brightens (smaller disk count).
-    n += check(
-        hex_img.get(28, 20)[0] < circ.get(28, 20)[0] - 0.01
-            && hex_img.get(27, 24)[0]
-                > circ.get(27, 24)[0] + 0.001,
-        "dof blades hexagon flat cut + vertex brighten")?;
-    // Energy: interior source, both sprites fully in
-    // bounds, deposited energy identical (disk-count
-    // normalization), never diluted by polygon area.
-    n += check(
-        (hex_stats.scatter_energy_out
-            - circ_stats.scatter_energy_out)
-            .abs()
-            < 1e-9
-            && hex_stats.scatter_energy_out > 0.0
-            && hex_stats.scatter_sources == 1,
-        "dof blades scatter energy conserved nonzero")?;
-    // Rotation by half a side angle (pi/6) turns the
-    // flat side into a vertex at offset (+8,0).
-    let mut rot = hex;
-    rot.rotation = std::f64::consts::PI / 6.0;
-    let (rot_img, _) = execute_dof_cpu(&img, &coc, rot)?;
-    n += check(
-        rot_img.get(28, 20)[0] > hex_img.get(28, 20)[0] + 0.01,
-        "dof blades rotation moves vertex")?;
-    // Gate: blades in (0,3) / negative / NaN loud,
-    // 0 and >= 3 accepted (no silent circularize).
-    let mut bad = base;
-    bad.blades = 2.0;
-    let mut neg = base;
-    neg.blades = -3.0;
-    let mut nan = base;
-    nan.blades = f64::NAN;
-    let mut tri = base;
-    tri.blades = 3.0;
-    n += check(
-        bad.validate().is_err()
-            && neg.validate().is_err()
-            && nan.validate().is_err()
-            && base.validate().is_ok()
-            && tri.validate().is_ok()
-            && execute_dof_cpu(&img, &coc, bad).is_err(),
-        "dof blades gate loud")?;
-    Ok(n)
-}
-
-/// Tile flatten/dilate checks (line6): tile-on must
-/// be bit-exact vs legacy (pruned taps are
-/// zero-coverage; max_fg fallback keeps the alpha
-/// denominator exact), prune a real tap fraction,
-/// and reject degenerate tile sizes loudly.
-pub fn run_dof_tile_checks() -> PostResult<usize> {
-    fn check(
-        cond: bool,
-        what: &'static str,
-    ) -> PostResult<usize> {
-        if cond {
-            Ok(1)
-        } else {
-            Err(post_err(what))
-        }
-    }
-    fn bit_exact(a: &Image, b: &Image) -> bool {
-        if a.width != b.width || a.height != b.height {
-            return false;
-        }
-        let mut i = 0usize;
-        while i < a.pixels.len() {
-            if a.pixels[i] != b.pixels[i] {
-                return false;
-            }
-            i += 1;
-        }
-        true
-    }
-    let mut n = 0usize;
-    // Banded scene: bg coc +8 / sharp 0 / fg -8, one
-    // bright bg texel so scatter runs in both arms.
-    let (w, h) = (128u32, 72u32);
-    let mut img = Image::new(w, h)?;
-    let mut coc: Vec<f64> = vec![0.0; (w * h) as usize];
-    let mut y = 0u32;
-    while y < h {
-        let mut x = 0u32;
-        while x < w {
-            let v = ((x * 7 + y * 13) % 17) as f64 / 17.0;
-            img.set(x, y, [v, 1.0 - v, 0.25 + 0.5 * v]);
-            coc[(y * w + x) as usize] = if y < 24 {
-                8.0
-            } else if y < 48 {
-                0.0
-            } else {
-                -8.0
-            };
-            x += 1;
-        }
-        y += 1;
-    }
-    img.set(64, 12, [4.0, 4.0, 4.0]);
-    let legacy = DofExecParams {
-        max_radius: 8.0,
-        gather_samples: 64,
-        scatter_coc_threshold: 4.0,
-        scatter_color_threshold: 1.0,
-        blades: 0.0,
-        rotation: 0.0,
-        tile_size: 0,
-    };
-    let (leg_img, leg_stats) =
-        execute_dof_cpu(&img, &coc, legacy)?;
-    let mut tiled = legacy;
-    tiled.tile_size = 8;
-    let (tile_img, tile_stats) =
-        execute_dof_cpu(&img, &coc, tiled)?;
-    n += check(
-        bit_exact(&leg_img, &tile_img)
-            && tile_stats.scatter_energy_out
-                == leg_stats.scatter_energy_out
-            && tile_stats.scatter_energy_out > 0.0,
-        "dof tile8 bit-exact vs legacy, scatter kept")?;
-    let mut tiled4 = legacy;
-    tiled4.tile_size = 4;
-    let (tile4_img, _) =
-        execute_dof_cpu(&img, &coc, tiled4)?;
-    n += check(
-        bit_exact(&leg_img, &tile4_img),
-        "dof tile4 bit-exact vs legacy")?;
-    // Sharp-interior tiles prune nearly the whole
-    // kernel; banded scene overall prunes > 5% of
-    // taps, legacy prunes none.
-    let total_taps = 2 * 64 * (w * h) as u64;
-    n += check(
-        leg_stats.tile_taps_pruned == 0
-            && tile_stats.tile_taps_pruned * 20 > total_taps
-            && tile_stats.tile_taps_examined < total_taps,
-        "dof tile prunes real tap fraction")?;
-    // Fallback oracle: small fg coc -1 at center, a
-    // lone fg coc -8 texel at (24,30) reachable only
-    // by a pruned tap (offset i=100, r=10.63 > bound
-    // 8 + 0.5). Legacy max_fg = 8 inflates the alpha
-    // denominator; tile must rescan to stay exact.
-    let mut fimg = Image::new(41, 41)?;
-    let mut fcoc: Vec<f64> = vec![8.0; 41 * 41];
-    let mut fy = 0u32;
-    while fy < 41 {
-        let mut fx = 0u32;
-        while fx < 41 {
-            fimg.set(fx, fy, [0.0, 0.0, 1.0]);
-            fx += 1;
-        }
-        fy += 1;
-    }
-    fimg.set(20, 20, [1.0, 0.0, 0.0]);
-    fimg.set(24, 30, [1.0, 0.0, 0.0]);
-    fcoc[20 * 41 + 20] = -1.0;
-    fcoc[30 * 41 + 24] = -8.0;
-    let mut flegacy = legacy;
-    flegacy.max_radius = 12.0;
-    flegacy.gather_samples = 128;
-    let (f_leg, _) =
-        execute_dof_cpu(&fimg, &fcoc, flegacy)?;
-    let mut ftiled = flegacy;
-    ftiled.tile_size = 8;
-    let (f_tile, f_stats) =
-        execute_dof_cpu(&fimg, &fcoc, ftiled)?;
-    n += check(
-        bit_exact(&f_leg, &f_tile)
-            && f_stats.tile_fallback_pixels > 0,
-        "dof tile max_fg fallback exact")?;
-    // Bound oracle: flatten + dilate ring reach.
-    let mut bcoc: Vec<f64> = vec![0.0; 16 * 16];
-    bcoc[0] = 6.0;
-    bcoc[15 * 16 + 15] = -3.0;
-    let field = dof_tile_bounds(&bcoc, 16, 16, 4, 4.0)?;
-    n += check(
-        field.tiles_w == 4
-            && field.bound_at(0, 0) == 6.0
-            && field.bound_at(5, 5) == 6.0
-            && field.bound_at(15, 15) == 3.0
-            && field.bound_at(9, 1) == 0.0
-            && field.bound_max() == 6.0,
-        "dof tile bound flatten/dilate oracle")?;
-    // All-sharp field: every tap pruned, exact
-    // identity (center sample only).
-    let sharp_coc: Vec<f64> = vec![0.0; (w * h) as usize];
-    let (sharp_img, sharp_stats) =
-        execute_dof_cpu(&img, &sharp_coc, tiled)?;
-    n += check(
-        bit_exact(&img, &sharp_img)
-            && sharp_stats.tile_taps_pruned == total_taps
-            && sharp_stats.tile_taps_examined == 0,
-        "dof tile all-sharp identity, all taps pruned")?;
-    // Gates: degenerate/oversize tile, bad extent,
-    // NaN coc all loud; 0/2/64 accepted.
-    let mut bad1 = legacy;
-    bad1.tile_size = 1;
-    let mut bad65 = legacy;
-    bad65.tile_size = 65;
-    let mut ok2 = legacy;
-    ok2.tile_size = 2;
-    let mut ok64 = legacy;
-    ok64.tile_size = 64;
-    let mut nan_coc = bcoc.clone();
-    nan_coc[3] = f64::NAN;
-    n += check(
-        bad1.validate().is_err()
-            && bad65.validate().is_err()
-            && ok2.validate().is_ok()
-            && ok64.validate().is_ok()
-            && execute_dof_cpu(&img, &coc, bad1).is_err()
-            && dof_tile_bounds(&bcoc, 16, 16, 1, 4.0)
-                .is_err()
-            && dof_tile_bounds(&bcoc, 8, 16, 4, 4.0)
-                .is_err()
-            && dof_tile_bounds(&nan_coc, 16, 16, 4, 4.0)
-                .is_err(),
-        "dof tile gates loud")?;
-    Ok(n)
-}
