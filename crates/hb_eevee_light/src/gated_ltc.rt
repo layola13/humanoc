@@ -1,0 +1,343 @@
+// Gated subdivided LTC terms (eevee line 3,
+// split from soft_shadow.rt at the 1000-line
+// cap, s38): cone-subdivided (s35), joint
+// cone x visibility (s36), gate-resolution
+// refinement (s37) and integrand-weighted
+// gate (s38) forms over emitter cells.
+// soft_shadow.rt re-exports the public face;
+// segment tests and emitter strata stay in
+// soft_shadow.rt. Own formulas, no GPL/BSL
+// code copied; bob traced sole acceptance.
+
+use crate::ltc::{RectLight, LTC_F0};
+use crate::soft_shadow::{emitter_sample, segment_blocked};
+use crate::welcome::{
+    dot, normalize, sub, SHADOW_NORMAL_OFFSET,
+};
+
+/// Cone-subdivided LTC terms (s35, bright_core
+/// ltc_cone_subdiv): emitter split 2 (u) x 8 (v)
+/// cells -- the softbox is 0.5 x 2.0 m, so the
+/// cone varies mostly along v -- each cell's
+/// LTC diffuse/specular (ltc.rt, knobs =
+/// [tail, amp_corr, shape_ext, horizon_clip,
+/// shear_soft, c_narrow, dual_f0]) gated by
+/// that cell's own cone, averaged over a 2x2
+/// sub-grid inside the cell. Visibility is NOT
+/// in the cell gate: attribution against
+/// occluded+cone rect quadrature (floor grid +
+/// body points, both softboxes) shows
+/// vis-subdivision alone is identical to the
+/// uniform gate (body shadow rarely covers the
+/// panel from floor receivers; the band is the
+/// cone edge), while cone subdivision alone
+/// matches the joint form (diffuse log-RMS
+/// 1.467 -> 0.036, specular weighted MAE
+/// 0.056 -> 0.013). The caller multiplies the
+/// uniform soft visibility outside, same
+/// composition as the GPU mirror (per-cell
+/// cone in ltcRect, shadowFactor outside).
+/// Cone = 1 everywhere recovers the whole-rect
+/// LTC terms (edge integral additive over the
+/// cell partition, selftest-pinned). Loud Err
+/// on a degenerate cone, never a silent
+/// whole-rect fallback.
+pub const LTC_CONE_SUBDIV_U: usize = 2;
+pub const LTC_CONE_SUBDIV_V: usize = 8;
+pub const LTC_CONE_GATE_SUB: usize = 2;
+pub fn cone_subdiv_terms(
+    point: [f64; 3], normal: [f64; 3], view: [f64; 3],
+    roughness: f64, rect: &RectLight, axis: [f64; 3],
+    cos_inner: f64, cos_outer: f64, knobs: [f64; 7],
+) -> Result<(f64, f64), &'static str> {
+    gated_subdiv_terms(point, normal, view, roughness, rect,
+        axis, cos_inner, cos_outer, knobs,
+        LTC_CONE_GATE_SUB, false,
+        LTC_CONE_SUBDIV_U, LTC_CONE_SUBDIV_V, 0, 0)
+}
+
+/// PC spot cone falloff at one emitter sample.
+pub fn cone_at(point: [f64; 3], sample: [f64; 3], axis: [f64; 3],
+    cos_inner: f64, cos_outer: f64) -> f64 {
+    let rel = sub(point, sample);
+    let dist = dot(rel, rel).sqrt().max(1.0e-9);
+    let t = ((dot(rel, axis) / dist - cos_outer)
+        / (cos_inner - cos_outer)).max(0.0).min(1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Joint cone x visibility subdivided LTC (s36):
+/// same 2x8 cells, each gate = mean of
+/// cone(sample) x unblocked(sample) over a
+/// gate_sub^2 sub-grid (segments from the
+/// normal-offset lifted receiver, soft_visibility
+/// convention), instead of s35 cone-subdivided
+/// terms x uniform area-mean soft visibility.
+/// Uniform vis prices occlusion at its area mean
+/// and quantizes to exactly 0 where all 16
+/// samples are blocked, while a visible emitter
+/// sliver still carries diffuse (audit below:
+/// 5 floor cases form=0 vs truth > 0.01, diffuse
+/// log-RMS 2.46). Joint gate_sub 4 (256 samples)
+/// resolves the sliver per cell, weighted by
+/// that cell's LTC term. Cone full + unoccluded
+/// = whole-rect exact; fully gated = zero.
+/// Loud Err on degenerate cone / gate grid.
+pub fn cone_vis_subdiv_terms(
+    point: [f64; 3], normal: [f64; 3], view: [f64; 3],
+    roughness: f64, rect: &RectLight, axis: [f64; 3],
+    cos_inner: f64, cos_outer: f64, knobs: [f64; 7],
+    gate_sub: usize,
+) -> Result<(f64, f64), &'static str> {
+    gated_subdiv_terms(point, normal, view, roughness, rect,
+        axis, cos_inner, cos_outer, knobs, gate_sub, true,
+        LTC_CONE_SUBDIV_U, LTC_CONE_SUBDIV_V, 0, 0)
+}
+
+/// Gated subdivided LTC, explicit resolution
+/// (s37 gate-resolution audit): cells_u x
+/// cells_v emitter cells, per-cell gate =
+/// cone (x unblocked when joint_vis) mean
+/// over a gate_sub^2 sub-grid. The s35/s36
+/// wrappers pin 2x8 cells; the audit sweeps
+/// gate_sub and cells_v against quadrature
+/// to price the mean-gate quantization:
+/// cone gate4 alone recovers the joint4
+/// specular wMAE (0.0187 -> 0.0181, the
+/// s36 adaptive residual was cone-gate
+/// quantization, not visibility), joint
+/// gate8 cuts diffuse log-RMS 0.0638 ->
+/// 0.0391, 2x16 cells rejected (specular
+/// wMAE/band worse). refine_gate > gate_sub
+/// recomputes partial cells (0 < gate < 1)
+/// on the finer sub-grid only, so full/
+/// empty cells keep the coarse exact gate
+/// and segment tests stay bounded.
+/// Integrand-weighted gate (s38): the mean
+/// gate prices cone x visibility at its
+/// area average, but the cell LTC term is
+/// the integrand integral, so mean-gate x
+/// cell term drops the within-cell
+/// covariance between gate and integrand
+/// (cone edge / occluder edge crossing a
+/// cell where diffuse form-factor density
+/// or the GGX lobe is concentrated).
+/// weight_mode 1/2/3 recomputes partial
+/// cells only with diffuse gate =
+/// sum(g*w_d)/sum(w_d), w_d = cos_r cos_e
+/// / r^2 (exact diffuse integrand density,
+/// pi cancels), and/or specular gate =
+/// sum(g*w_s)/sum(w_s), w_s = GGX f cos_r
+/// cos_e / r^2 (quadrature integrand,
+/// cone_vis_quadrature form); 2 = diffuse
+/// only, 3 = specular only, 0 = exact
+/// s37 mean gate. Audit (336 cases):
+/// diffuse-weighted RMS 0.0403 -> 0.0280,
+/// wMAE 0.0053 -> 0.0005, specular
+/// untouched; specular-weighted wMAE
+/// 0.0181 -> 0.0196, band 0.2092 ->
+/// 0.2251 (GGX weight too peaked at
+/// roughness 0.07 for gate strata,
+/// denominator noise) -- mode 1/3
+/// rejected registered, shipped form
+/// is mode 2 diffuse-only. Full/
+/// empty cells keep gate 1/0 exactly
+/// (weighted average of a constant), zero
+/// weight sum falls back to the mean gate
+/// (integrand zero there anyway).
+/// Loud Err on degenerate cone / grids /
+/// weight mode.
+pub fn gated_subdiv_terms(
+    point: [f64; 3], normal: [f64; 3], view: [f64; 3],
+    roughness: f64, rect: &RectLight, axis: [f64; 3],
+    cos_inner: f64, cos_outer: f64, knobs: [f64; 7],
+    gate_sub: usize, joint_vis: bool,
+    cells_u: usize, cells_v: usize, refine_gate: usize,
+    weight_mode: usize,
+) -> Result<(f64, f64), &'static str> {
+    if !(cos_inner > cos_outer) {
+        return Err("cone subdiv cone degenerate");
+    }
+    if gate_sub == 0 || gate_sub > 16
+        || refine_gate > 16 || weight_mode > 3 {
+        return Err("cone subdiv gate grid range");
+    }
+    if cells_u == 0 || cells_v == 0
+        || cells_u * cells_v > 64 {
+        return Err("cone subdiv cell grid range");
+    }
+    let lifted = [
+        point[0] + normal[0] * SHADOW_NORMAL_OFFSET,
+        point[1] + normal[1] * SHADOW_NORMAL_OFFSET,
+        point[2] + normal[2] * SHADOW_NORMAL_OFFSET,
+    ];
+    let gu = cells_u;
+    let gv = cells_v;
+    // GGX weight constants (s38, quadrature form).
+    let ne = rect.normal();
+    let alpha = (roughness * roughness).max(1.0e-4);
+    let alpha2 = alpha * alpha;
+    let ndv = dot(normal, view).max(0.02);
+    let kk = alpha * 0.5;
+    let g_v = ndv / (ndv * (1.0 - kk) + kk);
+    let mut gates = [0.0f64; 64];
+    let mut gates_d = [0.0f64; 64];
+    let mut gates_s = [0.0f64; 64];
+    let mut cells = [*rect; 64];
+    let mut all_one = true;
+    let mut all_zero = true;
+    let mut i = 0usize;
+    while i < gu {
+        let mut j = 0usize;
+        while j < gv {
+            let fu = (2.0 * i as f64 + 1.0) / gu as f64 - 1.0;
+            let fv = (2.0 * j as f64 + 1.0) / gv as f64 - 1.0;
+            let mut center = rect.center;
+            let mut a = 0usize;
+            while a < 3 {
+                center[a] += fu * rect.half[0] * rect.axis_u[a]
+                    + fv * rect.half[1] * rect.axis_v[a];
+                a += 1;
+            }
+            let cell = RectLight {
+                center, axis_u: rect.axis_u, axis_v: rect.axis_v,
+                half: [rect.half[0] / gu as f64,
+                       rect.half[1] / gv as f64],
+                power: rect.power / (gu * gv) as f64,
+            };
+            // Coarse gate, then finer and/or
+            // integrand-weighted recompute for
+            // partial cells only (s37/s38).
+            let mut gate = 0.0f64;
+            let mut gate_d = 0.0f64;
+            let mut gate_s = 0.0f64;
+            let mut pass = 0usize;
+            while pass < 2 {
+                let grid = if pass == 0 {
+                    gate_sub
+                } else if refine_gate > gate_sub {
+                    refine_gate
+                } else {
+                    gate_sub
+                };
+                gate = 0.0;
+                let mut sum_wd = 0.0f64;
+                let mut sum_gwd = 0.0f64;
+                let mut sum_ws = 0.0f64;
+                let mut sum_gws = 0.0f64;
+                let weighted = pass == 1 && weight_mode > 0;
+                let mut si = 0usize;
+                while si < grid {
+                    let mut sj = 0usize;
+                    while sj < grid {
+                        let sample = emitter_sample(
+                            &cell, grid, si, sj, 1.0);
+                        let g = if !joint_vis
+                            || !segment_blocked(lifted, sample) {
+                            cone_at(point, sample, axis,
+                                cos_inner, cos_outer)
+                        } else {
+                            0.0
+                        };
+                        gate += g;
+                        if weighted {
+                            let rel = sub(sample, point);
+                            let dist = dot(rel, rel).sqrt()
+                                .max(1.0e-9);
+                            let w = [rel[0] / dist,
+                                     rel[1] / dist,
+                                     rel[2] / dist];
+                            let ndl = dot(normal, w);
+                            let cos_e = -dot(ne, w);
+                            if ndl > 0.0 && cos_e > 0.0 {
+                                let dw = cos_e
+                                    / (dist * dist);
+                                let wd = ndl * dw;
+                                sum_wd += wd;
+                                sum_gwd += g * wd;
+                                let half = normalize([
+                                    w[0] + view[0],
+                                    w[1] + view[1],
+                                    w[2] + view[2]]);
+                                let ndh = dot(normal, half)
+                                    .max(0.0);
+                                let vdh = dot(view, half)
+                                    .max(0.0);
+                                let denom = ndh * ndh
+                                    * (alpha2 - 1.0) + 1.0;
+                                let d_term = alpha2
+                                    / (std::f64::consts::PI
+                                        * denom * denom);
+                                let g_l = ndl
+                                    / (ndl * (1.0 - kk) + kk);
+                                let fres = LTC_F0
+                                    + (1.0 - LTC_F0)
+                                        * (1.0 - vdh).powi(5);
+                                let ws = d_term * g_l * g_v
+                                    * fres
+                                    / (4.0 * ndv * ndl)
+                                    * wd;
+                                sum_ws += ws;
+                                sum_gws += g * ws;
+                            }
+                        }
+                        sj += 1;
+                    }
+                    si += 1;
+                }
+                gate /= (grid * grid) as f64;
+                gate_d = gate;
+                gate_s = gate;
+                if weighted {
+                    if weight_mode != 3 && sum_wd > 0.0 {
+                        gate_d = (sum_gwd / sum_wd)
+                            .max(0.0).min(1.0);
+                    }
+                    if weight_mode != 2 && sum_ws > 0.0 {
+                        gate_s = (sum_gws / sum_ws)
+                            .max(0.0).min(1.0);
+                    }
+                }
+                if pass == 0
+                    && !((refine_gate > gate_sub
+                            || weight_mode > 0)
+                        && gate > 0.0 && gate < 1.0)
+                {
+                    break;
+                }
+                pass += 1;
+            }
+            gates[i * gv + j] = gate;
+            gates_d[i * gv + j] = gate_d;
+            gates_s[i * gv + j] = gate_s;
+            cells[i * gv + j] = cell;
+            if gate != 1.0 { all_one = false; }
+            if gate != 0.0 { all_zero = false; }
+            j += 1;
+        }
+        i += 1;
+    }
+    if all_zero { return Ok((0.0, 0.0)); }
+    if all_one {
+        return Ok(crate::ltc::ltc_terms(
+            point, normal, view, roughness, rect,
+            knobs[0], knobs[1], knobs[2], knobs[3],
+            knobs[4], knobs[5], knobs[6]));
+    }
+    let mut diffuse = 0.0f64;
+    let mut specular = 0.0f64;
+    let mut k = 0usize;
+    while k < gu * gv {
+        if gates_d[k] > 0.0 || gates_s[k] > 0.0 {
+            let (d, s) = crate::ltc::ltc_terms(
+                point, normal, view, roughness, &cells[k],
+                knobs[0], knobs[1], knobs[2], knobs[3],
+                knobs[4], knobs[5], knobs[6]);
+            diffuse += d * gates_d[k];
+            specular += s * gates_s[k];
+        }
+        k += 1;
+    }
+    Ok((diffuse, specular))
+}
+

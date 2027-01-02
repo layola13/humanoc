@@ -604,24 +604,24 @@ let () =
        viz-decoded buffer means, deferred composite vs
        direct one-pass frame, leaks = 0 full frame. *)
     check "lightbuf cpu leaks=0 + buffer bytes"
-      (gv "cpu_lightbuf_leaks" = 0.
-       && gv "cpu_lightbuf_bytes" = 6558720.
+      (gv "cpu_lightbuf_leaks" = 0. && gv "cpu_lightbuf_bytes" = 6558720.
        && gv "cpu_lightbuf_gbuffer_bytes" = 3279360.)
       (Printf.sprintf "leaks %.0f bytes %.0f+%.0f cand %.4f"
          (gv "cpu_lightbuf_leaks") (gv "cpu_lightbuf_bytes")
          (gv "cpu_lightbuf_gbuffer_bytes")
          (gv "cpu_lightbuf_avg_candidates"));
-    check "cone x vis gate refine audit (s37 adapt_refine vs s36 adapt)"
+    check "cone x vis gate refine+weighted audit (s37/s38 diffuse-weighted ship, GGX-weighted rejected)"
       (value "conevis_cases" = 336. && value "conevis_diff_rms_joint4" <= 0.10
        && value "conevis_diff_rms_joint4" < value "conevis_diff_rms_vis8"
        && value "conevis_diff_zero_cur" >= 1. && value "conevis_diff_zero_adapt_refine" = 0.
        && value "conevis_diff_wmae_adapt_refine" < value "conevis_diff_wmae_joint4"
        && value "conevis_diff_rms_adapt_refine" < value "conevis_diff_rms_adapt" && value "conevis_diff_rms_adapt_refine" <= 0.05
-       && value "conevis_spec_wmae_adapt_refine" < value "conevis_spec_wmae_adapt" && value "conevis_spec_wmae_adapt16" > value "conevis_spec_wmae_adapt_refine")
-      (Printf.sprintf "diff_rms adapt %.4f->refine %.4f joint8 %.4f wmae %.4f spec %.4f->%.4f zero %.0f->%.0f"
-         (value "conevis_diff_rms_adapt") (value "conevis_diff_rms_adapt_refine") (value "conevis_diff_rms_joint8") (value "conevis_diff_wmae_adapt_refine")
-         (value "conevis_spec_wmae_adapt") (value "conevis_spec_wmae_adapt_refine")
-         (value "conevis_diff_zero_cur") (value "conevis_diff_zero_adapt_refine"));
+       && value "conevis_spec_wmae_adapt_refine" < value "conevis_spec_wmae_adapt" && value "conevis_spec_wmae_adapt16" > value "conevis_spec_wmae_adapt_refine"
+       && value "conevis_diff_rms_wdiff" < value "conevis_diff_rms_adapt_refine" && value "conevis_diff_rms_wdiff" <= 0.035 && value "conevis_diff_wmae_weighted" < value "conevis_diff_wmae_adapt_refine" && value "conevis_diff_zero_weighted" = 0. && value "conevis_spec_wmae_wdiff" <= value "conevis_spec_wmae_adapt_refine" && value "conevis_spec_wmae_wspec" > value "conevis_spec_wmae_adapt_refine")
+      (Printf.sprintf "diff_rms adapt %.4f->refine %.4f->wdiff %.4f wmae %.4f->%.4f spec %.4f->%.4f wspec %.4f zero %.0f->%.0f"
+         (value "conevis_diff_rms_adapt") (value "conevis_diff_rms_adapt_refine") (value "conevis_diff_rms_wdiff") (value "conevis_diff_wmae_adapt_refine") (value "conevis_diff_wmae_weighted")
+         (value "conevis_spec_wmae_adapt") (value "conevis_spec_wmae_wdiff") (value "conevis_spec_wmae_wspec")
+         (value "conevis_diff_zero_cur") (value "conevis_diff_zero_weighted"));
     check "ltc cpu quadrature validation (diffuse exact, spec band)"
       (gv "cpu_ltc_cases" >= 30.
        && gv "cpu_ltc_diffuse_max_rel_err" <= 0.001
