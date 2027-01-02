@@ -1,0 +1,341 @@
+// hb_eevee_core direct_specular: GGX direct
+// specular for the lib shade_pixel layer (eevee
+// branch, line 1/8, s43).
+//
+// Diagnosis: compose lighting prices direct
+// specular on the primary GBuffer as GGX
+// (Walter et al. F*D*G/(4 NoL NoV), height-
+// correlated Smith, metallic F0 tint, coat lobe
+// at COAT_ROUGHNESS dielectric F0, per-light
+// rect source-radiance cap, s37/s39), but the
+// lib shade_pixel layer -- the planar reflection
+// layer both scenes carry forward, plus the
+// executor welcome raster -- still priced it as
+// Blinn: (f0*coat_att + 0.5*clearcoat) *
+// NoH^shininess * att. That form has no Fresnel
+// angle (grazing silhouette keeps head-on f0),
+// no masking/shadowing G, no NDF normalization
+// (peak 1 at every roughness, lobe integral
+// grows with shininess width instead of
+// conserving E(ndv)), no NoL cosine, and the
+// coat coefficient 0.5*w is a constant share
+// with no lobe shape at all. Registered
+// COMPOSE_BLOCKED residual since s39:
+// "reflection shade_pixel Blinn form carries no
+// ms lobe". The reflected body/car therefore
+// kept a specular distribution the primary
+// surface does not execute.
+//
+// Model (public radiometry, own semantics; Eevee
+// GPL/BSL nothing copied): same GGX form compose
+// executes, lib-local (no material dependency,
+// as coat_layer / diffuse_fresnel / env_specular
+// before it): alpha = roughness^2 with the
+// compose roughness floor 0.05, Trowbridge-Reitz
+// D, height-correlated Smith G (Heitz 2014),
+// Schlick F at VoH with metallic-tinted F0
+// (env_specular base_f0). Base lobe attenuates
+// through the coat (coat_att, s37 Schlick form);
+// coat lobe is w * GGX(COAT_F0, COAT_ROUGHNESS)
+// nested on top, replacing the constant 0.5*w.
+// Caller multiplies pi * NoL * att * color (the
+// shade_pixel unit frame: diffuse lands at
+// albedo * irradiance, pi x physical radiance,
+// so specular carries the same pi compose
+// folds into its centre term) and bounds the
+// per-light rect integral by
+// area_light::specular_radiance_cap with
+// cap_factor below (F(ndv) floor + coat share,
+// the lib Schlick approximation of compose's
+// max(E_total, F) + e_coat; E_total/ms stays
+// material-side). Multiscatter recovery lobe
+// is NOT in this section: ss GGX only, masked
+// share still dropped in this layer, registered
+// residual (white rough-1 directional albedo
+// ~0.31 ss vs 1.0 total, selftest pins it).
+// bob traced sole acceptance; eevee frames stay
+// in build/, never preview/ledger.
+
+use crate::coat_layer::{coat_fresnel, COAT_F0, COAT_ROUGHNESS};
+use crate::defines::{eevee_err, EeveeResult};
+use crate::env_specular::schlick_rgb;
+
+/// GGX alpha = roughness^2, roughness floored at
+/// the compose direct-lobe floor 0.05 (delta
+/// limit stays finite) and saturated at 1.
+pub fn ggx_alpha(roughness: f64) -> f64 {
+    let r = roughness.clamp(0.05, 1.0);
+    r * r
+}
+
+/// Trowbridge-Reitz NDF at NoH.
+pub fn ggx_d(no_h: f64, roughness: f64) -> f64 {
+    let alpha = ggx_alpha(roughness);
+    let a2 = alpha * alpha;
+    let mu = no_h.clamp(0.0, 1.0);
+    let d = mu * mu * (a2 - 1.0) + 1.0;
+    a2 / (std::f64::consts::PI * d * d)
+}
+
+/// Height-correlated Smith G (Heitz 2014):
+/// 1 / (1 + Lambda(NoL) + Lambda(NoV)),
+/// reciprocal in NoL/NoV, 1 at smooth head-on.
+pub fn smith_g(no_l: f64, no_v: f64, roughness: f64) -> f64 {
+    let alpha = ggx_alpha(roughness);
+    let a2 = alpha * alpha;
+    let lambda = |mu: f64| -> f64 {
+        let m = mu.clamp(0.0, 1.0);
+        (-1.0
+            + (1.0 + a2 * (1.0 - m * m) / (m * m).max(1e-8))
+                .sqrt())
+            * 0.5
+    };
+    1.0 / (1.0 + lambda(no_l) + lambda(no_v))
+}
+
+/// Microfacet specular BRDF F*D*G / (4 NoL NoV)
+/// per channel (cosine factor NOT included:
+/// outgoing = pi * f * NoL * att * color in the
+/// shade_pixel frame). Zero when either
+/// direction is at/below the horizon.
+pub fn ggx_brdf(
+    f0: [f64; 3],
+    roughness: f64,
+    no_l: f64,
+    no_v: f64,
+    no_h: f64,
+    vo_h: f64,
+) -> [f64; 3] {
+    if no_l <= 0.0 || no_v <= 0.0 {
+        return [0.0; 3];
+    }
+    let d = ggx_d(no_h, roughness);
+    let g = smith_g(no_l, no_v, roughness);
+    let f = schlick_rgb(vo_h, f0);
+    let k = d * g / (4.0 * no_l * no_v);
+    [f[0] * k, f[1] * k, f[2] * k]
+}
+
+/// Direct specular BRDF stack for one
+/// shade_pixel sample: base GGX attenuated
+/// through the coat plus the nested coat GGX
+/// lobe at weight w. w = 0 is base*coat_att
+/// exact; coat_att = 0 leaves the coat lobe.
+#[allow(clippy::too_many_arguments)]
+pub fn direct_spec_brdf(
+    f0: [f64; 3],
+    roughness: f64,
+    clearcoat: f64,
+    coat_att: f64,
+    no_l: f64,
+    no_v: f64,
+    no_h: f64,
+    vo_h: f64,
+) -> [f64; 3] {
+    let base = ggx_brdf(f0, roughness, no_l, no_v, no_h, vo_h);
+    let w = clearcoat.clamp(0.0, 1.0);
+    let coat = if w > 0.0 {
+        ggx_brdf(
+            [COAT_F0; 3],
+            COAT_ROUGHNESS,
+            no_l,
+            no_v,
+            no_h,
+            vo_h,
+        )[0]
+    } else {
+        0.0
+    };
+    let mut out = [0.0f64; 3];
+    let mut c = 0usize;
+    while c < 3 {
+        out[c] = base[c] * coat_att + w * coat;
+        c += 1;
+    }
+    out
+}
+
+/// Rect source-radiance cap factor per channel:
+/// Schlick F(NoV) floor for the base lobe plus
+/// the coat share w*F_coat(NoV). Lib Schlick
+/// approximation of compose's
+/// max(E_total, F) + e_coat bound (registered;
+/// E_total needs the material A/B tables).
+pub fn cap_factor(
+    f0: [f64; 3],
+    clearcoat: f64,
+    no_v: f64,
+) -> [f64; 3] {
+    let f = schlick_rgb(no_v, f0);
+    let coat = clearcoat.clamp(0.0, 1.0) * coat_fresnel(no_v);
+    [f[0] + coat, f[1] + coat, f[2] + coat]
+}
+
+fn check(cond: bool, msg: &'static str) -> EeveeResult<usize> {
+    if cond {
+        Ok(1)
+    } else {
+        Err(eevee_err(msg))
+    }
+}
+
+/// Directional albedo of the ss lobe by strata
+/// quadrature over the light hemisphere at view
+/// cosine no_v (selftest oracle only).
+fn directional_albedo(
+    f0: [f64; 3],
+    roughness: f64,
+    no_v: f64,
+) -> [f64; 3] {
+    let vx = (1.0 - no_v * no_v).max(0.0).sqrt();
+    let v = [vx, 0.0, no_v];
+    let nmu = 128usize;
+    let nphi = 128usize;
+    let mut acc = [0.0f64; 3];
+    let mut i = 0usize;
+    while i < nmu {
+        let mu = (i as f64 + 0.5) / nmu as f64;
+        let st = (1.0 - mu * mu).max(0.0).sqrt();
+        let mut j = 0usize;
+        while j < nphi {
+            let phi =
+                2.0 * std::f64::consts::PI * (j as f64 + 0.5)
+                    / nphi as f64;
+            let l = [st * phi.cos(), st * phi.sin(), mu];
+            let h_raw = [l[0] + v[0], l[1] + v[1], l[2] + v[2]];
+            let hl = (h_raw[0] * h_raw[0]
+                + h_raw[1] * h_raw[1]
+                + h_raw[2] * h_raw[2])
+                .sqrt()
+                .max(1e-12);
+            let h = [
+                h_raw[0] / hl,
+                h_raw[1] / hl,
+                h_raw[2] / hl,
+            ];
+            let f = ggx_brdf(
+                f0,
+                roughness,
+                mu,
+                no_v,
+                h[2],
+                v[0] * h[0] + v[1] * h[1] + v[2] * h[2],
+            );
+            let mut c = 0usize;
+            while c < 3 {
+                acc[c] += f[c] * mu;
+                c += 1;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    let k = 2.0 * std::f64::consts::PI
+        / (nmu * nphi) as f64;
+    [acc[0] * k, acc[1] * k, acc[2] * k]
+}
+
+pub fn selftest() -> EeveeResult<usize> {
+    let mut n = 0usize;
+    // NDF normalization: hemisphere integral of
+    // D(mu)*mu is 1/(2pi) (projected area), peak
+    // falls as roughness rises (negative probe:
+    // Blinn peak-1 form fails both arms).
+    let mut acc = 0.0f64;
+    let steps = 4000usize;
+    let mut i = 0usize;
+    while i < steps {
+        let mu = (i as f64 + 0.5) / steps as f64;
+        acc += ggx_d(mu, 0.5) * mu / steps as f64;
+        i += 1;
+    }
+    n += check(
+        (acc * 2.0 * std::f64::consts::PI - 1.0).abs() < 0.01
+            && ggx_d(1.0, 0.1) > ggx_d(1.0, 0.5) * 10.0
+            && ggx_d(0.0, 0.5) < ggx_d(1.0, 0.5) * 0.1,
+        "direct ggx ndf normalization peak",
+    )?;
+    // Smith G: smooth head-on ~1, rough grazing
+    // masked well below 1, reciprocal exact.
+    n += check(
+        smith_g(1.0, 1.0, 0.05) > 0.99
+            && smith_g(0.1, 0.1, 1.0) < 0.2
+            && (smith_g(0.3, 0.7, 0.5)
+                - smith_g(0.7, 0.3, 0.5))
+                .abs()
+                < 1e-12,
+        "direct ggx smith masking reciprocal",
+    )?;
+    // BRDF: below-horizon exact 0, reciprocity
+    // exact under NoL/NoV swap, grazing Fresnel
+    // rise dielectric (flat-f0 Blinn fails it),
+    // metallic tint channel order.
+    let diel = [0.04f64; 3];
+    let head = ggx_brdf(diel, 0.25, 0.8, 0.8, 0.95, 1.0);
+    let graze = ggx_brdf(diel, 0.25, 0.8, 0.8, 0.95, 0.1);
+    let metal = ggx_brdf(
+        [0.94, 0.27, 0.045], 0.25, 0.8, 0.8, 0.95, 1.0,
+    );
+    n += check(
+        ggx_brdf(diel, 0.25, 0.0, 0.8, 0.95, 1.0)
+            == [0.0; 3]
+            && ggx_brdf(diel, 0.25, 0.8, 0.0, 0.95, 1.0)
+                == [0.0; 3]
+            && ggx_brdf(diel, 0.4, 0.3, 0.7, 0.9, 0.6)
+                == ggx_brdf(diel, 0.4, 0.7, 0.3, 0.9, 0.6)
+            && graze[0] > head[0] * 5.0
+            && metal[0] > metal[1]
+            && metal[1] > metal[2]
+            && metal[0] > head[0] * 10.0,
+        "direct ggx brdf horizon reciprocal fresnel tint",
+    )?;
+    // Stack: w=0 is base*coat_att exact, coat_att
+    // 0 leaves coat lobe only, coat adds over
+    // base-only at welcome body values.
+    let base_only =
+        direct_spec_brdf(diel, 0.25, 0.0, 0.9, 0.8, 0.8, 0.95, 0.9);
+    let coat_only =
+        direct_spec_brdf(diel, 0.25, 0.6, 0.0, 0.8, 0.8, 0.95, 0.9);
+    let stacked =
+        direct_spec_brdf(diel, 0.25, 0.6, 0.9, 0.8, 0.8, 0.95, 0.9);
+    let raw = ggx_brdf(diel, 0.25, 0.8, 0.8, 0.95, 0.9);
+    n += check(
+        (base_only[0] - raw[0] * 0.9).abs() < 1e-12
+            && coat_only[0] > 0.0
+            && stacked[0] > base_only[0]
+            && (stacked[0] - base_only[0] - coat_only[0])
+                .abs()
+                < 1e-12,
+        "direct ggx coat stack exact arms",
+    )?;
+    // Cap factor: head-on dielectric 0.04 + w*0.04,
+    // grazing approaches 1 + w, metallic red R>B.
+    let cap_head = cap_factor(diel, 0.6, 1.0);
+    let cap_graze = cap_factor(diel, 0.6, 0.0);
+    let cap_metal = cap_factor([0.94, 0.27, 0.045], 0.0, 1.0);
+    n += check(
+        (cap_head[0] - 0.064).abs() < 1e-12
+            && (cap_graze[0] - 1.6).abs() < 1e-12
+            && cap_metal[0] > cap_metal[2] * 10.0
+            && cap_factor(diel, 0.0, 1.0) == diel,
+        "direct ggx cap factor bounds tint",
+    )?;
+    // Energy (ss only, ms registered missing):
+    // white-metal directional albedo head-on is
+    // near 1 at roughness 0.25 and ~0.31 at
+    // roughness 1 (masked share dropped, never
+    // over 1); dielectric stays at F scale.
+    let e_smooth = directional_albedo([1.0; 3], 0.25, 1.0);
+    let e_rough = directional_albedo([1.0; 3], 1.0, 1.0);
+    let e_diel = directional_albedo(diel, 0.25, 1.0);
+    n += check(
+        e_smooth[0] > 0.85
+            && e_smooth[0] <= 1.0
+            && e_rough[0] > 0.25
+            && e_rough[0] < 0.40
+            && e_diel[0] > 0.03
+            && e_diel[0] < 0.06,
+        "direct ggx directional albedo ss energy",
+    )?;
+    Ok(n)
+}
