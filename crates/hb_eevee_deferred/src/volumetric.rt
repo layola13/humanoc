@@ -1,0 +1,175 @@
+// Volumetric shadow for the fog in-scatter glow
+// (eevee branch line 7). The glow march
+// (composite::FOG_GLOW_*) previously gathered every
+// rect light at every march step with no occlusion:
+// light scattered in the body's shadow volume still
+// reached the camera, leaking softbox halo into the
+// shadowed side of the frame (registered residual
+// "volumetric shadow" in composite). This module is
+// the shadowed form: a march step contributes a
+// light only when the segment from the step point
+// to the light centre is not blocked by the analytic
+// body occluder (rect_light slab-intersection form,
+// same occluder the diffuse strata shadow uses).
+// A step point inside the occluder is never
+// shadowed (the slab overestimates the rounded
+// silhouette; points in the false volume in front
+// of the body keep their glow, matching the
+// receiver-inside rule of the surface shadow).
+// Disabled shadow is exactly the old unoccluded
+// march. Centre-point visibility: finite-rect
+// penumbra strata and multiple scattering remain
+// residual. Own form, no upstream (GPL) text;
+// bob traced sole acceptance, frames build/ only.
+
+use crate::composite;
+use crate::rect_light;
+
+/// Occluder + camera basis for glow visibility.
+/// March/light positions are view space; the
+/// occluder slabs are world space, reconstructed
+/// as world = eye + right*x + up*y + fwd*z.
+#[derive(Drop)]
+pub struct GlowShadow {
+    pub enabled: bool,
+    pub eye: [f32; 3],
+    pub right: [f32; 3],
+    pub up: [f32; 3],
+    pub fwd: [f32; 3],
+    pub centres: [[f32; 3]; rect_light::OCCLUDER_SLABS],
+    pub halves: [[f32; 3]; rect_light::OCCLUDER_SLABS],
+    pub radii: [[f32; 2]; rect_light::OCCLUDER_SLABS],
+    pub diags: [[f32; 2]; rect_light::OCCLUDER_SLABS],
+}
+
+impl GlowShadow {
+    /// No occlusion: exactly the old glow march.
+    pub fn disabled() -> GlowShadow {
+        GlowShadow {
+            enabled: false,
+            eye: [0.0; 3],
+            right: [1.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fwd: [0.0, 0.0, 1.0],
+            centres: [[0.0; 3]; rect_light::OCCLUDER_SLABS],
+            halves: [[0.0; 3]; rect_light::OCCLUDER_SLABS],
+            radii: [[0.0; 2]; rect_light::OCCLUDER_SLABS],
+            diags: [[0.0; 2]; rect_light::OCCLUDER_SLABS],
+        }
+    }
+
+    fn to_world(&self, p: [f32; 3]) -> [f32; 3] {
+        [
+            self.eye[0] + self.right[0] * p[0]
+                + self.up[0] * p[1] + self.fwd[0] * p[2],
+            self.eye[1] + self.right[1] * p[0]
+                + self.up[1] * p[1] + self.fwd[1] * p[2],
+            self.eye[2] + self.right[2] * p[0]
+                + self.up[2] * p[1] + self.fwd[2] * p[2],
+        ]
+    }
+
+    /// True when the view-space segment from a march
+    /// point to a light centre crosses the occluder.
+    /// Disabled, or point inside the occluder, is
+    /// exactly unblocked.
+    pub fn blocked(
+        &self,
+        point_view: [f32; 3],
+        light_view: [f32; 3],
+    ) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let point = self.to_world(point_view);
+        if rect_light::inside_any_elliptic(
+            point, &self.centres, &self.halves,
+            &self.radii, &self.diags, 0.01,
+        ) {
+            return false;
+        }
+        rect_light::segment_blocked_elliptics(
+            point,
+            self.to_world(light_view),
+            &self.centres, &self.halves,
+            &self.radii, &self.diags,
+        )
+    }
+}
+
+/// Shadowed fog in-scatter glow pixel: the
+/// composite march (exp2-derivative weight, HG
+/// phase, area-light point attenuation) with
+/// per-step, per-light volumetric visibility.
+/// sigma/depth <= 0 and behind-rect are exact 0;
+/// disabled shadow is exactly composite::
+/// fog_glow_pixel's old form. CPU reference for
+/// the combine and SSR-subtraction GLSL.
+#[allow(clippy::too_many_arguments)]
+pub fn fog_glow_pixel_shadowed(
+    ray_dir: [f32; 3],
+    depth_z: f32,
+    sigma: f32,
+    light_pos: &[[f32; 3]; 3],
+    light_dir: &[[f32; 3]; 3],
+    light_color: &[[f32; 3]; 3],
+    light_intensity: &[f32; 3],
+    light_area: &[f32; 3],
+    shadow: &GlowShadow,
+) -> [f32; 3] {
+    if sigma <= 0.0 || depth_z <= 0.0 {
+        return [0.0; 3];
+    }
+    let len = depth_z / ray_dir[2].max(0.05);
+    let dt = len / composite::FOG_GLOW_STEPS as f32;
+    let g = composite::FOG_GLOW_PHASE_G;
+    let mut glow = [0.0f32; 3];
+    let mut i = 0usize;
+    while i < composite::FOG_GLOW_STEPS {
+        let t = (i as f32 + 0.5) * dt;
+        let p = [ray_dir[0] * t, ray_dir[1] * t, ray_dir[2] * t];
+        let sz = sigma * ray_dir[2] * t;
+        let w = 2.0 * sigma * sigma * ray_dir[2] * ray_dir[2]
+            * t * (-sz * sz).exp() * dt;
+        let mut li = 0usize;
+        while li < 3 {
+            if !shadow.blocked(p, light_pos[li]) {
+                let to_l = [
+                    light_pos[li][0] - p[0],
+                    light_pos[li][1] - p[1],
+                    light_pos[li][2] - p[2],
+                ];
+                let dist2 = to_l[0] * to_l[0]
+                    + to_l[1] * to_l[1]
+                    + to_l[2] * to_l[2];
+                let inv = 1.0 / dist2.max(1e-8).sqrt();
+                let ldir = [
+                    to_l[0] * inv, to_l[1] * inv, to_l[2] * inv,
+                ];
+                let emit = -(light_dir[li][0] * ldir[0]
+                    + light_dir[li][1] * ldir[1]
+                    + light_dir[li][2] * ldir[2]);
+                let atten = composite::area_light_attenuation(
+                    light_intensity[li], dist2, emit,
+                    light_area[li],
+                );
+                let cos_phase = (ray_dir[0] * ldir[0]
+                    + ray_dir[1] * ldir[1]
+                    + ray_dir[2] * ldir[2])
+                    .clamp(-1.0, 1.0);
+                let denom = 1.0 + g * g - 2.0 * g * cos_phase;
+                let phase = (1.0 - g * g) / (denom * denom.sqrt());
+                let k = composite::FOG_GLOW_STRENGTH * w * atten
+                    * phase / 3.14159265;
+                let mut c = 0usize;
+                while c < 3 {
+                    glow[c] += light_color[li][c] * k;
+                    c += 1;
+                }
+            }
+            li += 1;
+        }
+        i += 1;
+    }
+    glow
+}
