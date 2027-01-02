@@ -1,0 +1,250 @@
+// Temporal history reprojection compute kernel (eevee
+// line 5): SPIR-V + GLSL twins of temporal.rt. Stage
+// dispatched between scatter and integrate (module id
+// 7, dispatch order in gpu_run): per froxel, reproject
+// the centre into the previous frame (camera
+// translation shift in params), trilinear-sample the
+// previous blended source/extinction grid (binding 2,
+// stride 6) and mix it into the scatter buffer
+// (binding 1, stride 7; thickness untouched) at the
+// history opacity. Opacity exactly 0 (invalid history:
+// first frame / render / panoramic / reset) branches
+// around the whole kernel, so registered frames are
+// bit-identical; disoccluded froxels (outside the
+// previous frustum/depth range) keep current exact.
+// bob traced sole acceptance; frames stay in build/.
+
+use crate::gpu_plan::{
+    PARAM_FROXELS, PARAM_TEMPORAL, PARAM_TEX_X, PARAM_TEX_Y,
+    PARAM_TEX_Z,
+};
+use crate::gpu_spirv::{ComputeModule, Id};
+
+/// GLSL body (prelude prepended by gpu_plan::gpu_glsl);
+/// temporal params 2152 opacity, 2153..2156 shift xyz.
+pub const GLSL_TEMPORAL: &'static str = r#"
+layout(std430, binding = 1) buffer Src { float src[]; };
+layout(std430, binding = 2) readonly buffer Hist { float hist[]; };
+// temporal history reprojection: mix reprojected previous
+// source/extinction into scatter before integration.
+void main() {
+  uint gid = gl_GlobalInvocationID.x;
+  if (gid >= uint(p[87])) return;
+  float opacity = p[2152];
+  if (opacity == 0.0) return;
+  uint z = gid % tex_z(); uint cx = (gid / tex_z()) % tex_x();
+  uint cy = gid / (tex_z() * tex_x());
+  vec3 d = froxel_dir(cx, cy);
+  float depth = -view_z_at((float(z) + 0.5) / p[85]);
+  vec3 q = d * depth + vec3(p[2153], p[2154], p[2155]);
+  float arg = q.z * p[1] + p[0];
+  bool valid = q.z < -1e-6 && arg > 0.0;
+  float dq = -q.z;
+  float fx = (((q.x / dq) / p[3] + 1.0) * 0.5) * p[83] - 0.5;
+  float fy = (((q.y / dq) / p[4] + 1.0) * 0.5) * p[84] - 0.5;
+  float fz = p[2] * log2(max(arg, 1e-30)) * p[85] - 0.5;
+  valid = valid && fx >= -0.5 && fx <= p[83] - 0.5
+       && fy >= -0.5 && fy <= p[84] - 0.5
+       && fz >= -0.5 && fz <= p[85] - 0.5;
+  vec3 f = vec3(fx, fy, fz);
+  vec3 tex = vec3(p[83], p[84], p[85]);
+  vec3 base = clamp(floor(f), vec3(0.0), tex - 1.0);
+  vec3 frac = clamp(f - base, vec3(0.0), vec3(1.0));
+  vec3 hi = clamp(base + 1.0, vec3(0.0), tex - 1.0);
+  float acc[6];
+  for (int c = 0; c < 6; c++) acc[c] = 0.0;
+  for (int corner = 0; corner < 8; corner++) {
+    vec3 sel = vec3(float(corner & 1), float((corner >> 1) & 1),
+                    float((corner >> 2) & 1));
+    vec3 at = mix(base, hi, sel);
+    vec3 w3 = mix(vec3(1.0) - frac, frac, sel);
+    float w = w3.x * w3.y * w3.z;
+    uint idx = (uint(at.y) * tex_x() + uint(at.x)) * tex_z()
+             + uint(at.z);
+    for (int c = 0; c < 6; c++)
+      acc[c] += hist[idx * 6u + uint(c)] * w;
+  }
+  if (valid) {
+    for (int c = 0; c < 6; c++) {
+      uint at = gid * 7u + uint(c);
+      src[at] = src[at] * (1.0 - opacity) + acc[c] * opacity;
+    }
+  }
+}
+"#;
+
+fn param_u(m: &mut ComputeModule, index: usize) -> Id {
+    let v = m.param(index as u32);
+    m.f_to_u(v)
+}
+
+/// Stage 7 (dispatch after scatter): temporal blend.
+pub fn kernel_temporal() -> Vec<u32> {
+    let mut m = ComputeModule::new(3);
+    let gid = m.gid_x();
+    let froxels = param_u(&mut m, PARAM_FROXELS);
+    m.guard_lt_dyn(gid, froxels);
+    let zero = m.fconst(0.0);
+    let one = m.fconst(1.0);
+    let half = m.fconst(0.5);
+    let opacity = m.param(PARAM_TEMPORAL as u32);
+    let live = m.flt(zero, opacity);
+    let merge = m.if_begin(live);
+    // Froxel coords + centre (gpu_kernels froxel_ray
+    // arithmetic, params tex/tan/depth chain).
+    let tz_u = param_u(&mut m, PARAM_TEX_Z);
+    let tx_u = param_u(&mut m, PARAM_TEX_X);
+    let z_u = m.umod(gid, tz_u);
+    let col = m.udiv(gid, tz_u);
+    let cx_u = m.umod(col, tx_u);
+    let cy_u = m.udiv(col, tx_u);
+    let tx = m.param(PARAM_TEX_X as u32);
+    let ty = m.param(PARAM_TEX_Y as u32);
+    let tz = m.param(PARAM_TEX_Z as u32);
+    let tan_x = m.param(3);
+    let tan_y = m.param(4);
+    let two = m.fconst(2.0);
+    let cxf = m.u_to_f(cx_u);
+    let nx0 = m.fadd(cxf, half);
+    let nx1 = m.fdiv(nx0, tx);
+    let nx2 = m.fmul(nx1, two);
+    let ndc_x = m.fsub(nx2, one);
+    let cyf = m.u_to_f(cy_u);
+    let ny0 = m.fadd(cyf, half);
+    let ny1 = m.fdiv(ny0, ty);
+    let ny2 = m.fmul(ny1, two);
+    let ndc_y = m.fsub(ny2, one);
+    let dx = m.fmul(ndc_x, tan_x);
+    let dy = m.fmul(ndc_y, tan_y);
+    let zf = m.u_to_f(z_u);
+    let zh = m.fadd(zf, half);
+    let t = m.fdiv(zh, tz);
+    let dist = m.param(2);
+    let near = m.param(0);
+    let far = m.param(1);
+    let qt = m.fdiv(t, dist);
+    let e = m.fexp2(qt);
+    let vnum = m.fsub(e, near);
+    let vz = m.fdiv(vnum, far);
+    let depth = m.fneg(vz);
+    let px = m.fmul(dx, depth);
+    let py = m.fmul(dy, depth);
+    let pz = m.fneg(depth);
+    // Previous-view point q = p + shift.
+    let shx = m.param((PARAM_TEMPORAL + 1) as u32);
+    let shy = m.param((PARAM_TEMPORAL + 2) as u32);
+    let shz = m.param((PARAM_TEMPORAL + 3) as u32);
+    let qx = m.fadd(px, shx);
+    let qy = m.fadd(py, shy);
+    let qz = m.fadd(pz, shz);
+    // Reprojected fractional coords + validity, CPU
+    // temporal::reproject_coords/sample_history mirror.
+    let arg0 = m.fmul(qz, far);
+    let arg = m.fadd(arg0, near);
+    let neg_eps = m.fconst(-1.0e-6);
+    let in_front = m.flt(qz, neg_eps);
+    let arg_pos = m.flt(zero, arg);
+    let mut valid = m.land(in_front, arg_pos);
+    let dq = m.fneg(qz);
+    let rx = m.fdiv(qx, dq);
+    let nx = m.fdiv(rx, tan_x);
+    let nxp = m.fadd(nx, one);
+    let nxh = m.fmul(nxp, half);
+    let fxx = m.fmul(nxh, tx);
+    let fx = m.fsub(fxx, half);
+    let ry = m.fdiv(qy, dq);
+    let ny = m.fdiv(ry, tan_y);
+    let nyp = m.fadd(ny, one);
+    let nyh = m.fmul(nyp, half);
+    let fyy = m.fmul(nyh, ty);
+    let fy = m.fsub(fyy, half);
+    let tiny = m.fconst(1.0e-30);
+    let arg_safe = m.fmax(arg, tiny);
+    let lg = m.flog2(arg_safe);
+    let tt = m.fmul(dist, lg);
+    let fzz = m.fmul(tt, tz);
+    let fz = m.fsub(fzz, half);
+    let neg_half = m.fconst(-0.5);
+    let tex = [tx, ty, tz];
+    let f = [fx, fy, fz];
+    let mut axis = 0usize;
+    while axis < 3 {
+        let lo_ok = m.fge(f[axis], neg_half);
+        let hi_lim = m.fsub(tex[axis], half);
+        let hi_ok = m.fge(hi_lim, f[axis]);
+        let both = m.land(lo_ok, hi_ok);
+        valid = m.land(valid, both);
+        axis += 1;
+    }
+    // Trilinear taps: base/frac clamp per axis, 8
+    // corners unrolled in CPU corner order.
+    let mut base_u = [zero, zero, zero];
+    let mut hi_u = [zero, zero, zero];
+    let mut frac = [zero, zero, zero];
+    let mut a2 = 0usize;
+    while a2 < 3 {
+        let lo = m.ffloor(f[a2]);
+        let tex_m1 = m.fsub(tex[a2], one);
+        let base_f = m.fclamp(lo, zero, tex_m1);
+        let dfrac = m.fsub(f[a2], base_f);
+        frac[a2] = m.fclamp(dfrac, zero, one);
+        base_u[a2] = m.f_to_u(base_f);
+        let base_p1 = m.fadd(base_f, one);
+        let hi_f = m.fclamp(base_p1, zero, tex_m1);
+        hi_u[a2] = m.f_to_u(hi_f);
+        a2 += 1;
+    }
+    let mut acc = [zero, zero, zero, zero, zero, zero];
+    let stride6 = m.uconst(6);
+    let mut corner = 0usize;
+    while corner < 8 {
+        let mut idx_axis = [zero, zero, zero];
+        let mut w = one;
+        let mut a3 = 0usize;
+        while a3 < 3 {
+            let hi = (corner >> a3) & 1 == 1;
+            idx_axis[a3] = if hi { hi_u[a3] } else { base_u[a3] };
+            let w_axis = if hi {
+                frac[a3]
+            } else {
+                m.fsub(one, frac[a3])
+            };
+            w = m.fmul(w, w_axis);
+            a3 += 1;
+        }
+        let row = m.imul(idx_axis[1], tx_u);
+        let col_idx = m.iadd(row, idx_axis[0]);
+        let froxel = m.imul(col_idx, tz_u);
+        let froxel_idx = m.iadd(froxel, idx_axis[2]);
+        let base = m.imul(froxel_idx, stride6);
+        let mut c = 0usize;
+        while c < 6 {
+            let off = m.uconst(c as u32);
+            let at = m.iadd(base, off);
+            let v = m.buf_load(2, at);
+            let term = m.fmul(v, w);
+            acc[c] = m.fadd(acc[c], term);
+            c += 1;
+        }
+        corner += 1;
+    }
+    // Mix into scatter channels 0..6 when valid;
+    // thickness (channel 6) untouched.
+    let stride7 = m.uconst(7);
+    let sbase = m.imul(gid, stride7);
+    let keep = m.fsub(one, opacity);
+    let mut c2 = 0usize;
+    while c2 < 6 {
+        let off = m.uconst(c2 as u32);
+        let at = m.iadd(sbase, off);
+        let cur = m.buf_load(1, at);
+        let kept = m.fmul(cur, keep);
+        let added = m.fmul(acc[c2], opacity);
+        let blended = m.fadd(kept, added);
+        let out = m.select_f(valid, blended, cur);
+        m.buf_store(1, at, out);
+        c2 += 1;
+    }
+    m.if_end(merge);
+    m.finish()
+}

@@ -1,16 +1,10 @@
-// Scene descriptors + generic CPU froxel renderer (eevee line 5).
-// One wiring entry: SceneDesc feeds CPU renderer + GPU params
-// (gpu_plan); only values differ (synthetic/welcome/car). bob
-// traced sole acceptance; frames never enter preview/. Welcome
-// (read-only): camera (1.1,1.5,5) fov 34, exp2 fog 0.035, bg
-// #263034, twin softboxes int 6 cone 40/60 teal/warm, glow 3;
-// sigma=0.035^2*8=0.0098 (T=exp2 at 8m). Resolve = analytic
-// proxy, NOT bob shading (residual). Welcome SSS exactly 0;
-// car = true volumetric + analytic SSS test channel. Shadow:
-// welcome/car atlas PCSS (2), synthetic sphere (1), 0 = off.
-// Probe: welcome SH L2 replaces ambient (3; 2 = L1), else 0.
-// SSS convolve frame wiring: sss_frame adds its delta field
-// to the analytic scene colour before the volume blend.
+// Scene descriptors + generic CPU froxel renderer (eevee line 5):
+// one SceneDesc entry feeds CPU + GPU params (synthetic/welcome/
+// car differ by values). bob traced sole acceptance; frames never
+// enter preview/. Welcome exp2 fog sigma 0.0098, twin softboxes,
+// SSS exactly 0; car true volumetric + SSS test channel. Shadow
+// atlas PCSS welcome/car, sphere synthetic; probe SH L2 welcome.
+// sss_frame delta + temporal history blend wire into this loop.
 
 use crate::depth::{resolve_range, DepthMapping, RangeInputs};
 use crate::composite::{preview_frame, FrameDesc};
@@ -26,11 +20,12 @@ use crate::properties::{
 use crate::shadow_map::{bake_atlas, sample_atlas, validate_mode, ShadowAtlas, ShadowOccluders, SHADOW_MODE_ATLAS, SHADOW_MODE_OFF};
 use crate::light_probe::{bake_probes, sample_probes, sample_probes_irradiance, sample_probes_sh, sample_probes_sh2, validate_probe_mode, ProbeBake, ProbeGrid, PROBE_MODE_GRID, PROBE_MODE_SH, PROBE_MODE_SH_L2};
 use crate::sss_kernel;
+use crate::temporal::{blend_froxel, reproject_coords, sample_history, validate_blend, validate_history, HistoryGrid, TemporalBlend, TemporalStats};
 
 // Descriptors live in scene_desc (1000-line cap split);
 // re-exported so every scene:: name is unchanged.
 pub use crate::scene_desc::{
-    car_scene, car_sss_cone_scene, synthetic_scene, welcome_scene, welcome_sss_scene, LightDesc, SceneDesc,
+    car_scene, car_sss_cone_scene, synthetic_scene, welcome_scene, welcome_sss_scene, welcome_temporal_scene, LightDesc, SceneDesc,
     CAR_HEADLIGHT_INTENSITY, CAR_LOCAL_INTENSITY, CAR_SSS_ALBEDO,
     CAR_SSS_CHANNEL, CAR_SSS_RADIUS, CAR_SSS_THICKNESS,
     CAR_VOL_ANISOTROPY, CAR_VOL_DENSITY, CAR_VOL_MAX_DISTANCE,
@@ -642,6 +637,34 @@ pub fn render_scene_frame_delta(
     light_scale: f32,
     sss_delta: Option<&Vec<f32>>,
 ) -> Result<ExecFrame, &'static str> {
+    let (img, _, _) = render_scene_frame_inner(s, frame, density_scale, light_scale, sss_delta, None)?;
+    Ok(img)
+}
+
+/// Temporal entry: reprojected previous grid mixed into
+/// scatter (temporal.rt); returns frame + blended grid
+/// (next history) + census. Opacity 0 = exact twin.
+pub fn render_scene_frame_temporal(
+    s: &SceneDesc,
+    frame: FrameDesc,
+    density_scale: f32,
+    light_scale: f32,
+    sss_delta: Option<&Vec<f32>>,
+    history: Option<(&HistoryGrid, TemporalBlend)>,
+) -> Result<(ExecFrame, HistoryGrid, TemporalStats), &'static str> {
+    render_scene_frame_inner(
+        s, frame, density_scale, light_scale, sss_delta, history,
+    )
+}
+
+fn render_scene_frame_inner(
+    s: &SceneDesc,
+    frame: FrameDesc,
+    density_scale: f32,
+    light_scale: f32,
+    sss_delta: Option<&Vec<f32>>,
+    history: Option<(&HistoryGrid, TemporalBlend)>,
+) -> Result<(ExecFrame, HistoryGrid, TemporalStats), &'static str> {
     if !(density_scale >= 0.0) || !(light_scale >= 0.0) {
         return Err("scene scale negative or not finite");
     }
@@ -683,6 +706,14 @@ pub fn render_scene_frame_delta(
     let mapping = DepthMapping::new(range, true, settings.sample_distribution);
     let tex = grid.tex_size;
     let tan_x = s.tan_half_y * frame.aspect();
+    // Temporal history: shape/opacity loud; opacity 0
+    // (invalid history) never samples, frame exact.
+    if let Some((hist, blend)) = history {
+        validate_history(hist, tex)?;
+        validate_blend(blend)?;
+    }
+    let mut hist_out: Vec<f32> = Vec::new();
+    let mut tstats = TemporalStats::zero();
 
     let mut occupancy = OccupancyMap::new(grid);
     let mut integrated: Vec<IntegratedSlice> = Vec::new();
@@ -725,30 +756,62 @@ pub fn render_scene_frame_delta(
                     s.wisp_amp,
                     s.blob_density,
                 );
-                if avg_density > 0.0 {
-                    occupancy.set(cx, cy, z)?;
-                    let p = [d[0] * depth, d[1] * depth, d[2] * depth];
-                    let density = avg_density * density_scale;
-                    let props = VolumeProperties::from_density(
-                        density,
-                        s.albedo,
-                        s.absorption,
-                        [0.0, 0.0, 0.0],
-                        s.anisotropy,
-                    );
-                    props.validate()?;
-                    slices.push(SliceInput {
-                        source: source_at(s, &atlas, &probes, props, p, view_dir, density_scale, light_scale)?,
-                        extinction: props.extinction,
-                        thickness,
-                    });
-                } else {
-                    slices.push(SliceInput {
-                        source: [0.0, 0.0, 0.0],
-                        extinction: [0.0, 0.0, 0.0],
-                        thickness,
-                    });
+                let p = [d[0] * depth, d[1] * depth, d[2] * depth];
+                let (mut source, mut extinction) =
+                    if avg_density > 0.0 {
+                        occupancy.set(cx, cy, z)?;
+                        let density = avg_density * density_scale;
+                        let props = VolumeProperties::from_density(
+                            density,
+                            s.albedo,
+                            s.absorption,
+                            [0.0, 0.0, 0.0],
+                            s.anisotropy,
+                        );
+                        props.validate()?;
+                        (
+                            source_at(s, &atlas, &probes, props, p, view_dir, density_scale, light_scale)?,
+                            props.extinction,
+                        )
+                    } else {
+                        ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
+                    };
+                // Temporal: mix reprojected previous
+                // source/extinction before integration;
+                // disoccluded froxels keep current exact.
+                if let Some((hist, blend)) = history {
+                    if blend.opacity > 0.0 {
+                        let sample = reproject_coords(
+                            p, blend.shift, tan_x, s.tan_half_y,
+                            tex, mapping,
+                        )
+                        .and_then(|f| sample_history(hist, f));
+                        if sample.is_some() {
+                            tstats.valid_froxels += 1;
+                        }
+                        let (bs, be) = blend_froxel(
+                            source, extinction, sample,
+                            blend.opacity,
+                        );
+                        let mut c = 0usize;
+                        while c < 3 {
+                            tstats.max_source_delta = tstats
+                                .max_source_delta
+                                .max((bs[c] - source[c]).abs());
+                            c += 1;
+                        }
+                        source = bs;
+                        extinction = be;
+                    }
                 }
+                tstats.total_froxels += 1;
+                hist_out.extend_from_slice(&source[..]);
+                hist_out.extend_from_slice(&extinction[..]);
+                slices.push(SliceInput {
+                    source,
+                    extinction,
+                    thickness,
+                });
                 z += 1;
             }
             let column = integrate_column(&slices)?;
@@ -888,7 +951,7 @@ pub fn render_scene_frame_delta(
         col += 1;
     }
     let n_pix = frame.pixels() as f32;
-    Ok(ExecFrame {
+    Ok((ExecFrame {
         width: frame.width,
         height: frame.height,
         pixels,
@@ -919,7 +982,7 @@ pub fn render_scene_frame_delta(
             min_transmittance: t_min,
             distinct_buckets: buckets.len(),
         },
-    })
+    }, HistoryGrid { tex, values: hist_out }, tstats))
 }
 
 /// Preview-frame entry (previous segment, pinned).

@@ -1,0 +1,381 @@
+// Temporal history reprojection execution (eevee line 5):
+// the scatter pass blends the current froxel source /
+// extinction with the previous frame's grid reprojected
+// into the current froxel lattice, weighted by the
+// history opacity from the integration decision table
+// (exponential_frame_count cap, opacity n/(n+1), exactly
+// 0 when history is invalid -- first frame, render,
+// panoramic, sampling reset). Until this round only the
+// decision table existed; no history grid was sampled.
+//
+// Geometry: scene descriptors live in current view space
+// (camera at origin, forward -Z). A camera translation
+// shift = cam_current - cam_previous (orientation fixed;
+// rotation reprojection is registered residual, it needs
+// a previous basis the descriptor does not carry) puts a
+// current froxel centre p at p + shift in previous view
+// space, and the previous frame's descriptor is the
+// current one translated by +shift (translate_desc).
+// The previous grid is sampled trilinearly at the
+// reprojected fractional froxel coordinates (column from
+// the perspective divide, slice from the depth mapping
+// inverse); coordinates outside the previous frustum /
+// depth range are disoccluded and keep the current value
+// exactly (no clamped ghosting, no black rim). The
+// stored history is the blended grid, so accumulation is
+// the exponential average the decision table describes.
+//
+// No double count: history replaces part of the current
+// source/extinction (mix, never add); the bloom feed is
+// still the integrated in-scatter image alone. GPL:
+// semantics only, nothing copied. bob traced sole
+// acceptance; frames stay in build/.
+
+use crate::depth::DepthMapping;
+use crate::integration::{
+    blend_history, exponential_frame_count, history_opacity,
+    HistoryInputs,
+};
+use crate::scene_desc::SceneDesc;
+
+/// History grid stride: source RGB + extinction RGB
+/// (thickness is current-frame geometry, never blended).
+pub const HISTORY_STRIDE: usize = 6;
+
+/// Registered two-frame test variant camera translation
+/// (welcome_temporal): sub-column at welcome depths
+/// (froxel column ~0.025 world at depth 5, full frame),
+/// the jitter-scale motion temporal accumulation exists
+/// for. Test descriptor only, never a registered scene.
+pub const TEMPORAL_SHIFT: [f32; 3] = [0.02, 0.008, 0.0];
+
+/// Previous frame's blended scatter grid, layout
+/// ((cy * tex_x + cx) * tex_z + z) * HISTORY_STRIDE,
+/// the same froxel order scene/integrate use.
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct HistoryGrid {
+    pub tex: [u32; 3],
+    pub values: Vec<f32>,
+}
+
+/// One frame's temporal blend request: opacity from
+/// temporal_opacity (0 = invalid history, exact current
+/// frame) and the camera translation shift above.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TemporalBlend {
+    pub opacity: f32,
+    pub shift: [f32; 3],
+}
+
+/// Census of one temporal frame render: how many froxels
+/// found valid history, and the largest source change
+/// the blend made (0 exactly when opacity is 0).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TemporalStats {
+    pub valid_froxels: u64,
+    pub total_froxels: u64,
+    pub max_source_delta: f32,
+}
+
+impl TemporalStats {
+    pub fn zero() -> TemporalStats {
+        TemporalStats {
+            valid_froxels: 0,
+            total_froxels: 0,
+            max_source_delta: 0.0,
+        }
+    }
+}
+
+/// History opacity for this frame: the decision table
+/// caps the exponential average (render / panoramic /
+/// no-reprojection / reset -> cap 0 -> opacity 0), the
+/// accumulated frame count clamps to the cap, opacity
+/// is n/(n+1); invalid history is exactly 0.
+pub fn temporal_opacity(
+    valid_history: bool,
+    accumulated_frames: i32,
+    inputs: HistoryInputs,
+) -> f32 {
+    let cap = exponential_frame_count(inputs);
+    history_opacity(valid_history, accumulated_frames, cap)
+}
+
+/// The registered variant's blend: navigating cap 8,
+/// one accumulated frame -> opacity 1/2 (second frame
+/// of the exponential average), TEMPORAL_SHIFT motion.
+pub fn welcome_temporal_blend() -> TemporalBlend {
+    let inputs = HistoryInputs {
+        is_image_render: false,
+        use_reprojection: true,
+        is_panoramic: false,
+        is_playback: false,
+        is_transforming: false,
+        is_navigating: true,
+        viewport_sampling_is_reset: false,
+    };
+    TemporalBlend {
+        opacity: temporal_opacity(true, 1, inputs),
+        shift: TEMPORAL_SHIFT,
+    }
+}
+
+pub fn validate_blend(blend: TemporalBlend) -> Result<(), &'static str> {
+    if !(blend.opacity >= 0.0 && blend.opacity <= 1.0) {
+        return Err("temporal opacity outside [0,1] or not finite");
+    }
+    let mut i = 0usize;
+    while i < 3 {
+        if !blend.shift[i].is_finite() {
+            return Err("temporal shift not finite");
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+pub fn validate_history(
+    hist: &HistoryGrid,
+    tex: [u32; 3],
+) -> Result<(), &'static str> {
+    if hist.tex != tex {
+        return Err("temporal history tex mismatch vs frame");
+    }
+    let want = tex[0] as usize * tex[1] as usize
+        * tex[2] as usize * HISTORY_STRIDE;
+    if hist.values.len() != want {
+        return Err("temporal history shape mismatch");
+    }
+    let mut i = 0usize;
+    while i < hist.values.len() {
+        if !hist.values[i].is_finite() {
+            return Err("temporal history not finite");
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Fractional previous-grid coordinates of a current
+/// froxel centre, or None when the point is behind the
+/// previous camera / outside its depth mapping. Column
+/// coordinates are centre-based (integer = froxel
+/// centre), matching the resolve sampling convention.
+pub fn reproject_coords(
+    p: [f32; 3],
+    shift: [f32; 3],
+    tan_x: f32,
+    tan_y: f32,
+    tex: [u32; 3],
+    mapping: DepthMapping,
+) -> Option<[f32; 3]> {
+    let q = [p[0] + shift[0], p[1] + shift[1], p[2] + shift[2]];
+    if !(q[2] < -1.0e-6) || !(tan_x > 0.0) || !(tan_y > 0.0) {
+        return None;
+    }
+    let depth = -q[2];
+    let ndc_x = (q[0] / depth) / tan_x;
+    let ndc_y = (q[1] / depth) / tan_y;
+    let fx = ((ndc_x + 1.0) * 0.5) * tex[0] as f32 - 0.5;
+    let fy = ((ndc_y + 1.0) * 0.5) * tex[1] as f32 - 0.5;
+    let t = mapping.t_at_view_z(q[2])?;
+    let fz = t * tex[2] as f32 - 0.5;
+    if !fx.is_finite() || !fy.is_finite() || !fz.is_finite() {
+        return None;
+    }
+    Some([fx, fy, fz])
+}
+
+/// Trilinear history sample at fractional centre-based
+/// coordinates. None outside the centre lattice extent
+/// [-0.5, tex-0.5] on any axis (disoccluded: caller
+/// keeps the current value exactly); inside, edge taps
+/// clamp (clamped-texture form, exact at centres and
+/// for linear fields in the interior).
+pub fn sample_history(
+    hist: &HistoryGrid,
+    f: [f32; 3],
+) -> Option<[f32; HISTORY_STRIDE]> {
+    let mut base = [0i32; 3];
+    let mut frac = [0.0f32; 3];
+    let mut axis = 0usize;
+    while axis < 3 {
+        let n = hist.tex[axis] as f32;
+        if !(f[axis] >= -0.5 && f[axis] <= n - 0.5) {
+            return None;
+        }
+        let lo = f[axis].floor();
+        base[axis] = (lo as i32).max(0).min(hist.tex[axis] as i32 - 1);
+        frac[axis] = (f[axis] - base[axis] as f32).max(0.0).min(1.0);
+        axis += 1;
+    }
+    let mut out = [0.0f32; HISTORY_STRIDE];
+    let mut corner = 0usize;
+    while corner < 8 {
+        let mut idx = [0u32; 3];
+        let mut w = 1.0f32;
+        let mut axis2 = 0usize;
+        while axis2 < 3 {
+            let hi = (corner >> axis2) & 1 == 1;
+            let c = if hi {
+                (base[axis2] + 1).min(hist.tex[axis2] as i32 - 1)
+            } else {
+                base[axis2]
+            };
+            idx[axis2] = c as u32;
+            w *= if hi { frac[axis2] } else { 1.0 - frac[axis2] };
+            axis2 += 1;
+        }
+        let at = ((idx[1] as usize * hist.tex[0] as usize
+            + idx[0] as usize)
+            * hist.tex[2] as usize
+            + idx[2] as usize)
+            * HISTORY_STRIDE;
+        let mut c = 0usize;
+        while c < HISTORY_STRIDE {
+            out[c] += hist.values[at + c] * w;
+            c += 1;
+        }
+        corner += 1;
+    }
+    Some(out)
+}
+
+/// Blend one froxel: mix(current, history, opacity) on
+/// source and extinction; no valid history (or opacity
+/// exactly 0) returns the current value bit-exactly.
+pub fn blend_froxel(
+    source: [f32; 3],
+    extinction: [f32; 3],
+    hist: Option<[f32; HISTORY_STRIDE]>,
+    opacity: f32,
+) -> ([f32; 3], [f32; 3]) {
+    if opacity == 0.0 {
+        return (source, extinction);
+    }
+    match hist {
+        None => (source, extinction),
+        Some(h) => (
+            blend_history(source, [h[0], h[1], h[2]], opacity),
+            blend_history(extinction, [h[3], h[4], h[5]], opacity),
+        ),
+    }
+}
+
+/// Previous-frame descriptor for a camera translation:
+/// every view-space position moves by +shift (geometry
+/// fixed in world, camera moved by shift). Image-space
+/// statistic segment and material parameters unchanged.
+pub fn translate_desc(s: &SceneDesc, shift: [f32; 3]) -> SceneDesc {
+    let mut out = *s;
+    let add = |v: [f32; 3]| {
+        [v[0] + shift[0], v[1] + shift[1], v[2] + shift[2]]
+    };
+    out.box_min = add(s.box_min);
+    out.box_max = add(s.box_max);
+    out.blob_center = add(s.blob_center);
+    out.occluder_center = add(s.occluder_center);
+    out.cube_center = add(s.cube_center);
+    out.floor_y = s.floor_y + shift[1];
+    let mut li = 0usize;
+    while li < 2 {
+        out.lights[li].pos = add(s.lights[li].pos);
+        li += 1;
+    }
+    out
+}
+
+/// Linear-field audit of the sampler: a history grid
+/// whose channels are exactly linear in (cx, cy, z)
+/// must trilinear-sample back to the analytic field at
+/// fractional interior points (mae/max), centres must
+/// be exact, and out-of-lattice points must reject.
+/// Returns [mae, max_err, centre_max_err, rejected].
+pub fn linear_history_audit() -> [f32; 4] {
+    let tex = [24u32, 16, 12];
+    let coef = [
+        [0.30f32, 0.011, -0.007, 0.004],
+        [0.12, -0.005, 0.009, 0.002],
+        [0.05, 0.003, 0.002, -0.001],
+        [0.020, 0.0004, 0.0002, 0.0009],
+        [0.018, 0.0003, -0.0002, 0.0008],
+        [0.015, -0.0002, 0.0003, 0.0007],
+    ];
+    let field = |c: usize, x: f32, y: f32, z: f32| {
+        coef[c][0] + coef[c][1] * x + coef[c][2] * y + coef[c][3] * z
+    };
+    let mut values: Vec<f32> = Vec::new();
+    let mut cy = 0u32;
+    while cy < tex[1] {
+        let mut cx = 0u32;
+        while cx < tex[0] {
+            let mut z = 0u32;
+            while z < tex[2] {
+                let mut c = 0usize;
+                while c < HISTORY_STRIDE {
+                    values.push(field(
+                        c,
+                        cx as f32,
+                        cy as f32,
+                        z as f32,
+                    ));
+                    c += 1;
+                }
+                z += 1;
+            }
+            cx += 1;
+        }
+        cy += 1;
+    }
+    let hist = HistoryGrid { tex, values };
+    let mut mae = 0.0f32;
+    let mut max_err = 0.0f32;
+    let mut n = 0u32;
+    let mut i = 0u32;
+    while i < 9 {
+        let fx = 1.37 + i as f32 * 2.61;
+        let fy = 0.83 + i as f32 * 1.73;
+        let fz = 0.41 + i as f32 * 1.29;
+        if let Some(s) = sample_history(&hist, [fx, fy, fz]) {
+            let mut c = 0usize;
+            while c < HISTORY_STRIDE {
+                let err = (s[c] - field(c, fx, fy, fz)).abs();
+                mae += err;
+                max_err = max_err.max(err);
+                n += 1;
+                c += 1;
+            }
+        }
+        i += 1;
+    }
+    let mut centre_err = 0.0f32;
+    if let Some(s) = sample_history(&hist, [7.0, 5.0, 3.0]) {
+        let mut c = 0usize;
+        while c < HISTORY_STRIDE {
+            centre_err = centre_err
+                .max((s[c] - field(c, 7.0, 5.0, 3.0)).abs());
+            c += 1;
+        }
+    }
+    let mut rejected = 0u32;
+    let probes = [
+        [-0.51f32, 5.0, 3.0],
+        [23.51, 5.0, 3.0],
+        [7.0, -1.0, 3.0],
+        [7.0, 5.0, 11.51],
+        [7.0, 5.0, -0.51],
+    ];
+    let mut pi = 0usize;
+    while pi < probes.len() {
+        if sample_history(&hist, probes[pi]).is_none() {
+            rejected += 1;
+        }
+        pi += 1;
+    }
+    [
+        mae / n.max(1) as f32,
+        max_err,
+        centre_err,
+        rejected as f32,
+    ]
+}

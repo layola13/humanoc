@@ -1,0 +1,206 @@
+// Temporal history reprojection selftests (eevee
+// line 5): decision-table opacity, linear-field
+// sampler oracle, disocclusion exactness, two-frame
+// welcome blend vs no-history twin, opacity-0 exact
+// identity, loud negative probes, GPU chain pins.
+
+use crate::composite::preview_frame;
+use crate::depth::{resolve_range, DepthMapping, RangeInputs};
+use crate::gpu_kernels::gpu_modules;
+use crate::gpu_plan::{
+    gpu_glsl, gpu_params_frame, gpu_stages_frame,
+    GPU_PARAM_FLOATS, PARAM_TEMPORAL,
+};
+use crate::grid::VolumeSettings;
+use crate::integration::HistoryInputs;
+use crate::scene::{welcome_scene, welcome_temporal_scene};
+use crate::sss_frame::render_scene_sss_frame_temporal;
+use crate::temporal::{
+    blend_froxel, linear_history_audit, reproject_coords,
+    sample_history, temporal_opacity, translate_desc,
+    validate_blend, validate_history, welcome_temporal_blend,
+    HistoryGrid, TemporalBlend,
+};
+
+fn near(a: f32, b: f32, eps: f32) -> bool {
+    (a - b).abs() <= eps
+}
+
+fn inputs(navigating: bool, render: bool) -> HistoryInputs {
+    HistoryInputs {
+        is_image_render: render,
+        use_reprojection: true,
+        is_panoramic: false,
+        is_playback: false,
+        is_transforming: false,
+        is_navigating: navigating,
+        viewport_sampling_is_reset: false,
+    }
+}
+
+pub fn run() -> Result<usize, &'static str> {
+    let mut n = 0usize;
+    // Opacity decision table: invalid/render cap 0 is
+    // exactly 0; navigating cap 8, n=1 -> 1/2, n clamps
+    // to cap 8/9; static cap 16 n=16 -> 16/17.
+    if temporal_opacity(false, 5, inputs(true, false)) != 0.0
+        || temporal_opacity(true, 5, inputs(true, true)) != 0.0
+        || temporal_opacity(true, 1, inputs(true, false)) != 0.5
+        || !near(temporal_opacity(true, 99, inputs(true, false)), 8.0 / 9.0, 1.0e-7)
+        || !near(temporal_opacity(true, 16, inputs(false, false)), 16.0 / 17.0, 1.0e-7)
+        || welcome_temporal_blend().opacity != 0.5
+    {
+        return Err("temporal opacity decision table");
+    }
+    n += 1;
+    // Linear-field sampler oracle: trilinear exact in
+    // the interior, centres exact, outside rejects.
+    let audit = linear_history_audit();
+    if !(audit[0] < 1.0e-6) || !(audit[1] < 1.0e-5)
+        || !(audit[2] < 1.0e-6) || audit[3] != 5.0
+    {
+        return Err("temporal linear history audit");
+    }
+    n += 1;
+    // Blend algebra: opacity 0 / no history bit-exact;
+    // opacity 1/2 is the midpoint on both channels.
+    let src = [0.30f32, 0.20, 0.10];
+    let ext = [0.020f32, 0.018, 0.015];
+    let hist = [0.10f32, 0.40, 0.30, 0.040, 0.010, 0.025];
+    let (s0, e0) = blend_froxel(src, ext, Some(hist), 0.0);
+    let (s1, e1) = blend_froxel(src, ext, None, 0.75);
+    let (s2, e2) = blend_froxel(src, ext, Some(hist), 0.5);
+    if s0 != src || e0 != ext || s1 != src || e1 != ext
+        || !near(s2[0], 0.20, 1.0e-7) || !near(s2[1], 0.30, 1.0e-7)
+        || !near(e2[0], 0.030, 1.0e-7) || !near(e2[2], 0.020, 1.0e-7)
+    {
+        return Err("temporal blend algebra");
+    }
+    n += 1;
+    // Reprojection geometry: zero shift lands on the
+    // froxel centre; +x camera shift moves the sample
+    // +x in previous columns; behind-camera rejects.
+    let mut settings = VolumeSettings::defaults();
+    settings.custom_range = true;
+    settings.start = 0.1;
+    settings.end = 12.0;
+    let range = resolve_range(RangeInputs::from_settings(settings, 0.1, 100.0))?;
+    let mapping = DepthMapping::new(range, true, settings.sample_distribution);
+    let tex = [80u32, 45, 64];
+    let tan_y = 0.305731f32;
+    let tan_x = tan_y * (320.0 / 180.0);
+    // Centre of froxel (40, 22, 32) by construction.
+    let ndc_x = ((40.5 / 80.0) * 2.0) - 1.0;
+    let ndc_y = ((22.5 / 45.0) * 2.0) - 1.0;
+    let depth = -mapping.slice_center_view_z(32, 64);
+    let p = [ndc_x * tan_x * depth, ndc_y * tan_y * depth, -depth];
+    let c0 = reproject_coords(p, [0.0, 0.0, 0.0], tan_x, tan_y, tex, mapping)
+        .ok_or("temporal reproject centre")?;
+    let c1 = reproject_coords(p, [0.02, 0.0, 0.0], tan_x, tan_y, tex, mapping)
+        .ok_or("temporal reproject shift")?;
+    if !near(c0[0], 40.0, 1.0e-3) || !near(c0[1], 22.0, 1.0e-3)
+        || !near(c0[2], 32.0, 1.0e-3) || !(c1[0] > c0[0] + 0.1)
+        || reproject_coords([0.0, 0.0, 1.0], [0.0, 0.0, 0.0], tan_x, tan_y, tex, mapping).is_some()
+    {
+        return Err("temporal reproject geometry");
+    }
+    n += 1;
+    // Two-frame welcome preview: previous descriptor
+    // translated, blend live (valid froxels, measurable
+    // source delta), frame differs from no-history twin
+    // but stays in the welcome band; occupancy/meanT
+    // near twin (mix, not added energy).
+    let desc = welcome_temporal_scene();
+    let blend = welcome_temporal_blend();
+    let prev_desc = translate_desc(&desc, blend.shift);
+    if prev_desc.cube_center[0] != desc.cube_center[0] + blend.shift[0]
+        || prev_desc.floor_y != desc.floor_y + blend.shift[1]
+        || prev_desc.lights[0].pos[1] != desc.lights[0].pos[1] + blend.shift[1]
+    {
+        return Err("temporal translate desc");
+    }
+    n += 1;
+    let frame = preview_frame();
+    let prev = render_scene_sss_frame_temporal(&prev_desc, frame, 1.0, 1.0, None)?;
+    let cur = render_scene_sss_frame_temporal(&desc, frame, 1.0, 1.0, Some((&prev.2, blend)))?;
+    let twin = render_scene_sss_frame_temporal(&desc, frame, 1.0, 1.0, None)?;
+    if cur.3.valid_froxels == 0
+        || cur.3.valid_froxels > cur.3.total_froxels
+        || !(cur.3.max_source_delta > 0.0)
+        || cur.0.pixels == twin.0.pixels
+        || cur.0.stats.occupied != twin.0.stats.occupied
+        || !near(cur.0.stats.mean_transmittance, twin.0.stats.mean_transmittance, 0.01)
+        || !(cur.0.stats.shaft_mean > cur.0.stats.off_shaft_mean * 1.5)
+    {
+        return Err("temporal two-frame welcome blend");
+    }
+    n += 1;
+    // Opacity 0 with a real history grid is the exact
+    // no-history frame (invalid-history identity), and
+    // the exported grid shape matches the frame tex.
+    let zero_blend = TemporalBlend { opacity: 0.0, shift: blend.shift };
+    let ident = render_scene_sss_frame_temporal(&desc, frame, 1.0, 1.0, Some((&prev.2, zero_blend)))?;
+    if ident.0.pixels != twin.0.pixels
+        || ident.0.hdr != twin.0.hdr
+        || ident.3.max_source_delta != 0.0
+        || twin.2.tex != frame.tex_size()?
+        || twin.2.values.len() != (frame.froxels() as usize) * 6
+    {
+        return Err("temporal opacity zero identity");
+    }
+    n += 1;
+    // Static accumulation: blending a frame with its own
+    // grid at zero shift is exact (converged history).
+    let still = TemporalBlend { opacity: 0.75, shift: [0.0, 0.0, 0.0] };
+    let conv = render_scene_sss_frame_temporal(&desc, frame, 1.0, 1.0, Some((&twin.2, still)))?;
+    let mut grid_delta = 0.0f32;
+    let mut gi = 0usize;
+    while gi < conv.2.values.len() {
+        grid_delta = grid_delta.max((conv.2.values[gi] - twin.2.values[gi]).abs());
+        gi += 1;
+    }
+    if !(grid_delta < 1.0e-6) {
+        return Err("temporal static convergence");
+    }
+    n += 1;
+    // Negative probes: bad opacity/shift/history loud;
+    // sample outside lattice rejects (never clamps in).
+    let bad_grid = HistoryGrid { tex: [2, 2, 2], values: vec![0.0; 47] };
+    let nan_grid = HistoryGrid { tex: [1, 1, 1], values: vec![f32::NAN; 6] };
+    if validate_blend(TemporalBlend { opacity: 1.5, shift: [0.0, 0.0, 0.0] }).is_ok()
+        || validate_blend(TemporalBlend { opacity: f32::NAN, shift: [0.0, 0.0, 0.0] }).is_ok()
+        || validate_blend(TemporalBlend { opacity: 0.5, shift: [f32::INFINITY, 0.0, 0.0] }).is_ok()
+        || validate_history(&bad_grid, [2, 2, 2]).is_ok()
+        || validate_history(&nan_grid, [1, 1, 1]).is_ok()
+        || validate_history(&twin.2, [80, 45, 63]).is_ok()
+        || sample_history(&twin.2, [-1.0, 10.0, 10.0]).is_some()
+    {
+        return Err("temporal negative probes");
+    }
+    n += 1;
+    // GPU chain: params temporal slots default exact 0
+    // (registered), stage 7 temporal groups = froxels,
+    // GLSL carries the reprojection, SPIR-V sane and
+    // deterministic, welcome params unchanged elsewhere.
+    let welcome = welcome_scene();
+    let params = gpu_params_frame(&welcome, frame, 0.01, 0.5, welcome.sss_channel)?;
+    let stages = gpu_stages_frame(frame);
+    let glsl = gpu_glsl(7).ok_or("temporal glsl")?;
+    let modules = gpu_modules();
+    if PARAM_TEMPORAL != 2152 || GPU_PARAM_FLOATS != PARAM_TEMPORAL + 4
+        || params[PARAM_TEMPORAL] != 0.0
+        || params[PARAM_TEMPORAL + 1] != 0.0
+        || stages.len() != 8 || stages[7].name != "temporal"
+        || stages[7].groups != crate::composite::FrameDesc::groups_for(frame.froxels())
+        || stages[7].bindings != 3
+        || !glsl.contains("temporal history reprojection")
+        || !glsl.contains("p[2152]")
+        || !crate::gpu_spirv::spirv_sane(&modules[7])
+        || modules[7] != gpu_modules()[7]
+        || gpu_glsl(8).is_some()
+    {
+        return Err("temporal gpu chain");
+    }
+    n += 1;
+    Ok(n)
+}

@@ -244,7 +244,9 @@ let () =
      && value "gpu_stage_sss_resolve_groups" = 900.
      && value "gpu_stage_resolve_groups" = 900.
      && value "gpu_stage_sss_gather_groups" = 34.
-     && value "gpu_stage_bloom_groups" = 900.)
+     && value "gpu_stage_bloom_groups" = 900.
+     && value "gpu_stage_temporal_groups" = 3600.
+     && value "temporal_opacity" = 0.)
     "";
   (* PPM evidence audit: header/size + mean bytes vs the
      linear-readback stats the binary printed. *)
@@ -374,7 +376,9 @@ let () =
      && fv "gpu_stage_sss_resolve_groups" = 6405.
      && fv "gpu_stage_resolve_groups" = 6405.
      && fv "gpu_stage_sss_gather_groups" = 34.
-     && fv "gpu_stage_bloom_groups" = 6405.)
+     && fv "gpu_stage_bloom_groups" = 6405.
+     && fv "gpu_stage_temporal_groups" = 25680.
+     && fv "temporal_opacity" = 0.)
     "";
   check "welcome full sentinel + occupancy vs CPU"
     (fv "gpu_sentinel_left" = 0.
@@ -660,12 +664,12 @@ let () =
        (cv "sss_frame_delta_max_b") (cv "sss_frame_delta_mean_r")
        (cv "sss_frame_gpu_body_changed_px"));
   (* Light-probe SH chain: welcome mode 3 with nonzero
-     L1+L2 payload in the 2152-float params; car mode 0
-     with exactly-zero L1+L2 (ambient 0 upstream). *)
+     L1+L2 payload in the 2156-float params (temporal
+     chain appended); car mode 0 zero L1+L2. *)
   check "welcome full probe sh2 params chain"
     (fv "probe_mode" = 3. && fv "probe_sh_max_abs" > 0.
      && fv "probe_sh2_max_abs" > 0.
-     && fv "probe_param_floats" = 2152.)
+     && fv "probe_param_floats" = 2156.)
     (Printf.sprintf
        "mode %.0f sh_max_abs %.6f sh2_max_abs %.6f floats %.0f"
        (fv "probe_mode") (fv "probe_sh_max_abs")
@@ -673,7 +677,8 @@ let () =
   check "car full probe off zero sh payload"
     (cv "probe_mode" = 0. && cv "probe_sh_max_abs" = 0.
      && cv "probe_sh2_max_abs" = 0.
-     && cv "probe_param_floats" = 2152.)
+     && cv "probe_param_floats" = 2156.
+     && cv "temporal_opacity" = 0.)
     (Printf.sprintf
        "mode %.0f sh_max_abs %.6f sh2_max_abs %.6f floats %.0f"
        (cv "probe_mode") (cv "probe_sh_max_abs")
@@ -839,6 +844,52 @@ let () =
        (wv "cpu_sss_delta_r") (wv "cpu_sss_delta_b")
        (wv "sss_frame_delta_max_r")
        (wv "sss_frame_delta_max_diff_r"));
+  (* Temporal history variant preview: two-frame
+     reprojection blend live GPU=CPU at opacity 1/2
+     (registered scenes above opacity exactly 0). *)
+  let t_ppm = "build/eevee-volume-welcome-temporal-gpu.ppm" in
+  let t_report = "build/eevee-volume-welcome-temporal-gpu.txt" in
+  let t_txt = Filename.temp_file "hb_eevee_volume_temporal" ".txt" in
+  let t_cmd =
+    Printf.sprintf
+      "VK_ICD_FILENAMES=%s %s --scene welcome_temporal \
+       --frame preview --out %s --report %s > %s 2>&1"
+      (Filename.quote icd) (Filename.quote out_bin)
+      (Filename.quote t_ppm) (Filename.quote t_report)
+      (Filename.quote t_txt)
+  in
+  Printf.printf "+ %s\n%!" t_cmd;
+  let t_code = Sys.command t_cmd in
+  let t_output = read_file t_txt in
+  print_string t_output;
+  if t_code <> 0 then begin
+    Printf.eprintf "gpu_probe: welcome_temporal gpu failed (%d)\n%!" t_code;
+    exit 1
+  end;
+  let tv = value_in t_output in
+  check "welcome_temporal preview history blend gpu=cpu"
+    (tv "temporal_opacity" = 0.5
+     && tv "cpu_temporal_valid_froxels" > 0.
+     && tv "cpu_temporal_valid_froxels"
+        <= tv "cpu_temporal_total_froxels"
+     && tv "cpu_temporal_max_source_delta" > 0.
+     && tv "cpu_temporal_delta_mean_g" <> 0.
+     && tv "gpu_stage_temporal_groups" = 3600.
+     && tv "gpu_sentinel_left" = 0.
+     && near (tv "gpu_mean_r") (tv "cpu_mean_r") 0.001
+     && near (tv "gpu_mean_g") (tv "cpu_mean_g") 0.001
+     && near (tv "gpu_mean_transmittance")
+          (tv "cpu_mean_transmittance") 0.001
+     && tv "gpu_bloom_bright_px" > 0.)
+    (Printf.sprintf
+       "opacity %.3f valid %.0f/%.0f maxdelta %.8f \
+        dmean_g %.8f gpu/cpu mean_g %.6f/%.6f"
+       (tv "temporal_opacity")
+       (tv "cpu_temporal_valid_froxels")
+       (tv "cpu_temporal_total_froxels")
+       (tv "cpu_temporal_max_source_delta")
+       (tv "cpu_temporal_delta_mean_g")
+       (tv "gpu_mean_g") (tv "cpu_mean_g"));
   (* Negative probe: unknown scene fails loudly (exit 1),
      never a silent substitute scene. *)
   let bad_code =
@@ -862,7 +913,7 @@ let () =
       "src/selftest_bloom.rt"; "src/gpu_sss.rt";
       "src/gpu_shadow.rt";
       "src/selftest_sss_reject.rt";
-      "src/sss_frame.rt"; "src/selftest_sss_frame.rt"; "src/selftest_sss_split.rt"; "src/scene_desc.rt"; "src/gpu_main.rt"; "gpu_probe.ml" ]
+      "src/sss_frame.rt"; "src/selftest_sss_frame.rt"; "src/selftest_sss_split.rt"; "src/scene_desc.rt"; "src/temporal.rt"; "src/gpu_temporal.rt"; "src/selftest_temporal.rt"; "src/gpu_main.rt"; "gpu_probe.ml" ]
   in
   List.iter
     (fun f ->

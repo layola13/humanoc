@@ -1580,3 +1580,103 @@ XY tile 4；module execute GPU_BLOCKED、temporal
 reprojection、3D 纹理形态、真 GPU 帧率未验。
 SSS indirect/ambient 一项残余本轮解除。帧只落
 build/，bob traced 唯一验收。
+
+## Temporal history reprojection 执行（线5，本轮）
+
+攻登记残余「temporal reprojection 未接」：此前只有
+integration 决策表（exponential_frame_count /
+history_opacity / blend_history），无 history 网格
+采样。基线先复现：selftest 239、probe 93 ok、
+welcome full occupied 1,245,908 meanT
+gpu 0.924556/cpu 0.924557 glow 32.7850 bloom
+43026/38064、car occupied 987,892 meanT
+0.547170/0.547169 beam 7.0896 bloom 1188/1265。
+
+**形态**：新模块 `src/temporal.rt`（381 行）+
+`src/gpu_temporal.rt`（250 行）。上一帧 blended
+source/extinction 网格（stride 6，thickness 是当前
+帧几何不混）按相机平移 shift=cam_cur−cam_prev
+重投影进当前 froxel 格：当前中心 p → 上一帧
+p+shift，透视除法得列分数坐标、深度映射逆得
+slice 分数坐标，三线性采样，mix(current, history,
+opacity) 在 integrate 前进 scatter；存回的 history
+是 blended 网格（指数平均）。opacity 由决策表：
+cap=exponential_frame_count（render/panoramic/无
+reprojection/reset → 0），n=min(累积,cap)，
+opacity=n/(n+1)，history 无效恰 0。上一帧描述符
+= 当前描述符整体 +shift 平移（translate_desc）。
+出上一帧视锥/深度范围的 froxel 是 disoccluded，
+恰保留当前值（不 clamp 鬼影、不黑边）。防双计：
+history 是 mix 替换不是叠加，bloom 喂入仍
+integrated in-scatter 单独导出。CPU scene 帧循环
+（render_scene_frame_temporal，导出 blended 网格+
+census）+ sss_frame 同入口 + GPU stage 7
+（dispatch 在 scatter 与 integrate 之间，binding
+scatter/history，params 2152..2156 opacity/shift，
+params 总 2152→2156）+ GLSL 镜像 + 手发 SPIR-V
+2795w 四面同步。opacity 0 时 GPU kernel 真分支
+整段跳过、CPU 不采样，注册帧逐位不变。非零覆盖
+走 welcome_temporal 双帧变体（shift
+(0.02,0.008,0) 亚列抖动量级、navigating cap 8
+累积 1 帧 opacity 恰 0.5，test descriptor）。
+Eevee GPL 一行不抄。
+
+验证（SwiftShader 软件 Vulkan，非真 GPU、不报
+帧率）：
+
+    ocaml -I tools crates/hb_eevee_volume/probe.ml
+    ocaml -I tools crates/hb_eevee_volume/gpu_probe.ml
+    build/eevee-volume-gpu-bin --scene welcome_temporal \
+      --frame full --out build/eevee-volume-welcome-temporal-full-gpu.ppm \
+      --report build/eevee-volume-welcome-temporal-full-gpu.txt
+
+- selftest 239→**249**（+10 selftest_temporal：
+  决策表 opacity、线性场采样 oracle、blend 代数、
+  重投影几何、translate、双帧 welcome、opacity 0
+  恒等、静止收敛、负探针、GPU chain）；probe
+  93→**97 ok**、gpu_probe 74→**78 ok**。
+- oracle：线性 history 场三线性采样 mae
+  0.00000000 / max 0.00000003、中心恰精确、
+  出格 5/5 拒绝；静止自混网格 delta <1e-6；
+  opacity 0 带真 history 与无 history 帧 hdr/pixels
+  逐位相同。
+- welcome_temporal preview GPU=CPU：valid
+  228,594/230,400（99.2%）、max source delta
+  0.23926878、delta mean G +0.00000162、mean G
+  gpu=cpu 0.231296、bloom 非零、sentinel 0。
+- welcome_temporal full 854×480 GPU=CPU 六位：
+  valid 1,625,367/1,643,520（98.9%）、occupied
+  1,245,908 双侧、mean RGB gpu
+  (0.247229,0.230769,0.203986)/cpu
+  (0.247230,0.230769,0.203986)、glow
+  32.7822/32.7823（无 history 孪生 32.7850）、
+  meanT 0.924554/0.924555（孪生
+  0.924556/0.924557）、delta mean G +2.64e-6、
+  bloom bright 43075/cover 38111 非零（孪生
+  43026/38064，scatter 喂入随 blend 微移如实
+  登记）、sentinel 0。量级小如实：亚列 shift +
+  薄雾，temporal 是重分布不是增益宣称。
+- 不回退：注册 welcome/car full 数字与基线逐位
+  一致（上基线行；temporal stage 真 dispatch、
+  opacity 恰 0、groups 25680）；synthetic/welcome
+  preview、SSS/bloom 数字不变（gpu_probe 全绿）。
+  首跑抓出 shadow-off 孪生未走 temporal 使
+  meanT 断言误报，孪生改同走双帧后全绿（登记）。
+- 负探针：bad ICD → BLOCKED exit 3、帧 mtime
+  不变、无 CPU 回退；unknown scene loud exit 1
+  （gpu_probe 内）；opacity 1.5/NaN、shift inf、
+  history 形状/NaN/tex 不符大声。hb_cli 构建
+  核查 ok（temporal/gpu_temporal 纯模块不链
+  libvulkan）。证据 build/eevee-volume-welcome-
+  temporal-{gpu,full-gpu}.ppm + .txt，只在
+  build/，不进 preview/台账；bob traced 唯一验收。
+
+残余（大声登记，不假修）：重投影只有相机平移、
+无上一帧基旋转（描述符不带 previous basis）；
+history 是 CPU 上传网格、非 GPU 常驻纹理跨帧
+乒乓；切片内光源/阴影/探针变化仍中心点求值；
+penumbra cap 8 截断（cap2 oracle mae 0.1206）；
+atlas analytic 代理非真 GLB 深度；SH L2 解析
+代理烘焙非真 GI；froxel XY tile 4；module
+execute GPU_BLOCKED、3D 纹理形态、真 GPU 帧率
+未验。temporal reprojection 一项残余本轮解除。

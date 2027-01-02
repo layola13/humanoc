@@ -142,19 +142,32 @@ resolve consumes; welcome weight 0 delta exactly 0 /
 frame bit-identical, cone variant body changed,
 registered car delta exactly 0, non-body 0,
 scatter/bloom feed untouched),
+`temporal` (history reprojection execution: previous
+blended source/extinction grid reprojected by camera
+translation into the current froxel lattice,
+trilinear-sampled, mixed at the decision-table opacity
+n/(n+1) capped by exponential_frame_count -- invalid
+history/render/panoramic/reset exactly 0 and the frame
+bit-identical, disoccluded froxels keep current exact,
+stored history is the blended grid; CPU scene loop +
+GPU stage between scatter and integrate, params
+2152..2156 opacity/shift; welcome_temporal two-frame
+variant nonzero, registered scenes opacity 0),
 and the GPU
 compute face: `gpu_plan` (own GLSL for occupancy /
 scatter / integrate / sss_resolve / resolve /
-sss_gather / bloom +
-stage and buffer plan, params 2152 floats with bloom
+sss_gather / bloom / temporal +
+stage and buffer plan, params 2156 floats with bloom
 chain at 118..125 + light-probe DC 127..352 + SH L1
-352..1027 + SH L2 1027..2152), `gpu_spirv` (own SPIR-V 1.0 compute
+352..1027 + SH L2 1027..2152 + temporal 2152..2156),
+`gpu_spirv` (own SPIR-V 1.0 compute
 emitter; hb_pc_spirv's GLSL frontend loud-blocks
 compute/SSBO), `gpu_kernels` (four kernel bodies) +
 `gpu_shadow` (PCSS atlas sample SPIR-V mirror) +
 `gpu_sss` (SSS gather incl. rejection taps) +
 `gpu_bloom` (bloom halo gather + centre core kernel,
-taps unrolled from bloom.rt constants).
+taps unrolled from bloom.rt constants) +
+`gpu_temporal` (reprojection blend kernel + GLSL).
 The Vulkan runner (`gpu_sys`/`gpu_device`/`gpu_run`)
 is reachable only from the `gpu_main` binary root, so
 the library and hb_cli never link libvulkan.
@@ -165,7 +178,7 @@ Verify (repo root, precompiled std `.rti`, `--unproved`):
     ocaml -I tools crates/hb_eevee_volume/gpu_probe.ml
 
 The GPU probe builds via the hb_gpu imports/image/link
-chain and dispatches all seven kernels on SwiftShader
+chain and dispatches all eight kernels on SwiftShader
 Vulkan (synthetic preview, welcome preview/full, car
 full 854x480 — same modules, frame + SSS channel via
 params chain), asserting readback vs CPU (occupied
@@ -227,8 +240,10 @@ DC/4+(A.n)/6+(n^T B n)/16 (ambient/4 twin, car exact
 rejection executes over the
 materialised analytic-geometry G-buffer; cross-line
 deferred/GLB G-buffer merge not wired -- body is still
-the analytic cube proxy), history reprojection
-execution, 3D-texture froxel
+the analytic cube proxy; temporal reprojection is
+camera-translation only, no previous-basis rotation,
+and history is a CPU-uploaded grid not a persistent
+GPU texture), 3D-texture froxel
 layout and real-GPU frame rate are not wired/verified
 (analytic spot/occluder shadow, SSBO form, SwiftShader
 software Vulkan only).

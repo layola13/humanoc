@@ -689,6 +689,33 @@ let () =
        (value "welcome_sss_indirect_g")
        (value "welcome_sss_indirect_b")
        (value "welcome_sss_sss_rgb_plain_bleed_max_r"));
+  (* Temporal history reprojection: linear sampler
+     oracle exact, disocclusion rejects, two-frame
+     welcome blend live at opacity 1/2 with valid
+     history and measurable delta, meanT near twin. *)
+  check "temporal history reprojection"
+    (value "temporal_linear_mae" < 1e-6
+     && value "temporal_linear_max" < 1e-5
+     && value "temporal_centre_max" < 1e-6
+     && value "temporal_rejected" = 5.
+     && value "temporal_opacity" = 0.5
+     && value "temporal_valid_froxels" > 0.
+     && value "temporal_valid_froxels"
+        <= value "temporal_total_froxels"
+     && value "temporal_max_source_delta" > 0.
+     && value "temporal_delta_mean_g" <> 0.
+     && abs_float
+          (value "temporal_mean_transmittance"
+           -. value "temporal_twin_mean_transmittance")
+        < 0.01)
+    (Printf.sprintf
+       "linear mae %.8f valid %.0f/%.0f maxdelta %.8f \
+        dmean_g %.8f"
+       (value "temporal_linear_mae")
+       (value "temporal_valid_froxels")
+       (value "temporal_total_froxels")
+       (value "temporal_max_source_delta")
+       (value "temporal_delta_mean_g"));
   (* House rules inside the new crate *)
   let files =
     [ "src/lib.rt"; "src/main.rt"; "src/grid.rt"; "src/depth.rt";
@@ -708,6 +735,8 @@ let () =
       "src/gpu_sss.rt"; "src/selftest_sss_reject.rt";
       "src/gbuffer.rt"; "src/selftest_gbuffer.rt";
       "src/sss_rgb.rt"; "src/selftest_sss_rgb.rt"; "src/sss_frame.rt"; "src/selftest_sss_frame.rt"; "src/selftest_sss_split.rt"; "src/selftest_sss_shadow.rt"; "src/scene_desc.rt";
+      "src/temporal.rt"; "src/gpu_temporal.rt";
+      "src/selftest_temporal.rt";
       "src/gpu_main.rt"; "probe.ml"; "gpu_probe.ml" ]
   in
   List.iter

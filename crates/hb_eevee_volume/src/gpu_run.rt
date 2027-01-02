@@ -1,5 +1,5 @@
 // GPU execution runner (eevee line 5): Vulkan bring-up,
-// SSBOs, seven pipelines, readback vs CPU. No ICD/device
+// SSBOs, eight pipelines, readback vs CPU. No ICD/device
 // is Blocked loud. build/ only; bob traced sole truth.
 
 use crate::composite::{frame_by_name, preview_frame, FrameDesc};
@@ -13,7 +13,7 @@ use crate::gpu_plan::{
 use crate::scene::{
     bake_scene_shadow, car_scene, car_sss_cone_scene,
     stat_distance_frame, synthetic_scene, welcome_scene,
-    welcome_sss_scene, SceneDesc,
+    welcome_sss_scene, welcome_temporal_scene, SceneDesc,
     CAR_HEADLIGHT_INTENSITY, CAR_LOCAL_INTENSITY, CAR_SSS_CHANNEL,
     CAR_VOL_ANISOTROPY, CAR_VOL_DENSITY, WELCOME_FOG_SIGMA,
     WELCOME_SSS_CHANNEL,
@@ -28,44 +28,33 @@ use crate::sss_kernel;
 pub use crate::gpu_device::GpuOutcome;
 use crate::gpu_device::*;
 fn tonemap_byte(c: f32) -> u8 {
-    let x = c.max(0.0);
-    let y = (x / (x + 0.55)).sqrt();
+    let x = c.max(0.0); let y = (x / (x + 0.55)).sqrt();
     (y.max(0.0).min(1.0) * 255.0 + 0.5) as u8
 }
 
-/// Run all five stages on the GPU for the synthetic
-/// scene, compare with CPU, write PPM + report.
+/// Synthetic scene, all stages, PPM + report.
 pub fn run_gpu_volume(ppm_path: &str, report_path: &str) -> GpuOutcome {
     run_gpu_scene("synthetic", ppm_path, report_path)
 }
 
 /// Same wiring entry at the preview frame.
-pub fn run_gpu_scene(
-    scene_name: &str,
-    ppm_path: &str,
-    report_path: &str,
-) -> GpuOutcome {
+pub fn run_gpu_scene(scene_name: &str, ppm_path: &str, report_path: &str) -> GpuOutcome {
     run_gpu_scene_frame(scene_name, "preview", ppm_path, report_path)
 }
 
-/// Scene x frame: "synthetic" / "welcome" / "car" at
-/// "preview" (320x180) or "full" (854x480); descriptor
-/// travels the params chain, unknown is loud Failed.
-pub fn run_gpu_scene_frame(
-    scene_name: &str,
-    frame_name: &str,
-    ppm_path: &str,
-    report_path: &str,
-) -> GpuOutcome {
+/// Scene x frame (preview 320x180 / full 854x480);
+/// descriptor travels params, unknown is loud Failed.
+pub fn run_gpu_scene_frame(scene_name: &str, frame_name: &str, ppm_path: &str, report_path: &str) -> GpuOutcome {
     let desc = match scene_name {
         "synthetic" => synthetic_scene(),
         "welcome" => welcome_scene(),
         "car" => car_scene(),
         "car_sss_cone" => car_sss_cone_scene(),
         "welcome_sss" => welcome_sss_scene(),
+        "welcome_temporal" => welcome_temporal_scene(),
         other => {
             return GpuOutcome::Failed(format!(
-                "unknown scene {} (synthetic|welcome|car|car_sss_cone|welcome_sss)",
+                "unknown scene {} (synthetic|welcome|car|car_sss_cone|welcome_sss|welcome_temporal)",
                 other
             ));
         }
@@ -82,6 +71,17 @@ pub fn run_gpu_scene_frame(
     unsafe { run_inner(&desc, frame, ppm_path, report_path) }
 }
 
+/// Two-frame temporal render of a descriptor variant
+/// (sss-off / shadow-off twins stay temporal so their
+/// deltas isolate SSS/shadow, not the history blend).
+fn temporal_twin(desc: &SceneDesc, frame: FrameDesc) -> Result<exec::ExecFrame, &'static str> {
+    let blend = crate::temporal::welcome_temporal_blend();
+    let prev_desc = crate::temporal::translate_desc(desc, blend.shift);
+    let prev = crate::sss_frame::render_scene_sss_frame_temporal(&prev_desc, frame, 1.0, 1.0, None)?;
+    let cur = crate::sss_frame::render_scene_sss_frame_temporal(desc, frame, 1.0, 1.0, Some((&prev.2, blend)))?;
+    Ok(cur.0)
+}
+
 unsafe fn run_inner(
     desc: &SceneDesc,
     frame: FrameDesc,
@@ -89,8 +89,21 @@ unsafe fn run_inner(
     report_path: &str,
 ) -> GpuOutcome {
     // CPU oracle first: synthetic preview = exec.rt (SSS 0);
+    // welcome_temporal = two-frame history blend (prev desc
+    // translated +shift, grid reprojected into this frame);
     // else SSS-convolve frame entry (GPU sss_resolve twin).
-    let cpu = if desc.name == "synthetic" && frame == preview_frame() {
+    let mut history_values: Vec<f32> = Vec::new();
+    let mut temporal_audit = [0.0f32; 6];
+    let cpu = if desc.name == "welcome_temporal" {
+        let blend = crate::temporal::welcome_temporal_blend();
+        let prev_desc = crate::temporal::translate_desc(desc, blend.shift);
+        let prev = match crate::sss_frame::render_scene_sss_frame_temporal(&prev_desc, frame, 1.0, 1.0, None) { Ok(v) => v, Err(e) => return GpuOutcome::Failed(format!("cpu temporal prev: {}", e)) };
+        history_values = prev.2.values.clone();
+        let cur = match crate::sss_frame::render_scene_sss_frame_temporal(desc, frame, 1.0, 1.0, Some((&prev.2, blend))) { Ok(v) => v, Err(e) => return GpuOutcome::Failed(format!("cpu temporal: {}", e)) };
+        let twin = match crate::sss_frame::render_scene_sss_frame(desc, frame, 1.0, 1.0) { Ok(v) => v.0, Err(e) => return GpuOutcome::Failed(format!("cpu temporal twin: {}", e)) };
+        temporal_audit = [blend.opacity, cur.3.valid_froxels as f32, cur.3.total_froxels as f32, cur.3.max_source_delta, cur.0.stats.mean_rgb[1] - twin.stats.mean_rgb[1], cur.0.stats.shaft_mean - twin.stats.shaft_mean];
+        cur.0
+    } else if desc.name == "synthetic" && frame == preview_frame() {
         match exec::render_fog_scene() {
             Ok(f) => f,
             Err(e) => return GpuOutcome::Failed(format!("cpu exec: {}", e)),
@@ -120,28 +133,23 @@ unsafe fn run_inner(
     // SSS-off twin isolates the analytic SSS channel delta.
     let mut sss_off_desc = *desc;
     sss_off_desc.sss_channel = 0.0;
-    let sss_off = match crate::sss_frame::render_scene_sss_frame(&sss_off_desc, frame, 1.0, 1.0) {
-        Ok((f, _)) => f,
-        Err(e) => return GpuOutcome::Failed(format!("cpu sss-off: {}", e)),
-    };
+    let sss_off = if desc.name == "welcome_temporal" { match temporal_twin(&sss_off_desc, frame) { Ok(f) => f, Err(e) => return GpuOutcome::Failed(format!("cpu sss-off: {}", e)) } } else { match crate::sss_frame::render_scene_sss_frame(&sss_off_desc, frame, 1.0, 1.0) { Ok((f, _)) => f, Err(e) => return GpuOutcome::Failed(format!("cpu sss-off: {}", e)) } };
     // Shadow-off twin: delta <= 0, T identical; atlas at
     // scatter binding 3, CPU sampled the identical atlas.
     let mut shadow_off_desc = *desc;
     shadow_off_desc.shadow_mode = SHADOW_MODE_OFF;
-    let shadow_off = match crate::sss_frame::render_scene_sss_frame(&shadow_off_desc, frame, 1.0, 1.0) {
-        Ok((f, _)) => f,
-        Err(e) => return GpuOutcome::Failed(format!("cpu shadow-off: {}", e)),
-    };
+    let shadow_off = if desc.name == "welcome_temporal" { match temporal_twin(&shadow_off_desc, frame) { Ok(f) => f, Err(e) => return GpuOutcome::Failed(format!("cpu shadow-off: {}", e)) } } else { match crate::sss_frame::render_scene_sss_frame(&shadow_off_desc, frame, 1.0, 1.0) { Ok((f, _)) => f, Err(e) => return GpuOutcome::Failed(format!("cpu shadow-off: {}", e)) } };
     let atlas = bake_scene_shadow(desc);
     // SSS channel rides params (descriptor is the source).
     let sss_channel = desc.sss_channel;
-    let params =
+    let mut params =
         match gpu_params_frame(desc, frame, sss_d, 0.7, sss_channel) {
             Ok(v) => v,
             Err(e) => {
                 return GpuOutcome::Failed(format!("params: {}", e));
             }
         };
+    if desc.name == "welcome_temporal" { let blend = crate::temporal::welcome_temporal_blend(); params[crate::gpu_plan::PARAM_TEMPORAL] = blend.opacity; params[crate::gpu_plan::PARAM_TEMPORAL + 1] = blend.shift[0]; params[crate::gpu_plan::PARAM_TEMPORAL + 2] = blend.shift[1]; params[crate::gpu_plan::PARAM_TEMPORAL + 3] = blend.shift[2]; }
     let modules = gpu_modules();
     let stages = gpu_stages_frame(frame);
     let mut s = 0usize;
@@ -172,6 +180,8 @@ unsafe fn run_inner(
         &samples,
         &params,
         &modules,
+        &history_values,
+        temporal_audit,
         ppm_path,
         report_path,
     );
@@ -193,7 +203,9 @@ unsafe fn run_on_device(
     sss_d: f32,
     samples: &Vec<sss_kernel::DiskSample>,
     params: &[f32; GPU_PARAM_FLOATS],
-    modules: &[Vec<u32>; 7],
+    modules: &[Vec<u32>; 8],
+    history_values: &Vec<f32>,
+    temporal_audit: [f32; 6],
     ppm_path: &str,
     report_path: &str,
 ) -> GpuOutcome {
@@ -205,7 +217,8 @@ unsafe fn run_on_device(
     // Buffers: 0 params, 1 occ, 2 scatter, 3 integrated,
     // 4 pixels, 5 sss samples, 6 sss out, 7 shadow atlas,
     // 8 scatter image (bloom feed), 9 bloom halo,
-    // 10 gbuffer stride8, 11 probe indices, 12 sss delta.
+    // 10 gbuffer stride8, 11 probe indices, 12 sss delta,
+    // 13 temporal history grid stride6 (zeros if invalid).
     // Materialise the scene id/depth field (gbuffer.rt)
     // the SSS probe gather rejects over.
     let gb = match crate::gbuffer::materialize(desc, frame) {
@@ -218,7 +231,7 @@ unsafe fn run_on_device(
         Ok(v) => v,
         Err(e) => return GpuOutcome::Failed(format!("gb probes: {}", e)),
     };
-    let sizes: [usize; 13] = [
+    let sizes: [usize; 14] = [
         GPU_PARAM_FLOATS, frame.froxels() as usize,
         frame.froxels() as usize * GPU_SCATTER_STRIDE as usize,
         frame.froxels() as usize * GPU_INTEGRATED_STRIDE as usize,
@@ -226,7 +239,7 @@ unsafe fn run_on_device(
         GPU_SSS_OUT as usize, SHADOW_ATLAS_FLOATS,
         frame.pixels() as usize * 3, frame.pixels() as usize * 3,
         frame.pixels() as usize * 8, GPU_SSS_GBUFFER_PROBES as usize,
-        frame.pixels() as usize * 3,
+        frame.pixels() as usize * 3, frame.froxels() as usize * 6,
     ];
     let mut buffers: Vec<GpuBuffer> = Vec::new();
     let mut i = 0usize;
@@ -239,6 +252,7 @@ unsafe fn run_on_device(
     }
     upload(&buffers[0], &params[..]);
     upload(&buffers[7], &atlas.depth[..]);
+    if history_values.len() == sizes[13] { upload(&buffers[13], &history_values[..]); } else if history_values.is_empty() { upload(&buffers[13], &vec![0.0f32; sizes[13]][..]); } else { return GpuOutcome::Failed(String::from("temporal history shape mismatch")); }
     let mut sample_data: Vec<f32> = Vec::new();
     let mut j = 0usize;
     while j < samples.len() {
@@ -266,38 +280,21 @@ unsafe fn run_on_device(
     upload(&buffers[9], &sentinel_pix[..]);
     upload(&buffers[12], &sentinel_pix[..]);
 
-    let pool_size = DescriptorPoolSize {
-        descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        descriptor_count: 32,
-    };
-    let pool_info = DescriptorPoolCreateInfo {
-        s_type: ST_DESCRIPTOR_POOL_CREATE_INFO,
-        p_next: std::ptr::null(),
-        flags: 0,
-        max_sets: 8,
-        pool_size_count: 1,
-        p_pool_sizes: &pool_size,
-    };
+    let pool_size = DescriptorPoolSize { descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptor_count: 40 };
+    let pool_info = DescriptorPoolCreateInfo { s_type: ST_DESCRIPTOR_POOL_CREATE_INFO, p_next: std::ptr::null(), flags: 0, max_sets: 8, pool_size_count: 1, p_pool_sizes: &pool_size };
     let mut pool: VkHandle = 0;
-    let r = vkCreateDescriptorPool(
-        dev.device,
-        &pool_info,
-        std::ptr::null(),
-        &mut pool,
-    );
-    if r != VK_SUCCESS {
-        return err_at("vkCreateDescriptorPool", r);
-    }
+    let r = vkCreateDescriptorPool(dev.device, &pool_info, std::ptr::null(), &mut pool);
+    if r != VK_SUCCESS { return err_at("vkCreateDescriptorPool", r); }
     // Resolve binding 5 = shadow atlas buffer 7 (SSS
     // entry shadow coupling; scatter reads it at 3).
-    let binding_map: [[usize; 6]; 7] = [
+    let binding_map: [[usize; 6]; 8] = [
         [0, 1, 0, 0, 0, 0], [0, 1, 2, 7, 0, 0], [0, 2, 3, 0, 0, 0],
         [0, 5, 12, 10, 0, 0], [0, 3, 4, 8, 12, 7], [0, 5, 6, 10, 11, 0],
-        [0, 8, 9, 0, 0, 0],
+        [0, 8, 9, 0, 0, 0], [0, 2, 13, 0, 0, 0],
     ];
     let mut pipelines: Vec<StagePipeline> = Vec::new();
     let mut s = 0usize;
-    while s < 7 {
+    while s < 8 {
         let n = stages[s].bindings as usize;
         match create_pipeline(
             dev,
@@ -312,110 +309,41 @@ unsafe fn run_on_device(
         s += 1;
     }
 
-    let cmd_pool_info = CommandPoolCreateInfo {
-        s_type: ST_COMMAND_POOL_CREATE_INFO,
-        p_next: std::ptr::null(),
-        flags: 0,
-        queue_family_index: dev.family,
-    };
+    let cmd_pool_info = CommandPoolCreateInfo { s_type: ST_COMMAND_POOL_CREATE_INFO, p_next: std::ptr::null(), flags: 0, queue_family_index: dev.family };
     let mut cmd_pool: VkHandle = 0;
-    let r = vkCreateCommandPool(
-        dev.device,
-        &cmd_pool_info,
-        std::ptr::null(),
-        &mut cmd_pool,
-    );
-    if r != VK_SUCCESS {
-        return err_at("vkCreateCommandPool", r);
-    }
-    let cmd_alloc = CommandBufferAllocateInfo {
-        s_type: ST_COMMAND_BUFFER_ALLOCATE_INFO,
-        p_next: std::ptr::null(),
-        command_pool: cmd_pool,
-        level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-        command_buffer_count: 1,
-    };
+    let r = vkCreateCommandPool(dev.device, &cmd_pool_info, std::ptr::null(), &mut cmd_pool);
+    if r != VK_SUCCESS { return err_at("vkCreateCommandPool", r); }
+    let cmd_alloc = CommandBufferAllocateInfo { s_type: ST_COMMAND_BUFFER_ALLOCATE_INFO, p_next: std::ptr::null(), command_pool: cmd_pool, level: VK_COMMAND_BUFFER_LEVEL_PRIMARY, command_buffer_count: 1 };
     let mut cmd: VkHandle = 0;
     let r = vkAllocateCommandBuffers(dev.device, &cmd_alloc, &mut cmd);
-    if r != VK_SUCCESS {
-        return err_at("vkAllocateCommandBuffers", r);
-    }
-    let begin_info = CommandBufferBeginInfo {
-        s_type: ST_COMMAND_BUFFER_BEGIN_INFO,
-        p_next: std::ptr::null(),
-        flags: 0,
-        p_inheritance_info: std::ptr::null(),
-    };
+    if r != VK_SUCCESS { return err_at("vkAllocateCommandBuffers", r); }
+    let begin_info = CommandBufferBeginInfo { s_type: ST_COMMAND_BUFFER_BEGIN_INFO, p_next: std::ptr::null(), flags: 0, p_inheritance_info: std::ptr::null() };
     let r = vkBeginCommandBuffer(cmd, &begin_info);
     if r != VK_SUCCESS {
         return err_at("vkBeginCommandBuffer", r);
     }
+    // Dispatch order: temporal (id 7) between scatter
+    // and integrate; other ids keep their pinned order.
+    let order = [0usize, 1, 7, 2, 3, 4, 5, 6];
     let mut s2 = 0usize;
-    while s2 < 7 {
-        vkCmdBindPipeline(
-            cmd,
-            VK_PIPELINE_BIND_POINT_COMPUTE,
-            pipelines[s2].pipeline,
-        );
-        vkCmdBindDescriptorSets(
-            cmd,
-            VK_PIPELINE_BIND_POINT_COMPUTE,
-            pipelines[s2].layout,
-            0,
-            1,
-            &pipelines[s2].set,
-            0,
-            std::ptr::null(),
-        );
-        vkCmdDispatch(cmd, stages[s2].groups, 1, 1);
-        let barrier = MemoryBarrier {
-            s_type: ST_MEMORY_BARRIER,
-            p_next: std::ptr::null(),
-            src_access_mask: VK_ACCESS_SHADER_WRITE,
-            dst_access_mask: VK_ACCESS_SHADER_READ
-                | VK_ACCESS_SHADER_WRITE
-                | VK_ACCESS_HOST_READ,
-        };
-        vkCmdPipelineBarrier(
-            cmd,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER
-                | VK_PIPELINE_STAGE_HOST,
-            0,
-            1,
-            &barrier,
-            0,
-            std::ptr::null(),
-            0,
-            std::ptr::null(),
-        );
+    while s2 < 8 {
+        let st = order[s2];
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[st].pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[st].layout, 0, 1, &pipelines[st].set, 0, std::ptr::null());
+        vkCmdDispatch(cmd, stages[st].groups, 1, 1);
+        let barrier = MemoryBarrier { s_type: ST_MEMORY_BARRIER, p_next: std::ptr::null(), src_access_mask: VK_ACCESS_SHADER_WRITE, dst_access_mask: VK_ACCESS_SHADER_READ | VK_ACCESS_SHADER_WRITE | VK_ACCESS_HOST_READ };
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER, VK_PIPELINE_STAGE_COMPUTE_SHADER | VK_PIPELINE_STAGE_HOST, 0, 1, &barrier, 0, std::ptr::null(), 0, std::ptr::null());
         s2 += 1;
     }
     let r = vkEndCommandBuffer(cmd);
     if r != VK_SUCCESS {
         return err_at("vkEndCommandBuffer", r);
     }
-    let fence_info = FenceCreateInfo {
-        s_type: ST_FENCE_CREATE_INFO,
-        p_next: std::ptr::null(),
-        flags: 0,
-    };
+    let fence_info = FenceCreateInfo { s_type: ST_FENCE_CREATE_INFO, p_next: std::ptr::null(), flags: 0 };
     let mut fence: VkHandle = 0;
     let r = vkCreateFence(dev.device, &fence_info, std::ptr::null(), &mut fence);
-    if r != VK_SUCCESS {
-        return err_at("vkCreateFence", r);
-    }
-    let submit = SubmitInfo {
-        s_type: ST_SUBMIT_INFO,
-        p_next: std::ptr::null(),
-        wait_semaphore_count: 0,
-        p_wait_semaphores: std::ptr::null(),
-        p_wait_dst_stage_mask: std::ptr::null(),
-        command_buffer_count: 1,
-        p_command_buffers: &cmd,
-        signal_semaphore_count: 0,
-        p_signal_semaphores: std::ptr::null(),
-    };
+    if r != VK_SUCCESS { return err_at("vkCreateFence", r); }
+    let submit = SubmitInfo { s_type: ST_SUBMIT_INFO, p_next: std::ptr::null(), wait_semaphore_count: 0, p_wait_semaphores: std::ptr::null(), p_wait_dst_stage_mask: std::ptr::null(), command_buffer_count: 1, p_command_buffers: &cmd, signal_semaphore_count: 0, p_signal_semaphores: std::ptr::null() };
     let r = vkQueueSubmit(dev.queue, 1, &submit, fence);
     if r != VK_SUCCESS {
         return err_at("vkQueueSubmit", r);
@@ -619,8 +547,9 @@ unsafe fn run_on_device(
     lines.push(format!("shadow_mode={:.6}", params[crate::gpu_plan::PARAM_SHADOW_MODE]));
     lines.push(format!("shadow_res={}", SHADOW_RES));
     // Light-probe SH audit: params mode + L1/L2 magnitudes.
-    let mut sh_max_abs = 0.0f32; let mut shi = crate::gpu_plan::PARAM_PROBE_SH; while shi < crate::gpu_plan::PARAM_PROBE_SH2 { sh_max_abs = sh_max_abs.max(params[shi].abs()); shi += 1; } let mut sh2_max_abs = 0.0f32; while shi < GPU_PARAM_FLOATS { sh2_max_abs = sh2_max_abs.max(params[shi].abs()); shi += 1; }
+    let mut sh_max_abs = 0.0f32; let mut shi = crate::gpu_plan::PARAM_PROBE_SH; while shi < crate::gpu_plan::PARAM_PROBE_SH2 { sh_max_abs = sh_max_abs.max(params[shi].abs()); shi += 1; } let mut sh2_max_abs = 0.0f32; while shi < crate::gpu_plan::PARAM_TEMPORAL { sh2_max_abs = sh2_max_abs.max(params[shi].abs()); shi += 1; }
     lines.push(format!("probe_mode={:.6}", params[crate::gpu_plan::PARAM_PROBE_MODE])); lines.push(format!("probe_sh_max_abs={:.6}", sh_max_abs)); lines.push(format!("probe_sh2_max_abs={:.6}", sh2_max_abs)); lines.push(format!("probe_param_floats={}", GPU_PARAM_FLOATS));
+    lines.push(format!("temporal_opacity={:.6}", params[crate::gpu_plan::PARAM_TEMPORAL])); lines.push(format!("temporal_shift_x={:.6}", params[crate::gpu_plan::PARAM_TEMPORAL + 1])); lines.push(format!("cpu_temporal_valid_froxels={:.0}", temporal_audit[1])); lines.push(format!("cpu_temporal_total_froxels={:.0}", temporal_audit[2])); lines.push(format!("cpu_temporal_max_source_delta={:.8}", temporal_audit[3])); lines.push(format!("cpu_temporal_delta_mean_g={:.8}", temporal_audit[4])); lines.push(format!("cpu_temporal_delta_shaft={:.8}", temporal_audit[5]));
     lines.push(format!(
         "shadow_atlas_occupied_l0={}",
         atlas.lights[0].occupied
@@ -745,7 +674,7 @@ unsafe fn run_on_device(
         sentinel_left + pix_sentinel + halo_sentinel
     ));
     let mut s3 = 0usize;
-    while s3 < 7 {
+    while s3 < 8 {
         lines.push(format!(
             "gpu_stage_{}_groups={}",
             stages[s3].name, stages[s3].groups
@@ -945,6 +874,9 @@ unsafe fn run_on_device(
     {
         fail.push_str("welcome_sss SSS delta not positive; ");
     }
+    // Temporal: variant opacity 1/2 + valid history +
+    // measurable blend; registered scenes opacity exact 0.
+    if desc.name == "welcome_temporal" { if params[crate::gpu_plan::PARAM_TEMPORAL] != 0.5 || !(temporal_audit[1] > 0.0) || !(temporal_audit[3] > 0.0) || temporal_audit[4] == 0.0 { fail.push_str("temporal blend not live; "); } } else if params[crate::gpu_plan::PARAM_TEMPORAL] != 0.0 { fail.push_str("temporal opacity not exact zero; "); }
     if !fail.is_empty() {
         return GpuOutcome::Failed(format!(
             "gpu vs cpu assertions: {}",
