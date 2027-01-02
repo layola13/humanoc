@@ -1457,3 +1457,75 @@ hemi spec reflector 未抑制、coat 粗糙度 0.1
 firefly-Karis/anamorphic loud blocked、真 GPU
 未验（SwiftShader 软件 Vulkan），帧只进 build/
 不进 preview/台账，bob traced 唯一验收。
+
+## SSR hit light-panel emissive 去重轮（线 7）
+
+诊断先行（同树 SwiftShader 软件 Vulkan 非真 GPU
+854×480，基线复现 all 68.91 vs bob traced 70.41
+（-2.1%），mean_rgb [67.6,70.0,62.3] B +2.2，MAE
+[25.17,25.35,25.18] 均值 25.23，三槽 byte
+reflection +4.09/env +1.22/bloom +1.23、线性
++0.0037/+0.0002/+0.0168 双口径全 >0，march hits
+52044 hit_mean_lum 0.6247）：上轮登记残余 SSR hit
+panel 同型重复计——cone tap 落在 softbox panel
+几何上采样其 emissive（线性 teal 约
+[1.57,3.0,2.64]/warm [3.0,2.14,1.42]，panel_px
+12536 panel_mean_lum 2.67），而该 rect 光源
+specular 路径已由 combine 有限矩形 spec/coat
+strata 积分，planar mirror 已去重、SSR 未去。
+hit_mean_lum 0.6247 中 panel 份额过半（去重后
+0.2279）。
+
+本轮落地：`composite::light_panel_flag` 单源
+（质心距灯中心 ≤0.05m 且 emission>0，mirror
+scale 由其导出），flag 经顶点（23 f32/stride 92）
+→ GBuffer normal.a（原恒 1.0 空通道）；march
+binding4 绑 emissive，cone 9 tap 逐 tap 减
+emissive×flag（同权重），乘 hit 深度 fog
+extinction（combined 中 emissive 已被 fog 衰减，
+全量减会过减），retained share
+`SSR_PANEL_EMISSIVE_RETAINED=0` 精确 0；CPU
+`march_pixel` 同式（panel_emissive 数组入参），
+logo/sparkle flag 0 保留 SSR 反射。GPL/BSL
+一行不抄。单变量实测：all 68.91→68.03（-3.4%
+出 ±3% band 门 exit1 如实登记），MAE
+25.23→24.80 三通道全降，B +2.2→+1.3，左地板
+r3c0/r4c0/r5c0 收至 [+3.6,+13.8,+17.3]/
+[+1.3,+6.5,+8.7]/[+4.5,+9.5,+11.7]，三槽 byte
++3.20/+1.22/+1.23、线性 +0.0025/+0.0002/+0.0168
+全 >0 未修没。供资臂：PLANAR_GAIN 0.52（MAE
+24.75 但 env 线性 ~0 违双口径、all -3.1）拒；
+COMPOSITE_GAIN 0.85（all -1.2 但 MAE 25.25、
+B +2.8）拒；ENV_HEMI_REPLACE 0.65→0.50 ship
+（0.55 all -3.1 出带拒）。
+
+ship 实测：all **68.38 vs bob traced 70.41
+（-2.9%，band 内）**，mean_rgb [67.1,69.4,61.8]
+（R -3.3/G -2.0/B +1.7），MAE [24.84,25.04,
+24.97] 均值 **25.23→24.95**，none 62.56 不变，
+三槽 byte reflection **+3.20**/env **+1.59**/
+bloom **+1.23**、线性 +0.0025/+0.0009/+0.0168
+双口径全 >0，resolved layer mean 0.010938→
+0.007462，hit_mean_lum 0.6247→0.2279，hits
+52044 不变、hit_agree 1.0000、rad_diff_mean
+0.000145，nonbg12 0.8465→0.8329/nonbg24
+0.6997→0.6745 回退登记，corner [49,68,72]
+不变。不拿 MAE 冒充均值收敛：all -2.9% 与
+主体/顶带不足（r1c1 [-58,-61,-56] 面板位置
+跨线）仍在。
+
+selftest 69（panel flat cone 精确减除 sigma0、
+retained 精确 0、flag 灯位 1/logo 位 0/
+emission0 为 0 折入 march+fog 检查；env 期望值
+随 ehr 0.50 更新），320×180 CPU exec 绿
+（coverage 0.897、combine mean 0.1524 不变）。
+负向探针：未知槽 ssao exit 1、坏 ICD exit 3
+BLOCKED 且 welcome 帧 mtime 不变无假帧。
+
+残余（loud/简化登记）：mirrored panel 漫反射
+着色仍在、hemi spec reflector 未抑制、侧地板
+planar、TR/顶 B、面板位置跨线、coat 粗糙度
+0.1 命名默认、TAA/jitter/envAtlas 资产/
+firefly-Karis/anamorphic loud blocked、真 GPU
+未验（SwiftShader 软件 Vulkan），帧只进 build/
+不进 preview/台账，bob traced 唯一验收。

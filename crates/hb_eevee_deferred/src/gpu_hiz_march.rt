@@ -64,8 +64,11 @@ fn v3(v: [f32; 3]) -> String {
 /// SSR_FOG_GLOW_SCALE exact 0 retained; glow form
 /// and constants single-sourced from composite::
 /// fog_glow_pixel / FOG_GLOW_*, same lights
-/// combine gathers), so SSR reflects surface
-/// radiance only, like the planar mirror capture.
+/// combine gathers) and cone-sampled light-panel
+/// emissive (binding 4 emissive * GBuffer normal.a
+/// flag, fog-attenuated, retained exact 0), so SSR
+/// reflects surface radiance only, like the planar
+/// mirror capture; logo emissive keeps reflecting.
 pub fn hiz_march_src(p: &WelcomeParams) -> String {
     let mut glow_calls = String::new();
     let mut li = 0usize;
@@ -89,10 +92,11 @@ pub fn hiz_march_src(p: &WelcomeParams) -> String {
     let mut i = 0usize;
     while i < 8 {
         taps.push_str(&format!(
-            "cone += 0.09375 * texelFetch(combinedTex, \
-             clamp(ivec2(int(floor(px.x + {} * rPx + 0.5)), \
-             int(floor(px.y + {} * rPx + 0.5))), \
-             ivec2(0, 0), lastPx), 0).rgb;\n",
+            "{{ ivec2 tapPx = clamp(ivec2(int(floor(px.x + {} * rPx + 0.5)), \
+             int(floor(px.y + {} * rPx + 0.5))), ivec2(0, 0), lastPx);\n\
+             cone += 0.09375 * texelFetch(combinedTex, tapPx, 0).rgb;\n\
+             panel += 0.09375 * unpackColor(texelFetch(gEmissive, tapPx, 0)) \
+             * texelFetch(gNormal, tapPx, 0).a; }}\n",
             f6(dirs[i][0]), f6(dirs[i][1])
         ));
         i += 1;
@@ -102,7 +106,9 @@ pub fn hiz_march_src(p: &WelcomeParams) -> String {
          layout(set = 0, binding = 1) uniform sampler2D gNormal;\n\
          layout(set = 0, binding = 2) uniform sampler2D hizMip;\n\
          layout(set = 0, binding = 3) uniform sampler2D combinedTex;\n\
+         layout(set = 0, binding = 4) uniform sampler2D gEmissive;\n\
          layout(location = 0) out vec4 oMarch;\n\
+         vec3 unpackColor(vec4 q) {{ return q.rgb * exp2(q.a * 3.0); }}\n\
          {unpack}\
          vec3 fogGlowLight(vec3 rayDir, float depthZ,\n\
          vec3 lightPos, vec3 lightDir, vec3 lightColor,\n\
@@ -169,16 +175,19 @@ pub fn hiz_march_src(p: &WelcomeParams) -> String {
          float hitDist = t * {max_dist};\n\
          float rPx = clamp({focal} * rough * {cone_scale} * hitDist\n\
          / max(rayZ, 0.05), 0.0, {cone_max});\n\
-         vec3 cone = 0.25 * texelFetch(combinedTex,\n\
-         clamp(ivec2(int(floor(px.x + 0.5)), int(floor(px.y + 0.5))),\n\
-         ivec2(0, 0), lastPx), 0).rgb;\n\
+         ivec2 centrePx = clamp(ivec2(int(floor(px.x + 0.5)),\n\
+         int(floor(px.y + 0.5))), ivec2(0, 0), lastPx);\n\
+         vec3 cone = 0.25 * texelFetch(combinedTex, centrePx, 0).rgb;\n\
+         vec3 panel = 0.25 * unpackColor(texelFetch(gEmissive, centrePx, 0))\n\
+         * texelFetch(gNormal, centrePx, 0).a;\n\
          {taps}\
          vec3 rayDir = normalize(vec3(\n\
          (px.x - 427.0) / {focal},\n\
          -(px.y - 240.0) / {focal}, 1.0));\n\
          vec3 glow = vec3(0.0, 0.0, 0.0);\n\
          {glow_calls}\
-         cone = max(cone - glow * {glow_keep},\n\
+         float panelK = exp(-pow({fog} * surfZ, 2.0)) * {panel_keep};\n\
+         cone = max(cone - glow * {glow_keep} - panel * panelK,\n\
          vec3(0.0, 0.0, 0.0));\n\
          float edge = min(min(px.x, px.y),\n\
          min({w} - 1.0 - px.x, {h} - 1.0 - px.y));\n\
@@ -213,6 +222,7 @@ pub fn hiz_march_src(p: &WelcomeParams) -> String {
         taps = taps,
         glow_calls = glow_calls,
         glow_keep = f6(1.0 - hiz_march::SSR_FOG_GLOW_SCALE),
+        panel_keep = f6(1.0 - hiz_march::SSR_PANEL_EMISSIVE_RETAINED),
         fog = f6(p.fog),
         area_sat = f6(composite::AREA_LIGHT_SATURATION),
         glow_steps = f6(composite::FOG_GLOW_STEPS as f32),
@@ -363,6 +373,7 @@ pub fn check_hiz_march(
     gpu_normal: &Vec<[f32; 4]>,
     gpu_spec: &Vec<[f32; 4]>,
     gpu_combined: &Vec<[f32; 4]>,
+    gpu_emissive: &Vec<[f32; 4]>,
     gpu_planar: &Vec<[f32; 4]>,
     gpu_march: &Vec<[f32; 4]>,
     gpu_denoise: &Vec<[f32; 4]>,
@@ -377,6 +388,23 @@ pub fn check_hiz_march(
         .iter()
         .map(|c| gbuffer::normal_unpack([c[0], c[1]]))
         .collect();
+    // Light-panel emissive per pixel (emissive *
+    // normal.a flag): CPU march subtracts its cone.
+    let mut panel_emissive: Vec<[f32; 4]> = Vec::new();
+    let mut panel_px = 0usize;
+    let mut panel_lum_sum = 0.0f32;
+    let mut pi = 0usize;
+    while pi < gpu_emissive.len() {
+        let flag = gpu_normal[pi][3].clamp(0.0, 1.0);
+        let e = gbuffer::closure_color_unpack(gpu_emissive[pi]);
+        let p = [e[0] * flag, e[1] * flag, e[2] * flag, 0.0];
+        if flag > 0.5 {
+            panel_px += 1;
+            panel_lum_sum += lum(p);
+        }
+        panel_emissive.push(p);
+        pi += 1;
+    }
     let glow = hiz_march::MarchGlow {
         sigma: params.fog,
         light_pos: params.light_pos,
@@ -419,8 +447,8 @@ pub fn check_hiz_march(
                     );
                     expect = hiz_march::march_pixel(
                         pos, normals[idx], header[2], mip1,
-                        gpu_combined, &glow, params.focal,
-                        params.near, params.far, w, h,
+                        gpu_combined, &panel_emissive, &glow,
+                        params.focal, params.near, params.far, w, h,
                     );
                 }
             }
@@ -468,11 +496,13 @@ pub fn check_hiz_march(
     let march_report = format!(
         "hiz raymarch (mip{} max-depth, step {:.0}px cap {} \
          dist {:.0}m thickness {:.2}m rough<={:.1}, \
-         roughness-cone disc r<= {:.0}px, alpha=confidence): \
+         roughness-cone disc r<= {:.0}px, alpha=confidence, \
+         cone subtracts light-panel emissive normal.a): \
          covered={} gated={} gpu_hits={} cpu_hits={} \
          hit_agree={:.4} rad_diff_mean={:.6} \
          rad_diff_max={:.6} hit_mean_lum={:.6} \
-         conf_mean={:.4}; evidence {}",
+         conf_mean={:.4} panel_px={} panel_mean_lum={:.4}; \
+         evidence {}",
         hiz_march::MARCH_MIP,
         hiz_march::MARCH_STEP_PX,
         hiz_march::MARCH_MAX_STEPS,
@@ -489,12 +519,15 @@ pub fn check_hiz_march(
         rad_diff_max,
         hit_lum_sum / gpu_hits.max(1) as f32,
         conf_sum / gpu_hits.max(1) as f32,
+        panel_px,
+        panel_lum_sum / panel_px.max(1) as f32,
         path,
     );
     if gpu_hits < 1000
         || cpu_hits < 1000
         || agree_frac < 0.98
         || rad_diff_mean > 0.01
+        || panel_px < 1000
     {
         return Err(format!("hiz march gate tripped: {}", march_report));
     }
