@@ -1,0 +1,242 @@
+// GPU DOF arms (line6): legacy gather/scatter,
+// polygon-blades scatter, and tile flatten/dilate
+// bound pruning, each drawn on SwiftShader Vulkan
+// and asserted against the CPU executor
+// (exec_dof). Split from gpu_run.rt by the 1000-line
+// rule; own GLSL in gpu_shaders, GPL not copied,
+// output only into build/, bob traced sole
+// acceptance.
+
+use crate::exec_dof::{
+    dof_tile_bounds, execute_dof_cpu, DofExecParams,
+};
+use crate::gpu_pass::{
+    r32f_bytes, rgba16f_bytes, GpuOutcome, PostGpu,
+    FORMAT_R32F, FORMAT_RGBA16F,
+};
+use crate::gpu_scene::{
+    dof_scene, gradient_energy, image_of_gpu,
+    mae_max_rgb, rgba_of, Checks,
+};
+use crate::image::{mean_abs_error, Image};
+use crate::params::PostResult;
+
+fn post<T>(r: PostResult<T>) -> Result<T, GpuOutcome> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(e) => Err(GpuOutcome::Err(String::from(e.msg))),
+    }
+}
+
+fn write_ppm(
+    img: &Image,
+    out_dir: &str,
+    name: &str,
+) -> Result<(), GpuOutcome> {
+    let path = format!("{}/{}", out_dir, name);
+    post(img.write_ppm(path.as_str()))
+}
+
+pub fn run_dof(
+    gpu: &mut PostGpu,
+    words: &[u32],
+    out_dir: &str,
+    checks: &mut Checks,
+    report: &mut String,
+) -> Result<(), GpuOutcome> {
+    let (w, h) = (128u32, 72u32);
+    let (img, coc) = post(dof_scene(w, h))?;
+    let params = DofExecParams {
+        max_radius: 8.0,
+        gather_samples: 64,
+        scatter_coc_threshold: 4.0,
+        scatter_color_threshold: 1.0,
+        blades: 0.0,
+        rotation: 0.0,
+        tile_size: 0,
+    };
+    // Polygon blades gate: in-between values loud on
+    // the CPU face that feeds the GPU uniform.
+    let mut bad_blades = params;
+    bad_blades.blades = 2.0;
+    checks.check(
+        bad_blades.validate().is_err(),
+        "dof blades in (0,3) loud, never circularized",
+    );
+    let (cpu, stats) = post(execute_dof_cpu(&img, &coc, params))?;
+    let color_img = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&rgba_of(&img, 1.0))[..], "dof color")?;
+    let coc_img = gpu.upload_image(
+        FORMAT_R32F, w, h, &r32f_bytes(&coc[..])[..], "dof coc")?;
+    // Tile flatten/dilate bound field (binding 3);
+    // legacy/bladed arms pass tile_size=0 and never
+    // sample it, tile arm below enables it.
+    let tile_field = post(dof_tile_bounds(
+        &coc, w, h, 8, params.max_radius))?;
+    let tile_img = gpu.upload_image(
+        FORMAT_R32F, tile_field.tiles_w, tile_field.tiles_h,
+        &r32f_bytes(&tile_field.bounds[..])[..],
+        "dof tile bounds")?;
+    let mut out_img = gpu.create_output(w, h, "dof out")?;
+    let uniform: [f32; 12] = [
+        w as f32, h as f32, 8.0, 64.0,
+        4.0, 1.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 0.0,
+    ];
+    let pixels = gpu.run_pass(
+        words, uniform, &[&color_img, &coc_img, &tile_img],
+        &mut out_img, true, "dof gather/scatter")?
+        .ok_or_else(|| GpuOutcome::Err(String::from(
+            "dof readback missing")))?;
+    let (mae, max_e) = mae_max_rgb(&pixels, &cpu);
+    let gpu_img = post(image_of_gpu(&pixels, w, h))?;
+    let grad_in = gradient_energy(&img);
+    let grad_gpu = gradient_energy(&gpu_img);
+    let grad_cpu = gradient_energy(&cpu);
+    // Sharp band interior (y 32..40, away from band edges
+    // by more than max_radius) must stay near-identity.
+    let mut sharp_mae = 0.0;
+    let mut sharp_n = 0u64;
+    let mut y = 32u32;
+    while y < 40 {
+        let mut x = 16u32;
+        while x < w - 16 {
+            let g = gpu_img.get(x, y);
+            let s = img.get(x, y);
+            sharp_mae += (g[0] - s[0]).abs()
+                + (g[1] - s[1]).abs() + (g[2] - s[2]).abs();
+            sharp_n += 3;
+            x += 1;
+        }
+        y += 1;
+    }
+    sharp_mae /= sharp_n as f64;
+    report.push_str(&format!(
+        "dof gpu-vs-cpu mae={:.6} max={:.6} grad in={:.6} \
+         gpu={:.6} cpu={:.6} sharp_mae={:.6} \
+         scatter_sources={} energy {:.4}->{:.4}\n",
+        mae, max_e, grad_in, grad_gpu, grad_cpu, sharp_mae,
+        stats.scatter_sources, stats.scatter_energy_in,
+        stats.scatter_energy_out
+    ));
+    checks.check(mae < 0.01, "dof gpu-vs-cpu MAE < 0.01");
+    checks.check(max_e < 0.08, "dof gpu-vs-cpu max err < 0.08");
+    checks.check(
+        grad_gpu < grad_in * 0.65,
+        "dof gpu gradient energy drops >35% vs input");
+    checks.check(
+        (grad_gpu - grad_cpu).abs() < grad_cpu * 0.25,
+        "dof gpu gradient energy within 25% of cpu");
+    checks.check(
+        sharp_mae < 0.01, "dof gpu sharp band near-identity");
+    // Bladed arm: same scene/buffers, hexagon scatter
+    // sprites rotated 0.3 rad, GPU vs CPU polygon form.
+    let mut bladed = params;
+    bladed.blades = 6.0;
+    bladed.rotation = 0.3;
+    let (cpu_b, stats_b) =
+        post(execute_dof_cpu(&img, &coc, bladed))?;
+    let uniform_b: [f32; 12] = [
+        w as f32, h as f32, 8.0, 64.0,
+        4.0, 1.0, 1.0, 6.0,
+        0.3, 0.0, 0.0, 0.0,
+    ];
+    let pixels_b = gpu.run_pass(
+        words, uniform_b, &[&color_img, &coc_img, &tile_img],
+        &mut out_img, true, "dof bladed gather/scatter")?
+        .ok_or_else(|| GpuOutcome::Err(String::from(
+            "dof bladed readback missing")))?;
+    // Tile arm: same scene/buffers, tile bound
+    // pruning on (u.c.y=8). Exact mechanism: GPU
+    // tile output must match GPU legacy and CPU
+    // tile, while CPU stats prove taps were pruned.
+    let mut tiled = params;
+    tiled.tile_size = 8;
+    let (cpu_t, stats_t) =
+        post(execute_dof_cpu(&img, &coc, tiled))?;
+    let uniform_t: [f32; 12] = [
+        w as f32, h as f32, 8.0, 64.0,
+        4.0, 1.0, 1.0, 0.0,
+        0.0, 8.0, 0.0, 0.0,
+    ];
+    let pixels_t = gpu.run_pass(
+        words, uniform_t,
+        &[&color_img, &coc_img, &tile_img],
+        &mut out_img, true, "dof tile gather/scatter")?
+        .ok_or_else(|| GpuOutcome::Err(String::from(
+            "dof tile readback missing")))?;
+    gpu.destroy_image(&color_img);
+    gpu.destroy_image(&coc_img);
+    gpu.destroy_image(&tile_img);
+    gpu.destroy_image(&out_img);
+    let (mae_b, max_b) = mae_max_rgb(&pixels_b, &cpu_b);
+    let gpu_b = post(image_of_gpu(&pixels_b, w, h))?;
+    let shape_mae = post(mean_abs_error(&gpu_b, &gpu_img))?;
+    let energy_ratio = if stats.scatter_energy_out > 0.0 {
+        stats_b.scatter_energy_out
+            / stats.scatter_energy_out
+    } else {
+        0.0
+    };
+    report.push_str(&format!(
+        "dof-bladed blades=6 rotation=0.3 gpu-vs-cpu \
+         mae={:.6} max={:.6} shape_mae_vs_circular={:.6} \
+         scatter energy {:.4}->{:.4} ratio_vs_circular=\
+         {:.4}\n",
+        mae_b, max_b, shape_mae,
+        stats_b.scatter_energy_in,
+        stats_b.scatter_energy_out, energy_ratio
+    ));
+    checks.check(
+        mae_b < 0.01, "dof bladed gpu-vs-cpu MAE < 0.01");
+    checks.check(
+        max_b < 0.08, "dof bladed gpu-vs-cpu max < 0.08");
+    checks.check(
+        shape_mae > 0.0003,
+        "dof bladed shape truly differs from circular");
+    checks.check(
+        energy_ratio > 0.95 && energy_ratio < 1.05
+            && stats_b.scatter_energy_out > 0.0,
+        "dof bladed scatter energy conserved nonzero");
+    let (mae_t, max_t) = mae_max_rgb(&pixels_t, &cpu_t);
+    let gpu_t = post(image_of_gpu(&pixels_t, w, h))?;
+    let tile_vs_legacy =
+        post(mean_abs_error(&gpu_t, &gpu_img))?;
+    let total_taps = 2 * 64 * (w * h) as u64;
+    let pruned_frac = stats_t.tile_taps_pruned as f64
+        / total_taps as f64;
+    report.push_str(&format!(
+        "dof-tile tile8 bound_mean={:.4} bound_max={:.4} \
+         gpu-vs-cpu mae={:.6} max={:.6} \
+         tile_vs_legacy_gpu_mae={:.6} taps pruned={}/{} \
+         ({:.4}) examined={} fallback_px={}\n",
+        tile_field.bound_mean(), tile_field.bound_max(),
+        mae_t, max_t, tile_vs_legacy,
+        stats_t.tile_taps_pruned, total_taps, pruned_frac,
+        stats_t.tile_taps_examined,
+        stats_t.tile_fallback_pixels
+    ));
+    checks.check(
+        mae_t < 0.01 && max_t < 0.08,
+        "dof tile gpu-vs-cpu MAE/max within gates");
+    checks.check(
+        tile_vs_legacy < 0.0001,
+        "dof tile gpu exact vs legacy gpu");
+    checks.check(
+        pruned_frac > 0.05
+            && stats_t.tile_taps_examined < total_taps,
+        "dof tile prunes real tap fraction");
+    let mut bad_tile = params;
+    bad_tile.tile_size = 1;
+    checks.check(
+        bad_tile.validate().is_err(),
+        "dof tile_size 1 loud, never legacy fallback");
+    write_ppm(&img, out_dir, "eevee-post-gpu-dof-input.ppm")?;
+    write_ppm(&gpu_img, out_dir, "eevee-post-gpu-dof-output.ppm")?;
+    write_ppm(&cpu, out_dir, "eevee-post-gpu-dof-cpu.ppm")?;
+    write_ppm(
+        &gpu_b, out_dir, "eevee-post-gpu-dof-bladed.ppm")?;
+    Ok(())
+}
+

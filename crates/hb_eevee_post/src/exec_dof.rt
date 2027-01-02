@@ -24,6 +24,26 @@
 // shaped when blades >= 3, via dof::circle_to_polygon_radius),
 // normalized by the full disk pixel count: energy is
 // preserved for interior sources, clipped at image borders.
+//
+// Tile flatten/dilate (line6): per-tile max |coc|
+// (flatten), dilated over the tile ring the gather
+// kernel can reach, gives a per-pixel bound B on every
+// reachable sample |coc|. A tap at spiral radius
+// r > B + 0.5 has coverage clamp(|coc|-r+0.5,0,1)
+// identically 0, so pruning it is exact, not an
+// approximation -- sharp interiors skip nearly the
+// whole kernel. One subtlety: the fg layer also
+// tracks max_fg over all kernel texels (alpha
+// denominator), including zero-coverage ones; when
+// pruned taps could still raise max_fg above the kept
+// value (and fg weight is nonzero, so alpha uses it),
+// the pruned taps are rescanned for max_fg only
+// (counted as tile fallback). Tile-on output is thus
+// bit-exact vs the legacy full gather; tile_size=0
+// is the legacy form. Flatten/dilate runs host-side
+// (compute form stays BLOCKED in the registry); the
+// GPU gather consumes the same bound field as a
+// texture (gpu_shaders DOF, binding 3).
 
 use crate::dof::{
     circle_to_polygon_radius, DOF_SCATTER_COC_THRESHOLD,
@@ -48,6 +68,10 @@ pub struct DofExecParams {
     /// 0 = circular.
     pub blades: f64,
     pub rotation: f64,
+    /// Tile flatten/dilate bound size in pixels
+    /// (upstream DOF_TILES_SIZE = 8); 0 = legacy full
+    /// gather. Exact pruning either way (file header).
+    pub tile_size: u32,
 }
 
 impl DofExecParams {
@@ -59,6 +83,7 @@ impl DofExecParams {
             scatter_color_threshold: 1.0,
             blades: 0.0,
             rotation: 0.0,
+            tile_size: 8,
         }
     }
     pub fn validate(self) -> PostResult<()> {
@@ -87,6 +112,15 @@ impl DofExecParams {
                 "hb_eevee_post: dof exec blades must be \
                  0 (circular) or >= 3 (polygon)"));
         }
+        // tile_size 1 is a degenerate flatten (no tile
+        // to flatten); > 64 dilates the bound to the
+        // frame max everywhere. Both loud, never a
+        // silent legacy fallback.
+        if self.tile_size == 1 || self.tile_size > 64 {
+            return Err(post_err(
+                "hb_eevee_post: dof exec tile_size must \
+                 be 0 (legacy) or in [2,64]"));
+        }
         Ok(())
     }
 }
@@ -101,6 +135,153 @@ pub struct DofExecStats {
     pub scatter_energy_in: f64,
     /// Sum actually deposited (<= in; border clipping).
     pub scatter_energy_out: f64,
+    /// Gather offset taps examined (both layers,
+    /// including max_fg fallback rescans).
+    pub tile_taps_examined: u64,
+    /// Gather offset taps pruned by the tile bound
+    /// (zero-coverage by construction; 0 when legacy).
+    pub tile_taps_pruned: u64,
+    /// Pixels whose fg layer rescanned pruned taps
+    /// for an exact max_fg (alpha denominator).
+    pub tile_fallback_pixels: u64,
+}
+
+/// Dilated per-tile |coc| bound field (flatten +
+/// dilate). bounds[ty*tiles_w+tx] bounds |coc| of
+/// every texel a gather kernel centered in that tile
+/// can reach.
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct DofTileField {
+    pub tile_size: u32,
+    pub tiles_w: u32,
+    pub tiles_h: u32,
+    pub bounds: Vec<f64>,
+}
+
+impl DofTileField {
+    pub fn bound_at(&self, x: u32, y: u32) -> f64 {
+        let tx = x / self.tile_size;
+        let ty = y / self.tile_size;
+        self.bounds[(ty * self.tiles_w + tx) as usize]
+    }
+    pub fn bound_mean(&self) -> f64 {
+        if self.bounds.is_empty() {
+            return 0.0;
+        }
+        let mut sum = 0.0;
+        let mut i = 0usize;
+        while i < self.bounds.len() {
+            sum += self.bounds[i];
+            i += 1;
+        }
+        sum / self.bounds.len() as f64
+    }
+    pub fn bound_max(&self) -> f64 {
+        let mut m = 0.0;
+        let mut i = 0usize;
+        while i < self.bounds.len() {
+            if self.bounds[i] > m {
+                m = self.bounds[i];
+            }
+            i += 1;
+        }
+        m
+    }
+}
+
+/// Flatten (per-tile max |coc|) + dilate over the
+/// tile ring covering the kernel reach: a rounded
+/// spiral offset moves at most floor(max_radius+0.5)
+/// texels per axis, i.e. ceil(reach/tile_size) tiles.
+/// Loud on bad tile_size / extent / non-finite coc.
+pub fn dof_tile_bounds(
+    coc: &Vec<f64>,
+    width: u32,
+    height: u32,
+    tile_size: u32,
+    max_radius: f64,
+) -> PostResult<DofTileField> {
+    if tile_size < 2 || tile_size > 64 {
+        return Err(post_err(
+            "hb_eevee_post: dof tile_size out of [2,64]"));
+    }
+    if width == 0 || height == 0
+        || coc.len() != (width * height) as usize
+        || !(max_radius > 0.0)
+        || !max_radius.is_finite()
+    {
+        return Err(post_err(
+            "hb_eevee_post: dof tile bounds extent/radius \
+             invalid"));
+    }
+    let tiles_w = (width + tile_size - 1) / tile_size;
+    let tiles_h = (height + tile_size - 1) / tile_size;
+    let mut flat: Vec<f64> =
+        vec![0.0; (tiles_w * tiles_h) as usize];
+    let mut y = 0u32;
+    while y < height {
+        let mut x = 0u32;
+        while x < width {
+            let c = coc[(y * width + x) as usize];
+            if !c.is_finite() {
+                return Err(post_err(
+                    "hb_eevee_post: dof tile coc \
+                     non-finite"));
+            }
+            let t = ((y / tile_size) * tiles_w
+                + x / tile_size) as usize;
+            if c.abs() > flat[t] {
+                flat[t] = c.abs();
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    let reach = (max_radius + 0.5).floor() as u32;
+    let ring = (reach + tile_size - 1) / tile_size;
+    let mut bounds: Vec<f64> =
+        vec![0.0; (tiles_w * tiles_h) as usize];
+    let mut ty = 0u32;
+    while ty < tiles_h {
+        let mut tx = 0u32;
+        while tx < tiles_w {
+            let mut m = 0.0;
+            let y0 = if ty > ring { ty - ring } else { 0 };
+            let x0 = if tx > ring { tx - ring } else { 0 };
+            let y1 = if ty + ring < tiles_h {
+                ty + ring
+            } else {
+                tiles_h - 1
+            };
+            let x1 = if tx + ring < tiles_w {
+                tx + ring
+            } else {
+                tiles_w - 1
+            };
+            let mut sy = y0;
+            while sy <= y1 {
+                let mut sx = x0;
+                while sx <= x1 {
+                    let v =
+                        flat[(sy * tiles_w + sx) as usize];
+                    if v > m {
+                        m = v;
+                    }
+                    sx += 1;
+                }
+                sy += 1;
+            }
+            bounds[(ty * tiles_w + tx) as usize] = m;
+            tx += 1;
+        }
+        ty += 1;
+    }
+    Ok(DofTileField {
+        tile_size,
+        tiles_w,
+        tiles_h,
+        bounds,
+    })
 }
 
 fn coverage(coc_abs: f64, dist: f64) -> f64 {
@@ -127,9 +308,15 @@ fn kernel_offsets(
 }
 
 /// Gather one layer. foreground=true keeps coc < -0.5
-/// samples, else coc >= -0.5. Returns (color, weight_sum,
-/// max_fg_coc_abs) with color normalized by weight_sum
-/// (zero weight -> black, caller composites).
+/// samples, else coc >= -0.5. Returns (color,
+/// weight_sum, max_fg_coc_abs, taps_examined,
+/// taps_pruned, max_fg_fallback) with color normalized
+/// by weight_sum (zero weight -> black, caller
+/// composites). bound < 0 = legacy full gather;
+/// bound >= 0 prunes taps with radius > bound + 0.5
+/// (zero coverage by construction, exact), with an
+/// fg max_fg fallback rescan when pruned taps could
+/// still raise max_fg (file header).
 fn gather_layer(
     img: &Image,
     coc: &Vec<f64>,
@@ -137,7 +324,8 @@ fn gather_layer(
     y: u32,
     offsets: &Vec<[f64; 3]>,
     foreground: bool,
-) -> ([f64; 3], f64, f64) {
+    bound: f64,
+) -> ([f64; 3], f64, f64, u64, u64, bool) {
     let mut acc = [0.0; 3];
     let mut w_sum = 0.0;
     let mut max_fg = 0.0;
@@ -156,9 +344,17 @@ fn gather_layer(
     if center_coc < -0.5 && center_coc.abs() > max_fg {
         max_fg = center_coc.abs();
     }
+    let mut examined = 0u64;
+    let mut pruned = 0u64;
     let mut i = 0usize;
     while i < offsets.len() {
         let o = offsets[i];
+        if bound >= 0.0 && o[2] > bound + 0.5 {
+            pruned += 1;
+            i += 1;
+            continue;
+        }
+        examined += 1;
         let sx = (x as f64 + o[0]).round() as i32;
         let sy = (y as f64 + o[1]).round() as i32;
         if sx >= 0
@@ -184,12 +380,48 @@ fn gather_layer(
         }
         i += 1;
     }
+    // Exact max_fg: pruned taps have zero coverage
+    // but legacy still let them raise max_fg (alpha
+    // denominator). Rescan them for max_fg only when
+    // alpha will actually use it (fg layer, nonzero
+    // fg weight) and the bound says they could raise
+    // it. Otherwise the kept max_fg is already exact
+    // (bound <= max_fg) or unused (alpha = 0).
+    let mut fallback = false;
+    if foreground
+        && pruned > 0
+        && w_sum > 0.0
+        && bound > max_fg
+    {
+        fallback = true;
+        let mut j = 0usize;
+        while j < offsets.len() {
+            let o = offsets[j];
+            if o[2] > bound + 0.5 {
+                examined += 1;
+                let sx = (x as f64 + o[0]).round() as i32;
+                let sy = (y as f64 + o[1]).round() as i32;
+                if sx >= 0
+                    && sy >= 0
+                    && sx < img.width as i32
+                    && sy < img.height as i32
+                {
+                    let c =
+                        coc[img.index(sx as u32, sy as u32)];
+                    if c < -0.5 && c.abs() > max_fg {
+                        max_fg = c.abs();
+                    }
+                }
+            }
+            j += 1;
+        }
+    }
     if w_sum > 0.0 {
         acc[0] /= w_sum;
         acc[1] /= w_sum;
         acc[2] /= w_sum;
     }
-    (acc, w_sum, max_fg)
+    (acc, w_sum, max_fg, examined, pruned, fallback)
 }
 
 /// Expected foreground weight sum if the whole kernel were
@@ -341,6 +573,18 @@ pub fn execute_dof_cpu(
         i += 1;
     }
     let offsets = kernel_offsets(p.max_radius, p.gather_samples);
+    // Tile bound field, or None for the legacy form.
+    let tiles = if p.tile_size > 0 {
+        Some(dof_tile_bounds(
+            coc,
+            img.width,
+            img.height,
+            p.tile_size,
+            p.max_radius,
+        )?)
+    } else {
+        None
+    };
     let mut out = Image::new(img.width, img.height)?;
     let mut stats = DofExecStats {
         foreground_pixels: 0,
@@ -349,6 +593,9 @@ pub fn execute_dof_cpu(
         scatter_sources: 0,
         scatter_energy_in: 0.0,
         scatter_energy_out: 0.0,
+        tile_taps_examined: 0,
+        tile_taps_pruned: 0,
+        tile_fallback_pixels: 0,
     };
     let mut y = 0u32;
     while y < img.height {
@@ -362,10 +609,21 @@ pub fn execute_dof_cpu(
             } else {
                 stats.sharp_pixels += 1;
             }
-            let (bg, bg_w, _) =
-                gather_layer(img, coc, x, y, &offsets, false);
-            let (fg, fg_w, max_fg) =
-                gather_layer(img, coc, x, y, &offsets, true);
+            let bound = match &tiles {
+                Some(t) => t.bound_at(x, y),
+                None => -1.0,
+            };
+            let (bg, bg_w, _, bg_ex, bg_pr, _) =
+                gather_layer(
+                    img, coc, x, y, &offsets, false, bound);
+            let (fg, fg_w, max_fg, fg_ex, fg_pr, fb) =
+                gather_layer(
+                    img, coc, x, y, &offsets, true, bound);
+            stats.tile_taps_examined += bg_ex + fg_ex;
+            stats.tile_taps_pruned += bg_pr + fg_pr;
+            if fb {
+                stats.tile_fallback_pixels += 1;
+            }
             // Background hole (solid fg): bg layer empty,
             // composite is pure fg via alpha below.
             let bg_col = if bg_w > 0.0 {
@@ -426,6 +684,7 @@ pub fn run_dof_blades_checks() -> PostResult<usize> {
         scatter_color_threshold: 1.0,
         blades: 0.0,
         rotation: 0.0,
+        tile_size: 0,
     };
     let (circ, circ_stats) =
         execute_dof_cpu(&img, &coc, base)?;
@@ -479,5 +738,179 @@ pub fn run_dof_blades_checks() -> PostResult<usize> {
             && tri.validate().is_ok()
             && execute_dof_cpu(&img, &coc, bad).is_err(),
         "dof blades gate loud")?;
+    Ok(n)
+}
+
+/// Tile flatten/dilate checks (line6): tile-on must
+/// be bit-exact vs legacy (pruned taps are
+/// zero-coverage; max_fg fallback keeps the alpha
+/// denominator exact), prune a real tap fraction,
+/// and reject degenerate tile sizes loudly.
+pub fn run_dof_tile_checks() -> PostResult<usize> {
+    fn check(
+        cond: bool,
+        what: &'static str,
+    ) -> PostResult<usize> {
+        if cond {
+            Ok(1)
+        } else {
+            Err(post_err(what))
+        }
+    }
+    fn bit_exact(a: &Image, b: &Image) -> bool {
+        if a.width != b.width || a.height != b.height {
+            return false;
+        }
+        let mut i = 0usize;
+        while i < a.pixels.len() {
+            if a.pixels[i] != b.pixels[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+    let mut n = 0usize;
+    // Banded scene: bg coc +8 / sharp 0 / fg -8, one
+    // bright bg texel so scatter runs in both arms.
+    let (w, h) = (128u32, 72u32);
+    let mut img = Image::new(w, h)?;
+    let mut coc: Vec<f64> = vec![0.0; (w * h) as usize];
+    let mut y = 0u32;
+    while y < h {
+        let mut x = 0u32;
+        while x < w {
+            let v = ((x * 7 + y * 13) % 17) as f64 / 17.0;
+            img.set(x, y, [v, 1.0 - v, 0.25 + 0.5 * v]);
+            coc[(y * w + x) as usize] = if y < 24 {
+                8.0
+            } else if y < 48 {
+                0.0
+            } else {
+                -8.0
+            };
+            x += 1;
+        }
+        y += 1;
+    }
+    img.set(64, 12, [4.0, 4.0, 4.0]);
+    let legacy = DofExecParams {
+        max_radius: 8.0,
+        gather_samples: 64,
+        scatter_coc_threshold: 4.0,
+        scatter_color_threshold: 1.0,
+        blades: 0.0,
+        rotation: 0.0,
+        tile_size: 0,
+    };
+    let (leg_img, leg_stats) =
+        execute_dof_cpu(&img, &coc, legacy)?;
+    let mut tiled = legacy;
+    tiled.tile_size = 8;
+    let (tile_img, tile_stats) =
+        execute_dof_cpu(&img, &coc, tiled)?;
+    n += check(
+        bit_exact(&leg_img, &tile_img)
+            && tile_stats.scatter_energy_out
+                == leg_stats.scatter_energy_out
+            && tile_stats.scatter_energy_out > 0.0,
+        "dof tile8 bit-exact vs legacy, scatter kept")?;
+    let mut tiled4 = legacy;
+    tiled4.tile_size = 4;
+    let (tile4_img, _) =
+        execute_dof_cpu(&img, &coc, tiled4)?;
+    n += check(
+        bit_exact(&leg_img, &tile4_img),
+        "dof tile4 bit-exact vs legacy")?;
+    // Sharp-interior tiles prune nearly the whole
+    // kernel; banded scene overall prunes > 5% of
+    // taps, legacy prunes none.
+    let total_taps = 2 * 64 * (w * h) as u64;
+    n += check(
+        leg_stats.tile_taps_pruned == 0
+            && tile_stats.tile_taps_pruned * 20 > total_taps
+            && tile_stats.tile_taps_examined < total_taps,
+        "dof tile prunes real tap fraction")?;
+    // Fallback oracle: small fg coc -1 at center, a
+    // lone fg coc -8 texel at (24,30) reachable only
+    // by a pruned tap (offset i=100, r=10.63 > bound
+    // 8 + 0.5). Legacy max_fg = 8 inflates the alpha
+    // denominator; tile must rescan to stay exact.
+    let mut fimg = Image::new(41, 41)?;
+    let mut fcoc: Vec<f64> = vec![8.0; 41 * 41];
+    let mut fy = 0u32;
+    while fy < 41 {
+        let mut fx = 0u32;
+        while fx < 41 {
+            fimg.set(fx, fy, [0.0, 0.0, 1.0]);
+            fx += 1;
+        }
+        fy += 1;
+    }
+    fimg.set(20, 20, [1.0, 0.0, 0.0]);
+    fimg.set(24, 30, [1.0, 0.0, 0.0]);
+    fcoc[20 * 41 + 20] = -1.0;
+    fcoc[30 * 41 + 24] = -8.0;
+    let mut flegacy = legacy;
+    flegacy.max_radius = 12.0;
+    flegacy.gather_samples = 128;
+    let (f_leg, _) =
+        execute_dof_cpu(&fimg, &fcoc, flegacy)?;
+    let mut ftiled = flegacy;
+    ftiled.tile_size = 8;
+    let (f_tile, f_stats) =
+        execute_dof_cpu(&fimg, &fcoc, ftiled)?;
+    n += check(
+        bit_exact(&f_leg, &f_tile)
+            && f_stats.tile_fallback_pixels > 0,
+        "dof tile max_fg fallback exact")?;
+    // Bound oracle: flatten + dilate ring reach.
+    let mut bcoc: Vec<f64> = vec![0.0; 16 * 16];
+    bcoc[0] = 6.0;
+    bcoc[15 * 16 + 15] = -3.0;
+    let field = dof_tile_bounds(&bcoc, 16, 16, 4, 4.0)?;
+    n += check(
+        field.tiles_w == 4
+            && field.bound_at(0, 0) == 6.0
+            && field.bound_at(5, 5) == 6.0
+            && field.bound_at(15, 15) == 3.0
+            && field.bound_at(9, 1) == 0.0
+            && field.bound_max() == 6.0,
+        "dof tile bound flatten/dilate oracle")?;
+    // All-sharp field: every tap pruned, exact
+    // identity (center sample only).
+    let sharp_coc: Vec<f64> = vec![0.0; (w * h) as usize];
+    let (sharp_img, sharp_stats) =
+        execute_dof_cpu(&img, &sharp_coc, tiled)?;
+    n += check(
+        bit_exact(&img, &sharp_img)
+            && sharp_stats.tile_taps_pruned == total_taps
+            && sharp_stats.tile_taps_examined == 0,
+        "dof tile all-sharp identity, all taps pruned")?;
+    // Gates: degenerate/oversize tile, bad extent,
+    // NaN coc all loud; 0/2/64 accepted.
+    let mut bad1 = legacy;
+    bad1.tile_size = 1;
+    let mut bad65 = legacy;
+    bad65.tile_size = 65;
+    let mut ok2 = legacy;
+    ok2.tile_size = 2;
+    let mut ok64 = legacy;
+    ok64.tile_size = 64;
+    let mut nan_coc = bcoc.clone();
+    nan_coc[3] = f64::NAN;
+    n += check(
+        bad1.validate().is_err()
+            && bad65.validate().is_err()
+            && ok2.validate().is_ok()
+            && ok64.validate().is_ok()
+            && execute_dof_cpu(&img, &coc, bad1).is_err()
+            && dof_tile_bounds(&bcoc, 16, 16, 1, 4.0)
+                .is_err()
+            && dof_tile_bounds(&bcoc, 8, 16, 4, 4.0)
+                .is_err()
+            && dof_tile_bounds(&nan_coc, 16, 16, 4, 4.0)
+                .is_err(),
+        "dof tile gates loud")?;
     Ok(n)
 }
