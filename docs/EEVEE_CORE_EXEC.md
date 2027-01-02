@@ -1831,6 +1831,64 @@ Blinn 无 ms 瓣、LTC/envAtlas/GPU glare loud
 blocked、真 GPU 未验；eevee 帧只落 build/，
 不进 preview/台账，bob traced 唯一验收。
 
+## shade_pixel env specular share（线1 s40，2027-01-02）
+
+诊断先行（基线复现 s39：welcome (70.5,67.8,61.9)
+bright 12.11/core 4.95/halo 5.89/dark 31.08、MAE
+(28.34,27.71,27.96) vs bob traced (70.4,71.4,60.1)
+14.95/4.69/6.19/28.29，checksum 与 s39 同）：compose
+indirect 在主 GBuffer 计 env specular（Schlick
+F(ndv) 金属 F0 染色 x 镜像方向 directional
+env_specular x ENV_SPEC_SCALE 粗糙阻尼、coat share
+嵌套 s37/s39），lib shade_pixel 层（双场景携带的
+平面反射层 + executor welcome 光栅）只有 env/bounce
+diffuse 出口（s38），env specular 全缺。反射层里
+body 轮廓 ndv~0.2 的 F~0.36 env 份额从未入层，
+而 diffuse 出口已付 (1-F)，能量账单边（同 s39
+base ms 形态）。量级预估小（env tint ~0.13、
+weight ~0.26、reflection gain 0.5625），不以 gain
+凑数。
+
+机制（Eevee GPL/BSL 一行不抄）：新 lib 模块
+`env_specular`（ENV_SPEC_SCALE 单源迁入、compose
+re-export 主/反射层同价；env_spec_weight 粗糙阻尼、
+base_f0 金属染色、schlick_rgb、env_specular_term
+base 份额穿 coat 衰减 + coat share 嵌套，与 compose
+indirect 同式，E_total env share 维持 s39 mode2
+否决）；shade_pixel_view 接入（镜像方向
+env_specular@roughness + coat@COAT_ROUGHNESS）；
+WelcomeScene.shade_env_spec + cfg
+shade_env_spec_mode + CLI factorial arg21（0=旧
+diffuse-exit-only 精确 legacy、1=默认双场景）。
+
+真编译真跑（SwiftShader 软件 Vulkan 非真 GPU，
+854x480 2 samples 同二进制 factorial、core
+selftest 246->253（env_specular 6 + exec 负向探针
+on>off）、GPU/CPU exact 100% max_byte_diff 1
+双场景、mode0 welcome checksum 与基线精确一致、
+car mode0 与 s39 数精确一致、坏 ICD exit3 loud
+BLOCKED 帧 mtime 不变）：welcome mode0
+12.11/4.95/5.89/31.08 -> mode1 (70.6,67.8,61.9)
+bright/core/halo 不变、dark 31.06 向 bob、MAE
+(28.33,27.71,27.97) R 降 B 微涨登记，bloom
+mean_added G 0.03631 不变非零、reflect 39484px；
+car mode0 (60.3,47.5,38.7) 13.24/2.13/4.95/
+59.79 MAE (33.18,26.26,22.63) -> mode1
+(60.5,47.7,38.8) bright 13.25 向 bob 15.81、
+dark 59.66 远离 bob 62.21 登记、MAE
+(33.05,26.19,22.57) 三通道全降，bloom
+mean_added G 0.02792 不变非零、reflect 154221px。
+全量八线 selftest 被他线 deferred WIP
+（composite weights/identity）挡住登记，筛选口径
+sibling SKIPPED 不冒充全 probe。残余：bright
+-2.84 面板偶极、G -3.6、dark +2.77、sheen 无
+GBuffer 通道、反射 shade_pixel Blinn 无 ms 瓣、
+shade_pixel 金属 diffuse 分区未消费（env specular
+已金属染色、diffuse kill 未接，登记）、LTC/
+envAtlas/GPU glare loud blocked、真 GPU 未验；
+eevee 帧只落 build/，不进 preview/台账，bob
+traced 唯一验收。
+
 ## blocked 残余（不注水）
 
 - GPU shading/capture/postfx 步执行（deferred/background/volume/

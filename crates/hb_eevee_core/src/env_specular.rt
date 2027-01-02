@@ -1,0 +1,225 @@
+// hb_eevee_core env_specular: environment specular
+// share for the lib shade_pixel layer (eevee branch,
+// line 1/8, s40).
+//
+// Diagnosis: compose indirect prices env specular on
+// the primary GBuffer (Schlick F(ndv) with metallic
+// F0 tint x directional env_specular along the mirror
+// direction x ENV_SPEC_SCALE roughness damping, coat
+// share nested at coat roughness, s37/s39), but the
+// lib shade_pixel layer -- the planar reflection
+// layer both scenes carry forward, plus the executor
+// welcome raster -- priced env/bounce diffuse exit
+// only (s38) and no env specular at all. The reflected
+// body in the welcome floor and the reflected car in
+// the showroom platform therefore lost the interface
+// reflection share the primary surface keeps: at body
+// silhouette ndv ~0.2, F ~0.36 of the env radiance
+// along the mirror direction never entered the
+// reflection layer, while diffuse exit already paid
+// (1 - F) for it (s38) -- the energy ledger was
+// exactly as base ms was before s39.
+//
+// Model (public radiometry, own semantics; Eevee
+// GPL/BSL nothing copied): same form compose indirect
+// executes, lib-local Schlick split as coat_layer /
+// diffuse_fresnel (no material dependency): base term
+// F_rgb(ndv) * env(refl, roughness) * weight(rough),
+// attenuated (1 - coat_share) on exit through the
+// coat; coat term coat_share * env(refl,
+// COAT_ROUGHNESS) * weight(COAT_ROUGHNESS) nested on
+// top (share + (1 - share) * base, s37). F0 tint
+// 0.04 + (albedo - 0.04) * metallic per channel, the
+// compose f0 form. ENV_SPEC_SCALE single-sourced
+// here (was compose_stages; compose re-exports it so
+// the primary and reflection layers price the same
+// named calibration -- constant env overestimates
+// grazing reflection). E_total env share stays
+// factorial-rejected (s39 mode 2, spec_weight prices
+// Schlick). Metallic diffuse partition inside
+// shade_pixel (diffuse kill) is NOT in this section:
+// registered residual, factorial separates it. bob
+// traced sole acceptance; eevee frames stay in
+// build/, never preview/ledger.
+
+use crate::coat_layer::COAT_ROUGHNESS;
+use crate::defines::{eevee_err, EeveeResult};
+
+/// Constant-env specular scale (named calibration:
+/// constant env overestimates grazing reflection).
+/// Single source for compose indirect (primary) and
+/// shade_pixel (reflection layer).
+pub const ENV_SPEC_SCALE: f64 = 0.30;
+
+/// Roughness damping of the env specular weight:
+/// ENV_SPEC_SCALE * (1 - 0.5 * roughness), the
+/// compose indirect spec_weight form.
+pub fn env_spec_weight(roughness: f64) -> f64 {
+    ENV_SPEC_SCALE * (1.0 - 0.5 * roughness.clamp(0.0, 1.0))
+}
+
+/// Base F0 per channel: dielectric 0.04 blended to
+/// albedo by metallic (compose f0 form).
+pub fn base_f0(albedo: [f64; 3], metallic: f64) -> [f64; 3] {
+    let m = metallic.clamp(0.0, 1.0);
+    let mut out = [0.0f64; 3];
+    let mut c = 0usize;
+    while c < 3 {
+        out[c] = 0.04 + (albedo[c].clamp(0.0, 1.0) - 0.04) * m;
+        c += 1;
+    }
+    out
+}
+
+/// Schlick Fresnel per channel at cosine mu:
+/// F0 head-on, 1 grazing.
+pub fn schlick_rgb(mu: f64, f0: [f64; 3]) -> [f64; 3] {
+    let t = 1.0 - mu.clamp(0.0, 1.0);
+    let t5 = t * t * t * t * t;
+    let mut out = [0.0f64; 3];
+    let mut c = 0usize;
+    while c < 3 {
+        out[c] = f0[c] + (1.0 - f0[c]) * t5;
+        c += 1;
+    }
+    out
+}
+
+/// Env specular term for one shade_pixel receiver:
+/// base share attenuated through the coat plus the
+/// nested coat share at coat roughness. env_base /
+/// env_coat are directional env radiance along the
+/// mirror direction at base / coat roughness
+/// (directional_ibl::env_specular); coat_share is
+/// coat_layer::coat_env_share(ndv, clearcoat).
+/// coat_share 0 = base term exact; env 0 = exact 0.
+#[allow(clippy::too_many_arguments)]
+pub fn env_specular_term(
+    albedo: [f64; 3],
+    metallic: f64,
+    roughness: f64,
+    ndv: f64,
+    env_base: [f64; 3],
+    env_coat: [f64; 3],
+    coat_share: f64,
+) -> [f64; 3] {
+    let f = schlick_rgb(ndv, base_f0(albedo, metallic));
+    let w_base = env_spec_weight(roughness);
+    let w_coat = env_spec_weight(COAT_ROUGHNESS);
+    let share = coat_share.clamp(0.0, 1.0);
+    let mut out = [0.0f64; 3];
+    let mut c = 0usize;
+    while c < 3 {
+        out[c] = f[c] * env_base[c] * w_base * (1.0 - share)
+            + share * env_coat[c] * w_coat;
+        c += 1;
+    }
+    out
+}
+
+fn check(cond: bool, msg: &'static str) -> EeveeResult<usize> {
+    if cond {
+        Ok(1)
+    } else {
+        Err(eevee_err(msg))
+    }
+}
+
+pub fn selftest() -> EeveeResult<usize> {
+    let mut n = 0usize;
+    // Weight: scale at smooth, half at roughness 1,
+    // saturates outside [0,1] (negative probe: an
+    // undamped weight fails the rough arm).
+    n += check(
+        (env_spec_weight(0.0) - ENV_SPEC_SCALE).abs() < 1e-12
+            && (env_spec_weight(1.0) - 0.5 * ENV_SPEC_SCALE)
+                .abs()
+                < 1e-12
+            && env_spec_weight(2.0) == env_spec_weight(1.0)
+            && env_spec_weight(0.25) > env_spec_weight(0.5),
+        "env spec weight roughness damping",
+    )?;
+    // F0 tint: dielectric exact 0.04, metal = albedo,
+    // channel order preserved (orange metal R>G>B).
+    let diel = base_f0([0.94, 0.27, 0.045], 0.0);
+    let metal = base_f0([0.94, 0.27, 0.045], 1.0);
+    n += check(
+        diel == [0.04, 0.04, 0.04]
+            && metal[0] > metal[1]
+            && metal[1] > metal[2]
+            && (metal[0] - 0.94).abs() < 1e-12,
+        "env spec f0 metallic tint",
+    )?;
+    // Schlick endpoints + grazing rise per channel.
+    let head = schlick_rgb(1.0, metal);
+    let graze = schlick_rgb(0.0, metal);
+    n += check(
+        head == metal
+            && graze == [1.0, 1.0, 1.0]
+            && schlick_rgb(0.2, diel)[0] > 0.3
+            && schlick_rgb(0.9, diel)[0] < 0.05,
+        "env spec schlick endpoints grazing",
+    )?;
+    // Term: env 0 exact 0; coat_share 0 = base form
+    // exact; coat_share 1 = coat form exact (base
+    // fully nested out, negative probe).
+    let env = [0.13, 0.14, 0.12];
+    let zero = env_specular_term(
+        [0.94, 0.27, 0.045], 0.0, 0.25, 0.5,
+        [0.0; 3], [0.0; 3], 0.6,
+    );
+    let base_only = env_specular_term(
+        [0.94, 0.27, 0.045], 0.0, 0.25, 0.5, env, env, 0.0,
+    );
+    let coat_only = env_specular_term(
+        [0.94, 0.27, 0.045], 0.0, 0.25, 0.5, env, env, 1.0,
+    );
+    let f05 = schlick_rgb(0.5, diel);
+    n += check(
+        zero == [0.0, 0.0, 0.0]
+            && (base_only[1]
+                - f05[1] * env[1] * env_spec_weight(0.25))
+                .abs()
+                < 1e-12
+            && (coat_only[1]
+                - env[1] * env_spec_weight(COAT_ROUGHNESS))
+                .abs()
+                < 1e-12,
+        "env spec term nesting exact arms",
+    )?;
+    // Grazing silhouette share far over head-on
+    // (welcome body ndv 0.2 vs 1.0, coat 0.6 share
+    // from coat_layer form w*F): the missing-share
+    // diagnosis arm; a flat-F0 term fails it.
+    let share_graze =
+        crate::coat_layer::coat_env_share(0.2, 0.6);
+    let share_head =
+        crate::coat_layer::coat_env_share(1.0, 0.6);
+    let t_graze = env_specular_term(
+        [0.94, 0.27, 0.045], 0.0, 0.25, 0.2,
+        env, env, share_graze,
+    );
+    let t_head = env_specular_term(
+        [0.94, 0.27, 0.045], 0.0, 0.25, 1.0,
+        env, env, share_head,
+    );
+    n += check(
+        t_graze[1] > t_head[1] * 4.0 && t_head[1] > 0.0,
+        "env spec grazing silhouette share",
+    )?;
+    // Metallic tint reaches the term: red metal env
+    // reflection R >> B head-on; dielectric neutral.
+    let t_metal = env_specular_term(
+        [0.94, 0.27, 0.045], 1.0, 0.25, 1.0,
+        env, env, 0.0,
+    );
+    n += check(
+        t_metal[0] > t_metal[2] * 8.0
+            && (base_only[0] / env[0]
+                - base_only[2] / env[2])
+                .abs()
+                < 1e-12,
+        "env spec metallic channel tint",
+    )?;
+    Ok(n)
+}
