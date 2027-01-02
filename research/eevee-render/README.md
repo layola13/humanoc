@@ -51,8 +51,15 @@ Host 同时纳入停止时未提交的三份审计修改：`host-items.tsv`、
 
 ## 许可
 
-Blender 来源固定 SHA：`0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a`。
-来源仓库：<https://github.com/blender/blender>。
-保留各文件的 Blender Authors 版权、源路径与 `GPL-2.0-or-later` 标识。
-本研究快照遵循这些许可，完整 GPL 文本见 `COPYING`；不将这些文件重新许可为
-humanoc 其他部分的许可。此分支不修改其他部分或官方 bob 子模块。
+按文件划分，详见 `LICENSING.md`：
+
+- **MIT**：本目录新增的编排与说明（`README.md`、`AGENTS.md`、
+  `LICENSING.md`、`LICENSE-MIT`、`snapshot-files.tsv`），许可文本见
+  `LICENSE-MIT`。
+- **GPL-2.0-or-later**：`src/eevee/`、`docs/eevee/`、`tools/eevee/` 与
+  `COPYING` 转写、摘录或复制自 Blender，版权属 Blender Authors，不能被
+  本仓库单方改为 MIT。
+
+Blender 来源固定 SHA：`0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a`；
+来源仓库：<https://github.com/blender/blender>。保留各文件的版权、源路径
+与许可标识；此分支不修改 humanoc 其他部分或官方 bob 子模块。
