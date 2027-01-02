@@ -1927,6 +1927,70 @@ envAtlas/GPU glare loud blocked、真 GPU 未验
 build/，不进 preview/台账，bob traced
 唯一验收。
 
+## fog glow beam 质心 + 逐源投递能量守恒（线1 s45，2027-01-02）
+
+诊断先行（同二进制 shift0 格逐数复现 s44 定版：
+welcome mean (70.81,68.19,62.28) bright 12.24/
+core 5.00/halo 5.86/dark 30.87、MAE
+(28.35,27.69,28.06) vs bob traced (70.41,71.45,
+60.06) 14.95/4.69/6.19/28.29；3x4 网格面板偶极
+r0c0 core +34.25pp dG +7.5、r0c1 bright
+-39.94pp dG -54.6，左列过亮、中心列缺光）：
+in-scatter 云对称压在面板上，bob 云团沿光束向
+主体延伸。beam 质心位移机制（fog_glow_beam_
+shift）早先在 halo 过剩 regime 否决（cfg 0）；
+s44 后 halo 已低于 bob、dark 过剩，regime 翻转
+复测。裸 shift 0.15：bright 12.36、G 缺口
+-3.26->-1.63、dark 29.36、偶极改善，但位移把
+帧外云质量拖入帧内、投递能量虚增，mean R/B
+过冲、MAE 全涨——质心移动是再分布不是新光源。
+
+机制（Eevee GPL/BSL 一行不抄）：新 lib 模块
+`glow_conserve`——逐源投递能量守恒：每个云源
+以未位移孪生集为参照，零缓冲同深度门干跑测
+投递亮度能量，strength 按 E_ref/E_src 重标后
+真跑；gradient 不入测量、真跑全量一次。逐源
+非全局：暖云在帧外、位移拖入质量远多于帧内
+青云，全局标定会税青云偶极修复去付暖云过冲
+（全局形实测 bright 12.18/halo 6.19/dark
+30.00、MAE (28.86,28.35,28.75) 更差，否决
+登记）。welcome cfg shift 0.15（frustum 质心
+位），car shift 0/sigma 0 精确旧形。shift
+0.075 臂 bright 12.26/halo 6.05/dark 30.49、
+MAE 回退减半，登记不取（质心位取机制值不
+按 MAE 调参）。同轮否决登记勿重试：chroma
+gate 拆除（解析像素探针：surround teal
+[0.02,0.16,0.12] 显示饱和度 per-channel
+0.708 -> ratio 0.490、G 降 R 升，ungated 在
+surround 反去饱和，gate 保留）；chroma k=1
+gated 仅 G +0.36、bright 不动，cfg 保持 0.5；
+glow clamp inset 0（MAE 降但 dark +0.69、G
+缺口扩大）。
+
+真编译真跑（SwiftShader 软件 Vulkan 非真 GPU，
+854x480 2 samples 同二进制 factorial、全 probe
+exit0 八线 selftest 全绿 core 265->268
+light59 deferred69 material170 probe168
+volume267 post308 shader119、GPU/CPU exact
+100% max_byte_diff 1、bloom bright_px 22592/
+halo_px 68436、reflect 39484px 双 present
+未削、glow mean_added 与基线逐数同
+(0.01231,0.01371,0.01262) 守恒实证、坏 ICD
+exit3 loud BLOCKED 无假帧）：welcome 定版
+mean (71.23,68.62,62.68) bright 12.28/core
+5.00/halo 6.30/dark 30.10、MAE (28.78,27.99,
+28.37)：bright/G 缺口 -2.83/dark/偶极
+（r0c1 bright -38.58、dG -48.9；r0c0 dG
++3.0）向 bob，halo +0.11 微过、mean R/B 与
+MAE 三通道回退如实登记（能量移入显示斜率
+更高的中间调）。car 逐数不变 bright 13.48/
+core 2.20/halo 5.02/dark 58.57。残余：bright
+-2.67 面板偶极、core +0.31、G -2.83、dark
++1.81、sheen 无 GBuffer 通道、LTC/envAtlas/
+GPU glare loud blocked、真 GPU 未验；eevee
+帧只落 build/，不进 preview/台账，bob traced
+唯一验收。
+
 ## blocked 残余（不注水）
 
 - GPU shading/capture/postfx 步执行（deferred/background/volume/
