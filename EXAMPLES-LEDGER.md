@@ -214,13 +214,13 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 - [todo] loaders/usdz-export
 
 ### materials (18)
-- [inflight] materials/anisotropy-disc
-- [inflight] materials/anisotropy-lamp
-- [inflight] materials/anisotropy-rotation
-- [inflight] materials/anisotropy-strength
-- [inflight] materials/clear-coat
-- [inflight] materials/diffuse-transmission
-- [inflight] materials/dispersion
+- [done] materials/anisotropy-disc
+- [done] materials/anisotropy-lamp
+- [done] materials/anisotropy-rotation
+- [done] materials/anisotropy-strength
+- [done] materials/clear-coat
+- [done] materials/diffuse-transmission
+- [done] materials/dispersion
 - [todo] materials/lit-material
 - [todo] materials/material-anisotropic
 - [todo] materials/material-clear-coat
@@ -228,10 +228,10 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 - [todo] materials/material-refraction
 - [todo] materials/material-translucent-specular
 - [todo] materials/material-transparency
-- [inflight] materials/normals-and-tangents
+- [done] materials/normals-and-tangents
 - [todo] materials/parallax-mapping
 - [todo] materials/parallax-terrain
-- [inflight] materials/transmission-roughness
+- [done] materials/transmission-roughness
 
 ### misc (10)
 - [todo] misc/animated-sprite
