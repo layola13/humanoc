@@ -1889,6 +1889,44 @@ envAtlas/GPU glare loud blocked、真 GPU 未验；
 eevee 帧只落 build/，不进 preview/台账，bob
 traced 唯一验收。
 
+## shade_pixel 金属分区（线1 s41，2027-01-02）
+
+诊断先行：s40 登记残余「shade_pixel 金属 diffuse
+分区未消费」——compose lighting/indirect 在主
+GBuffer 以 (1 - metallic) kill diffuse、F0 以
+albedo 染色，反射层 shade_pixel 两者皆无
+（diffuse 未 kill + 直接 Blinn spec 灰 0.04），
+金属漆在反射层散射它不可能散射的 diffuse
+能量。welcome metallic=0，welcome 帧构造上
+位不变（bright -2.84/G -3.6/dark +2.77 缺口
+不因此节移动，如实登记）；car 漆面是可测臂。
+
+机制（Eevee GPL/BSL 一行不抄）：shade_pixel_view
+metallic 分区——env/bounce 与直接 diffuse 同乘
+(1 - metallic)，直接 spec F0 走 env_specular
+base_f0（metallic=0 精确 0.04、原式分组不变）；
+WelcomeScene.shade_metal + cfg shade_metal_mode
++ CLI factorial arg22（0=旧式精确 legacy、
+1=默认双场景）；COMPOSE_BLOCKED 同步更新。
+
+真编译真跑：core selftest 253->254（金属红
+G 通道 diffuse kill <0.7x legacy、metallic=0
+双臂精确相等负向探针）。compose factorial
+双场景被他线 WIP 挡住登记不冒充：首跑
+deferred selftest slab occluder boxes 失败，
+deferred 落码后 volume WIP 编译红
+（reproject_coords/TemporalBlend basis），
+post thickness_far 新字段未落码故 core 调用点
+适配未入本节。car 帧效应未测、bloom/reflect
+非零门未在本节复验，待他线落码后同二进制
+factorial 补测。残余：bright -2.84 面板偶极、
+G -3.6、dark +2.77、sheen 无 GBuffer 通道、
+反射 shade_pixel Blinn 无 ms 瓣、LTC/
+envAtlas/GPU glare loud blocked、真 GPU 未验
+（SwiftShader 软件 Vulkan）；eevee 帧只落
+build/，不进 preview/台账，bob traced
+唯一验收。
+
 ## blocked 残余（不注水）
 
 - GPU shading/capture/postfx 步执行（deferred/background/volume/
