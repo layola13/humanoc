@@ -799,6 +799,46 @@ let () =
        (kv "cpu_sss_delta_r") (kv "sss_frame_delta_max_r")
        (kv "sss_frame_delta_max_diff_r")
        (kv "sss_frame_gpu_body_changed_px"));
+  (* SSS-live welcome variant preview: direct + probe
+     indirect SSS entry live GPU=CPU (registered
+     welcome channel exactly 0 above). *)
+  let w_ppm = "build/eevee-volume-welcome-sss-gpu.ppm" in
+  let w_report = "build/eevee-volume-welcome-sss-gpu.txt" in
+  let w_txt = Filename.temp_file "hb_eevee_volume_wsss" ".txt" in
+  let w_cmd =
+    Printf.sprintf
+      "VK_ICD_FILENAMES=%s %s --scene welcome_sss \
+       --frame preview --out %s --report %s > %s 2>&1"
+      (Filename.quote icd) (Filename.quote out_bin)
+      (Filename.quote w_ppm) (Filename.quote w_report)
+      (Filename.quote w_txt)
+  in
+  Printf.printf "+ %s\n%!" w_cmd;
+  let w_code = Sys.command w_cmd in
+  let w_output = read_file w_txt in
+  print_string w_output;
+  if w_code <> 0 then begin
+    Printf.eprintf "gpu_probe: welcome_sss gpu failed (%d)\n%!" w_code;
+    exit 1
+  end;
+  let wv = value_in w_output in
+  check "welcome_sss preview sss indirect live gpu=cpu"
+    (wv "cpu_sss_delta_r" > 0.
+     && wv "cpu_sss_delta_b" > 0.
+     && wv "sss_frame_delta_max_r" > 0.
+     && wv "sss_frame_delta_max_b" > 0.
+     && wv "sss_frame_delta_max_diff_r" <= 1e-5
+     && wv "sss_frame_gpu_body_changed_px" > 0.
+     && wv "sss_frame_gpu_body_changed_px"
+        = wv "sss_frame_cpu_body_changed_px"
+     && wv "cpu_sss_rgb_plain_bleed_max_r" > 0.
+     && near (wv "gpu_mean_r") (wv "cpu_mean_r") 0.01
+     && wv "gpu_bloom_bright_px" > 0.)
+    (Printf.sprintf
+       "sss_delta r %.6f b %.6f frame delta %.6f diff %.8f"
+       (wv "cpu_sss_delta_r") (wv "cpu_sss_delta_b")
+       (wv "sss_frame_delta_max_r")
+       (wv "sss_frame_delta_max_diff_r"));
   (* Negative probe: unknown scene fails loudly (exit 1),
      never a silent substitute scene. *)
   let bad_code =

@@ -672,6 +672,23 @@ let () =
        (value "welcome_sss_shadow_vis0")
        (value "welcome_sss_shadow_vis1")
        (value "car_sss_shadow_field_ratio"));
+  (* SSS indirect entry: welcome probe irradiance
+     positive all channels, car ambient-0 exactly 0,
+     welcome_sss variant body SSS live (registered
+     welcome channel stays 0). *)
+  check "sss indirect entry"
+    (value "welcome_sss_indirect_r" > 0.
+     && value "welcome_sss_indirect_g" > 0.
+     && value "welcome_sss_indirect_b" > 0.
+     && value "car_sss_indirect_r" = 0.
+     && value "welcome_sss_sss_rgb_body_changed_px" > 0.
+     && value "welcome_sss_sss_rgb_plain_bleed_max_r" > 0.
+     && value "welcome_sss_sss_rgb_bound_violations" = 0.)
+    (Printf.sprintf "indirect %.6f %.6f %.6f bleed_r %.8f"
+       (value "welcome_sss_indirect_r")
+       (value "welcome_sss_indirect_g")
+       (value "welcome_sss_indirect_b")
+       (value "welcome_sss_sss_rgb_plain_bleed_max_r"));
   (* House rules inside the new crate *)
   let files =
     [ "src/lib.rt"; "src/main.rt"; "src/grid.rt"; "src/depth.rt";

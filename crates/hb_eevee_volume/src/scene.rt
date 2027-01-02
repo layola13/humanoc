@@ -24,13 +24,13 @@ use crate::properties::{
     INV_4PI,
 };
 use crate::shadow_map::{bake_atlas, sample_atlas, validate_mode, ShadowAtlas, ShadowOccluders, SHADOW_MODE_ATLAS, SHADOW_MODE_OFF};
-use crate::light_probe::{bake_probes, sample_probes, sample_probes_sh, sample_probes_sh2, validate_probe_mode, ProbeBake, ProbeGrid, PROBE_MODE_GRID, PROBE_MODE_SH, PROBE_MODE_SH_L2};
+use crate::light_probe::{bake_probes, sample_probes, sample_probes_irradiance, sample_probes_sh, sample_probes_sh2, validate_probe_mode, ProbeBake, ProbeGrid, PROBE_MODE_GRID, PROBE_MODE_SH, PROBE_MODE_SH_L2};
 use crate::sss_kernel;
 
 // Descriptors live in scene_desc (1000-line cap split);
 // re-exported so every scene:: name is unchanged.
 pub use crate::scene_desc::{
-    car_scene, car_sss_cone_scene, synthetic_scene, welcome_scene, LightDesc, SceneDesc,
+    car_scene, car_sss_cone_scene, synthetic_scene, welcome_scene, welcome_sss_scene, LightDesc, SceneDesc,
     CAR_HEADLIGHT_INTENSITY, CAR_LOCAL_INTENSITY, CAR_SSS_ALBEDO,
     CAR_SSS_CHANNEL, CAR_SSS_RADIUS, CAR_SSS_THICKNESS,
     CAR_VOL_ANISOTROPY, CAR_VOL_DENSITY, CAR_VOL_MAX_DISTANCE,
@@ -301,10 +301,49 @@ pub fn sss_visibility_at(
     vis
 }
 
+/// SSS indirect entry irradiance (this round,
+/// closing the registered indirect/ambient
+/// exclusion): cosine-hemisphere integral of the
+/// same ambient/probe radiance field froxel scatter
+/// samples -- constant ambient twin ambient/4
+/// (isotropic L = ambient/4pi, E = pi L; car ambient
+/// exactly 0 stays exactly 0), probe modes the exact
+/// SH moments DC/4 + (A.n)/6 + (n^T B n)/16
+/// (light_probe::sample_probes_irradiance). Probes
+/// replace ambient and carry no direct energy, and
+/// scatter is a distinct receiver, so no double
+/// count with the direct entry or the volume term.
+/// No T_light: the indirect field is already at the
+/// surface (already travelled, as in scatter). Loud
+/// on an unknown probe mode, or a probe mode with
+/// no grid supplied (never silently ambient).
+pub fn sss_indirect_at(
+    s: &SceneDesc,
+    probes: Option<&ProbeGrid>,
+    point: [f32; 3],
+    normal: [f32; 3],
+) -> Result<[f32; 3], &'static str> {
+    validate_probe_mode(s.probe_mode)?;
+    if s.probe_mode == crate::light_probe::PROBE_MODE_OFF {
+        return Ok([
+            s.ambient[0] * 0.25,
+            s.ambient[1] * 0.25,
+            s.ambient[2] * 0.25,
+        ]);
+    }
+    match probes {
+        Some(grid) => {
+            sample_probes_irradiance(grid, point, normal, s.probe_mode)
+        }
+        None => Err("sss indirect probe mode without grid"),
+    }
+}
+
 /// SSS surface entry irradiance at a hit point,
-/// shadow- + volume-coupled (sss_kernel doc; GPU
-/// resolve mirrors the sum incl. visibility dispatch
-/// and T_light). Entry extinction is per light:
+/// shadow- + volume-coupled direct sum plus the
+/// indirect ambient/probe term above (sss_kernel
+/// doc; GPU resolve mirrors both incl. visibility
+/// dispatch and T_light). Entry extinction is per light:
 /// path_average_density over that light's own
 /// light->entry segment (same exact closed-form
 /// segment integral of the field froxel
@@ -316,9 +355,10 @@ pub fn sss_visibility_at(
 /// segments average to density_base exactly, so the
 /// registered frames are bit-unchanged. Loud on a
 /// negative/non-finite density_scale.
-pub fn sss_incident_at_scaled(
+pub fn sss_incident_at_probes(
     s: &SceneDesc,
     atlas: &ShadowAtlas,
+    probes: Option<&ProbeGrid>,
     point: [f32; 3],
     normal: [f32; 3],
     density_scale: f32,
@@ -339,7 +379,7 @@ pub fn sss_incident_at_scaled(
         }
         li += 1;
     }
-    sss_kernel::sss_surface_incident_path(
+    let direct = sss_kernel::sss_surface_incident_path(
         [s.lights[0].pos, s.lights[1].pos],
         [s.lights[0].color, s.lights[1].color],
         [s.lights[0].intensity, s.lights[1].intensity],
@@ -352,7 +392,34 @@ pub fn sss_incident_at_scaled(
         extinction,
         point,
         normal,
-    )
+    )?;
+    let indirect = sss_indirect_at(s, probes, point, normal)?;
+    Ok([
+        direct[0] + indirect[0],
+        direct[1] + indirect[1],
+        direct[2] + indirect[2],
+    ])
+}
+
+/// Entry without a caller-held probe grid: bakes one
+/// only when a probe mode is registered (frame paths
+/// pass their baked grid via sss_incident_at_probes,
+/// never a per-pixel bake).
+pub fn sss_incident_at_scaled(
+    s: &SceneDesc,
+    atlas: &ShadowAtlas,
+    point: [f32; 3],
+    normal: [f32; 3],
+    density_scale: f32,
+) -> Result<[f32; 3], &'static str> {
+    if s.probe_mode == crate::light_probe::PROBE_MODE_OFF {
+        sss_incident_at_probes(s, atlas, None, point, normal, density_scale)
+    } else {
+        let probes = bake_scene_probe(s)?;
+        sss_incident_at_probes(
+            s, atlas, Some(&probes), point, normal, density_scale,
+        )
+    }
 }
 
 /// Entry at the registered density (density_scale 1).
@@ -404,6 +471,7 @@ pub fn validate_sss(s: &SceneDesc) -> Result<(), &'static str> {
 fn background(
     s: &SceneDesc,
     atlas: &ShadowAtlas,
+    probes: &ProbeGrid,
     d: [f32; 3],
     sss_lut: &Vec<f32>,
     density_scale: f32,
@@ -458,8 +526,9 @@ fn background(
                     let thick = sss_kernel::sss_effective_thickness(
                         s.sss_thickness, normal, d,
                     ).unwrap_or(s.sss_thickness);
-                    let incident = sss_incident_at_scaled(
-                        s, atlas, hit, normal, density_scale,
+                    let incident = sss_incident_at_probes(
+                        s, atlas, Some(probes), hit, normal,
+                        density_scale,
                     )
                     .unwrap_or([0.0, 0.0, 0.0]);
                     if let Ok(sss) = sss_kernel::sss_scatter_rgb(
@@ -728,7 +797,7 @@ pub fn render_scene_frame_delta(
                 ((px as f32 + 0.5) / frame.width as f32) * 2.0 - 1.0;
             let d = [ndc_x * tan_x, ndc_y * s.tan_half_y, -1.0];
             let (mut scene, t_hit) =
-                background(s, &atlas, d, &sss_lut, density_scale);
+                background(s, &atlas, &probes, d, &sss_lut, density_scale);
             if let Some(delta) = sss_delta {
                 let at = ((py * frame.width + px) * 3) as usize;
                 scene = [scene[0] + delta[at], scene[1] + delta[at + 1], scene[2] + delta[at + 2]];

@@ -13,11 +13,15 @@ use crate::composite::preview_frame;
 use crate::gpu_kernels::gpu_modules;
 use crate::gpu_plan::{gpu_glsl, gpu_stages};
 use crate::gpu_spirv::spirv_sane;
+use crate::light_probe::{
+    sample_probes_irradiance, ProbeGrid, PROBE_COUNT,
+};
 use crate::scene::{
-    bake_scene_shadow, car_scene, car_sss_cone_scene,
-    sss_incident_at,
-    sss_incident_at_scaled, sss_visibility_at,
-    synthetic_scene, welcome_scene,
+    bake_scene_probe, bake_scene_shadow, car_scene,
+    car_sss_cone_scene, sss_incident_at,
+    sss_incident_at_scaled, sss_indirect_at,
+    sss_visibility_at, synthetic_scene, welcome_scene,
+    welcome_sss_scene,
 };
 use crate::shadow_map::{
     SHADOW_MODE_ANALYTIC, SHADOW_MODE_ATLAS, SHADOW_MODE_OFF,
@@ -693,6 +697,146 @@ pub fn run() -> Result<usize, &'static str> {
         || !glsl_res.contains("ndl * vis * cone")
     {
         return Err("sss cone kernel oracle/glsl");
+    }
+    n += 1;
+    // SSS indirect entry oracle: constant probe field
+    // DC/A/B -- mode gates exact (1: DC/4, 2: +A.n/6,
+    // 3: +n^T B n/16), sign flips with n for L1 only,
+    // mode 0 / zero normal loud; independent numeric
+    // hemisphere quadrature of L(u) cos confirms the
+    // moment weights (not the same formula re-run).
+    let mut values: Vec<f32> = Vec::new();
+    let mut sh_l1: Vec<f32> = Vec::new();
+    let mut sh_l2: Vec<f32> = Vec::new();
+    let mut pi = 0usize;
+    while pi < PROBE_COUNT {
+        values.extend_from_slice(&[0.4, 0.8, 1.2]);
+        let mut ch = 0usize;
+        while ch < 3 {
+            sh_l1.extend_from_slice(&[0.1, -0.2, 0.6]);
+            // Bxx = Byy = -0.16 => Bzz = 0.32, off-diag
+            // Bxy/Byz/Bxz = 0.05/-0.03/0.04.
+            sh_l2.extend_from_slice(&[-0.16, -0.16, 0.05, -0.03, 0.04]);
+            ch += 1;
+        }
+        pi += 1;
+    }
+    let grid = ProbeGrid {
+        values,
+        sh_l1,
+        sh_l2,
+        box_min: [-1.0, -1.0, -1.0],
+        box_max: [1.0, 1.0, 1.0],
+        min_factor: 1.0,
+        max_factor: 1.0,
+        mean_factor: 1.0,
+        sh_mean_moment: 0.0,
+        sh_max_moment: 0.0,
+        sh2_mean_quad: 0.0,
+        sh2_max_quad: 0.0,
+    };
+    let e1 = sample_probes_irradiance(&grid, [0.0; 3], [0.0, 0.0, 1.0], 1.0)?;
+    let e2 = sample_probes_irradiance(&grid, [0.0; 3], [0.0, 0.0, 1.0], 2.0)?;
+    let e3 = sample_probes_irradiance(&grid, [0.0; 3], [0.0, 0.0, 1.0], 3.0)?;
+    let e3_back =
+        sample_probes_irradiance(&grid, [0.0; 3], [0.0, 0.0, -1.0], 3.0)?;
+    // Numeric E for channel 0, n = +z: midpoint
+    // quadrature over the hemisphere, L as defined.
+    let mut e_num = 0.0f64;
+    let nth = 180usize;
+    let nph = 360usize;
+    let mut ti = 0usize;
+    while ti < nth {
+        let theta = (ti as f64 + 0.5) / nth as f64
+            * core::f64::consts::FRAC_PI_2;
+        let mut pj = 0usize;
+        while pj < nph {
+            let phi = (pj as f64 + 0.5) / nph as f64
+                * 2.0 * core::f64::consts::PI;
+            let u = [
+                theta.sin() * phi.cos(),
+                theta.sin() * phi.sin(),
+                theta.cos(),
+            ];
+            let quad = -0.16 * u[0] * u[0] - 0.16 * u[1] * u[1]
+                + 0.32 * u[2] * u[2]
+                + 2.0 * (0.05 * u[0] * u[1] - 0.03 * u[1] * u[2]
+                    + 0.04 * u[0] * u[2]);
+            let lum = (0.4 + 0.1 * u[0] - 0.2 * u[1]
+                + 0.6 * u[2] + quad)
+                / (4.0 * core::f64::consts::PI);
+            e_num += lum * theta.cos() * theta.sin();
+            pj += 1;
+        }
+        ti += 1;
+    }
+    e_num *= (core::f64::consts::FRAC_PI_2 / nth as f64)
+        * (2.0 * core::f64::consts::PI / nph as f64);
+    if (e1[0] - 0.1).abs() > 1.0e-7
+        || (e2[0] - 0.2).abs() > 1.0e-7
+        || (e3[0] - 0.22).abs() > 1.0e-7
+        || (e3[2] - 0.42).abs() > 1.0e-7
+        || (e3_back[0] - 0.02).abs() > 1.0e-7
+        || (e_num - e3[0] as f64).abs() > 2.0e-5
+        || sample_probes_irradiance(&grid, [0.0; 3], [0.0, 0.0, 1.0], 0.0)
+            .is_ok()
+        || sample_probes_irradiance(&grid, [0.0; 3], [0.0; 3], 3.0).is_ok()
+        || sample_probes_irradiance(&grid, [0.0; 3], [0.0, 0.0, 1.0], 4.0)
+            .is_ok()
+    {
+        return Err("sss indirect irradiance oracle");
+    }
+    n += 1;
+    // Scene wiring: car indirect exactly 0 (ambient 0),
+    // synthetic exactly ambient/4, welcome_sss variant
+    // indirect positive and incident(lights off) equals
+    // it exactly while incident(probe/ambient off) is
+    // the direct-only twin (difference = indirect, no
+    // double count); probe mode without grid loud;
+    // GLSL resolve carries the indirect call.
+    let car2 = car_scene();
+    let syn = synthetic_scene();
+    let wel_sss = welcome_sss_scene();
+    let wel_probes = bake_scene_probe(&wel_sss)?;
+    let wel_pt = [
+        wel_sss.cube_center[0],
+        wel_sss.cube_center[1],
+        wel_sss.cube_center[2] - wel_sss.cube_half,
+    ];
+    let wel_n = [0.0, 0.0, -1.0];
+    let ind = sss_indirect_at(&wel_sss, Some(&wel_probes), wel_pt, wel_n)?;
+    let wel_atlas2 = bake_scene_shadow(&wel_sss);
+    let mut lights_off = wel_sss;
+    lights_off.lights[0].intensity = 0.0;
+    lights_off.lights[1].intensity = 0.0;
+    let inc_ind_only =
+        sss_incident_at(&lights_off, &wel_atlas2, wel_pt, wel_n)?;
+    let mut ind_off = wel_sss;
+    ind_off.probe_mode = 0.0;
+    ind_off.ambient = [0.0, 0.0, 0.0];
+    let inc_direct =
+        sss_incident_at(&ind_off, &wel_atlas2, wel_pt, wel_n)?;
+    let inc_full =
+        sss_incident_at(&wel_sss, &wel_atlas2, wel_pt, wel_n)?;
+    if sss_indirect_at(&car2, None, [0.0; 3], [0.0, 0.0, 1.0])?
+        != [0.0, 0.0, 0.0]
+        || sss_indirect_at(&syn, None, [0.0; 3], [0.0, 0.0, 1.0])?
+            != [
+                syn.ambient[0] * 0.25,
+                syn.ambient[1] * 0.25,
+                syn.ambient[2] * 0.25,
+            ]
+        || !(ind[0] > 0.0 && ind[1] > 0.0 && ind[2] > 0.0)
+        || inc_ind_only != ind
+        || (inc_full[0] - inc_direct[0] - ind[0]).abs() > 1.0e-7
+        || (inc_full[2] - inc_direct[2] - ind[2]).abs() > 1.0e-7
+        || sss_indirect_at(&wel_sss, None, wel_pt, wel_n).is_ok()
+        || welcome_scene().sss_channel != 0.0
+        || wel_sss.sss_channel <= 0.0
+        || !glsl_res.contains("incident += probe_irradiance(hit, normal);")
+        || !glsl_res.contains("0.16666667")
+    {
+        return Err("sss indirect scene wiring");
     }
     n += 1;
     Ok(n)

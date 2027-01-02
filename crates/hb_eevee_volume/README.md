@@ -220,9 +220,11 @@ atlas likewise analytic occluder proxies, not true
 GLB depth; PCSS penumbra cap 8 texels still truncates
 wider true penumbrae -- cap2-geometry (radius 14)
 oracle audit mae/max/jump 0.1206/0.1769/0.109,
-registered), SSS entry indirect/ambient term (direct
-cone+shadow+volume entry executed, see above; no
-probe/ambient SSS entry yet; rejection executes over the
+registered), SSS entry now direct cone+shadow+volume
+plus indirect ambient/probe exact SH cosine moments
+DC/4+(A.n)/6+(n^T B n)/16 (ambient/4 twin, car exact
+0, welcome_sss variant nonzero; docs section);
+rejection executes over the
 materialised analytic-geometry G-buffer; cross-line
 deferred/GLB G-buffer merge not wired -- body is still
 the analytic cube proxy), history reprojection

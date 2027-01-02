@@ -1520,3 +1520,63 @@ atlas analytic 代理非真 GLB 深度；SH L2 解析
 GPU_BLOCKED、temporal reprojection、3D 纹理
 形态、真 GPU 帧率未验。centre-parity 密度一项
 残余本轮解除。深夜本地提交不 push。
+
+## SSS indirect/ambient entry（线5，本轮）
+
+诊断：SSS 入射只有直射（cone+shadow+T_light），
+ambient/probe 间接项登记未接。注册帧恰为零：
+welcome SSS channel 0、car ambient 0，故接通后
+注册帧逐位不变，非零覆盖走 welcome_sss 变体
+（channel = car 测试值 0.65，test descriptor）。
+
+**形态**：probe 辐射场 L(u)=(DC+A·u+uᵀBu)/4π 的
+余弦半球积分精确矩 E(n)=DC/4+(A·n)/6+(nᵀBn)/16
+（∫(u·n)=π、∫u(u·n)=2πn/3、无迹 B ∫(uᵀBu)(u·n)
+=π(nᵀBn)/4），mode 门控同 scatter（1=DC、2=+L1、
+3=+L2）；mode 0 常量 twin ambient/4（car 恰 0）。
+probe 替代 ambient 且不带直射能量、scatter 是
+不同接收者，无双计；无 T_light（已到达表面）。
+CPU light_probe::sample_probes_irradiance +
+scene::sss_indirect_at（frame/gbuffer 传已烘焙
+grid，不逐像素烘焙；probe mode 无 grid 大声）+
+GLSL probe_irradiance（gpu_light_probe 语义文件，
+gpu_glsl stage4 拼接）+ SPIR-V probe_irradiance
+（probe_weighted 权重通用化，scatter (1,g,g²,1)
+逐位不变）四面同步。Eevee GPL 一行不抄。
+
+验证（SwiftShader 软件 Vulkan，非真 GPU、不报
+帧率，854×480 welcome/car + preview 变体）：
+
+    ocaml -I tools crates/hb_eevee_volume/probe.ml
+    ocaml -I tools crates/hb_eevee_volume/gpu_probe.ml
+
+- oracle：常数场 mode1/2/3 恰 DC/4、+A·n/6、
+  +nᵀBn/16（0.10/0.20/0.22，背向 0.02），独立
+  半球数值求积对拍 <2e-5；mode0/零法线/mode4
+  大声。selftest 237→**239**、probe **93 ok**、
+  gpu_probe 73→**74 ok**（首跑 welcome full
+  VK_TIMEOUT 争用、重跑全绿，登记）。
+- 注册帧 GPU=CPU 逐位不变：welcome occupied
+  1,245,908、meanT gpu 0.924556/cpu 0.924557、
+  glow 32.7850 双侧、bloom bright 43026/cover
+  38064；car occupied 987,892、meanT
+  0.547170/0.547169、beam 7.0896 双侧、SSS
+  delta 恰 0、bloom 1188/1265 非零。
+- 变体 welcome_sss preview：indirect 面心
+  (0.074526, 0.112045, 0.132508)，SSS delta
+  mean r 0.000331/b 0.000007、frame delta max
+  0.000036、GPU=CPU diff 3e-8、bloom bright
+  6066 非零。量级小如实登记（welcome 间接场弱、
+  transmit 衰减），非画面增益宣称。
+- 负向探针：bad ICD → BLOCKED exit 3、帧 mtime
+  不变、无 CPU 回退；unknown scene loud exit 1；
+  probe mode 无 grid 大声（自测门）。
+
+残余（大声登记，不假修）：切片内光源/阴影/探针
+变化仍中心点求值；penumbra cap 8 截断（cap2
+oracle mae 0.1206）；atlas analytic 代理非真
+GLB 深度；SH L2 解析代理烘焙非真 GI；froxel
+XY tile 4；module execute GPU_BLOCKED、temporal
+reprojection、3D 纹理形态、真 GPU 帧率未验。
+SSS indirect/ambient 一项残余本轮解除。帧只落
+build/，bob traced 唯一验收。
