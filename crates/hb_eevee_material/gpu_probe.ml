@@ -355,13 +355,17 @@ let () =
      const-array abort observation, but this
      probe's SwiftShader draws all executed
      readback bad_pixels 0 at 20524 words,
-     registered not hidden *)
+     registered not hidden; cnd_sheen Charlie
+     strata 8x6 in underside_cnd measured frag
+     17661 / frame 21336 / HDR 21252, caps
+     raised to 18500/22000/22000, SwiftShader
+     draws executed bad_pixels 0 registered *)
   check "lut texture uploaded, spirv words under caps"
     (value "gpu_lut_texture_uploaded" = 1.
      && value "gpu_lut_texel_bytes" = 1224.
-     && value "spirv_fragment_words" < 17500.
-     && value "spirv_frame_fragment_words" < 21000.
-     && value "spirv_frame_hdr_fragment_words" < 21000.)
+     && value "spirv_fragment_words" < 18500.
+     && value "spirv_frame_fragment_words" < 22000.
+     && value "spirv_frame_hdr_fragment_words" < 22000.)
     (Printf.sprintf "frag %.0f frame %.0f hdr %.0f"
        (value "spirv_fragment_words")
        (value "spirv_frame_fragment_words")

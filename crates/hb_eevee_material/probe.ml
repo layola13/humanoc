@@ -230,6 +230,27 @@ let () =
     (Printf.sprintf "stackCoup %.4f both01 %.4f"
        (value "stack_coup_white_both")
        (value "underside_both_r035_mu01"));
+  (* Sheen-lobe C under coat lobe-integrated
+     (underside.rt cnd_sheen): mirror form white
+     both-layers coat rough0.35 furnace was
+     1.0704/1.0288/0.9767 mu0.1/0.25/head, lobe
+     form near 1; smooth-coat head 0.9812->0.9902
+     (smooth grazing quadrature-contaminated,
+     coat-only 0.4799, not pinned as furnace) *)
+  check "cnd_sheen lobe coat035 furnace"
+    (value "underside_both_coat035_mu01" > 0.99
+     && value "underside_both_coat035_mu01" <= 1.01
+     && value "underside_both_coat035_mu025" > 0.99
+     && value "underside_both_coat035_mu025" <= 1.01
+     && value "underside_both_coat035_head" > 0.97
+     && value "underside_both_coat035_head" <= 1.0
+     && value "underside_both_smoothcoat_head" > 0.985
+     && value "underside_both_smoothcoat_head" <= 1.0)
+    (Printf.sprintf "coat035 mu01 %.4f mu025 %.4f head %.4f smoothHead %.4f"
+       (value "underside_both_coat035_mu01")
+       (value "underside_both_coat035_mu025")
+       (value "underside_both_coat035_head")
+       (value "underside_both_smoothcoat_head"));
   (* Shares face (core compose two-flux sync):
      welcome body R combined below the old product
      of base/coat couplings; independent closed
