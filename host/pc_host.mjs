@@ -220,7 +220,7 @@ export function run(pc, logic) {
     pc_model_material_Headlight: args => ret((() => { const a = get(args[0]).__asset; if (!a) return 0; const f = a.resource.materials.find(x => x.resource.name === 'Headlight'); return f ? f.resource : 0; })()),
     pc_model_material_Brakelight: args => ret((() => { const a = get(args[0]).__asset; if (!a) return 0; const f = a.resource.materials.find(x => x.resource.name === 'Brakelight'); return f ? f.resource : 0; })()),
     pc_model_material_Dashboard: args => ret((() => { const a = get(args[0]).__asset; if (!a) return 0; const f = a.resource.materials.find(x => x.resource.name === 'Dashboard'); return f ? f.resource : 0; })()),
-    pc_import_PlanarRenderer: args => ret((() => { import('../vendor/planar-renderer.mjs').then(m => { planarRenderer = m.PlanarRenderer; }); return 0; })()),
+    pc_import_PlanarRenderer: args => ret((() => { import('../vendor/planar-renderer.mjs').then(m => { planarRenderer = m.PlanarRenderer; }).catch(e => console.error('planar import failed', e)); return 0; })()),
     pc_PlanarRenderer_ready: args => ret((planarRenderer ? 1 : 0)),
     pc_scene_layers_getLayerById_WORLD: args => ret(app.scene.layers.getLayerById(pc.LAYERID_WORLD)),
     pc_new_Layer_Floor: args => ret(new pc.Layer({ name: 'Floor' })),

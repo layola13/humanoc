@@ -2,6 +2,7 @@
 globalThis.document = { createElement: () => ({}), body: { append() {} } };
 globalThis.addEventListener = () => {};
 globalThis.innerWidth = 1280; globalThis.innerHeight = 720;
+globalThis.fetch = async () => ({ json: async () => ({ LTC_MAT_1: {}, LTC_MAT_2: {} }) });
 class Color { set() {} }
 class Mat { constructor() { this.diffuse = new Color(); this.emissive = new Color(); this.specular = new Color(); this.ambient = new Color(); } update() {} }
 class Ent {
@@ -30,7 +31,7 @@ const pc = {
   Vec3: class { constructor(x, y, z) { this.x = x; this.y = y; this.z = z; } },
   Mat4: class {},
 };
-const logic = await import('../examples/demos/welcome/logic.mjs');
+const logic = await import('../examples/demos/' + (process.argv[2] || 'welcome') + '/logic.mjs');
 const { run } = await import('../host/pc_host.mjs');
 const app = run(pc, logic);
 for (let i = 0; i < 120; i++) app.handlers.update(1 / 60);
