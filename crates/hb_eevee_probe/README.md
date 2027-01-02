@@ -1327,6 +1327,78 @@ silhouettes, envAtlas floor face flat diffuse
 in cubemap capture, surfel/sunlight blocked,
 real GPU unverified; frames build/ only, bob
 traced sole acceptance.
+
+Floor source-partition + env-atlas floor bake
+round (line 4): diagnosis first -- baseline
+exact selftest 168, reflect+bloom zone 39.42
+vs bob 39.59, bands left +8.1 / streak +7.2 /
+centre -14.7 / x450-600 -2.6 / right +0.6;
+stacked floor-spec arm zone 60.94. The lobe
+double-counts the panels (emissive geometry
+in planar capture + analytic direct GGX);
+offline audit: direct delta left +32.1 /
+streak +61.9 / centre +7.4 / right +14.6
+byte, coverage/share weights cannot fix both
+bands (left/centre puv inside capture, blurLum
+panel share ~0.03 foreground), sharpening
+concentrates into the over streak and kills
+the centre tail. Landed the true source
+partition as a measured A/B arm
+(floor_partition.rt shares partition-of-unity
+CPU reference): partition capture renders
+panel geometry non-emissive (kind 3 emissive
+exactly 0, logo/sparkle exact 1), direct lobe
+owns panels, geometry/background planar,
+uncovered lobe env; capture created lazily
+at its last variant (extra capture before
+composite segfaulted SwiftShader at composite
+draw under 8-line memory pressure, baseline
+green control exact, registered). Shipped:
+env-atlas/volume capture floor shades the
+true floor form (direct diffuse + SH, direct
+panel lobe, env spec previous bounce; bounce
+1 env off exact), was flat albedo x 0.28.
+Measured (SwiftShader software Vulkan, not
+real GPU, 854x480, welcome 37 checks):
+partition delta mean +0.021590 abs 0.023453
+px 158756, zone 59.83 vs stacked 61.01 / on
+38.62 / bob 39.59, bands vs bob left +39.9 /
+streak +58.3 / centre -7.2 / x450-600 -1.6 /
+right +15.2, p999 167.2 (stacked 182.2);
+partition removes only streak -6.7 byte vs
+stacked, left/centre/right identical -- the
+planar panel estimator is small next to the
+direct allocation (~8x in streak delta), so
+the direct lobe allocation/shape (diffuse/
+body-calibrated weights) over-reads the
+floor foreground and the arm does NOT ship
+default. Env bake: bounce gain +0.0326/
++0.0471 (baseline +0.0022/+0.0024, floor
+radiance now gathers), volume spread 0.0502
+(baseline 0.0469), on zone 38.54 -> 38.62,
+reflect+bloom 39.42 -> 39.50 vs bob 39.59
+(centre -14.7 -> -14.5, left +8.1 held,
+right +0.6 -> +0.7 small regression
+registered), planar +15.58 p999 gap +41.9
+reflection plainly visible planar-off none,
+bloom glow 0.02800 halo 53566 nonzero.
+Selftest 168 -> 171, welcome checks 36 -> 37,
+gpu_probe 7 green reflect contrib 0.1159.
+Welcome segfaulted repeatedly in SwiftShader
+at varying variant draws under 8-line memory
+pressure (available <1G; baseline control
+green exact), green on retry, registered.
+Negative probes: partition share mutation
+trips selftest (floor partition source
+shares, exit 1, restored); bad ICD BLOCKED
+exit 3 frame mtime unchanged.
+Residual: centre -14.5 panel scene skew,
+left +8.1, direct-lobe floor allocation
+over-read (partition arm evidence, not
+shipped), zone -0.09, mip-chain colour
+bleeding across silhouettes, surfel/sunlight
+blocked, real GPU unverified; frames build/
+only, bob traced sole acceptance.
 ## Loud blocked / residuals
 
 - GPU execution still blocked:
