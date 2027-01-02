@@ -1,0 +1,311 @@
+// SPDX-FileCopyrightText: 2022-2023 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+// Source: source/blender/draw/engines/eevee/shaders/eevee_surf_deferred.bsl.hh
+// All7 text items source reconciled; native GPU integration unverified.
+use super::gpu_types::*;
+use super::gpu_intrinsics::*;
+pub struct SurfaceDeferred {
+ pub gbuf_closure_img: Image2DArray, // image(GBUF_CLOSURE_SLOT, write, UNORM_10_10_10_2)
+ pub gbuf_normal_img: Image2DArray, // image(GBUF_NORMAL_SLOT, write, UNORM_16_16)
+ pub gbuf_header_img: UImage2DArray, // image(GBUF_HEADER_SLOT, write, UINT_32)
+}
+pub struct DeferredFragOut {
+ pub radiance: Float4, // frag_color(0)
+ pub gbuf_header: Uint, // frag_color(1), raster_order_group(DEFERRED_GBUFFER_ROG_ID)
+ pub gbuf_normal: Float2, // frag_color(2)
+ pub gbuf_closure1: Float4, // frag_color(3)
+ pub gbuf_closure2: Float4, // frag_color(4)
+}
+impl SurfaceDeferred {
+pub fn write_closure_data(&mut self, texel: Int2, layer: Int, data: Float4) {
+    /* NOTE: The image view start at layer GBUF_CLOSURE_FB_LAYER_COUNT so all destination layer is
+     * `layer - GBUF_CLOSURE_FB_LAYER_COUNT`. */
+    imageStoreFast(self.gbuf_closure_img, int3(texel, layer - GBUF_CLOSURE_FB_LAYER_COUNT), data);
+}
+pub fn write_normal_data(&mut self, texel: Int2, layer: Int, data: Float2) {
+    /* NOTE: The image view start at layer GBUF_NORMAL_FB_LAYER_COUNT so all destination layer is
+     * `layer - GBUF_NORMAL_FB_LAYER_COUNT`. */
+    imageStoreFast(self.gbuf_normal_img, int3(texel, layer - GBUF_NORMAL_FB_LAYER_COUNT), data.xyyy);
+}
+pub fn write_header_data(&mut self, texel: Int2, layer: Int, data: Uint) {
+    /* NOTE: The image view start at layer GBUF_HEADER_FB_LAYER_COUNT so all destination layer is
+     * `layer - GBUF_HEADER_FB_LAYER_COUNT`. */
+    imageStoreFast(self.gbuf_header_img, int3(texel, layer - GBUF_HEADER_FB_LAYER_COUNT), uint4(data));
+}
+}
+// Source receiver/image handles/layer mapping/raster order GPU ABI/constructors/synchronization/lowering/cross-owner links/execution equivalence unverified.
+// No added barrier/guards/defaults; resource slots/formats retained as source binding contracts.
+
+use super::shared::*;
+pub const SOURCE_CLOSURE_TO_RGBA_SIGNATURE: &str = r#"float4 closure_to_rgba(KernelGlobals &kg, ShadingData &sd, Closure /*cl*/)
+"#;
+pub fn closure_to_rgba(kg: &mut KernelGlobals, sd: &mut ShadingData, _cl: Closure) -> Float4 {
+  if (!kg.pipe.is_occupancy_pipe) /* source static_branch */ {
+    if (kg.pipe.use_forward_lighting) /* source static_branch */ {
+      let id = source_draw_id(sd.resource_id_raw);
+      let mut resource_id = id.resource_id<1>();
+      let mut frag_co = sd.frag_co.xy;
+
+      let mut radiance: Float3 = source_uninitialized_float3(); let mut transmittance: Float3 = source_uninitialized_float3();
+      eevee::forward_lighting_eval(
+          kg, sd, kg.view.get(0), resource_id, sd.thickness, frag_co, radiance, transmittance);
+
+      /* Reset for the next closure tree. */
+      let mut noise = kg.util_tx.fetch(frag_co, UTIL_BLUE_NOISE_LAYER).r;
+      let mut closure_rand = fract(noise + kg.sampling.rng_1D_get(SAMPLING_CLOSURE));
+      closure_weights_reset(kg, sd, closure_rand);
+
+      if (kg.pipe.use_forward_lighting && kg.pipe.use_transparency) /* source static_branch */ {
+        let mut V = -kg.view.get(0).world_incident_vector(sd.P);
+        let mut samp = kg.lightprobes.load(frag_co, sd.P, sd.N, V);
+        let mut radiance_behind = kg.lightprobes.spheres.spherical_sample_normalized_with_parallax(
+            samp, sd.P, V, 0.0f);
+
+        let mut texel = int2(frag_co);
+        if (texelFetchExtend(kg.previous_layer_hiz.hiz_prev_tx, texel, 0).x != 1.0f) {
+          radiance_behind =
+              texelFetch(kg.previous_layer_radiance.previous_layer_radiance_tx, texel, 0).xyz;
+        }
+
+        radiance += radiance_behind * saturate(transmittance);
+      }
+
+      return float4(radiance, saturate(1.0f - average(transmittance)));
+    }
+
+    /* Reset for the next closure tree. */
+    let mut noise = kg.util_tx.fetch(sd.frag_co.xy, UTIL_BLUE_NOISE_LAYER).r;
+    let mut closure_rand = fract(noise + kg.sampling.rng_1D_get(SAMPLING_CLOSURE));
+    closure_weights_reset(kg, sd, closure_rand);
+
+    let mut out_color: Float4 = source_uninitialized_float4();
+    out_color.rgb = sd.emission;
+    out_color.a = saturate(1.0f - average(sd.transmittance));
+    return out_color;
+  }
+  else {
+    closure_weights_reset(kg, sd, 0.0f);
+  }
+  return float4(0);
+}
+pub const SOURCE_SURF_DEFERRED_SIGNATURE: &str = r#"[[fragment]] [[early_fragment_tests]]
+void surf_deferred([[resource_table]] KernelGlobals &kg,
+                   [[resource_table]] PipelineConstants &pipe,
+                   [[resource_table]] SurfaceDeferred &srt,
+                   [[resource_table]] gbuffer::PackParameters &gbuf_params,
+                   [[resource_table]] RenderPassOutput &render_passes,
+                   [[resource_table]] CryptomatteOutput &cryptomatte,
+                   [[resource_table]] const draw::View &views,
+                   [[resource_table]] const Uniform &uni,
+                   [[resource_table]] const Sampling &sampling,
+                   [[resource_table]] const UtilityTexture &util_tx,
+                   [[in]] const VertOutCommon &interp,
+                   [[in]] [[condition(is_curves)]] const VertOutCurves &curves_interp,
+                   [[in]] [[condition(is_pointcloud)]] const VertOutPointcloud &ptcloud_interp,
+                   [[frag_coord]] const float4 frag_co,
+                   [[bary_coord]] [[condition(use_barycentric)]] const float3 bary_co,
+                   [[out]] DeferredFragOut &frag_out,
+                   [[front_facing]] const bool front_face)
+"#;
+pub fn surf_deferred(kg: &mut KernelGlobals, pipe: &mut PipelineConstants, srt: &mut SurfaceDeferred, gbuf_params: &mut gbuffer::PackParameters, render_passes: &mut RenderPassOutput, cryptomatte: &mut CryptomatteOutput, views: &draw::View, uni: &Uniform, sampling: &Sampling, util_tx: &UtilityTexture, interp: &VertOutCommon, curves_interp: &VertOutCurves, ptcloud_interp: &VertOutPointcloud, frag_co: Float4, bary_co: Float3, frag_out: &mut DeferredFragOut, front_face: bool) {
+  let id = source_draw_id(interp.resource_id_raw);
+  let mut resource_id = id.resource_id<1>();
+
+  let mut barycentric_co = float3(0.0f);
+  if (pipe.use_barycentric) /* source static_branch */ {
+    barycentric_co = bary_co;
+  }
+
+  let mut view = views.get(0);
+
+  let mut sd = init_globals(pipe, uni, interp, view, front_face, frag_co);
+  if (pipe.is_mesh) /* source static_branch */ {
+    init_globals_mesh(interp, sd, barycentric_co);
+  }
+  else if (pipe.is_curves) /* source static_branch */ {
+    init_globals_curves(interp, curves_interp, sd, view);
+  }
+  else if (pipe.is_pointcloud) /* source static_branch */ {
+    init_globals_pointcloud(ptcloud_interp, sd);
+  }
+
+  let mut noise = util_tx.fetch(frag_co.xy, UTIL_BLUE_NOISE_LAYER).r;
+  let mut closure_rand = fract(noise + sampling.rng_1D_get(SAMPLING_CLOSURE));
+
+  sd.thickness = Thickness::from(nodetree_thickness(kg, sd),
+                                 ThicknessMode(kg.nt.node_tree.thickness_mode));
+
+  fragment_displacement(kg, sd);
+
+  nodetree_surface(kg, sd, closure_rand);
+
+  sd.holdout = saturate(sd.holdout);
+
+  /** Transparency weight is already applied through dithering, remove it from other closures. */
+  let mut alpha = 1.0f - average(sd.transmittance);
+  let mut alpha_rcp = safe_rcp(alpha);
+
+  let mut object_infos = kg.object_infos_get(sd);
+
+  /* Object holdout. */
+  let mut ob_flag = object_infos.flag;
+  if (flag_test(ob_flag, OBJECT_HOLDOUT)) {
+    /* alpha is set from rejected pixels / dithering. */
+    sd.holdout = 1.0f;
+
+    /* Set alpha to 0.0 so that lighting is not computed. */
+    alpha_rcp = 0.0f;
+  }
+
+  sd.emission *= alpha_rcp;
+
+  let mut out_texel = int2(frag_co.xy);
+
+  let mut use_light_linking = receiver_light_set_get(object_infos) != 0;
+  let mut use_terminator_offset = object_infos.shadow_terminator_normal_offset > 0.0f;
+
+  /* ----- Render Passes output ----- */
+
+  /* Some render pass can be written during the gbuffer pass. Light passes are written later. */
+  cryptomatte.store(out_texel, kg.nt.node_tree.crypto_hash, resource_id);
+  render_passes.store_color(
+      out_texel, uni.uniform_buf.render_pass.emission_id, float4(sd.emission, 1.0f));
+
+  if (pipe.use_lighting_nodes) /* source static_branch */ {
+    let mut light_sample_rcp = safe_rcp(float(sd.light_accum.light_accumulation_count));
+    sd.light_accum.diffuse_color *= light_sample_rcp;
+    sd.light_accum.diffuse_light *= alpha_rcp;
+    sd.light_accum.glossy_color *= light_sample_rcp;
+    sd.light_accum.glossy_light *= alpha_rcp;
+    sd.light_accum.transmission_color *= light_sample_rcp;
+    sd.light_accum.transmission_light *= alpha_rcp;
+
+    if (uni.uniform_buf.render_pass.diffuse_light_id >= 0 &&
+        uni.uniform_buf.render_pass.diffuse_color_id >= 0)
+    {
+      render_passes.store_color(out_texel,
+                                uni.uniform_buf.render_pass.diffuse_light_id,
+                                float4(sd.light_accum.diffuse_light, 1.0f));
+      render_passes.store_color(out_texel,
+                                uni.uniform_buf.render_pass.diffuse_color_id,
+                                float4(sd.light_accum.diffuse_color, 1.0f));
+    }
+    else {
+      sd.emission += sd.light_accum.diffuse_light;
+    }
+
+    if (uni.uniform_buf.render_pass.specular_light_id >= 0 &&
+        uni.uniform_buf.render_pass.specular_color_id >= 0)
+    {
+      render_passes.store_color(out_texel,
+                                uni.uniform_buf.render_pass.specular_light_id,
+                                float4(sd.light_accum.glossy_light, 1.0f));
+      render_passes.store_color(out_texel,
+                                uni.uniform_buf.render_pass.specular_color_id,
+                                float4(sd.light_accum.glossy_color, 1.0f));
+    }
+    else {
+      sd.emission += sd.light_accum.glossy_light;
+    }
+
+    if (uni.uniform_buf.render_pass.transmission_light_id >= 0 &&
+        uni.uniform_buf.render_pass.transmission_color_id >= 0)
+    {
+      render_passes.store_color(out_texel,
+                                uni.uniform_buf.render_pass.transmission_light_id,
+                                float4(sd.light_accum.transmission_light, 1.0f));
+      render_passes.store_color(out_texel,
+                                uni.uniform_buf.render_pass.transmission_color_id,
+                                float4(sd.light_accum.transmission_color, 1.0f));
+    }
+    else {
+      sd.emission += sd.light_accum.transmission_light;
+    }
+  }
+
+  /* ----- GBuffer output ----- */
+
+  let mut gbuf_data: gbuffer::InputClosures = source_uninitialized_gbuffer_input();
+  /* Make sure we do not read uninitialized data (see #159161). */
+  if (pipe.closure_bin_count == 0) /* source static_branch */ {
+    gbuf_data.closure[0] = source_value_initialize::<ClosureUndetermined>();
+  }
+  for i in 0..3 /* source unroll */ {
+    if (pipe.closure_bin_count > i) /* source static_branch */ {
+      gbuf_data.closure[i] = sd.closure_get_resolved(kg.pipe, i, alpha_rcp);
+    }
+  }
+  let mut use_object_id = pipe.use_sss || use_light_linking || use_terminator_offset;
+
+  let mut gbuffer_dither = sampling.rng_3D_get(SAMPLING_GBUFFER_U);
+  let mut gbuf = gbuffer::pack(
+      gbuf_params, gbuf_data, sd.Ng, sd.N, sd.thickness, use_object_id);
+
+  /* Output header and first closure using frame-buffer attachment. */
+  frag_out.gbuf_header = gbuf.header;
+  frag_out.gbuf_closure1 = gbuffer::closure_data_layer_dither_round_to_nearest(
+      gbuf.closure[0], frag_co.xy, 0u, gbuffer_dither);
+  frag_out.gbuf_closure2 = gbuffer::closure_data_layer_dither_round_to_nearest(
+      gbuf.closure[1], frag_co.xy, 1u, gbuffer_dither);
+  frag_out.gbuf_normal = gbuf.normal[0];
+
+  /* Output remaining closures using image store. */
+  if (gbuf_params.gbuffer_layer_max >= 2) /* source static_branch */ {
+    if (!gbuf_params.gbuffer_simple_layout) /* source static_branch */ {
+      if (flag_test(gbuf.used_layers, CLOSURE_DATA_2)) {
+        srt.write_closure_data(out_texel,
+                               2,
+                               gbuffer::closure_data_layer_dither_flush_to_zero(
+                                   gbuf.closure[2], frag_co.xy, 2u, gbuffer_dither));
+      }
+      if (flag_test(gbuf.used_layers, CLOSURE_DATA_3)) {
+        srt.write_closure_data(out_texel,
+                               3,
+                               gbuffer::closure_data_layer_dither_flush_to_zero(
+                                   gbuf.closure[3], frag_co.xy, 3u, gbuffer_dither));
+      }
+    }
+    if (flag_test(gbuf.used_layers, NORMAL_DATA_1)) {
+      srt.write_normal_data(out_texel, 1, gbuf.normal[1]);
+    }
+  }
+  if (gbuf_params.gbuffer_layer_max >= 3) /* source static_branch */ {
+    if (flag_test(gbuf.used_layers, CLOSURE_DATA_4)) {
+      srt.write_closure_data(out_texel,
+                             4,
+                             gbuffer::closure_data_layer_dither_flush_to_zero(
+                                 gbuf.closure[4], frag_co.xy, 4u, gbuffer_dither));
+    }
+    if (flag_test(gbuf.used_layers, CLOSURE_DATA_5)) {
+      srt.write_closure_data(out_texel,
+                             5,
+                             gbuffer::closure_data_layer_dither_flush_to_zero(
+                                 gbuf.closure[5], frag_co.xy, 5u, gbuffer_dither));
+    }
+    if (flag_test(gbuf.used_layers, NORMAL_DATA_2)) {
+      srt.write_normal_data(out_texel, 2, gbuf.normal[2]);
+    }
+  }
+
+  if (pipe.use_additional_data) /* source static_branch */ {
+    if (flag_test(gbuf.used_layers, ADDITIONAL_DATA)) {
+      srt.write_normal_data(
+          out_texel, uni.pipeline_buf.gbuffer_additional_data_layer_id, gbuf.additional_info);
+    }
+  }
+
+  if (flag_test(gbuf.used_layers, OBJECT_ID)) {
+    srt.write_header_data(out_texel, 1, resource_id);
+  }
+
+  /* ----- Radiance output ----- */
+
+  /* Only output emission during the gbuffer pass. */
+  frag_out.radiance = float4(sd.emission, 0.0f);
+  frag_out.radiance.rgb *= 1.0f - sd.holdout;
+  frag_out.radiance.a = sd.holdout;
+}
+// Source signatures exact; conditional inputs/resource tables/native reference call adapters unresolved.
+// Source value-init/uninitialized contracts have no fallback implementation.
+// GPU ABI/generation/constructors/synchronization/lowering/cross-owner links/execution equivalence unverified.

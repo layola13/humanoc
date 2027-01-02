@@ -1,0 +1,122 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/shaders/eevee_lightprobe_sphere.bsl.hh
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+use super::gpu_types::*;
+use super::gpu_intrinsics::*;
+use super::shared::*;
+// eevee and eevee::lightprobe::sphere namespaces flattened, no host sampling.
+pub fn reinterpret_as_write_coord(packed_coord: Int4) -> SphereProbePixelArea {
+    SphereProbePixelArea { offset: packed_coord.xy, extent: packed_coord.z, layer: packed_coord.w }
+}
+pub fn reinterpret_as_atlas_coord(packed_coord: Int4) -> SphereProbeUvArea {
+    SphereProbeUvArea { offset: int_bits_to_float2(packed_coord.xy),
+        scale: int_bits_to_float(packed_coord.z), layer: int_bits_to_float(packed_coord.w) }
+}
+// First overload returns direction and writes sampling_uv. Direction is NOT normalized.
+pub fn texel_to_direction_with_uv(local_texel: Float2, texel_area: SphereProbePixelArea, sampling_uv: &mut Float2) -> Float3 {
+    *sampling_uv = local_texel / float2_splat(float_from_int(texel_area.extent - 2));
+    octahedral_uv_to_direction(*sampling_uv)
+}
+pub fn texel_to_direction(local_texel: Float2, texel_area: SphereProbePixelArea) -> Float3 {
+    let mut sampling_uv_unused = undefined_float2();
+    texel_to_direction_with_uv(local_texel, texel_area, &mut sampling_uv_unused)
+}
+pub fn miplvl_scale_bias(mip_lvl: Float, uv_area: SphereProbeUvArea, uv: Float2) -> Float2 {
+    let mip_0_res = int_from_float(float_from_int(SPHERE_PROBE_ATLAS_RES) * uv_area.scale + 0.5);
+    let mip_lvl_res = float_from_int(mip_0_res >> int_from_float(mip_lvl));
+    let mip_lvl_res_inv = 1.0 / mip_lvl_res;
+    let scale = (mip_lvl_res - 2.0) * mip_lvl_res_inv;
+    let offset = 0.5 * mip_lvl_res_inv;
+    uv * scale + offset
+}
+pub fn direction_to_uv_pair(L: Float3, lod_min: Float, lod_max: Float, uv_area: SphereProbeUvArea,
+    altas_uv_min: &mut Float2, altas_uv_max: &mut Float2) {
+    let octahedral_uv = octahedral_uv_from_direction(L);
+    let local_uv_min = miplvl_scale_bias(lod_min, uv_area, octahedral_uv);
+    let local_uv_max = miplvl_scale_bias(lod_max, uv_area, octahedral_uv);
+    *altas_uv_min = local_uv_min * uv_area.scale + uv_area.offset;
+    *altas_uv_max = local_uv_max * uv_area.scale + uv_area.offset;
+}
+pub fn direction_to_uv(L: Float3, lod: Float, uv_area: SphereProbeUvArea) -> Float2 {
+    let mut altas_uv_min = undefined_float2(); let mut altas_uv_max_unused = undefined_float2();
+    direction_to_uv_pair(L, lod, 0.0, uv_area, &mut altas_uv_min, &mut altas_uv_max_unused);
+    altas_uv_min
+}
+pub fn roughness_to_mix_fac(roughness: Float) -> Float {
+    let scale = 1.0 / (SPHERE_PROBE_MIX_END_ROUGHNESS - SPHERE_PROBE_MIX_START_ROUGHNESS); // constexpr
+    let bias = scale * SPHERE_PROBE_MIX_START_ROUGHNESS;
+    square(saturate(roughness * scale - bias))
+}
+pub fn roughness_to_lod(roughness: Float) -> Float {
+    let ratio = saturate(roughness / SPHERE_PROBE_MIP_MAX_ROUGHNESS);
+    let ratio_sqrt = sqrt_fast(ratio);
+    let mip_ratio = mix(ratio, ratio_sqrt, 0.4);
+    mip_ratio * float_from_int(SPHERE_PROBE_MIPMAP_LEVELS - 1)
+}
+pub fn lod_to_roughness(lod: Float) -> Float {
+    let mip_ratio = lod / float_from_int(SPHERE_PROBE_MIPMAP_LEVELS - 1);
+    let a = mip_ratio; let b = 0.6; let c = 0.4; // b/c constexpr
+    let b2 = square(b); let c2 = square(c); let c4 = square(c2);
+    let ratio = (-sqrt(4.0 * a * b * c2 + c4) + 2.0 * a * b + c2) / (2.0 * b2);
+    ratio * SPHERE_PROBE_MIP_MAX_ROUGHNESS
+}
+pub fn parallax_eval(probe: SphereProbeData, P: Float3, L: Float3) -> Float3 {
+    let is_world = probe.influence_scale == 0.0;
+    if is_world { return L; }
+    // Vector * transposed matrix is deliberate; do NOT reverse multiplication.
+    let lP = float4_from_3(P, 1.0) * probe.world_to_probe_transposed;
+    let lL = (L * to_float3x3(probe.world_to_probe_transposed)) / probe.parallax_distance;
+    let dist = if probe.parallax_shape == SHAPE_ELLIPSOID { line_unit_sphere_intersect_dist(lP, lL) }
+        else { line_unit_box_intersect_dist(lP, lL) };
+    let L_new = P + L * dist - probe.location;
+    L_new // Source assumes no shear; no normalization/roughness adjustment added.
+}
+pub fn extract_low_freq_lighting(sh: SphericalHarmonicL1Float4) -> ReflectionProbeLowFreqLight {
+    let mut ambient = sh.L0.M0.r + sh.L0.M0.g + sh.L0.M0.b;
+    ambient += 1e-6;
+    // Columns exactly as source float3x4; transpose into float4x3.
+    let L1_per_band = float3x4_from_columns(sh.L1.Mn1, sh.L1.M0, sh.L1.Mp1);
+    let L1_per_comp = transpose(L1_per_band);
+    let direction = L1_per_comp[0] + L1_per_comp[1] + L1_per_comp[2];
+    ReflectionProbeLowFreqLight { ambient, direction }
+}
+pub fn normalization_factor(_L: Float3, numerator: ReflectionProbeLowFreqLight, denominator: ReflectionProbeLowFreqLight) -> Float {
+    saturate(numerator.ambient / denominator.ambient)
+}
+pub struct LightProbeSample { pub volume_irradiance: SphericalHarmonicL1Float4, pub spherical_id: Int }
+pub struct LightprobeSphereRenderData {
+    pub lightprobe_sphere_buf: [SphereProbeData; SPHERE_PROBE_MAX], // uniform(SPHERE_PROBE_BUF_SLOT), GPU reference
+    pub lightprobe_spheres_tx: Sampler2DArray, // sampler(SPHERE_PROBE_TEX_SLOT)
+}
+impl LightprobeSphereRenderData {
+    pub fn select_probe(&self, P: Float3, random_probe: Float) -> Int {
+        let mut index = 0;
+        while index < SPHERE_PROBE_MAX {
+            let probe_data = self.lightprobe_sphere_buf[index];
+            if probe_data.atlas_coord.layer == -1.0 { return index - 1; }
+            let lP = float4_from_3(P, 1.0) * probe_data.world_to_probe_transposed;
+            let gradient = if probe_data.influence_shape == SHAPE_ELLIPSOID { length(lP) }
+                else { max(max(abs(lP.x), abs(lP.y)), abs(lP.z)) };
+            let score = saturate(probe_data.influence_bias - gradient * probe_data.influence_scale);
+            if score > random_probe { return index; }
+            index += 1;
+        }
+        SPHERE_PROBE_MAX - 1 // Source last-world invariant, not default success.
+    }
+    pub fn sample_probe(&self, L: Float3, lod: Float, uv_area: SphereProbeUvArea) -> Float4 {
+        let lod_min = floor(lod); let lod_max = ceil(lod); let mix_fac = lod - lod_min;
+        let mut altas_uv_min = undefined_float2(); let mut altas_uv_max = undefined_float2();
+        direction_to_uv_pair(L, lod_min, lod_max, uv_area, &mut altas_uv_min, &mut altas_uv_max);
+        let color_min = texture_lod(&self.lightprobe_spheres_tx, float3_from_2(altas_uv_min, uv_area.layer), lod_min);
+        let color_max = texture_lod(&self.lightprobe_spheres_tx, float3_from_2(altas_uv_max, uv_area.layer), lod_max);
+        mix(color_min, color_max, mix_fac)
+    }
+    pub fn spherical_sample_normalized_with_parallax(&self, samp: LightProbeSample, P: Float3, mut L: Float3, lod: Float) -> Float3 {
+        let probe = self.lightprobe_sphere_buf[samp.spherical_id];
+        let shading_sh = extract_low_freq_lighting(samp.volume_irradiance);
+        let normalization_fac = normalization_factor(L, shading_sh, probe.low_freq_light);
+        L = parallax_eval(probe, P, L);
+        normalization_fac * self.sample_probe(L, lod, probe.atlas_coord).rgb
+    }
+}

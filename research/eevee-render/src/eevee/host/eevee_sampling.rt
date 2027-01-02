@@ -1,0 +1,271 @@
+// SPDX-FileCopyrightText: 2021 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/eevee_sampling.{cc,hh}
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+// Explicit unresolved Blender dependencies; not a compilable integration yet.
+use super::dependencies::*;
+pub type SamplingDataBuf = StorageBuffer<SamplingData>;
+pub const DOF_WEB_DENSITY: u64 = 6;
+pub const INFINITE_SAMPLE_COUNT: u64 = 0xFFFFFF;
+pub const INTERACTIVE_SAMPLE_AA: u64 = 8;
+pub const INTERACTIVE_SAMPLE_RAYTRACE: u64 = 32;
+pub const INTERACTIVE_SAMPLE_VOLUME: u64 = 32;
+pub const INTERACTIVE_SAMPLE_MAX: u64 = 8 * 32 * 32;
+pub const UNCLAMPED_MAX: f32 = 1e20;
+pub const INTERACTIVE_MODE_THRESHOLD: i64 = 3;
+
+#[derive(Drop)]
+pub struct Sampling<'a> {
+    inst_: &'a mut Instance,
+    sample_: u64,
+    sample_count_: u64,
+    dof_ring_count_: u64,
+    dof_sample_count_: u64,
+    motion_blur_steps_: u64,
+    viewport_sample_: i64,
+    reset_: bool,
+    interactive_mode_: bool,
+    time_limit_: f32,
+    start_render_time_: f32,
+    current_time_: f32,
+    use_custom_pixel_jitter_sample_: bool,
+    custom_pixel_jitter_sample_: Float2,
+    data_: SamplingDataBuf,
+    clamp_data_: &'a mut ClampData,
+}
+impl<'a> Sampling<'a> {
+    pub fn new(inst: &'a mut Instance, clamp_data: &'a mut ClampData) -> Self {
+        Self { inst_: inst, clamp_data_: clamp_data, sample_: 0, sample_count_: 64,
+            dof_ring_count_: 0, dof_sample_count_: 1, motion_blur_steps_: 1,
+            viewport_sample_: 0, reset_: false, interactive_mode_: false,
+            time_limit_: 0.0, start_render_time_: 0.0, current_time_: 0.0,
+            use_custom_pixel_jitter_sample_: false, custom_pixel_jitter_sample_: Float2::new(0.0, 0.0),
+            data_: SamplingDataBuf::new("SamplingDataBuf") }
+    }
+    pub fn init_scene(&mut self, scene: &Scene) {
+        let render_sample_count = if self.inst_.view_layer.samples > 0 {
+            self.inst_.view_layer.samples as u64
+        } else { scene.eevee.taa_render_samples as u64 };
+        self.sample_count_ = if self.inst_.is_viewport() { scene.eevee.taa_samples as u64 }
+                             else { render_sample_count };
+        self.time_limit_ = scene.eevee.time_limit;
+        if self.inst_.is_image_render { self.sample_count_ = max_u64(1, self.sample_count_); }
+        if self.sample_count_ == 0 {
+            assert!(self.inst_.is_viewport()); self.sample_count_ = INFINITE_SAMPLE_COUNT;
+        }
+        if self.inst_.is_viewport() {
+            let pixel_size = BKE_render_preview_pixel_size(&self.inst_.scene.r);
+            if pixel_size > 1 {
+                self.sample_count_ = max_ii(self.sample_count_ as i32, square_i(pixel_size)) as u64;
+            }
+        }
+        self.motion_blur_steps_ = if !self.inst_.is_viewport() && scene.r.mode & R_MBLUR != 0 {
+            scene.eevee.motion_blur_steps as u64
+        } else { 1 };
+        self.sample_count_ = divide_ceil_u(self.sample_count_, self.motion_blur_steps_);
+        if scene.eevee.flag & SCE_EEVEE_DOF_JITTER != 0 {
+            self.dof_ring_count_ = if self.sample_count_ == INFINITE_SAMPLE_COUNT { 6 }
+                else { sampling_web_ring_count_get(DOF_WEB_DENSITY, self.sample_count_) };
+            self.dof_sample_count_ = sampling_web_sample_count_get(DOF_WEB_DENSITY, self.dof_ring_count_);
+            self.sample_count_ = divide_ceil_u(self.sample_count_, self.dof_sample_count_) * self.dof_sample_count_;
+        } else { self.dof_ring_count_ = 0; self.dof_sample_count_ = 1; }
+        self.sample_count_ *= self.motion_blur_steps_;
+        let load = |value: f32| if value > 0.0 { value } else { UNCLAMPED_MAX };
+        self.clamp_data_.sun_threshold = load(self.inst_.world.sun_threshold());
+        self.clamp_data_.surface_direct = load(scene.eevee.clamp_surface_direct);
+        self.clamp_data_.surface_indirect = load(scene.eevee.clamp_surface_indirect);
+        self.clamp_data_.volume_direct = load(scene.eevee.clamp_volume_direct);
+        self.clamp_data_.volume_indirect = load(scene.eevee.clamp_volume_indirect);
+        self.clamp_data_.direct_scale = scene.eevee.direct_light_intensity;
+        self.clamp_data_.indirect_scale = scene.eevee.indirect_light_intensity;
+        // RNA const_cast is a dependency boundary, not a substitute implementation.
+        let mut prop_scene = RNA_id_pointer_create_const_cast(&scene.id);
+        let property = RNA_struct_find_property(&prop_scene, "[\"override_pixel_jitter_sample\"]");
+        self.use_custom_pixel_jitter_sample_ = false;
+        if let Some(property) = property {
+            let length = RNA_property_array_length(&prop_scene, &property);
+            if length == 2 {
+                RNA_property_float_get_array(&mut prop_scene, &property, &mut self.custom_pixel_jitter_sample_);
+                self.use_custom_pixel_jitter_sample_ = true;
+            } else if length != 0 {
+                printf("init: scene.custom_pixel_jitter_sample length is not 0 or 2.\n");
+            }
+        }
+        if !self.inst_.is_viewport() { self.start_render_time_ = BLI_time_now_seconds() as f32; }
+    }
+    pub fn init_probe(&mut self, probe_object: &Object) {
+        assert!(self.inst_.is_baking());
+        let probe = DRW_object_get_data_for_drawing::<LightProbe>(probe_object);
+        self.sample_count_ = max_ii(1, probe.grid_bake_samples) as u64;
+        self.sample_ = 0; self.start_render_time_ = BLI_time_now_seconds() as f32;
+    }
+    pub fn end_sync(&mut self) {
+        if self.reset_ {
+            self.viewport_sample_ = 0; self.start_render_time_ = BLI_time_now_seconds() as f32;
+        }
+        if self.inst_.is_viewport() {
+            self.interactive_mode_ = self.viewport_sample_ < INTERACTIVE_MODE_THRESHOLD;
+            let disabled = self.inst_.scene.eevee.flag & SCE_EEVEE_TAA_REPROJECTION == 0
+                || self.inst_.is_viewport_image_render;
+            if disabled { self.interactive_mode_ = false; self.sample_ = self.viewport_sample_ as u64; }
+            else if self.interactive_mode_ {
+                if self.viewport_sample_ < INTERACTIVE_SAMPLE_MAX as i64 { self.sample_ %= INTERACTIVE_SAMPLE_MAX; }
+                else { self.sample_ = INTERACTIVE_SAMPLE_MAX; }
+            }
+        }
+    }
+    pub fn update_time(&mut self) {
+        if self.time_limit_ > 0.0 { self.current_time_ = BLI_time_now_seconds() as f32; }
+    }
+    fn check_time_limit_reached(&self) -> bool {
+        self.time_limit_ > 0.0 && self.sample_ > 0 && self.viewport_sample_ > 0
+            && self.current_time_ - self.start_render_time_ >= self.time_limit_
+    }
+    pub fn step(&mut self) {
+        let mut filter = self.sample_ / square_i(self.inst_.film.scaling_factor_get()) as u64;
+        if self.interactive_mode() { filter %= INTERACTIVE_SAMPLE_AA; }
+        let mut r = [0.0f64; 2];
+        if self.use_custom_pixel_jitter_sample_ {
+            r[0] = self.custom_pixel_jitter_sample_[0] as f64;
+            r[1] = self.custom_pixel_jitter_sample_[1] as f64;
+            self.data_.dimensions[SAMPLING_FILTER_U] = fractf((r[0] + 0.5) as f32);
+            self.data_.dimensions[SAMPLING_FILTER_V] = fractf((r[1] + 0.5) as f32);
+        } else {
+            BLI_halton_2d([2, 3], [0.0; 2], filter + 1, &mut r);
+            self.data_.dimensions[SAMPLING_FILTER_U] = fractf((r[0] + (1.0f32 / 2.0) as f64) as f32);
+            self.data_.dimensions[SAMPLING_FILTER_V] = fractf((r[1] + (2.0f32 / 3.0) as f64) as f32);
+        }
+        self.data_.dimensions[SAMPLING_TIME] = r[0] as f32;
+        self.data_.dimensions[SAMPLING_CLOSURE] = r[1] as f32;
+        self.data_.dimensions[SAMPLING_RAYTRACE_X] = r[0] as f32;
+        let mut r3 = [0.0f64; 3];
+        BLI_halton_3d([5, 7, 3], [0.0; 3], self.sample_ + 1, &mut r3);
+        self.data_.dimensions[SAMPLING_LENS_U] = r3[0] as f32;
+        self.data_.dimensions[SAMPLING_LENS_V] = r3[1] as f32;
+        self.data_.dimensions[SAMPLING_LIGHTPROBE] = r3[0] as f32;
+        self.data_.dimensions[SAMPLING_TRANSPARENCY] = r3[1] as f32;
+        self.data_.dimensions[SAMPLING_AO_U] = r3[0] as f32;
+        self.data_.dimensions[SAMPLING_AO_V] = r3[1] as f32;
+        self.data_.dimensions[SAMPLING_AO_W] = r3[2] as f32;
+        self.data_.dimensions[SAMPLING_CURVES_U] = r3[0] as f32;
+        let trace = if self.interactive_mode() { self.sample_ % INTERACTIVE_SAMPLE_RAYTRACE } else { self.sample_ };
+        BLI_halton_3d([5, 7, 11], [0.0; 3], trace * 13 + 1, &mut r3);
+        self.data_.dimensions[SAMPLING_SHADOW_U] = r3[0] as f32;
+        self.data_.dimensions[SAMPLING_SHADOW_V] = r3[1] as f32;
+        self.data_.dimensions[SAMPLING_SHADOW_W] = r3[2] as f32;
+        self.data_.dimensions[SAMPLING_RAYTRACE_U] = r3[0] as f32;
+        self.data_.dimensions[SAMPLING_RAYTRACE_V] = r3[1] as f32;
+        self.data_.dimensions[SAMPLING_RAYTRACE_W] = r3[2] as f32;
+        BLI_halton_3d([2, 3, 5], [0.0; 3], self.sample_ + 1, &mut r3);
+        self.data_.dimensions[SAMPLING_SHADOW_I] = fractf((r3[0] + 1.0 / 2.0) as f32);
+        self.data_.dimensions[SAMPLING_SHADOW_J] = fractf((r3[1] + 2.0 / 3.0) as f32);
+        self.data_.dimensions[SAMPLING_SHADOW_K] = fractf((r3[2] + 4.0 / 5.0) as f32);
+        let volume = if self.interactive_mode() { self.sample_ % INTERACTIVE_SAMPLE_VOLUME } else { self.sample_ };
+        BLI_halton_3d([2, 3, 5], [0.0; 3], volume + 1, &mut r3);
+        self.data_.dimensions[SAMPLING_VOLUME_U] = fractf((r3[0] + 1.0 / 2.0) as f32);
+        self.data_.dimensions[SAMPLING_VOLUME_V] = fractf((r3[1] + 2.0 / 3.0) as f32);
+        self.data_.dimensions[SAMPLING_VOLUME_W] = fractf((r3[2] + 4.0 / 5.0) as f32);
+        BLI_halton_2d([2, 3], [0.0; 2], self.sample_ * 5 + 1, &mut r);
+        self.data_.dimensions[SAMPLING_SHADOW_X] = r[0] as f32;
+        self.data_.dimensions[SAMPLING_SHADOW_Y] = r[1] as f32;
+        self.data_.dimensions[SAMPLING_SSS_U] = r[0] as f32;
+        self.data_.dimensions[SAMPLING_SSS_V] = r[1] as f32;
+        BLI_halton_3d([11, 13, 17], [0.0; 3], self.sample_ + 1, &mut r3);
+        self.data_.dimensions[SAMPLING_GBUFFER_U] = r3[0] as f32;
+        self.data_.dimensions[SAMPLING_GBUFFER_V] = r3[1] as f32;
+        self.data_.dimensions[SAMPLING_GBUFFER_W] = r3[2] as f32;
+        let mut x = 0.0f64;
+        BLI_halton_1d(19, 0.0, self.sample_ + 1, &mut x);
+        self.data_.dimensions[SAMPLING_FILM_U] = x as f32;
+        BLI_halton_2d([5, 7], [0.0; 2], self.sample_ * 4 + 1, &mut r);
+        self.data_.dimensions[SAMPLING_PANORAMIC_U] = r[0] as f32;
+        self.data_.dimensions[SAMPLING_PANORAMIC_V] = r[1] as f32;
+        for i in 0..SAMPLING_DIMENSION_COUNT {
+            assert!(self.data_.dimensions[i] >= 0.0);
+            assert!(self.data_.dimensions[i] < 1.0);
+        }
+        self.data_.push_update(); self.viewport_sample_ += 1; self.sample_ += 1; self.reset_ = false;
+    }
+    pub fn reset(&mut self) { assert!(self.inst_.is_viewport()); self.reset_ = true; }
+    pub fn is_reset(&self) -> bool { assert!(self.inst_.is_viewport()); self.reset_ }
+    pub fn bind_resources<P: Drop>(&mut self, pass: &mut P) { pass.bind_ssbo(SAMPLING_BUF_SLOT, &self.data_); }
+    pub fn rng_get(&self, d: eSamplingDimension) -> f32 { self.data_.dimensions[d] }
+    pub fn rng_2d_get(&self, d: eSamplingDimension) -> Float2 { Float2::new(self.data_.dimensions[d], self.data_.dimensions[d + 1]) }
+    pub fn rng_3d_get(&self, d: eSamplingDimension) -> Float3 { Float3::new(self.data_.dimensions[d], self.data_.dimensions[d + 1], self.data_.dimensions[d + 2]) }
+    pub fn finished(&self) -> bool { self.sample_ >= self.sample_count_ || self.check_time_limit_reached() }
+    pub fn finished_viewport(&self) -> bool { (self.viewport_sample_ as u64 >= self.sample_count_ && !self.interactive_mode_) || self.check_time_limit_reached() }
+    pub fn interactive_mode(&self) -> bool { self.interactive_mode_ }
+    pub fn sample_count(&self) -> u64 { self.sample_count_ }
+    pub fn sample_index(&self) -> u64 { self.sample_ }
+    pub fn use_custom_pixel_jitter_sample(&self) -> bool { self.use_custom_pixel_jitter_sample_ }
+    pub fn use_clamp_direct(&self) -> bool { self.clamp_data_.surface_direct != UNCLAMPED_MAX }
+    pub fn use_clamp_indirect(&self) -> bool { self.clamp_data_.surface_indirect != UNCLAMPED_MAX }
+    pub fn use_direct_scale(&self) -> bool { self.clamp_data_.direct_scale != 1.0 }
+    pub fn direct_scale(&self) -> f32 { self.clamp_data_.direct_scale }
+    pub fn use_indirect_scale(&self) -> bool { self.clamp_data_.indirect_scale != 1.0 }
+    pub fn indirect_scale(&self) -> f32 { self.clamp_data_.indirect_scale }
+    pub fn do_render_sync(&self) -> bool { self.sample_ % (self.sample_count_ / self.motion_blur_steps_) == 0 }
+    pub fn dof_ring_count_get(&self) -> u64 { self.dof_ring_count_ }
+    pub fn dof_sample_count_get(&self) -> u64 { self.dof_sample_count_ }
+    pub fn sample_ball(rand: &Float3) -> Float3 {
+        let z = rand.x * 2.0 - 1.0;
+        let r = sqrtf(fmaxf(0.0, 1.0 - z * z));
+        let omega = (rand.y as f64 * 2.0 * M_PI) as f32;
+        Float3::new(r * cosf(omega), r * sinf(omega), z) * sqrtf(sqrtf(rand.z))
+    }
+    pub fn sample_disk(rand: &Float2) -> Float2 {
+        let omega = (rand.y as f64 * 2.0 * M_PI) as f32;
+        sqrtf(rand.x) * Float2::new(cosf(omega), sinf(omega))
+    }
+    pub fn sample_hemisphere(rand: &Float2) -> Float3 {
+        let omega = (rand.y as f64 * 2.0 * M_PI) as f32;
+        let c = rand.x; let s = safe_sqrtf(1.0 - c * c);
+        Float3::new(s * cosf(omega), s * sinf(omega), c)
+    }
+    pub fn sample_sphere(rand: &Float2) -> Float3 {
+        let omega = (rand.y as f64 * 2.0 * M_PI) as f32;
+        let c = rand.x * 2.0 - 1.0; let s = safe_sqrtf(1.0 - c * c);
+        Float3::new(s * cosf(omega), s * sinf(omega), c)
+    }
+    pub fn sample_spiral(rand: &Float2) -> Float2 {
+        let mut omega = (4.0 * M_PI * (1.0 + sqrtf(5.0)) as f64 * rand.x as f64) as f32;
+        let r = sqrtf(rand.x);
+        omega = (omega as f64 + rand.y as f64 * 2.0 * M_PI) as f32;
+        r * Float2::new(cosf(omega), sinf(omega))
+    }
+    pub fn dof_disk_sample_get(&self, radius: &mut f32, theta: &mut f32) {
+        if self.dof_ring_count_ == 0 { *radius = 0.0; *theta = 0.0; return; }
+        let mut s = (self.sample_ - 1) as i32;
+        let mut ring = 0i32; let mut count = 1i32; let mut ring_sample = 1i32;
+        s = ((s as u64) * (DOF_WEB_DENSITY - 1)) as i32;
+        s = ((s as u64) % self.dof_sample_count_) as i32;
+        let mut passed = 1i32;
+        while s >= passed {
+            ring += 1; count = (ring as u64 * DOF_WEB_DENSITY) as i32;
+            ring_sample = s - passed; ring_sample = (ring_sample + 1) % count; passed += count;
+        }
+        *radius = ring as f32 / self.dof_ring_count_ as f32;
+        *theta = (2.0 * M_PI * ring_sample as f64 / count as f64) as f32;
+    }
+    pub fn cdf_from_curvemapping(curve: &CurveMapping, cdf: &mut Vector<f32>) {
+        assert!(cdf.size() > 1); cdf[0] = 0.0;
+        for u in 0..cdf.size() - 1 {
+            let x = (u + 1) as f32 / (cdf.size() - 1) as f32;
+            cdf[u + 1] = cdf[u] + BKE_curvemapping_evaluateF(curve, 0, x);
+        }
+        for u in 0..cdf.size() { cdf[u] /= *cdf.last(); }
+        *cdf.last_mut() = 1.0;
+    }
+    pub fn cdf_invert(cdf: &mut Vector<f32>, inverted: &mut Vector<f32>) {
+        assert!(*cdf.first() == 0.0 && *cdf.last() == 1.0);
+        for u in 0..inverted.size() {
+            let x = clamp_f(u as f32 / (inverted.size() - 1) as f32, 1e-5, 1.0 - 1e-5);
+            for i in 1..cdf.size() {
+                if cdf[i] >= x {
+                    let t = (x - cdf[i]) / (cdf[i] - cdf[i - 1]);
+                    inverted[u] = (i as f32 + t) / (cdf.size() - 1) as f32; break;
+                }
+            }
+        }
+    }
+}

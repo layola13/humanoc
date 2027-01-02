@@ -1,0 +1,130 @@
+// SPDX-FileCopyrightText: 2022-2023 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/shaders/eevee_depth_of_field_scatter.bsl.hh
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+// All7 enabled source items text-covered; GPU execution unverified.
+use super::gpu_types::*;
+use super::gpu_intrinsics::*;
+use super::shared::*;
+pub fn linearstep(p0: Float, p1: Float, v: Float4) -> Float4 {
+ return saturate((v - p0) / abs(p1 - p0));
+}
+pub struct VertOut {
+ pub color_and_coc1: Float4, // flat
+ pub color_and_coc2: Float4, // flat
+ pub color_and_coc3: Float4, // flat
+ pub color_and_coc4: Float4, // flat
+ pub distance_scale: Float, // flat
+ pub rect_uv1: Float2, // no_perspective
+ pub rect_uv2: Float2, // no_perspective
+ pub rect_uv3: Float2, // no_perspective
+ pub rect_uv4: Float2, // no_perspective
+}
+pub struct Resources {
+ pub scatter_list_buf: [ScatterRect], // storage(0, read), const GPU view
+ pub use_bokeh_lut: bool, // push_constant const
+ pub dof_buf: DepthOfFieldData, // uniform(0), const GPU reference
+ pub occlusion_tx: Sampler2D, // sampler(0)
+ pub bokeh_lut_tx: Sampler2D, // sampler(1)
+}
+pub struct FragOut { pub color: Float4 } // frag_color(0)
+// No source workgroup/shared/barrier/image binding in these layouts; stages remain missing.
+// GPU ABI/constructors/interpolation/sampler boundaries/synchronization/lowering/execution equivalence unverified.
+
+pub fn vert_main(srt: &mut Resources, inst_id: Int, vert_id: Int, v_out: &mut VertOut, out_position: &mut Float4) {
+  if (uint(inst_id) >= srt.dof_buf.scatter_max_rect) {
+    /* Very unlikely to happen but better avoid out of bound access. */
+    *out_position = float4(0.0);
+    return;
+  }
+
+  let mut rect = srt.scatter_list_buf[inst_id];
+
+  v_out.color_and_coc1 = rect.color_and_coc[0];
+  v_out.color_and_coc2 = rect.color_and_coc[1];
+  v_out.color_and_coc3 = rect.color_and_coc[2];
+  v_out.color_and_coc4 = rect.color_and_coc[3];
+
+  let mut uv = float2(vert_id & 1, vert_id >> 1) * 2.0 - 1.0;
+  uv = uv * rect.half_extent;
+
+  *out_position = float4(uv + rect.offset, 0.0, 1.0);
+  /* NDC range [-1..1]. */
+  (*out_position).xy = ((*out_position).xy / float2(texture_size(srt.occlusion_tx, 0).xy)) * 2.0 - 1.0;
+
+  if (srt.use_bokeh_lut) {
+    /* Bias scale to avoid sampling at the texture's border. */
+    v_out.distance_scale = (float(DOF_BOKEH_LUT_SIZE) / float(DOF_BOKEH_LUT_SIZE - 1));
+    let mut uv_div = 1.0 / (v_out.distance_scale * abs(rect.half_extent));
+    v_out.rect_uv1 = ((uv + quad_offsets[0]) * uv_div) * 0.5 + 0.5;
+    v_out.rect_uv2 = ((uv + quad_offsets[1]) * uv_div) * 0.5 + 0.5;
+    v_out.rect_uv3 = ((uv + quad_offsets[2]) * uv_div) * 0.5 + 0.5;
+    v_out.rect_uv4 = ((uv + quad_offsets[3]) * uv_div) * 0.5 + 0.5;
+    /* Only for sampling. */
+    v_out.distance_scale *= reduce_max(abs(rect.half_extent));
+  }
+  else {
+    v_out.distance_scale = 1.0;
+    v_out.rect_uv1 = uv + quad_offsets[0];
+    v_out.rect_uv2 = uv + quad_offsets[1];
+    v_out.rect_uv3 = uv + quad_offsets[2];
+    v_out.rect_uv4 = uv + quad_offsets[3];
+  }
+}
+
+pub fn frag_main(srt: &mut Resources, frag_co: Float4, v_out: &VertOut, frag_out: &mut FragOut) {
+  let mut coc4 = float4(v_out.color_and_coc1.w,
+                       v_out.color_and_coc2.w,
+                       v_out.color_and_coc3.w,
+                       v_out.color_and_coc4.w);
+  let mut shapes: Float4 = source_uninitialized_float4();
+  if (srt.use_bokeh_lut) {
+    shapes = float4(texture(srt.bokeh_lut_tx, v_out.rect_uv1).r,
+                    texture(srt.bokeh_lut_tx, v_out.rect_uv2).r,
+                    texture(srt.bokeh_lut_tx, v_out.rect_uv3).r,
+                    texture(srt.bokeh_lut_tx, v_out.rect_uv4).r);
+  }
+  else {
+    shapes = float4(length(v_out.rect_uv1),
+                    length(v_out.rect_uv2),
+                    length(v_out.rect_uv3),
+                    length(v_out.rect_uv4));
+  }
+  shapes *= v_out.distance_scale;
+  /* Becomes signed distance field in pixel units. */
+  shapes -= coc4;
+  /* Smooth the edges a bit to fade out the undersampling artifacts. */
+  shapes = saturate(1.0 - linearstep(-0.8, 0.8, shapes));
+  /* Outside of bokeh shape. Try to avoid overloading ROPs. */
+  if (reduce_max(shapes) == 0.0) {
+    gpu_discard_fragment();
+    return;
+  }
+
+  if (!no_scatter_occlusion) {
+    /* Works because target is the same size as occlusion_tx. */
+    let mut uv = frag_co.xy / float2(texture_size(srt.occlusion_tx, 0).xy);
+    let mut occlusion_data = texture(srt.occlusion_tx, uv).rg;
+    /* Fix tilling artifacts. (Slide 90) */
+    let mut correction_fac = 1.0 - DOF_FAST_GATHER_COC_ERROR;
+    /* Occlude the sprite with geometry from the same field using a chebychev test (slide 85). */
+    let mut mean = occlusion_data.x;
+    let mut variance = occlusion_data.y;
+    shapes *= variance * safe_rcp(variance + square(max(coc4 * correction_fac - mean, 0.0)));
+  }
+
+  frag_out.color = (v_out.color_and_coc1 * shapes[0] + v_out.color_and_coc2 * shapes[1] +
+                    v_out.color_and_coc3 * shapes[2] + v_out.color_and_coc4 * shapes[3]);
+  /* Do not accumulate alpha. This has already been accumulated by the gather pass. */
+  frag_out.color.a = 0.0;
+
+  if (debug_scatter_perf) {
+    frag_out.color.rgb = average(frag_out.color.rgb) * float3(1.0, 0.0, 0.0);
+  }
+}
+// vertex: srt resource_table, inst_id instance_index, vert_id vertex_id, v_out out, out_position position.
+// fragment: srt resource_table, frag_co frag_coord, v_out in, frag_out out frag_color(0).
+// No source depth output, image binding, workgroup, shared/barrier or specialization override.
+// no_scatter_occlusion/debug_scatter_perf and uninitialized Float4 are unresolved source contracts.
+pub const PIPELINE_ENTRYPOINT: &str = "eevee_depth_of_field_scatter=eevee::dof::scatter::vert_main+eevee::dof::scatter::frag_main:graphic";
+// GPU ABI/constructors/interpolation/sampler boundaries/synchronization/lowering/execution equivalence unverified.

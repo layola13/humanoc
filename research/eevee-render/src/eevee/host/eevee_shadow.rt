@@ -1,0 +1,817 @@
+// SPDX-FileCopyrightText: 2022 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/eevee_shadow.{hh,cc}
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+use super::dependencies::*;
+
+impl ShadowModule {
+    // cc:670-746. Baking returns before opaque/transparent creation, as upstream.
+    pub fn begin_sync(&mut self) {
+        self.past_casters_updated_.clear(); self.curr_casters_updated_.clear(); self.curr_casters_.clear(); self.jittered_transparent_casters_.clear(); self.update_casters_ = true;
+        if self.box_batch_.is_none() { self.box_batch_ = make_batch(GPU_batch_unit_cube()); }
+        let manager = &self.inst_.manager; let pass = &mut self.tilemap_usage_ps_; pass.init();
+        if self.inst_.is_baking() {
+            let surfels = &self.inst_.volume_probes.bake.surfels_buf_; let info = &self.inst_.volume_probes.bake.capture_info_buf_; let area = self.inst_.volume_probes.bake.surfel_density_;
+            let texel = ShadowDirectional::tile_size_get(0) / SHADOW_PAGE_RES as f32; let level = max(0, ceil(log2(area / texel)) as i32);
+            let sub = pass.sub("Surfels"); sub.shader_set(self.inst_.shaders.static_shader_get(SHADOW_TILEMAP_TAG_USAGE_SURFELS));
+            sub.bind_ssbo("tilemaps_buf", &self.tilemap_pool.tilemaps_data); sub.bind_ssbo("tiles_buf", &self.tilemap_pool.tiles_data); sub.bind_ssbo("surfel_buf", surfels); sub.bind_ssbo("capture_info_buf", info);
+            sub.push_constant("directional_level", level); sub.bind_resources(self.inst_.uniform_data); sub.bind_resources(self.inst_.lights); sub.dispatch(&self.inst_.volume_probes.bake.dispatch_per_surfel_); return;
+        }
+        {
+            let sub = pass.sub("Opaque"); sub.shader_set(self.inst_.shaders.static_shader_get(SHADOW_TILEMAP_TAG_USAGE_OPAQUE)); sub.bind_ssbo("tilemaps_buf", &self.tilemap_pool.tilemaps_data); sub.bind_ssbo("tiles_buf", &self.tilemap_pool.tiles_data);
+            sub.bind_texture("depth_tx", &self.src_depth_tx_); sub.push_constant("input_depth_extent", &self.input_depth_extent_); sub.bind_resources(self.inst_.lights); sub.bind_resources(self.inst_.uniform_data); sub.bind_resources(self.inst_.hiz_buffer.front); sub.dispatch(&self.dispatch_depth_scan_size_);
+        }
+        {
+            let sub = pass.sub("Transparent"); sub.state_set(DRW_STATE_CULL_FRONT | DRW_STATE_WRITE_STENCIL); sub.state_stencil(0, 0, 0); sub.framebuffer_set(&self.usage_tag_fb); sub.shader_set(self.inst_.shaders.static_shader_get(SHADOW_TILEMAP_TAG_USAGE_TRANSPARENT));
+            sub.bind_ssbo("tilemaps_buf", &self.tilemap_pool.tilemaps_data); sub.bind_ssbo("tiles_buf", &self.tilemap_pool.tiles_data); sub.bind_ssbo("bounds_buf", &manager.bounds_buf.current());
+            sub.push_constant("fb_resolution", &self.usage_tag_fb_resolution_); sub.push_constant("fb_lod", &self.usage_tag_fb_lod_); sub.bind_resources(self.inst_.uniform_data); sub.bind_resources(self.inst_.hiz_buffer.front); sub.bind_resources(self.inst_.lights);
+            self.tilemap_usage_transparent_ps_ = Some(pointer_of(sub));
+        }
+    }
+    // cc:748-791. No fabricated null guard for retained transparent subpass.
+    pub fn sync_object(&mut self, object: &ObjectHandle, alpha: bool, transparent: bool, time_dependent: bool, offset: bool) {
+        if (alpha && !self.inst_.is_baking()) || offset { self.tilemap_usage_transparent_ps_.draw(self.box_batch_.get(), object.res_handle); }
+        let caster = object.object.visibility_flag & OB_HIDE_SHADOW == 0; if !caster { return; }
+        let changed = time_dependent && self.inst_.materials.material_time_changed;
+        for i in 0..object.instances_count() {
+            let shadow = self.objects_.lookup_or_add_default(ObjectKey::from_instance(object, i)); shadow.used = true;
+            let initialized = shadow.resource_handle.is_valid(); let jittered = transparent && self.data_.use_jitter != 0; let handle = object.res_handle.sub_handle(i);
+            if caster && (object.recalc != 0 || !initialized || jittered || changed) {
+                if object.recalc != 0 && initialized { self.past_casters_updated_.append(shadow.resource_handle.raw()); }
+                if jittered { self.jittered_transparent_casters_.append(handle.raw()); } else { self.curr_casters_updated_.append(handle.raw()); }
+            }
+            shadow.resource_handle = handle; if caster { self.curr_casters_.append(handle.raw()); }
+        }
+    }
+}
+
+impl ShadowModule {
+    // cc:572-668. Complete atlas allocation/statistics/viewport initialization.
+    pub fn init(&mut self) {
+        let scene = pointer_reference(self.inst_.scene);
+        self.global_lod_bias_ = (1.0 - scene.eevee.shadow_resolution_scale) * SHADOW_TILEMAP_LOD as f32;
+        self.do_full_update_ |= assign_if_different(&mut self.data_.use_debug_cost, bool32(self.inst_.debug_mode == DEBUG_SHADOW_ATOMIC_COST));
+        let mut update = false; let enabled = scene.eevee.flag & SCE_EEVEE_SHADOW_ENABLED != 0;
+        let jitter = enabled && (self.inst_.is_image_render || (!self.inst_.is_navigating && !self.inst_.is_transforming && !self.inst_.is_playback && scene.eevee.flag & SCE_EEVEE_SHADOW_JITTERED_VIEWPORT != 0));
+        update |= assign_if_different(&mut self.enabled_, enabled); update |= assign_if_different(&mut self.data_.use_jitter, bool32(jitter));
+        if update { for light in self.inst_.lights.light_map_.values_mut() { light.initialized = false; } }
+        if self.enabled_ { self.data_.ray_count = clamp_i(scene.eevee.shadow_ray_count, 1, SHADOW_MAX_RAY); self.data_.step_count = clamp_i(scene.eevee.shadow_step_count, 1, SHADOW_MAX_STEP); }
+        else { self.data_.ray_count = 1; self.data_.step_count = 1; }
+        let bytes: usize = if self.enabled_ { scene.eevee.shadow_pool_size as usize * square_i(1024) as usize } else { 1 };
+        let page_bytes = square_i(self.shadow_page_size_) as usize * size_of::<i32>(); self.shadow_page_len_ = divide_ceil_ul(bytes, page_bytes) as i32; self.shadow_page_len_ = min_ii(self.shadow_page_len_, SHADOW_MAX_PAGE);
+        let extent = self.shadow_page_size_ * Int2::new(SHADOW_PAGE_PER_ROW, SHADOW_PAGE_PER_COL); let layers = divide_ceil_u(self.shadow_page_len_, SHADOW_PAGE_PER_LAYER);
+        let usage = GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE | GPU_TEXTURE_USAGE_ATOMIC;
+        if self.atlas_tx_.ensure_2d_array(Self::atlas_type, extent, layers, usage) { self.do_full_update_ = true; }
+        if !self.atlas_tx_.is_valid() { self.atlas_tx_.ensure_2d_array(Self::atlas_type, Int2::splat(1), 1); self.inst_.info_append_i18n("Error: Could not allocate shadow atlas. Most likely out of GPU memory."); }
+        if self.inst_.is_viewport() {
+            if self.inst_.sampling.finished_viewport() { for _ in 0..self.statistics_buf_.size() { self.statistics_buf_.swap(); } } else { self.statistics_buf_.swap(); }
+            self.statistics_buf_.current().read(); let stats: ShadowStatistics = buffer_value(self.statistics_buf_.current());
+            if stats.page_used_count > self.shadow_page_len_ && self.enabled_ { self.inst_.info_append_i18n("Error: Shadow buffer full, may result in missing shadows and lower performance. ({} / {})", stats.page_used_count, self.shadow_page_len_); }
+            if stats.view_needed_count > SHADOW_VIEW_MAX && self.enabled_ { self.inst_.info_append_i18n("Error: Too many shadow updates, some shadows might be incorrect."); }
+        }
+        self.atlas_tx_.filter_mode(false);
+        for i in 0..self.multi_viewports_.len() { let size = min_ii(1 << i, SHADOW_TILEMAP_RES); self.multi_viewports_[i][0] = 0; self.multi_viewports_[i][1] = 0; self.multi_viewports_[i][2] = size * self.shadow_page_size_; self.multi_viewports_[i][3] = size * self.shadow_page_size_; }
+    }
+    pub fn bind_resources<P>(&self, pass: &mut P) { pass.bind_texture(SHADOW_ATLAS_TEX_SLOT, &self.atlas_tx_); pass.bind_texture(SHADOW_TILEMAPS_TEX_SLOT, &self.tilemap_pool.tilemap_tx); }
+    pub fn get_data(&self) -> &ShadowSceneData { pointer_reference(self.data_) }
+    pub fn global_lod_bias(&self) -> f32 { self.global_lod_bias_ }
+    pub fn reset(&mut self) { self.do_full_update_ = true; }
+}
+
+// hh:409-496. NonCopyable/NonMovable and pool placement remain integration requirements.
+pub struct ShadowPunctual { shadows_: ShadowModulePointer, tilemaps_: Vector<ShadowTileMapPointer> }
+impl ShadowPunctual {
+    pub fn new(module: ShadowModulePointer) -> Self { Self { shadows_: module, tilemaps_: Vector::new() } }
+    pub fn move_construct(other: &mut Self) -> Self { Self { shadows_: other.shadows_, tilemaps_: cpp_move_vector(&mut other.tilemaps_) } }
+    pub fn destruct_body(&mut self) { self.shadows_.tilemap_pool.release(self.tilemaps_.as_span()); }
+    pub fn release_excess_tilemaps(&mut self, light: &Light) {
+        let needed = light.data.local_tilemap_count(); if self.tilemaps_.size() <= needed { return; }
+        let span = self.tilemaps_.as_span(); self.shadows_.tilemap_pool.release(span.drop_front(needed)); self.tilemaps_ = Vector::from_span(span.take_front(needed));
+    }
+    pub fn end_sync(&mut self, light: &mut Light) {
+        let pool = &mut self.shadows_.tilemap_pool; let matrix = transform_to_float4x4(light.data.object_to_world);
+        let needed = light.data.local_tilemap_count(); while self.tilemaps_.size() < needed { self.tilemaps_.append(pool.acquire()); }
+        let near = int_as_float(light.data.clip_near); let far = int_as_float(light.data.clip_far);
+        for i in self.tilemaps_.index_range() {
+            let face = enum_from_i32(Z_NEG as i32 + i); self.tilemaps_[face].sync_cubeface(light.data.type_, &matrix, near, far, face, light.shadow_set_membership);
+        }
+        unsafe { light.data.shape.local.tilemaps_count = needed; } light.data.tilemap_index = pool.tilemaps_data.size();
+        for map in self.tilemaps_.iter() { pool.tilemaps_data.append(map.data); map.set_updated(); }
+    }
+}
+pub struct ShadowDirectional { shadows_: ShadowModulePointer, tilemaps_: Vector<ShadowTileMapPointer>, levels_range: IndexRange }
+impl ShadowDirectional {
+    pub fn new(module: ShadowModulePointer) -> Self { Self { shadows_: module, tilemaps_: Vector::new(), levels_range: IndexRange::from_size(0) } }
+    // Source move ctor omits levels_range: its default initializer runs, NOT copied from other.
+    pub fn move_construct(other: &mut Self) -> Self { Self { shadows_: other.shadows_, tilemaps_: cpp_move_vector(&mut other.tilemaps_), levels_range: IndexRange::from_size(0) } }
+    pub fn destruct_body(&mut self) { self.shadows_.tilemap_pool.release(self.tilemaps_.as_span()); }
+    pub fn coverage_get(level: i32) -> f32 { shadow_directional_coverage_get(level) }
+    pub fn tile_size_get(level: i32) -> f32 { Self::coverage_get(level) / SHADOW_TILEMAP_RES as f32 }
+    fn directional_distribution_type_get(camera: &Camera) -> eShadowProjectionType {
+        if camera.is_perspective() || camera.is_panoramic() { SHADOW_PROJECTION_CLIPMAP } else { SHADOW_PROJECTION_CASCADE }
+    }
+    fn cascade_tilemaps_distribution_near_far_points(&self, camera: &Camera, light: &Light, near: &mut Float3, far: &mut Float3) {
+        let data = camera.data_get();
+        *far = transform_direction_transposed(light.data.object_to_world, camera.position() - camera.forward() * data.clip_far);
+        *near = transform_direction_transposed(light.data.object_to_world, camera.position() - camera.forward() * data.clip_near);
+    }
+    fn cascade_level_range(&self, light: &Light, camera: &Camera) -> IndexRange {
+        let maximum = 16; let data = camera.data_get(); let mut near = cpp_uninitialized::<Float3>(); let mut far = cpp_uninitialized::<Float3>();
+        self.cascade_tilemaps_distribution_near_far_points(camera, light, &mut near, &mut far);
+        let depth = distance(far.xy(), near.xy()); let min_depth = 2.0 * (depth / maximum as f32); let mut diagonal = data.screen_diagonal_length;
+        if camera.is_perspective() { diagonal *= data.clip_far / data.clip_near; } diagonal = max(diagonal, 0.5);
+        let level = ceil(log2(max_ff(min_depth, diagonal)) + 0.5) as i32; let coverage = Self::coverage_get(level) * 0.5;
+        let count = ceil(0.5 + depth / coverage) as i32; IndexRange::new(level, count)
+    }
+    fn cascade_tilemaps_distribution(&mut self, light: &mut Light, camera: &Camera) {
+        let mut matrix = transform_to_float4x4(light.data.object_to_world); matrix.set_location(Float3::splat(0.0));
+        let half = Self::coverage_get(self.levels_range.first()) / 2.0; let size = Self::tile_size_get(self.levels_range.first());
+        let mut near = cpp_uninitialized::<Float3>(); let mut far = cpp_uninitialized::<Float3>(); self.cascade_tilemaps_distribution_near_far_points(camera, light, &mut near, &mut far);
+        let direction = normalize(far.xy() - near.xy()); let farthest = direction * half * (self.levels_range.size() - 1) as f32;
+        light.data.object_to_world.x.w = near.x; light.data.object_to_world.y.w = near.y; light.data.object_to_world.z.w = near.z;
+        let origin = Int2::from(round(Float2::from(near) / size)); let offset = Int2::from(round(farthest / size));
+        unsafe { light.data.shape.sun.clipmap_base_offset_neg = Int2::splat(0); light.data.shape.sun.clipmap_base_offset_pos = (offset * (1 << 16)) / max_ii(self.levels_range.size() - 1, 1); }
+        let level = self.levels_range.first();
+        for i in 0..self.levels_range.size() {
+            let map = self.tilemaps_[i]; let offset = origin + shadow_cascade_grid_offset(unsafe { light.data.shape.sun.clipmap_base_offset_pos }, i);
+            map.sync_orthographic(&matrix, offset, level, SHADOW_PROJECTION_CASCADE, light.shadow_set_membership); self.shadows_.tilemap_pool.tilemaps_data.append(map.data); map.set_updated();
+        }
+        unsafe { light.data.shape.sun.clipmap_origin = Float2::from(origin) * size; }
+        light.data.type_ = LIGHT_SUN_ORTHO;
+        unsafe { light.data.shape.sun.clipmap_lod_min = self.levels_range.first(); light.data.shape.sun.clipmap_lod_max = self.levels_range.last(); }
+    }
+    fn clipmap_level_range(&self, camera: &Camera) -> IndexRange {
+        let minimum = max(0.0, floor(log2(abs(camera.data_get().clip_near)))) as i32;
+        let mut maximum = ceil(log2(camera.bound_radius() + distance(camera.bound_center(), camera.position()))) as i32;
+        maximum = max(minimum, maximum) + 1; let range = IndexRange::new(minimum, maximum - minimum + 1); range.take_back(24)
+    }
+    fn clipmap_tilemaps_distribution(&mut self, light: &mut Light, camera: &Camera) {
+        let mut matrix = transform_to_float4x4(light.data.object_to_world); matrix.set_location(Float3::splat(0.0));
+        for lod in 0..self.levels_range.size() {
+            let map = self.tilemaps_[lod]; let level = self.levels_range.first() + lod; let size = Self::tile_size_get(level);
+            let position = camera.position() * Float2x3::from(matrix.view_2x3()); let offset = Int2::from(round(position / size));
+            map.sync_orthographic(&matrix, offset, level, SHADOW_PROJECTION_CLIPMAP, light.shadow_set_membership); self.shadows_.tilemap_pool.tilemaps_data.append(map.data); map.set_updated();
+        }
+        let mut positive = Int2::splat(0); let mut negative = Int2::splat(0);
+        for lod in 0..(self.levels_range.size() - 1) {
+            let next = self.tilemaps_[lod + 1].data.grid_offset; let current = self.tilemaps_[lod].data.grid_offset; let delta = current - next * 2;
+            BLI_assert(abs(delta.x) <= 1 && abs(delta.y) <= 1); positive |= max(delta, Int2::splat(0)) << lod; negative |= max(-delta, Int2::splat(0)) << lod;
+        }
+        unsafe { light.data.shape.sun.clipmap_base_offset_pos = positive; light.data.shape.sun.clipmap_base_offset_neg = negative; }
+        let size = Self::tile_size_get(self.levels_range.last()); let offset = self.tilemaps_[self.levels_range.size() - 1].data.grid_offset; light.data.type_ = LIGHT_SUN;
+        let location = transform_direction_transposed(light.data.object_to_world, camera.position()); light.data.object_to_world.x.w = location.x; light.data.object_to_world.y.w = location.y; light.data.object_to_world.z.w = location.z;
+        unsafe { light.data.shape.sun.clipmap_origin = Float2::from(offset * size); light.data.shape.sun.clipmap_lod_min = self.levels_range.first(); light.data.shape.sun.clipmap_lod_max = self.levels_range.last(); }
+    }
+    pub fn release_excess_tilemaps(&mut self, light: &Light, camera: &Camera) {
+        let new = if Self::directional_distribution_type_get(camera) == SHADOW_PROJECTION_CASCADE { self.cascade_level_range(light, camera) } else { self.clipmap_level_range(camera) };
+        if self.levels_range == new { return; }
+        let intersection = self.levels_range.intersect(new); let before = IndexRange::new(self.levels_range.start(), intersection.start() - self.levels_range.start());
+        let after = IndexRange::new(intersection.one_after_last(), self.levels_range.one_after_last() - intersection.one_after_last()); let span = self.tilemaps_.as_span();
+        self.shadows_.tilemap_pool.release(span.slice(before.shift(-self.levels_range.start()))); self.shadows_.tilemap_pool.release(span.slice(after.shift(-self.levels_range.start())));
+        self.tilemaps_ = Vector::from_span(span.slice(intersection.shift(-self.levels_range.start()))); self.levels_range = intersection;
+    }
+    pub fn end_sync(&mut self, light: &mut Light, camera: &Camera) {
+        let pool = &mut self.shadows_.tilemap_pool;
+        let new = if Self::directional_distribution_type_get(camera) == SHADOW_PROJECTION_CASCADE { self.cascade_level_range(light, camera) } else { self.clipmap_level_range(camera) };
+        if self.levels_range != new {
+            let intersection = new.intersect(self.levels_range); let before = intersection.start() - new.start(); let after = new.one_after_last() - intersection.one_after_last();
+            let cached = self.tilemaps_.clone(); self.tilemaps_.clear(); for _ in 0..before { self.tilemaps_.append(pool.acquire()); }
+            self.tilemaps_.extend(cached); for _ in 0..after { self.tilemaps_.append(pool.acquire()); } self.levels_range = new;
+        }
+        light.data.tilemap_index = pool.tilemaps_data.size(); light.data.clip_near = 0x7F7FFFFF; light.data.clip_far = (0xFF7FFFFFu32 ^ 0x7FFFFFFFu32) as i32;
+        if Self::directional_distribution_type_get(camera) == SHADOW_PROJECTION_CASCADE { self.cascade_tilemaps_distribution(light, camera); } else { self.clipmap_tilemaps_distribution(light, camera); }
+    }
+}
+
+pub const shadow_face_mat: [[[f32; 3]; 3]; 6] = [
+    [[1.0,0.0,0.0],[0.0,1.0,0.0],[0.0,0.0,1.0]],
+    [[0.0,0.0,-1.0],[-1.0,0.0,0.0],[0.0,1.0,0.0]],
+    [[0.0,0.0,1.0],[1.0,0.0,0.0],[0.0,1.0,0.0]],
+    [[1.0,0.0,0.0],[0.0,0.0,-1.0],[0.0,1.0,0.0]],
+    [[-1.0,0.0,0.0],[0.0,0.0,1.0],[0.0,1.0,0.0]],
+    [[1.0,0.0,0.0],[0.0,-1.0,0.0],[0.0,0.0,-1.0]],
+];
+pub const shadow_clipmap_scale_mat: [[f32; 4]; 4] = [
+    [(SHADOW_TILEMAP_RES / 2) as f32,0.0,0.0,0.0], [0.0,(SHADOW_TILEMAP_RES / 2) as f32,0.0,0.0],
+    [0.0,0.0,0.5,0.0], [0.0,0.0,0.5,1.0],
+];
+pub type ShadowStatisticsBuf = StorageBuffer<ShadowStatistics>;
+pub type ShadowPagesInfoDataBuf = StorageBuffer<ShadowPagesInfoData>;
+pub type ShadowPageHeapBuf = StorageVectorBuffer<u32, SHADOW_MAX_PAGE>;
+pub type ShadowPageCacheBuf = StorageArrayBuffer<UInt2, SHADOW_MAX_PAGE, true>;
+pub type ShadowTileMapDataBuf = StorageVectorBuffer<ShadowTileMapData, SHADOW_MAX_TILEMAP>;
+pub type ShadowTileMapClipBuf = StorageArrayBuffer<ShadowTileMapClip, SHADOW_MAX_TILEMAP, true>;
+pub type ShadowTileDataBuf = StorageArrayBuffer<ShadowTileDataPacked, SHADOW_MAX_TILE, true>;
+pub type ShadowRenderViewBuf = StorageArrayBuffer<ShadowRenderView, SHADOW_VIEW_MAX, true>;
+
+pub struct ShadowTileMap { pub data: ShadowTileMapData, pub level: i32, pub cubeface: eCubeFace, pub object_mat: Float4x4 }
+impl ShadowTileMap {
+    pub const tile_map_resolution: i64 = SHADOW_TILEMAP_RES as i64;
+    pub const tiles_count: i64 = Self::tile_map_resolution * Self::tile_map_resolution;
+    pub fn new(index: i32) -> Self {
+        let mut result = Self { data: cpp_value_initialized::<ShadowTileMapData>(), level: INT_MAX, cubeface: Z_NEG, object_mat: Float4x4::identity() };
+        result.data.tiles_index = index; result.data.clip_data_index = index / SHADOW_TILEDATA_PER_TILEMAP;
+        result.data.grid_offset = Int2::splat(0); result.data.grid_shift = Int2::splat(0); result.set_dirty(); result
+    }
+    pub fn set_dirty(&mut self) { self.data.is_dirty = bool32(true); }
+    pub fn set_updated(&mut self) { self.data.is_dirty = bool32(false); }
+    pub fn sync_orthographic(&mut self, matrix: &Float4x4, origin: Int2, level: i32, projection: eShadowProjectionType, membership: UInt2) {
+        if self.data.projection_type != projection || self.level != level || membership != self.data.shadow_set_membership { self.set_dirty(); }
+        self.data.projection_type = projection; self.level = level; self.data.light_type = LIGHT_SUN; self.data.shadow_set_membership = membership;
+        self.data.grid_shift = origin - self.data.grid_offset; self.data.grid_offset = origin;
+        if !equals_m4m4(self.object_mat.ptr(), matrix.ptr()) { self.object_mat = *matrix; self.set_dirty(); }
+        let size = ShadowDirectional::tile_size_get(self.level); self.data.viewmat = transpose(self.object_mat);
+        self.data.half_size = ShadowDirectional::coverage_get(self.level) / 2.0; self.data.center_offset = Float2::from(self.data.grid_offset) * size;
+        self.data.winmat = orthographic(-self.data.half_size + self.data.center_offset.x, self.data.half_size + self.data.center_offset.x, -self.data.half_size + self.data.center_offset.y, self.data.half_size + self.data.center_offset.y, -1.0, 1.0);
+    }
+    pub fn sync_cubeface(&mut self, kind: eLightType, matrix: &Float4x4, near: f32, far: f32, face: eCubeFace, membership: UInt2) {
+        if self.data.projection_type != SHADOW_PROJECTION_CUBEFACE || self.cubeface != face || membership != self.data.shadow_set_membership { self.set_dirty(); }
+        self.data.projection_type = SHADOW_PROJECTION_CUBEFACE; self.cubeface = face; self.data.grid_offset = Int2::splat(0); self.data.light_type = kind; self.data.shadow_set_membership = membership;
+        if self.data.clip_near != near || self.data.clip_far != far { self.set_dirty(); }
+        self.data.clip_near = near; self.data.half_size = near; self.data.clip_far = far; self.data.center_offset = Float2::splat(0.0);
+        if !equals_m4m4(self.object_mat.ptr(), matrix.ptr()) { self.object_mat = *matrix; self.set_dirty(); }
+        self.data.winmat = perspective(-self.data.half_size, self.data.half_size, -self.data.half_size, self.data.half_size, self.data.clip_near, self.data.clip_far);
+        self.data.viewmat = Float4x4::from(Float3x3::from(shadow_face_mat[self.cubeface])) * invert(self.object_mat);
+        let inverse = self.object_mat * Float4x4::from(transpose(Float3x3::from(shadow_face_mat[self.cubeface])));
+        self.data.corners[0] = Float4::from_xyz(inverse.location(), 0.0);
+        self.data.corners[1] = Float4::from_xyz(transform_point(inverse, Float3::new(-far,-far,-far)), 0.0);
+        self.data.corners[2] = Float4::from_xyz(transform_point(inverse, Float3::new(far,-far,-far)), 0.0);
+        self.data.corners[3] = Float4::from_xyz(transform_point(inverse, Float3::new(-far,far,-far)), 0.0);
+        self.data.corners[2] = (self.data.corners[2] - self.data.corners[1]) / SHADOW_TILEMAP_RES as f32;
+        self.data.corners[3] = (self.data.corners[3] - self.data.corners[1]) / SHADOW_TILEMAP_RES as f32;
+    }
+    // hh default membership is all bits, not a fabricated empty linking mask.
+    pub fn sync_orthographic_default(&mut self, matrix: &Float4x4, origin: Int2, level: i32, projection: eShadowProjectionType) { self.sync_orthographic(matrix, origin, level, projection, !UInt2::splat(0)); }
+    pub fn sync_cubeface_default(&mut self, kind: eLightType, matrix: &Float4x4, near: f32, far: f32, face: eCubeFace) { self.sync_cubeface(kind, matrix, near, far, face, !UInt2::splat(0)); }
+    pub fn debug_draw(&self) {
+        let colors = [Float4::new(1.0,0.1,0.1,1.0),Float4::new(0.1,1.0,0.1,1.0),Float4::new(0.0,0.2,1.0,1.0),Float4::new(1.0,1.0,0.3,1.0),Float4::new(0.1,0.1,0.1,1.0),Float4::splat(1.0)];
+        let index = ((if self.data.projection_type == SHADOW_PROJECTION_CUBEFACE { self.cubeface as i32 } else { self.level }) + 9999) % 6;
+        let inverse = self.data.winmat * self.data.viewmat; drw_debug_matrix_as_bbox(invert(inverse), colors[index]);
+    }
+}
+#[derive(Drop)]
+pub struct ShadowTileMapPool {
+    pub free_indices: Vector<u32>, pub tilemap_pool: Pool<ShadowTileMap>, pub tilemaps_data: ShadowTileMapDataBuf,
+    pub tilemaps_unused: ShadowTileMapDataBuf, pub tiles_data: ShadowTileDataBuf, pub tilemaps_clip: ShadowTileMapClipBuf,
+    pub tilemap_tx: Texture, pub last_free_len: i64,
+}
+impl ShadowTileMapPool {
+    pub const maps_per_row: i64 = SHADOW_TILEMAP_PER_ROW as i64;
+    pub fn new() -> Self {
+        let mut result = Self { free_indices: Vector::new(), tilemap_pool: Pool::new(), tilemaps_data: ShadowTileMapDataBuf::new("tilemaps_data"), tilemaps_unused: ShadowTileMapDataBuf::new("tilemaps_unused"), tiles_data: ShadowTileDataBuf::new("tiles_data"), tilemaps_clip: ShadowTileMapClipBuf::new("tilemaps_clip"), tilemap_tx: Texture::new_named("tilemap_tx"), last_free_len: 0 };
+        result.free_indices.reserve(SHADOW_MAX_TILEMAP);
+        for i in (0..SHADOW_MAX_TILEMAP).rev() { result.free_indices.append((i * SHADOW_TILEDATA_PER_TILEMAP) as u32); }
+        let extent = Int2::new((min_ii(SHADOW_MAX_TILEMAP, Self::maps_per_row) * ShadowTileMap::tile_map_resolution) as i32, ((SHADOW_MAX_TILEMAP / Self::maps_per_row) * ShadowTileMap::tile_map_resolution) as i32);
+        let usage = GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE | GPU_TEXTURE_USAGE_ATTACHMENT;
+        result.tilemap_tx.ensure_2d(TextureFormat::UINT_32, extent, usage); result.tilemap_tx.clear(UInt4::splat(0)); result
+    }
+    pub fn acquire(&mut self) -> ShadowTileMapPointer {
+        if self.free_indices.is_empty() { for i in self.free_indices.size()..(self.free_indices.size() + SHADOW_MAX_TILEMAP) { self.free_indices.append((i * SHADOW_TILEDATA_PER_TILEMAP) as u32); } }
+        let index = self.free_indices.pop_last(); pointer_of(self.tilemap_pool.construct(ShadowTileMap::new(index as i32)))
+    }
+    pub fn release(&mut self, list: Span<ShadowTileMapPointer>) {
+        for map in list { self.free_indices.append(map.data.tiles_index as u32); self.tilemap_pool.destruct(pointer_reference(map)); }
+    }
+    pub fn end_sync(&mut self, module: &mut ShadowModule) {
+        self.tilemaps_data.push_update(); let needed = (self.free_indices.size() + self.tilemap_pool.size()) as u32;
+        if needed != self.tiles_data.size() / SHADOW_TILEDATA_PER_TILEMAP { self.tiles_data.resize(needed * SHADOW_TILEDATA_PER_TILEMAP); self.tilemaps_clip.resize(needed); module.do_full_update_ = true; }
+        self.tilemaps_unused.clear(); let unused = self.free_indices.size() as i64 - self.last_free_len;
+        if unused > 0 {
+            let indices = self.free_indices.as_span().slice(self.last_free_len, unused);
+            for index in indices {
+                let mut data = cpp_value_initialized::<ShadowTileMapData>(); data.tiles_index = index; data.clip_data_index = -1; data.grid_shift = Int2::splat(SHADOW_TILEMAP_RES); data.projection_type = SHADOW_PROJECTION_CUBEFACE; self.tilemaps_unused.append(data);
+            }
+            self.tilemaps_unused.push_update();
+        }
+        self.last_free_len = self.free_indices.size() as i64;
+    }
+}
+
+// hh:168-171. No resource_handle initializer upstream.
+pub struct ShadowObject { pub resource_handle: ResourceHandle, pub used: bool }
+impl ShadowObject { pub fn construct_in_place(out: PlacementPointer<Self>) { out.write_field("used", true); } }
+// hh:293-309. Composition; visibility override still missing.
+pub struct ShadowView { pub view: View, inst_: InstancePointer, render_view_buf_: ShadowRenderViewBufPointer }
+impl ShadowView { pub fn new(name: CStringPointer, inst: InstancePointer, buf: ShadowRenderViewBufPointer) -> Self { Self { view: View::new_multi(name, SHADOW_VIEW_MAX, true), inst_: inst, render_view_buf_: buf } } }
+pub struct ShadowModule {
+    pub tilemap_pool: ShadowTileMapPool,
+    pub punctual_pool: Pool<ShadowPunctual>,
+    pub directional_pool: Pool<ShadowDirectional>,
+    objects_: Map<ObjectKey, ShadowObject>,
+    update_casters_: bool,
+    run_tagging_: i32,
+    needed_views_: i32,
+    tilemap_setup_ps_: PassSimple,
+    tilemap_usage_ps_: PassMain,
+    tilemap_update_ps_: PassSimple,
+    tilemap_usage_transparent_ps_: Option<PassMainSubPointer>,
+    box_batch_: BatchPtr,
+    src_depth_tx_: Option<GPUTexturePointer>,
+    usage_tag_fb: Framebuffer,
+    caster_update_ps_: PassSimple,
+    jittered_transparent_caster_update_ps_: PassSimple,
+    update_propagate_ps_: PassSimple,
+    past_casters_updated_: StorageVectorBuffer<u32, 128>,
+    curr_casters_updated_: StorageVectorBuffer<u32, 128>,
+    jittered_transparent_casters_: StorageVectorBuffer<u32, 128>,
+    curr_casters_: StorageVectorBuffer<u32, 128>,
+    update_tag_fb_: Framebuffer,
+    clear_dispatch_buf_: DispatchIndirectBuf,
+    tile_draw_buf_: DrawIndirectBuf,
+    dst_coord_buf_: StorageArrayBuffer<u32, SHADOW_RENDER_MAP_SIZE, true>,
+    src_coord_buf_: StorageArrayBuffer<u32, SHADOW_RENDER_MAP_SIZE, true>,
+    render_map_buf_: StorageArrayBuffer<u32, SHADOW_RENDER_MAP_SIZE, true>,
+    render_view_buf_: ShadowRenderViewBuf,
+    dispatch_depth_scan_size_: Int3,
+    usage_tag_fb_resolution_: Int2,
+    usage_tag_fb_lod_: i32,
+    max_view_per_tilemap_: i32,
+    input_depth_extent_: Int2,
+    statistics_buf_: SwapChain<ShadowStatisticsBuf, 5>,
+    atlas_tx_: Texture,
+    pages_free_data_: ShadowPageHeapBuf,
+    pages_cached_data_: ShadowPageCacheBuf,
+    pages_infos_data_: ShadowPagesInfoDataBuf,
+    copy_dispatch_size_: Int3,
+    scan_dispatch_size_: Int3,
+    rendering_tilemap_: i32,
+    rendering_lod_: i32,
+    do_full_update_: bool,
+    shadow_multi_view_: ShadowView,
+    render_fb_: Framebuffer,
+    multi_viewports_: [Int4; 16],
+    debug_draw_ps_: PassSimple,
+    global_lod_bias_: f32,
+    shadow_page_size_: i32,
+    shadow_page_len_: i32,
+    enabled_: bool,
+}
+impl ShadowModule {
+    pub const atlas_type: TextureFormat = TextureFormat::UINT_32;
+    pub fn construct_in_place(out: PlacementPointer<Self>, inst: InstancePointer, data: ShadowSceneDataPointer) {
+        out.write_field("tilemap_pool", ShadowTileMapPool::new());
+        out.write_field("punctual_pool", Pool<ShadowPunctual>::new());
+        out.write_field("directional_pool", Pool<ShadowDirectional>::new());
+        out.write_field("objects_", Map<ObjectKey, ShadowObject>::new());
+        out.write_field("update_casters_", false);
+        out.write_field("run_tagging_", bool32(false));
+        out.write_field("needed_views_", 0);
+        out.write_field("tilemap_setup_ps_", PassSimple::new("TilemapSetup"));
+        out.write_field("tilemap_usage_ps_", PassMain::new("TagUsage"));
+        out.write_field("tilemap_update_ps_", PassSimple::new("TilemapUpdate"));
+        out.write_field("box_batch_", BatchPtr::default_construct());
+        out.write_field("usage_tag_fb", Framebuffer::default_construct());
+        out.write_field("caster_update_ps_", PassSimple::new("CasterUpdate"));
+        out.write_field("jittered_transparent_caster_update_ps_", PassSimple::new("TransparentCasterUpdate"));
+        out.write_field("update_propagate_ps_", PassSimple::new("CasterUpdatePropagate"));
+        out.write_field("past_casters_updated_", StorageVectorBuffer<u32, 128>::new("PastCastersUpdated"));
+        out.write_field("curr_casters_updated_", StorageVectorBuffer<u32, 128>::new("CurrCastersUpdated"));
+        out.write_field("jittered_transparent_casters_", StorageVectorBuffer<u32, 128>::new("JitteredTransparentCasters"));
+        out.write_field("curr_casters_", StorageVectorBuffer<u32, 128>::new("CurrCasters"));
+        out.write_field("update_tag_fb_", Framebuffer::new("update_tag_fb"));
+        out.write_field("clear_dispatch_buf_", DispatchIndirectBuf::new("clear_dispatch_buf"));
+        out.write_field("tile_draw_buf_", DrawIndirectBuf::new("tile_draw_buf"));
+        out.write_field("dst_coord_buf_", StorageArrayBuffer<u32, SHADOW_RENDER_MAP_SIZE, true>::new("dst_coord_buf"));
+        out.write_field("src_coord_buf_", StorageArrayBuffer<u32, SHADOW_RENDER_MAP_SIZE, true>::new("src_coord_buf"));
+        out.write_field("render_map_buf_", StorageArrayBuffer<u32, SHADOW_RENDER_MAP_SIZE, true>::new("render_map_buf"));
+        out.write_field("render_view_buf_", ShadowRenderViewBuf::new("render_view_buf"));
+        out.write_field("usage_tag_fb_lod_", 5);
+        out.write_field("max_view_per_tilemap_", 1);
+        out.write_field("statistics_buf_", SwapChain<ShadowStatisticsBuf, 5>::new());
+        out.write_field("atlas_tx_", Texture::new("shadow_atlas_tx_"));
+        out.write_field("pages_free_data_", ShadowPageHeapBuf::new("PagesFreeBuf"));
+        out.write_field("pages_cached_data_", ShadowPageCacheBuf::new("PagesCachedBuf"));
+        out.write_field("pages_infos_data_", ShadowPagesInfoDataBuf::new("PagesInfosBuf"));
+        out.write_field("do_full_update_", true);
+        out.write_field("shadow_multi_view_", ShadowView::new("ShadowMultiView", inst, out.field_pointer("render_view_buf_")));
+        out.write_field("render_fb_", Framebuffer::new("shadow_write_framebuffer"));
+        out.write_field("debug_draw_ps_", PassSimple::new("Shadow.Debug"));
+        out.write_field("global_lod_bias_", 0.0f);
+        out.write_field("shadow_page_size_", SHADOW_PAGE_RES);
+        out.write_field("shadow_page_len_", SHADOW_MAX_TILEMAP);
+        out.write_field("enabled_", true);
+        for _ in 0..out.field_reference("statistics_buf_").size() { out.field_reference("statistics_buf_").current().clear_to_zero(); out.field_reference("statistics_buf_").swap(); }
+    }
+}
+
+impl ShadowModule {
+    // cc:793-1129. Full method: CPU invalidation, page reset, all GPU pass stages.
+    pub fn end_sync(&mut self) {
+        for light in self.inst_.lights.light_map_.values_mut() {
+            if (!light.used || !self.enabled_) && !self.inst_.is_baking() { light.shadow_discard_safe(self); }
+            else if light.directional.is_some() { light.directional.release_excess_tilemaps(light, &self.inst_.camera); }
+            else if light.punctual.is_some() { light.punctual.release_excess_tilemaps(light); }
+        }
+        self.tilemap_pool.tilemaps_data.clear();
+        for light in self.inst_.lights.light_map_.values_mut() {
+            if !self.enabled_ { light.data.tilemap_index = LIGHT_NO_SHADOW; }
+            else if light.directional.is_some() { light.directional.end_sync(light, &self.inst_.camera); }
+            else if light.punctual.is_some() { light.punctual.end_sync(light); }
+            else { light.data.tilemap_index = LIGHT_NO_SHADOW; }
+        }
+        self.tilemap_pool.end_sync(self);
+        let end = self.objects_.items_mut().end(); let mut it = self.objects_.items_mut().begin();
+        while it != end {
+            let object = it.value_mut();
+            if !object.used && !self.inst_.is_baking() { self.past_casters_updated_.append(object.resource_handle.raw()); self.objects_.remove(it); }
+            else { object.used = false; }
+            it.increment();
+        }
+        self.past_casters_updated_.push_update(); self.curr_casters_updated_.push_update(); self.jittered_transparent_casters_.push_update(); self.curr_casters_.push_update();
+        if self.do_full_update_ {
+            self.do_full_update_ = false;
+            for i in 0..self.shadow_page_len_ {
+                let page = UInt3::new((i % SHADOW_PAGE_PER_ROW) as u32, ((i / SHADOW_PAGE_PER_ROW) % SHADOW_PAGE_PER_COL) as u32, (i / SHADOW_PAGE_PER_LAYER) as u32);
+                self.pages_free_data_[i] = shadow_page_pack(page);
+            }
+            for i in self.shadow_page_len_..SHADOW_MAX_PAGE { self.pages_free_data_[i] = 0xFFFFFFFFu32; }
+            self.pages_free_data_.push_update(); self.tilemap_pool.tiles_data.clear_to_zero(); self.tilemap_pool.tilemaps_clip.clear_to_zero(); GPU_storagebuf_clear(self.pages_cached_data_, -1);
+            self.pages_infos_data_.page_free_count = self.shadow_page_len_; self.pages_infos_data_.page_alloc_count = 0;
+            self.pages_infos_data_.page_cached_next = 0u32; self.pages_infos_data_.page_cached_start = 0u32; self.pages_infos_data_.page_cached_end = 0u32; self.pages_infos_data_.push_update();
+        }
+        {
+    let manager = &self.inst_.manager;
+
+    {
+      let pass = &mut self.tilemap_setup_ps_;
+      pass.init();
+
+      {
+
+        let sub = pass.sub("ClearClipmap");
+        sub.shader_set(self.inst_.shaders.static_shader_get(SHADOW_CLIPMAP_CLEAR));
+        sub.bind_ssbo("tilemaps_clip_buf", self.tilemap_pool.tilemaps_clip);
+        sub.push_constant("tilemaps_clip_buf_len", (self.tilemap_pool.tilemaps_clip.size() as i32));
+        sub.dispatch(Int3::new(
+            divide_ceil_u(self.tilemap_pool.tilemaps_clip.size(), SHADOW_CLIPMAP_GROUP_SIZE), 1, 1));
+        sub.barrier(GPU_BARRIER_SHADER_STORAGE);
+      }
+
+      {
+
+        let sub = pass.sub("DirectionalBounds");
+        sub.shader_set(self.inst_.shaders.static_shader_get(SHADOW_TILEMAP_BOUNDS));
+        sub.bind_ssbo("tilemaps_buf", self.tilemap_pool.tilemaps_data);
+        sub.bind_ssbo("tilemaps_clip_buf", self.tilemap_pool.tilemaps_clip);
+        sub.bind_ssbo("casters_id_buf", self.curr_casters_);
+        sub.bind_ssbo("bounds_buf", &manager.bounds_buf.current());
+
+        sub.bind_ssbo("light_buf_write", &self.inst_.lights.culling_light_buf_);
+        sub.push_constant("resource_len", (self.curr_casters_.size() as i32));
+        sub.bind_resources(self.inst_.lights);
+        sub.dispatch(Int3::new(
+            divide_ceil_u(max(self.curr_casters_.size(), 1i64), SHADOW_BOUNDS_GROUP_SIZE),
+            1,
+            1));
+        sub.barrier(GPU_BARRIER_SHADER_STORAGE);
+      }
+      {
+
+        let sub = pass.sub("Init");
+        sub.shader_set(self.inst_.shaders.static_shader_get(SHADOW_TILEMAP_INIT));
+        sub.push_constant("reset_used_flag", &self.run_tagging_);
+        sub.bind_ssbo("tilemaps_buf", self.tilemap_pool.tilemaps_data);
+        sub.bind_ssbo("tilemaps_clip_buf", self.tilemap_pool.tilemaps_clip);
+        sub.bind_ssbo("tiles_buf", self.tilemap_pool.tiles_data);
+        sub.bind_ssbo("pages_cached_buf", self.pages_cached_data_);
+        sub.dispatch(Int3::new(1, 1, self.tilemap_pool.tilemaps_data.size()));
+
+        if (self.tilemap_pool.tilemaps_unused.size() > 0) {
+          sub.bind_ssbo("tilemaps_buf", self.tilemap_pool.tilemaps_unused);
+          sub.dispatch(Int3::new(1, 1, self.tilemap_pool.tilemaps_unused.size()));
+        }
+        sub.barrier(GPU_BARRIER_SHADER_STORAGE);
+      }
+    }
+
+    {
+
+      let pass = &mut self.caster_update_ps_;
+      pass.init();
+      pass.framebuffer_set(&self.update_tag_fb_);
+      pass.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_CULL_FRONT);
+      pass.shader_set(self.inst_.shaders.static_shader_get(SHADOW_TILEMAP_TAG_UPDATE));
+      pass.bind_ssbo("tilemaps_buf", self.tilemap_pool.tilemaps_data);
+      pass.bind_ssbo("tiles_buf", self.tilemap_pool.tiles_data);
+      pass.push_constant("tilemap_count", (self.tilemap_pool.tilemaps_data.size() as i32));
+
+      if (self.past_casters_updated_.size() > 0) {
+        pass.bind_ssbo("bounds_buf", &manager.bounds_buf.previous());
+        pass.bind_ssbo("resource_ids_buf", self.past_casters_updated_);
+        pass.draw(self.box_batch_.get(),
+                  self.past_casters_updated_.size() * self.tilemap_pool.tilemaps_data.size());
+      }
+
+      if (self.curr_casters_updated_.size() > 0) {
+        pass.bind_ssbo("bounds_buf", &manager.bounds_buf.current());
+        pass.bind_ssbo("resource_ids_buf", self.curr_casters_updated_);
+        pass.draw(self.box_batch_.get(),
+                  self.curr_casters_updated_.size() * self.tilemap_pool.tilemaps_data.size());
+      }
+      pass.barrier(GPU_BARRIER_SHADER_STORAGE);
+    }
+
+    {
+
+      let pass = &mut self.jittered_transparent_caster_update_ps_;
+      pass.init();
+      if (self.jittered_transparent_casters_.size() > 0) {
+        pass.framebuffer_set(&self.update_tag_fb_);
+        pass.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_CULL_FRONT);
+        pass.shader_set(self.inst_.shaders.static_shader_get(SHADOW_TILEMAP_TAG_UPDATE));
+        pass.push_constant("tilemap_count", (self.tilemap_pool.tilemaps_data.size() as i32));
+        pass.bind_ssbo("tilemaps_buf", self.tilemap_pool.tilemaps_data);
+        pass.bind_ssbo("tiles_buf", self.tilemap_pool.tiles_data);
+        pass.bind_ssbo("bounds_buf", &manager.bounds_buf.current());
+        pass.bind_ssbo("resource_ids_buf", self.jittered_transparent_casters_);
+        pass.draw(self.box_batch_.get(),
+                  self.jittered_transparent_casters_.size() * self.tilemap_pool.tilemaps_data.size());
+        pass.barrier(GPU_BARRIER_SHADER_STORAGE);
+      }
+    }
+
+    {
+
+      let pass = &mut self.update_propagate_ps_;
+      pass.init();
+      if (self.past_casters_updated_.size() > 0 || self.curr_casters_updated_.size() > 0 ||
+          self.jittered_transparent_casters_.size() > 0)
+      {
+        pass.shader_set(self.inst_.shaders.static_shader_get(SHADOW_TILEMAP_TAG_UPDATE_PROPAGATE));
+        pass.bind_ssbo("tilemaps_buf", self.tilemap_pool.tilemaps_data);
+        pass.bind_ssbo("tiles_buf", self.tilemap_pool.tiles_data);
+        pass.dispatch(Int3::new(1, 1, self.tilemap_pool.tilemaps_data.size()));
+        pass.barrier(GPU_BARRIER_SHADER_STORAGE);
+      }
+    }
+
+
+
+    if (self.inst_.volume.needs_shadow_tagging() && !self.inst_.is_baking()) {
+      let sub = self.tilemap_usage_ps_.sub("World Volume");
+      sub.shader_set(self.inst_.shaders.static_shader_get(SHADOW_TILEMAP_TAG_USAGE_VOLUME));
+      sub.bind_ssbo("tilemaps_buf", &self.tilemap_pool.tilemaps_data);
+      sub.bind_ssbo("tiles_buf", &self.tilemap_pool.tiles_data);
+      sub.bind_resources(self.inst_.uniform_data);
+      sub.bind_resources(self.inst_.hiz_buffer.front);
+      sub.bind_resources(self.inst_.sampling);
+      sub.bind_resources(self.inst_.lights);
+      sub.bind_resources(self.inst_.volume.properties);
+      sub.bind_resources(self.inst_.volume.result);
+      sub.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
+      sub.dispatch(divide_ceil(self.inst_.volume.grid_size(), Int3::splat(VOLUME_GROUP_SIZE)));
+    }
+
+    {
+      let pass = &mut self.tilemap_update_ps_;
+      pass.init();
+      {
+
+        let sub = pass.sub("MaskLod");
+        sub.shader_set(self.inst_.shaders.static_shader_get(SHADOW_PAGE_MASK));
+        sub.push_constant("max_view_per_tilemap", &self.max_view_per_tilemap_);
+        sub.bind_ssbo("tilemaps_buf", self.tilemap_pool.tilemaps_data);
+        sub.bind_ssbo("tiles_buf", self.tilemap_pool.tiles_data);
+        sub.dispatch(Int3::new(1, 1, self.tilemap_pool.tilemaps_data.size()));
+        sub.barrier(GPU_BARRIER_SHADER_STORAGE);
+      }
+      {
+
+        let sub = pass.sub("Free");
+        sub.shader_set(self.inst_.shaders.static_shader_get(SHADOW_PAGE_FREE));
+        sub.bind_ssbo("tilemaps_buf", self.tilemap_pool.tilemaps_data);
+        sub.bind_ssbo("tiles_buf", self.tilemap_pool.tiles_data);
+        sub.bind_ssbo("pages_infos_buf", self.pages_infos_data_);
+        sub.bind_ssbo("pages_free_buf", self.pages_free_data_);
+        sub.bind_ssbo("pages_cached_buf", self.pages_cached_data_);
+        sub.dispatch(Int3::new(1, 1, self.tilemap_pool.tilemaps_data.size()));
+
+        if (self.tilemap_pool.tilemaps_unused.size() > 0) {
+          sub.bind_ssbo("tilemaps_buf", self.tilemap_pool.tilemaps_unused);
+          sub.dispatch(Int3::new(1, 1, self.tilemap_pool.tilemaps_unused.size()));
+        }
+        sub.barrier(GPU_BARRIER_SHADER_STORAGE);
+      }
+      {
+
+        let sub = pass.sub("Defrag");
+        sub.shader_set(self.inst_.shaders.static_shader_get(SHADOW_PAGE_DEFRAG));
+        sub.bind_ssbo("pages_infos_buf", self.pages_infos_data_);
+        sub.bind_ssbo("pages_free_buf", self.pages_free_data_);
+        sub.bind_ssbo("pages_cached_buf", self.pages_cached_data_);
+        sub.bind_ssbo("statistics_buf", &self.statistics_buf_.current());
+        sub.bind_ssbo("clear_dispatch_buf", self.clear_dispatch_buf_);
+        sub.bind_ssbo("tile_draw_buf", self.tile_draw_buf_);
+        sub.dispatch(Int3::new(1, 1, 1));
+        sub.barrier(GPU_BARRIER_SHADER_STORAGE);
+      }
+      {
+
+        let sub = pass.sub("AllocatePages");
+        sub.shader_set(self.inst_.shaders.static_shader_get(SHADOW_PAGE_ALLOCATE));
+        sub.bind_ssbo("tilemaps_buf", self.tilemap_pool.tilemaps_data);
+        sub.bind_ssbo("tiles_buf", self.tilemap_pool.tiles_data);
+        sub.bind_ssbo("statistics_buf", &self.statistics_buf_.current());
+        sub.bind_ssbo("pages_infos_buf", self.pages_infos_data_);
+        sub.bind_ssbo("pages_free_buf", self.pages_free_data_);
+        sub.bind_ssbo("pages_cached_buf", self.pages_cached_data_);
+        sub.dispatch(Int3::new(1, 1, self.tilemap_pool.tilemaps_data.size()));
+        sub.barrier(GPU_BARRIER_SHADER_STORAGE);
+      }
+      {
+
+        let sub = pass.sub("Finalize");
+        sub.shader_set(self.inst_.shaders.static_shader_get(SHADOW_TILEMAP_FINALIZE));
+        sub.bind_ssbo("tilemaps_buf", &self.tilemap_pool.tilemaps_data);
+        sub.bind_ssbo("tiles_buf", &self.tilemap_pool.tiles_data);
+        sub.bind_ssbo("pages_infos_buf", &self.pages_infos_data_);
+        sub.bind_ssbo("statistics_buf", &self.statistics_buf_.current());
+        sub.bind_ssbo("view_infos_buf", &self.shadow_multi_view_.matrices_ubo_get());
+        sub.bind_ssbo("render_view_buf", &self.render_view_buf_);
+        sub.bind_ssbo("tilemaps_clip_buf", &self.tilemap_pool.tilemaps_clip);
+        sub.bind_image("tilemaps_img", &self.tilemap_pool.tilemap_tx);
+        sub.push_constant("use_multi_viewport", GPU_multi_viewport_support());
+        sub.dispatch(Int3::new(1, 1, self.tilemap_pool.tilemaps_data.size()));
+        sub.barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_UNIFORM | GPU_BARRIER_TEXTURE_FETCH |
+                    GPU_BARRIER_SHADER_IMAGE_ACCESS);
+      }
+      {
+
+        let sub = pass.sub("RenderMap");
+        sub.shader_set(self.inst_.shaders.static_shader_get(SHADOW_TILEMAP_RENDERMAP));
+        sub.bind_ssbo("statistics_buf", &self.statistics_buf_.current());
+        sub.bind_ssbo("render_view_buf", &self.render_view_buf_);
+        sub.bind_ssbo("tiles_buf", &self.tilemap_pool.tiles_data);
+        sub.bind_ssbo("clear_dispatch_buf", &self.clear_dispatch_buf_);
+        sub.bind_ssbo("tile_draw_buf", &self.tile_draw_buf_);
+        sub.bind_ssbo("dst_coord_buf", &self.dst_coord_buf_);
+        sub.bind_ssbo("src_coord_buf", &self.src_coord_buf_);
+        sub.bind_ssbo("render_map_buf", &self.render_map_buf_);
+        sub.dispatch(Int3::new(1, 1, SHADOW_VIEW_MAX));
+        sub.barrier(GPU_BARRIER_SHADER_STORAGE);
+      }
+      {
+
+        let sub = pass.sub("Amend");
+        sub.shader_set(self.inst_.shaders.static_shader_get(SHADOW_TILEMAP_AMEND));
+        sub.bind_image("tilemaps_img", self.tilemap_pool.tilemap_tx);
+        sub.bind_ssbo("tilemaps_buf", self.tilemap_pool.tilemaps_data);
+        sub.bind_resources(self.inst_.lights);
+
+        sub.bind_ssbo("light_buf_write", &self.inst_.lights.culling_light_buf_);
+        sub.dispatch(Int3::splat(1));
+        sub.barrier(GPU_BARRIER_TEXTURE_FETCH);
+      }
+
+      {
+
+        let sub = pass.sub("RenderClear");
+        sub.framebuffer_set(&self.render_fb_);
+        sub.state_set(DRW_STATE_WRITE_DEPTH | DRW_STATE_DEPTH_ALWAYS);
+        sub.shader_set(self.inst_.shaders.static_shader_get(SHADOW_PAGE_CLEAR));
+        sub.bind_ssbo("pages_infos_buf", self.pages_infos_data_);
+        sub.bind_ssbo("dst_coord_buf", self.dst_coord_buf_);
+        sub.bind_image("shadow_atlas_img", self.atlas_tx_);
+        sub.dispatch(self.clear_dispatch_buf_);
+        sub.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
+      }
+    }
+  }
+        self.debug_end_sync();
+    }
+}
+
+impl ShadowModule {
+    // cc:1131-1176. All debug gating and resource calls retained.
+    pub fn debug_end_sync(&mut self) {
+        if !ELEM(self.inst_.debug_mode, DEBUG_SHADOW_TILEMAPS, DEBUG_SHADOW_VALUES, DEBUG_SHADOW_TILE_RANDOM_COLOR, DEBUG_SHADOW_TILEMAP_RANDOM_COLOR, DEBUG_SHADOW_ATOMIC_COST) { return; }
+        self.debug_draw_ps_.init();
+        let mut tilemap_index = -1; let active = self.inst_.draw_ctx.obact;
+        if active.is_some() {
+            let key = ObjectKey::new(ObjectRef::new(DEG_get_original(active)));
+            if self.inst_.lights.light_map_.contains(key) {
+                let light = self.inst_.lights.light_map_.lookup(key);
+                if light.data.tilemap_index < SHADOW_MAX_TILEMAP { tilemap_index = light.data.tilemap_index; }
+            }
+        }
+        if tilemap_index == -1 && self.inst_.debug_mode != DEBUG_SHADOW_ATOMIC_COST { return; }
+        let state = DRW_STATE_WRITE_COLOR | DRW_STATE_WRITE_DEPTH | self.inst_.film.depth.test_state | DRW_STATE_BLEND_CUSTOM;
+        self.debug_draw_ps_.state_set(state);
+        self.debug_draw_ps_.shader_set(self.inst_.shaders.static_shader_get(SHADOW_DEBUG));
+        self.debug_draw_ps_.push_constant("debug_mode", self.inst_.debug_mode as i32);
+        self.debug_draw_ps_.push_constant("debug_tilemap_index", tilemap_index);
+        self.debug_draw_ps_.bind_ssbo("tilemaps_buf", &self.tilemap_pool.tilemaps_data);
+        self.debug_draw_ps_.bind_ssbo("tiles_buf", &self.tilemap_pool.tiles_data);
+        self.debug_draw_ps_.bind_resources(self.inst_.uniform_data);
+        self.debug_draw_ps_.bind_resources(self.inst_.hiz_buffer.front);
+        self.debug_draw_ps_.bind_resources(self.inst_.lights);
+        self.debug_draw_ps_.bind_resources(self.inst_.shadows);
+        self.debug_draw_ps_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+    }
+}
+
+impl ShadowModule {
+    // cc:1178-1228. Keep error/viewport/coverage exits before statistics readback.
+    pub fn shadow_update_finished(&mut self, loop_count: i32) -> bool {
+        if loop_count >= (SHADOW_MAX_TILEMAP * SHADOW_TILEMAP_LOD) / SHADOW_VIEW_MAX { self.inst_.info_append_i18n("Error: Reached max shadow updates."); return true; }
+        if !self.inst_.is_image_render && !self.inst_.is_light_bake { return true; }
+        let maximum = self.tilemap_pool.tilemaps_data.size() * SHADOW_TILEMAP_LOD;
+        if maximum <= SHADOW_VIEW_MAX * loop_count { return true; }
+        if loop_count == 1 { return false; }
+        if loop_count == 2 {
+            // Source flushes again pending Vulkan/Metal readback fixes.
+            self.statistics_buf_.current().async_flush_to_host(); self.statistics_buf_.current().read();
+            let stats: ShadowStatistics = buffer_value(self.statistics_buf_.current());
+            if stats.page_used_count > self.shadow_page_len_ { self.inst_.info_append_i18n("Error: Shadow buffer full, may result in missing shadows and lower performance. ({} / {})", stats.page_used_count, self.shadow_page_len_); }
+            self.needed_views_ = stats.view_needed_count;
+        }
+        self.needed_views_ -= SHADOW_VIEW_MAX; self.needed_views_ <= 0
+    }
+    // cc:1230-1259.
+    pub fn max_view_per_tilemap(&self) -> i32 {
+        if self.inst_.is_image_render { return SHADOW_TILEMAP_LOD; }
+        let mut potential = 0;
+        for i in 0..self.tilemap_pool.tilemaps_data.size() { if self.tilemap_pool.tilemaps_data[i].projection_type == SHADOW_PROJECTION_CUBEFACE { potential += SHADOW_TILEMAP_LOD; } else { potential += 1; } }
+        let mut count = divide_ceil_u(SHADOW_VIEW_MAX, max(potential, 1));
+        if self.inst_.is_transforming || self.inst_.is_navigating { count = min(2, count); }
+        if self.inst_.is_playback { count = min(1, count); } count
+    }
+    // cc:1296-1299.
+    pub fn set_view(&mut self, view: &mut View, extent: Int2) { self.data_.film_pixel_radius = view.screen_pixel_radius(extent); }
+    // cc:1301-1395. Do-while executes at least once; restore only a non-null prior FB.
+    pub fn render(&mut self, view: &mut View, extent: Int2) {
+        if !self.enabled_ { return; }
+        self.input_depth_extent_ = extent;
+        let previous = GPU_framebuffer_active_get();
+        self.dispatch_depth_scan_size_ = Int3::from_xy_z(divide_ceil(extent, Int2::splat(SHADOW_DEPTH_SCAN_GROUP_SIZE)), 1);
+        self.max_view_per_tilemap_ = self.max_view_per_tilemap();
+        self.usage_tag_fb_resolution_ = divide_ceil(extent, Int2::splat(exp2(self.usage_tag_fb_lod_) as i32));
+        self.usage_tag_fb.ensure(self.usage_tag_fb_resolution_);
+        self.render_fb_.ensure(Int2::splat(SHADOW_TILEMAP_RES * self.shadow_page_size_));
+        self.update_tag_fb_.ensure(Int2::splat(SHADOW_TILEMAP_RES));
+        self.inst_.hiz_buffer.update(); self.needed_views_ = 0; let mut loop_count = 0;
+        loop {
+            GPU_debug_group_begin("Shadow");
+            {
+                GPU_uniformbuf_clear_to_zero(self.shadow_multi_view_.view.matrices_ubo_get());
+                GPU_storagebuf_clear(self.render_map_buf_, 0xFFFFFFFFu32);
+                self.run_tagging_ = bool32(loop_count == 0);
+                self.inst_.manager.submit(self.tilemap_setup_ps_, view);
+                if loop_count == 0 {
+                    if assign_if_different(&mut self.update_casters_, false) { self.inst_.manager.submit(self.caster_update_ps_, view); }
+                    self.inst_.manager.submit(self.jittered_transparent_caster_update_ps_, view);
+                    self.inst_.manager.submit(self.update_propagate_ps_, view);
+                    self.inst_.manager.submit(self.tilemap_usage_ps_, view);
+                }
+                self.inst_.manager.submit(self.tilemap_update_ps_, view);
+                self.shadow_multi_view_.view.compute_procedural_bounds();
+                self.statistics_buf_.current().async_flush_to_host();
+                let flush = loop_count != 0; if flush { GPU_flush(); }
+                GPU_framebuffer_bind(self.render_fb_);
+                let largest = &self.multi_viewports_[SHADOW_TILEMAP_LOD];
+                if GPU_multi_viewport_support() { GPU_framebuffer_multi_viewports_set(self.render_fb_, reinterpret_int4_array_pointer(self.multi_viewports_.as_ptr())); }
+                else { GPU_framebuffer_viewport_set(self.render_fb_, largest.x, largest.y, largest.z, largest.w); }
+                self.inst_.pipelines.shadow.render(self.shadow_multi_view_);
+                if flush { GPU_flush(); }
+                GPU_memory_barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
+            }
+            GPU_debug_group_end(); loop_count += 1;
+            if self.shadow_update_finished(loop_count) { break; }
+        }
+        if previous.is_some() { GPU_framebuffer_bind(previous); }
+    }
+    // cc:1397-1432.
+    pub fn debug_draw(&mut self, view: &mut View, framebuffer: GPUFrameBufferPointer) {
+        match self.inst_.debug_mode {
+            DEBUG_SHADOW_TILEMAPS => self.inst_.info_append("Debug Mode: Shadow Tilemap (active light)\n - Green: Used\n - Yellow: Used & Updated\n - Purple: Cached\n"),
+            DEBUG_SHADOW_VALUES => self.inst_.info_append("Debug Mode: Shadow Values (active light)"),
+            DEBUG_SHADOW_TILE_RANDOM_COLOR => self.inst_.info_append("Debug Mode: Shadow Tile Random Color (active light)"),
+            DEBUG_SHADOW_TILEMAP_RANDOM_COLOR => self.inst_.info_append("Debug Mode: Shadow Tilemap Random Color (active light)"),
+            DEBUG_SHADOW_ATOMIC_COST => self.inst_.info_append("Debug Mode: Shadow Atomic Cost\n - Blue: Low\n - Red: Medium\n - White: High"),
+            _ => return,
+        }
+        self.inst_.hiz_buffer.update(); GPU_framebuffer_bind(framebuffer); self.inst_.manager.submit(self.debug_draw_ps_, view);
+    }
+}
+impl ShadowView {
+    // cc:1261-1294. Override ignores debug_freeze as source; View base is explicit.
+    pub fn compute_visibility(&mut self, bounds: &mut ObjectBoundsBuf, infos: &mut ObjectInfosBuf, resource_len: u32, _debug_freeze: bool) {
+        GPU_debug_group_begin("View.compute_visibility");
+        let per_draw = self.view.visibility_word_per_draw();
+        let mut words = if self.view.view_len_ == 1 { divide_ceil_u(resource_len, 32) } else { resource_len * per_draw };
+        words = ceil_to_multiple_u(max_ii(1, words), 4); self.view.visibility_buf_.resize(words);
+        GPU_storagebuf_clear(self.view.visibility_buf_, 0xFFFFFFFFu32);
+        if self.view.do_visibility_ {
+            let shader = self.inst_.shaders.static_shader_get(SHADOW_VIEW_VISIBILITY);
+            GPU_shader_bind(shader); GPU_shader_uniform_1i(shader, "resource_len", resource_len);
+            GPU_storagebuf_bind(bounds, GPU_shader_get_ssbo_binding(shader, "bounds_buf"));
+            GPU_storagebuf_bind(self.view.visibility_buf_, GPU_shader_get_ssbo_binding(shader, "visibility_buf"));
+            GPU_storagebuf_bind(self.render_view_buf_, GPU_shader_get_ssbo_binding(shader, "render_view_buf"));
+            GPU_storagebuf_bind(infos, DRW_OBJ_INFOS_SLOT);
+            GPU_uniformbuf_bind(self.view.data_, DRW_VIEW_UBO_SLOT); GPU_uniformbuf_bind(self.view.culling_, DRW_VIEW_CULLING_UBO_SLOT);
+            GPU_compute_dispatch(shader, divide_ceil_u(resource_len, DRW_VISIBILITY_GROUP_SIZE), 1, 1);
+            GPU_memory_barrier(GPU_BARRIER_SHADER_STORAGE);
+        }
+        GPU_debug_group_end();
+    }
+}

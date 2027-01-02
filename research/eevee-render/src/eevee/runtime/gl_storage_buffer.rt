@@ -1,0 +1,148 @@
+// SPDX-FileCopyrightText: 2022 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// gpu/opengl/gl_storage_buffer.cc:26-260; gl_storage_buffer.hh:24-34
+// SHA 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+// Actual backend method bodies/call ordering, NOT implemented native GL calls.
+use super::gl_uniform_buffer::{GLCalls, SHADER_STORAGE_BUFFER};
+pub const ARRAY_BUFFER: u32 = 0x8892;
+pub const COPY_READ_BUFFER: u32 = 0x8F36;
+pub const COPY_WRITE_BUFFER: u32 = 0x8F37;
+pub const DRAW_INDIRECT_BUFFER: u32 = 0x8F3F;
+pub const MAP_READ_BIT: u32 = 0x0001;
+pub const MAP_PERSISTENT_BIT: u32 = 0x0040;
+pub const CLIENT_MAPPED_BUFFER_BARRIER_BIT: u32 = 0x00004000;
+pub const COMMAND_BARRIER_BIT: u32 = 0x00000040;
+pub const SYNC_GPU_COMMANDS_COMPLETE: u32 = 0x9117;
+pub const SYNC_FLUSH_COMMANDS_BIT: u32 = 0x00000001;
+pub const TIMEOUT_EXPIRED: u32 = 0x911B;
+// Required native/context operations. Mapping and sync are opaque native handles,
+// not owned host bytes. Native loader, GLContext deferred free and MEM ABI absent.
+pub trait StorageGL: GLCalls {
+    fn track_ssbo_clear(&mut self, slot: i32);
+    fn vertex_id(&mut self, vertex: u64) -> u32;
+    fn vertex_bind(&mut self, vertex: u64);
+    fn copy_named(&mut self, source: u32, dest: u32, source_offset: usize, dest_offset: usize, size: usize);
+    fn copy_bound(&mut self, source: u32, dest: u32, source_offset: usize, dest_offset: usize, size: usize);
+    fn buffer_storage_null(&mut self, target: u32, size: usize, flags: u32);
+    fn map_buffer_range(&mut self, target: u32, offset: usize, size: usize, flags: u32) -> u64;
+    fn unmap_named(&mut self, buffer: u32);
+    fn unmap_bound(&mut self, target: u32);
+    fn memory_barrier(&mut self, bits: u32);
+    fn fence_sync(&mut self, condition: u32, flags: u32) -> u64;
+    fn delete_sync(&mut self, sync: u64);
+    fn client_wait_sync(&mut self, sync: u64, flags: u32, timeout: u64) -> u32;
+    fn get_named(&mut self, buffer: u32, offset: usize, size: usize, destination: u64);
+    fn get_bound(&mut self, target: u32, offset: usize, size: usize, destination: u64);
+    fn mapped_copy_to_host(&mut self, destination: u64, mapped_source: u64, size: usize);
+}
+pub struct GLStorageBuf {
+    pub slot: i32, pub id: u32, pub usage_gl: u32, pub size: usize, pub name: String,
+    pub read_id: u32, pub read_fence: u64, pub persistent_ptr: u64, pub allocated_size: usize,
+    pub attached_data: Option<Vec<u8>>,
+}
+impl GLStorageBuf {
+    // usage_gl must come from actual to_gl(GPUUsageType), not a guessed default.
+    pub fn new(size: usize, usage_gl: u32, name: &str, maximum: usize) -> Self {
+        assert!(size <= maximum);
+        Self { slot: -1, id: 0, usage_gl, size, name: name.to_string(), read_id: 0,
+            read_fence: 0, persistent_ptr: 0, allocated_size: 0, attached_data: None }
+    }
+    pub fn init<G: StorageGL>(&mut self, gl: &mut G) {
+        gl.context_assert_active();
+        self.allocated_size = ((self.size + 15) / 16) * 16;
+        self.id = gl.gen_buffer(); gl.bind_buffer(SHADER_STORAGE_BUFFER, self.id);
+        gl.buffer_data_null(SHADER_STORAGE_BUFFER, self.allocated_size, self.usage_gl);
+        gl.object_label(SHADER_STORAGE_BUFFER, self.id, &self.name);
+    }
+    pub fn update<G: StorageGL>(&mut self, gl: &mut G, data: &[u8]) {
+        if self.id == 0 { self.init(gl); }
+        gl.bind_buffer(SHADER_STORAGE_BUFFER, self.id);
+        gl.buffer_sub_data(SHADER_STORAGE_BUFFER, 0, self.size, data);
+        gl.bind_buffer(SHADER_STORAGE_BUFFER, 0);
+    }
+    pub fn bind<G: StorageGL>(&mut self, gl: &mut G, slot: i32, maximum: i32, tracking_max: i32) {
+        if slot >= maximum { gl.binding_limit_error(&self.name, slot, maximum); return; }
+        if self.id == 0 { self.init(gl); }
+        if let Some(data) = self.attached_data.take() { self.update(gl, &data); drop(data); }
+        self.slot = slot; gl.bind_buffer_base(SHADER_STORAGE_BUFFER, slot, self.id);
+        assert!(slot < tracking_max);
+        if slot < tracking_max { gl.track_ssbo_set(slot); }
+    }
+    pub fn bind_as<G: StorageGL>(&self, gl: &mut G, target: u32) {
+        assert!(self.id != 0); gl.bind_buffer(target, self.id);
+    }
+    pub fn unbind<G: StorageGL>(&mut self, gl: &mut G, debug: bool, tracking_max: i32) {
+        if debug { gl.bind_buffer_base(SHADER_STORAGE_BUFFER, self.slot, 0); }
+        if self.slot < tracking_max { gl.track_ssbo_clear(self.slot); }
+        self.slot = 0;
+    }
+    pub fn clear<G: StorageGL>(&mut self, gl: &mut G, value: u32, dsa: bool) {
+        if self.id == 0 { self.init(gl); }
+        if dsa { gl.clear_named_r32ui(self.id, value); }
+        else { gl.bind_buffer(SHADER_STORAGE_BUFFER, self.id);
+            gl.clear_bound_r32ui(SHADER_STORAGE_BUFFER, value);
+            gl.bind_buffer(SHADER_STORAGE_BUFFER, 0); }
+    }
+    pub fn copy_sub<G: StorageGL>(&mut self, gl: &mut G, vertex: u64,
+        dest_offset: usize, source_offset: usize, size: usize, dsa: bool) {
+        if self.id == 0 { self.init(gl); }
+        if gl.vertex_id(vertex) == 0 { gl.vertex_bind(vertex); }
+        if dsa { let source = gl.vertex_id(vertex);
+            gl.copy_named(source, self.id, source_offset, dest_offset, size); }
+        else { gl.vertex_bind(vertex); gl.bind_buffer(COPY_WRITE_BUFFER, self.id);
+            gl.copy_bound(ARRAY_BUFFER, COPY_WRITE_BUFFER, source_offset, dest_offset, size);
+            gl.bind_buffer(COPY_WRITE_BUFFER, 0); }
+    }
+    pub fn async_flush_to_host<G: StorageGL>(&mut self, gl: &mut G, dsa: bool) {
+        if self.id == 0 { self.init(gl); }
+        if self.read_id == 0 {
+            self.read_id = gl.gen_buffer(); gl.bind_buffer(SHADER_STORAGE_BUFFER, self.read_id);
+            gl.buffer_storage_null(SHADER_STORAGE_BUFFER, self.allocated_size, MAP_PERSISTENT_BIT | MAP_READ_BIT);
+            self.persistent_ptr = gl.map_buffer_range(SHADER_STORAGE_BUFFER, 0,
+                self.allocated_size, MAP_PERSISTENT_BIT | MAP_READ_BIT);
+            assert!(self.persistent_ptr != 0);
+            gl.object_label(SHADER_STORAGE_BUFFER, self.read_id, &self.name);
+            gl.bind_buffer(SHADER_STORAGE_BUFFER, 0);
+        }
+        if dsa { gl.copy_named(self.id, self.read_id, 0, 0, self.allocated_size); }
+        else {
+            gl.bind_buffer(COPY_READ_BUFFER, self.id); gl.bind_buffer(COPY_WRITE_BUFFER, self.read_id);
+            gl.copy_bound(COPY_READ_BUFFER, COPY_WRITE_BUFFER, 0, 0, self.allocated_size);
+            gl.bind_buffer(COPY_READ_BUFFER, 0); gl.bind_buffer(COPY_WRITE_BUFFER, 0);
+        }
+        gl.memory_barrier(CLIENT_MAPPED_BUFFER_BARRIER_BIT);
+        if self.read_fence != 0 { gl.delete_sync(self.read_fence); }
+        self.read_fence = gl.fence_sync(SYNC_GPU_COMMANDS_COMPLETE, 0);
+    }
+    pub fn read<G: StorageGL>(&mut self, gl: &mut G, destination: u64, dsa: bool) {
+        if destination == 0 { return; }
+        if self.read_fence == 0 {
+            if dsa { gl.get_named(self.id, 0, self.size, destination); }
+            else { gl.bind_buffer(COPY_READ_BUFFER, self.id);
+                gl.get_bound(COPY_READ_BUFFER, 0, self.size, destination);
+                gl.bind_buffer(COPY_READ_BUFFER, 0); }
+            return;
+        }
+        // Exact upstream loop: WAIT_FAILED is not silently converted to success
+        // by an adapter; upstream itself only retries TIMEOUT_EXPIRED.
+        while gl.client_wait_sync(self.read_fence, SYNC_FLUSH_COMMANDS_BIT, 1000) == TIMEOUT_EXPIRED { }
+        gl.delete_sync(self.read_fence); self.read_fence = 0;
+        assert!(self.persistent_ptr != 0);
+        gl.mapped_copy_to_host(destination, self.persistent_ptr, self.size);
+    }
+    pub fn sync_as_indirect_buffer<G: StorageGL>(&self, gl: &mut G) {
+        self.bind_as(gl, DRAW_INDIRECT_BUFFER); gl.memory_barrier(COMMAND_BARRIER_BIT);
+        gl.bind_buffer(DRAW_INDIRECT_BUFFER, 0);
+    }
+    // Must be invoked by owning context-aware driver; no automatic Drop binding yet.
+    pub fn destroy<G: StorageGL>(self, gl: &mut G, dsa: bool) {
+        if self.read_fence != 0 { gl.delete_sync(self.read_fence); }
+        if self.persistent_ptr != 0 {
+            if dsa { gl.unmap_named(self.read_id); }
+            else { gl.bind_buffer(SHADER_STORAGE_BUFFER, self.read_id);
+                gl.unmap_bound(SHADER_STORAGE_BUFFER); gl.bind_buffer(SHADER_STORAGE_BUFFER, 0); }
+        }
+        if self.read_id != 0 { gl.buffer_free_context(self.read_id); }
+        gl.buffer_free_context(self.id);
+    }
+}

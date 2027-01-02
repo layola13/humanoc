@@ -1,0 +1,281 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/shaders/eevee_gbuffer_types.bsl.hh
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+// Source gbuffer namespace is flattened into this module. GPU ABI remains unresolved.
+use super::gpu::*;
+use super::gpu_intrinsics::{float3, max, octahedral_uv_from_direction, octahedral_uv_to_direction};
+use super::eevee_thickness_lib::{Thickness, ThicknessMode};
+use super::shared::*;
+use super::eevee_bxdf_types::BsdfClosure;
+use super::gpu_types::{Uint, Uint3, Bool3};
+use super::gpu_intrinsics::{float2, float4, float4_xy_zw, splat4, splat3,
+    uint3, splat_uint3, uint_to_float, float_to_uint, bool_to_uint,
+    equal, all, round, reduce_add, bool3_not, bool3_to_int3};
+// Source uchar enums require 8-bit storage, not host integer ABI.
+pub type UsedLayerFlag = u8;
+pub const CLOSURE_DATA_2: UsedLayerFlag = 1 << 0;
+pub const CLOSURE_DATA_3: UsedLayerFlag = 1 << 1;
+pub const CLOSURE_DATA_4: UsedLayerFlag = 1 << 2;
+pub const CLOSURE_DATA_5: UsedLayerFlag = 1 << 3;
+pub const NORMAL_DATA_1: UsedLayerFlag = 1 << 4;
+pub const NORMAL_DATA_2: UsedLayerFlag = 1 << 5;
+pub const ADDITIONAL_DATA: UsedLayerFlag = 1 << 6;
+pub const OBJECT_ID: UsedLayerFlag = 1 << 7;
+pub const GBUFFER_LAYER_MAX: i32 = 3;
+// Symbolic uint representation of mode arithmetic; packed uchar lowering pending.
+pub type GBufferMode = Uint;
+pub const GBUF_NONE: GBufferMode = 0;
+pub const GBUF_DIFFUSE: GBufferMode = 1;
+pub const GBUF_REFLECTION: GBufferMode = 2;
+pub const GBUF_REFLECTION_COLORLESS: GBufferMode = 3;
+pub const GBUF_UNLIT: GBufferMode = 4;
+pub const GBUF_OREN_NAYAR: GBufferMode = 5;
+pub const GBUF_SHEEN: GBufferMode = 6;
+pub const GBUF_TRANSMISSION_BIT: GBufferMode = 1 << 3;
+pub const GBUF_REFRACTION: GBufferMode = 0 | GBUF_TRANSMISSION_BIT;
+pub const GBUF_REFRACTION_COLORLESS: GBufferMode = 1 | GBUF_TRANSMISSION_BIT;
+pub const GBUF_TRANSLUCENT: GBufferMode = 2 | GBUF_TRANSMISSION_BIT;
+pub const GBUF_SUBSURFACE: GBufferMode = 3 | GBUF_TRANSMISSION_BIT;
+pub const GBUF_THIN_REFRACTION: GBufferMode = 4 | GBUF_TRANSMISSION_BIT;
+pub const GBUF_THIN_REFRACTION_COLORLESS: GBufferMode = 5 | GBUF_TRANSMISSION_BIT;
+pub fn closure_type_to_mode(closure_type: ClosureType, is_grayscale: bool) -> GBufferMode {
+    match closure_type {
+        CLOSURE_BSDF_DIFFUSE_ID => GBUF_DIFFUSE,
+        CLOSURE_BSDF_OREN_NAYAR_ID => GBUF_OREN_NAYAR,
+        CLOSURE_BSDF_TRANSLUCENT_ID => GBUF_TRANSLUCENT,
+        CLOSURE_BSDF_MICROFACET_GGX_REFLECTION_ID => if is_grayscale { GBUF_REFLECTION_COLORLESS } else { GBUF_REFLECTION },
+        CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID => if is_grayscale { GBUF_REFRACTION_COLORLESS } else { GBUF_REFRACTION },
+        CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID => if is_grayscale { GBUF_THIN_REFRACTION_COLORLESS } else { GBUF_THIN_REFRACTION },
+        CLOSURE_BSSRDF_BURLEY_ID => GBUF_SUBSURFACE,
+        CLOSURE_BSDF_SHEEN_ID => GBUF_SHEEN,
+        _ => GBUF_NONE,
+    }
+}
+pub fn mode_to_closure_type(mode: Uint) -> ClosureType {
+    match mode {
+        GBUF_DIFFUSE => CLOSURE_BSDF_DIFFUSE_ID,
+        GBUF_OREN_NAYAR => CLOSURE_BSDF_OREN_NAYAR_ID,
+        GBUF_TRANSLUCENT => CLOSURE_BSDF_TRANSLUCENT_ID,
+        GBUF_SUBSURFACE => CLOSURE_BSSRDF_BURLEY_ID,
+        GBUF_REFLECTION_COLORLESS | GBUF_REFLECTION => CLOSURE_BSDF_MICROFACET_GGX_REFLECTION_ID,
+        GBUF_REFRACTION_COLORLESS | GBUF_REFRACTION => CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID,
+        GBUF_THIN_REFRACTION_COLORLESS | GBUF_THIN_REFRACTION => CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID,
+        GBUF_SHEEN => CLOSURE_BSDF_SHEEN_ID,
+        _ => CLOSURE_NONE_ID,
+    }
+}
+pub fn color_is_grayscale(color: Float3) -> bool { all(equal(color, color.yzx())) }
+pub fn object_id_f16_pack(object_id: Uint) -> Float { uint_to_float(object_id) }
+pub fn object_id_f16_unpack(object_id_packed: Float) -> Uint { float_to_uint(object_id_packed) }
+pub fn geometry_normal_pack(Ng: Float3, N: Float3) -> Uint {
+    let Ng_quantize = normalize(round(1.360 * Ng));
+    if dot(N, Ng) > dot(Ng, Ng_quantize) { return 0; }
+    let mut data = if Ng_quantize.x > 0.0 { 1 << 0 } else { 0 };
+    data |= if Ng_quantize.y > 0.0 { 1 << 1 } else { 0 };
+    data |= if Ng_quantize.z > 0.0 { 1 << 2 } else { 0 };
+    data |= if Ng_quantize.x < 0.0 { 1 << 3 } else { 0 };
+    data |= if Ng_quantize.y < 0.0 { 1 << 4 } else { 0 };
+    data |= if Ng_quantize.z < 0.0 { 1 << 5 } else { 0 };
+    data << 20
+}
+pub fn geometry_normal_unpack(data: Uint, N: Float3) -> Float3 {
+    if (data & (63 << 20)) == 0 { return N; }
+    let Ng = float3(uint_to_float((data >> 20) & 1) - uint_to_float((data >> 23) & 1),
+        uint_to_float((data >> 21) & 1) - uint_to_float((data >> 24) & 1),
+        uint_to_float((data >> 22) & 1) - uint_to_float((data >> 25) & 1));
+    normalize(Ng)
+}
+#[derive(Drop)]
+pub struct Header { header_: Uint }
+impl Header {
+    pub const GBUFFER_NORMAL_BITS_SHIFT: Uint = 12;
+    pub const GBUFFER_GEOMETRIC_NORMAL_BITS_SHIFT: Uint = 20;
+    pub const GBUFFER_HEADER_BITS_PER_BIN: Uint = 4;
+    pub fn from_data(data: Uint) -> Self { Self { header_: data } }
+    pub fn zero() -> Self { Self::from_data(0) }
+    pub fn is_empty(&self) -> bool { self.header_ == 0 }
+    pub fn closure_set(&mut self, bin: Uint, mode: GBufferMode) {
+        self.header_ |= mode << (Self::GBUFFER_HEADER_BITS_PER_BIN * bin);
+    }
+    pub fn closure(&self, bin: Uint) -> GBufferMode {
+        (self.header_ >> (Self::GBUFFER_HEADER_BITS_PER_BIN * bin)) & 15
+    }
+    pub fn use_object_id(&self) -> bool { (self.header_ & (1 << 31)) != 0 }
+    pub fn use_object_id_set(&mut self, value: bool) {
+        if value { self.header_ |= 1 << 31; } else { self.header_ &= !(1 << 31); }
+    }
+    pub fn tangent_space_id_set(&mut self, layer_id: Uint, normal_id: Uint) {
+        assert!(layer_id > 0);
+        self.header_ |= normal_id << ((Self::GBUFFER_NORMAL_BITS_SHIFT - 2) + layer_id * 2);
+    }
+    // Source uchar returns represented as Uint until GPU uchar cast lowering exists.
+    pub fn tangent_space_id(&self, layer_id: Uint) -> Uint {
+        if layer_id == 0 { return 0; }
+        3 & (self.header_ >> ((Self::GBUFFER_NORMAL_BITS_SHIFT - 2) + layer_id * 2))
+    }
+    pub fn geometry_normal_set(&mut self, Ng: Float3, N: Float3) { self.header_ |= geometry_normal_pack(Ng, N); }
+    pub fn geometry_normal(&self, surface_N: Float3) -> Float3 { geometry_normal_unpack(self.header_, surface_N) }
+    pub fn bin_types(&self) -> Uint3 {
+        (splat_uint3(self.header_) >> (uint3(0, 1, 2) * Self::GBUFFER_HEADER_BITS_PER_BIN)) & ((1 << Self::GBUFFER_HEADER_BITS_PER_BIN) - 1)
+    }
+    pub fn bin_type(&self, bin: Uint) -> GBufferMode {
+        (self.header_ >> (bin * Self::GBUFFER_HEADER_BITS_PER_BIN)) & ((1 << Self::GBUFFER_HEADER_BITS_PER_BIN) - 1)
+    }
+    pub fn bin_types_per_layer(&self) -> Uint3 {
+        let mut modes = self.bin_types();
+        if modes.y == GBUF_NONE { modes = modes.xzy(); }
+        if modes.x == GBUF_NONE { modes = modes.yzx(); }
+        modes
+    }
+    pub fn bin_index_per_layer(&self) -> Uint3 {
+        let modes = self.bin_types();
+        let mut bins = uint3(0, 1, 2);
+        if modes.y == GBUF_NONE { bins = bins.xzy(); }
+        if modes.x == GBUF_NONE { bins = bins.yzx(); }
+        bins
+    }
+    pub fn empty_bins(&self) -> Bool3 { equal(self.bin_types(), splat_uint3(GBUF_NONE)) }
+    pub fn closure_len(&self) -> Uint {
+        super::gpu_intrinsics::int_to_uint(reduce_add(bool3_to_int3(bool3_not(self.empty_bins()))))
+    }
+    pub fn normal_len(&self) -> Uint {
+        if self.header_ == 0 { return 0; }
+        let mut count = 1;
+        count += bool_to_uint(((self.header_ >> 12) & 3) != 0);
+        count += bool_to_uint(((self.header_ >> 14) & 3) != 0);
+        count
+    }
+    pub fn raw(&self) -> Uint { self.header_ }
+    pub fn has_transmission(&self) -> bool {
+        let bits = Self::GBUFFER_HEADER_BITS_PER_BIN;
+        let header_mask = (GBUF_TRANSMISSION_BIT << (bits * 0)) | (GBUF_TRANSMISSION_BIT << (bits * 1)) | (GBUF_TRANSMISSION_BIT << (bits * 2));
+        (self.header_ & header_mask) != 0
+    }
+    pub fn has_additional_data(&self) -> bool { self.has_transmission() }
+    pub fn bin_to_layer(&self, bin_id: Uint) -> Uint {
+        let types = self.bin_types();
+        match bin_id {
+            2 => bool_to_uint(types.x != GBUF_NONE) + bool_to_uint(types.y != GBUF_NONE),
+            1 => bool_to_uint(types.x != GBUF_NONE),
+            _ => 0,
+        }
+    }
+}
+#[derive(Drop)]
+pub struct AdditionalInfo { pub thickness: Thickness }
+impl AdditionalInfo {
+    pub fn pack(thickness: Thickness) -> Float2 { float2(thickness_pack(thickness), 0.0) }
+    pub fn unpack(data: Float2) -> Self { Self { thickness: thickness_unpack(data.x) } }
+}
+#[derive(Drop)]
+pub struct ClosurePacking { pub data0: Float4, pub data1: Float4, pub N: Float3, pub mode: GBufferMode }
+impl ClosurePacking {
+    pub fn fallback(surface_N: Float3) -> Self {
+        Self { mode: GBUF_UNLIT, data0: splat4(0.0), data1: splat4(0.0), N: surface_N }
+    }
+    pub fn use_data1(&self) -> bool {
+        self.mode == GBUF_REFLECTION || self.mode == GBUF_REFRACTION || self.mode == GBUF_THIN_REFRACTION ||
+        self.mode == GBUF_SUBSURFACE || self.mode == GBUF_OREN_NAYAR || self.mode == GBUF_SHEEN
+    }
+    pub fn is_empty(&self) -> bool { self.mode == GBUF_NONE }
+}
+#[derive(Drop)]
+pub struct Subsurface {}
+impl Subsurface {
+    pub fn pack_additional(cl_packed: &mut ClosurePacking, cl: BsdfClosure) { cl_packed.data1 = sss_radii_pack(cl.data.xyz()); }
+    pub fn unpack_additional(cl: &mut BsdfClosure, data1: Float4) {
+        let radii = sss_radii_unpack(data1);
+        cl.data.x = radii.x; cl.data.y = radii.y; cl.data.z = radii.z;
+    }
+}
+#[derive(Drop)]
+pub struct Reflection {}
+impl Reflection {
+    pub fn pack_additional(cl_packed: &mut ClosurePacking, cl: BsdfClosure) { cl_packed.data1 = float4(cl.data.x, 0.0, 0.0, 0.0); }
+    pub fn unpack_additional(cl: &mut BsdfClosure, data1: Float4) { cl.data.x = data1.x; }
+}
+#[derive(Drop)]
+pub struct Refraction {}
+impl Refraction {
+    pub fn pack_additional(cl_packed: &mut ClosurePacking, cl: BsdfClosure) { cl_packed.data1 = float4(cl.data.x, ior_pack(cl.data.y), 0.0, 0.0); }
+    pub fn unpack_additional(cl: &mut BsdfClosure, data1: Float4) { cl.data.x = data1.x; cl.data.y = ior_unpack(data1.y); }
+}
+#[derive(Drop)]
+pub struct ThinRefraction {}
+impl ThinRefraction {
+    pub fn pack_additional(cl_packed: &mut ClosurePacking, cl: BsdfClosure) { cl_packed.data1 = float4(cl.data.x, 0.0, 0.0, 0.0); }
+    pub fn unpack_additional(cl: &mut BsdfClosure, data1: Float4) { cl.data.x = data1.x; }
+}
+#[derive(Drop)]
+pub struct ReflectionColorless {}
+impl ReflectionColorless {
+    pub fn pack_additional(cl_packed: &mut ClosurePacking, cl: BsdfClosure) { cl_packed.data0 = float4_xy_zw(cl.data.x, 0.0, cl_packed.data0.zw()); }
+    pub fn unpack_additional(cl: &mut BsdfClosure, data0: Float4) { cl.color = splat3(cl.color.z); cl.data.x = data0.x; }
+}
+#[derive(Drop)]
+pub struct RefractionColorless {}
+impl RefractionColorless {
+    pub fn pack_additional(cl_packed: &mut ClosurePacking, cl: BsdfClosure) { cl_packed.data0 = float4_xy_zw(cl.data.x, ior_pack(cl.data.y), cl_packed.data0.zw()); }
+    pub fn unpack_additional(cl: &mut BsdfClosure, data0: Float4) { cl.color = splat3(cl.color.z); cl.data.x = data0.x; cl.data.y = ior_unpack(data0.y); }
+}
+#[derive(Drop)]
+pub struct ThinRefractionColorless {}
+impl ThinRefractionColorless {
+    pub fn pack_additional(cl_packed: &mut ClosurePacking, cl: BsdfClosure) { cl_packed.data0 = float4_xy_zw(cl.data.x, 0.0, cl_packed.data0.zw()); }
+    pub fn unpack_additional(cl: &mut BsdfClosure, data0: Float4) { cl.color = splat3(cl.color.z); cl.data.x = data0.x; }
+}
+#[derive(Drop)]
+pub struct OrenNayar {}
+impl OrenNayar {
+    pub fn pack_additional(cl_packed: &mut ClosurePacking, cl: BsdfClosure) { cl_packed.data1 = float4(cl.data.x, 0.0, 0.0, 0.0); }
+    pub fn unpack_additional(cl: &mut BsdfClosure, data1: Float4) { cl.data.x = data1.x; }
+}
+#[derive(Drop)]
+pub struct Sheen {}
+impl Sheen {
+    pub fn pack_additional(cl_packed: &mut ClosurePacking, cl: BsdfClosure) { cl_packed.data1 = float4(cl.data.x, 0.0, 0.0, 0.0); }
+    pub fn unpack_additional(cl: &mut BsdfClosure, data1: Float4) { cl.data.x = data1.x; }
+}
+pub fn normal_pack(N: Float3) -> Float2 { octahedral_uv_from_direction(N) }
+pub fn normal_unpack(N_packed: Float2) -> Float3 { normalize(octahedral_uv_to_direction(N_packed)) }
+pub const CLOSURE_10BIT_UNIT: Float = 1.0 / 1023.0;
+pub const IOR_PACKED_LT_1_SCALE: Float = 511.0 * CLOSURE_10BIT_UNIT;
+pub const IOR_PACKED_EQ_1: Float = 512.0 * CLOSURE_10BIT_UNIT;
+pub const IOR_PACKED_GT_1_BIAS: Float = 510.0 * CLOSURE_10BIT_UNIT;
+pub fn ior_pack(ior: Float) -> Float {
+    if ior == 1.0 { return IOR_PACKED_EQ_1; }
+    if ior > 1.0 { 1.0 - IOR_PACKED_GT_1_BIAS / ior } else { IOR_PACKED_LT_1_SCALE * ior }
+}
+pub fn ior_unpack(ior_packed: Float) -> Float {
+    if ior_packed == IOR_PACKED_EQ_1 { return 1.0; }
+    if ior_packed > IOR_PACKED_EQ_1 { IOR_PACKED_GT_1_BIAS / (1.0 - ior_packed) }
+    else { ior_packed / IOR_PACKED_LT_1_SCALE }
+}
+pub fn thickness_pack(thickness: Thickness) -> Float {
+    let packed = thickness.value() / (1.0 + 2.0 * thickness.value());
+    if thickness.is_sphere() { packed } else { 1.0 - packed }
+}
+pub fn thickness_unpack(thickness_packed: Float) -> Thickness {
+    let mut thickness = if thickness_packed > 0.5 { 1.0 - thickness_packed } else { thickness_packed };
+    thickness = thickness / (1.0 - 2.0 * thickness);
+    Thickness::from(thickness, if thickness_packed > 0.5 { ThicknessMode::Slab } else { ThicknessMode::Sphere })
+}
+pub fn closure_color_pack(color: Float3) -> Float4 {
+    let max_comp = max(color.x, max(color.y, color.z));
+    let exponent = if max_comp > 1.0 {
+        if max_comp > 2.0 { if max_comp > 4.0 { 3.0 } else { 2.0 } } else { 1.0 }
+    } else { 0.0 };
+    // No clamp here in source; output unorm conversion clamps above eight.
+    super::gpu_intrinsics::float4_xyz_w(color / exp2(exponent), exponent / 3.0)
+}
+pub fn closure_color_unpack(color_packed: Float4) -> Float3 {
+    color_packed.xyz() * exp2(color_packed.w * 3.0)
+}
+pub fn sss_radii_pack(sss_radii: Float3) -> Float4 {
+    closure_color_pack(float3(ior_pack(sss_radii.x), ior_pack(sss_radii.y), ior_pack(sss_radii.z)))
+}
+pub fn sss_radii_unpack(sss_radii_packed: Float4) -> Float3 {
+    let radii_packed = closure_color_unpack(sss_radii_packed);
+    float3(ior_unpack(radii_packed.x), ior_unpack(radii_packed.y), ior_unpack(radii_packed.z))
+}

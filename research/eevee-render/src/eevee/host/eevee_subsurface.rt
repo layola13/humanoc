@@ -1,0 +1,186 @@
+// SPDX-FileCopyrightText: 2021 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/eevee_subsurface.{hh,cc}
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+use super::dependencies::*;
+
+impl SubsurfaceModule {
+    // cc122-145. Complete sample sequence; fourth sample component remains untouched.
+    fn precompute_samples_location(&mut self) {
+        let d = burley_setup(Float3::splat(1.0), Float3::splat(1.0)).x;
+        let rand_u = self.inst_.sampling.rng_get(SAMPLING_SSS_U);
+        let rand_v = self.inst_.sampling.rng_get(SAMPLING_SSS_V);
+        self.data_.min_radius = 1.0;
+        let golden_angle: f64 = M_PI * (3.0 - sqrt(5.0));
+        for i in 0..self.data_.sample_len {
+            let theta = (golden_angle * i as f64 + M_PI * 2.0f32 as f64 * rand_u as f64) as f32;
+            let x = (rand_v + i as f32) / self.data_.sample_len as f32;
+            let r = Self::burley_sample(d, x);
+            self.data_.min_radius = min_ff(self.data_.min_radius, r);
+            self.data_.samples[i].x = cosf(theta) * r;
+            self.data_.samples[i].y = sinf(theta) * r;
+            self.data_.samples[i].z = 1.0 / Self::burley_pdf(d, r);
+        }
+        self.data_.min_radius = max_ff(self.data_.min_radius, 1e-4);
+    }
+    // cc157-192. Explicit native float/double promotion and assignment boundaries.
+    fn burley_sample(d: f32, mut x_rand: f32) -> f32 {
+        x_rand *= SSS_BURLEY_TRUNCATE_CDF;
+        let tolerance: f32 = 1e-6;
+        let max_iteration_count: i32 = 10;
+        let mut r: f32;
+        if x_rand as f64 <= 0.9 {
+            r = (exp((x_rand * x_rand) as f64 * 2.4) - 1.0) as f32;
+        } else { r = 15.0; }
+        for _i in 0..max_iteration_count {
+            let exp_r_3 = exp((-r) as f64 / 3.0) as f32;
+            let exp_r = exp_r_3 * exp_r_3 * exp_r_3;
+            let f = (1.0 - 0.25 * exp_r as f64 - 0.75 * exp_r_3 as f64 - x_rand as f64) as f32;
+            let f_ = (0.25 * exp_r as f64 + 0.25 * exp_r_3 as f64) as f32;
+            if abs(f) < tolerance || f_ as f64 == 0.0 { break; }
+            r = r - f / f_;
+            r = native_std_max_double(r as f64, 0.0) as f32;
+        }
+        return r * d;
+    }
+    // cc194-203. Scalar helper is distinct from shared float3 burley_eval.
+    fn burley_eval(d: f32, r: f32) -> f32 {
+        if r >= SSS_BURLEY_TRUNCATE * d { return 0.0; }
+        let exp_r_3_d = expf(-r / (3.0 * d));
+        let exp_r_d = exp_r_3_d * exp_r_3_d * exp_r_3_d;
+        return (exp_r_d + exp_r_3_d) / (8.0 * M_PI as f32 * d);
+    }
+    // cc205-208. No additional zero-PDF/radius guard upstream.
+    fn burley_pdf(d: f32, r: f32) -> f32 {
+        return Self::burley_eval(d, r) / SSS_BURLEY_TRUNCATE_CDF;
+    }
+}
+pub type SubsurfaceDataBuf = UniformBuffer<SubsurfaceData>;
+pub type SubsurfaceTileBuf = StorageArrayBuffer<u32, 1024, true>;
+pub struct SubsurfaceModule {
+    inst_: InstancePointer,
+    data_: SubsurfaceDataBuf,
+    direct_light_tx_: GPUTexturePointer,
+    indirect_light_tx_: GPUTexturePointer,
+    radiance_tx_: TextureFromPool,
+    object_id_tx_: TextureFromPool,
+    setup_ps_: PassSimple,
+    setup_dispatch_size_: Int3,
+    convolve_ps_: PassSimple,
+    convolve_tile_buf_: SubsurfaceTileBuf,
+    convolve_dispatch_buf_: DispatchIndirectBuf,
+    use_split_radiance_: bool,
+}
+impl SubsurfaceModule {
+    pub fn construct_in_place(out: PlacementPointer<Self>, inst: InstancePointer) {
+        out.write_field("inst_", inst);
+        out.default_construct_field("data_");
+        out.default_construct_field("direct_light_tx_");
+        out.default_construct_field("indirect_light_tx_");
+        out.default_construct_field("radiance_tx_");
+        out.default_construct_field("object_id_tx_");
+        out.write_field("setup_ps_", PassSimple::new("Subsurface.Prepare"));
+        out.write_field("setup_dispatch_size_", Int3::new(1, 1, 1));
+        out.write_field("convolve_ps_", PassSimple::new("Subsurface.Convolve"));
+        out.default_construct_field("convolve_tile_buf_");
+        out.default_construct_field("convolve_dispatch_buf_");
+        out.write_field("use_split_radiance_", false);
+        out.field_mut("data_").sample_len = -1;
+    }
+    // hh69 explicitly empty destructor body; automatic native member Drop unresolved.
+    pub fn destruct_body(&mut self) {}
+    // cc20-82. Complete method; native retained bindings unresolved.
+    pub fn end_sync(&mut self) {
+  self.data_.sample_len = 16;
+
+  if (self.inst_.pipelines.deferred.closure_bits_get() & CLOSURE_SSS) == 0 {
+    return;
+  }
+
+
+
+  self.use_split_radiance_ = self.inst_.uniform_data.data.clamp.direct_scale != 1.0 ||
+                        self.inst_.uniform_data.data.clamp.indirect_scale != 1.0 ||
+                        self.inst_.scene.eevee.clamp_surface_direct != 0.0;
+
+  {
+    let sh = self.inst_.shaders.static_shader_get(SUBSURFACE_SETUP);
+    let pass = &mut self.setup_ps_;
+    pass.init();
+    pass.state_set(DRW_STATE_NO_DRAW);
+    pass.specialize_constant(sh, "use_split_radiance", self.use_split_radiance_);
+    pass.shader_set(sh);
+    pass.bind_resources(self.inst_.gbuffer);
+    pass.bind_texture("depth_tx", &self.inst_.render_buffers.depth_tx);
+    pass.bind_image("direct_light_img", &self.direct_light_tx_);
+    pass.bind_image("indirect_light_img", &self.indirect_light_tx_);
+    pass.bind_image("object_id_img", &self.object_id_tx_);
+    pass.bind_image("radiance_img", &self.radiance_tx_);
+    pass.bind_ssbo("convolve_tile_buf", &self.convolve_tile_buf_);
+    pass.bind_ssbo("convolve_dispatch_buf", &self.convolve_dispatch_buf_);
+    pass.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
+    pass.dispatch(&self.setup_dispatch_size_);
+  }
+  {
+
+    let sampler = GPUSamplerState::from_native_parameters(GPU_SAMPLER_FILTERING_DEFAULT,
+                               GPU_SAMPLER_EXTEND_MODE_CLAMP_TO_BORDER,
+                               GPU_SAMPLER_EXTEND_MODE_CLAMP_TO_BORDER,
+                               GPU_SAMPLER_CUSTOM_COMPARE,
+                               GPU_SAMPLER_STATE_TYPE_PARAMETERS);
+
+    let sh = self.inst_.shaders.static_shader_get(SUBSURFACE_CONVOLVE);
+
+    let pass = &mut self.convolve_ps_;
+    pass.init();
+    pass.state_set(DRW_STATE_NO_DRAW);
+    pass.specialize_constant(sh, "use_split_radiance", self.use_split_radiance_);
+    pass.shader_set(sh);
+    pass.bind_resources(self.inst_.uniform_data);
+    pass.bind_ubo(SUBSURFACE_BUF_SLOT, self.data_);
+    pass.bind_resources(self.inst_.gbuffer);
+    pass.bind_texture("radiance_tx", &self.radiance_tx_, sampler);
+    pass.bind_texture("depth_tx", &self.inst_.render_buffers.depth_tx, sampler);
+    pass.bind_texture("object_id_tx", &self.object_id_tx_, sampler);
+    pass.bind_image("out_direct_light_img", &self.direct_light_tx_);
+    pass.bind_image("out_indirect_light_img", &self.indirect_light_tx_);
+    pass.bind_ssbo("tiles_coord_buf", &self.convolve_tile_buf_);
+    pass.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_STORAGE);
+    pass.dispatch(self.convolve_dispatch_buf_);
+  }
+    }
+    // cc84-120. Complete method; native retained bindings unresolved.
+    pub fn render(&mut self, direct_diffuse_light_tx: GPUTexturePointer, indirect_diffuse_light_tx: GPUTexturePointer, active_closures: eClosureBits, view: &mut View) {
+  if (active_closures & CLOSURE_SSS) == 0 {
+    return;
+  }
+
+
+  self.precompute_samples_location();
+  self.data_.push_update();
+
+  let render_extent = self.inst_.film.render_extent_get();
+  self.setup_dispatch_size_ = Int3::from_xy_z(divide_ceil(render_extent, Int2::splat(SUBSURFACE_GROUP_SIZE)), 1);
+
+  let convolve_tile_count = self.setup_dispatch_size_.x * self.setup_dispatch_size_.y;
+  self.convolve_tile_buf_.resize(ceil_to_multiple_u(convolve_tile_count, 512));
+
+  self.direct_light_tx_ = direct_diffuse_light_tx;
+  self.indirect_light_tx_ = indirect_diffuse_light_tx;
+
+  let usage = GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE;
+  self.object_id_tx_.acquire_2d(render_extent, TextureFormat::SUBSURFACE_OBJECT_ID_FORMAT, usage);
+  self.radiance_tx_.acquire_2d_array(render_extent,
+                                if self.use_split_radiance_ { 2 } else { 1 },
+                                TextureFormat::SUBSURFACE_RADIANCE_FORMAT,
+                                usage);
+
+  self.convolve_dispatch_buf_.clear_to_zero();
+
+  self.inst_.manager.submit(self.setup_ps_, view);
+  self.inst_.manager.submit(self.convolve_ps_, view);
+
+  self.object_id_tx_.release();
+  self.radiance_tx_.release();
+    }
+}

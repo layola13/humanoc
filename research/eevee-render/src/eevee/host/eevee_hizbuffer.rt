@@ -1,0 +1,146 @@
+// SPDX-FileCopyrightText: 2021-2022 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/eevee_hizbuffer.{hh,cc}
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+use super::dependencies::*;
+
+pub struct HiZLayer { pub ref_tx_: Option<GPUTexturePointer> }
+impl HiZLayer { pub fn bind_resources<P>(&mut self, pass: &mut P) { pass.bind_texture(HIZ_TEX_SLOT, &self.ref_tx_); } }
+pub struct HiZBuffer {
+    inst_: InstancePointer, hiz_tx_: SwapChain<Texture, 2>, hiz_mip_ref_: [Option<GPUTexturePointer>; HIZ_MIP_COUNT],
+    dummy_empty_hiz_tx_: Texture, atomic_tile_counter_: StorageBuffer<UInt4, true>,
+    hiz_update_ps_: PassSimple, hiz_update_layer_ps_: PassSimple, layer_id_: i32,
+    debug_draw_ps_: PassSimple, is_dirty_: bool, src_tx_: Option<GPUTexturePointer>, src_tx_ptr_: Option<GPUTexturePointerPointer>,
+    data_: HiZDataPointer, pub front: HiZLayer, pub back: HiZLayer,
+}
+impl HiZBuffer {
+    // hh66-72. No explicit destructor upstream; default placement/member Drop unresolved.
+    pub fn construct_in_place(out: PlacementPointer<Self>, inst: InstancePointer, data: HiZDataPointer) {
+        out.write_field("inst_", inst); out.default_construct_field("hiz_tx_"); out.default_construct_field("hiz_mip_ref_");
+        out.write_field("dummy_empty_hiz_tx_", Texture::new("dummy_empty_hiz_tx_"));
+        out.write_field("atomic_tile_counter_", StorageBuffer::new("atomic_tile_counter"));
+        out.write_field("hiz_update_ps_", PassSimple::new("HizUpdate")); out.write_field("hiz_update_layer_ps_", PassSimple::new("HizUpdate.Layer"));
+        out.write_field("layer_id_", -1); out.write_field("debug_draw_ps_", PassSimple::new("HizUpdate.Debug"));
+        out.write_field("is_dirty_", true); out.write_field("src_tx_", None); out.write_field("src_tx_ptr_", None); out.write_field("data_", data);
+        out.write_field("front", HiZLayer { ref_tx_: None }); out.write_field("back", HiZLayer { ref_tx_: None });
+        out.field_mut("atomic_tile_counter_").clear_to_zero(); let value: f32 = 1.0;
+        out.field_mut("dummy_empty_hiz_tx_").ensure_2d(TextureFormat::SFLOAT_32, Int2::splat(1), GPU_TEXTURE_USAGE_SHADER_READ, &value);
+    }
+    // hh81-89; source default layer=-1 represented by wrapper, not a new behavior.
+    pub fn set_source(&mut self, texture: GPUTexturePointerPointer, layer: i32) {
+        self.src_tx_ptr_ = Some(texture); self.layer_id_ = layer; self.swap_layer();
+        self.back.ref_tx_ = Some(gpu_texture_pointer(&self.dummy_empty_hiz_tx_)); self.front.ref_tx_ = Some(gpu_texture_pointer(&self.dummy_empty_hiz_tx_));
+    }
+    pub fn set_source_default(&mut self, texture: GPUTexturePointerPointer) { self.set_source(texture, -1); }
+    // hh97-103.
+    pub fn swap_layer(&mut self) { self.hiz_tx_.swap(); self.back.ref_tx_ = self.front.ref_tx_; self.front.ref_tx_ = Some(gpu_texture_pointer(self.hiz_tx_.current())); self.set_dirty(); }
+    // hh108-111.
+    pub fn set_dirty(&mut self) { self.is_dirty_ = true; }
+    // cc20-92. Entire source method; native adapters unresolved.
+    pub fn sync(&mut self) {
+  let render_extent = self.inst_.film.render_extent_get();
+  let probe_extent = Int2::splat(self.inst_.sphere_probes.probe_render_extent());
+  
+  let hiz_extent = ceil_to_multiple(max(render_extent, probe_extent),
+                                           Int2::splat(1u32 << (HIZ_MIP_COUNT - 1)));
+  
+  let dispatch_size = divide_ceil(hiz_extent, Int2::splat(HIZ_GROUP_SIZE) * 2);
+
+  let usage = GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE;
+  for _i in 0..hiz_tx_.size() {
+    self.hiz_tx_.current().ensure_2d(
+        TextureFormat::SFLOAT_32, hiz_extent, usage, None, HIZ_MIP_COUNT);
+    self.hiz_tx_.current().ensure_mip_views();
+    GPU_texture_mipmap_mode(self.hiz_tx_.current(), true, false);
+    self.hiz_tx_.swap();
+  }
+
+  self.data_.uv_scale = Float2::from(render_extent) / Float2::from(hiz_extent);
+
+  
+  let update_mip_0 = true;
+
+  {
+    let pass = &mut self.hiz_update_ps_;
+    let sh = self.inst_.shaders.static_shader_get(HIZ_UPDATE);
+    pass.init();
+    pass.specialize_constant(sh, "update_mip_0", update_mip_0);
+    pass.shader_set(sh);
+    pass.bind_ssbo("finished_tile_counter", self.atomic_tile_counter_);
+    
+    pass.bind_texture("depth_tx", &self.src_tx_);
+    pass.bind_image("out_mip_0", &self.hiz_mip_ref_[0]);  
+    pass.bind_image("out_mip_1", &self.hiz_mip_ref_[1]);
+    pass.bind_image("out_mip_2", &self.hiz_mip_ref_[2]);
+    pass.bind_image("out_mip_3", &self.hiz_mip_ref_[3]);
+    pass.bind_image("out_mip_4", &self.hiz_mip_ref_[4]);
+    pass.bind_image("out_mip_5", &self.hiz_mip_ref_[5]);
+    pass.bind_image("out_mip_6", &self.hiz_mip_ref_[6]);
+    pass.dispatch(Int3::from_xy_z(dispatch_size, 1));
+    pass.barrier(GPU_BARRIER_TEXTURE_FETCH);
+  }
+  {
+    let pass = &mut self.hiz_update_layer_ps_;
+    let sh = self.inst_.shaders.static_shader_get(HIZ_UPDATE_LAYER);
+    pass.init();
+    pass.specialize_constant(sh, "update_mip_0", update_mip_0);
+    pass.shader_set(sh);
+    pass.bind_ssbo("finished_tile_counter", self.atomic_tile_counter_);
+    
+    pass.bind_texture("depth_layered_tx", &self.src_tx_);
+    pass.bind_image("out_mip_0", &self.hiz_mip_ref_[0]);  
+    pass.bind_image("out_mip_1", &self.hiz_mip_ref_[1]);
+    pass.bind_image("out_mip_2", &self.hiz_mip_ref_[2]);
+    pass.bind_image("out_mip_3", &self.hiz_mip_ref_[3]);
+    pass.bind_image("out_mip_4", &self.hiz_mip_ref_[4]);
+    pass.bind_image("out_mip_5", &self.hiz_mip_ref_[5]);
+    pass.bind_image("out_mip_6", &self.hiz_mip_ref_[6]);
+    pass.push_constant("layer_id", &self.layer_id_);
+    pass.dispatch(Int3::from_xy_z(dispatch_size, 1));
+    pass.barrier(GPU_BARRIER_TEXTURE_FETCH);
+  }
+
+  if (self.inst_.debug_mode == DEBUG_HIZ_VALIDATION) {
+    self.debug_draw_ps_.init();
+    self.debug_draw_ps_.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_BLEND_CUSTOM);
+    self.debug_draw_ps_.shader_set(self.inst_.shaders.static_shader_get(HIZ_DEBUG));
+    self.debug_draw_ps_.bind_resources(self.front);
+    self.debug_draw_ps_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+  }
+    }
+    // cc94-116. Entire source method; native adapters unresolved.
+    pub fn update(&mut self) {
+  if (!self.is_dirty_) {
+    return;
+  }
+
+  
+  self.front.ref_tx_ = Some(gpu_texture_pointer(self.hiz_tx_.current()));
+
+  self.src_tx_ = dereference_texture_pointer(self.src_tx_ptr_);
+  for i in 0..HIZ_MIP_COUNT {
+    self.hiz_mip_ref_[i] = Some(self.hiz_tx_.current().mip_view(i));
+  }
+
+  if (self.layer_id_ == -1) {
+    self.inst_.manager.submit(hiz_update_ps_);
+  }
+  else {
+    self.inst_.manager.submit(hiz_update_layer_ps_);
+  }
+
+  self.is_dirty_ = false;
+    }
+    // cc118-129. Entire source method; native adapters unresolved.
+    pub fn debug_draw(&mut self, view: &mut View, view_fb: GPUFrameBufferPointer) {
+  if (self.inst_.debug_mode == DEBUG_HIZ_VALIDATION) {
+    self.inst_.info_append(
+        "Debug Mode: HiZ Validation\n"
+        " - Red: pixel in front of HiZ tile value.\n"
+        " - Blue: No error.");
+    self.inst_.hiz_buffer.update();
+    GPU_framebuffer_bind(view_fb);
+    self.inst_.manager.submit(self.debug_draw_ps_, view);
+  }
+    }
+}

@@ -1,0 +1,102 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/shaders/eevee_deferred_thickness_amend.bsl.hh
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+use super::gpu::*;
+use super::gpu_types::{Uint, Int3, Sampler2D, UintSampler2DArray, Image2DArray};
+use super::gpu_intrinsics::{int2_from_float2, int3_xy_z, uint_to_int, float3_xy_z,
+    float4_xyz_w, float4_xy_zw_scalars, fullscreen_vertex, pcg_4d};
+use super::eevee_gbuffer_types::{normal_unpack, thickness_unpack, thickness_pack};
+use super::eevee_thickness_lib::Thickness;
+use super::shared::{ShadowRenderData, LightData, LightVector, View, LightRenderData,
+    Uniform, HiZ, LIGHT_NO_SHADOW, LIGHT_ATTENUATION_THRESHOLD, SAMPLING_SHADOW_X};
+use super::eevee_light_lib::{light_attenuation_surface, light_attenuation_facing};
+use super::eevee_shadow_tracing::{shadow_texel_radius_at_position, shadow_normal_offset, shadow_pcf_offset};
+#[derive(Drop)]
+pub struct FromShadowEvalCtx {
+    pub P: Float3, pub Ng: Float3, pub gbuffer_thickness: Thickness,
+    pub thickness_accum: Float, pub weight_accum: Float, pub pcf_random: Float2,
+}
+impl FromShadowEvalCtx {
+    // srd mutable resource_table.
+    pub fn eval(&mut self, srd: &mut ShadowRenderData, light: LightData, is_directional: bool) {
+        if light.tilemap_index == LIGHT_NO_SHADOW { return; }
+        let lv = LightVector::get(light, is_directional, self.P);
+        let mut attenuation = light_attenuation_surface(light, is_directional, lv);
+        attenuation *= light_attenuation_facing(light, lv.L, lv.dist, -self.Ng, true);
+        if attenuation < LIGHT_ATTENUATION_THRESHOLD { return; }
+        let texel_radius = shadow_texel_radius_at_position(&srd.uniforms, &srd.views, light, is_directional, self.P);
+        let mut P_offset = self.P;
+        let normal_offset = shadow_normal_offset(self.Ng, lv.L, texel_radius);
+        P_offset -= self.Ng * normal_offset;
+        P_offset -= texel_radius * shadow_pcf_offset(lv.L, self.Ng, self.pcf_random);
+        let occluder_delta = srd.shadow_sample(is_directional, light, P_offset);
+        if occluder_delta > 0.0 {
+            let mut hit_distance = abs(occluder_delta);
+            hit_distance += (normal_offset + 1.0) * texel_radius;
+            if hit_distance > self.gbuffer_thickness.value() * 0.001 &&
+                hit_distance < self.gbuffer_thickness.value() * 1.0 {
+                let weight = 1.0;
+                // Source expression is discarded; DO NOT turn this into weight attenuation.
+                let _ = saturate(dot(lv.L, -self.Ng));
+                self.thickness_accum += hit_distance * weight;
+                self.weight_accum += weight;
+            }
+        }
+    }
+    pub fn eval_directional(&mut self, srd: &mut ShadowRenderData, _l_idx: Uint, light: LightData) {
+        self.eval(srd, light, true);
+    }
+    pub fn eval_local(&mut self, srd: &mut ShadowRenderData, _l_idx: Uint, light: LightData) {
+        self.eval(srd, light, false);
+    }
+}
+// Source explicit template instantiation maps to this unresolved GPU traversal interface.
+pub trait ThicknessInvocation: Invocation {
+    fn foreach_visible(&mut self, lrd: &LightRenderData, pixel: Float2, vPz: Float,
+        ctx: &mut FromShadowEvalCtx, srd: &mut ShadowRenderData);
+    fn texel_fetch(&mut self, sampler: &Sampler2D, texel: Int2, lod: i32) -> Float4;
+    fn image_load_array(&mut self, image: &Image2DArray, texel: Int3) -> Float4;
+    fn image_store_array(&mut self, image: &Image2DArray, texel: Int3, value: Float4);
+}
+#[derive(Drop)]
+pub struct ThicknessAmend {
+    // sampler(0), retained even though not read in source.
+    pub gbuf_header_tx: UintSampler2DArray,
+    // image(0,read_write,UNORM_16_16).
+    pub gbuf_normal_img: Image2DArray,
+}
+#[derive(Drop)]
+pub struct VertOut { pub uv: Float2 } // smooth interpolant.
+pub fn amend_vert(vert_id: i32, v_out: &mut VertOut, out_position: &mut Float4) {
+    fullscreen_vertex(vert_id, out_position, &mut v_out.uv);
+}
+// fragment early_fragment_tests; all resource tables const except srt and srd.
+pub fn amend_frag<I: ThicknessInvocation + Drop>(gpu: &mut I, srt: &mut ThicknessAmend,
+    srd: &mut ShadowRenderData, views: &View, lrd: &LightRenderData, uni: &Uniform,
+    hiz: &HiZ, v_out: &VertOut, frag_co: Float4) {
+    let texel = int2_from_float2(frag_co.xy());
+    let bias = 2.4e-7;
+    let depth = gpu.texel_fetch(&hiz.hiz_tx, texel, 0).x - bias;
+    let view = views.get(0);
+    let P = view.point_screen_to_world(float3_xy_z(v_out.uv, depth));
+    let vPz = dot(view.forward(), P) - dot(view.forward(), view.position());
+    let Ng = normal_unpack(gpu.image_load_array(&srt.gbuf_normal_img, int3_xy_z(texel, 0)).xy());
+    let data_layer = uni.pipeline_buf.gbuffer_additional_data_layer_id;
+    let mut data_packed = gpu.image_load_array(&srt.gbuf_normal_img, int3_xy_z(texel, uint_to_int(data_layer))).xy();
+    let gbuffer_thickness = thickness_unpack(data_packed.x);
+    if gbuffer_thickness.value() == 0.0 { return; }
+    let sampling = &srd.sampling;
+    let mut ctx = FromShadowEvalCtx { P, Ng, gbuffer_thickness,
+        thickness_accum: 0.0, weight_accum: 0.0,
+        pcf_random: pcg_4d(float4_xyz_w(frag_co.xyz(), sampling.rng_1D_get(SAMPLING_SHADOW_X))).xy() };
+    gpu.foreach_visible(lrd, frag_co.xy(), vPz, &mut ctx, srd);
+    if ctx.weight_accum == 0.0 { return; }
+    let shadow_thickness = ctx.thickness_accum / ctx.weight_accum;
+    if shadow_thickness < gbuffer_thickness.value() {
+        data_packed.x = thickness_pack(Thickness::from(shadow_thickness, gbuffer_thickness.mode()));
+        gpu.image_store_array(&srt.gbuf_normal_img, int3_xy_z(texel, uint_to_int(data_layer)),
+            float4_xy_zw_scalars(data_packed, 0.0, 0.0));
+    }
+}
+pub const PIPELINE_ENTRYPOINTS: &str = "deferred_thickness_amend: vertex amend_vert; fragment amend_frag; early_fragment_tests; ShadowRenderConstants.shadow_random=true";

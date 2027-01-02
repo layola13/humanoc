@@ -1,0 +1,386 @@
+// SPDX-FileCopyrightText: 2021 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/eevee_velocity.{hh,cc}
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+// Native inheritance/variant/map/buffer ABI, retained pointers and placement/Drop unresolved.
+use super::dependencies::*;
+
+impl VelocityModule {
+    // cc318-349. Swaps owning buffer pointers, not contents. Native aliases unresolved.
+    pub fn step_swap(&mut self) {
+        let mut swap_steps = |step_a: eVelocityStep, step_b: eVelocityStep| {
+            native_swap_indexed(&mut self.object_steps, step_a, step_b);
+            native_swap_indexed(&mut self.geometry_steps, step_a, step_b);
+            native_swap_indexed(&mut self.camera_steps, step_a, step_b);
+            native_swap_indexed(&mut self.step_time, step_a, step_b);
+            native_swap_indexed(&mut self.object_steps_usage, step_a, step_b);
+            for vel in self.velocity_map.values_mut() {
+                vel.base.obj.ofs[step_a] = vel.base.obj.ofs[step_b];
+                vel.base.obj.ofs[step_b] = native_u32_to_i32((-1i32) as u32);
+                vel.base.geo.ofs[step_a] = vel.base.geo.ofs[step_b];
+                vel.base.geo.len[step_a] = vel.base.geo.len[step_b];
+                vel.base.geo.ofs[step_b] = native_u32_to_i32((-1i32) as u32);
+                vel.base.geo.len[step_b] = native_u32_to_i32((-1i32) as u32);
+            }
+        };
+        if self.inst_.is_viewport() {
+            self.geometry_steps_fill();
+            swap_steps(STEP_PREVIOUS, STEP_CURRENT);
+        } else { swap_steps(STEP_PREVIOUS, STEP_NEXT); }
+    }
+    // cc351-359. Exact camera sync before current usage reset.
+    pub fn begin_sync(&mut self) {
+        self.step_ = STEP_CURRENT;
+        self.step_camera_sync();
+        self.object_steps_usage[self.step_] = 0;
+        BLI_assert(!self.inst_.is_viewport() || self.object_steps_usage[STEP_NEXT] == 0);
+    }
+    // cc361-411. No new allocation-success check or cache-risk repair.
+    pub fn end_sync(&mut self) {
+        let mut deleted_obj = Vector::<ObjectKey, 0>::new();
+        let mut max_resource_index_: u32 = 0;
+        for item in self.velocity_map.items() {
+            if item.value.base.obj.resource_index == (-1i32) as u32 {
+                deleted_obj.append(item.key);
+            } else {
+                max_resource_index_ = max_uu(max_resource_index_, item.value.base.obj.resource_index);
+            }
+        }
+        for key in deleted_obj.iter_mut() { self.velocity_map.remove(key); }
+        self.indirection_buf.resize(ceil_to_multiple_u(max_resource_index_ + 1, 128));
+        for vel in self.velocity_map.values_mut() {
+            if self.inst_.is_viewport() {
+                let pos_buf = self.geometry_map.lookup_default(vel.id, cpp_default_construct::<VelocityGeometryData>()).pos_buf_get();
+                vel.base.geo.do_deform = bool32(!pointer_is_null(pos_buf)
+                    && native_i32_u32_equal(vel.base.geo.len[STEP_PREVIOUS], GPU_vertbuf_get_vertex_len(pos_buf)));
+            } else {
+                vel.base.geo.do_deform = bool32(vel.base.geo.len[STEP_CURRENT] != 0
+                    && vel.base.geo.len[STEP_CURRENT] == vel.base.geo.len[STEP_PREVIOUS]
+                    && vel.base.geo.len[STEP_CURRENT] == vel.base.geo.len[STEP_NEXT]);
+            }
+            // Source derived-to-base assignment copies only VelocityIndex.
+            assign_velocity_index_slot(&mut self.indirection_buf[vel.base.obj.resource_index], &vel.base);
+            vel.base.obj.resource_index = (-1i32) as u32;
+        }
+        self.object_steps[STEP_PREVIOUS].push_update();
+        self.object_steps[STEP_NEXT].push_update();
+        self.camera_steps[STEP_PREVIOUS].push_update();
+        self.camera_steps[STEP_CURRENT].push_update();
+        self.camera_steps[STEP_NEXT].push_update();
+        self.indirection_buf.push_update();
+        // Local deleted_obj automatic destruction after uploads: native Drop unresolved.
+    }
+    // cc442-451. Only valid after sync; preserve render AND, not OR.
+    pub fn camera_has_motion(&self) -> bool {
+        if self.inst_.is_viewport() {
+            return deref_camera_buffer(self.camera_steps[STEP_PREVIOUS]) != deref_camera_buffer(self.camera_steps[STEP_CURRENT]);
+        }
+        return deref_camera_buffer(self.camera_steps[STEP_PREVIOUS]) != deref_camera_buffer(self.camera_steps[STEP_CURRENT])
+            && deref_camera_buffer(self.camera_steps[STEP_NEXT]) != deref_camera_buffer(self.camera_steps[STEP_CURRENT]);
+    }
+    // cc453-461. Render false is explicit source behavior, not default success.
+    pub fn camera_changed_projection(&self) -> bool {
+        if self.inst_.is_viewport() {
+            return self.camera_steps[STEP_PREVIOUS].type != self.camera_steps[STEP_CURRENT].type;
+        }
+        return false;
+    }
+}
+
+impl VelocityModule {
+    // cc239-316. Entire source method; native arithmetic, buffers and aliases unresolved.
+    pub fn geometry_steps_fill(&mut self) {
+        let mut dst_ofs: u32 = 0;
+        for geom in self.geometry_map.values_mut() {
+            let pos_buf = geom.pos_buf_get();
+            if pointer_is_null(pos_buf) { continue; }
+            let src_len: u32 = GPU_vertbuf_get_vertex_len(pos_buf);
+            geom.len = src_len as i32;
+            geom.ofs = dst_ofs as i32;
+            dst_ofs += src_len;
+        }
+        // Exact source capability check; no invented allocation-success test.
+        if GPU_max_storage_buffer_size() < dst_ofs as usize * native_sizeof::<f32>() * 4 {
+            self.inst_.info_append_i18n("Error: Could not allocate velocity geometry buffer. Only object and camera velocities will be used.");
+            for vel in self.velocity_map.values_mut() {
+                vel.base.geo.len[self.step_] = -1;
+                vel.base.geo.ofs[self.step_] = -1;
+                vel.id = 0;
+            }
+            // Source returns without clearing geometry_map or starting submission.
+            return;
+        }
+        self.geometry_steps[self.step_].resize(max_ii(16, dst_ofs as i32));
+        DRW_submission_start();
+        let mut copy_ps = PassSimple::new("Velocity Copy Pass");
+        copy_ps.init();
+        copy_ps.state_set(DRW_STATE_NO_DRAW);
+        copy_ps.shader_set(self.inst_.shaders.static_shader_get(VERTEX_COPY));
+        copy_ps.bind_ssbo("out_buf", deref_buffer(self.geometry_steps[self.step_]));
+        for geom in self.geometry_map.values_mut() {
+            let pos_buf = geom.pos_buf_get();
+            if pointer_is_null(pos_buf) || geom.len == 0 { continue; }
+            let format = GPU_vertbuf_get_format(pos_buf);
+            if format.stride == 16 {
+                GPU_storagebuf_copy_sub_from_vertbuf(deref_buffer(self.geometry_steps[self.step_]),
+                    pos_buf, geom.ofs as usize * native_sizeof::<Float4>(), 0,
+                    geom.len as usize * native_sizeof::<Float4>());
+            } else {
+                BLI_assert(format.stride % 4 == 0);
+                copy_ps.bind_ssbo("in_buf", pos_buf);
+                copy_ps.push_constant("start_offset", geom.ofs);
+                copy_ps.push_constant("vertex_stride", (format.stride / 4) as i32);
+                copy_ps.push_constant("vertex_count", geom.len);
+                let group_len_x: u32 = divide_ceil_u(geom.len as u32, VERTEX_COPY_GROUP_SIZE);
+                let verts_per_thread: u32 = divide_ceil_u(group_len_x, GPU_max_work_group_count(0));
+                copy_ps.dispatch(Int3::new((group_len_x / verts_per_thread) as i32, 1, 1));
+            }
+        }
+        copy_ps.barrier(GPU_BARRIER_SHADER_STORAGE);
+        self.inst_.manager.submit(copy_ps);
+        DRW_submission_end();
+        // Persistent object keys receive data looked up by volatile geometry ID.
+        for vel in self.velocity_map.values_mut() {
+            let geom = self.geometry_map.lookup_default(vel.id, cpp_default_construct::<VelocityGeometryData>());
+            vel.base.geo.len[self.step_] = geom.len;
+            vel.base.geo.ofs[self.step_] = geom.ofs;
+            vel.id = 0;
+        }
+        self.geometry_map.clear();
+        // Source local pass destructor/member Drop occurs after body; native teardown unresolved.
+    }
+}
+
+impl VelocityModule {
+    // cc124-237. Full enabled source method; source default hair argument is None at callers.
+    // Geometry recording is fragile with more than one frame of lag. Original object pointers
+    // can be reused for unrelated objects: retain that source risk, do not invent cache invalidation.
+    pub fn step_object_sync(&mut self, ob_handle: &ObjectHandle, hair_particle: Option<&HairParticleInfo>) -> bool {
+        let has_motion = self.object_has_velocity(ob_handle.object)
+            || (ob_handle.recalc & ID_RECALC_TRANSFORM) != 0;
+        let mut has_deform = self.object_is_deform(ob_handle.object)
+            || (ob_handle.recalc & ID_RECALC_GEOMETRY) != 0;
+        if !has_motion && !has_deform { return false; }
+        // Identity uses address of psys member, not psys value; geometry shared across instances.
+        let velocity_id = if let Some(hair) = hair_particle {
+            native_address_to_u64(&hair.psys)
+        } else { native_pointer_to_u64(ob_handle.object.data) };
+        if has_deform {
+            let add_cb = || {
+                let mut data = cpp_default_construct::<VelocityGeometryData>();
+                if let Some(hair) = hair_particle {
+                    data.pos_buf = VelocityPositionBuffer::VertBuf(hair_pos_buffer_get(
+                        self.inst_.scene, ob_handle.object, &hair.psys, &hair.md));
+                    return data;
+                }
+                match ob_handle.object.type {
+                    OB_CURVES => { data.pos_buf = VelocityPositionBuffer::VertBuf(curves_pos_buffer_get(ob_handle.object)); },
+                    OB_POINTCLOUD => { data.pos_buf = VelocityPositionBuffer::VertBuf(DRW_pointcloud_position_and_radius_buffer_get(ob_handle.object)); },
+                    OB_MESH => { data.pos_buf = VelocityPositionBuffer::Batch(DRW_cache_mesh_surface_get(ob_handle.object).gpu_batch()); },
+                    _ => {},
+                }
+                return data;
+            };
+            let data = self.geometry_map.lookup_or_add_cb(velocity_id, add_cb);
+            has_deform = data.has_data();
+        }
+        let mut any_instance_has_motion = false;
+        for i in 0..ob_handle.instances_count() {
+            let vel = self.velocity_map.lookup_or_add_default(ObjectKey::new(ob_handle, i));
+            // Source RHS postincrement completes before the ofs assignment.
+            let old_usage = self.object_steps_usage[self.step_];
+            self.object_steps_usage[self.step_] += 1;
+            vel.base.obj.ofs[self.step_] = old_usage;
+            if ob_handle.res_handle.is_valid() {
+                vel.base.obj.resource_index = ob_handle.res_handle.sub_handle(i).index();
+            } else { vel.base.obj.resource_index = 0; }
+            vel.id = velocity_id;
+            assign_matrix_slot(self.object_steps[self.step_].get_or_resize(vel.base.obj.ofs[self.step_]), ob_handle.object_to_world(i));
+            if self.step_ == STEP_CURRENT {
+                if vel.base.obj.ofs[STEP_PREVIOUS] == -1 {
+                    let old_usage = self.object_steps_usage[STEP_PREVIOUS];
+                    self.object_steps_usage[STEP_PREVIOUS] += 1;
+                    vel.base.obj.ofs[STEP_PREVIOUS] = old_usage;
+                    assign_matrix_slot(self.object_steps[STEP_PREVIOUS].get_or_resize(vel.base.obj.ofs[STEP_PREVIOUS]), ob_handle.object_to_world(i));
+                }
+                if vel.base.obj.ofs[STEP_NEXT] == -1 {
+                    if self.inst_.is_viewport() { vel.base.obj.ofs[STEP_NEXT] = 0; }
+                    else {
+                        let old_usage = self.object_steps_usage[STEP_NEXT];
+                        self.object_steps_usage[STEP_NEXT] += 1;
+                        vel.base.obj.ofs[STEP_NEXT] = old_usage;
+                        assign_matrix_slot(self.object_steps[STEP_NEXT].get_or_resize(vel.base.obj.ofs[STEP_NEXT]), ob_handle.object_to_world(i));
+                    }
+                }
+            }
+            if self.step_ == STEP_CURRENT && has_motion == true && has_deform == false {
+                let obmat_curr = native_matrix_slot_ref(self.object_steps[STEP_CURRENT], vel.base.obj.ofs[STEP_CURRENT]);
+                let obmat_prev = native_matrix_slot_ref(self.object_steps[STEP_PREVIOUS], vel.base.obj.ofs[STEP_PREVIOUS]);
+                if self.inst_.is_viewport() { any_instance_has_motion |= obmat_curr != obmat_prev; }
+                else {
+                    let obmat_next = native_matrix_slot_ref(self.object_steps[STEP_NEXT], vel.base.obj.ofs[STEP_NEXT]);
+                    any_instance_has_motion |= (obmat_curr != obmat_prev) || (obmat_curr != obmat_next);
+                }
+            }
+            // cc223-233 debug printf block disabled by #if 0 upstream; no executable behavior.
+        }
+        return has_deform || any_instance_has_motion;
+    }
+}
+
+// cc64-94. Source file-local helper. No drawing resource allocation: dummy handle only.
+fn step_object_sync_render(inst: &mut Instance, ob_ref: &mut ObjectRef) {
+    let ob = ob_ref.object;
+    let is_velocity_type = ELEM(ob.type, OB_CURVES, OB_MESH, OB_POINTCLOUD);
+    let ob_visibility = DRW_object_visibility_in_active_context(ob);
+    let partsys_is_visible = (ob_visibility & OB_VISIBLE_PARTICLES) != 0 && ob.type == OB_MESH;
+    let object_is_visible = DRW_object_is_renderable(ob) && (ob_visibility & OB_VISIBLE_SELF) != 0;
+    if !is_velocity_type || (!partsys_is_visible && !object_is_visible) { return; }
+    let resource_handle = ResourceHandleRange::value_initialize();
+    if partsys_is_visible {
+        let sync_hair = |info: &HairParticleInfo| {
+            let ob_handle = ObjectHandle::new(ob_ref, resource_handle, info.recalc_flags, info.sub_key);
+            inst.velocity.step_object_sync(&ob_handle, Some(info));
+        };
+        foreach_hair_particle(inst, ob_ref, sync_hair);
+    }
+    if object_is_visible {
+        let ob_handle = inst.sync.sync_object(ob_ref, resource_handle);
+        inst.velocity.step_object_sync(&ob_handle, None);
+    }
+}
+
+impl VelocityModule {
+    // cc96-109. Real object/geometry methods remain pending, never replaced with stubs.
+    pub fn step_sync(&mut self, step: eVelocityStep, time: f32) {
+        self.inst_.set_time(time);
+        self.step_ = step;
+        self.object_steps_usage[self.step_] = 0;
+        self.step_camera_sync();
+        DRW_render_object_iter(self.inst_.render, self.inst_.depsgraph,
+            |ob_ref: &mut ObjectRef, _engine: RenderEnginePointer, _depsgraph: DepsgraphPointer| {
+                step_object_sync_render(deref_instance(self.inst_), ob_ref);
+            });
+        self.geometry_steps_fill();
+    }
+    // cc413-429. #if 0 rigidbody/dupli detection is disabled upstream.
+    // Enabled #else intentionally assumes motion; this is not a fabricated success result.
+    fn object_has_velocity(&mut self, ob: ObjectPointer) -> bool {
+        UNUSED_VARS(ob);
+        let object_moves = true;
+        return object_moves;
+    }
+    // cc431-440. Preserve short-circuit null rigidbody check and const_cast intent.
+    fn object_is_deform(&mut self, ob: ObjectPointer) -> bool {
+        let rbo = ob.rigidbody_object;
+        let has_rigidbody = !pointer_is_null(rbo) && rbo.type == RBO_TYPE_ACTIVE;
+        let is_deform = BKE_object_is_deform_modified(self.inst_.scene, const_cast_object_pointer(ob))
+            || (has_rigidbody && (rbo.flag & RBO_FLAG_USE_DEFORM) != 0);
+        return is_deform;
+    }
+    // cc463-466. Exact end-minus-start sign and enum indexing.
+    pub fn step_time_delta_get(&self, start: eVelocityStep, end: eVelocityStep) -> f32 {
+        return self.step_time[end] - self.step_time[start];
+    }
+}
+
+pub type CameraDataBuf = UniformBuffer<CameraData>;
+pub type VelocityGeometryBuf = StorageArrayBuffer<Float4, 16, true>;
+pub type VelocityIndexBuf = StorageArrayBuffer<VelocityIndex, 16>;
+pub type VelocityObjectBuf = StorageArrayBuffer<Float4x4, 16>;
+// Base subobject intent, not a validated native inheritance layout.
+pub struct VelocityObjectData { pub base: VelocityIndex, pub id: u64 }
+pub enum VelocityPositionBuffer { Monostate, Batch(GPUBatchPointer), VertBuf(GPUVertBufPointer) }
+pub struct VelocityGeometryData { pub pos_buf: VelocityPositionBuffer, pub ofs: i32, pub len: i32 }
+impl VelocityGeometryData {
+    pub fn construct_in_place(out: PlacementPointer<Self>) {
+        out.write_field("pos_buf", VelocityPositionBuffer::Monostate);
+        out.write_field("ofs", 0); out.write_field("len", 0);
+    }
+    // hh55-69. A held VertBuf alternative may itself contain a null pointer.
+    pub fn pos_buf_get(&self) -> GPUVertBufPointer {
+        match &self.pos_buf {
+            VelocityPositionBuffer::VertBuf(buf) => *buf,
+            VelocityPositionBuffer::Batch(batch) => {
+                let buf = batch.verts_(1);
+                if pointer_is_null(buf) { return null_vertbuf_pointer(); }
+                BLI_assert(STREQ(buf.format.names, "pos"));
+                buf
+            },
+            VelocityPositionBuffer::Monostate => null_vertbuf_pointer(),
+        }
+    }
+    // hh72-81. Tests the alternative, not pointer validity or extraction completion.
+    pub fn has_data(&self) -> bool {
+        match &self.pos_buf { VelocityPositionBuffer::VertBuf(_) => true, VelocityPositionBuffer::Batch(_) => true, VelocityPositionBuffer::Monostate => false }
+    }
+}
+pub struct VelocityModule {
+    pub velocity_map: Map<ObjectKey, VelocityObjectData>,
+    pub geometry_map: Map<u64, VelocityGeometryData>,
+    pub object_steps: [VelocityObjectBufPointer; 3],
+    pub geometry_steps: [VelocityGeometryBufPointer; 3],
+    pub object_steps_usage: Int3,
+    pub indirection_buf: VelocityIndexBuf,
+    pub step_time: Float3,
+    pub camera_steps: [CameraDataBufPointer; 3],
+    inst_: InstancePointer,
+    step_: eVelocityStep,
+    next_step_: eVelocityStep,
+}
+impl VelocityModule {
+    // hh116-127. Nine native allocations; no source allocation-failure guard.
+    pub fn construct_in_place(out: PlacementPointer<Self>, inst: InstancePointer) {
+        out.default_construct_field("velocity_map"); out.default_construct_field("geometry_map");
+        out.default_construct_field("object_steps"); out.default_construct_field("geometry_steps");
+        out.write_field("object_steps_usage", Int3::splat(0));
+        out.default_construct_field("indirection_buf"); out.default_construct_field("step_time");
+        out.default_construct_field("camera_steps"); out.write_field("inst_", inst);
+        out.write_field("step_", STEP_CURRENT); out.write_field("next_step_", STEP_NEXT);
+        for step_buf in out.field_mut("object_steps").iter_mut() { *step_buf = cpp_new::<VelocityObjectBuf>(); }
+        for step_buf in out.field_mut("geometry_steps").iter_mut() { *step_buf = cpp_new::<VelocityGeometryBuf>(); }
+        for step_buf in out.field_mut("camera_steps").iter_mut() { *step_buf = cpp_new::<CameraDataBuf>(); }
+    }
+    // hh129-140. Exact body delete order; automatic member teardown still unresolved.
+    pub fn destruct_body(&mut self) {
+        for step_buf in self.object_steps { cpp_delete(step_buf); }
+        for step_buf in self.geometry_steps { cpp_delete(step_buf); }
+        for step_buf in self.camera_steps { cpp_delete(step_buf); }
+    }
+    // hh161-173. Native reference-to-buffer binding retained, not buffer copies.
+    pub fn bind_resources<P>(&mut self, pass: &mut P) {
+        pass.bind_ssbo(VELOCITY_OBJ_PREV_BUF_SLOT, deref_buffer(self.object_steps[STEP_PREVIOUS]));
+        pass.bind_ssbo(VELOCITY_OBJ_NEXT_BUF_SLOT, deref_buffer(self.object_steps[self.next_step_]));
+        pass.bind_ssbo(VELOCITY_GEO_PREV_BUF_SLOT, deref_buffer(self.geometry_steps[STEP_PREVIOUS]));
+        pass.bind_ssbo(VELOCITY_GEO_NEXT_BUF_SLOT, deref_buffer(self.geometry_steps[self.next_step_]));
+        pass.bind_ssbo(VELOCITY_INDIRECTION_BUF_SLOT, &self.indirection_buf);
+        pass.bind_ubo(VELOCITY_CAMERA_PREV_BUF, deref_buffer(self.camera_steps[STEP_PREVIOUS]));
+        pass.bind_ubo(VELOCITY_CAMERA_CURR_BUF, deref_buffer(self.camera_steps[STEP_CURRENT]));
+        pass.bind_ubo(VELOCITY_CAMERA_NEXT_BUF, deref_buffer(self.camera_steps[self.next_step_]));
+    }
+    // cc42-61. step_sync is a pending real method, not a stub.
+    pub fn init(&mut self) {
+        if !self.inst_.is_viewport() && !self.inst_.is_baking()
+            && (self.inst_.film.enabled_passes_get() & EEVEE_RENDER_PASS_VECTOR) != 0
+            && !self.inst_.motion_blur.postfx_enabled() {
+            let scene = self.inst_.scene;
+            let initial_time = scene.r.cfra as f32 + scene.r.subframe;
+            self.step_sync(STEP_PREVIOUS, initial_time - 1.0);
+            self.step_sync(STEP_NEXT, initial_time + 1.0);
+            self.inst_.set_time(initial_time);
+            self.step_ = STEP_CURRENT;
+        }
+        self.next_step_ = if self.inst_.is_viewport() || self.inst_.is_baking() { STEP_PREVIOUS } else { STEP_NEXT };
+    }
+    // cc111-122. Native buffer assignment/base CameraData cast retained as adapters.
+    pub fn step_camera_sync(&mut self) {
+        self.inst_.camera.sync();
+        assign_camera_buffer(self.camera_steps[self.step_], self.inst_.camera.data_get());
+        self.step_time[self.step_] = self.inst_.scene.r.cfra as f32 + self.inst_.scene.r.subframe;
+        if self.step_ == STEP_CURRENT && self.camera_steps[STEP_PREVIOUS].initialized == false {
+            assign_camera_buffer(self.camera_steps[STEP_PREVIOUS], cast_camera_data(self.camera_steps[self.step_]));
+            self.camera_steps[STEP_PREVIOUS].initialized = true;
+            self.step_time[STEP_PREVIOUS] = self.step_time[self.step_];
+        }
+    }
+}

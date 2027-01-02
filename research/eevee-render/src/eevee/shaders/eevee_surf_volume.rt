@@ -1,0 +1,157 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/shaders/eevee_surf_volume.bsl.hh
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+use super::gpu_types::*;
+use super::gpu_intrinsics::*;
+use super::shared::*;
+use super::eevee_volume_lib::*;
+use super::eevee_sampling_lib::Sampling;
+// Node/VolumePoint/Bits/Draw constructors unresolved; no fallback implementations.
+pub struct VolumeProperties { pub scattering: Float3, pub absorption: Float3, pub emission: Float3, pub anisotropy: Float }
+pub struct SurfVolume {
+ pub is_homogenous: bool, // compilation_constant
+ pub is_world: bool, // compilation_constant
+ pub volume: Volume, // resource_table draw::Volume
+ pub occupancy_img: UintImage3DAtomic, // image(VOLUME_OCCUPANCY_SLOT, read, UINT_32)
+ pub out_scattering_img: Image3D, // image(VOLUME_PROP_SCATTERING_IMG_SLOT, read_write, UFLOAT_11_11_10)
+ pub out_extinction_img: Image3D, // image(VOLUME_PROP_EXTINCTION_IMG_SLOT, read_write, UFLOAT_11_11_10)
+ pub out_emissive_img: Image3D, // image(VOLUME_PROP_EMISSION_IMG_SLOT, read_write, UFLOAT_11_11_10)
+ pub out_phase_img: Image3D, // image(VOLUME_PROP_PHASE_IMG_SLOT, read_write, SFLOAT_16)
+ pub out_phase_weight_img: Image3D, // image(VOLUME_PROP_PHASE_WEIGHT_IMG_SLOT, read_write, SFLOAT_16)
+}
+// Object blending relies on external barriers between conflicting invocations; none inside source.
+impl SurfVolume {
+pub fn write_froxel(&mut self, froxel: Int3, mut prop: VolumeProperties) {
+    let mut phase: Float2 = float2(prop.anisotropy, 1.0);
+
+
+    if (all(equal(prop.scattering, float3(0.0)))) {
+      phase = float2(0.0);
+    }
+
+    let mut extinction: Float3 = prop.scattering + prop.absorption;
+
+    if (!self.is_world) /* GPU static_branch */ {
+
+      prop.scattering += image_load_fast(&self.out_scattering_img, froxel).rgb;
+      prop.emission += image_load_fast(&self.out_emissive_img, froxel).rgb;
+      extinction += image_load_fast(&self.out_extinction_img, froxel).rgb;
+      phase.x += image_load_fast(&self.out_phase_img, froxel).r;
+      phase.y += image_load_fast(&self.out_phase_weight_img, froxel).r;
+    }
+
+    image_store_fast(&mut self.out_scattering_img, froxel, prop.scattering.xyzz);
+    image_store_fast(&mut self.out_extinction_img, froxel, extinction.xyzz);
+    image_store_fast(&mut self.out_emissive_img, froxel, prop.emission.xyzz);
+    image_store_fast(&mut self.out_phase_img, froxel, phase.xxxx);
+    image_store_fast(&mut self.out_phase_weight_img, froxel, phase.yyyy);
+
+}
+pub fn eval_froxel(&self, kg: &mut KernelGlobals, mut sd: ShadingData, uni: &Uniform, view: ViewMatrices, obj: ObjectMatrices, ob_infos: ObjectInfos, froxel: Int3, jitter: Float) -> VolumeProperties {
+    let mut uvw: Float3 = (float3(froxel) + float3(0.5, 0.5, 0.5 - jitter)) *
+                 uni.uniform_buf.volumes.inv_tex_size;
+
+    let mut vP: Float3 = volume_jitter_to_view(uni, view, uvw);
+    let mut wP: Float3 = view.point_view_to_world(vP);
+    let mut lP: Float3 = obj.point_world_to_object(wP);
+
+    let mut lP_orco: Float3 = lP * ob_infos.orco_mul + ob_infos.orco_add;
+
+    sd.P = wP;
+    sd.N = float3(0.0);
+    sd.Ng = float3(0.0);
+    sd.ray_length = distance(sd.P, view.position());
+
+    let mut volume_pt: VolumePoint = undefined_VolumePoint();
+    volume_pt.lP = lP;
+    volume_pt.orco_default = lP_orco;
+    // Source required unroll16; lowering unverified.
+let mut i = -1; loop { i += 1; if i >= 16 { break; }
+      volume_pt.grid_co[i] = transform_point(self.volume.drw_volume.grids_xform[i], lP);
+    }
+
+    attrib_load(volume_pt);
+
+    nodetree_volume(kg, &mut sd);
+
+    sd.volume_scattering *= self.volume.drw_volume.density_scale;
+    sd.volume_absorption *= self.volume.drw_volume.density_scale;
+    sd.emission *= self.volume.drw_volume.density_scale;
+
+    let mut prop: VolumeProperties = undefined_VolumeProperties();
+    prop.scattering = sd.volume_scattering;
+    prop.absorption = sd.volume_absorption;
+    prop.emission = sd.emission;
+    prop.anisotropy = sd.volume_anisotropy;
+    return prop;
+
+}
+}
+// fragment + early_fragment_tests + texture_atomic: only front fragments invoked.
+// All table parameters resource_table; interp in, curves/pointcloud conditional geometry inputs.
+// frag_co frag_coord, front_face front_facing. No attachment output or compute workgroup.
+pub fn surf_volume(kg: &mut KernelGlobals, pipe: &mut PipelineConstants, srt: &mut SurfVolume, uni: &Uniform, models: &Model, views: &View, infos: &Infos, sampling: &Sampling, _util_tx: &UtilityTexture, interp: &VertOutCommon, curves_interp: &VertOutCurves, ptcloud_interp: &VertOutPointcloud, frag_co: Float4, front_face: bool) {
+  let mut froxel: Int3 = int3(int2(frag_co.xy), 0);
+  let mut offset: Float = sampling.rng_1D_get(SAMPLING_VOLUME_W);
+  let mut jitter: Float = volume_froxel_jitter(froxel.xy, offset);
+
+  let id = draw_id_from_raw(interp.resource_id_raw);
+  let mut resource_id: Uint = id.resource_id::<1>();
+  let mut obj: ObjectMatrices = models.get(resource_id);
+  let mut ob_infos: ObjectInfos = infos.get(resource_id);
+  let mut view: ViewMatrices = views.get(0);
+
+  let mut prop: VolumeProperties = undefined_VolumeProperties();
+
+  let mut sd: ShadingData = init_globals(pipe, uni, interp, &view, front_face, frag_co);
+  if (pipe.is_mesh) /* GPU static_branch */ {
+    init_globals_mesh(interp, &mut sd, float3(0.0));
+  }
+  else if (pipe.is_curves) /* GPU static_branch */ {
+    init_globals_curves(interp, curves_interp, &mut sd, &view);
+  }
+  else if (pipe.is_pointcloud) /* GPU static_branch */ {
+    init_globals_pointcloud(ptcloud_interp, &mut sd);
+  }
+
+  if (srt.is_homogenous) /* GPU static_branch */ {
+
+    prop = srt.eval_froxel(kg, sd, uni, view, obj, ob_infos, froxel, jitter);
+  }
+
+  let mut occupancy: Bits = undefined_Bits();
+
+  if (!srt.is_world) /* GPU static_branch */ {
+    // Source loop increment before continue; loop
+let mut j = -1; loop { j += 1; if j >= 8 { break; }
+      occupancy.bits[j] = image_load(&srt.occupancy_img, int3(froxel.xy, j)).r;
+    }
+  }
+
+
+  // Source loop increment before continue; loop
+let mut j = -1; loop { j += 1; if j >= 8 { break; }
+    // Source loop increment before continue; loop
+let mut i = -1; loop { i += 1; if i >= 32 { break; }
+      froxel.z = j * 32 + i;
+
+      if (froxel.z >= image_size(srt.out_scattering_img).z) {
+        break;
+      }
+
+      if (!srt.is_world) /* GPU static_branch */ {
+        if (((occupancy.bits[j] >> i) & 1u) == 0) {
+          continue;
+        }
+      }
+
+      if (!srt.is_homogenous) /* GPU static_branch */ {
+
+        prop = srt.eval_froxel(kg, sd, uni, view, obj, ob_infos, froxel, jitter);
+      }
+      srt.write_froxel(froxel, prop);
+    }
+  }
+
+}

@@ -1,0 +1,388 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/shaders/eevee_lightprobe_volume_bake.bsl.hh
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+// All enabled source items transcribed; integration/GPU execution unverified.
+use super::gpu_types::*;
+use super::gpu_intrinsics::*;
+use super::shared::*;
+pub struct SceneBound {
+    pub capture_info_buf: CaptureInfoData, // storage(0, read_write), GPU reference
+    pub bounds_buf: [ObjectBounds], // storage(1, read), const GPU view
+    pub resource_len: Int, // push_constant const
+}
+// compute local_size(IRRADIANCE_BOUNDS_GROUP_SIZE); srt resource_table, global_id global_invocation_id.
+pub fn scene_bounds(srt: &mut SceneBound, global_id: Uint3) {
+    let index = global_id.x;
+    if index >= uint(srt.resource_len) { return; }
+    let bounds = srt.bounds_buf[index];
+    if !drw_bounds_are_valid(bounds) { return; }
+    let box_ = isect_box_setup(bounds.bounding_corners[0].xyz,
+        bounds.bounding_corners[1].xyz, bounds.bounding_corners[2].xyz,
+        bounds.bounding_corners[3].xyz);
+    let mut local_min = float3(FLT_MAX);
+    let mut local_max = float3(-FLT_MAX);
+    let mut i = 0;
+    while i < 8 {
+        local_min = min(local_min, box_.corners[i].xyz);
+        local_max = max(local_max, box_.corners[i].xyz);
+        i += 1;
+    }
+    atomic_min(&mut srt.capture_info_buf.scene_bound_x_min, float_bits_to_ordered_int(local_min.x));
+    atomic_max(&mut srt.capture_info_buf.scene_bound_x_max, float_bits_to_ordered_int(local_max.x));
+    atomic_min(&mut srt.capture_info_buf.scene_bound_y_min, float_bits_to_ordered_int(local_min.y));
+    atomic_max(&mut srt.capture_info_buf.scene_bound_y_max, float_bits_to_ordered_int(local_max.y));
+    atomic_min(&mut srt.capture_info_buf.scene_bound_z_min, float_bits_to_ordered_int(local_min.z));
+    atomic_max(&mut srt.capture_info_buf.scene_bound_z_max, float_bits_to_ordered_int(local_max.z));
+}
+// GPU intersection/ordered float/atomic/reference ABI and initialization scheduling unverified.
+
+use super::eevee_surfel::SurfelData;
+use super::gpu_shader_math_spherical_harmonics::*;
+// Probe grid helper binding remains unresolved.
+pub struct VolumeOffset {
+ pub surfels: SurfelData, // resource_table
+ pub list_start_buf: [Int], // storage(0, read), const GPU view
+ pub list_info_buf: SurfelListInfoData, // storage(6, read), const GPU reference
+ pub cluster_list_img: IntImage3DAtomic, // image(0, read, SINT_32), const
+ pub virtual_offset_img: Image3D, // image(1, read_write, SFLOAT_16_16_16_16)
+}
+// volume_offset compute local_size(IRRADIANCE_GRID_BRICK_SIZE cubed); table srt/global ID.
+// Source chain scans have no budget; preloading next preserves continue progression, no extra guards.
+impl VolumeOffset {
+pub fn find_closest_surfel(&self, grid_coord: Int3, P: Float3) -> Int {
+    let mut surfel_first = image_load(&self.cluster_list_img, grid_coord).r;
+    let mut search_radius_sqr = square(self.surfels.capture_info_buf.max_virtual_offset +
+                                     self.surfels.capture_info_buf.min_distance_to_surface);
+
+    let mut closest_surfel = -1;
+    let mut closest_distance_sqr = 1e10;
+    let mut surfel_id = -1; let mut next_surfel = surfel_first; loop { surfel_id = next_surfel; if surfel_id <= -1 { break; } next_surfel = self.surfels.surfel_buf[surfel_id].next;
+      let mut surfel = self.surfels.surfel_buf[surfel_id];
+
+      let mut probe_to_surfel = surfel.position - P;
+      let mut surfel_dist_sqr = length_squared(probe_to_surfel);
+
+      if (surfel_dist_sqr > search_radius_sqr) {
+        continue;
+      }
+
+      if (closest_distance_sqr > surfel_dist_sqr) {
+        closest_distance_sqr = surfel_dist_sqr;
+        closest_surfel = surfel_id;
+      }
+    }
+    return closest_surfel;
+
+}
+}
+impl VolumeOffset {
+pub fn front_facing_offset(&self, surfel_distance: Float) -> Float {
+
+    if (abs(surfel_distance) > self.surfels.capture_info_buf.min_distance_to_surface) {
+      return 0.0;
+    }
+
+    return surfel_distance - (if surfel_distance > 0.0 { self.surfels.capture_info_buf.min_distance_to_surface } else { -self.surfels.capture_info_buf.min_distance_to_surface });
+
+}
+}
+impl VolumeOffset {
+pub fn back_facing_offset(&self, surfel_distance: Float) -> Float {
+
+    if (surfel_distance > self.surfels.capture_info_buf.max_virtual_offset) {
+      return 0.0;
+    }
+
+    return surfel_distance + (if surfel_distance > 0.0 { self.surfels.capture_info_buf.min_distance_to_surface } else { -self.surfels.capture_info_buf.min_distance_to_surface });
+
+}
+}
+impl VolumeOffset {
+pub fn compute_offset_length(&self, grid_coord: Int3, P: Float3, offset_direction: Float3) -> Float {
+
+    let mut surfel_first = image_load(&self.cluster_list_img, grid_coord).r;
+    let mut search_radius = max(self.surfels.capture_info_buf.max_virtual_offset,
+                              self.surfels.capture_info_buf.min_distance_to_surface);
+
+    let mut ray_radius = self.surfels.capture_info_buf.surfel_radius * M_SQRT2;
+
+
+    let mut surfel_pos = -1;
+    let mut surfel_neg = -1;
+    let mut surfel_distance_pos = +1e10;
+    let mut surfel_distance_neg = -1e10;
+    let mut surfel_id = -1; let mut next_surfel = surfel_first; loop { surfel_id = next_surfel; if surfel_id <= -1 { break; } next_surfel = self.surfels.surfel_buf[surfel_id].next;
+      let mut surfel = self.surfels.surfel_buf[surfel_id];
+
+      let mut probe_to_surfel = surfel.position - P;
+      let mut surf_dist_signed = dot(offset_direction, probe_to_surfel);
+
+      if (abs(surf_dist_signed) > search_radius) {
+        continue;
+      }
+
+      let mut ray_dist = distance(surf_dist_signed * offset_direction, probe_to_surfel);
+      if (ray_dist > ray_radius) {
+        continue;
+      }
+
+      if (surf_dist_signed > 0.0) {
+        if (surfel_distance_pos > surf_dist_signed) {
+          surfel_distance_pos = surf_dist_signed;
+          surfel_pos = surfel_id;
+        }
+      }
+      else {
+        if (surfel_distance_neg < surf_dist_signed) {
+          surfel_distance_neg = surf_dist_signed;
+          surfel_neg = surfel_id;
+        }
+      }
+    }
+
+    let mut has_neighbor_pos = surfel_pos != -1;
+    let mut has_neighbor_neg = surfel_neg != -1;
+
+    if (has_neighbor_pos && has_neighbor_neg) {
+
+      let mut is_front_facing_pos = dot(offset_direction, self.surfels.surfel_buf[surfel_pos].normal) <
+                                 0.0;
+      let mut is_front_facing_neg = dot(-offset_direction, self.surfels.surfel_buf[surfel_neg].normal) <
+                                 0.0;
+      if (is_front_facing_pos && is_front_facing_neg) {
+
+        if (is_front_facing_pos) {
+
+          let mut distance_between_neighbors = surfel_distance_pos - surfel_distance_neg;
+          if (distance_between_neighbors < self.surfels.capture_info_buf.min_distance_to_surface * 2.0)
+          {
+
+            return (surfel_distance_pos + surfel_distance_neg) / 2.0;
+          }
+
+
+          return self.front_facing_offset(surfel_distance_pos);
+        }
+
+
+
+        return self.back_facing_offset(surfel_distance_pos);
+      }
+
+      let mut front_distance = if is_front_facing_pos { surfel_distance_pos } else { surfel_distance_neg };
+      let mut back_distance = !if is_front_facing_pos { surfel_distance_pos } else { surfel_distance_neg };
+      let mut front_offset = self.front_facing_offset(front_distance);
+      let mut back_offset = self.back_facing_offset(back_distance);
+
+      return if abs(front_offset) < abs(back_offset) { front_offset } else { back_offset };
+    }
+
+    if (has_neighbor_pos || has_neighbor_neg) {
+
+      let mut nearest_surfel_id = if has_neighbor_pos { surfel_pos } else { surfel_neg };
+      let mut surfel_distance = if has_neighbor_pos { surfel_distance_pos } else { surfel_distance_neg };
+      let mut is_front_facing = dot(if has_neighbor_pos { offset_direction } else { -offset_direction },
+                                 self.surfels.surfel_buf[nearest_surfel_id].normal) < 0.0;
+      if (is_front_facing) {
+        return self.front_facing_offset(surfel_distance);
+      }
+      return self.back_facing_offset(surfel_distance);
+    }
+
+    return 0.0;
+
+}
+}
+pub fn volume_offset(srt: &mut VolumeOffset, global_id: Uint3) {
+  // Direct table field access; GPU aliasing remains unverified.
+
+  let mut grid_coord = int3(global_id);
+
+  if (any(greater_than_equal(grid_coord, srt.surfels.capture_info_buf.irradiance_grid_size))) {
+    return;
+  }
+
+  let mut P = grid_sample_position(
+      srt.surfels.capture_info_buf.irradiance_grid_local_to_world,
+      srt.surfels.capture_info_buf.irradiance_grid_size,
+      grid_coord);
+
+  let mut closest_surfel_id = srt.find_closest_surfel(grid_coord, P);
+  if (closest_surfel_id == -1) {
+    image_store_fast(&mut srt.virtual_offset_img, grid_coord, float4(0.0));
+    return;
+  }
+
+
+
+
+  let mut offset_direction = srt.surfels.surfel_buf[closest_surfel_id].normal;
+  let mut is_front_facing = dot(srt.surfels.surfel_buf[closest_surfel_id].position - P,
+                             srt.surfels.surfel_buf[closest_surfel_id].normal) < 0.0;
+  if (is_front_facing) {
+    offset_direction = -offset_direction;
+  }
+
+  let mut offset_length = srt.compute_offset_length(grid_coord, P, offset_direction);
+
+  let mut virtual_offset = offset_direction * offset_length;
+
+  image_store_fast(&mut srt.virtual_offset_img, grid_coord, float4(virtual_offset, 0.0));
+
+}
+
+pub struct RayCapture {
+ pub sphere_probes: LightprobeSphereRenderData, // resource_table
+ pub surfels: SurfelData, // resource_table
+ pub list_start_buf: [Int], // storage(0, read), const GPU view
+ pub list_info_buf: SurfelListInfoData, // storage(6, read), const GPU reference
+ pub radiance_src: Int, // push_constant const
+ pub irradiance_L0_img: Image3D, // image(0, read_write, SFLOAT_32_32_32_32)
+ pub irradiance_L1_a_img: Image3D, // image(1, read_write, SFLOAT_32_32_32_32)
+ pub irradiance_L1_b_img: Image3D, // image(2, read_write, SFLOAT_32_32_32_32)
+ pub irradiance_L1_c_img: Image3D, // image(3, read_write, SFLOAT_32_32_32_32)
+ pub virtual_offset_img: Image3D, // image(4, read, SFLOAT_16_16_16_16), const
+ pub validity_img: Image3D, // image(5, read_write, SFLOAT_32)
+}
+impl RayCapture {
+ pub fn irradiance_capture(&self, L: Float3, mut irradiance: Float3, mut visibility: Float,
+     sh: &mut SphericalHarmonicL1Float4) {
+  let lL = transform_direction(self.surfels.capture_info_buf.irradiance_grid_world_to_local_rotation, L);
+  irradiance *= 4.0 * M_PI;
+  visibility *= 4.0 * M_PI;
+  sh.encode_signal_sample(lL, float4(irradiance, visibility));
+ }
+ pub fn irradiance_capture_surfel(&self, surfel: Surfel, P: Float3, sh: &mut SphericalHarmonicL1Float4) {
+  let L = safe_normalize(surfel.position - P);
+  let facing = dot(-L, surfel.normal) > 0.0;
+  let surfel_radiance_indirect = surfel.radiance_indirect[self.radiance_src];
+  let mut irradiance_vis = float4(0.0);
+  irradiance_vis += if facing { surfel.radiance_direct.front } else { surfel.radiance_direct.back };
+  let luma = max(1e-8, reduce_max(irradiance_vis.rgb));
+  irradiance_vis.rgb *= 1.0 - max(0.0, luma - self.surfels.capture_info_buf.clamp_direct) / luma;
+  // Source intentionally uses already normalized indirect radiance without multiplying weights.
+  irradiance_vis += if facing { surfel_radiance_indirect.front } else { surfel_radiance_indirect.back };
+  self.irradiance_capture(L, irradiance_vis.rgb, irradiance_vis.a, sh);
+ }
+ pub fn validity_capture_surfel(&self, surfel: Surfel, P: Float3, validity: &mut Float) {
+  let L = safe_normalize(surfel.position - P);
+  let facing = surfel.double_sided || dot(-L, surfel.normal) > 0.0;
+  *validity += float(facing);
+ }
+ pub fn validity_capture_world(&self, _L: Float3, validity: &mut Float) {
+  *validity += 1.0;
+ }
+ pub fn irradiance_capture_world(&self, L: Float3, sh: &mut SphericalHarmonicL1Float4) {
+  let mut radiance = float3(0.0);
+  let mut visibility = 0.0;
+  if self.surfels.capture_info_buf.capture_world_direct {
+   let atlas_coord = self.surfels.capture_info_buf.world_atlas_coord;
+   radiance = self.sphere_probes.sample_probe(L, 0.0, atlas_coord).rgb;
+   let luma = max(1e-8, reduce_max(radiance));
+   radiance *= 1.0 - max(0.0, luma - self.surfels.capture_info_buf.clamp_direct) / luma;
+  }
+  if self.surfels.capture_info_buf.capture_visibility_direct { visibility = 1.0; }
+  self.irradiance_capture(L, radiance, visibility, sh);
+ }
+}
+
+use super::eevee_surfel_list::list_index_get;
+// compute local_size(IRRADIANCE_GRID_GROUP_SIZE cubed); srt/views tables, global_id global_invocation_id.
+// Direct srt.surfels field access replaces source local table alias; GPU aliasing unverified.
+pub fn ray_capture(srt: &mut RayCapture, views: &View, global_id: Uint3) {  let mut grid_coord = int3(global_id);
+
+  if (any(greater_than_equal(grid_coord, srt.surfels.capture_info_buf.irradiance_grid_size))) {
+    return;
+  }
+
+  let mut view = views.get(0);
+
+  let mut P = grid_sample_position(
+      srt.surfels.capture_info_buf.irradiance_grid_local_to_world,
+      srt.surfels.capture_info_buf.irradiance_grid_size,
+      grid_coord);
+
+
+  P += image_load_fast(&srt.virtual_offset_img, grid_coord).xyz;
+
+
+  let mut irradiance_sample_ray_distance = undefined_float();
+  let mut list_index = list_index_get(
+      view, srt.list_info_buf.ray_grid_size, P, &mut irradiance_sample_ray_distance);
+
+
+  let mut surfel_prev = -1;
+  let mut surfel_next = srt.list_start_buf[list_index];
+
+  let mut i = 0; while i < 9999 {
+    if (surfel_next <= -1) {
+      break;
+    }
+
+    if (srt.surfels.surfel_buf[surfel_next].ray_distance < irradiance_sample_ray_distance) {
+      break;
+    }
+    surfel_prev = surfel_next;
+    surfel_next = srt.surfels.surfel_buf[surfel_next].next;
+    gpu_assert(surfel_prev != surfel_next);
+    i += 1;
+  }
+
+  let mut sky_L = view.world_incident_vector(P);
+
+  let mut sh = undefined_sh();
+  sh.L0.M0 = image_load_fast(&srt.irradiance_L0_img, grid_coord);
+  sh.L1.Mn1 = image_load_fast(&srt.irradiance_L1_a_img, grid_coord);
+  sh.L1.M0 = image_load_fast(&srt.irradiance_L1_b_img, grid_coord);
+  sh.L1.Mp1 = image_load_fast(&srt.irradiance_L1_c_img, grid_coord);
+  let mut validity = image_load_fast(&srt.validity_img, grid_coord).r;
+
+
+  let mut weight_captured = srt.surfels.capture_info_buf.sample_index * 2.0;
+  sh.L0.M0 *= weight_captured;
+  sh.L1.Mn1 *= weight_captured;
+  sh.L1.M0 *= weight_captured;
+  sh.L1.Mp1 *= weight_captured;
+  validity *= weight_captured;
+
+  if (surfel_next > -1) {
+    let mut surfel = srt.surfels.surfel_buf[surfel_next];
+    srt.irradiance_capture_surfel(surfel, P, &mut sh);
+    srt.validity_capture_surfel(surfel, P, &mut validity);
+// Source disabled debug lines.
+  }
+  else {
+    srt.irradiance_capture_world(-sky_L, &mut sh);
+    srt.validity_capture_world(-sky_L, &mut validity);
+// Source disabled debug lines.
+  }
+
+  if (surfel_prev > -1) {
+    let mut surfel = srt.surfels.surfel_buf[surfel_prev];
+    srt.irradiance_capture_surfel(surfel, P, &mut sh);
+    srt.validity_capture_surfel(surfel, P, &mut validity);
+// Source disabled debug lines.
+  }
+  else {
+    srt.irradiance_capture_world(sky_L, &mut sh);
+    srt.validity_capture_world(sky_L, &mut validity);
+// Source disabled debug lines.
+  }
+
+
+  weight_captured += 2.0;
+  sh.L0.M0 /= weight_captured;
+  sh.L1.Mn1 /= weight_captured;
+  sh.L1.M0 /= weight_captured;
+  sh.L1.Mp1 /= weight_captured;
+  validity /= weight_captured;
+
+  image_store_fast(&mut srt.irradiance_L0_img, grid_coord, sh.L0.M0);
+  image_store_fast(&mut srt.irradiance_L1_a_img, grid_coord, sh.L1.Mn1);
+  image_store_fast(&mut srt.irradiance_L1_b_img, grid_coord, sh.L1.M0);
+  image_store_fast(&mut srt.irradiance_L1_c_img, grid_coord, sh.L1.Mp1);
+  image_store_fast(&mut srt.validity_img, grid_coord, float4(validity));
+
+}
+pub const PIPELINES: &str = "eevee_lightprobe_volume_offset=volume_offset:compute;eevee_lightprobe_volume_bounds=scene_bounds:compute;eevee_lightprobe_volume_ray=ray_capture:compute";

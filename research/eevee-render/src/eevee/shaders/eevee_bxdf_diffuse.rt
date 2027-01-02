@@ -1,0 +1,152 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/shaders/eevee_bxdf_diffuse.bsl.hh
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+use super::gpu::*;
+use super::eevee_bxdf_types::*;
+use super::eevee_thickness_lib::Thickness;
+use super::shared::{UtilityTexture, Ray, LIGHT_DIFFUSE, LIGHT_TRANSLUCENT_WITH_THICKNESS,
+    LtcFormFactorType, LtcData};
+use super::gpu_intrinsics::{sample_cos_hemisphere, sin_from_cos, safe_acos,
+    safe_divide, max, splat3, float3_yz_z, M_1_PI, M_PI_2, FLT_MIN};
+
+#[derive(Drop)]
+pub struct BsdfDiffuse { pub color: Float3, pub N: Float3 }
+impl BsdfDiffuse {
+    pub fn unpack(cl: BsdfClosure) -> Self { Self { color: cl.color, N: cl.N } }
+}
+impl BsdfInterface for BsdfDiffuse {
+    fn sample(&self, rand_cylinder: Float3, _Vt: Float3, _thickness: Thickness) -> BsdfSample {
+        // GPU sampling intrinsic returns the direction and its out-pdf together.
+        let (direction, pdf) = sample_cos_hemisphere(rand_cylinder);
+        BsdfSample { direction, pdf }
+    }
+    fn eval(&self, _V: Float3, L: Float3, _thickness: Thickness) -> BsdfEval {
+        let pdf = saturate(dot(self.N, L)) * M_1_PI;
+        BsdfEval { throughput: pdf, pdf, weight: 1.0 }
+    }
+    fn light_eval_context(&self, _util_tx: &UtilityTexture, V: Float3,
+        _thickness: Thickness) -> LightEvalContext {
+        LightEvalContext { N: self.N, lighting_type: LIGHT_DIFFUSE,
+            light_shadowed: splat3(0.0), light_unshadowed: splat3(0.0),
+            ltc_data_packed: LtcData::identity(self.N, V).pack() }
+    }
+    fn lightprobe_ray(&self, _V: Float3, _thickness: Thickness) -> LightProbeRay {
+        LightProbeRay { perceptual_roughness: self.perceived_roughness(), dominant_direction: self.N }
+    }
+    fn perceived_roughness(&self) -> Float { 1.0 }
+}
+
+#[derive(Drop)]
+pub struct BsdfTranslucent { pub color: Float3, pub N: Float3 }
+impl BsdfTranslucent {
+    pub fn unpack(cl: BsdfClosure) -> Self { Self { color: cl.color, N: cl.N } }
+    pub fn ray_amend(&self, _V: Float3, mut ray: Ray, thickness: Thickness) -> Ray {
+        if thickness.is_sphere() {
+            let bias: Float = 0.005;
+            ray.origin += (ray.direction - self.N) * thickness.value() * (0.5 + bias);
+        }
+        ray
+    }
+}
+impl BsdfInterface for BsdfTranslucent {
+    fn sample(&self, rand_cylinder: Float3, _Vt: Float3, thickness: Thickness) -> BsdfSample {
+        if thickness.is_sphere() {
+            let cos_theta = rand_cylinder.x * 2.0 - 1.0;
+            return BsdfSample {
+                direction: float3_yz_z(rand_cylinder.yz() * sin_from_cos(cos_theta), -cos_theta),
+                pdf: 0.25 * M_1_PI };
+        }
+        let (direction, pdf) = sample_cos_hemisphere(rand_cylinder);
+        BsdfSample { direction: -direction, pdf }
+    }
+    fn eval(&self, _V: Float3, L: Float3, thickness: Thickness) -> BsdfEval {
+        // Keep source asymmetry: slab branch has NO M_1_PI multiplier.
+        let pdf = if thickness.is_sphere() { 0.25 * M_1_PI } else { saturate(dot(-self.N, L)) };
+        BsdfEval { throughput: pdf, pdf, weight: 1.0 }
+    }
+    fn light_eval_context(&self, _util_tx: &UtilityTexture, V: Float3,
+        thickness: Thickness) -> LightEvalContext {
+        let sphere_with_thickness = thickness.is_sphere();
+        let form_factor_type = if sphere_with_thickness { LtcFormFactorType::TwoSidedCosineSphere }
+            else { LtcFormFactorType::OneSidedCosineSphereClipped };
+        let ltc_data = LtcData::identity_with_form_factor(-self.N, V, form_factor_type);
+        LightEvalContext { N: -self.N,
+            lighting_type: if sphere_with_thickness { LIGHT_TRANSLUCENT_WITH_THICKNESS } else { LIGHT_DIFFUSE },
+            light_shadowed: splat3(0.0), light_unshadowed: splat3(0.0),
+            ltc_data_packed: ltc_data.pack() }
+    }
+    fn lightprobe_ray(&self, _V: Float3, thickness: Thickness) -> LightProbeRay {
+        LightProbeRay { perceptual_roughness: self.perceived_roughness(),
+            dominant_direction: if thickness.is_sphere() { splat3(0.0) } else { -self.N } }
+    }
+    fn perceived_roughness(&self) -> Float { 1.0 }
+}
+
+#[derive(Drop)]
+pub struct OrenNayar { pub A: Float, pub B: Float }
+impl OrenNayar {
+    pub fn init(roughness: Float) -> Self {
+        let A = 1.0 / (1.0 + (0.5 - 2.0 / 3.0 * M_1_PI) * roughness);
+        Self { A, B: roughness * A }
+    }
+    pub fn G(cos_theta: Float) -> Float {
+        if cos_theta < 1e-6 { return (M_PI_2 - 2.0 / 3.0) - cos_theta; }
+        let sin_theta = sin_from_cos(cos_theta);
+        let theta = safe_acos(cos_theta);
+        sin_theta * (theta - 2.0 / 3.0 - sin_theta * cos_theta) +
+            2.0 / 3.0 * (sin_theta / cos_theta) * (1.0 - square(sin_theta) * sin_theta)
+    }
+    pub fn E(&self, cos_theta: Float) -> Float { self.A + self.B * M_1_PI * Self::G(cos_theta) }
+    pub fn single_scatter(&self, L: Float3, V: Float3, NL: Float, NV: Float) -> Float {
+        let s = dot(L, V) - NL * NV;
+        let s_over_t = if s > 0.0 { s / (max(NL, NV) + FLT_MIN) } else { s };
+        self.A + self.B * s_over_t
+    }
+    pub fn multi_scatter(&self, NL: Float, NV: Float) -> Float {
+        let Eavg = self.A + ((2.0 - 5.6 * M_1_PI) / 3.0) * self.B;
+        (1.0 - self.E(NV)) * safe_divide(1.0 - self.E(NL), 1.0 - Eavg)
+    }
+    pub fn bsdf_sample(&self, rand: Float3, _V: Float3) -> BsdfSample {
+        let (direction, pdf) = sample_cos_hemisphere(rand);
+        BsdfSample { direction, pdf }
+    }
+    pub fn bsdf_eval(&self, N: Float3, V: Float3, L: Float3) -> BsdfEval {
+        let NL = dot(N, L);
+        if NL <= 0.0 {
+            let pdf = saturate(dot(N, L)) * M_1_PI;
+            return BsdfEval { throughput: pdf, pdf, weight: 1.0 };
+        }
+        let NV = max(dot(N, V), 0.0);
+        let weight = self.single_scatter(L, V, NL, NV) + self.multi_scatter(NL, NV);
+        let pdf = M_1_PI * NL;
+        BsdfEval { throughput: weight * pdf, pdf, weight }
+    }
+}
+
+#[derive(Drop)]
+pub struct BsdfOrenNayar { pub color: Float3, pub N: Float3, pub roughness: Float }
+impl BsdfOrenNayar {
+    pub fn unpack(cl: BsdfClosure) -> Self {
+        Self { color: cl.color, N: cl.N, roughness: cl.data.x }
+    }
+}
+impl BsdfInterface for BsdfOrenNayar {
+    fn sample(&self, rand: Float3, Vt: Float3, _thickness: Thickness) -> BsdfSample {
+        OrenNayar::init(self.roughness).bsdf_sample(rand, Vt)
+    }
+    fn eval(&self, V: Float3, L: Float3, _thickness: Thickness) -> BsdfEval {
+        OrenNayar::init(self.roughness).bsdf_eval(self.N, V, L)
+    }
+    fn lightprobe_ray(&self, _V: Float3, _thickness: Thickness) -> LightProbeRay {
+        LightProbeRay { perceptual_roughness: self.perceived_roughness(), dominant_direction: self.N }
+    }
+    fn light_eval_context(&self, util_tx: &UtilityTexture, V: Float3,
+        _thickness: Thickness) -> LightEvalContext {
+        LightEvalContext { N: self.N, lighting_type: LIGHT_DIFFUSE,
+            light_shadowed: splat3(0.0), light_unshadowed: splat3(0.0),
+            ltc_data_packed: LtcData::sample_oren_nayar_lut(util_tx, self.N, V,
+                dot(self.N, V), self.roughness).pack() }
+    }
+    fn perceived_roughness(&self) -> Float { 1.0 }
+}

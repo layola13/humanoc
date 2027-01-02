@@ -1,0 +1,131 @@
+// SPDX-FileCopyrightText: 2022 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// source/blender/draw/intern/DRW_gpu_wrapper.hh:85-520
+// SHA 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+use super::gpu::{BufferID, SyncID, StorageDriver, Usage};
+
+// Required aligned, uninitialized host allocation bridge, NOT a GPU substitute.
+// H must keep its address stable and release raw storage without dropping T items,
+// exactly like MEM_delete. Typed reads require initialized elements. No zero fill.
+pub trait HostArray<T>: Drop {
+    fn allocate_uninitialized(len: usize, alignment: usize, name: &str) -> Self;
+    fn copy_prefix_from(&mut self, source: &Self, count: usize);
+    fn get(&self, index: usize) -> &T;
+    fn get_mut(&mut self, index: usize) -> &mut T;
+    fn construct(&mut self, index: usize, value: T);
+    fn bytes(&self) -> &[u8];
+    fn bytes_mut(&mut self) -> &mut [u8];
+}
+pub trait UniformDriver: Drop {
+    fn uniform_create(&mut self, size: usize, name: &str) -> BufferID;
+    fn uniform_update(&mut self, id: BufferID, bytes: &[u8]);
+    fn uniform_destroy(&mut self, id: BufferID);
+}
+pub struct UniformArrayBuffer<T, H: HostArray<T> + Drop, D: UniformDriver + Drop> {
+    data: Option<H>, driver: D, id: BufferID, len: usize,
+}
+impl<T, H: HostArray<T> + Drop, D: UniformDriver + Drop> UniformArrayBuffer<T, H, D> {
+    pub fn new(mut driver: D, len: usize, name: &str) -> Self {
+        let size = std::mem::size_of::<T>() * len;
+        assert!(size % 16 == 0);
+        let id = driver.uniform_create(size, name);
+        let data = H::allocate_uninitialized(len, 16, name);
+        Self { data: Some(data), driver, id, len }
+    }
+    pub fn get(&self, index: usize) -> &T { assert!(index < self.len); self.data.as_ref().unwrap().get(index) }
+    pub fn get_mut(&mut self, index: usize) -> &mut T { assert!(index < self.len); self.data.as_mut().unwrap().get_mut(index) }
+    pub fn push_update(&mut self) { self.driver.uniform_update(self.id, self.data.as_ref().unwrap().bytes()); }
+    pub fn id(&self) -> BufferID { self.id }
+}
+impl<T, H: HostArray<T> + Drop, D: UniformDriver + Drop> Drop for UniformArrayBuffer<T, H, D> {
+    fn drop(&mut self) {
+        drop(self.data.take());
+        self.driver.uniform_destroy(self.id);
+    }
+}
+pub struct StorageArrayBuffer<T, H: HostArray<T> + Drop, D: StorageDriver + Drop> {
+    data: Option<H>, driver: D, id: BufferID, len: usize, initial_len: usize,
+    device_only: bool, name: String, sync: Option<SyncID>,
+}
+impl<T, H: HostArray<T> + Drop, D: StorageDriver + Drop> StorageArrayBuffer<T, H, D> {
+    pub fn new(mut driver: D, len: usize, device_only: bool, name: &str) -> Self {
+        let size = std::mem::size_of::<T>() * len;
+        assert!(size % 16 == 0);
+        let usage = if device_only { Usage::DeviceOnly } else { Usage::Dynamic };
+        let id = driver.allocate(size, usage, name);
+        // Upstream allocates host storage even for device_only array wrappers.
+        let data = Some(H::allocate_uninitialized(len, 16, name));
+        Self { data, driver, id, len, initial_len: len, device_only, name: name.to_string(), sync: None }
+    }
+    pub fn resize(&mut self, new_size: usize) {
+        assert!(new_size > 0);
+        if new_size == self.len { return; }
+        let mut data = H::allocate_uninitialized(new_size, 16, &self.name);
+        let count = if self.len < new_size { self.len } else { new_size };
+        data.copy_prefix_from(self.data.as_ref().unwrap(), count);
+        drop(self.data.take());
+        self.data = Some(data);
+        self.driver.destroy(self.id);
+        self.len = new_size;
+        let usage = if self.device_only { Usage::DeviceOnly } else { Usage::Dynamic };
+        self.id = self.driver.allocate(std::mem::size_of::<T>() * self.len, usage, &self.name);
+        self.sync = None;
+        // GPU data is discarded: preserved host prefix is NOT uploaded here.
+    }
+    pub fn get_or_resize(&mut self, index: usize) -> &mut T {
+        if index >= self.len { self.resize((index + 1).next_power_of_two()); }
+        self.data.as_mut().unwrap().get_mut(index)
+    }
+    pub fn trim_to_next_power_of_2(&mut self, required_size: usize) {
+        let required = if required_size > self.initial_len { required_size } else { self.initial_len };
+        let target = required.next_power_of_two();
+        if self.len > target { self.resize(target); }
+    }
+    pub fn size(&self) -> usize { self.len }
+    pub fn get(&self, index: usize) -> &T { assert!(index < self.len); self.data.as_ref().unwrap().get(index) }
+    pub fn get_mut(&mut self, index: usize) -> &mut T { assert!(index < self.len); self.data.as_mut().unwrap().get_mut(index) }
+    pub fn push_update(&mut self) {
+        assert!(!self.device_only);
+        self.driver.update(self.id, self.data.as_ref().unwrap().bytes());
+    }
+    pub fn clear_to_zero(&mut self) { self.driver.clear(self.id, 0); }
+    pub fn async_flush_to_host(&mut self) { self.sync = Some(self.driver.sync_to_host(self.id, self.sync)); }
+    pub fn read(&mut self) { self.driver.read(self.id, self.sync, self.data.as_mut().unwrap().bytes_mut()); }
+    pub fn id(&self) -> BufferID { self.id }
+    pub fn swap(a: &mut Self, b: &mut Self) {
+        std::mem::swap(&mut a.data, &mut b.data);
+        std::mem::swap(&mut a.id, &mut b.id);
+        std::mem::swap(&mut a.sync, &mut b.sync);
+        std::mem::swap(&mut a.len, &mut b.len);
+        std::mem::swap(&mut a.name, &mut b.name);
+        // Drivers must refer to the same context, as upstream implicit GPU context does.
+    }
+}
+impl<T, H: HostArray<T> + Drop, D: StorageDriver + Drop> Drop for StorageArrayBuffer<T, H, D> {
+    fn drop(&mut self) { drop(self.data.take()); self.driver.destroy(self.id); }
+}
+pub struct StorageVectorBuffer<T, H: HostArray<T> + Drop, D: StorageDriver + Drop> {
+    array: StorageArrayBuffer<T, H, D>, item_len: usize,
+}
+impl<T, H: HostArray<T> + Drop, D: StorageDriver + Drop> StorageVectorBuffer<T, H, D> {
+    pub fn new(driver: D, len: usize, name: &str) -> Self {
+        Self { array: StorageArrayBuffer::new(driver, len, false, name), item_len: 0 }
+    }
+    pub fn clear(&mut self) { self.item_len = 0; }
+    pub fn clear_and_trim(&mut self) { self.array.trim_to_next_power_of_2(self.item_len); self.clear(); }
+    pub fn append(&mut self, value: T) {
+        if self.item_len >= self.array.len { self.array.resize((self.item_len + 1).next_power_of_two()); }
+        let index = self.item_len;
+        self.item_len += 1;
+        self.array.data.as_mut().unwrap().construct(index, value);
+    }
+    pub fn extend(&mut self, values: &[T]) where T: Copy { for value in values { self.append(*value); } }
+    pub fn size(&self) -> usize { self.item_len }
+    pub fn is_empty(&self) -> bool { self.item_len == 0 }
+    pub fn push_update(&mut self) { self.array.push_update(); }
+    pub fn swap(a: &mut Self, b: &mut Self) {
+        StorageArrayBuffer::swap(&mut a.array, &mut b.array);
+        std::mem::swap(&mut a.item_len, &mut b.item_len);
+    }
+    // No clear_to_zero: upstream deletes it to avoid confusing item count with GPU clear.
+}

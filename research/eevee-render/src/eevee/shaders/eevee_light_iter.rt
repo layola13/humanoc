@@ -1,0 +1,171 @@
+// SPDX-FileCopyrightText: 2022 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/shaders/eevee_light_iter.bsl.hh
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+use super::gpu_types::*;
+use super::gpu_intrinsics::*;
+use super::shared::*;
+use super::eevee_light_data::*;
+use super::eevee_light_lib::*;
+pub fn bitfield_mask(bit_width: Uint, bit_min: Uint) -> Uint {
+    let mask = if bit_width > 31u { 0x0u } else { 0xFFFFFFFFu << bit_width };
+    !mask << bit_min
+}
+pub fn zbin_mask(word_index: Uint, zbin_min: Uint, zbin_max: Uint) -> Uint {
+    let word_start = word_index * 32u;
+    let word_end = word_start + 31u;
+    let local_min = max(zbin_min, word_start);
+    let local_max = min(zbin_max, word_end);
+    let mask_width = local_max - local_min + 1u;
+    bitfield_mask(mask_width, local_min)
+}
+pub fn culling_z_to_zbin(scale: Float, bias: Float, z: Float) -> Int {
+    int_from_float(z * scale + bias)
+}
+// Templates specialize to GPU callback dispatch; there is no host executor.
+pub trait LightCallback<R> {
+    fn eval_directional(&mut self, res: &mut R, index: Uint, light: LightData);
+    fn eval_local(&mut self, res: &mut R, index: Uint, light: LightData);
+}
+// Compile-time GPU_METAL and SRT_CONSTANT_light_iter_force_no_culling guards.
+// All collectives are actual subgroup operations; no default implementation.
+pub trait LightIterInvocation {
+    fn gpu_metal(&self) -> bool;
+    fn force_no_culling(&self) -> bool;
+    fn broadcast_first_or(&self, word: Uint) -> Uint;
+    fn broadcast_first_min(&self, value: Uint) -> Uint;
+    fn broadcast_first_max(&self, value: Uint) -> Uint;
+}
+pub fn foreach<C: LightCallback<R>, R>(srt: &LightRenderData, cb: &mut C, res: &mut R) {
+    let culling = &srt.light_cull_buf;
+    let mut index = culling.local_lights_len;
+    while index < culling.items_count {
+        let light = srt.light_buf[index]; cb.eval_directional(res, index, light); index += 1u;
+    }
+    index = 0u;
+    while index < culling.visible_count {
+        let light = srt.light_buf[index]; cb.eval_local(res, index, light); index += 1u;
+    }
+}
+pub const LIGHT_ITER_PHASE_INIT: Uint = 0u;
+pub const LIGHT_ITER_PHASE_DIRECTIONAL: Uint = 1u;
+pub const LIGHT_ITER_PHASE_LOCAL: Uint = 2u;
+pub const LIGHT_ITER_PHASE_END: Uint = 3u;
+pub struct VisibleLightIterator {
+    index: Int,
+    tile_word_offset: Uint,
+    local_min_index: Uint,
+    local_max_index: Uint,
+    local_word_idx: Uint,
+    local_word: Uint,
+    phase: Uint,
+    light_set: Uint,
+}
+impl VisibleLightIterator {
+    fn next_local_word<G: LightIterInvocation>(&mut self, lrd: &LightRenderData, gpu: &G) {
+        let word_max = self.local_max_index >> 5u;
+        if self.local_word_idx > word_max { return; }
+        self.local_word = lrd.light_tile_buf[self.tile_word_offset + self.local_word_idx];
+        self.local_word &= zbin_mask(self.local_word_idx, self.local_min_index, self.local_max_index);
+        if gpu.gpu_metal() { self.local_word = gpu.broadcast_first_or(self.local_word); }
+    }
+    pub fn init<G: LightIterInvocation>(&mut self, lrd: &LightRenderData, pixel: Float2, linear_view_z: Float, receiver_light_set: Uint, gpu: &G) {
+        let culling = &lrd.light_cull_buf;
+        let tile_co = uint2_from_float2(pixel / culling.tile_size);
+        self.tile_word_offset = (tile_co.x + tile_co.y * culling.tile_x_len) * culling.tile_word_len;
+        let mut zbin_index = culling_z_to_zbin(culling.zbin_scale, culling.zbin_bias, linear_view_z);
+        zbin_index = clamp(zbin_index, 0, CULLING_ZBIN_COUNT - 1);
+        let zbin_data = lrd.light_zbin_buf[zbin_index];
+        self.local_min_index = zbin_data & 0xFFFFu;
+        self.local_max_index = zbin_data >> 16u;
+        if gpu.gpu_metal() {
+            self.local_min_index = gpu.broadcast_first_min(self.local_min_index);
+            self.local_max_index = gpu.broadcast_first_max(self.local_max_index);
+        }
+        self.light_set = receiver_light_set;
+        self.phase = LIGHT_ITER_PHASE_INIT;
+    }
+    pub fn next<G: LightIterInvocation>(&mut self, lrd: &LightRenderData, gpu: &G) -> bool {
+        // Sequential phase tests reproduce switch fallthrough, not independent dispatch.
+        if self.phase == LIGHT_ITER_PHASE_INIT {
+            self.index = int_from_uint(lrd.light_cull_buf.local_lights_len) - 1;
+            self.phase = LIGHT_ITER_PHASE_DIRECTIONAL;
+        }
+        if self.phase == LIGHT_ITER_PHASE_DIRECTIONAL {
+            self.index += 1;
+            if self.index < int_from_uint(lrd.light_cull_buf.items_count) { return true; }
+            self.phase = LIGHT_ITER_PHASE_LOCAL;
+            self.local_word_idx = self.local_min_index >> 5u;
+            self.next_local_word(lrd, gpu);
+        }
+        if self.phase == LIGHT_ITER_PHASE_LOCAL {
+            let word_max = self.local_max_index >> 5u;
+            while self.local_word_idx <= word_max {
+                let bit_index = find_lsb(self.local_word);
+                if bit_index != -1 {
+                    // Preserve source (~1u) << bit_index, NOT ~(1u << bit_index).
+                    self.local_word &= !1u << uint_from_int(bit_index);
+                    self.index = int_from_uint(self.local_word_idx * 32u + uint_from_int(bit_index));
+                    return true;
+                }
+                self.local_word_idx += 1u;
+                self.next_local_word(lrd, gpu);
+            }
+            self.phase = LIGHT_ITER_PHASE_END;
+        }
+        if self.phase == LIGHT_ITER_PHASE_END { return false; }
+        gpu_assert(false);
+        false
+    }
+    pub fn is_directional(&self) -> bool { self.phase == 1u }
+    pub fn should_skip(&self, lrd: &LightRenderData, P: Float3) -> bool {
+        let light = lrd.light_buf[self.index];
+        if !light_linking_affects_receiver(light.light_set_membership, uchar_from_uint(self.light_set)) { return true; }
+        if is_zero(light.color * light.point_power) { return true; }
+        if self.is_directional() { return false; }
+        let lv = LightVector::get(light, false, P);
+        if light_attenuation_surface(light, false, lv) < LIGHT_ATTENUATION_THRESHOLD { return true; }
+        false
+    }
+}
+pub fn foreach_visible<C: LightCallback<R>, R, G: LightIterInvocation>(srt: &LightRenderData, pixel: Float2, linear_view_z: Float, cb: &mut C, res: &mut R, gpu: &G) {
+    let culling = &srt.light_cull_buf;
+    let mut index = culling.local_lights_len;
+    while index < culling.items_count {
+        let light = srt.light_buf[index]; cb.eval_directional(res, index, light); index += 1u;
+    }
+    if gpu.force_no_culling() {
+        index = 0u;
+        while index < culling.visible_count {
+            let light = srt.light_buf[index]; cb.eval_local(res, index, light); index += 1u;
+        }
+        return;
+    }
+    let tile_co = uint2_from_float2(pixel / culling.tile_size);
+    let tile_word_offset = (tile_co.x + tile_co.y * culling.tile_x_len) * culling.tile_word_len;
+    let mut zbin_index = culling_z_to_zbin(culling.zbin_scale, culling.zbin_bias, linear_view_z);
+    zbin_index = clamp(zbin_index, 0, CULLING_ZBIN_COUNT - 1);
+    let zbin_data = srt.light_zbin_buf[zbin_index];
+    let mut min_index = zbin_data & 0xFFFFu;
+    let mut max_index = zbin_data >> 16u;
+    if gpu.gpu_metal() {
+        min_index = gpu.broadcast_first_min(min_index);
+        max_index = gpu.broadcast_first_max(max_index);
+    }
+    let word_min = min_index >> 5u;
+    let word_max = max_index >> 5u;
+    let mut word_idx = word_min;
+    while word_idx <= word_max {
+        let mut word = srt.light_tile_buf[tile_word_offset + word_idx];
+        word &= zbin_mask(word_idx, min_index, max_index);
+        if gpu.gpu_metal() { word = gpu.broadcast_first_or(word); }
+        loop {
+            let bit_index = find_lsb(word);
+            if bit_index == -1 { break; }
+            word &= !1u << uint_from_int(bit_index);
+            let index = word_idx * 32u + uint_from_int(bit_index);
+            let light = srt.light_buf[index]; cb.eval_local(res, index, light);
+        }
+        word_idx += 1u;
+    }
+}

@@ -1,0 +1,122 @@
+// SPDX-FileCopyrightText: 2022 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// draw/intern/draw_command.hh:660-787
+// SHA 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+use super::command_execute::ID;
+use super::handle::ResourceIDRange;
+use super::pass::{Header, CommandType};
+use super::draw_buffer_generate::{Group, DrawBufferGPU};
+// Host recording only; no CPU visibility/sorting/compaction substitute.
+// Complete Undetermined union and GPU shared ABI remain integration work.
+pub struct Multi { pub batch: ID, pub group_first: u32, pub uuid: u32 }
+pub struct Prototype { pub res_id: u32, pub custom_id: u32, pub instance_len: u32, pub group_id: u32 }
+pub struct DrawMultiBuf {
+    pub group_ids: std::collections::HashMap<(u32, u64), u32>,
+    pub groups: Vec<Group>, pub prototypes: Vec<Prototype>,
+    pub header_id_counter: u32, pub group_count: u32,
+    pub prototype_count: u32, pub resource_id_count: u32,
+}
+impl DrawMultiBuf {
+    // draw_command.cc:607–667. Diagnostic host mutation, NOT GPU generation.
+    pub fn serialize_multi(&mut self, cmd: &Multi, prefix: &str) -> String {
+        let prototypes = &mut self.prototypes[..self.prototype_count as usize];
+        // Same unsigned predicate; no stable ordering or extra tie breaker.
+        prototypes.sort_unstable_by(|a, b| a.group_id.cmp(&b.group_id)
+            .then_with(|| b.res_id.cmp(&a.res_id)));
+        let mut sum = 0u32;
+        for group in self.groups.iter_mut() {
+            group.start = sum;
+            sum = sum.wrapping_add(group.front_counter).wrapping_add(group.back_counter);
+        }
+        let mut text = String::new();
+        let mut count = 0u32;
+        let mut index = cmd.group_first;
+        while index != u32::MAX {
+            let group = &self.groups[index as usize];
+            text.push_str(&format!("\n{}  .group(id={}, len={})", prefix, index, group.len));
+            let mut offset = group.start as usize;
+            for (len, inverted, face) in [(group.back_counter, true, "back_face"),
+                (group.front_counter, false, "front_face")] {
+                if len > 0 {
+                    // MutableSpan::slice_safe clips to the available span.
+                    let end = offset.saturating_add(len as usize).min(prototypes.len());
+                    for proto in &prototypes[offset.min(prototypes.len())..end] {
+                        assert!(proto.group_id == index);
+                        let res = super::handle::ResourceID { raw: proto.res_id };
+                        assert!(res.has_inverted_handedness() == inverted);
+                        text.push_str(&format!("\n{}    .proto(instance_len={}, resource_id={}, {})",
+                            prefix, proto.instance_len, res.index(), face));
+                    }
+                }
+                if inverted { offset += len as usize; }
+            }
+            index = group.next;
+            count = count.wrapping_add(1);
+        }
+        text.push('\n');
+        format!("{}.draw_multi({}){}", prefix, count, text)
+    }
+    pub fn new() -> Self {
+        Self { group_ids: std::collections::HashMap::new(), groups: Vec::new(),
+            prototypes: Vec::new(), header_id_counter: 0, group_count: 0,
+            prototype_count: 0, resource_id_count: 0 }
+    }
+    pub fn clear<G: DrawBufferGPU>(&mut self, gpu: &mut G) {
+        gpu.trim_groups(self.group_count);
+        gpu.trim_commands(self.group_count.wrapping_mul(2));
+        gpu.trim_prototypes(self.prototype_count); gpu.trim_resources(self.resource_id_count);
+        self.header_id_counter = 0; self.group_count = 0; self.prototype_count = 0;
+        self.group_ids.clear();
+        // Vec length is host bridge used-item count; actual GPU capacity is trimmed above.
+        self.groups.clear(); self.prototypes.clear();
+    }
+    pub fn append_draw(&mut self, headers: &mut Vec<Header>, commands: &mut Vec<Multi>,
+        batch: ID, mut instances: u32, mut vertices: u32, first: u32,
+        range: ResourceIDRange, custom: u32, primitive: u32, expansion: u16) {
+        assert!(batch.raw != 0);
+        let custom_group = (first != 0 && first != u32::MAX) || vertices != u32::MAX;
+        assert!(vertices != 0);
+        if vertices == u32::MAX { vertices = 0; }
+        if instances == u32::MAX { instances = 1; }
+        if headers.is_empty() || headers.last().unwrap().kind != CommandType::DrawMulti {
+            let index = commands.len();
+            commands.push(Multi { batch, group_first: u32::MAX, uuid: self.header_id_counter });
+            self.header_id_counter = self.header_id_counter.wrapping_add(1);
+            headers.push(Header { kind: CommandType::DrawMulti, index });
+        }
+        // Upstream intentionally uses commands.last(), not headers.last().index.
+        let cmd = commands.last_mut().unwrap();
+        let key = (cmd.uuid, batch.raw);
+        let mut group_id = *self.group_ids.entry(key).or_insert(u32::MAX);
+        let inverted = range.has_inverted_handedness();
+        let (start, count) = range.id_range();
+        for offset in 0..count {
+            let mut draw = Prototype { res_id: start.wrapping_add(offset), custom_id: custom,
+                instance_len: instances, group_id };
+            self.prototype_count = self.prototype_count.wrapping_add(1);
+            if group_id == u32::MAX || custom_group {
+                let new_id = self.group_count; self.group_count = self.group_count.wrapping_add(1);
+                draw.group_id = new_id;
+                assert!(expansion < (1 << 3));
+                self.groups.push(Group { next: cmd.group_first, len: instances,
+                    front_facing_len: if inverted { 0 } else { instances },
+                    front_counter: if inverted { 0 } else { 1 },
+                    back_counter: if inverted { 1 } else { 0 },
+                    batch, desc_vertex_len: vertices as i32, desc_vertex_first: first as i32,
+                    expand_prim_type: primitive, expand_prim_len: expansion,
+                    // Generation assigns these fields before GPU upload.
+                    start: 0, vertex_len: 0, vertex_first: 0, base_index: 0, total_counter: 0 });
+                if !custom_group { group_id = new_id; self.group_ids.insert(key, new_id); }
+                cmd.group_first = new_id;
+            } else {
+                let group = &mut self.groups[group_id as usize];
+                group.len = group.len.wrapping_add(instances);
+                if !inverted { group.front_facing_len = group.front_facing_len.wrapping_add(instances); }
+                if inverted { group.back_counter = group.back_counter.wrapping_add(1); }
+                else { group.front_counter = group.front_counter.wrapping_add(1); }
+                assert!(group.expand_prim_type == primitive); assert!(group.expand_prim_len == expansion);
+            }
+            self.prototypes.push(draw);
+        }
+    }
+}

@@ -1,0 +1,142 @@
+// SPDX-FileCopyrightText: 2022 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// draw/intern/draw_command.cc:747-902
+// SHA 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+use super::command_execute::{ID, Draw};
+use super::pass::{Header, CommandType, PassBase, SubPassVector};
+use super::gpu::BARRIER_SHADER_STORAGE;
+// Real storage/batch/backend required, NOT concrete driver implementations.
+pub trait DrawBufferGPU {
+    fn resource_write(&mut self, index: u32, resource: u32);
+    fn resource_upload(&mut self);
+    fn batch_parameters(&mut self, batch: ID) -> (i32, i32, i32, i32);
+    fn batch_primitive(&mut self, batch: ID) -> u32;
+    fn expanded_parameters(&mut self, primitive: u32, expanded: u32, len: i32, first: i32, expansion: u16) -> (i32, i32);
+    fn resource_resize_at(&mut self, index: u32);
+    fn resource_bind(&mut self);
+    fn groups_upload(&mut self, groups: &[Group]);
+    fn prototypes_upload(&mut self);
+    fn command_resize_at(&mut self, index: u32);
+    fn debug_begin(&mut self, name: &str);
+    fn debug_end(&mut self);
+    fn generate_shader(&mut self) -> ID;
+    fn shader_bind(&mut self, shader: ID);
+    fn uniform_i32(&mut self, shader: ID, name: &str, value: i32);
+    fn uniform_bool(&mut self, shader: ID, name: &str, value: bool);
+    fn named_storage_bind(&mut self, shader: ID, name: &str, buffer: BufferKind);
+    fn dispatch(&mut self, shader: ID, groups: u32, y: u32, z: u32);
+    fn barrier(&mut self, access: u32);
+    fn command_sync_indirect(&mut self);
+    fn trim_groups(&mut self, count: u32);
+    fn trim_commands(&mut self, count: u32);
+    fn trim_prototypes(&mut self, count: u32);
+    fn trim_resources(&mut self, count: u32);
+}
+pub enum BufferKind { Groups, Visibility, Prototypes, Commands }
+// Accessed fields only, NOT complete DrawGroup shared ABI.
+pub struct Group {
+    pub next: u32, pub front_facing_len: u32,
+    pub batch: ID, pub desc_vertex_len: i32, pub desc_vertex_first: i32,
+    pub expand_prim_type: u32, pub expand_prim_len: u16,
+    pub start: u32, pub len: u32, pub vertex_len: i32, pub vertex_first: i32,
+    pub base_index: i32, pub total_counter: u32, pub front_counter: u32, pub back_counter: u32,
+}
+pub fn generate_multi<G: DrawBufferGPU>(gpu: &mut G, groups: &mut [Group],
+    prototype_count: u32, visibility_words: i32, view_len: i32, custom_ids: bool,
+    primitive_none: u32, command_group_size: u32) -> u32 {
+    gpu.debug_begin("DrawMultiBuf.bind");
+    let mut resource_count = 0u32;
+    for group in groups.iter_mut() {
+        group.start = resource_count; resource_count = resource_count.wrapping_add(group.len);
+        let (len, first, base, instances) = gpu.batch_parameters(group.batch);
+        group.vertex_len = if group.desc_vertex_len == 0 { len } else { group.desc_vertex_len };
+        group.vertex_first = if group.desc_vertex_first == -1 { first } else { group.desc_vertex_first };
+        group.base_index = base; assert!(instances == 1);
+        if group.expand_prim_type != primitive_none {
+            let primitive = gpu.batch_primitive(group.batch);
+            let (first, len) = gpu.expanded_parameters(primitive, group.expand_prim_type,
+                group.vertex_len, group.vertex_first, group.expand_prim_len);
+            group.vertex_first = first; group.vertex_len = len; group.base_index = -1;
+        }
+        group.total_counter = 0; group.front_counter = 0; group.back_counter = 0;
+    }
+    gpu.groups_upload(groups); gpu.prototypes_upload();
+    // Source passes required count itself to get_or_resize, NOT count minus one.
+    gpu.resource_resize_at(resource_count.wrapping_mul(view_len as u32).wrapping_mul(if custom_ids { 2 } else { 1 }));
+    gpu.command_resize_at(groups.len() as u32 * 2);
+    if prototype_count > 0 {
+        let shader = gpu.generate_shader(); gpu.shader_bind(shader);
+        gpu.uniform_i32(shader, "prototype_len", prototype_count as i32);
+        gpu.uniform_i32(shader, "visibility_word_per_draw", visibility_words);
+        gpu.uniform_i32(shader, "view_len", view_len);
+        let view_shift = if view_len as u32 <= 1 { 0 } else { 32 - (view_len as u32 - 1).leading_zeros() };
+        gpu.uniform_i32(shader, "view_shift", view_shift as i32);
+        gpu.uniform_bool(shader, "use_custom_ids", custom_ids);
+        gpu.named_storage_bind(shader, "group_buf", BufferKind::Groups);
+        gpu.named_storage_bind(shader, "visibility_buf", BufferKind::Visibility);
+        gpu.named_storage_bind(shader, "prototype_buf", BufferKind::Prototypes);
+        gpu.named_storage_bind(shader, "command_buf", BufferKind::Commands);
+        gpu.resource_bind();
+        gpu.dispatch(shader, prototype_count / command_group_size +
+            if prototype_count % command_group_size != 0 { 1 } else { 0 }, 1, 1);
+        gpu.barrier(BARRIER_SHADER_STORAGE); gpu.command_sync_indirect();
+    }
+    gpu.debug_end(); resource_count
+}
+pub fn bind_multi<G: DrawBufferGPU>(gpu: &mut G) { gpu.resource_bind(); }
+
+pub struct DrawCommandBuf { pub resource_id_count: u32 }
+impl DrawCommandBuf {
+    // draw_command.hh:580-614. Clear trims with the previous used count.
+    pub fn clear<G: DrawBufferGPU>(&mut self, gpu: &mut G) {
+        gpu.trim_resources(self.resource_id_count);
+    }
+    pub fn append_draw(headers: &mut Vec<Header>, commands: &mut Vec<Draw>, batch: ID,
+        mut instances: u32, vertices: u32, mut first: u32,
+        range: super::handle::ResourceIDRange, custom: u32, primitive: u32, expansion: u16) {
+        assert!(batch.raw != 0); assert!(custom == 0);
+        if first == u32::MAX { first = 0; }
+        if instances == u32::MAX { instances = 1; }
+        let (start, count) = range.id_range();
+        for offset in 0..count {
+            let index = commands.len();
+            commands.push(Draw { batch, instance_len: instances, vertex_len: vertices,
+                vertex_first: first, expand_prim_type: primitive, expand_prim_len: expansion,
+                resource: start.wrapping_add(offset) });
+            headers.push(Header { kind: CommandType::Draw, index });
+        }
+    }
+    fn finalize<G: DrawBufferGPU>(gpu: &mut G, headers: &[Header], commands: &mut [Draw],
+        subs: &mut SubPassVector<PassBase<Draw>>, count: &mut u32) {
+        for header in headers {
+            if header.kind == CommandType::SubPass {
+                // Move host vectors out solely to permit recursion into the shared arena.
+                // Exception/unwind parity and complete command-union integration pending.
+                let sub = subs.get_mut(header.index);
+                let headers = std::mem::take(&mut sub.headers);
+                let mut commands = std::mem::take(&mut sub.commands);
+                Self::finalize(gpu, &headers, &mut commands, subs, count);
+                let sub = subs.get_mut(header.index); sub.headers = headers; sub.commands = commands;
+            }
+            if header.kind != CommandType::Draw { continue; }
+            let draw = &mut commands[header.index];
+            let (len, _, _, instances) = gpu.batch_parameters(draw.batch);
+            assert!(instances == 1);
+            if draw.vertex_len == u32::MAX { draw.vertex_len = len as u32; }
+            if draw.resource > 0 {
+                let first = *count; *count = (*count).wrapping_add(draw.instance_len);
+                gpu.resource_resize_at((*count).wrapping_sub(1));
+                for i in first..first.wrapping_add(draw.instance_len) {
+                    gpu.resource_write(i, draw.resource & 0x7fffffff);
+                }
+            }
+        }
+    }
+    pub fn generate<G: DrawBufferGPU>(&mut self, gpu: &mut G, headers: &[Header],
+        commands: &mut [Draw], subs: &mut SubPassVector<PassBase<Draw>>) {
+        gpu.resource_resize_at(0); gpu.resource_write(0, 0); self.resource_id_count = 1;
+        Self::finalize(gpu, headers, commands, subs, &mut self.resource_id_count);
+        gpu.resource_upload();
+    }
+    pub fn bind<G: DrawBufferGPU>(&self, gpu: &mut G) { gpu.resource_bind(); }
+}

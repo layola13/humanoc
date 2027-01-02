@@ -1,0 +1,105 @@
+// SPDX-FileCopyrightText: 2021 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/eevee_world.{hh,cc}
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+use super::dependencies::*;
+
+// hh:33-59. Only default_world_ is owned; original and Instance pointers are borrowed.
+pub struct World {
+    pub sunlight: UniformArrayBuffer<LightData, 2>,
+    inst_: InstancePointer,
+    prev_original_world: Option<BlenderWorldPointer>,
+    default_world_: Option<BlenderWorldPointer>,
+    has_volume_: bool, has_volume_absorption_: bool, has_volume_scatter_: bool, is_ready_: bool,
+    lookdev_world_: LookdevWorld,
+}
+impl World {
+    // hh:62. LookdevWorld default construction remains an external dependency.
+    pub fn construct_in_place(out: PlacementPointer<Self>, inst: InstancePointer) {
+        out.write_field("sunlight", UniformArrayBuffer::<LightData, 2>::new("sunlight"));
+        out.write_field("inst_", inst); out.write_field("prev_original_world", None); out.write_field("default_world_", None);
+        out.write_field("has_volume_", false); out.write_field("has_volume_absorption_", false);
+        out.write_field("has_volume_scatter_", false); out.write_field("is_ready_", false);
+        out.write_field("lookdev_world_", LookdevWorld::default_construct());
+    }
+    // cc:24-29. Explicit destructor body precedes automatic reverse member destruction.
+    // Method must be wired to real Drop; no fake claim that raw pointer frees itself.
+    pub fn destruct_body(&mut self) {
+        if self.default_world_.is_some() { BKE_id_free(None, self.default_world_); }
+    }
+    // cc:31-39. Lazy allocation and GPU material list clearing exactly once.
+    fn default_world_get(&mut self) -> BlenderWorldPointer {
+        if self.default_world_.is_none() {
+            self.default_world_ = Some(BKE_id_new_nomain::<BlenderWorld>("EEVEE default world"));
+            self.default_world_.gpumaterial.clear_no_delete();
+        }
+        pointer_value(self.default_world_)
+    }
+    // cc:41-44
+    fn scene_world_get(&mut self) -> BlenderWorldPointer {
+        if self.inst_.scene.world.is_some() { pointer_value(self.inst_.scene.world) } else { self.default_world_get() }
+    }
+    // cc:46-59. Do not access uninitialized LookdevWorld intensity during sync setup.
+    pub fn sun_threshold(&mut self) -> f32 {
+        if self.inst_.is_baking() { return 0.0; }
+        let mut threshold = self.scene_world_get().sun_threshold;
+        if self.inst_.use_studio_light() { threshold *= self.inst_.v3d.shading.studiolight_intensity; }
+        threshold
+    }
+    // cc:61-139. Ntree selected BEFORE absorption's second world replacement upstream.
+    pub fn sync(&mut self) {
+        let mut update = false;
+        let handle = WorldHandle { recalc: if self.inst_.scene.world.is_some() { self.inst_.get_recalc_flags(pointer_reference(self.inst_.scene.world)) } else { 0 } };
+        update = handle.recalc != 0; let wait_ready = true;
+        self.sync_volume(&handle, wait_ready);
+        let mut world;
+        if self.inst_.use_studio_light() {
+            update |= self.lookdev_world_.sync(LookdevParameters::new(self.inst_.v3d)); world = self.lookdev_world_.world_get();
+        } else if self.inst_.view_layer.layflag & SCE_LAY_SKY == 0 { world = self.default_world_get(); }
+        else if self.has_volume_absorption_ { world = self.default_world_get(); }
+        else { world = self.scene_world_get(); }
+        let override_world = DEG_get_evaluated(self.inst_.depsgraph, self.inst_.view_layer.world_override);
+        if override_world.is_some() { world = pointer_value(override_world); }
+        let mut tree = if world.nodetree.is_some() { world.nodetree } else { self.default_world_get().nodetree };
+        if self.has_volume_absorption_ { world = self.default_world_get(); }
+        let original = DEG_get_original(world);
+        if assign_if_different(&mut self.prev_original_world, original) { update = true; }
+        self.inst_.light_probes.sync_world(world, update);
+        if self.inst_.is_viewport() && update { self.inst_.sampling.reset(); }
+        let mut material = self.inst_.shaders.world_shader_get(world, tree, MAT_PIPE_DEFERRED, !wait_ready);
+        if GPU_material_status(material) == GPU_MAT_FAILED {
+            world = self.default_world_get(); tree = world.nodetree;
+            material = self.inst_.shaders.world_shader_get(world, tree, MAT_PIPE_DEFERRED, !wait_ready);
+        }
+        if GPU_material_status(material) == GPU_MAT_QUEUED { self.is_ready_ = false; return; }
+        self.is_ready_ = true; self.inst_.manager.register_layer_attributes(material);
+        let opacity = if self.inst_.use_studio_light() { self.lookdev_world_.background_opacity_get() } else { self.inst_.film.background_opacity_get() };
+        let blur = if self.inst_.use_studio_light() { self.lookdev_world_.background_blur_get() } else { 0.0 };
+        self.inst_.pipelines.background.sync(material, opacity, blur); self.inst_.pipelines.world.sync(material);
+    }
+    // cc:141-171. Always sync volume pipeline, even null/failed/queued material.
+    fn sync_volume(&mut self, handle: &WorldHandle, wait_ready: bool) {
+        let world = if self.inst_.use_studio_light() { None } else { self.inst_.scene.world };
+        let mut material = None;
+        if world.is_some() && world.nodetree.is_some() { material = Some(self.inst_.shaders.world_shader_get(pointer_value(world), world.nodetree, MAT_PIPE_VOLUME_MATERIAL, !wait_ready)); }
+        let previous = self.has_volume_;
+        if material.is_some() && GPU_material_status(material) == GPU_MAT_SUCCESS {
+            self.has_volume_ = GPU_material_has_volume_output(material);
+            self.has_volume_scatter_ = GPU_material_flag_get(material, GPU_MATFLAG_VOLUME_SCATTER);
+            self.has_volume_absorption_ = GPU_material_flag_get(material, GPU_MATFLAG_VOLUME_ABSORPTION);
+        } else { self.has_volume_ = false; self.has_volume_absorption_ = false; self.has_volume_scatter_ = false; }
+        self.inst_.pipelines.world_volume.sync(material);
+        if self.has_volume_ || previous { self.inst_.volume.world_sync(handle); }
+    }
+    // hh:68-118. No fabricated world-property defaults.
+    pub fn has_volume(&self) -> bool { self.has_volume_ }
+    pub fn has_volume_absorption(&self) -> bool { self.has_volume_absorption_ }
+    pub fn has_volume_scatter(&self) -> bool { self.has_volume_scatter_ }
+    pub fn is_ready(&self) -> bool { self.is_ready_ }
+    pub fn sun_angle(&mut self) -> f32 { self.scene_world_get().sun_angle }
+    pub fn sun_shadow_max_resolution(&mut self) -> f32 { self.scene_world_get().sun_shadow_maximum_resolution }
+    pub fn sun_shadow_filter_radius(&mut self) -> f32 { self.scene_world_get().sun_shadow_filter_radius }
+    pub fn sun_shadow_jitter_overblur(&mut self) -> f32 { self.scene_world_get().sun_shadow_jitter_overblur }
+    pub fn use_sun_shadow(&mut self) -> bool { self.scene_world_get().flag & WO_USE_SUN_SHADOW != 0 }
+    pub fn use_sun_shadow_jitter(&mut self) -> bool { self.scene_world_get().flag & WO_USE_SUN_SHADOW_JITTER != 0 }
+}

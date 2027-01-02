@@ -1,0 +1,860 @@
+// SPDX-FileCopyrightText: 2021 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/eevee_depth_of_field.{hh,cc}
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+use super::dependencies::*;
+
+impl DepthOfField {
+    // cc181-214. Exact order of disk sample, polygon remap and matrix modification.
+    pub fn jitter_apply(&mut self, winmat: &mut Float4x4, viewmat: &mut Float4x4) {
+        if self.jitter_radius_ == 0.0 { return; }
+        let mut radius = cpp_uninitialized::<f32>();
+        let mut theta = cpp_uninitialized::<f32>();
+        self.inst_.sampling.dof_disk_sample_get(&mut radius, &mut theta);
+        if self.data_.bokeh_blades >= 3.0 {
+            theta = circle_to_polygon_angle(self.data_.bokeh_blades, theta);
+            radius *= circle_to_polygon_radius(self.data_.bokeh_blades, theta);
+        }
+        radius *= self.jitter_radius_;
+        theta += self.data_.bokeh_rotation;
+        let mut sample = Float2::new(radius * cosf(theta), radius * sinf(theta));
+        sample *= self.data_.bokeh_anisotropic_scale;
+        let mut jitter = Float3::new(sample.x, sample.y, -self.focus_distance_);
+        let mut center = Float3::new(0.0, 0.0, -self.focus_distance_);
+        mul_project_m4_v3(winmat.ptr(), &mut jitter);
+        mul_project_m4_v3(winmat.ptr(), &mut center);
+        let is_ortho = winmat[2][3] != -1.0;
+        if is_ortho { sample *= self.focus_distance_; }
+        sub_v2_v2(matrix_column_pointer(viewmat, 3), sample);
+        add_v2_v2(matrix_column_pointer(winmat, 2), center - jitter);
+    }
+    // cc478-494. Four exact offsets, computed weights, not an approximate sample table.
+    fn update_sample_table(&mut self) {
+        let mut subpixel_offset = self.inst_.film.pixel_jitter_get();
+        subpixel_offset *= 0.5;
+        let plus_offsets: [Int2; 4] = [Int2::new(-1, 0), Int2::new(0, -1), Int2::new(1, 0), Int2::new(0, 1)];
+        let radius: f32 = 1.5;
+        let mut i = 0;
+        for offset in plus_offsets {
+            let pixel_ofs = Float2::from(offset) - subpixel_offset;
+            self.data_.filter_samples_weight[i] = film_filter_weight(radius, length_squared(pixel_ofs));
+            i += 1;
+        }
+        self.data_.filter_center_weight = film_filter_weight(radius, length_squared(subpixel_offset));
+    }
+}
+pub struct DepthOfFieldBuffer { pub stabilize_history_tx_: TextureFromPool }
+impl DepthOfFieldBuffer { pub fn construct_in_place(out: PlacementPointer<Self>) { out.write_field("stabilize_history_tx_", TextureFromPool::new("dof_taa")); } }
+pub type DepthOfFieldScatterListBuf = StorageArrayBuffer<ScatterRect, 16, true>;
+pub type DepthOfFieldDataBuf = UniformBuffer<DepthOfFieldData>;
+pub struct DepthOfField {
+    inst_: InstancePointer,
+    input_color_tx_: Option<GPUTexturePointer>,
+    output_color_tx_: Option<GPUTexturePointer>,
+    bokeh_gather_lut_tx_: TextureFromPool,
+    bokeh_resolve_lut_tx_: TextureFromPool,
+    bokeh_scatter_lut_tx_: TextureFromPool,
+    bokeh_lut_ps_: PassSimple,
+    setup_coc_tx_: TextureFromPool,
+    setup_color_tx_: TextureFromPool,
+    dispatch_setup_size_: Int3,
+    setup_ps_: PassSimple,
+    reduced_coc_tx_: TextureFromPool,
+    reduced_color_tx_: TextureFromPool,
+    reduced_coc_mip_views_: [Option<GPUTexturePointer>; DOF_MIP_COUNT],
+    reduced_color_mip_views_: [Option<GPUTexturePointer>; DOF_MIP_COUNT],
+    stabilize_output_tx_: TextureFromPool,
+    stabilize_input_: Option<GPUTexturePointer>,
+    stabilize_valid_history_: bool32_t,
+    dispatch_stabilize_size_: Int3,
+    stabilize_ps_: PassSimple,
+    downsample_tx_: TextureFromPool,
+    dispatch_downsample_size_: Int3,
+    downsample_ps_: PassSimple,
+    scatter_fg_list_buf_: DepthOfFieldScatterListBuf,
+    scatter_bg_list_buf_: DepthOfFieldScatterListBuf,
+    scatter_fg_indirect_buf_: DrawIndirectBuf,
+    scatter_bg_indirect_buf_: DrawIndirectBuf,
+    dispatch_reduce_size_: Int3,
+    reduce_ps_: PassSimple,
+    tiles_fg_tx_: SwapChain<TextureFromPool, 2>,
+    tiles_bg_tx_: SwapChain<TextureFromPool, 2>,
+    dispatch_tiles_flatten_size_: Int3,
+    tiles_flatten_ps_: PassSimple,
+    tiles_dilate_ring_count_: i32,
+    tiles_dilate_ring_width_mul_: i32,
+    dispatch_tiles_dilate_size_: Int3,
+    tiles_dilate_minmax_ps_: PassSimple,
+    tiles_dilate_minabs_ps_: PassSimple,
+    color_bg_tx_: SwapChain<TextureFromPool, 2>,
+    color_fg_tx_: SwapChain<TextureFromPool, 2>,
+    weight_bg_tx_: SwapChain<TextureFromPool, 2>,
+    weight_fg_tx_: SwapChain<TextureFromPool, 2>,
+    occlusion_tx_: TextureFromPool,
+    dispatch_gather_size_: Int3,
+    gather_fg_ps_: PassSimple,
+    gather_bg_ps_: PassSimple,
+    hole_fill_color_tx_: TextureFromPool,
+    hole_fill_weight_tx_: TextureFromPool,
+    hole_fill_ps_: PassSimple,
+    dispatch_filter_size_: Int3,
+    filter_fg_ps_: PassSimple,
+    filter_bg_ps_: PassSimple,
+    scatter_fg_fb_: Framebuffer,
+    scatter_bg_fb_: Framebuffer,
+    scatter_fg_ps_: PassSimple,
+    scatter_bg_ps_: PassSimple,
+    resolve_stable_color_tx_: Option<GPUTexturePointer>,
+    dispatch_resolve_size_: Int3,
+    resolve_ps_: PassSimple,
+    data_: DepthOfFieldDataBuf,
+    user_overblur_: f32,
+    fx_max_coc_: f32,
+    do_jitter_: bool,
+    use_bokeh_lut_: bool,
+    fx_radius_: f32,
+    jitter_radius_: f32,
+    focus_distance_: f32,
+    extent_: Int2,
+    enabled_: bool,
+}
+impl DepthOfField {
+    // Source static constexpr sampler intent; native constexpr construction unresolved.
+    const no_filter: GPUSamplerState = GPUSamplerState::default_sampler();
+    const with_filter: GPUSamplerState = GPUSamplerState::from_filtering(GPU_SAMPLER_FILTERING_LINEAR);
+    pub fn construct_in_place(out: PlacementPointer<Self>, inst: InstancePointer) {
+        out.write_field("inst_", inst);
+        out.write_field("input_color_tx_", None);
+        out.write_field("output_color_tx_", None);
+        out.write_field("bokeh_gather_lut_tx_", TextureFromPool::new("dof_bokeh_gather_lut"));
+        out.write_field("bokeh_resolve_lut_tx_", TextureFromPool::new("dof_bokeh_resolve_lut"));
+        out.write_field("bokeh_scatter_lut_tx_", TextureFromPool::new("dof_bokeh_scatter_lut"));
+        out.write_field("bokeh_lut_ps_", PassSimple::new("BokehLut"));
+        out.write_field("setup_coc_tx_", TextureFromPool::new("dof_setup_coc"));
+        out.write_field("setup_color_tx_", TextureFromPool::new("dof_setup_color"));
+        out.write_field("dispatch_setup_size_", Int3::splat(-1));
+        out.write_field("setup_ps_", PassSimple::new("Setup"));
+        out.write_field("reduced_coc_tx_", TextureFromPool::new("dof_reduced_coc"));
+        out.write_field("reduced_color_tx_", TextureFromPool::new("dof_reduced_color"));
+        out.default_construct_field("reduced_coc_mip_views_");
+        out.default_construct_field("reduced_color_mip_views_");
+        out.write_field("stabilize_output_tx_", TextureFromPool::new("dof_taa"));
+        out.write_field("stabilize_input_", None);
+        out.write_field("stabilize_valid_history_", false);
+        out.write_field("dispatch_stabilize_size_", Int3::splat(-1));
+        out.write_field("stabilize_ps_", PassSimple::new("Stabilize"));
+        out.write_field("downsample_tx_", TextureFromPool::new("dof_downsample"));
+        out.write_field("dispatch_downsample_size_", Int3::splat(-1));
+        out.write_field("downsample_ps_", PassSimple::new("Downsample"));
+        out.default_construct_field("scatter_fg_list_buf_");
+        out.default_construct_field("scatter_bg_list_buf_");
+        out.default_construct_field("scatter_fg_indirect_buf_");
+        out.default_construct_field("scatter_bg_indirect_buf_");
+        out.write_field("dispatch_reduce_size_", Int3::splat(-1));
+        out.write_field("reduce_ps_", PassSimple::new("Reduce"));
+        out.default_construct_field("tiles_fg_tx_");
+        out.default_construct_field("tiles_bg_tx_");
+        out.write_field("dispatch_tiles_flatten_size_", Int3::splat(-1));
+        out.write_field("tiles_flatten_ps_", PassSimple::new("TilesFlatten"));
+        out.write_field("tiles_dilate_ring_count_", -1);
+        out.write_field("tiles_dilate_ring_width_mul_", -1);
+        out.write_field("dispatch_tiles_dilate_size_", Int3::splat(-1));
+        out.write_field("tiles_dilate_minmax_ps_", PassSimple::new("TilesDilateMinmax"));
+        out.write_field("tiles_dilate_minabs_ps_", PassSimple::new("TilesDilateMinabs"));
+        out.default_construct_field("color_bg_tx_");
+        out.default_construct_field("color_fg_tx_");
+        out.default_construct_field("weight_bg_tx_");
+        out.default_construct_field("weight_fg_tx_");
+        out.write_field("occlusion_tx_", TextureFromPool::new("dof_occlusion"));
+        out.write_field("dispatch_gather_size_", Int3::splat(-1));
+        out.write_field("gather_fg_ps_", PassSimple::new("GatherFg"));
+        out.write_field("gather_bg_ps_", PassSimple::new("GatherBg"));
+        out.write_field("hole_fill_color_tx_", TextureFromPool::new("dof_color_hole_fill"));
+        out.write_field("hole_fill_weight_tx_", TextureFromPool::new("dof_weight_hole_fill"));
+        out.write_field("hole_fill_ps_", PassSimple::new("HoleFill"));
+        out.write_field("dispatch_filter_size_", Int3::splat(-1));
+        out.write_field("filter_fg_ps_", PassSimple::new("FilterFg"));
+        out.write_field("filter_bg_ps_", PassSimple::new("FilterBg"));
+        out.write_field("scatter_fg_fb_", Framebuffer::new("dof_scatter_fg"));
+        out.write_field("scatter_bg_fb_", Framebuffer::new("dof_scatter_bg"));
+        out.write_field("scatter_fg_ps_", PassSimple::new("ScatterFg"));
+        out.write_field("scatter_bg_ps_", PassSimple::new("ScatterBg"));
+        out.write_field("resolve_stable_color_tx_", None);
+        out.write_field("dispatch_resolve_size_", Int3::splat(-1));
+        out.write_field("resolve_ps_", PassSimple::new("Resolve"));
+        out.default_construct_field("data_");
+        out.write_field("user_overblur_", 0.0);
+        out.write_field("fx_max_coc_", 0.0);
+        out.write_field("do_jitter_", false);
+        out.write_field("use_bokeh_lut_", false);
+        out.write_field("fx_radius_", 0.0);
+        out.write_field("jitter_radius_", 0.0);
+        out.write_field("focus_distance_", 0.0);
+        out.write_field("extent_", Int2::splat(0));
+        out.write_field("enabled_", false);
+    }
+    // Explicit source empty destructor body, not member Drop implementation.
+    pub fn destruct_body(&mut self) {}
+    pub fn postfx_enabled(&self) -> bool { self.fx_radius_ > 0.0 }
+    pub fn enabled(&self) -> bool { self.enabled_ }
+    // cc44-69. Complete source method; helper dependencies remain pending.
+    pub fn init(&mut self) {
+  let sce_eevee = &self.inst_.scene.eevee;
+  let camera_object_eval = self.inst_.camera_eval_object;
+  let camera = if camera_object_eval.is_some() && camera_object_eval.type == OB_CAMERA { Some(reinterpret_camera_pointer(camera_object_eval.data)) } else { None };
+
+
+  self.enabled_ = camera.is_some() && (camera.dof.flag & CAM_DOF_ENABLED) != 0 && camera.type != CAM_PANO;
+
+  if (self.enabled_ == false) {
+
+    self.data_.scatter_color_threshold = -1.0;
+    return;
+  }
+
+  let mut sce_flag = sce_eevee.flag;
+  self.do_jitter_ = (sce_flag & SCE_EEVEE_DOF_JITTER) != 0;
+  self.user_overblur_ = sce_eevee.bokeh_overblur / 100.0;
+  self.fx_max_coc_ = sce_eevee.bokeh_max_size;
+  self.data_.scatter_color_threshold = sce_eevee.bokeh_threshold;
+  self.data_.scatter_neighbor_max_color = sce_eevee.bokeh_neighbor_max;
+  self.data_.bokeh_blades = camera.dof.aperture_blades as f32;
+    }
+    // cc71-179. Complete source method; helper dependencies remain pending.
+    pub fn sync(&mut self) {
+  let camera = &self.inst_.camera;
+  let camera_object_eval = self.inst_.camera_eval_object;
+  let camera_data = if camera_object_eval.is_some() && camera_object_eval.type == OB_CAMERA { Some(reinterpret_camera_pointer(camera_object_eval.data)) } else { None };
+
+  if (self.inst_.debug_mode == DEBUG_DOF_PLANES) {
+
+    self.inst_.info_append(
+        "Debug Mode: Depth Of Field Buffers\n"
+        " - Purple: Gap Fill\n"
+        " - Blue: Background\n"
+        " - Red: Slight Out Of Focus\n"
+        " - Yellow: In Focus\n"
+        " - Green: Foreground\n");
+  }
+
+  if (self.enabled_ == false) {
+    self.jitter_radius_ = 0.0;
+    self.fx_radius_ = 0.0;
+    return;
+  }
+
+  let anisotropic_scale = Float2::new(clamp_f(1.0 / camera_data.dof.aperture_ratio, 1e-5, 1.0),
+                              clamp_f(camera_data.dof.aperture_ratio, 1e-5, 1.0));
+  self.data_.bokeh_anisotropic_scale = anisotropic_scale;
+  self.data_.bokeh_rotation = camera_data.dof.aperture_rotation;
+  self.focus_distance_ = BKE_camera_object_dof_distance(camera_object_eval);
+  self.data_.bokeh_anisotropic_scale_inv = 1.0 / self.data_.bokeh_anisotropic_scale;
+
+  let mut fstop = max_ff(camera_data.dof.aperture_fstop, 1e-5);
+
+  let mut aperture = 1.0 / (2.0 * fstop);
+  if (camera.is_perspective()) {
+    aperture *= camera_data.lens * 1e-3;
+  }
+
+  if (camera.is_orthographic()) {
+
+    aperture *= 0.04;
+  }
+
+  if (camera_data.dof.aperture_ratio < 1.0) {
+
+    aperture /= max_ff(camera_data.dof.aperture_ratio, 1e-5);
+  }
+
+  let mut jitter_radius = cpp_uninitialized::<f32>(); let mut fx_radius = cpp_uninitialized::<f32>();
+
+
+  if (self.do_jitter_ && (self.inst_.sampling.dof_ring_count_get() > 0) && !camera.is_panoramic() &&
+      !self.inst_.is_viewport())
+  {
+
+    let mut minimal_overblur = 1.0 / sqrtf(self.inst_.sampling.dof_sample_count_get());
+
+    fx_radius = (minimal_overblur + self.user_overblur_) * aperture;
+
+    jitter_radius = max_ff(0.0, aperture - fx_radius);
+  }
+  else {
+    jitter_radius = 0.0;
+    fx_radius = aperture;
+  }
+
+
+  if (self.fx_max_coc_ <= 0.5) {
+    fx_radius = 0.0;
+  }
+
+  self.jitter_radius_ = jitter_radius;
+  self.fx_radius_ = fx_radius;
+
+  if (self.fx_radius_ == 0.0) {
+    return;
+  }
+
+  let mut max_render_res = self.inst_.film.render_extent_get();
+  let mut half_render_res = divide_ceil(max_render_res, Int2::splat(2));
+  let mut reduce_size = ceil_to_multiple(half_render_res, Int2::splat(DOF_REDUCE_GROUP_SIZE));
+
+  self.data_.gather_uv_fac = 1.0 / Float2::from(reduce_size);
+
+
+  self.data_.scatter_max_rect = (reduce_size.x * reduce_size.y / 4) / 2;
+  self.scatter_fg_list_buf_.resize(self.data_.scatter_max_rect);
+  self.scatter_bg_list_buf_.resize(self.data_.scatter_max_rect);
+
+  self.bokeh_lut_pass_sync();
+  self.setup_pass_sync();
+  self.stabilize_pass_sync();
+  self.downsample_pass_sync();
+  self.reduce_pass_sync();
+  self.tiles_flatten_pass_sync();
+  self.tiles_dilate_pass_sync();
+  self.gather_pass_sync();
+  self.filter_pass_sync();
+  self.scatter_pass_sync();
+  self.hole_fill_pass_sync();
+  self.resolve_pass_sync();
+    }
+}
+
+impl DepthOfField {
+    // cc222-240. Entire source helper; native retained bindings unresolved.
+    fn bokeh_lut_pass_sync(&mut self) {
+  let has_anisotropy = self.data_.bokeh_anisotropic_scale != Float2::splat(1.0);
+  if (!has_anisotropy && (self.data_.bokeh_blades == 0.0)) {
+
+    self.use_bokeh_lut_ = false;
+    return;
+  }
+  self.use_bokeh_lut_ = true;
+
+
+  self.bokeh_lut_ps_.init();
+  self.bokeh_lut_ps_.shader_set(self.inst_.shaders.static_shader_get(DOF_BOKEH_LUT));
+  self.bokeh_lut_ps_.bind_ubo("dof_buf", self.data_);
+  self.bokeh_lut_ps_.bind_image("out_gather_lut_img", &self.bokeh_gather_lut_tx_);
+  self.bokeh_lut_ps_.bind_image("out_scatter_lut_img", &self.bokeh_scatter_lut_tx_);
+  self.bokeh_lut_ps_.bind_image("out_resolve_lut_img", &self.bokeh_resolve_lut_tx_);
+  self.bokeh_lut_ps_.dispatch(Int3::new(1, 1, 1));
+    }
+    // cc242-255. Entire source helper; native retained bindings unresolved.
+    fn setup_pass_sync(&mut self) {
+  let render_buffers = &self.inst_.render_buffers;
+
+  self.setup_ps_.init();
+  self.setup_ps_.shader_set(self.inst_.shaders.static_shader_get(DOF_SETUP));
+  self.setup_ps_.bind_texture("color_tx", &self.input_color_tx_, Self::no_filter);
+  self.setup_ps_.bind_texture("depth_tx", &render_buffers.depth_tx, Self::no_filter);
+  self.setup_ps_.bind_ubo("dof_buf", self.data_);
+  self.setup_ps_.bind_image("out_color_img", &self.setup_color_tx_);
+  self.setup_ps_.bind_image("out_coc_img", &self.setup_coc_tx_);
+  self.setup_ps_.dispatch(&self.dispatch_setup_size_);
+  self.setup_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH);
+    }
+    // cc257-280. Entire source helper; native retained bindings unresolved.
+    fn stabilize_pass_sync(&mut self) {
+  let render_buffers = &self.inst_.render_buffers;
+  let velocity = &self.inst_.velocity;
+
+  self.stabilize_ps_.init();
+  self.stabilize_ps_.shader_set(self.inst_.shaders.static_shader_get(DOF_STABILIZE));
+  self.stabilize_ps_.bind_ubo("camera_prev", deref_camera_step(velocity.camera_steps[STEP_PREVIOUS]));
+  self.stabilize_ps_.bind_ubo("camera_curr", deref_camera_step(velocity.camera_steps[STEP_CURRENT]));
+
+  self.stabilize_ps_.bind_ubo("camera_next", deref_camera_step(velocity.camera_steps[STEP_PREVIOUS]));
+  self.stabilize_ps_.bind_texture("coc_tx", &self.setup_coc_tx_, Self::no_filter);
+  self.stabilize_ps_.bind_texture("color_tx", &self.setup_color_tx_, Self::no_filter);
+  self.stabilize_ps_.bind_texture("velocity_tx", &render_buffers.vector_tx, Self::no_filter);
+  self.stabilize_ps_.bind_texture("in_history_tx", &self.stabilize_input_, Self::with_filter);
+  self.stabilize_ps_.bind_texture("depth_tx", &render_buffers.depth_tx, Self::no_filter);
+  self.stabilize_ps_.bind_ubo("dof_buf", self.data_);
+  self.stabilize_ps_.push_constant("u_use_history", &self.stabilize_valid_history_, 1);
+  self.stabilize_ps_.bind_image("out_coc_img", &self.reduced_coc_mip_views_[0]);
+  self.stabilize_ps_.bind_image("out_color_img", &self.reduced_color_mip_views_[0]);
+  self.stabilize_ps_.bind_image("out_history_img", &self.stabilize_output_tx_);
+  self.stabilize_ps_.dispatch(&self.dispatch_stabilize_size_);
+  self.stabilize_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
+    }
+    // cc282-291. Entire source helper; native retained bindings unresolved.
+    fn downsample_pass_sync(&mut self) {
+  self.downsample_ps_.init();
+  self.downsample_ps_.shader_set(self.inst_.shaders.static_shader_get(DOF_DOWNSAMPLE));
+  self.downsample_ps_.bind_texture("color_tx", &self.reduced_color_mip_views_[0], Self::no_filter);
+  self.downsample_ps_.bind_texture("coc_tx", &self.reduced_coc_mip_views_[0], Self::no_filter);
+  self.downsample_ps_.bind_image("out_color_img", &self.downsample_tx_);
+  self.downsample_ps_.dispatch(&self.dispatch_downsample_size_);
+  self.downsample_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH);
+    }
+    // cc293-314. Entire source helper; native retained bindings unresolved.
+    fn reduce_pass_sync(&mut self) {
+  self.reduce_ps_.init();
+  self.reduce_ps_.shader_set(self.inst_.shaders.static_shader_get(DOF_REDUCE));
+  self.reduce_ps_.bind_ubo("dof_buf", self.data_);
+  self.reduce_ps_.bind_texture("downsample_tx", &self.downsample_tx_, Self::no_filter);
+  self.reduce_ps_.bind_ssbo("scatter_fg_list_buf", self.scatter_fg_list_buf_);
+  self.reduce_ps_.bind_ssbo("scatter_bg_list_buf", self.scatter_bg_list_buf_);
+  self.reduce_ps_.bind_ssbo("scatter_fg_indirect_buf", self.scatter_fg_indirect_buf_);
+  self.reduce_ps_.bind_ssbo("scatter_bg_indirect_buf", self.scatter_bg_indirect_buf_);
+  self.reduce_ps_.bind_image("inout_color_lod0_img", &self.reduced_color_mip_views_[0]);
+  self.reduce_ps_.bind_image("out_color_lod1_img", &self.reduced_color_mip_views_[1]);
+  self.reduce_ps_.bind_image("out_color_lod2_img", &self.reduced_color_mip_views_[2]);
+  self.reduce_ps_.bind_image("out_color_lod3_img", &self.reduced_color_mip_views_[3]);
+  self.reduce_ps_.bind_image("in_coc_lod0_img", &self.reduced_coc_mip_views_[0]);
+  self.reduce_ps_.bind_image("out_coc_lod1_img", &self.reduced_coc_mip_views_[1]);
+  self.reduce_ps_.bind_image("out_coc_lod2_img", &self.reduced_coc_mip_views_[2]);
+  self.reduce_ps_.bind_image("out_coc_lod3_img", &self.reduced_coc_mip_views_[3]);
+  self.reduce_ps_.dispatch(&self.dispatch_reduce_size_);
+
+  self.reduce_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_STORAGE);
+    }
+    // cc316-328. Entire source helper; native retained bindings unresolved.
+    fn tiles_flatten_pass_sync(&mut self) {
+  self.tiles_flatten_ps_.init();
+  self.tiles_flatten_ps_.shader_set(self.inst_.shaders.static_shader_get(DOF_TILES_FLATTEN));
+
+  self.tiles_flatten_ps_.bind_texture("coc_tx", &self.setup_coc_tx_, Self::no_filter);
+  self.tiles_flatten_ps_.bind_image("out_tiles_fg_img", &self.tiles_fg_tx_.current());
+  self.tiles_flatten_ps_.bind_image("out_tiles_bg_img", &self.tiles_bg_tx_.current());
+  self.tiles_flatten_ps_.dispatch(&self.dispatch_tiles_flatten_size_);
+  self.tiles_flatten_ps_.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
+    }
+    // cc330-346. Entire source helper; native retained bindings unresolved.
+    fn tiles_dilate_pass_sync(&mut self) {
+  for pass in 0..2 {
+    let drw_pass = if pass == 0 { &mut self.tiles_dilate_minmax_ps_ } else { &mut self.tiles_dilate_minabs_ps_ };
+    let sh_type = if pass == 0 { DOF_TILES_DILATE_MINMAX } else { DOF_TILES_DILATE_MINABS };
+    drw_pass.init();
+    drw_pass.shader_set(self.inst_.shaders.static_shader_get(sh_type));
+    drw_pass.bind_image("in_tiles_fg_img", &self.tiles_fg_tx_.previous());
+    drw_pass.bind_image("in_tiles_bg_img", &self.tiles_bg_tx_.previous());
+    drw_pass.bind_image("out_tiles_fg_img", &self.tiles_fg_tx_.current());
+    drw_pass.bind_image("out_tiles_bg_img", &self.tiles_bg_tx_.current());
+    drw_pass.push_constant("ring_count", &self.tiles_dilate_ring_count_, 1);
+    drw_pass.push_constant("ring_width_multiplier", &self.tiles_dilate_ring_width_mul_, 1);
+    drw_pass.dispatch(&self.dispatch_tiles_dilate_size_);
+    drw_pass.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
+  }
+    }
+}
+
+impl DepthOfField {
+    // cc348-378. Complete source helper; retained bindings/native ABI unresolved.
+    fn gather_pass_sync(&mut self) {
+  let gather_bilinear = GPUSamplerState::from_filtering(GPU_SAMPLER_FILTERING_MIPMAP | GPU_SAMPLER_FILTERING_LINEAR);
+  let gather_nearest = GPUSamplerState::from_filtering(GPU_SAMPLER_FILTERING_MIPMAP);
+
+  for pass in 0..2 {
+    let drw_pass = if pass == 0 { &mut self.gather_fg_ps_ } else { &mut self.gather_bg_ps_ };
+    let color_chain = if pass == 0 { &mut self.color_fg_tx_ } else { &mut self.color_bg_tx_ };
+    let weight_chain = if pass == 0 { &mut self.weight_fg_tx_ } else { &mut self.weight_bg_tx_ };
+    let sh_type = if pass == 0 { if self.use_bokeh_lut_ { DOF_GATHER_FOREGROUND_LUT } else { DOF_GATHER_FOREGROUND } } else { if self.use_bokeh_lut_ { DOF_GATHER_BACKGROUND_LUT } else { DOF_GATHER_BACKGROUND } };
+    drw_pass.init();
+    drw_pass.bind_resources(self.inst_.sampling);
+    drw_pass.shader_set(self.inst_.shaders.static_shader_get(sh_type));
+    drw_pass.bind_ubo("dof_buf", self.data_);
+    drw_pass.bind_texture("color_bilinear_tx", &self.reduced_color_tx_, gather_bilinear);
+    drw_pass.bind_texture("color_tx", &self.reduced_color_tx_, gather_nearest);
+    drw_pass.bind_texture("coc_tx", &self.reduced_coc_tx_, gather_nearest);
+    drw_pass.bind_image("in_tiles_fg_img", &self.tiles_fg_tx_.current());
+    drw_pass.bind_image("in_tiles_bg_img", &self.tiles_bg_tx_.current());
+    drw_pass.bind_image("out_color_img", &color_chain.current());
+    drw_pass.bind_image("out_weight_img", &weight_chain.current());
+    drw_pass.bind_image("out_occlusion_img", &self.occlusion_tx_);
+    drw_pass.bind_texture("bokeh_lut_tx", &self.bokeh_gather_lut_tx_);
+    drw_pass.dispatch(&self.dispatch_gather_size_);
+    drw_pass.barrier(GPU_BARRIER_TEXTURE_FETCH);
+  }
+    }
+    // cc380-395. Complete source helper; retained bindings/native ABI unresolved.
+    fn filter_pass_sync(&mut self) {
+  for pass in 0..2 {
+    let drw_pass = if pass == 0 { &mut self.filter_fg_ps_ } else { &mut self.filter_bg_ps_ };
+    let color_chain = if pass == 0 { &mut self.color_fg_tx_ } else { &mut self.color_bg_tx_ };
+    let weight_chain = if pass == 0 { &mut self.weight_fg_tx_ } else { &mut self.weight_bg_tx_ };
+    drw_pass.init();
+    drw_pass.shader_set(self.inst_.shaders.static_shader_get(DOF_FILTER));
+    drw_pass.bind_texture("color_tx", &color_chain.previous());
+    drw_pass.bind_texture("weight_tx", &weight_chain.previous());
+    drw_pass.bind_image("out_color_img", &color_chain.current());
+    drw_pass.bind_image("out_weight_img", &weight_chain.current());
+    drw_pass.dispatch(&self.dispatch_filter_size_);
+    drw_pass.barrier(GPU_BARRIER_TEXTURE_FETCH);
+  }
+    }
+    // cc397-419. Complete source helper; retained bindings/native ABI unresolved.
+    fn scatter_pass_sync(&mut self) {
+  for pass in 0..2 {
+    let drw_pass = if pass == 0 { &mut self.scatter_fg_ps_ } else { &mut self.scatter_bg_ps_ };
+    drw_pass.init();
+    drw_pass.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_BLEND_ADD_FULL);
+    drw_pass.shader_set(self.inst_.shaders.static_shader_get(DOF_SCATTER));
+    drw_pass.bind_ubo("dof_buf", self.data_);
+    drw_pass.push_constant("use_bokeh_lut", self.use_bokeh_lut_);
+    drw_pass.bind_texture("bokeh_lut_tx", &self.bokeh_scatter_lut_tx_);
+    drw_pass.bind_texture("occlusion_tx", &self.occlusion_tx_);
+    if (pass == 0) {
+      drw_pass.bind_ssbo("scatter_list_buf", self.scatter_fg_list_buf_);
+      drw_pass.draw_procedural_indirect(GPU_PRIM_TRI_STRIP, self.scatter_fg_indirect_buf_);
+
+      drw_pass.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
+    }
+    else {
+      drw_pass.bind_ssbo("scatter_list_buf", self.scatter_bg_list_buf_);
+      drw_pass.draw_procedural_indirect(GPU_PRIM_TRI_STRIP, self.scatter_bg_indirect_buf_);
+    }
+  }
+    }
+    // cc421-440. Complete source helper; retained bindings/native ABI unresolved.
+    fn hole_fill_pass_sync(&mut self) {
+  let gather_bilinear = GPUSamplerState::from_filtering(GPU_SAMPLER_FILTERING_MIPMAP | GPU_SAMPLER_FILTERING_LINEAR);
+  let gather_nearest = GPUSamplerState::from_filtering(GPU_SAMPLER_FILTERING_MIPMAP);
+
+  self.hole_fill_ps_.init();
+  self.hole_fill_ps_.bind_resources(self.inst_.sampling);
+  self.hole_fill_ps_.shader_set(self.inst_.shaders.static_shader_get(DOF_GATHER_HOLE_FILL));
+  self.hole_fill_ps_.bind_ubo("dof_buf", self.data_);
+  self.hole_fill_ps_.bind_texture("color_bilinear_tx", &self.reduced_color_tx_, gather_bilinear);
+  self.hole_fill_ps_.bind_texture("color_tx", &self.reduced_color_tx_, gather_nearest);
+  self.hole_fill_ps_.bind_texture("coc_tx", &self.reduced_coc_tx_, gather_nearest);
+  self.hole_fill_ps_.bind_image("in_tiles_fg_img", &self.tiles_fg_tx_.current());
+  self.hole_fill_ps_.bind_image("in_tiles_bg_img", &self.tiles_bg_tx_.current());
+  self.hole_fill_ps_.bind_image("out_color_img", &self.hole_fill_color_tx_);
+  self.hole_fill_ps_.bind_image("out_weight_img", &self.hole_fill_weight_tx_);
+  self.hole_fill_ps_.dispatch(&self.dispatch_gather_size_);
+  self.hole_fill_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH);
+    }
+    // cc442-470. Complete source helper; retained bindings/native ABI unresolved.
+    fn resolve_pass_sync(&mut self) {
+  let with_filter = GPUSamplerState::from_filtering(GPU_SAMPLER_FILTERING_LINEAR);
+  let render_buffers = &self.inst_.render_buffers;
+  let sh = self.inst_.shaders.static_shader_get(if self.use_bokeh_lut_ { DOF_RESOLVE_LUT } else { DOF_RESOLVE });
+
+  self.resolve_ps_.init();
+  self.resolve_ps_.specialize_constant(sh, "do_debug_color", self.inst_.debug_mode == DEBUG_DOF_PLANES);
+  self.resolve_ps_.shader_set(sh);
+  self.resolve_ps_.bind_ubo("dof_buf", self.data_);
+  self.resolve_ps_.bind_texture("depth_tx", &render_buffers.depth_tx, Self::no_filter);
+  self.resolve_ps_.bind_texture("color_tx", &self.input_color_tx_, Self::no_filter);
+  self.resolve_ps_.bind_texture("stable_color_tx", &self.resolve_stable_color_tx_, Self::no_filter);
+  self.resolve_ps_.bind_texture("color_bg_tx", &self.color_bg_tx_.current(), with_filter);
+  self.resolve_ps_.bind_texture("color_fg_tx", &self.color_fg_tx_.current(), with_filter);
+  self.resolve_ps_.bind_image("in_tiles_fg_img", &self.tiles_fg_tx_.current());
+  self.resolve_ps_.bind_image("in_tiles_bg_img", &self.tiles_bg_tx_.current());
+  self.resolve_ps_.bind_texture("weight_bg_tx", &self.weight_bg_tx_.current());
+  self.resolve_ps_.bind_texture("weight_fg_tx", &self.weight_fg_tx_.current());
+  self.resolve_ps_.bind_texture("color_hole_fill_tx", &self.hole_fill_color_tx_);
+  self.resolve_ps_.bind_texture("weight_hole_fill_tx", &self.hole_fill_weight_tx_);
+  self.resolve_ps_.bind_texture("bokeh_lut_tx", &self.bokeh_resolve_lut_tx_);
+  self.resolve_ps_.bind_image("out_color_img", &self.output_color_tx_);
+  self.resolve_ps_.bind_resources(self.inst_.sampling);
+  self.resolve_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH);
+  self.resolve_ps_.dispatch(&self.dispatch_resolve_size_);
+  self.resolve_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH);
+    }
+}
+
+impl DepthOfField {
+    // cc496-801. Full source method; native numeric/pointer/pool adapters unresolved.
+    pub fn render(&mut self, view: &mut View, input_tx: GPUTexturePointerPointer, output_tx: GPUTexturePointerPointer, dof_buffer: &mut DepthOfFieldBuffer) {
+  if (self.fx_radius_ == 0.0) {
+    return;
+  }
+
+  self.input_color_tx_ = dereference_texture_pointer(Some(input_tx));
+  self.output_color_tx_ = dereference_texture_pointer(Some(output_tx));
+  self.extent_ = Int2::new(GPU_texture_width(self.input_color_tx_), GPU_texture_height(self.input_color_tx_));
+
+  {
+    let cam_data = &self.inst_.camera.data_get();
+    self.data_.camera_type = cam_data.type;
+
+    let mut jitter = Float3::new(self.fx_radius_, 0.0, -self.focus_distance_);
+    let mut center = Float3::new(0.0, 0.0, -self.focus_distance_);
+    mul_project_m4_v3(cam_data.winmat.ptr(), &mut jitter);
+    mul_project_m4_v3(cam_data.winmat.ptr(), &mut center);
+
+    if (self.inst_.camera.is_orthographic()) {
+      self.data_.coc_mul = (center[0] - jitter[0]) * 0.5 * self.extent_[0];
+      self.data_.coc_bias = self.focus_distance_ * self.data_.coc_mul;
+    }
+    else {
+      self.data_.coc_bias = -(center[0] - jitter[0]) * 0.5 * self.extent_[0];
+      self.data_.coc_mul = self.focus_distance_ * self.data_.coc_bias;
+    }
+
+    let mut min_fg_coc = coc_radius_from_camera_depth(self.data_, -cam_data.clip_near);
+    let mut max_bg_coc = coc_radius_from_camera_depth(self.data_, -cam_data.clip_far);
+    if (self.data_.camera_type != CAMERA_ORTHO) {
+
+      max_bg_coc = self.data_.coc_bias;
+    }
+
+    self.data_.coc_abs_max = min_ff(max_ff(fabsf(min_fg_coc), fabsf(max_bg_coc)), self.fx_max_coc_);
+
+    self.data_.scatter_coc_threshold = 4.0;
+
+    self.update_sample_table();
+
+    self.data_.push_update();
+  }
+
+
+  {
+    let mut max_render_res = self.inst_.film.render_extent_get();
+    let mut half_render_res = divide_ceil(max_render_res, Int2::splat(2));
+    let mut reduce_size = ceil_to_multiple(half_render_res, Int2::splat(DOF_REDUCE_GROUP_SIZE));
+
+
+    let mut usage = GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_ATTACHMENT |
+                             GPU_TEXTURE_USAGE_SHADER_WRITE;
+    self.reduced_color_tx_.acquire_2d(
+        reduce_size, TextureFormat::SFLOAT_16_16_16_16, usage, DOF_MIP_COUNT);
+    self.reduced_coc_tx_.acquire_2d(reduce_size, TextureFormat::SFLOAT_16, usage, DOF_MIP_COUNT);
+
+
+    self.reduced_color_tx_.ensure_mip_views();
+    self.reduced_coc_tx_.ensure_mip_views();
+    for (let mut i = 0; i < DOF_MIP_COUNT; ++i) {
+      self.reduced_color_mip_views_[i] = self.reduced_color_tx_.mip_view(i);
+      self.reduced_coc_mip_views_[i] = self.reduced_coc_tx_.mip_view(i);
+    }
+  }
+
+  let mut half_res = divide_ceil(self.extent_, Int2::splat(2));
+  let mut quarter_res = divide_ceil(self.extent_, Int2::splat(4));
+  let mut tile_res = divide_ceil(half_res, Int2::splat(DOF_TILES_SIZE));
+
+  self.dispatch_setup_size_ = Int3::from_xy_z(divide_ceil(half_res, Int2::splat(DOF_DEFAULT_GROUP_SIZE)), 1);
+  self.dispatch_stabilize_size_ = Int3::from_xy_z(divide_ceil(half_res, Int2::splat(DOF_STABILIZE_GROUP_SIZE)), 1);
+  self.dispatch_downsample_size_ = Int3::from_xy_z(divide_ceil(quarter_res, Int2::splat(DOF_DEFAULT_GROUP_SIZE)), 1);
+  self.dispatch_reduce_size_ = Int3::from_xy_z(divide_ceil(half_res, Int2::splat(DOF_REDUCE_GROUP_SIZE)), 1);
+  self.dispatch_tiles_flatten_size_ = Int3::from_xy_z(divide_ceil(half_res, Int2::splat(DOF_TILES_SIZE)), 1);
+  self.dispatch_tiles_dilate_size_ = int3(
+      divide_ceil(tile_res, Int2::splat(DOF_TILES_DILATE_GROUP_SIZE)), 1);
+  self.dispatch_gather_size_ = Int3::from_xy_z(divide_ceil(half_res, Int2::splat(DOF_GATHER_GROUP_SIZE)), 1);
+  self.dispatch_filter_size_ = Int3::from_xy_z(divide_ceil(half_res, Int2::splat(DOF_FILTER_GROUP_SIZE)), 1);
+  self.dispatch_resolve_size_ = Int3::from_xy_z(divide_ceil(self.extent_, Int2::splat(DOF_RESOLVE_GROUP_SIZE)), 1);
+
+  if (GPU_type_matches_ex(GPU_DEVICE_ATI, GPU_OS_UNIX, GPU_DRIVER_ANY, GPU_BACKEND_OPENGL)) {
+
+    GPU_flush();
+  }
+
+  GPU_debug_group_begin("Depth of Field");
+
+  let drw = dereference_manager(self.inst_.manager);
+
+  let mut usage_readwrite = GPU_TEXTURE_USAGE_SHADER_READ |
+                                               GPU_TEXTURE_USAGE_SHADER_WRITE;
+  let mut usage_readwrite_attach = usage_readwrite |
+                                                      GPU_TEXTURE_USAGE_ATTACHMENT;
+  {
+    GPU_debug_group_begin("Setup");
+    {
+      self.bokeh_gather_lut_tx_.acquire_2d(Int2::splat(DOF_BOKEH_LUT_SIZE), TextureFormat::SFLOAT_16_16);
+      self.bokeh_scatter_lut_tx_.acquire_2d(Int2::splat(DOF_BOKEH_LUT_SIZE), TextureFormat::SFLOAT_16);
+      self.bokeh_resolve_lut_tx_.acquire_2d(Int2::splat(DOF_MAX_SLIGHT_FOCUS_RADIUS * 2 + 1),
+                                       TextureFormat::SFLOAT_16);
+
+      if (self.use_bokeh_lut_) {
+        drw.submit(self.bokeh_lut_ps_, view);
+      }
+    }
+    {
+      self.setup_color_tx_.acquire_2d(
+          half_res, TextureFormat::SFLOAT_16_16_16_16, usage_readwrite);
+      self.setup_coc_tx_.acquire_2d(half_res, TextureFormat::SFLOAT_16);
+
+      drw.submit(self.setup_ps_, view);
+    }
+    {
+      self.stabilize_output_tx_.acquire_2d(half_res, TextureFormat::SFLOAT_16_16_16_16);
+      self.stabilize_valid_history_ = !dof_buffer.stabilize_history_tx_.acquire_2d(
+          half_res, TextureFormat::SFLOAT_16_16_16_16);
+
+      if (self.stabilize_valid_history_ == false) {
+
+        dof_buffer.stabilize_history_tx_.clear(Float4::splat(0.0));
+      }
+
+      self.stabilize_input_ = dof_buffer.stabilize_history_tx_;
+
+      drw.submit(self.stabilize_ps_, view);
+
+
+      TextureFromPool::swap(self.stabilize_output_tx_, dof_buffer.stabilize_history_tx_);
+      dof_buffer.stabilize_history_tx_.retain();
+
+      self.stabilize_output_tx_.release();
+      self.setup_color_tx_.release();
+    }
+    {
+      GPU_debug_group_begin("Tile Prepare");
+
+
+      self.tiles_fg_tx_.previous().acquire_2d(
+          tile_res, TextureFormat::UFLOAT_11_11_10, usage_readwrite);
+      self.tiles_bg_tx_.previous().acquire_2d(
+          tile_res, TextureFormat::UFLOAT_11_11_10, usage_readwrite);
+      self.tiles_fg_tx_.current().acquire_2d(
+          tile_res, TextureFormat::UFLOAT_11_11_10, usage_readwrite);
+      self.tiles_bg_tx_.current().acquire_2d(
+          tile_res, TextureFormat::UFLOAT_11_11_10, usage_readwrite);
+
+      drw.submit(self.tiles_flatten_ps_, view);
+
+
+      self.setup_coc_tx_.release();
+
+
+      let mut error_multiplier = 1.0 + 1.0 / (DOF_GATHER_RING_COUNT + 0.5);
+      let mut dilation_end_radius = ceilf((self.fx_max_coc_ * error_multiplier) / (DOF_TILES_SIZE * 2));
+
+
+      for (let mut pass = 0; pass < 2; pass++) {
+
+        let mut dilation_radius = 0;
+        while (dilation_radius < dilation_end_radius) {
+          let mut remainder = dilation_end_radius - dilation_radius;
+
+          let mut max_multiplier = dilation_radius + 1;
+
+          let mut ring_count = min_ii(DOF_DILATE_RING_COUNT, ceilf(remainder / (max_multiplier as f32)));
+          let mut multiplier = min_ii(max_multiplier, floorf(remainder / (ring_count as f32)));
+
+          dilation_radius += ring_count * multiplier;
+
+          self.tiles_dilate_ring_count_ = ring_count;
+          self.tiles_dilate_ring_width_mul_ = multiplier;
+
+          self.tiles_fg_tx_.swap();
+          self.tiles_bg_tx_.swap();
+
+          drw.submit(if pass == 0 { self.tiles_dilate_minmax_ps_ } else { self.tiles_dilate_minabs_ps_ }, view);
+        }
+      }
+
+      self.tiles_fg_tx_.previous().release();
+      self.tiles_bg_tx_.previous().release();
+
+      GPU_debug_group_end();
+    }
+
+    self.downsample_tx_.acquire_2d(
+        quarter_res, TextureFormat::SFLOAT_16_16_16_16, usage_readwrite);
+
+    drw.submit(self.downsample_ps_, view);
+
+    self.scatter_fg_indirect_buf_.clear_to_zero();
+    self.scatter_bg_indirect_buf_.clear_to_zero();
+
+    drw.submit(self.reduce_ps_, view);
+
+
+    self.downsample_tx_.release();
+
+    GPU_debug_group_end();
+  }
+
+  for (let mut is_background = 0; is_background < 2; is_background++) {
+    GPU_debug_group_begin(if is_background != 0 { "Background Convolution" } else { "Foreground Convolution" });
+
+    let color_tx = if is_background != 0 { &mut self.color_bg_tx_ } else { &mut self.color_fg_tx_ };
+    let weight_tx = if is_background != 0 { &mut self.weight_bg_tx_ } else { &mut self.weight_fg_tx_ };
+    let scatter_fb = if is_background != 0 { &mut self.scatter_bg_fb_ } else { &mut self.scatter_fg_fb_ };
+    let gather_ps = if is_background != 0 { &mut self.gather_bg_ps_ } else { &mut self.gather_fg_ps_ };
+    let filter_ps = if is_background != 0 { &mut self.filter_bg_ps_ } else { &mut self.filter_fg_ps_ };
+    let scatter_ps = if is_background != 0 { &mut self.scatter_bg_ps_ } else { &mut self.scatter_fg_ps_ };
+
+    color_tx.current().acquire_2d(
+        half_res, TextureFormat::SFLOAT_16_16_16_16, usage_readwrite_attach);
+    weight_tx.current().acquire_2d(half_res, TextureFormat::SFLOAT_16, usage_readwrite);
+    self.occlusion_tx_.acquire_2d(half_res, TextureFormat::SFLOAT_16_16);
+
+    drw.submit(gather_ps, view);
+
+    {
+
+      color_tx.swap();
+      weight_tx.swap();
+
+      color_tx.current().acquire_2d(
+          half_res, TextureFormat::SFLOAT_16_16_16_16, usage_readwrite_attach);
+      weight_tx.current().acquire_2d(half_res, TextureFormat::SFLOAT_16, usage_readwrite);
+
+      drw.submit(filter_ps, view);
+
+      color_tx.previous().release();
+      weight_tx.previous().release();
+    }
+
+    GPU_memory_barrier(GPU_BARRIER_FRAMEBUFFER);
+
+    scatter_fb.ensure(GPU_ATTACHMENT_NONE, GPU_ATTACHMENT_TEXTURE(color_tx.current()));
+
+    if (GPU_type_matches_ex(
+            GPU_DEVICE_ATI, GPU_OS_UNIX, GPU_DRIVER_OPENSOURCE, GPU_BACKEND_OPENGL))
+    {
+
+      GPU_flush();
+    }
+
+    GPU_framebuffer_bind(scatter_fb);
+    drw.submit(scatter_ps, view);
+
+
+    self.occlusion_tx_.release();
+
+    GPU_debug_group_end();
+  }
+  {
+    GPU_debug_group_begin("Hole Fill");
+
+    self.bokeh_gather_lut_tx_.release();
+    self.bokeh_scatter_lut_tx_.release();
+
+    self.hole_fill_color_tx_.acquire_2d(
+        half_res, TextureFormat::SFLOAT_16_16_16_16, usage_readwrite);
+    self.hole_fill_weight_tx_.acquire_2d(half_res, TextureFormat::SFLOAT_16, usage_readwrite);
+
+    drw.submit(self.hole_fill_ps_, view);
+
+
+
+    self.reduced_color_tx_.release();
+    self.reduced_coc_tx_.release();
+
+    GPU_debug_group_end();
+  }
+  {
+    GPU_debug_group_begin("Resolve");
+
+    self.resolve_stable_color_tx_ = dof_buffer.stabilize_history_tx_;
+
+    drw.submit(self.resolve_ps_, view);
+
+    self.color_bg_tx_.current().release();
+    self.color_fg_tx_.current().release();
+    self.weight_bg_tx_.current().release();
+    self.weight_fg_tx_.current().release();
+    self.tiles_fg_tx_.current().release();
+    self.tiles_bg_tx_.current().release();
+    self.hole_fill_color_tx_.release();
+    self.hole_fill_weight_tx_.release();
+    self.bokeh_resolve_lut_tx_.release();
+
+    GPU_debug_group_end();
+  }
+
+  GPU_debug_group_end();
+
+
+  swap_texture_pointer_values(input_tx, output_tx);
+    }
+}

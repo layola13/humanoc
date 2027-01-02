@@ -1,0 +1,519 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/shaders/eevee_lightprobe_sphere_bake.bsl.hh
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+// All 20 enabled source items transcribed; GPU integration and execution unverified.
+use super::gpu_types::*;
+use super::gpu_intrinsics::*;
+use super::shared::*;
+// Mapping/matrix/sampling GPU adapters unresolved; no replacement bodies.
+// mip_convolve compute local_size(SPHERE_PROBE_GROUP_SIZE, SPHERE_PROBE_GROUP_SIZE).
+// srt resource_table; global_id global_invocation_id; no shared alias or barrier in this section.
+pub struct Convolve {
+pub probe_coord_packed: Int4, // push_constant
+pub write_coord_packed: Int4, // push_constant
+pub read_coord_packed: Int4, // push_constant
+pub read_lod: Int, // push_constant
+pub cubemap_tx: SamplerCube, // sampler(0)
+pub in_atlas_mip_tx: Sampler2DArray, // sampler(1)
+pub out_atlas_mip_img: Image2DArray, // image(1, write, SFLOAT_16_16_16_16)
+}
+pub fn roughness_from_relative_mip(prev_mip_roughness: Float, curr_mip_roughness: Float) -> Float {
+  /* The exponent should be 2 but result is a bit less blurry than expected in practice. */
+  let mut exponent = 3.0;
+  /* From linear roughness to GGX roughness input. */
+  let mut m_prev = pow(prev_mip_roughness, exponent);
+  let mut m_curr = pow(curr_mip_roughness, exponent);
+  /* Given that spherical gaussians are very close to regular gaussian in 1D,
+   * we reuse the same rule for successive convolution (i.e: `G(x,a) X G(x,b) = G(x,a+b)`).
+   * While this isn't technically correct, this still works quite well in practice. */
+  let mut m_target = m_curr - m_prev;
+  /* From GGX roughness input to linear roughness. */
+  return pow(m_target, 1.0 / exponent);
+
+
+}
+pub fn cone_cosine_from_roughness(linear_roughness: Float) -> Float {
+  /* From linear roughness to GGX roughness input. */
+  let mut m = square(linear_roughness);
+  /* Chosen so that roughness of 1.0 maps to half pi cone aperture. */
+  let mut cutoff_value = mix(0.01, 0.14, m);
+  /* Inversion of the spherical gaussian. This gives the cutoff for the half angle from N.H. */
+  let mut half_angle_cos = 1.0 + (log(cutoff_value) * square(m)) / 2.0;
+  let mut half_angle_sin = safe_sqrt(1.0 - square(half_angle_cos));
+  /* Use cosine rule to avoid acos. Return cos(2 * half_angle). */
+  return square(half_angle_cos) - square(half_angle_sin);
+
+}
+pub fn sample_count_get() -> Int {
+  /* After experimenting this is likely to be the best value if we keep the max resolution to 2048.
+   * This isn't ideal, but the better solution would be to use multiple steps per mip which would
+   * reduce the number of sample per step (use sum of gaussian per step). */
+  return 196;
+
+}
+pub fn sample_weight(mut out_direction: Float3, mut in_direction: Float3, linear_roughness: Float) -> Float {
+  out_direction = normalize(out_direction);
+  in_direction = normalize(in_direction);
+
+  /* From linear roughness to GGX roughness input. */
+  let mut m = square(linear_roughness);
+  /* Map GGX roughness to spherical gaussian sharpness.
+   * From "SG Series Part 4: Specular Lighting From an SG Light Source" by MJP
+   * https://therealmjp.github.io/posts/sg-series-part-4-specular-lighting-from-an-sg-light-source/
+   */
+  let mut N = out_direction;
+  let mut H = normalize(out_direction + in_direction);
+  let mut NH = saturate(dot(N, H));
+  /* GGX. */
+  // return exp(-square(acos(NH) / m));
+  /* Spherical Gaussian. */
+  return exp(2.0 * (NH - 1.0) / square(m));
+
+}
+pub fn tangent_basis(N: Float3) -> Float3x3 {
+  /* TODO(fclem): This create a discontinuity at Z=0. */
+  return from_up_axis(N);
+
+}
+pub fn mip_convolve(srt: &mut Convolve, global_id: uint3) {
+  let mut sample_coord = reinterpret_as_atlas_coord(srt.probe_coord_packed);
+  let mut out_texel_area = reinterpret_as_write_coord(srt.write_coord_packed);
+
+  /* Texel in probe. */
+  let mut out_local_texel = int2(global_id.xy);
+
+  /* Exit when pixel being written doesn't fit in the area reserved for the probe. */
+  if (any(greater_than_equal(out_local_texel, int2(out_texel_area.extent)))) {
+    return;
+  }
+
+  /* From mip to linear roughness (same as UI). */
+  let mut prev_mip_roughness = lod_to_roughness(float(srt.read_lod));
+  let mut curr_mip_roughness = lod_to_roughness(float(srt.read_lod + 1));
+  /* In order to reduce the sample count, we sample the content of previous mip level.
+   * But this one has already been convolved. So we have to derive the equivalent roughness
+   * that produces the same result. */
+  let mut mip_roughness = roughness_from_relative_mip(prev_mip_roughness, curr_mip_roughness);
+  /* Clamp to avoid numerical imprecision. */
+  let mut mip_roughness_clamped = max(mip_roughness, BSDF_ROUGHNESS_THRESHOLD);
+  let mut cone_cos = cone_cosine_from_roughness(mip_roughness_clamped);
+
+  let mut out_direction = texel_to_direction(float2(out_local_texel), out_texel_area);
+  out_direction = normalize(out_direction);
+
+  let mut basis = tangent_basis(out_direction);
+
+  let mut out_texel = out_texel_area.offset + out_local_texel;
+
+  let mut weight_accum = 0.0;
+  let mut radiance_accum = float4(0.0);
+
+  let mut sample_count = sample_count_get();
+  let mut i = 0; while i < sample_count {
+    let mut rand = random::hammersley_2d(i, sample_count);
+    let mut in_direction = basis * sample_uniform_cone(rand, cone_cos);
+
+    let mut in_uv = direction_to_uv(in_direction, float(srt.read_lod), sample_coord);
+    let mut radiance = texture(&srt.in_atlas_mip_tx, float3(in_uv, sample_coord.layer));
+// Disabled source debug variant.
+
+    let mut weight = sample_weight(out_direction, in_direction, mip_roughness_clamped);
+    radiance_accum += radiance * weight;
+    weight_accum += weight;
+    i += 1;
+  }
+  let mut out_radiance = radiance_accum * safe_rcp(weight_accum);
+
+// Disabled source debug variant.
+
+  image_store(&mut srt.out_atlas_mip_img, int3(out_texel, out_texel_area.layer), out_radiance);
+
+}
+
+// Complete solid-angle helpers; ordinary normalize/atan GPU semantics unresolved.
+pub fn triangle_solid_angle(A: Float3, B: Float3, C: Float3) -> Float {
+  return 2.0 * atan(abs(dot(A, cross(B, C))), (1.0 + dot(B, C) + dot(A, C) + dot(A, B)));
+
+}
+pub fn quad_solid_angle(A: Float3, B: Float3, C: Float3, D: Float3) -> Float {
+  return triangle_solid_angle(A, B, C) + triangle_solid_angle(C, B, D);
+
+}
+pub fn octahedral_texel_solid_angle(local_texel: Int2, write_co: SphereProbePixelArea) -> Float {
+  if (any(equal(local_texel, int2(write_co.extent - 1)))) {
+    /* Do not weight these border pixels that are redundant. */
+    return 0.0;
+  }
+  /* Since we are putting texel centers on the edges of the octahedron, the shape of a texel can be
+   * anything from a simple quad (at the Z=0 poles), to a 4 pointed start (at the Z=+-1 poles)
+   * passing by arrow tail shapes (at the X=0 and Y=0 edges).
+   *
+   * But we can leverage the symmetries of the octahedral mapping. Given that all oddly shaped
+   * texels are on the X=0 and Y=0 planes, we first fold all texels to the first quadrant.
+   *
+   * The texel footprint clipped to a quadrant is a well defined spherical quad. We then multiply
+   * by the number of clipped shape the real texel sustains. This number is 2 at the X=0 and Y=0
+   * edges (the arrow shaped pixels) and 4 at the Z=+-1 poles (4 pointed start shaped pixels).
+   *
+   * The sum of all texels solid angle should be 4 PI (area of sphere). */
+
+  /* Wrap to bottom left quadrant. */
+  let mut half_size = write_co.extent >> 1;
+  let mut padded_size = write_co.extent - 2;
+  let mut wrapped_texel = source_uninitialized_int2();
+  wrapped_texel.x = if local_texel.x >= half_size { padded_size - local_texel.x } else { local_texel.x };
+  wrapped_texel.y = if local_texel.y >= half_size { padded_size - local_texel.y } else { local_texel.y };
+
+  let mut texel_corner_v00 = float2(wrapped_texel) + float2(-0.5, -0.5);
+  let mut texel_corner_v10 = float2(wrapped_texel) + float2(+0.5, -0.5);
+  let mut texel_corner_v01 = float2(wrapped_texel) + float2(-0.5, +0.5);
+  let mut texel_corner_v11 = float2(wrapped_texel) + float2(+0.5, +0.5);
+  /* Clamp to well defined shape in spherical domain. */
+  texel_corner_v00 = clamp(texel_corner_v00, float2(0.0), float2(half_size - 1));
+  texel_corner_v10 = clamp(texel_corner_v10, float2(0.0), float2(half_size - 1));
+  texel_corner_v01 = clamp(texel_corner_v01, float2(0.0), float2(half_size - 1));
+  texel_corner_v11 = clamp(texel_corner_v11, float2(0.0), float2(half_size - 1));
+  /* Convert to point on sphere. */
+  let mut v00 = texel_to_direction(texel_corner_v00, write_co);
+  let mut v10 = texel_to_direction(texel_corner_v10, write_co);
+  let mut v01 = texel_to_direction(texel_corner_v01, write_co);
+  let mut v11 = texel_to_direction(texel_corner_v11, write_co);
+  /* The solid angle functions expect normalized vectors. */
+  v00 = normalize(v00);
+  v10 = normalize(v10);
+  v01 = normalize(v01);
+  v11 = normalize(v11);
+  /* Compute solid angle of the spherical quad. */
+  let mut texel_clipped_solid_angle = quad_solid_angle(v00, v10, v01, v11);
+  /* Multiply by the symmetric halves that we omitted.
+   * Also important to note that we avoid weighting the same pixel more than it's total sampled
+   * footprint if it is duplicated in another pixel of the map. So border pixels do not require any
+   * special treatment. Only the center cross needs it. */
+  if (wrapped_texel.x == half_size - 1) {
+    texel_clipped_solid_angle *= 2.0;
+  }
+  if (wrapped_texel.y == half_size - 1) {
+    texel_clipped_solid_angle *= 2.0;
+  }
+  return texel_clipped_solid_angle;
+
+}
+
+// Compute contracts: remap local_size(REMAP_GROUP_SIZE, REMAP_GROUP_SIZE); sums local_size(SH_GROUP_SIZE).
+// All table/builtin bindings preserved in parameter positions; remap global_id/group_id/num_groups/local_index.
+// Shared aliases/ordinary GPU adapter source spellings retained; source_uninitialized/source_zero_sh unresolved, no substitute bodies.
+pub struct Remap {
+pub extract_sh: bool, // specialization_constant(true)
+pub extract_sun: bool, // specialization_constant(true)
+pub out_sh: [SphereProbeHarmonic], // storage(0, write)
+pub out_sun: [SphereProbeSunLight], // storage(1, write)
+pub do_remap_mip0: bool, // push_constant
+pub probe_coord_packed: Int4, // push_constant
+pub write_coord_packed: Int4, // push_constant
+pub world_coord_packed: Int4, // push_constant
+pub cubemap_tx: SamplerCube, // sampler(0)
+pub atlas_tx: Sampler2DArray, // sampler(1)
+pub atlas_img: Image2DArray, // image(0, write, SPHERE_PROBE_FORMAT)
+pub local_radiance: [Float4; SPHERE_PROBE_REMAP_GROUP_SIZE * SPHERE_PROBE_REMAP_GROUP_SIZE], // shared
+}
+pub struct IrradianceSum {
+pub in_sh: [SphereProbeHarmonic], // storage(0, read)
+pub out_sh: SphereProbeHarmonic, // storage(1, write)
+pub probe_remap_dispatch_size: Int3, // push_constant
+pub local_sh_coefs: [[Float4; 4]; SPHERE_PROBE_SH_GROUP_SIZE], // shared
+}
+pub struct SunExtraction {
+pub in_sun: [SphereProbeSunLight], // storage(0, read)
+pub sunlight_buf: [LightData; 2], // storage(1, write)
+pub sun_id: Int, // push_constant
+pub probe_remap_dispatch_size: Int3, // push_constant
+pub local_radiance: [Float3; SPHERE_PROBE_SH_GROUP_SIZE], // shared
+pub local_direction: [Float4; SPHERE_PROBE_SH_GROUP_SIZE], // shared
+}
+pub fn remap_cubemap_to_octahedral(srt: &mut Remap, uni: &Uniform, global_id: Uint3, group_id: Uint3, num_groups: Uint3, local_index: Uint) {
+  let mut work_group_index = num_groups.x * group_id.y + group_id.x;
+  let mut group_size = uint(SPHERE_PROBE_REMAP_GROUP_SIZE * SPHERE_PROBE_REMAP_GROUP_SIZE);
+
+  let mut world_coord = reinterpret_as_atlas_coord(srt.world_coord_packed);
+  let mut write_coord = reinterpret_as_write_coord(srt.write_coord_packed);
+
+  /* Texel in probe. */
+  let mut local_texel = int2(global_id.xy);
+
+  let mut wrapped_uv = source_uninitialized();
+  let mut direction = texel_to_direction(float2(local_texel), write_coord, &mut wrapped_uv);
+  let mut radiance_and_transmittance = texture(srt.cubemap_tx, direction);
+  let mut radiance = radiance_and_transmittance.xyz;
+
+  let mut opacity = 1.0 - radiance_and_transmittance.a;
+
+  /* Composite world into reflection probes. */
+  let mut is_world = all(equal(srt.probe_coord_packed, srt.world_coord_packed));
+  if (!is_world && opacity != 1.0) {
+    let mut biased_uv = miplvl_scale_bias(0.0, world_coord, saturate(wrapped_uv));
+    let mut world_uv = biased_uv * world_coord.scale + world_coord.offset;
+    let mut world_radiance = textureLod(srt.atlas_tx, float3(world_uv, world_coord.layer), 0.0);
+    radiance.rgb = mix(world_radiance.rgb, radiance.rgb, opacity);
+  }
+
+  let mut sun_threshold = uni.uniform_buf.clamp.sun_threshold;
+  let mut radiance_clamped = colorspace::brightness_clamp_max(radiance, sun_threshold);
+  let mut radiance_sun = radiance - radiance_clamped;
+  radiance = radiance_clamped;
+
+  if (srt.do_remap_mip0 && !any(greaterThanEqual(local_texel, int2(write_coord.extent)))) {
+    /* The atlas stores 16-bit floats, avoid storing inf for very bright values like a sun disc.
+     * Note that this can loose quite some energy, but we are fine with that. */
+    let mut clamp_indirect = min(65504.0, uni.uniform_buf.clamp.surface_indirect);
+    let mut out_radiance = colorspace::brightness_clamp_max(radiance, clamp_indirect);
+
+    let mut texel = int3(local_texel + write_coord.offset, write_coord.layer);
+    imageStore(srt.atlas_img, texel, float4(out_radiance, 1.0));
+  }
+
+  let mut sample_weight = octahedral_texel_solid_angle(local_texel, write_coord);
+
+  if (srt.extract_sun) {
+    /* Parallel sum. Result is stored inside local_radiance[0]. */
+    srt.local_radiance[local_index] = radiance_sun.xyzz * sample_weight;
+    /* OpenGL/Intel drivers have known issues where it isn't able to compile barriers inside for
+     * loops. Unroll is needed as driver might decide to not unroll in shaders with more
+     * complexity. */
+    /* Vulkan validation layers detects a data race on `local_radiance[local_index] +=
+     * local_radiance[local_index + stride]`. This is a false positive. Even when doing a manual
+     * unroll or make the variable `shared coherent` doesn't work around it. */
+    { let mut i = 0; /* source requires unroll10 */ while i < 10 {
+      barrier();
+      let mut stride = group_size >> (i + 1);
+      if (local_index < stride) {
+        srt.local_radiance[local_index] += srt.local_radiance[local_index + stride];
+      }
+
+i += 1;
+} }
+    barrier();
+
+    if (local_index == 0) {
+      srt.out_sun[work_group_index].radiance = srt.local_radiance[0].xyz;
+    }
+    barrier();
+
+    /* Reusing local_radiance for directions. */
+    // local_direction is the SAME shared local_radiance storage, not a copied array.
+
+    local_radiance[local_index] = float4(normalize(direction), 1.0) * sample_weight *
+                                   length(radiance_sun.xyz);
+    /* OpenGL/Intel drivers have known issues where it isn't able to compile barriers inside for
+     * loops. Unroll is needed as driver might decide to not unroll in shaders with more
+     * complexity. */
+    /* Vulkan validation layers detects a data race on `local_radiance[local_index] +=
+     * local_radiance[local_index + stride]`. This is a false positive. Even when doing a manual
+     * unroll or make the variable `shared coherent` doesn't work around it. */
+    { let mut i = 0; /* source requires unroll10 */ while i < 10 {
+      barrier();
+      let mut stride = group_size >> (i + 1);
+      if (local_index < stride) {
+        local_radiance[local_index] += local_radiance[local_index + stride];
+      }
+
+i += 1;
+} }
+    barrier();
+
+    if (local_index == 0) {
+      srt.out_sun[work_group_index].direction = local_radiance[0];
+    }
+    barrier();
+  }
+
+  if (srt.extract_sh) {
+    /* Parallel sum. Result is stored inside local_radiance[0]. */
+    srt.local_radiance[local_index] = radiance.xyzz * sample_weight;
+    /* OpenGL/Intel drivers have known issues where it isn't able to compile barriers inside for
+     * loops. Unroll is needed as driver might decide to not unroll in shaders with more
+     * complexity. */
+    /* Vulkan validation layers detects a data race on `local_radiance[local_index] +=
+     * local_radiance[local_index + stride]`. This is a false positive. Even when doing a manual
+     * unroll or make the variable `shared coherent` doesn't work around it. */
+    { let mut i = 0; /* source requires unroll10 */ while i < 10 {
+      barrier();
+      let mut stride = group_size >> (i + 1);
+      if (local_index < stride) {
+        srt.local_radiance[local_index] += srt.local_radiance[local_index + stride];
+      }
+
+i += 1;
+} }
+    barrier();
+
+    if (local_index == 0) {
+      /* Find the middle point of the whole thread-group. Use it as light vector.
+       * Note that this is an approximation since the footprint of a thread-group is not
+       * necessarily a convex polygons (with center of gravity at midpoint).
+       * But the actual error introduce by this approximation is not perceivable. */
+      /* FIXME(fclem): The error IS very perceivable for resolution lower than a quadrant. */
+      let mut max_group_texel = local_texel + int2(SPHERE_PROBE_REMAP_GROUP_SIZE);
+      /* Min direction is the local direction since this is only ran by thread 0. */
+      let mut min_direction = normalize(direction);
+      let mut max_direction = normalize(texel_to_direction(float2(max_group_texel), write_coord));
+      let mut L = normalize(min_direction + max_direction);
+      /* Convert radiance to spherical harmonics. */
+      let mut sh = source_zero_sh();
+      sh.encode_signal_sample(L, srt.local_radiance[0]);
+      /* Outputs one SH for each thread-group. */
+      srt.out_sh[work_group_index].L0_M0 = sh.L0.M0;
+      srt.out_sh[work_group_index].L1_Mn1 = sh.L1.Mn1;
+      srt.out_sh[work_group_index].L1_M0 = sh.L1.M0;
+      srt.out_sh[work_group_index].L1_Mp1 = sh.L1.Mp1;
+    }
+  }
+
+}
+pub fn irradiance_sum(srt: &mut IrradianceSum, local_index: Uint) {
+  let mut group_size = uint(SPHERE_PROBE_SH_GROUP_SIZE);
+
+  let mut sh = source_uninitialized();
+  sh.L0.M0 = float4(0.0);
+  sh.L1.Mn1 = float4(0.0);
+  sh.L1.M0 = float4(0.0);
+  sh.L1.Mp1 = float4(0.0);
+
+  /* First sum onto the local memory. */
+  let mut valid_data_len = uint(srt.probe_remap_dispatch_size.x * srt.probe_remap_dispatch_size.y);
+  let mut iter_count = uint(SPHERE_PROBE_MAX_HARMONIC) / group_size;
+  { let mut i = 0; while i < iter_count {
+    let mut index = SPHERE_PROBE_SH_GROUP_SIZE * i + local_index;
+    if (index >= valid_data_len) {
+      break;
+    }
+    let mut sh_sample = source_uninitialized();
+    sh_sample.L0.M0 = srt.in_sh[index].L0_M0;
+    sh_sample.L1.Mn1 = srt.in_sh[index].L1_Mn1;
+    sh_sample.L1.M0 = srt.in_sh[index].L1_M0;
+    sh_sample.L1.Mp1 = srt.in_sh[index].L1_Mp1;
+    sh = spherical_harmonics::add(sh, sh_sample);
+
+i += 1;
+} }
+
+  /* Then sum across invocations. */
+  srt.local_sh_coefs[local_index][0] = sh.L0.M0;
+  srt.local_sh_coefs[local_index][1] = sh.L1.Mn1;
+  srt.local_sh_coefs[local_index][2] = sh.L1.M0;
+  srt.local_sh_coefs[local_index][3] = sh.L1.Mp1;
+
+  /* Parallel sum. */
+  let mut stride = group_size / 2;
+  { let mut i = 0; while i < 10 {
+    barrier();
+    if (local_index < stride) {
+      { let mut i = 0; while i < 4 {
+        srt.local_sh_coefs[local_index][i] += srt.local_sh_coefs[local_index + stride][i];
+
+i += 1;
+} }
+    }
+    stride /= 2;
+
+i += 1;
+} }
+
+  barrier();
+  if (local_index == 0) {
+    srt.out_sh.L0_M0 = srt.local_sh_coefs[0][0];
+    srt.out_sh.L1_Mn1 = srt.local_sh_coefs[0][1];
+    srt.out_sh.L1_M0 = srt.local_sh_coefs[0][2];
+    srt.out_sh.L1_Mp1 = srt.local_sh_coefs[0][3];
+  }
+
+}
+pub fn sun_extraction(srt: &mut SunExtraction, local_index: Uint) {
+  let mut group_size = uint(SPHERE_PROBE_SH_GROUP_SIZE);
+
+  let mut sun = source_uninitialized();
+  sun.radiance = float3(0.0);
+  sun.direction = float4(0.0);
+
+  /* First sum onto the local memory. */
+  let mut valid_data_len = uint(srt.probe_remap_dispatch_size.x * srt.probe_remap_dispatch_size.y);
+  let mut iter_count = uint(SPHERE_PROBE_MAX_HARMONIC) / group_size;
+  { let mut i = 0; while i < iter_count {
+    let mut index = SPHERE_PROBE_SH_GROUP_SIZE * i + local_index;
+    if (index >= valid_data_len) {
+      break;
+    }
+    sun.radiance += srt.in_sun[index].radiance;
+    sun.direction += srt.in_sun[index].direction;
+
+i += 1;
+} }
+
+  /* Then sum across invocations. */
+  srt.local_radiance[local_index] = sun.radiance;
+  srt.local_direction[local_index] = sun.direction;
+
+  /* Parallel sum. */
+  let mut stride = group_size / 2;
+  { let mut i = 0; while i < 10 {
+    barrier();
+    if (local_index < stride) {
+      srt.local_radiance[local_index] += srt.local_radiance[local_index + stride];
+      srt.local_direction[local_index] += srt.local_direction[local_index + stride];
+    }
+    stride /= 2;
+
+i += 1;
+} }
+
+  barrier();
+  if (local_index == 0) {
+    srt.sunlight_buf[srt.sun_id].color = srt.local_radiance[0];
+
+    /* Normalize the sum to get the mean direction. The length of the vector gives us the size of
+     * the sun light. */
+    let mut len = source_uninitialized();
+    let mut direction = safe_normalize_and_get_length(
+        srt.local_direction[0].xyz / srt.local_direction[0].w, &mut len);
+
+    let mut tx = transpose(from_up_axis(direction));
+    /* Convert to transform. */
+    srt.sunlight_buf[srt.sun_id].object_to_world.x = float4(tx[0], 0.0);
+    srt.sunlight_buf[srt.sun_id].object_to_world.y = float4(tx[1], 0.0);
+    srt.sunlight_buf[srt.sun_id].object_to_world.z = float4(tx[2], 0.0);
+
+    /* Auto sun angle. */
+    let mut sun_angle_cos = 2.0 * len - 1.0;
+    /* Compute tangent from cosine. */
+    let mut sun_angle_tan = sqrt(-1.0 + 1.0 / square(sun_angle_cos));
+    /* Clamp value to avoid float imprecision artifacts. */
+    let mut sun_radius = clamp(sun_angle_tan, 0.001, 20.0);
+
+    /* Convert irradiance to radiance. */
+    let mut shape_power = M_1_PI * (1.0 + 1.0 / square(sun_radius));
+    let mut point_power = 1.0;
+
+    srt.sunlight_buf[srt.sun_id].shape_power = shape_power;
+    srt.sunlight_buf[srt.sun_id].point_power = point_power;
+    srt.sunlight_buf[srt.sun_id].power_factor[LIGHT_DIFFUSE] = 1.0;
+    srt.sunlight_buf[srt.sun_id].power_factor[LIGHT_SPECULAR] = 1.0;
+    srt.sunlight_buf[srt.sun_id].power_factor[LIGHT_TRANSMISSION] = 1.0;
+    srt.sunlight_buf[srt.sun_id].power_factor[LIGHT_VOLUME] = 1.0;
+
+    /* NOTE: Use the radius from UI instead of auto sun size for now. */
+  }
+
+}
+
+// PipelineCompute bindings below are source registration metadata, not host-created GPU pipelines.
+// remap: compute local_size(SPHERE_PROBE_REMAP_GROUP_SIZE, SPHERE_PROBE_REMAP_GROUP_SIZE, 1).
+// Remap.extract_sh/extract_sun specialization_constant(true), both default true; no override invented.
+// Remap and const Uniform resource tables; global_id/group_id/num_groups/local_index builtin bindings.
+// sunlight/irradiance: compute local_size(SPHERE_PROBE_SH_GROUP_SIZE, 1, 1).
+// SunExtraction/IrradianceSum resource tables, local_index local_invocation_index.
+// convolve: compute local_size(SPHERE_PROBE_GROUP_SIZE, SPHERE_PROBE_GROUP_SIZE, 1).
+// Convolve resource table; global_id global_invocation_id.
+// Resource slots/formats/shared array dimensions remain in each existing table; no extra resources.
+// Source registrations provide no additional specialization overrides or workgroup overrides.
+// Shared aliasing, barrier scheduling, GPU ABI, constructors, initialization, lowering and execution equivalence unverified.
+pub const PIPELINES: &str = "eevee_lightprobe_sphere_remap=remap_cubemap_to_octahedral:compute;eevee_lightprobe_sphere_sunlight=sun_extraction:compute;eevee_lightprobe_sphere_convolve=mip_convolve:compute;eevee_lightprobe_sphere_irradiance=irradiance_sum:compute";

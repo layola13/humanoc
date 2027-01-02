@@ -1,0 +1,82 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/shaders/eevee_shadow_tilemap_init.bsl.hh
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+use super::gpu::*;
+use super::gpu_types::*;
+use super::gpu_intrinsics::*;
+use super::shared::*;
+use super::eevee_shadow_tilemap_lib::shadow_tile_offset;
+pub struct TilemapInit {
+    pub tilemaps_buf: [ShadowTileMapData], // storage(0, read_write)
+    pub tiles_buf: [Uint], // storage(1, read_write)
+    pub tilemaps_clip_buf: [ShadowTileMapClip], // storage(2, read_write)
+    pub pages_cached_buf: [Uint2], // storage(4, read_write)
+    pub reset_used_flag: bool, // push_constant
+    pub directional_range_changed: Int, // shared, workgroup allocation required
+}
+impl TilemapInit {
+    pub fn init_tile_data(&self, mut tile: Uint, do_update: bool) -> Uint {
+        if flag_test(tile, SHADOW_IS_RENDERED) { tile &= !(SHADOW_DO_UPDATE | SHADOW_IS_RENDERED); }
+        if do_update { tile |= SHADOW_DO_UPDATE; }
+        if self.reset_used_flag { tile &= !SHADOW_IS_USED; }
+        tile
+    }
+}
+pub trait TilemapInitInvocation: Invocation { fn workgroup_barrier(&mut self); }
+pub fn tilemap_init_main<I: TilemapInitInvocation + Drop>(gpu: &mut I, srt: &mut TilemapInit, global_id: Uint3, local_index: Uint) {
+    let tilemap_index = global_id.z;
+    let tilemap = srt.tilemaps_buf[tilemap_index];
+    gpu.workgroup_barrier();
+    if local_index == 0u {
+        srt.tilemaps_buf[tilemap_index].grid_shift = int2_splat(0);
+        srt.tilemaps_buf[tilemap_index].is_dirty = false;
+        srt.directional_range_changed = 0;
+        let clip_index = tilemap.clip_data_index;
+        if clip_index != -1 {
+            let clip_data = &mut srt.tilemaps_clip_buf[clip_index];
+            if tilemap.projection_type != SHADOW_PROJECTION_CUBEFACE {
+                let clip_near_new = ordered_int_bits_to_float(clip_data.clip_near);
+                let clip_far_new = ordered_int_bits_to_float(clip_data.clip_far);
+                let near_changed = clip_near_new != clip_data.clip_near_stored;
+                let far_changed = clip_far_new != clip_data.clip_far_stored;
+                srt.directional_range_changed = int_from_bool(near_changed || far_changed);
+                clip_data.clip_near_stored = clip_near_new;
+                clip_data.clip_far_stored = clip_far_new;
+                clip_data.clip_near = float_bits_to_ordered_int(FLT_MAX);
+                clip_data.clip_far = float_bits_to_ordered_int(-FLT_MAX);
+            } else {
+                clip_data.clip_near_stored = tilemap.clip_near;
+                clip_data.clip_far_stored = tilemap.clip_far;
+            }
+        }
+    }
+    gpu.workgroup_barrier();
+    let tile_co = int2_from_uint2(global_id.xy);
+    let shift = if tilemap.is_dirty { int2_splat(SHADOW_TILEMAP_RES) } else { tilemap.grid_shift };
+    let tile_shifted = tile_co + clamp(shift, int2_splat(-SHADOW_TILEMAP_RES), int2_splat(SHADOW_TILEMAP_RES));
+    let tile_wrapped = (int2_splat(SHADOW_TILEMAP_RES) + tile_shifted) % SHADOW_TILEMAP_RES;
+    let mut do_update = !in_range_inclusive(tile_shifted, int2_splat(0), int2_splat(SHADOW_TILEMAP_RES - 1));
+    if srt.directional_range_changed != 0 { do_update = true; }
+    let lod_max = if tilemap.projection_type == SHADOW_PROJECTION_CUBEFACE { SHADOW_TILEMAP_LOD } else { 0 };
+    let mut lod_size = uint_from_int(SHADOW_TILEMAP_RES);
+    let mut lod = 0;
+    while lod <= lod_max {
+        let thread_active = all(less_than(tile_co, int2_splat(int_from_uint(lod_size))));
+        let mut tile = 0u;
+        let tile_load = shadow_tile_offset(uint2_from_int2(tile_wrapped), tilemap.tiles_index, lod);
+        if thread_active { tile = srt.init_tile_data(srt.tiles_buf[tile_load], do_update); }
+        // Uniform collective even for inactive lanes; all shifted loads precede stores.
+        gpu.workgroup_barrier();
+        if thread_active {
+            let tile_store = shadow_tile_offset(uint2_from_int2(tile_co), tilemap.tiles_index, lod);
+            if tile_load != tile_store && flag_test(tile, SHADOW_IS_CACHED) {
+                srt.pages_cached_buf[shadow_tile_unpack(tile).cache_index].y = uint_from_int(tile_store);
+            }
+            srt.tiles_buf[tile_store] = tile;
+        }
+        lod += 1;
+        lod_size >>= 1u;
+    }
+}
+pub const PIPELINE_ENTRYPOINTS: &str = "tilemap_init: compute tilemap_init_main; local_size(SHADOW_TILEMAP_RES, SHADOW_TILEMAP_RES); resource_table read_write; global_invocation_id global_id; local_invocation_index local_index";

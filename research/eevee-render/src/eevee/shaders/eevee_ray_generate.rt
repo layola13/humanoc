@@ -1,0 +1,64 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/shaders/eevee_ray_generate.bsl.hh
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+use super::gpu_types::*;
+use super::gpu_intrinsics::*;
+use super::shared::*;
+use super::eevee_bxdf_types::*;
+use super::eevee_gbuffer_read::Reader;
+use super::eevee_ray_data_lib::*;
+use super::eevee_sampling_lib::Sampling;
+use super::eevee_thickness_lib::Thickness;
+pub fn ray_generate_direction(util_tx: &UtilityTexture, noise: Float2, mut cl: BsdfClosure,
+    mut V: Float3, thickness: Thickness) -> BsdfSample {
+    let mut random_point_on_cylinder = sample_cylinder(noise);
+    let rng_bias = 0.08; // constexpr
+    if cl.closure_type != CLOSURE_BSDF_TRANSLUCENT_ID || !thickness.is_sphere() {
+        random_point_on_cylinder.x = 1.0 - random_point_on_cylinder.x * (1.0 - rng_bias);
+    }
+    cl.context_amend(&mut V, thickness);
+    let tangent_to_world = from_incident_vector(cl.N, V);
+    let Vt = V * tangent_to_world;
+    let mut samp = cl.sample(util_tx, random_point_on_cylinder, Vt, thickness);
+    samp.direction = tangent_to_world * samp.direction;
+    samp
+}
+pub struct RayGenerate {
+    pub closure_index: Int, // specialization_constant(0)
+    pub tiles_coord_buf: [Uint], // storage(4, read), const GPU view
+    pub out_ray_data_img: UintImage2D, // image(0, write, RAYTRACE_RAYDATA_FORMAT)
+}
+pub trait RayGenerateInvocation {
+    fn image_store(&self, image: &mut UintImage2D, texel: Int2, value: Uint4);
+    fn image_store_fast(&self, image: &mut UintImage2D, texel: Int2, value: Uint4);
+}
+// compute; local_size(RAYTRACE_GROUP_SIZE,RAYTRACE_GROUP_SIZE); resource_table all inputs;
+// work_group_id and local_invocation_id, NOT global_id. No source barrier or atomics.
+pub fn generate_rays<G: RayGenerateInvocation>(srt: &mut RayGenerate, uni: &Uniform,
+    sampling: &Sampling, util_tx: &UtilityTexture, views: &View, reader: &Reader,
+    group_id: Uint3, local_id: Uint3, gpu: &G) {
+    let tile_size = uint_from_int(RAYTRACE_GROUP_SIZE);
+    let tile_coord = unpack_uvec2x16(srt.tiles_coord_buf[group_id.x]);
+    let texel = int2_from_uint2(local_id.xy + tile_coord * tile_size);
+    let texel_fullres = texel * uni.raytrace_buf.trace_pixel_scale + uni.raytrace_buf.trace_pixel_offset;
+    let gbuf_header = reader.read_header(texel_fullres);
+    let closure = reader.read_bin(texel_fullres, srt.closure_index);
+    if closure.closure_type == CLOSURE_NONE_ID {
+        gpu.image_store(&mut srt.out_ray_data_img, texel, uint4_splat(0u));
+        return; // Source invalid ray marker, not substituted sampling.
+    }
+    let view = views.get(0);
+    let uv = (float2_from_int2(texel_fullres) + 0.5) /
+        float2_from_int2(texture_size(&reader.gbuf_header_tx, 0).xy);
+    let P = view.point_screen_to_world(float3_from_2(uv, 0.5));
+    let V = view.world_incident_vector(P);
+    let mut noise = util_tx.fetch(float2_from_int2(texel), UTIL_BLUE_NOISE_LAYER).rg;
+    noise = fract(noise + sampling.rng_2D_get(SAMPLING_RAYTRACE_U));
+    let thickness = reader.read_thickness(gbuf_header, texel_fullres);
+    let samp = ray_generate_direction(util_tx, noise.xy, closure, V, thickness);
+    let inv_pdf = if samp.pdf == 0.0 { 0.0 } else { max(6e-8, 1.0 / samp.pdf) };
+    gpu.image_store_fast(&mut srt.out_ray_data_img, texel, ray_data_pack(samp.direction, inv_pdf));
+}
+// Descriptive metadata, no backend consumer or runnable pipeline yet.
+pub const PIPELINE_ENTRYPOINTS: &str = "eevee_ray_generate=generate_rays:compute:local_size(RAYTRACE_GROUP_SIZE,RAYTRACE_GROUP_SIZE):specialization_constant0:storage4_read:image0_write_RAYTRACE_RAYDATA_FORMAT";

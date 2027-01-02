@@ -1,0 +1,114 @@
+// SPDX-FileCopyrightText: 2022-2023 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/shaders/eevee_light_eval.bsl.hh
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+use super::gpu_types::*;
+use super::gpu_intrinsics::*;
+use super::shared::*;
+use super::eevee_bxdf_types::LightEvalContext;
+use super::eevee_light_data::*;
+use super::eevee_light_lib::*;
+use super::eevee_light_iter::*;
+use super::eevee_shadow::*;
+use super::eevee_thickness_lib::Thickness;
+// External LTC/shadow algorithms are unresolved imports, NOT implemented interfaces.
+use super::eevee_ltc_lib::evaluate;
+use super::eevee_shadow_tracing::shadow_eval;
+pub struct LightEvalConstants {
+    pub light_closure_eval_count_reflect: Int, // compilation_constant
+    pub light_closure_eval_count_transmit: Int, // compilation_constant
+    pub light_closure_count_reflect: Int, // compilation_constant; minimum 1
+    pub light_closure_count_transmit: Int, // compilation_constant; minimum 1
+}
+pub struct LightEvalData {
+    pub constants: LightEvalConstants, // resource_table
+    pub shadow_data: ShadowRenderData, // resource_table
+    pub utility_tx: UtilityTexture, // resource_table
+}
+// Source specializations <false>/<true> use capacity(light_closure_count_reflect/transmit).
+// Const T MUST specialize before GPU lowering; [3] is maximum, not active capacity.
+pub struct ClosureStack<const T: bool> { pub cl: [LightEvalContext; 3] }
+pub fn eval_single_closure(util_tx: &Sampler2DArray, light: LightData, lv: LightVector,
+    shape: LightShape, cl: &mut LightEvalContext, mut attenuation: Float, shadow: Float) {
+    attenuation *= power_get(light, cl.lighting_type); // Source cl.type -> lighting_type.
+    if attenuation < 1e-30 { return; }
+    let ltc_data = cl.ltc_data_packed.unpack();
+    let ltc_result = evaluate(util_tx, light, shape, lv, ltc_data);
+    let out_radiance = light.color * ltc_result;
+    let visibility = shadow * attenuation;
+    cl.light_shadowed += visibility * out_radiance;
+    cl.light_unshadowed += attenuation * out_radiance;
+}
+pub struct EvalCtx<const T: bool> {
+    pub stack: ClosureStack<T>,
+    pub P: Float3, pub Ng: Float3, pub texel: Float2, pub thickness: Thickness,
+    pub receiver_light_set: Uchar,
+    pub terminator_normal_offset: Float, pub terminator_geometry_offset: Float,
+    pub ray_count: Int, pub ray_step_count: Int,
+}
+impl<const T: bool> EvalCtx<T> {
+    pub fn light_eval_single(&mut self, srt: &mut LightEvalData, light: LightData, is_directional: bool) {
+        if !light_linking_affects_receiver(light.light_set_membership, self.receiver_light_set) { return; }
+        let lv = LightVector::get(light, is_directional, self.P);
+        let is_translucent_with_thickness = T && self.stack.cl[0].lighting_type == LIGHT_TRANSLUCENT_WITH_THICKNESS;
+        let attenuation = light_attenuation_surface(light, is_directional, lv);
+        if attenuation < LIGHT_ATTENUATION_THRESHOLD { return; }
+        let mut shadow = 1.0; // Source no-shadow light branch, not a shadow algorithm fallback.
+        if light.tilemap_index != LIGHT_NO_SHADOW {
+            shadow = shadow_eval(&srt.shadow_data, light, is_directional, T, is_translucent_with_thickness,
+                self.texel, self.thickness, self.P, self.Ng, self.stack.cl[0].N,
+                self.terminator_normal_offset, self.terminator_geometry_offset, 1.0,
+                self.ray_count, self.ray_step_count);
+        }
+        let shape = LightShape::get(light, lv);
+        let util_tx = &srt.utility_tx.utility_tx;
+        let mut i = 0u;
+        while i < 3u { // unroll; T constexpr; count comparisons static_branch.
+            if T {
+                if srt.constants.light_closure_eval_count_transmit > i {
+                    eval_single_closure(util_tx, light, lv, shape, &mut self.stack.cl[i], attenuation, shadow);
+                }
+            } else {
+                if srt.constants.light_closure_eval_count_reflect > i {
+                    eval_single_closure(util_tx, light, lv, shape, &mut self.stack.cl[i], attenuation, shadow);
+                }
+            }
+            i += 1u;
+        }
+    }
+}
+impl<const T: bool> LightCallback<LightEvalData> for EvalCtx<T> {
+    fn eval_directional(&mut self, srt: &mut LightEvalData, _l_idx: Uint, light: LightData) {
+        self.light_eval_single(srt, light, true);
+    }
+    fn eval_local(&mut self, srt: &mut LightEvalData, _l_idx: Uint, light: LightData) {
+        self.light_eval_single(srt, light, false);
+    }
+}
+// Explicit source instantiations EvalCtx<true/false> and foreach_visible for both
+// are represented by the two concrete calls in LightEvalIterator below.
+pub fn init_from_reflect_ctx(ctx: EvalCtx<false>) -> EvalCtx<true> {
+    // Source does NOT initialize closure stack. GPU undef is an unresolved intrinsic,
+    // never a zero stack or host constructor. Must support undefined aggregate values.
+    EvalCtx { stack: undefined_closure_stack(), P: ctx.P, Ng: ctx.Ng, texel: ctx.texel,
+        thickness: ctx.thickness, receiver_light_set: ctx.receiver_light_set,
+        terminator_normal_offset: ctx.terminator_normal_offset,
+        terminator_geometry_offset: ctx.terminator_geometry_offset,
+        ray_count: ctx.ray_count, ray_step_count: ctx.ray_step_count }
+}
+pub struct LightEvalIterator {
+    pub inner: LightEvalData, // resource_table
+    pub light_data: LightRenderData, // resource_table
+}
+impl LightEvalIterator {
+    pub fn eval_reflection<G: LightIterInvocation>(&mut self, ctx: &mut EvalCtx<false>, vPz: Float, gpu: &G) {
+        if self.inner.constants.light_closure_eval_count_reflect > 0 { // static_branch
+            foreach_visible(&self.light_data, ctx.texel, vPz, ctx, &mut self.inner, gpu);
+        }
+    }
+    pub fn eval_transmission<G: LightIterInvocation>(&mut self, ctx: &mut EvalCtx<true>, vPz: Float, gpu: &G) {
+        if self.inner.constants.light_closure_eval_count_transmit > 0 { // static_branch
+            foreach_visible(&self.light_data, ctx.texel, vPz, ctx, &mut self.inner, gpu);
+        }
+    }
+}

@@ -1,0 +1,235 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/shaders/eevee_lightprobe_display.bsl.hh
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+// All 18 enabled source items text-covered; GPU integration/execution unverified.
+use super::gpu_types::*;
+use super::gpu_intrinsics::*;
+use super::shared::*;
+pub mod planar_display {
+use super::*;
+pub struct VertOut {
+ pub display_index: Int, // flat
+ pub probe_index: Int, // flat
+}
+pub struct FragOut { pub color: Float4 } // frag_color(0)
+pub struct Resources {
+ pub world_coord_packed: Int4, // push_constant
+ pub display_data_buf: [PlanarProbeDisplayData], // storage(0, read), GPU view
+}
+// vertex clip_control; srt/views resource_table, vert_id vertex_id,
+// out_position position, v_out out. No index guard beyond source modulo.
+pub fn vert_main(srt: &Resources, views: &View, vert_id: Int,
+ out_position: &mut Float4, v_out: &mut VertOut) {
+ // Source array local to minimize MSL register allocation.
+ let pos = [float2(-1.0, -1.0), float2(1.0, -1.0), float2(-1.0, 1.0),
+            float2(1.0, -1.0), float2(1.0, 1.0), float2(-1.0, 1.0)];
+ let lP = pos[vert_id % 6];
+ v_out.display_index = vert_id / 6;
+ v_out.probe_index = srt.display_data_buf[v_out.display_index].probe_index;
+ let plane_to_world = srt.display_data_buf[v_out.display_index].plane_to_world;
+ let P = transform_point(plane_to_world, float3(lP, 0.0));
+ *out_position = views.get(0).point_world_to_homogenous(P);
+ out_position.z -= 0.0001;
+ *out_position = reverse_z::transform(*out_position);
+}
+// fragment; srt/views/spheres/planes resource_table; frag_co frag_coord;
+// v_out in; frag_out out. No compute workgroup/shared memory/barrier/image store.
+pub fn frag_main(srt: &Resources, views: &View, spheres: &LightprobeSphereRenderData,
+ planes: &LightprobePlaneRenderData, frag_co: Float4, v_out: &VertOut, frag_out: &mut FragOut) {
+ let plane_to_world = srt.display_data_buf[v_out.display_index].plane_to_world;
+ let uv = frag_co.xy / float2(texture_size(&planes.planar_radiance_tx, 0).xy);
+ let planar_uv = float2(uv.x, 1.0 - uv.y);
+ let view = views.get(0);
+ let depth = reverse_z::read(texture_lod(&planes.planar_depth_tx,
+     float3(planar_uv, v_out.probe_index), 0.0).r);
+ if depth == 1.0 {
+  let ndc = view.screen_to_ndc(float3(uv, 0.0));
+  let wP = view.point_ndc_to_world(ndc);
+  let V = view.world_incident_vector(wP);
+  let R = -reflect(V, safe_normalize(float3(plane_to_world[2].xyz)));
+  let world_atlas_coord = reinterpret_as_atlas_coord(srt.world_coord_packed);
+  frag_out.color = spheres.sample_probe(R, 0.0, world_atlas_coord);
+ } else {
+  frag_out.color = texture_lod(&planes.planar_radiance_tx,
+      float3(planar_uv, v_out.probe_index), 0.0);
+ }
+ frag_out.color.a = 0.0;
+}
+}
+// reverse-Z/probe helpers, constructors, sampler/matrix ABI and resource aliasing unresolved.
+
+// Source SH/mapping helpers unresolved; source_uninitialized_sh is an unresolved constructor contract, no fallback body.
+// No compute workgroup/shared memory/barrier or image store in these display stages.
+pub mod volume_display {
+use super::*;
+pub struct VertOut {
+pub lP: Float2, // smooth
+pub cell: Int3, // flat
+}
+pub struct FragOut {
+pub color: Float4, // frag_color(0)
+}
+pub struct Resources {
+pub sphere_radius: Float, // push_constant
+pub grid_resolution: Int3, // push_constant
+pub grid_to_world: Float4x4, // push_constant
+pub world_to_grid: Float4x4, // push_constant
+pub display_validity: bool, // push_constant
+pub irradiance_a_tx: Sampler3D, // sampler(0)
+pub irradiance_b_tx: Sampler3D, // sampler(1)
+pub irradiance_c_tx: Sampler3D, // sampler(2)
+pub irradiance_d_tx: Sampler3D, // sampler(3)
+pub validity_tx: Sampler3D, // sampler(4)
+}
+// vertex clip_control: srt/views/spheres (where present) tables; vert_id vertex_id; out_position position; v_out out.
+pub fn vert_main(srt: &Resources, views: &View, vert_id: Int, out_position: &mut Float4, v_out: &mut VertOut) {
+  /* Constant array moved inside function scope.
+   * Minimizes local register allocation in MSL. */
+  let pos = [float2(-1.0, -1.0),
+                         float2(1.0, -1.0),
+                         float2(-1.0, 1.0),
+
+                         float2(1.0, -1.0),
+                         float2(1.0, 1.0),
+                         float2(-1.0, 1.0)];
+
+  v_out.lP = pos[vert_id % 6];
+  let mut cell_index = vert_id / 6;
+
+  let mut grid_res = srt.grid_resolution;
+
+  v_out.cell = int3(cell_index / (grid_res.z * grid_res.y),
+                    (cell_index / grid_res.z) % grid_res.y,
+                    cell_index % grid_res.z);
+
+  let mut ws_cell_pos = lightprobe::volume::grid_sample_position(
+      srt.grid_to_world, grid_res, v_out.cell);
+
+  let mut sphere_radius_final = srt.sphere_radius;
+  if (srt.display_validity) {
+    let mut validity = texel_fetch(&srt.validity_tx, v_out.cell, 0).r;
+    sphere_radius_final *= mix(1.0, 0.1, validity);
+  }
+
+  let mut view = views.get(0);
+
+  let mut vs_offset = float3(v_out.lP, 0.0) * sphere_radius_final;
+  let mut vP = view.point_world_to_view(ws_cell_pos) + vs_offset;
+
+  *out_position = view.point_view_to_homogenous(vP);
+  /* Small bias to let the icon draw without Z-fighting. */
+  out_position.z += 0.0001;
+  *out_position = reverse_z::transform(*out_position);
+
+}
+// fragment: srt/views/spheres (where present) tables; v_out in; frag_out out; frag_color(0).
+pub fn frag_main(srt: &Resources, views: &View, v_out: &VertOut, frag_out: &mut FragOut) {
+  let mut dist_squared = length_squared(v_out.lP);
+
+  /* Discard outside the circle. */
+  if (dist_squared > 1.0) {
+    gpu_discard_fragment();
+    return;
+  }
+
+  let mut sh = source_uninitialized_sh();
+  sh.L0.M0 = texel_fetch(&srt.irradiance_a_tx, v_out.cell, 0);
+  sh.L1.Mn1 = texel_fetch(&srt.irradiance_b_tx, v_out.cell, 0);
+  sh.L1.M0 = texel_fetch(&srt.irradiance_c_tx, v_out.cell, 0);
+  sh.L1.Mp1 = texel_fetch(&srt.irradiance_d_tx, v_out.cell, 0);
+  let mut validity = texel_fetch(&srt.validity_tx, v_out.cell, 0).r;
+
+  let mut vN = float3(v_out.lP, sqrt(max(0.0, 1.0 - dist_squared)));
+  let mut N = views.get(0).normal_view_to_world(vN);
+  let mut lN = transform_direction(srt.world_to_grid, N);
+
+  let mut irradiance = sh.evaluate_lambert(lN).rgb;
+
+  if (srt.display_validity) {
+    frag_out.color = float4(mix(float3(1.0, 0.0, 0.0), float3(0.0, 1.0, 0.0), validity),
+                            0.0);
+  }
+  else {
+    frag_out.color = float4(irradiance, 0.0);
+  }
+
+}
+}
+pub mod sphere_display {
+use super::*;
+pub struct VertOut {
+pub P: Float3, // smooth
+pub lP: Float2, // smooth
+pub probe_index: Int, // flat
+}
+pub struct FragOut {
+pub color: Float4, // frag_color(0)
+}
+pub struct Resources {
+pub lightprobe_sphere: LightprobeSphereRenderData, // resource_table
+pub display_data_buf: [SphereProbeDisplayData], // storage(0, read)
+}
+// vertex clip_control: srt/views/spheres (where present) tables; vert_id vertex_id; out_position position; v_out out.
+pub fn vert_main(srt: &Resources, views: &View, spheres: &LightprobeSphereRenderData, vert_id: Int, out_position: &mut Float4, v_out: &mut VertOut) {
+  /* Constant array moved inside function scope.
+   * Minimizes local register allocation in MSL. */
+  let pos = [float2(-1.0, -1.0),
+                         float2(1.0, -1.0),
+                         float2(-1.0, 1.0),
+
+                         float2(1.0, -1.0),
+                         float2(1.0, 1.0),
+                         float2(-1.0, 1.0)];
+
+  v_out.lP = pos[vert_id % 6];
+  let mut display_index = vert_id / 6;
+
+  v_out.probe_index = srt.display_data_buf[display_index].probe_index;
+  let mut sphere_radius = srt.display_data_buf[display_index].display_size;
+
+  let mut ws_probe_pos = spheres.lightprobe_sphere_buf[v_out.probe_index].location;
+
+  let mut view = views.get(0);
+
+  let mut vs_offset = float3(v_out.lP, 0.0) * sphere_radius;
+  let mut vP = view.point_world_to_view(ws_probe_pos) + vs_offset;
+  v_out.P = view.point_view_to_world(vP);
+
+  *out_position = view.point_view_to_homogenous(vP);
+  /* Small bias to let the icon draw without Z-fighting. */
+  out_position.z += 0.0001;
+  *out_position = reverse_z::transform(*out_position);
+
+}
+// fragment: srt/views/spheres (where present) tables; v_out in; frag_out out; frag_color(0).
+pub fn frag_main(_srt: &Resources, views: &View, spheres: &LightprobeSphereRenderData, v_out: &VertOut, frag_out: &mut FragOut) {
+  let mut dist_squared = length_squared(v_out.lP);
+
+  /* Discard outside the circle. */
+  if (dist_squared > 1.0) {
+    gpu_discard_fragment();
+    return;
+  }
+
+  let mut view = views.get(0);
+
+  let mut vN = float3(v_out.lP, sqrt(max(0.0, 1.0 - dist_squared)));
+  let mut N = view.normal_view_to_world(vN);
+  let mut V = view.world_incident_vector(v_out.P);
+  let mut L = reflect(-V, N);
+
+  frag_out.color = spheres.sample_probe(
+      L, 0, spheres.lightprobe_sphere_buf[v_out.probe_index].atlas_coord);
+  frag_out.color.a = 0.0;
+
+}
+}
+
+// PipelineGraphic vertex clip_control -> fragment color attachment0; no compute workgroup or specialization override.
+// Vertices: srt/views tables, sphere additionally spheres; vertex_id/position/out varying.
+// Planar fragment: srt/views/spheres/planes tables, frag_coord/in varying/out color.
+// Volume fragment: srt/views tables; sphere fragment: unused srt/views/spheres tables; in varying/out color.
+// Resource slots, smooth/flat qualifiers remain in existing layouts; no new image/barrier/shared resources.
+// GPU ABI/constructors/aliases/initialization/lowering/execution equivalence unverified.
+pub const PIPELINES: &str = "eevee_display_lightprobe_planar=planar_display::vert_main+planar_display::frag_main:graphic;eevee_display_lightprobe_sphere=sphere_display::vert_main+sphere_display::frag_main:graphic;eevee_display_lightprobe_volume=volume_display::vert_main+volume_display::frag_main:graphic";

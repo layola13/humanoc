@@ -1,0 +1,231 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+// Source: source/blender/draw/engines/eevee/shaders/eevee_subsurface.bsl.hh
+// All10 enabled items text covered; GPU integration/execution unverified.
+use super::gpu_types::*;
+use super::gpu_intrinsics::*;
+use super::shared::*;
+pub struct Setup {
+ pub use_split_radiance: bool, // specialization_constant(false) const source reference/view contract
+ pub has_visible_sss: Uint, // shared source reference/view contract
+ pub depth_tx: Sampler2DDepth, // sampler(2) source reference/view contract
+ pub direct_light_img: UImage2DArray, // image(0, read, DEFERRED_RADIANCE_FORMAT) const source reference/view contract
+ pub indirect_light_img: Image2D, // image(1, read, RAYTRACE_RADIANCE_FORMAT) const source reference/view contract
+ pub object_id_img: UImage2D, // image(2, write, SUBSURFACE_OBJECT_ID_FORMAT) source reference/view contract
+ pub radiance_img: Image2DArray, // image(3, write, SUBSURFACE_RADIANCE_FORMAT) source reference/view contract
+ pub convolve_tile_buf: [Uint], // storage(0, write) source reference/view contract
+ pub convolve_dispatch_buf: DispatchCommand, // storage(1, read_write) source reference/view contract
+}
+pub struct SubSurfaceSample { pub radiance: Float3, pub depth: Float, pub sss_id: Uint }
+// Convolve layout and implicit resource receivers remain independently unresolved.
+pub fn cache_populate(local_uv: Float2, texel: Uint2) {
+    cached_radiance[texel.y][texel.x] = textureLod(radiance_tx, float3(local_uv, 0.0f), 0.0f).rgb;
+    cached_sss_id[texel.y][texel.x] = texture(object_id_tx, local_uv).r;
+    cached_depth[texel.y][texel.x] = reverse_z::read(texture(depth_tx, local_uv).r);
+}
+pub fn cache_sample(mut texel: Uint2, group_id: Uint3, samp: &mut SubSurfaceSample) -> bool {
+    let tile_coord = unpackUvec2x16(tiles_coord_buf[group_id.x]);
+    /* This can underflow and allow us to only do one upper bound check. */
+    texel -= tile_coord * SUBSURFACE_GROUP_SIZE;
+    if (any(greaterThanEqual(texel, uint2(SUBSURFACE_GROUP_SIZE)))) {
+      return false;
+    }
+    samp.radiance = cached_radiance[texel.y][texel.x];
+    samp.sss_id = cached_sss_id[texel.y][texel.x];
+    samp.depth = cached_depth[texel.y][texel.x];
+    return true;
+}
+// Wrapping unsigned subtraction/shared alias/receiver/GPU ABI/constructors/synchronization/lowering/cross-owner links/execution equivalence unverified.
+
+// Source Convolve fields142..158; storage/shared/reference ABI unverified.
+pub struct Convolve {
+ pub use_split_radiance: bool, // specialization_constant(false) const; source view/reference
+ pub radiance_tx: Sampler2DArray, // sampler(2); source view/reference
+ pub depth_tx: Sampler2DDepth, // sampler(3); source view/reference
+ pub object_id_tx: USampler2D, // sampler(4); source view/reference
+ pub out_direct_light_img: UImage2DArray, // image(0, write, DEFERRED_RADIANCE_FORMAT); source view/reference
+ pub out_indirect_light_img: Image2D, // image(1, write, RAYTRACE_RADIANCE_FORMAT); source view/reference
+ pub subsurface_buf: SubsurfaceData, // uniform(SUBSURFACE_BUF_SLOT) const; source view/reference
+ pub tiles_coord_buf: [Uint], // storage(0, read) const; source view/reference
+ pub cached_radiance: [[Float3 ; SUBSURFACE_GROUP_SIZE] ; SUBSURFACE_GROUP_SIZE], // shared; source view/reference
+ pub cached_sss_id: [[Uint ; SUBSURFACE_GROUP_SIZE] ; SUBSURFACE_GROUP_SIZE], // shared; source view/reference
+ pub cached_depth: [[Float ; SUBSURFACE_GROUP_SIZE] ; SUBSURFACE_GROUP_SIZE], // shared; source view/reference
+}
+// Implicit Convolve receiver/helper/sampler adaptation unresolved.
+pub fn sample_neighborhood(sample_uv: Float2, group_id: Uint3) -> SubSurfaceSample {
+    let mut samp: SubSurfaceSample = source_uninitialized_subsurface_sample();
+    let sample_texel = uint2(sample_uv * float2(textureSize(depth_tx, 0)));
+    if (cache_sample(sample_texel, group_id, &mut samp)) {
+      return samp;
+    }
+    samp.depth = reverse_z::read(texture(depth_tx, sample_uv).r);
+    samp.sss_id = texture(object_id_tx, sample_uv).r;
+    samp.radiance = textureLod(radiance_tx, float3(sample_uv, 0.0f), 0.0f).rgb;
+    return samp;
+}
+pub const SOURCE_SUBSURFACE_PIPELINES: &str = r#"PipelineCompute setup(setup_main);
+PipelineCompute convolve(convolve_main);"#;
+// Both compute entries local_size(SUBSURFACE_GROUP_SIZE, SUBSURFACE_GROUP_SIZE).
+// Both entry bodies now text covered; pipeline adapter unverified.
+// GPU ABI/constructors/shared alias/synchronization/lowering/cross-owner links/execution equivalence unverified.
+
+// compute local_size(SUBSURFACE_GROUP_SIZE, SUBSURFACE_GROUP_SIZE); source resource tables/builtins unchanged.
+pub fn setup_main(srt: &mut Setup, views: &View, reader: &GBufferReader, group_id: Uint3, global_thread_id: Uint3, local_thread_index: Uint) {
+  let mut texel = int2(global_thread_id.xy);
+
+  if (local_thread_index == 0u) {
+    srt.has_visible_sss = 0u;
+  }
+
+  barrier();
+
+  let mut view = views.get(0);
+  let mut gbuf = reader.read_layers(texel);
+
+  let mut cl = gbuf.layer[0];
+
+  if (cl.type == CLOSURE_BSSRDF_BURLEY_ID) {
+    let mut direct = rgb9e5_decode(imageLoadFast(srt.direct_light_img, int3(texel, 0)).r);
+    let mut indirect = imageLoadFast(srt.indirect_light_img, texel).rgb;
+
+    let mut closure = to_closure_subsurface(cl.to_closure_undetermined());
+    let mut max_radius = reduce_max(closure.sss_radius);
+
+    let mut object_id = reader.read_object_id(texel);
+
+    if (srt.use_split_radiance) {
+      imageStoreFast(srt.radiance_img, int3(texel, 0), float4(direct, 0.0f));
+      imageStoreFast(srt.radiance_img, int3(texel, 1), float4(indirect, 0.0f));
+    }
+    else {
+      imageStoreFast(srt.radiance_img, int3(texel, 0), float4(direct + indirect, 0.0f));
+    }
+    imageStoreFast(srt.object_id_img, texel, uint4(object_id));
+
+    let mut depth = reverse_z::read(texelFetch(srt.depth_tx, texel, 0).r);
+    /* TODO(fclem): Check if this simplifies. */
+    let mut vPz = view.depth_screen_to_view(depth);
+    let mut homogenous_coord = view.winmat[2][3] * vPz + view.winmat[3][3];
+    let mut sample_scale = view.winmat[0][0] * (0.5f * max_radius / homogenous_coord);
+    let mut pixel_footprint = sample_scale * float(textureSize(reader.gbuf_header_tx, 0).x);
+    if (pixel_footprint > 1.0f) {
+      /* Race condition doesn't matter here. */
+      srt.has_visible_sss = 1u;
+    }
+  }
+  else {
+    if (srt.use_split_radiance) {
+      /* The indirect radiance is not part of the convolve stage shared memory cache. A cache hit
+       * and a similar indirect radiance texture fetch can differ slightly and lead to
+       * uninitialized reads that are not masked by the object ID. To avoid this, we clear the
+       * indirect radiance to 0. */
+      imageStoreFast(srt.radiance_img, int3(texel, 1), float4(0));
+    }
+    /* No need to write radiance_img (except for the case above) since the radiance won't be used
+     * at all. */
+    imageStore(srt.object_id_img, texel, uint4(0));
+  }
+
+  barrier();
+
+  if (local_thread_index == 0u) {
+    if (srt.has_visible_sss > 0u) {
+      let mut tile_id = atomicAdd(&mut srt.convolve_dispatch_buf.num_groups_x, 1u);
+      srt.convolve_tile_buf[tile_id] = packUvec2x16(group_id.xy);
+      /* Race condition doesn't matter here. */
+      srt.convolve_dispatch_buf.num_groups_y = 1;
+      srt.convolve_dispatch_buf.num_groups_z = 1;
+    }
+  }
+}
+
+// compute local_size(SUBSURFACE_GROUP_SIZE, SUBSURFACE_GROUP_SIZE); source resource tables/builtins unchanged.
+pub fn convolve_main(srt: &mut Convolve, views: &View, reader: &GBufferReader, group_id: Uint3, local_thread_id: Uint3) {
+  let mut tile_size = uint(SUBSURFACE_GROUP_SIZE);
+  let mut tile_coord = unpackUvec2x16(srt.tiles_coord_buf[group_id.x]);
+  let mut texel = int2(local_thread_id.xy + tile_coord * tile_size);
+
+  let mut center_uv = (float2(texel) + 0.5f) / float2(textureSize(reader.gbuf_header_tx, 0).xy);
+
+  srt.cache_populate(center_uv, local_thread_id.xy);
+  barrier();
+
+  let mut view = views.get(0);
+
+  let mut depth = reverse_z::read(texelFetch(srt.depth_tx, texel, 0).r);
+  let mut vP = view.point_screen_to_view(float3(center_uv, depth));
+
+  let mut gbuf = reader.read_layers(texel);
+  if (gbuf.layer[0].type != CLOSURE_BSSRDF_BURLEY_ID) {
+    return;
+  }
+
+  let mut object_id = reader.read_object_id(texel);
+
+  let mut closure = to_closure_subsurface(gbuf.layer[0].to_closure_undetermined());
+  let mut max_radius = reduce_max(closure.sss_radius);
+
+  let mut homogenous_coord = view.winmat[2][3] * vP.z + view.winmat[3][3];
+  let mut sample_scale = float2(view.winmat[0][0], view.winmat[1][1]) *
+                        (0.5f * max_radius / homogenous_coord);
+
+  let mut pixel_footprint = sample_scale.x * textureSize(srt.depth_tx, 0).x;
+  if (pixel_footprint <= 1.0f) {
+    /* Early out, avoid divisions by zero. */
+    return;
+  }
+
+  /* Avoid too small radii that have float imprecision. */
+  let mut clamped_sss_radius = max(float3(srt.subsurface_buf.min_radius),
+                                  closure.sss_radius / max_radius) *
+                              max_radius;
+  /* Scale albedo because we can have HDR value caused by BSDF sampling. */
+  let mut albedo = closure.color / max(1e-6f, reduce_max(closure.color));
+  let mut d = burley_setup(clamped_sss_radius, albedo);
+
+  /* Do not rotate too much to avoid too much cache misses. */
+  let mut golden_angle = M_PI * (3.0f - sqrt(5.0f));
+  let mut theta = random::interleaved_gradient(float2(texel), 0, 0.0f) * golden_angle;
+
+  let mut sample_space = from_scale(sample_scale) * from_rotation(AngleRadian{theta});
+
+  let mut accum_weight = float3(0.0f);
+  let mut accum_radiance = float3(0.0f);
+  let mut accum_radiance_indirect = float3(0.0f);
+
+  for i in 0..srt.subsurface_buf.sample_len {
+    let mut sample_uv = center_uv + sample_space * srt.subsurface_buf.samples[i].xy;
+    let mut pdf_inv = srt.subsurface_buf.samples[i].z;
+
+    let mut samp = srt.sample_neighborhood(sample_uv, group_id);
+    /* Reject radiance from other surfaces. Avoids light leak between objects. */
+    if (samp.sss_id != object_id) {
+      continue;
+    }
+    /* Slide 34. */
+    let mut sample_vP = view.point_screen_to_view(float3(sample_uv, samp.depth));
+    let mut r = distance(sample_vP, vP);
+    let mut weight = burley_eval(d, r) * pdf_inv;
+
+    accum_radiance += samp.radiance * weight;
+    accum_weight += weight;
+
+    if (srt.use_split_radiance) {
+      accum_radiance_indirect += textureLod(srt.radiance_tx, float3(sample_uv, 1.0f), 0.0f).rgb *
+                                 weight;
+    }
+  }
+  /* Normalize the sum (slide 34). */
+  let mut accum_weight_inv = safe_rcp(accum_weight);
+  accum_radiance *= accum_weight_inv;
+  accum_radiance_indirect *= accum_weight_inv;
+
+  /* Put result in direct diffuse. */
+  imageStoreFast(srt.out_direct_light_img, int3(texel, 0), uint4(rgb9e5_encode(accum_radiance)));
+  /* Note that if we don't use split radiance, this clears the indirect pass since its content has
+   * been merged and convolved with direct light.*/
+  imageStoreFast(srt.out_indirect_light_img, texel, float4(accum_radiance_indirect, 0.0f));
+}
+// Source implicit receiver methods require adapters to existing cache functions; no fallback.
+// GPU ABI/constructors/shared alias/atomic storage/synchronization/lowering/cross-owner links/execution equivalence unverified.

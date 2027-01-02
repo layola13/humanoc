@@ -1,0 +1,210 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/shaders/eevee_gbuffer_write.bsl.hh
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+use super::gpu::*;
+use super::gpu_types::Uint;
+use super::gpu_intrinsics::{float3, float4_xyz_w, uint_to_float, interleaved_gradient_3d,
+    undefined_float, undefined_float2, undefined_float4, undefined_uint, undefined_float3,
+    equal, all, splat2, uint_to_uchar, uchar_to_uint, set_flag_from_test};
+use super::eevee_gbuffer_types::*;
+use super::eevee_bxdf_types::BsdfClosure;
+use super::eevee_thickness_lib::Thickness;
+use super::shared::{ClosureUndetermined, CLOSURE_WEIGHT_CUTOFF};
+#[derive(Drop)]
+pub struct PackParameters {
+    // All fields are compilation_constant: static_branch and capacity specialization.
+    pub gbuffer_has_reflection: bool, pub gbuffer_has_refraction: bool,
+    pub gbuffer_has_subsurface: bool, pub gbuffer_has_translucent: bool,
+    pub gbuffer_reflection_colorless: bool, pub gbuffer_refraction_colorless: bool,
+    pub gbuffer_layer_max: i32, pub gbuffer_simple_layout: bool,
+}
+pub fn pack_closure(srt: &PackParameters, cl: ClosureUndetermined) -> ClosurePacking {
+    let mut cl_packed = ClosurePacking { mode: closure_type_to_mode(cl.closure_type, color_is_grayscale(cl.color)),
+        N: cl.N, data0: closure_color_pack(cl.color), data1: undefined_float4() };
+    if cl.weight() <= CLOSURE_WEIGHT_CUTOFF { cl_packed.mode = GBUF_NONE; }
+    match cl_packed.mode {
+        GBUF_REFLECTION => {
+            if srt.gbuffer_has_reflection {
+                if srt.gbuffer_reflection_colorless { assert!(false); }
+                else { Reflection::pack_additional(&mut cl_packed, BsdfClosure::make(cl)); }
+            }
+        },
+        GBUF_REFLECTION_COLORLESS => {
+            if srt.gbuffer_has_reflection { ReflectionColorless::pack_additional(&mut cl_packed, BsdfClosure::make(cl)); }
+        },
+        GBUF_REFRACTION => {
+            if srt.gbuffer_has_refraction {
+                if srt.gbuffer_refraction_colorless { assert!(false); }
+                else { Refraction::pack_additional(&mut cl_packed, BsdfClosure::make(cl)); }
+            }
+        },
+        GBUF_REFRACTION_COLORLESS => {
+            if srt.gbuffer_has_refraction { RefractionColorless::pack_additional(&mut cl_packed, BsdfClosure::make(cl)); }
+        },
+        GBUF_THIN_REFRACTION => {
+            if srt.gbuffer_has_refraction {
+                if srt.gbuffer_refraction_colorless { assert!(false); }
+                else { ThinRefraction::pack_additional(&mut cl_packed, BsdfClosure::make(cl)); }
+            }
+        },
+        GBUF_THIN_REFRACTION_COLORLESS => {
+            if srt.gbuffer_has_refraction { ThinRefractionColorless::pack_additional(&mut cl_packed, BsdfClosure::make(cl)); }
+        },
+        GBUF_SUBSURFACE => {
+            if srt.gbuffer_has_subsurface { Subsurface::pack_additional(&mut cl_packed, BsdfClosure::make(cl)); }
+        },
+        GBUF_OREN_NAYAR => OrenNayar::pack_additional(&mut cl_packed, BsdfClosure::make(cl)),
+        GBUF_SHEEN => Sheen::pack_additional(&mut cl_packed, BsdfClosure::make(cl)),
+        _ => {}, // Source switch intentionally has no extra data for remaining modes.
+    }
+    cl_packed
+}
+#[derive(Drop)]
+pub struct Packed {
+    // capacity(gbuffer_layer_max*2), capacity(gbuffer_layer_max).
+    pub closure: [Float4; 6], pub normal: [Float2; 3], pub additional_info: Float2,
+    pub header: Uint, pub object_id: Uint, pub used_layers: UsedLayerFlag,
+}
+// Overloaded source functions map to suffix _3 / _4; alpha remains unchanged.
+pub fn closure_data_dither_round_to_nearest_3(data: Float3, noise: Float3) -> Float3 {
+    let quantization_step = 1.0 / 1023.0;
+    saturate(data + (noise - 0.5) * quantization_step)
+}
+pub fn closure_data_dither_round_to_nearest_4(data: Float4, noise: Float3) -> Float4 {
+    float4_xyz_w(closure_data_dither_round_to_nearest_3(data.xyz(), noise), data.w)
+}
+pub fn closure_data_dither_flush_to_zero_3(data: Float3, noise: Float3) -> Float3 {
+    let quantization_step = 1.0 / 1023.0;
+    saturate(data + noise * quantization_step)
+}
+pub fn closure_data_dither_flush_to_zero_4(data: Float4, noise: Float3) -> Float4 {
+    float4_xyz_w(closure_data_dither_flush_to_zero_3(data.xyz(), noise), data.w)
+}
+pub fn closure_dither_noise(texel: Float2, layer_id: Uint, offset: Float3) -> Float3 {
+    let seed = uint_to_float(layer_id) * 3.0;
+    interleaved_gradient_3d(texel, float3(seed, seed + 1.0, seed + 2.0), offset)
+}
+pub fn closure_data_layer_dither_round_to_nearest(data: Float4, texel: Float2, layer_id: Uint, offset: Float3) -> Float4 {
+    closure_data_dither_round_to_nearest_4(data, closure_dither_noise(texel, layer_id, offset))
+}
+pub fn closure_data_layer_dither_flush_to_zero(data: Float4, texel: Float2, layer_id: Uint, offset: Float3) -> Float4 {
+    closure_data_dither_flush_to_zero_4(data, closure_dither_noise(texel, layer_id, offset))
+}
+#[derive(Drop)]
+pub struct Packer { pub closures: [ClosurePacking; 3], pub additional_info: Float, pub header: Header }
+impl Packer {
+    pub fn closures_to_layer_order(&mut self, srt: &PackParameters) {
+        // Source #if 0 four-closure code omitted, not activated.
+        if srt.gbuffer_layer_max > 2 {
+            if self.closures[1].is_empty() {
+                self.closures[1] = self.closures[2]; self.closures[2].mode = GBUF_NONE;
+            }
+        }
+        if srt.gbuffer_layer_max > 1 {
+            if self.closures[0].is_empty() {
+                self.closures[0] = self.closures[1]; self.closures[1].mode = GBUF_NONE;
+                if srt.gbuffer_layer_max > 2 {
+                    self.closures[1] = self.closures[2]; self.closures[2].mode = GBUF_NONE;
+                }
+            }
+        }
+    }
+    pub fn reuse_tangent_spaces(&mut self, srt: &PackParameters) {
+        if srt.gbuffer_layer_max > 1 {
+            if !self.closures[1].is_empty() {
+                if !all(equal(self.closures[0].N, self.closures[1].N)) { self.header.tangent_space_id_set(1, 1); }
+            }
+        }
+        if srt.gbuffer_layer_max > 2 {
+            if !self.closures[2].is_empty() {
+                if !all(equal(self.closures[0].N, self.closures[2].N)) {
+                    if !all(equal(self.closures[1].N, self.closures[2].N)) { self.header.tangent_space_id_set(2, 2); }
+                    else { self.header.tangent_space_id_set(2, 1); }
+                }
+            }
+        }
+    }
+    pub fn get_used_normal_layers(&self) -> UsedLayerFlag {
+        let mut flag = 0;
+        if self.header.tangent_space_id(1) == 1 { flag |= NORMAL_DATA_1; }
+        if self.header.tangent_space_id(2) == 2 { flag |= NORMAL_DATA_2; }
+        flag
+    }
+    pub fn result_get(&self, srt: &PackParameters) -> Packed {
+        // Preserve source unwritten fields as explicit undefined GPU values (no fake zeros).
+        let mut data = Packed { closure: [undefined_float4(), undefined_float4(), undefined_float4(),
+            undefined_float4(), undefined_float4(), undefined_float4()],
+            normal: [undefined_float2(), undefined_float2(), undefined_float2()],
+            additional_info: undefined_float2(), header: undefined_uint(), object_id: undefined_uint(), used_layers: 0 };
+        // Source [[unroll]], three fixed iterations; capacity is specialization metadata.
+        for i in 0..3 {
+            if srt.gbuffer_layer_max > i { data.normal[i] = normal_pack(self.closures[i].N); }
+        }
+        let mut used_layers = uchar_to_uint(self.get_used_normal_layers());
+        let closure_count = self.header.closure_len();
+        match closure_count {
+            1 => { data.closure[0] = self.closures[0].data0; data.closure[1] = self.closures[0].data1; },
+            2 => {
+                if srt.gbuffer_layer_max > 1 {
+                    data.closure[0] = self.closures[0].data0; data.closure[1] = self.closures[1].data0;
+                    if !srt.gbuffer_simple_layout {
+                        data.closure[2] = self.closures[0].data1; data.closure[3] = self.closures[1].data1;
+                        set_flag_from_test(&mut used_layers, self.closures[0].use_data1(), uchar_to_uint(CLOSURE_DATA_2));
+                        set_flag_from_test(&mut used_layers, self.closures[1].use_data1(), uchar_to_uint(CLOSURE_DATA_3));
+                    }
+                }
+            },
+            3 => {
+                if srt.gbuffer_layer_max > 2 {
+                    data.closure[0] = self.closures[0].data0; data.closure[1] = self.closures[1].data0;
+                    data.closure[2] = self.closures[2].data0; data.closure[3] = self.closures[0].data1;
+                    data.closure[4] = self.closures[1].data1; data.closure[5] = self.closures[2].data1;
+                    set_flag_from_test(&mut used_layers, true, uchar_to_uint(CLOSURE_DATA_2));
+                    set_flag_from_test(&mut used_layers, self.closures[0].use_data1(), uchar_to_uint(CLOSURE_DATA_3));
+                    set_flag_from_test(&mut used_layers, self.closures[1].use_data1(), uchar_to_uint(CLOSURE_DATA_4));
+                    set_flag_from_test(&mut used_layers, self.closures[2].use_data1(), uchar_to_uint(CLOSURE_DATA_5));
+                }
+            },
+            _ => {}, // No source writes for other counts.
+        }
+        if self.header.has_additional_data() {
+            data.additional_info = splat2(self.additional_info);
+            set_flag_from_test(&mut used_layers, true, uchar_to_uint(ADDITIONAL_DATA));
+        }
+        if self.header.use_object_id() { set_flag_from_test(&mut used_layers, true, uchar_to_uint(OBJECT_ID)); }
+        data.used_layers = uint_to_uchar(used_layers);
+        data.header = self.header.raw();
+        data
+    }
+}
+#[derive(Drop)]
+pub struct InputClosures {
+    // capacity(gbuffer_layer_max).
+    pub closure: [ClosureUndetermined; 3],
+}
+pub fn pack(srt: &PackParameters, cl_data: InputClosures, Ng: Float3,
+    surface_N: Float3, thickness: Thickness, use_object_id: bool) -> Packed {
+    // Source surface_N is packed_float3: GPU packed ABI contract, not host layout.
+    let undefined_closure = || ClosurePacking { data0: undefined_float4(), data1: undefined_float4(),
+        N: undefined_float3(), mode: undefined_uint() };
+    let mut packer = Packer { header: Header::zero(), additional_info: undefined_float(),
+        closures: [undefined_closure(), undefined_closure(), undefined_closure()] };
+    packer.header.use_object_id_set(use_object_id);
+    for i in 0..3 {
+        if srt.gbuffer_layer_max > i { packer.closures[i] = pack_closure(srt, cl_data.closure[i]); }
+    }
+    for i in 0..3 {
+        if srt.gbuffer_layer_max > i { packer.header.closure_set(super::gpu_intrinsics::int_to_uint(i), packer.closures[i].mode); }
+    }
+    if packer.header.has_additional_data() { packer.additional_info = AdditionalInfo::pack(thickness).x; }
+    packer.closures_to_layer_order(srt);
+    let has_any_closure = packer.closures[0].mode != GBUF_NONE;
+    if !has_any_closure {
+        packer.closures[0] = ClosurePacking::fallback(surface_N);
+        packer.header.closure_set(0, packer.closures[0].mode);
+    }
+    packer.reuse_tangent_spaces(srt);
+    packer.header.geometry_normal_set(Ng, packer.closures[0].N);
+    packer.result_get(srt)
+}

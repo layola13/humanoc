@@ -1,0 +1,306 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/eevee_lightprobe_sphere.{hh,cc}
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+use super::dependencies::*;
+
+impl SphereProbeModule {
+    // cc174-180. Float32 capture preserves bright world values before sun extraction.
+    fn ensure_cubemap_render_target(&mut self, resolution: i32) {
+        let usage = GPU_TEXTURE_USAGE_ATTACHMENT | GPU_TEXTURE_USAGE_SHADER_READ;
+        self.cubemap_tx_.ensure_cube(TextureFormat::SFLOAT_32_32_32_32, resolution, usage);
+    }
+    // cc182-185.
+    fn release_render_target(&mut self) { self.cubemap_tx_.free(); }
+    // cc232-278. Default extract_sun_index is -1 in the source header.
+    fn remap_to_octahedral_projection(&mut self, coord: &SphereProbeAtlasCoord, convolve: bool, extract_sh: bool, sun_index: i32) {
+        self.probe_sampling_coord_ = coord.as_sampling_coord(); self.probe_write_coord_ = coord.as_write_coord(0);
+        let resolution = self.probe_write_coord_.extent;
+        self.dispatch_probe_pack_ = Int3::from_xy_z(Int2::from(divide_ceil(Int2::splat(resolution), Int2::splat(SPHERE_PROBE_REMAP_GROUP_SIZE))), 1);
+        self.extract_sh_ = extract_sh; self.extract_sun_ = sun_index != -1; self.do_remap_mip0_ = bool32(convolve);
+        self.instance_.manager.submit(self.remap_ps_);
+        if convolve {
+            for i in 0..(SPHERE_PROBE_MIPMAP_LEVELS - 1) {
+                self.convolve_lod_ = i;
+                self.convolve_input_ = self.probes_tx_.mip_view(i); self.convolve_output_ = self.probes_tx_.mip_view(i + 1);
+                self.probe_read_coord_ = coord.as_write_coord(i); self.probe_write_coord_ = coord.as_write_coord(i + 1);
+                let resolution = self.probe_write_coord_.extent;
+                self.dispatch_probe_convolve_ = Int3::from_xy_z(divide_ceil(Int2::splat(resolution), Int2::splat(SPHERE_PROBE_GROUP_SIZE)), 1);
+                self.instance_.manager.submit(self.convolve_ps_);
+            }
+        }
+        if extract_sh { self.instance_.manager.submit(self.sum_sh_ps_); }
+        if self.extract_sun_ { self.extract_sun_index_ = sun_index; self.instance_.manager.submit(self.sum_sun_ps_); }
+        if extract_sh || self.extract_sun_ { self.instance_.lookdev.store_world_probe_data(self.probes_tx_, coord, self.spherical_harmonics_, self.instance_.world.sunlight); }
+        GPU_memory_barrier(GPU_BARRIER_TEXTURE_FETCH);
+    }
+    fn remap_to_octahedral_projection_default(&mut self, coord: &SphereProbeAtlasCoord, convolve: bool, extract_sh: bool) { self.remap_to_octahedral_projection(coord, convolve, extract_sh, -1); }
+    // cc280-338. Source ignores view; no invented culling or counter reset.
+    pub fn set_view(&mut self, _view: &mut View) {
+        let mut active: Vector<SphereProbePointer> = Vector::new();
+        for probe in self.instance_.light_probes.sphere_map_.values_mut() {
+            if self.lightprobe_sphere_count_ >= SPHERE_PROBE_MAX - 1 { break; }
+            if !probe.use_for_render { continue; }
+            active.append(pointer_of(probe));
+        }
+        // Preserve std::ranges::sort comparator, not a substitute stable-sort policy.
+        cpp_ranges_sort(&mut active, |a: SphereProbePointer, b: SphereProbePointer| {
+            if a.volume != b.volume { return a.volume < b.volume; }
+            let pa: Float3 = a.data.location; let pb: Float3 = b.data.location;
+            if pa.x != pb.x { return pa.x < pb.x; }
+            if pa.y != pb.y { return pa.y < pb.y; }
+            if pa.z != pb.z { return pa.z < pb.z; }
+            cpp_pointer_less(a, b)
+        });
+        let mut id = 0;
+        for probe in active.iter() { self.data_buf_[id] = probe.data; id += 1; }
+        self.data_buf_[id] = self.instance_.light_probes.world_sphere_.data; id += 1;
+        if id < SPHERE_PROBE_MAX { self.data_buf_[id].atlas_coord.layer = -1.0; }
+        self.data_buf_.push_update();
+        self.lightprobe_sphere_count_ = id;
+        self.dispatch_probe_select_.x = divide_ceil_u(self.lightprobe_sphere_count_, SPHERE_PROBE_SELECT_GROUP_SIZE);
+        self.instance_.manager.submit(self.select_ps_); self.sync_display(&mut active);
+    }
+    // cc340-362. Only two display fields assigned upstream; padding not reset here.
+    fn sync_display(&mut self, active: &mut Vector<SphereProbePointer>) {
+        self.do_display_draw_ = false;
+        if !self.instance_.draw_overlays { return; }
+        let mut index = 0;
+        for i in active.index_range() {
+            if active[i].base.viewport_display {
+                let data = self.display_data_buf_.get_or_resize(index); index += 1;
+                data.probe_index = i; data.display_size = active[i].base.viewport_display_size;
+            }
+        }
+        if index == 0 { return; }
+        self.do_display_draw_ = true; self.display_data_buf_.resize(index); self.display_data_buf_.push_update();
+    }
+    // cc364-381.
+    pub fn viewport_draw(&mut self, view: &mut View, view_fb: GPUFrameBufferPointer) {
+        if !self.do_display_draw_ { return; }
+        self.viewport_display_ps_.init();
+        self.viewport_display_ps_.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_WRITE_DEPTH | DRW_STATE_CLIP_CONTROL_UNIT_RANGE | self.instance_.film.depth.test_state | DRW_STATE_CULL_BACK);
+        self.viewport_display_ps_.framebuffer_set(&view_fb);
+        self.viewport_display_ps_.shader_set(self.instance_.shaders.static_shader_get(DISPLAY_PROBE_SPHERE));
+        self.viewport_display_ps_.bind_resources(self);
+        self.viewport_display_ps_.bind_ssbo("display_data_buf", self.display_data_buf_);
+        self.viewport_display_ps_.draw_procedural(GPU_PRIM_TRIS, 1, self.display_data_buf_.size() * 6);
+        self.instance_.manager.submit(self.viewport_display_ps_, view);
+    }
+}
+pub type SphereProbeDataBuf = UniformArrayBuffer<SphereProbeData, SPHERE_PROBE_MAX>;
+pub type SphereProbeDisplayDataBuf = StorageArrayBuffer<SphereProbeDisplayData>;
+pub struct SphereProbeModule {
+    instance_: InstancePointer,
+    data_buf_: SphereProbeDataBuf,
+    probes_tx_: Texture,
+    remap_ps_: PassSimple,
+    sum_sh_ps_: PassSimple,
+    sum_sun_ps_: PassSimple,
+    select_ps_: PassSimple,
+    convolve_ps_: PassSimple,
+    convolve_input_: Option<GPUTexturePointer>,
+    convolve_output_: Option<GPUTexturePointer>,
+    convolve_lod_: i32,
+    extract_sh_: bool,
+    extract_sun_: bool,
+    do_remap_mip0_: i32,
+    dispatch_probe_pack_: Int3,
+    dispatch_probe_convolve_: Int3,
+    dispatch_probe_select_: Int3,
+    cubemap_tx_: Texture,
+    probe_index_: i32,
+    probe_sampling_coord_: SphereProbeUvArea,
+    probe_write_coord_: SphereProbePixelArea,
+    probe_read_coord_: SphereProbePixelArea,
+    world_sampling_coord_: SphereProbeUvArea,
+    lightprobe_sphere_count_: i32,
+    tmp_spherical_harmonics_: StorageArrayBuffer<SphereProbeHarmonic, SPHERE_PROBE_MAX_HARMONIC, true>,
+    spherical_harmonics_: StorageBuffer<SphereProbeHarmonic, true>,
+    tmp_sunlight_: StorageArrayBuffer<SphereProbeSunLight, SPHERE_PROBE_MAX_HARMONIC, true>,
+    extract_sun_index_: i32,
+    update_probes_next_sample_: bool,
+    update_probes_this_sample_: bool,
+    do_world_irradiance_update: bool,
+    do_display_draw_: bool,
+    display_data_buf_: SphereProbeDisplayDataBuf,
+    viewport_display_ps_: PassSimple,
+}
+pub struct SphereUpdateInfo { pub probe_pos: Float3, pub cube_target_extent: i32, pub clipping_distances: Float2, pub atlas_coord: SphereProbeAtlasCoord, pub do_render: bool }
+impl SphereProbeModule {
+    pub fn construct_in_place(out: PlacementPointer<Self>, instance: InstancePointer) {
+        out.write_field("instance_", instance);
+        out.default_construct_field("data_buf_");
+        out.write_field("probes_tx_", Texture::new("Probes"));
+        out.write_field("remap_ps_", PassSimple::new("Probe.CubemapToOctahedral"));
+        out.write_field("sum_sh_ps_", PassSimple::new("Probe.SumSphericalHarmonics"));
+        out.write_field("sum_sun_ps_", PassSimple::new("Probe.SumSunlight"));
+        out.write_field("select_ps_", PassSimple::new("Probe.Select"));
+        out.write_field("convolve_ps_", PassSimple::new("Probe.Convolve"));
+        out.write_field("convolve_input_", None);
+        out.write_field("convolve_output_", None);
+        out.write_field("do_world_irradiance_update", true);
+        out.write_field("convolve_lod_", 0);
+        out.write_field("extract_sh_", false);
+        out.write_field("extract_sun_", false);
+        out.write_field("do_remap_mip0_", bool32(false));
+        out.write_field("dispatch_probe_pack_", Int3::splat(1));
+        out.write_field("dispatch_probe_convolve_", Int3::splat(1));
+        out.write_field("dispatch_probe_select_", Int3::splat(1));
+        out.write_field("cubemap_tx_", Texture::new("Probe.Cubemap"));
+        out.write_field("probe_index_", 0);
+        out.default_construct_field("probe_sampling_coord_");
+        out.default_construct_field("probe_write_coord_");
+        out.default_construct_field("probe_read_coord_");
+        out.default_construct_field("world_sampling_coord_");
+        out.write_field("lightprobe_sphere_count_", 0);
+        out.write_field("tmp_spherical_harmonics_", StorageArrayBuffer<SphereProbeHarmonic, SPHERE_PROBE_MAX_HARMONIC, true>::new("tmp_spherical_harmonics_"));
+        out.write_field("spherical_harmonics_", StorageBuffer<SphereProbeHarmonic, true>::new("spherical_harmonics_"));
+        out.write_field("tmp_sunlight_", StorageArrayBuffer<SphereProbeSunLight, SPHERE_PROBE_MAX_HARMONIC, true>::new("tmp_sunlight_"));
+        out.write_field("extract_sun_index_", -1);
+        out.write_field("update_probes_next_sample_", false);
+        out.write_field("update_probes_this_sample_", false);
+        out.write_field("do_display_draw_", false);
+        out.default_construct_field("display_data_buf_");
+        out.write_field("viewport_display_ps_", PassSimple::new("ProbeSphereModule.Viewport Display"));
+    }
+    // No explicit source destructor. Real reverse Drop unresolved.
+    pub fn bind_resources<P>(&mut self, pass: &mut P) { pass.bind_texture(SPHERE_PROBE_TEX_SLOT, &self.probes_tx_); pass.bind_ubo(SPHERE_PROBE_BUF_SLOT, &self.data_buf_); }
+    pub fn spherical_harmonics_buf(&mut self) -> &mut StorageBuffer<SphereProbeHarmonic, true> { &mut self.spherical_harmonics_ }
+    pub fn octahedral_probes_texture(&mut self) -> &mut Texture { &mut self.probes_tx_ }
+    fn subdivision_level_get(&mut self, resolution: eLightProbeResolution) -> i32 { max_ii(SPHERE_PROBE_ATLAS_MAX_SUBDIV - resolution as i32, 0) }
+    // cc18-21.
+    pub fn probe_render_extent(&self) -> i32 { self.instance_.scene.eevee.gi_cubemap_resolution / 2 }
+    // cc23-33.
+    pub fn init(&mut self) {
+        if !self.instance_.is_viewport() || self.instance_.is_image_render { self.update_probes_next_sample_ = DEG_id_type_any_exists(self.instance_.depsgraph, ID_LP); }
+        self.update_probes_this_sample_ = self.update_probes_next_sample_; self.do_display_draw_ = false;
+    }
+    // cc109-134. All mip clears and resize return branches retained.
+    fn ensure_atlas(&mut self) -> bool {
+        let usage = GPU_TEXTURE_USAGE_SHADER_WRITE | GPU_TEXTURE_USAGE_SHADER_READ;
+        if self.probes_tx_.ensure_2d_array(TextureFormat::SPHERE_PROBE_FORMAT, Int2::splat(SPHERE_PROBE_ATLAS_RES), self.instance_.light_probes.sphere_layer_count(), usage, None, SPHERE_PROBE_MIPMAP_LEVELS) {
+            self.probes_tx_.ensure_mip_views();
+            for i in 0..SPHERE_PROBE_MIPMAP_LEVELS { let data = Float4::splat(0.0); GPU_texture_clear(self.probes_tx_.mip_view(i), GPU_DATA_FLOAT, &data); }
+            GPU_texture_mipmap_mode(self.probes_tx_, true, true); return true;
+        }
+        false
+    }
+}
+
+impl SphereProbeModule {
+    // cc35-107. Full five-pass synchronization, retained pointers unresolved.
+    pub fn begin_sync(&mut self) {
+        let light_probes = &self.instance_.light_probes;
+        let world_data = &light_probes.world_sphere_.data;
+  {
+    let shader = self.instance_.shaders.static_shader_get(SPHERE_PROBE_REMAP);
+
+    let pass = &mut self.remap_ps_;
+    pass.init();
+    pass.specialize_constant(shader, "extract_sh", &self.extract_sh_);
+    pass.specialize_constant(shader, "extract_sun", &self.extract_sun_);
+    pass.shader_set(shader);
+    pass.bind_texture("cubemap_tx", &self.cubemap_tx_);
+    pass.bind_texture("atlas_tx", &self.probes_tx_);
+    pass.bind_image("atlas_img", &self.probes_tx_);
+    pass.bind_ssbo("out_sh", &self.tmp_spherical_harmonics_);
+    pass.bind_ssbo("out_sun", &self.tmp_sunlight_);
+    pass.push_constant("do_remap_mip0", &self.do_remap_mip0_);
+    pass.push_constant("probe_coord_packed", reinterpret_int4_pointer(&self.probe_sampling_coord_));
+    pass.push_constant("write_coord_packed", reinterpret_int4_pointer(&self.probe_write_coord_));
+    pass.push_constant("world_coord_packed", reinterpret_int4_pointer(&world_data.atlas_coord));
+    pass.bind_resources(self.instance_.uniform_data);
+    pass.dispatch(&self.dispatch_probe_pack_);
+  }
+  {
+    let pass = &mut self.convolve_ps_;
+    pass.init();
+    pass.shader_set(self.instance_.shaders.static_shader_get(SPHERE_PROBE_CONVOLVE));
+    pass.bind_texture("cubemap_tx", &self.cubemap_tx_);
+    pass.bind_texture("in_atlas_mip_tx", &self.convolve_input_);
+    pass.bind_image("out_atlas_mip_img", &self.convolve_output_);
+    pass.push_constant("probe_coord_packed", reinterpret_int4_pointer(&self.probe_sampling_coord_));
+    pass.push_constant("write_coord_packed", reinterpret_int4_pointer(&self.probe_write_coord_));
+    pass.push_constant("read_coord_packed", reinterpret_int4_pointer(&self.probe_read_coord_));
+    pass.push_constant("read_lod", &self.convolve_lod_);
+    pass.barrier(GPU_BARRIER_TEXTURE_FETCH);
+    pass.dispatch(&self.dispatch_probe_convolve_);
+  }
+  {
+    let pass = &mut self.sum_sh_ps_;
+    pass.init();
+    pass.shader_set(self.instance_.shaders.static_shader_get(SPHERE_PROBE_IRRADIANCE));
+    pass.push_constant("probe_remap_dispatch_size", &self.dispatch_probe_pack_);
+    pass.bind_ssbo("in_sh", &self.tmp_spherical_harmonics_);
+    pass.bind_ssbo("out_sh", &self.spherical_harmonics_);
+    pass.barrier(GPU_BARRIER_SHADER_STORAGE);
+    pass.dispatch(1);
+  }
+  {
+    let pass = &mut self.sum_sun_ps_;
+    pass.init();
+    pass.shader_set(self.instance_.shaders.static_shader_get(SPHERE_PROBE_SUNLIGHT));
+    pass.push_constant("sun_id", &self.extract_sun_index_);
+    pass.push_constant("probe_remap_dispatch_size", &self.dispatch_probe_pack_);
+    pass.bind_ssbo("in_sun", &self.tmp_sunlight_);
+    pass.bind_ssbo("sunlight_buf", &self.instance_.world.sunlight);
+    pass.barrier(GPU_BARRIER_SHADER_STORAGE);
+    pass.dispatch(1);
+    pass.barrier(GPU_BARRIER_UNIFORM);
+  }
+  {
+    let pass = &mut self.select_ps_;
+    pass.init();
+    pass.shader_set(self.instance_.shaders.static_shader_get(SPHERE_PROBE_SELECT));
+    pass.push_constant("lightprobe_sphere_count", &self.lightprobe_sphere_count_);
+    pass.bind_ssbo("lightprobe_sphere_buf", &self.data_buf_);
+    self.instance_.volume_probes.bind_resources(pass);
+    self.instance_.sampling.bind_resources(pass);
+    pass.bind_resources(self.instance_.uniform_data);
+    pass.dispatch(&self.dispatch_probe_select_);
+    pass.barrier(GPU_BARRIER_UNIFORM);
+  }
+    }
+
+    // cc136-172.
+    pub fn end_sync(&mut self) {
+        let resized = self.ensure_atlas();
+        if resized { self.instance_.light_probes.world_sphere_.do_render = true; }
+        let world_updated = self.instance_.light_probes.world_sphere_.do_render;
+        self.update_probes_next_sample_ = false;
+        for probe in self.instance_.light_probes.sphere_map_.values_mut() {
+            if resized || world_updated { probe.do_render = true; }
+            if probe.do_render { self.update_probes_next_sample_ = true; }
+        }
+        if self.instance_.is_viewport() {
+            if self.instance_.do_lightprobe_sphere_sync() { self.instance_.sampling.reset(); }
+            if self.update_probes_next_sample_ && !self.instance_.do_lightprobe_sphere_sync() { DRW_viewport_request_redraw(); }
+        }
+    }
+    // cc187-199. Snapshot before consuming flags; no render submission here.
+    fn update_info_from_probe(&mut self, probe: &mut SphereProbe) -> SphereUpdateInfo {
+        let mut info = cpp_value_initialized::<SphereUpdateInfo>();
+        info.atlas_coord = probe.atlas_coord;
+        info.cube_target_extent = probe.atlas_coord.area_extent_default() / 2;
+        info.clipping_distances = probe.clipping_distances; info.probe_pos = probe.data.location;
+        info.do_render = probe.do_render;
+        probe.do_render = false; probe.use_for_render = true; info
+    }
+    // cc201-204.
+    pub fn world_sphere_probe(&self) -> &SphereProbe { &self.instance_.light_probes.world_sphere_ }
+    // cc206-213. World pop has no sample-sync gate in source.
+    fn world_update_info_pop(&mut self) -> Option<SphereUpdateInfo> {
+        let probe = &mut self.instance_.light_probes.world_sphere_;
+        if probe.do_render { return Some(self.update_info_from_probe(probe)); } None
+    }
+    // cc215-230. First pending map entry, not a synthesized priority sort.
+    fn probe_update_info_pop(&mut self) -> Option<SphereUpdateInfo> {
+        if !self.instance_.do_lightprobe_sphere_sync() { return None; }
+        for probe in self.instance_.light_probes.sphere_map_.values_mut() {
+            if !probe.do_render { continue; }
+            return Some(self.update_info_from_probe(probe));
+        }
+        None
+    }
+}

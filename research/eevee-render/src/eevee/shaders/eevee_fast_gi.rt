@@ -1,0 +1,992 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/shaders/eevee_fast_gi.bsl.hh
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+// All enabled source items transcribed; GPU integration/execution unverified.
+use super::gpu_types::*;
+use super::gpu_intrinsics::*;
+use super::shared::*;
+use super::eevee_filter::*;
+pub fn angles_to_bitmask(theta: Float2) -> Uint {
+    let bitmask_len = 32;
+    let ratio = saturate(theta * M_1_PI + 0.5);
+    let a = uint(floor(float(bitmask_len) * ratio.x));
+    let b = uint(ceil(float(bitmask_len) * (ratio.y - ratio.x)));
+    // Source unsigned wrap and shift behavior must be GPU lowered, not host checked.
+    (((if b < 32u { 1u << b } else { 0u }) - 1u) << a)
+}
+pub fn bitmask_to_visibility_uniform(bitmask: Uint) -> Float {
+    let bitmask_len = 32;
+    float(bit_count(bitmask)) / float(bitmask_len)
+}
+pub fn bitmask_to_occlusion_uniform(bitmask: Uint) -> Float {
+    1.0 - bitmask_to_visibility_uniform(bitmask)
+}
+pub fn bitmask_to_occlusion_cosine(bitmask: Uint) -> Float {
+    // Exact enabled upstream precomputed weights, not a newly fitted approximation.
+    // Source #if 0 reference integration remains disabled and is not an enabled item.
+    let weights = float4(0.0095061, 0.0270951, 0.0405571, 0.0478421);
+    let masks = uint4(0xF000000Fu, 0x0F0000F0u, 0x00F00F00u, 0x000FF000u);
+    saturate(1.0 - dot(float4_from_uint4(bit_count(uint4_splat(bitmask) & masks)), weights))
+}
+pub fn projected_normal_to_plane_angle_and_length(N: Float3, V: Float3, T: Float3,
+    B: Float3, N_proj_len: &mut Float, N_angle: &mut Float) {
+    let N_proj = normalize_and_get_length(N - B * dot(N, B), N_proj_len);
+    let N_sin = dot(N_proj, T);
+    let N_cos = dot(N_proj, V);
+    *N_angle = sign(N_sin) * acos_fast(N_cos);
+}
+
+use super::eevee_ray_types_lib::*;
+use super::gpu_shader_math_spherical_harmonics::*;
+// Only explicitly instantiated source result types AO Float / GI SH Float4 are expanded.
+pub fn sample_radiance_ao(_tx: &Sampler2D, _uv: Float2, _lod: Float) -> Float3 { float3_splat(0.0) }
+pub fn sample_normal_ao(_tx: &Sampler2D, _uv: Float2, _lod: Float) -> Float3 { float3_splat(0.0) }
+pub fn select_result_ao(occlusion: Float, _sh: SphericalHarmonicL1Float4) -> Float { occlusion }
+pub fn sample_radiance_gi(tx: &Sampler2D, uv: Float2, lod: Float) -> Float3 { texture_lod(tx, uv, lod).rgb }
+pub fn sample_normal_gi(tx: &Sampler2D, uv: Float2, lod: Float) -> Float3 { texture_lod(tx, uv, lod).rgb * 2.0 - 1.0 }
+pub fn select_result_gi(_occlusion: Float, sh: SphericalHarmonicL1Float4) -> SphericalHarmonicL1Float4 { sh }
+
+pub fn eval_ao(uni: &Uniform, view: ViewMatrices, thickness_params: ScreenThicknessParameters, hiz_tx: &Sampler2D, screen_radiance_tx: &Sampler2D, screen_normal_tx: &Sampler2D, vP: Float3, vN: Float3, noise: Float4, pixel_size: Float2, search_distance: Float, angle_bias: Float, slice_count: Int, sample_count: Int, reversed: bool, ao_only: bool) -> Float {
+  let mut vV: Float3 = view.view_incident_vector(vP);
+
+  let mut v_dir: Float2 = undefined_float2();
+  if (slice_count <= 2) {
+
+    v_dir = sample_circle(noise.x / float(2 * slice_count));
+  }
+
+  let mut weight_accum: Float = 0.0;
+  let mut occlusion_accum: Float = 0.0;
+  let mut sh_accum: SphericalHarmonicL1Float4 = SphericalHarmonicL1Float4 { L0: SphericalHarmonicBandL0Float4 { M0: float4_splat(0.0) }, L1: SphericalHarmonicBandL1Float4 { Mn1: float4_splat(0.0), M0: float4_splat(0.0), Mp1: float4_splat(0.0) } };
+
+// Source compile-target Metal/Apple full-unroll hint; backend lowering unresolved.
+  let mut slice = -1; loop { slice += 1; if !(slice < slice_count) { break; }
+    if (slice_count > 2) {
+
+      v_dir = sample_circle(((float(slice) + noise.x) / float(2 * slice_count)));
+    }
+
+
+    let mut vB: Float3 = normalize(cross(vV, float3(v_dir, 0.0)));
+    let mut vT: Float3 = cross(vB, vV);
+
+
+    let mut slice_bitmask: Uint = 0u;
+
+
+    let mut vN_angle: Float = undefined_float();
+
+    let mut vN_length: Float = undefined_float();
+
+    projected_normal_to_plane_angle_and_length(vN, vV, vT, vB, &mut vN_length, &mut vN_angle);
+
+
+    vN_angle += (noise.z - 0.5) * (M_PI / 32.0) * angle_bias;
+
+    let mut sh_slice: SphericalHarmonicL1Float4 = SphericalHarmonicL1Float4 { L0: SphericalHarmonicBandL0Float4 { M0: float4_splat(0.0) }, L1: SphericalHarmonicBandL1Float4 { Mn1: float4_splat(0.0), M0: float4_splat(0.0), Mp1: float4_splat(0.0) } };
+
+    sh_slice.encode_signal_sample(vN, float4(0.0, 0.0, 0.0, 1.0));
+
+
+    let mut side = -1; loop { side += 1; if !(side < 2) { break; }
+      let mut ray: Ray = undefined_ray();
+      ray.origin = vP;
+      ray.direction = float3(if side == 0 { v_dir } else { -v_dir }, 0.0);
+      ray.max_time = search_distance;
+
+
+      let mut ssray: ScreenSpaceRay = ScreenSpaceRay::create(view, ray, pixel_size);
+
+      let mut thickness_estimator: ScreenThicknessEstimator = ScreenThicknessEstimator::init(ray.origin.z);
+
+// Source compile-target Metal/Apple full-unroll hint; backend lowering unresolved.
+      let mut j = -1; loop { j += 1; if !(j < sample_count) { break; }
+
+        let mut time: Float = 1.0 + square((float(j) + noise.y) / float(sample_count)) * ssray.max_time;
+
+        if (reversed) {
+
+          time += 1.0;
+        }
+
+        let mut lod: Float = log2(time * uni.uniform_buf.ao.lod_factor);
+
+        let mut sample_uv: Float2 = ssray.origin.xy + ssray.direction.xy * time;
+        let mut sample_depth: Float =
+            texture_lod(hiz_tx, sample_uv * uni.uniform_buf.hiz.uv_scale, floor(noise.w + lod)).r;
+
+        if (sample_depth == 1.0 && !reversed) {
+
+          continue;
+        }
+
+        let mut sample_view_z: Float = view.depth_screen_to_view(sample_depth);
+        let mut sample_ndc_min_thickness: Float = thickness_params.pixel_depth_thickness_at(sample_view_z);
+
+        let mut sample_thickness: Float = thickness_estimator.thickness(
+            sample_depth, time, sample_ndc_min_thickness);
+
+
+        let mut bias: Float = 2.0 * 2.4e-7;
+        let mut sample_depth_front: Float = sample_depth + (if reversed { -bias } else { bias });
+        let mut sample_depth_back: Float = sample_depth + (if reversed { 0.0 } else { sample_thickness });
+
+        let mut vP_sample_front: Float3 = view.point_screen_to_view(float3(sample_uv, sample_depth_front));
+        let mut vP_sample_back: Float3 = view.point_screen_to_view(float3(sample_uv, sample_depth_back));
+
+
+        let mut ls_P_front: Float3 = (vP_sample_front - vP) / search_distance;
+        let mut ls_P_back: Float3 = (vP_sample_back - vP) / search_distance;
+
+        let mut max_dist: Float = sqrt_fast(saturate(1.0 - length_squared(ls_P_front.xy)));
+        if (!reversed) {
+          ls_P_front.z = clamp(ls_P_front.z, -max_dist, max_dist);
+          ls_P_back.z = clamp(ls_P_back.z, -max_dist, max_dist);
+          if (ls_P_front.z == ls_P_back.z) {
+            continue;
+          }
+        }
+
+        let mut vL_front: Float3 = normalize(ls_P_front);
+        let mut vL_back: Float3 = normalize(ls_P_back);
+
+        let mut LV_front: Float = dot(vL_front, vV);
+        let mut LV_back: Float = dot(vL_back, vV);
+        if (reversed) {
+
+          LV_front = 1.0;
+
+          if (sample_depth == 1.0) {
+            LV_back = -1.0;
+          }
+        }
+
+        let mut theta: Float2 = acos_fast(float2(LV_front, LV_back));
+        theta.y = max(theta.x, theta.y);
+        if (reversed) {
+
+          theta -= M_PI;
+        }
+
+        theta = if side == 0 { theta.xy } else { -theta.yx };
+
+        let mut sample_uv_data: Float2 = sample_uv * uni.raytrace_buf.fast_gi_uv_scale;
+
+        let mut lod_data: Float = lod - uni.raytrace_buf.fast_gi_lod_bias;
+
+        let mut radiance: Float3 = sample_radiance_ao(screen_radiance_tx, sample_uv_data, lod_data);
+
+        let mut normal: Float3 = sample_normal_ao(screen_normal_tx, sample_uv_data, lod_data);
+        if (ao_only) {
+          radiance = float3(0);
+        }
+
+        let mut facing: Float = dot(normal, -vL_front);
+        if (facing < 0.0) {
+          radiance *= uni.raytrace_buf.backface_hit_scale;
+        }
+        let mut facing_weight: Float = abs(facing);
+
+
+        let mut biased_theta: Float2 = (theta - vN_angle) * angle_bias;
+        let mut sample_bitmask: Uint = angles_to_bitmask(biased_theta);
+        let mut weight_bitmask: Float = bitmask_to_visibility_uniform(sample_bitmask & ~slice_bitmask);
+
+        radiance *= facing_weight * weight_bitmask;
+        sh_slice.encode_signal_sample(vL_front, float4(radiance, -weight_bitmask));
+
+        slice_bitmask |= sample_bitmask;
+      }
+    }
+
+    let mut occlusion_slice: Float = bitmask_to_occlusion_cosine(slice_bitmask);
+
+    occlusion_accum += occlusion_slice * vN_length;
+
+
+    sh_accum = madd(sh_slice, vN_length, sh_accum);
+
+    weight_accum += vN_length;
+
+
+    v_dir = orthogonal(v_dir);
+  }
+
+  let mut weight_rcp: Float = safe_rcp(weight_accum);
+
+
+  let mut sphere_weight: Float = 2.0 * M_TAU;
+
+
+
+
+
+
+  let mut gi_weight_factor: Float = 1.0 / ((3.0 / 2.0) - cos(angle_bias * M_PI_2));
+
+  sphere_weight = weight_rcp * sphere_weight;
+
+  let mut sh_weight: Float4 = float4(float3(sphere_weight * gi_weight_factor), sphere_weight);
+
+  sh_accum = mul(sh_accum, sh_weight);
+  occlusion_accum *= weight_rcp;
+  return select_result_ao(occlusion_accum, sh_accum);
+
+}
+
+pub fn eval_gi(uni: &Uniform, view: ViewMatrices, thickness_params: ScreenThicknessParameters, hiz_tx: &Sampler2D, screen_radiance_tx: &Sampler2D, screen_normal_tx: &Sampler2D, vP: Float3, vN: Float3, noise: Float4, pixel_size: Float2, search_distance: Float, angle_bias: Float, slice_count: Int, sample_count: Int, reversed: bool, ao_only: bool) -> SphericalHarmonicL1Float4 {
+  let mut vV: Float3 = view.view_incident_vector(vP);
+
+  let mut v_dir: Float2 = undefined_float2();
+  if (slice_count <= 2) {
+
+    v_dir = sample_circle(noise.x / float(2 * slice_count));
+  }
+
+  let mut weight_accum: Float = 0.0;
+  let mut occlusion_accum: Float = 0.0;
+  let mut sh_accum: SphericalHarmonicL1Float4 = SphericalHarmonicL1Float4 { L0: SphericalHarmonicBandL0Float4 { M0: float4_splat(0.0) }, L1: SphericalHarmonicBandL1Float4 { Mn1: float4_splat(0.0), M0: float4_splat(0.0), Mp1: float4_splat(0.0) } };
+
+// Source compile-target Metal/Apple full-unroll hint; backend lowering unresolved.
+  let mut slice = -1; loop { slice += 1; if !(slice < slice_count) { break; }
+    if (slice_count > 2) {
+
+      v_dir = sample_circle(((float(slice) + noise.x) / float(2 * slice_count)));
+    }
+
+
+    let mut vB: Float3 = normalize(cross(vV, float3(v_dir, 0.0)));
+    let mut vT: Float3 = cross(vB, vV);
+
+
+    let mut slice_bitmask: Uint = 0u;
+
+
+    let mut vN_angle: Float = undefined_float();
+
+    let mut vN_length: Float = undefined_float();
+
+    projected_normal_to_plane_angle_and_length(vN, vV, vT, vB, &mut vN_length, &mut vN_angle);
+
+
+    vN_angle += (noise.z - 0.5) * (M_PI / 32.0) * angle_bias;
+
+    let mut sh_slice: SphericalHarmonicL1Float4 = SphericalHarmonicL1Float4 { L0: SphericalHarmonicBandL0Float4 { M0: float4_splat(0.0) }, L1: SphericalHarmonicBandL1Float4 { Mn1: float4_splat(0.0), M0: float4_splat(0.0), Mp1: float4_splat(0.0) } };
+
+    sh_slice.encode_signal_sample(vN, float4(0.0, 0.0, 0.0, 1.0));
+
+
+    let mut side = -1; loop { side += 1; if !(side < 2) { break; }
+      let mut ray: Ray = undefined_ray();
+      ray.origin = vP;
+      ray.direction = float3(if side == 0 { v_dir } else { -v_dir }, 0.0);
+      ray.max_time = search_distance;
+
+
+      let mut ssray: ScreenSpaceRay = ScreenSpaceRay::create(view, ray, pixel_size);
+
+      let mut thickness_estimator: ScreenThicknessEstimator = ScreenThicknessEstimator::init(ray.origin.z);
+
+// Source compile-target Metal/Apple full-unroll hint; backend lowering unresolved.
+      let mut j = -1; loop { j += 1; if !(j < sample_count) { break; }
+
+        let mut time: Float = 1.0 + square((float(j) + noise.y) / float(sample_count)) * ssray.max_time;
+
+        if (reversed) {
+
+          time += 1.0;
+        }
+
+        let mut lod: Float = log2(time * uni.uniform_buf.ao.lod_factor);
+
+        let mut sample_uv: Float2 = ssray.origin.xy + ssray.direction.xy * time;
+        let mut sample_depth: Float =
+            texture_lod(hiz_tx, sample_uv * uni.uniform_buf.hiz.uv_scale, floor(noise.w + lod)).r;
+
+        if (sample_depth == 1.0 && !reversed) {
+
+          continue;
+        }
+
+        let mut sample_view_z: Float = view.depth_screen_to_view(sample_depth);
+        let mut sample_ndc_min_thickness: Float = thickness_params.pixel_depth_thickness_at(sample_view_z);
+
+        let mut sample_thickness: Float = thickness_estimator.thickness(
+            sample_depth, time, sample_ndc_min_thickness);
+
+
+        let mut bias: Float = 2.0 * 2.4e-7;
+        let mut sample_depth_front: Float = sample_depth + (if reversed { -bias } else { bias });
+        let mut sample_depth_back: Float = sample_depth + (if reversed { 0.0 } else { sample_thickness });
+
+        let mut vP_sample_front: Float3 = view.point_screen_to_view(float3(sample_uv, sample_depth_front));
+        let mut vP_sample_back: Float3 = view.point_screen_to_view(float3(sample_uv, sample_depth_back));
+
+
+        let mut ls_P_front: Float3 = (vP_sample_front - vP) / search_distance;
+        let mut ls_P_back: Float3 = (vP_sample_back - vP) / search_distance;
+
+        let mut max_dist: Float = sqrt_fast(saturate(1.0 - length_squared(ls_P_front.xy)));
+        if (!reversed) {
+          ls_P_front.z = clamp(ls_P_front.z, -max_dist, max_dist);
+          ls_P_back.z = clamp(ls_P_back.z, -max_dist, max_dist);
+          if (ls_P_front.z == ls_P_back.z) {
+            continue;
+          }
+        }
+
+        let mut vL_front: Float3 = normalize(ls_P_front);
+        let mut vL_back: Float3 = normalize(ls_P_back);
+
+        let mut LV_front: Float = dot(vL_front, vV);
+        let mut LV_back: Float = dot(vL_back, vV);
+        if (reversed) {
+
+          LV_front = 1.0;
+
+          if (sample_depth == 1.0) {
+            LV_back = -1.0;
+          }
+        }
+
+        let mut theta: Float2 = acos_fast(float2(LV_front, LV_back));
+        theta.y = max(theta.x, theta.y);
+        if (reversed) {
+
+          theta -= M_PI;
+        }
+
+        theta = if side == 0 { theta.xy } else { -theta.yx };
+
+        let mut sample_uv_data: Float2 = sample_uv * uni.raytrace_buf.fast_gi_uv_scale;
+
+        let mut lod_data: Float = lod - uni.raytrace_buf.fast_gi_lod_bias;
+
+        let mut radiance: Float3 = sample_radiance_gi(screen_radiance_tx, sample_uv_data, lod_data);
+
+        let mut normal: Float3 = sample_normal_gi(screen_normal_tx, sample_uv_data, lod_data);
+        if (ao_only) {
+          radiance = float3(0);
+        }
+
+        let mut facing: Float = dot(normal, -vL_front);
+        if (facing < 0.0) {
+          radiance *= uni.raytrace_buf.backface_hit_scale;
+        }
+        let mut facing_weight: Float = abs(facing);
+
+
+        let mut biased_theta: Float2 = (theta - vN_angle) * angle_bias;
+        let mut sample_bitmask: Uint = angles_to_bitmask(biased_theta);
+        let mut weight_bitmask: Float = bitmask_to_visibility_uniform(sample_bitmask & ~slice_bitmask);
+
+        radiance *= facing_weight * weight_bitmask;
+        sh_slice.encode_signal_sample(vL_front, float4(radiance, -weight_bitmask));
+
+        slice_bitmask |= sample_bitmask;
+      }
+    }
+
+    let mut occlusion_slice: Float = bitmask_to_occlusion_cosine(slice_bitmask);
+
+    occlusion_accum += occlusion_slice * vN_length;
+
+
+    sh_accum = madd(sh_slice, vN_length, sh_accum);
+
+    weight_accum += vN_length;
+
+
+    v_dir = orthogonal(v_dir);
+  }
+
+  let mut weight_rcp: Float = safe_rcp(weight_accum);
+
+
+  let mut sphere_weight: Float = 2.0 * M_TAU;
+
+
+
+
+
+
+  let mut gi_weight_factor: Float = 1.0 / ((3.0 / 2.0) - cos(angle_bias * M_PI_2));
+
+  sphere_weight = weight_rcp * sphere_weight;
+
+  let mut sh_weight: Float4 = float4(float3(sphere_weight * gi_weight_factor), sphere_weight);
+
+  sh_accum = mul(sh_accum, sh_weight);
+  occlusion_accum *= weight_rcp;
+  return select_result_gi(occlusion_accum, sh_accum);
+
+}
+
+// Resource layouts preserve fixed upstream binding qualifiers.
+pub struct SampleInput {
+    pub depth_tx: DepthSampler2D, // sampler(1) GPU reference/address-space
+    pub fast_gi_radiance_0_tx: Sampler2D, // sampler(4) GPU reference/address-space
+    pub fast_gi_radiance_1_tx: Sampler2D, // sampler(5) GPU reference/address-space
+    pub fast_gi_radiance_2_tx: Sampler2D, // sampler(8) GPU reference/address-space
+    pub fast_gi_radiance_3_tx: Sampler2D, // sampler(9) GPU reference/address-space
+    pub screen_normal_tx: Sampler2D, // sampler(10) GPU reference/address-space
+}
+pub struct SampleOutput {
+    pub sh_0_img: Image2D, // image(2, write, SFLOAT_16_16_16_16) GPU reference/address-space
+    pub sh_1_img: Image2D, // image(3, write, UNORM_8_8_8_8) GPU reference/address-space
+    pub sh_2_img: Image2D, // image(4, write, UNORM_8_8_8_8) GPU reference/address-space
+    pub sh_3_img: Image2D, // image(5, write, UNORM_8_8_8_8) GPU reference/address-space
+}
+pub struct Tiles {
+    pub tiles_coord_buf: [Uint], // storage(7, read) GPU reference/address-space
+}
+pub struct Setup {
+    pub depth_tx: DepthSampler2D, // sampler(0) GPU reference/address-space
+    pub in_radiance_tx: Sampler2D, // sampler(1) GPU reference/address-space
+    pub neigbhor_data: [[Float3; RAYTRACE_GROUP_SIZE]; RAYTRACE_GROUP_SIZE], // shared GPU reference/address-space
+    pub out_radiance_mip0: Image2D, // image(0, write, RAYTRACE_RADIANCE_FORMAT) GPU reference/address-space
+    pub out_radiance_mip1: Image2D, // image(1, write, RAYTRACE_RADIANCE_FORMAT) GPU reference/address-space
+    pub out_radiance_mip2: Image2D, // image(2, write, RAYTRACE_RADIANCE_FORMAT) GPU reference/address-space
+    pub out_radiance_mip3: Image2D, // image(3, write, RAYTRACE_RADIANCE_FORMAT) GPU reference/address-space
+    pub out_normal_mip0: Image2D, // image(4, write, UNORM_10_10_10_2) GPU reference/address-space
+    pub out_normal_mip1: Image2D, // image(5, write, UNORM_10_10_10_2) GPU reference/address-space
+    pub out_normal_mip2: Image2D, // image(6, write, UNORM_10_10_10_2) GPU reference/address-space
+    pub out_normal_mip3: Image2D, // image(7, write, UNORM_10_10_10_2) GPU reference/address-space
+}
+pub struct Constants {
+    pub slice_count: Int, // specialization_constant(2) GPU reference/address-space
+    pub step_count: Int, // specialization_constant(8) GPU reference/address-space
+    pub ao_only: bool, // specialization_constant(false) GPU reference/address-space
+}
+pub struct Scan {
+    pub screen_radiance_tx: Sampler2D, // sampler(0) GPU reference/address-space
+    pub screen_normal_tx: Sampler2D, // sampler(1) GPU reference/address-space
+}
+pub struct Resolve {
+    pub closure0_img: Image2D, // image(3, read_write, RAYTRACE_RADIANCE_FORMAT) GPU reference/address-space
+    pub closure1_img: Image2D, // image(4, read_write, RAYTRACE_RADIANCE_FORMAT) GPU reference/address-space
+    pub closure2_img: Image2D, // image(5, read_write, RAYTRACE_RADIANCE_FORMAT) GPU reference/address-space
+}
+pub struct AOPass {
+    pub in_normal_img: Image2DArray, // image(0, read, SFLOAT_16_16_16_16) GPU reference/address-space
+    pub out_ao_img: Image2DArray, // image(1, write, SFLOAT_16) GPU reference/address-space
+    pub ao_slice_count: Int, // specialization_constant(2) GPU reference/address-space
+    pub ao_step_count: Int, // specialization_constant(8) GPU reference/address-space
+    pub dummy_tx: Sampler2D, // sampler(0) GPU reference/address-space
+    pub in_normal_img_layer_index: Int, // push_constant GPU reference/address-space
+    pub out_ao_img_layer_index: Int, // push_constant GPU reference/address-space
+}
+impl SampleInput {
+    pub fn sample_normal_get(&self, views: &View, texel: Int2, is_processed: &mut bool) -> Float3 {
+        let normal = texel_fetch(&self.screen_normal_tx, texel, 0);
+        *is_processed = normal.w != 0.0;
+        views.get(0).normal_view_to_world(normal.xyz * 2.0 - 1.0)
+    }
+    // Source sample_weight_get overload used by denoise, lines455..484.
+    pub fn sample_weight_get_denoise(&self, uni: &Uniform, views: &View, hiz_tx: &Sampler2D,
+        center_N: Float3, center_P: Float3, sample_texel: Int2, sample_uv: Float2,
+        sample_offset: Int2) -> Float {
+        let sample_texel_fullres = sample_texel * uni.raytrace_buf.fast_gi_resolution_scale +
+            uni.raytrace_buf.fast_gi_resolution_bias;
+        let sample_depth = texel_fetch(hiz_tx, sample_texel_fullres, 0).r;
+        let mut is_valid = undefined_bool();
+        let sample_N = self.sample_normal_get(views, sample_texel, &mut is_valid);
+        let sample_P = views.get(0).point_screen_to_world(float3(sample_uv, sample_depth));
+        if !is_valid { return 0.0; }
+        let gauss = gaussian_factor(1.5, 1.5);
+        let depth_weight = planar_weight(center_N, center_P, sample_P, 100.0);
+        let spatial_weight = gaussian_weight(gauss, length_squared(float2(sample_offset)));
+        let normal_weight = angle_weight(center_N, sample_N);
+        max(1e-6, depth_weight * spatial_weight * normal_weight)
+    }
+    // Source sample_weight_get overload used by resolve, lines487..519.
+    pub fn sample_weight_get_resolve(&self, uni: &Uniform, views: &View,
+        center_N: Float3, center_P: Float3, center_texel: Int2, sample_offset: Int2) -> Float {
+        let sample_texel = center_texel + sample_offset;
+        let sample_texel_fullres = sample_texel * uni.raytrace_buf.fast_gi_resolution_scale +
+            uni.raytrace_buf.fast_gi_resolution_bias;
+        let sample_uv = (float2(sample_texel_fullres) + 0.5) * uni.raytrace_buf.full_resolution_inv;
+        let sample_depth = reverse_z_read(texel_fetch(&self.depth_tx, sample_texel_fullres, 0).r);
+        let mut is_valid = undefined_bool();
+        let sample_N = self.sample_normal_get(views, sample_texel, &mut is_valid);
+        let sample_P = views.get(0).point_screen_to_world(float3(sample_uv, sample_depth));
+        if !is_valid { return 0.0; }
+        let depth_weight = planar_weight(center_N, center_P, sample_P, 10000.0);
+        let normal_weight = angle_weight(center_N, sample_N);
+        let epsilon_weight = 1e-4;
+        max(epsilon_weight, depth_weight * normal_weight)
+    }
+    pub fn load_sh(&self, texel: Int2) -> SphericalHarmonicL1Float4 {
+        // Source assigns all four bands before decompression, in this fetch order.
+        let M0 = texel_fetch(&self.fast_gi_radiance_0_tx, texel, 0);
+        let Mn1 = texel_fetch(&self.fast_gi_radiance_1_tx, texel, 0);
+        let L1M0 = texel_fetch(&self.fast_gi_radiance_2_tx, texel, 0);
+        let Mp1 = texel_fetch(&self.fast_gi_radiance_3_tx, texel, 0);
+        let sh = SphericalHarmonicL1Float4 {
+            L0: SphericalHarmonicBandL0Float4 { M0 },
+            L1: SphericalHarmonicBandL1Float4 { Mn1, M0: L1M0, Mp1 },
+        };
+        decompress(sh)
+    }
+    pub fn load_sh_valid(&self, texel: Int2, valid: bool) -> SphericalHarmonicL1Float4 {
+        if !valid {
+            // Exact source return{}: no texture fetch for invalid samples.
+            return SphericalHarmonicL1Float4 {
+                L0: SphericalHarmonicBandL0Float4 { M0: float4_splat(0.0) },
+                L1: SphericalHarmonicBandL1Float4 { Mn1: float4_splat(0.0),
+                    M0: float4_splat(0.0), Mp1: float4_splat(0.0) },
+            };
+        }
+        self.load_sh(texel)
+    }
+}
+impl SampleOutput {
+    pub fn write(&mut self, texel: Int2, result: SphericalHarmonicL1Float4) {
+        let result = compress(result);
+        image_store(&mut self.sh_0_img, texel, result.L0.M0);
+        image_store(&mut self.sh_1_img, texel, result.L1.Mn1);
+        image_store(&mut self.sh_2_img, texel, result.L1.M0);
+        image_store(&mut self.sh_3_img, texel, result.L1.Mp1);
+    }
+}
+
+use super::eevee_gbuffer_read::Reader;
+use super::eevee_sampling_lib::Sampling;
+use super::eevee_colorspace_lib::*;
+use super::eevee_lightprobe::*;
+// Source compute setup: resource_table references and invocation IDs as signature.
+// local_size RAYTRACE_GROUP_SIZE squared.
+pub fn setup(global_id: Uint3, local_id: Uint3, reader: &Reader, uni: &Uniform, views: &View, srt: &mut Setup) {
+  let mut texel: Int2 = int2(global_id.xy);
+  let mut texel_fullres: Int2 = texel * uni.raytrace_buf.fast_gi_resolution_scale +
+                       uni.raytrace_buf.fast_gi_resolution_bias;
+
+
+  let mut extent: Int2 = texture_size(&reader.gbuf_header_tx, 0).xy;
+  texel_fullres = min(texel_fullres, extent - 1);
+
+
+  let mut gbuf: Layers = reader.read_layers(texel_fullres);
+
+
+  let mut is_processed: bool = !gbuf.header.is_empty();
+
+  let mut view: ViewMatrices = views.get(0);
+
+
+
+  let mut vN: Float3 = view.normal_world_to_view(gbuf.surface_N());
+
+  if (!is_processed) {
+    vN = float3(0.0, 0.0, 1.0);
+  }
+
+
+  let mut vN_unit: Float3 = vN * 0.5 + 0.5;
+  image_store_fast(&mut srt.out_normal_mip0, texel, float4(vN_unit, float(is_processed)));
+
+  srt.neigbhor_data[local_id.y][local_id.x] = vN_unit;
+  barrier();
+
+
+
+  {
+    let mut lod: Uint = 1u;
+    if (all(equal(local_id.xy & ((1u << lod) - 1u), uint2(0)))) {
+      let mut stride: Uint = (1u << (lod - 1u));
+      let mut normal_avg: Float3 = (srt.neigbhor_data[local_id.y][local_id.x] +
+                           srt.neigbhor_data[local_id.y + stride][local_id.x] +
+                           srt.neigbhor_data[local_id.y][local_id.x + stride] +
+                           srt.neigbhor_data[local_id.y + stride][local_id.x + stride]) *
+                          0.25;
+      image_store_fast(&mut srt.out_normal_mip1, texel >> lod, float4(normal_avg, 0.0));
+      srt.neigbhor_data[local_id.y][local_id.x] = normal_avg;
+    }
+  }
+  barrier();
+  {
+    let mut lod: Uint = 2u;
+    if (all(equal(local_id.xy & ((1u << lod) - 1u), uint2(0)))) {
+      let mut stride: Uint = (1u << (lod - 1u));
+      let mut normal_avg: Float3 = (srt.neigbhor_data[local_id.y][local_id.x] +
+                           srt.neigbhor_data[local_id.y + stride][local_id.x] +
+                           srt.neigbhor_data[local_id.y][local_id.x + stride] +
+                           srt.neigbhor_data[local_id.y + stride][local_id.x + stride]) *
+                          0.25;
+      image_store_fast(&mut srt.out_normal_mip2, texel >> lod, float4(normal_avg, 0.0));
+      srt.neigbhor_data[local_id.y][local_id.x] = normal_avg;
+    }
+  }
+  barrier();
+  {
+    let mut lod: Uint = 3u;
+    if (all(equal(local_id.xy & ((1u << lod) - 1u), uint2(0)))) {
+      let mut stride: Uint = (1u << (lod - 1u));
+      let mut normal_avg: Float3 = (srt.neigbhor_data[local_id.y][local_id.x] +
+                           srt.neigbhor_data[local_id.y + stride][local_id.x] +
+                           srt.neigbhor_data[local_id.y][local_id.x + stride] +
+                           srt.neigbhor_data[local_id.y + stride][local_id.x + stride]) *
+                          0.25;
+      image_store_fast(&mut srt.out_normal_mip3, texel >> lod, float4(normal_avg, 0.0));
+    }
+  }
+  barrier();
+
+
+  let mut uv: Float2 = (float2(texel_fullres) + 0.5) / float2(texture_size(&srt.depth_tx, 0).xy);
+  let mut depth: Float = reverse_z_read(texel_fetch(&srt.depth_tx, texel_fullres, 0).r);
+  let mut P: Float3 = view.point_screen_to_world(float3(uv, depth));
+
+  let mut ssP_prev: Float3 = view.ndc_to_screen(project_point(uni.raytrace_buf.history_persmat, P));
+
+  let mut radiance: Float4 = texture_lod(&srt.in_radiance_tx, ssP_prev.xy, 0.0);
+  radiance = brightness_clamp_max_4(radiance, uni.uniform_buf.clamp.surface_indirect);
+  image_store_fast(&mut srt.out_radiance_mip0, texel, radiance);
+
+  srt.neigbhor_data[local_id.y][local_id.x] = radiance.rgb;
+  barrier();
+
+
+  {
+    let mut lod: Uint = 1u;
+    if (all(equal(local_id.xy & ((1u << lod) - 1u), uint2(0)))) {
+      let mut stride: Uint = (1u << (lod - 1u));
+      let mut radiance_avg: Float3 = (srt.neigbhor_data[local_id.y][local_id.x] +
+                             srt.neigbhor_data[local_id.y + stride][local_id.x] +
+                             srt.neigbhor_data[local_id.y][local_id.x + stride] +
+                             srt.neigbhor_data[local_id.y + stride][local_id.x + stride]) *
+                            0.25;
+      image_store_fast(&mut srt.out_radiance_mip1, texel >> lod, float4(radiance_avg, 0.0));
+      srt.neigbhor_data[local_id.y][local_id.x] = radiance_avg;
+    }
+  }
+  barrier();
+  {
+    let mut lod: Uint = 2u;
+    if (all(equal(local_id.xy & ((1u << lod) - 1u), uint2(0)))) {
+      let mut stride: Uint = (1u << (lod - 1u));
+      let mut radiance_avg: Float3 = (srt.neigbhor_data[local_id.y][local_id.x] +
+                             srt.neigbhor_data[local_id.y + stride][local_id.x] +
+                             srt.neigbhor_data[local_id.y][local_id.x + stride] +
+                             srt.neigbhor_data[local_id.y + stride][local_id.x + stride]) *
+                            0.25;
+      image_store_fast(&mut srt.out_radiance_mip2, texel >> lod, float4(radiance_avg, 0.0));
+      srt.neigbhor_data[local_id.y][local_id.x] = radiance_avg;
+    }
+  }
+  barrier();
+  {
+    let mut lod: Uint = 3u;
+    if (all(equal(local_id.xy & ((1u << lod) - 1u), uint2(0)))) {
+      let mut stride: Uint = (1u << (lod - 1u));
+      let mut radiance_avg: Float3 = (srt.neigbhor_data[local_id.y][local_id.x] +
+                             srt.neigbhor_data[local_id.y + stride][local_id.x] +
+                             srt.neigbhor_data[local_id.y][local_id.x + stride] +
+                             srt.neigbhor_data[local_id.y + stride][local_id.x + stride]) *
+                            0.25;
+      image_store_fast(&mut srt.out_radiance_mip3, texel >> lod, float4(radiance_avg, 0.0));
+    }
+  }
+
+}
+// Source compute scan: resource_table references and invocation IDs as signature.
+// local_size RAYTRACE_GROUP_SIZE squared. Metal max threads400.
+pub fn scan(group_id: Uint3, local_id: Uint3, srt: &mut Scan, tiles: &Tiles, sampling: &Sampling, util_tx: &UtilityTexture, hiz: &HiZ, reader: &Reader, uni: &Uniform, views: &View, sh_out: &mut SampleOutput, constants: &mut Constants) {
+  let mut tile_size: Uint = uint(RAYTRACE_GROUP_SIZE);
+  let mut tile_coord: Uint2 = unpack_uvec2x16(tiles.tiles_coord_buf[group_id.x]);
+  let mut texel: Int2 = int2(local_id.xy + tile_coord * tile_size);
+
+  let mut texel_fullres: Int2 = texel * uni.raytrace_buf.fast_gi_resolution_scale +
+                       uni.raytrace_buf.fast_gi_resolution_bias;
+
+
+  let mut extent: Int2 = texture_size(&reader.gbuf_header_tx, 0).xy;
+
+
+  texel_fullres = min(texel_fullres, extent - 1);
+
+
+  if (texel_fetch(&reader.gbuf_header_tx, int3(texel_fullres, 0), 0).r == 0u) {
+// Source disabled writes remain disabled.
+    return;
+  }
+
+  let mut view: ViewMatrices = views.get(0);
+
+  let mut uv: Float2 = (float2(texel_fullres) + 0.5) * uni.raytrace_buf.full_resolution_inv;
+  let mut depth: Float = texel_fetch(&hiz.hiz_tx, texel_fullres, 0).r;
+  let mut vP: Float3 = view.point_screen_to_view(float3(uv, depth));
+  let mut vN: Float3 = texel_fetch(&srt.screen_normal_tx, texel, 0).rgb * 2.0 - 1.0;
+
+  let mut noise: Float4 = util_tx.fetch(float2(texel), UTIL_BLUE_NOISE_LAYER);
+  noise = fract(noise + sampling.rng_3D_get(SAMPLING_AO_U).xyzx);
+
+  let mut result: SphericalHarmonicL1Float4 = eval_gi(
+      uni,
+      view,
+      uni.raytrace_buf.fast_gi_thickness,
+      &hiz.hiz_tx,
+      &srt.screen_radiance_tx,
+      &srt.screen_normal_tx,
+      vP,
+      vN,
+      noise,
+      uni.uniform_buf.ao.pixel_size,
+      uni.uniform_buf.ao.gi_distance,
+      uni.uniform_buf.ao.angle_bias,
+      constants.slice_count,
+      constants.step_count,
+      false,
+      constants.ao_only);
+
+  sh_out.write(texel, result);
+
+}
+// Source compute denoise: resource_table references and invocation IDs as signature.
+// local_size RAYTRACE_GROUP_SIZE squared. Metal max threads400.
+pub fn denoise(group_id: Uint3, local_id: Uint3, sh_in: &SampleInput, sh_out: &mut SampleOutput, hiz: &HiZ, uni: &Uniform, views: &View, tiles: &Tiles) {
+  let mut tile_size: Uint = uint(RAYTRACE_GROUP_SIZE);
+  let mut tile_coord: Uint2 = unpack_uvec2x16(tiles.tiles_coord_buf[group_id.x]);
+  let mut texel: Int2 = int2(local_id.xy + tile_coord * tile_size);
+
+  let mut texel_size: Float2 = 1.0 / float2(texture_size(&sh_in.fast_gi_radiance_0_tx, 0).xy);
+  let mut texel_fullres: Int2 = texel * uni.raytrace_buf.fast_gi_resolution_scale +
+                       uni.raytrace_buf.fast_gi_resolution_bias;
+
+  let mut is_valid: bool = undefined_bool();
+  let mut center_depth: Float = texel_fetch(&hiz.hiz_tx, texel_fullres, 0).r;
+  let mut center_uv: Float2 = float2(texel) * texel_size;
+  let mut center_P: Float3 = views.get(0).point_screen_to_world(float3(center_uv, center_depth));
+  let mut center_N: Float3 = sh_in.sample_normal_get(views, texel, &mut is_valid);
+
+  if (!is_valid) {
+// Source disabled writes remain disabled.
+    return;
+  }
+
+  let mut accum_sh: SphericalHarmonicL1Float4 = SphericalHarmonicL1Float4 { L0: SphericalHarmonicBandL0Float4 { M0: float4_splat(0.0) }, L1: SphericalHarmonicBandL1Float4 { Mn1: float4_splat(0.0), M0: float4_splat(0.0), Mp1: float4_splat(0.0) } };
+  let mut accum_weight: Float = 0.0;
+
+  // Source loop increment retained across continue.
+let mut y = -2; loop { y += 1; if !(y <= 1) { break; }
+    // Source loop increment retained across continue.
+let mut x = -2; loop { x += 1; if !(x <= 1) { break; }
+      let mut sample_offset: Int2 = int2(x, y);
+      let mut sample_texel: Int2 = texel + sample_offset;
+      let mut sample_uv: Float2 = (float2(sample_texel) + 0.5) * texel_size;
+      let mut sample_weight: Float = sh_in.sample_weight_get_denoise(
+          uni, views, &hiz.hiz_tx, center_N, center_P, sample_texel, sample_uv, sample_offset);
+
+      if (sample_weight > 0.0) {
+        let mut sample_sh: SphericalHarmonicL1Float4 = sh_in.load_sh(sample_texel);
+        accum_sh = madd(sample_sh, sample_weight, accum_sh);
+        accum_weight += sample_weight;
+      }
+    }
+  }
+  accum_sh = mul_scalar(accum_sh, safe_rcp(accum_weight));
+  sh_out.write(texel, accum_sh);
+
+}
+// Source compute resolve: resource_table references and invocation IDs as signature.
+// local_size RAYTRACE_GROUP_SIZE squared. Metal max threads400.
+pub fn resolve(group_id: Uint3, local_id: Uint3, tiles: &Tiles, sh_in: &SampleInput, util_tx: &UtilityTexture, srt: &mut Resolve, reader: &Reader, uni: &Uniform, views: &View, lightprobes: &LightprobeRenderData) {
+  let mut tile_size: Uint = uint(RAYTRACE_GROUP_SIZE);
+  let mut tile_coord: Uint2 = unpack_uvec2x16(tiles.tiles_coord_buf[group_id.x]);
+  let mut texel_fullres: Int2 = int2(local_id.xy + tile_coord * tile_size);
+
+  let mut texel: Int2 = max(int2(0), texel_fullres - uni.raytrace_buf.fast_gi_resolution_bias) /
+               uni.raytrace_buf.fast_gi_resolution_scale;
+
+  let mut extent: Int2 = texture_size(&reader.gbuf_header_tx, 0).xy;
+  if (any(greater_than_equal(texel_fullres, extent))) {
+    return;
+  }
+
+  let mut gbuf: Layers = reader.read_layers(texel_fullres);
+
+  if (gbuf.header.is_empty()) {
+    return;
+  }
+  let mut view: ViewMatrices = views.get(0);
+
+  let mut center_uv: Float2 = (float2(texel_fullres) + 0.5) * uni.raytrace_buf.full_resolution_inv;
+  let mut center_depth: Float = reverse_z_read(texel_fetch(&sh_in.depth_tx, texel_fullres, 0).r);
+  let mut center_P: Float3 = view.point_screen_to_world(float3(center_uv, center_depth));
+  let mut center_N: Float3 = gbuf.surface_N();
+
+  let mut accum_sh: SphericalHarmonicL1Float4 = undefined_sh();
+  if (uni.raytrace_buf.fast_gi_resolution_scale == 1) {
+    accum_sh = sh_in.load_sh_valid(texel, true);
+  }
+  else {
+    let mut interp: Float2 = float2(texel_fullres - texel * uni.raytrace_buf.fast_gi_resolution_scale -
+                           uni.raytrace_buf.fast_gi_resolution_bias) /
+                    float2(uni.raytrace_buf.fast_gi_resolution_scale);
+    let mut interp4: Float4 = float4(interp, 1.0 - interp);
+    let mut bilinear_weight: Float4 = interp4.zxzx * interp4.wwyy;
+
+    let mut bilateral_weights: Float4 = undefined_float4();
+    bilateral_weights.x = sh_in.sample_weight_get_resolve(
+        uni, views, center_N, center_P, texel, int2(0, 0));
+    bilateral_weights.y = sh_in.sample_weight_get_resolve(
+        uni, views, center_N, center_P, texel, int2(1, 0));
+    bilateral_weights.z = sh_in.sample_weight_get_resolve(
+        uni, views, center_N, center_P, texel, int2(0, 1));
+    bilateral_weights.w = sh_in.sample_weight_get_resolve(
+        uni, views, center_N, center_P, texel, int2(1, 1));
+
+    let mut weights: Float4 = bilateral_weights * bilinear_weight;
+
+    let mut sh_00: SphericalHarmonicL1Float4 = sh_in.load_sh_valid(texel + int2(0, 0), weights.x > 0.0);
+    let mut sh_10: SphericalHarmonicL1Float4 = sh_in.load_sh_valid(texel + int2(1, 0), weights.y > 0.0);
+    let mut sh_01: SphericalHarmonicL1Float4 = sh_in.load_sh_valid(texel + int2(0, 1), weights.z > 0.0);
+    let mut sh_11: SphericalHarmonicL1Float4 = sh_in.load_sh_valid(texel + int2(1, 1), weights.w > 0.0);
+
+
+    weights *= safe_rcp(reduce_add(weights));
+
+    accum_sh = mul_scalar(sh_00, weights.x);
+    accum_sh = madd(sh_10, weights.y, accum_sh);
+    accum_sh = madd(sh_01, weights.z, accum_sh);
+    accum_sh = madd(sh_11, weights.w, accum_sh);
+  }
+
+  accum_sh = rotate(to_float3x3(view.viewinv), accum_sh);
+
+  let mut P: Float3 = center_P;
+  let mut Ng: Float3 = center_N;
+  let mut V: Float3 = view.world_incident_vector(P);
+
+  let mut samp: LightProbeSample = lightprobes.load(float2(texel_fullres), P, Ng, V);
+
+  let mut clamp_indirect: Float = uni.uniform_buf.clamp.surface_indirect;
+  samp.volume_irradiance = clamp_energy(samp.volume_irradiance,
+                                                             clamp_indirect);
+
+  let mut closure_count: Uchar = gbuf.header.closure_len();
+  let mut bin_indices: Uint3 = gbuf.header.bin_index_per_layer();
+  let mut thickness: Thickness = reader.read_thickness(gbuf.header, texel_fullres);
+
+
+  // Source loop increment retained across continue.
+// Source resolve layer loop [[unroll]] is required by gbuf.layer indexing.
+let mut i = -1; loop { i += 1; if !(i < 3 ) { break; }
+    if (i < closure_count) {
+      let mut cl: BsdfClosure = gbuf.layer[i];
+
+      let mut roughness: Float = cl.perceived_roughness();
+
+      let mut mix_fac: Float = saturate(roughness * uni.raytrace_buf.roughness_mask_scale -
+                               uni.raytrace_buf.roughness_mask_bias);
+      let mut use_raytrace: bool = mix_fac < 1.0;
+      let mut use_fast_gi: bool = mix_fac > 0.0;
+
+      if (use_fast_gi) {
+        let mut ray: LightProbeRay = bxdf_lightprobe_ray(util_tx, cl, P, V, thickness);
+
+        let mut L: Float3 = ray.dominant_direction;
+
+
+        let mut radiance_with_visibility: Float4 = accum_sh.evaluate_lambert(L);
+        let mut radiance: Float3 = radiance_with_visibility.xyz;
+
+
+        let mut distant_radiance_visibility: Float = saturate(radiance_with_visibility.w / 3.0);
+
+        if (closure_has_transmission(cl.closure_type)) {
+
+          distant_radiance_visibility = 1.0;
+          radiance = float3(0.0);
+        }
+
+
+        radiance += distant_radiance_visibility * samp.volume_irradiance.evaluate_lambert(L).rgb;
+
+        let mut layer_index: Uchar = bin_indices[i];
+
+        let mut radiance_fast_gi: Float4 = float4(radiance, 0.0);
+        let mut radiance_raytrace: Float4 = float4(0.0);
+        if (use_raytrace) {
+
+          if (layer_index == 0u) {
+            radiance_raytrace = image_load(&srt.closure0_img, texel_fullres);
+          }
+          else if (layer_index == 1u) {
+            radiance_raytrace = image_load(&srt.closure1_img, texel_fullres);
+          }
+          else if (layer_index == 2u) {
+            radiance_raytrace = image_load(&srt.closure2_img, texel_fullres);
+          }
+        }
+        let mut radiance_mixed: Float4 = mix(radiance_raytrace, radiance_fast_gi, mix_fac);
+
+
+        if (layer_index == 0u) {
+          image_store(&mut srt.closure0_img, texel_fullres, radiance_mixed);
+        }
+        else if (layer_index == 1u) {
+          image_store(&mut srt.closure1_img, texel_fullres, radiance_mixed);
+        }
+        else if (layer_index == 2u) {
+          image_store(&mut srt.closure2_img, texel_fullres, radiance_mixed);
+        }
+      }
+    }
+  }
+
+}
+// Source compute occlusion_pass: resource_table references and invocation IDs as signature.
+// local_size AMBIENT_OCCLUSION_PASS_TILE_SIZE squared.
+pub fn occlusion_pass(global_id: Uint3, sampling: &Sampling, util_tx: &UtilityTexture, uni: &Uniform, views: &View, hiz: &HiZ, srt: &mut AOPass) {
+  let mut texel: Int2 = int2(global_id.xy);
+  let mut extent: Int2 = image_size(&srt.in_normal_img).xy;
+  if (any(greater_than_equal(texel, extent))) {
+    return;
+  }
+
+  let mut uv: Float2 = (float2(texel) + float2(0.5)) / float2(extent);
+  let mut depth: Float = texel_fetch(&hiz.hiz_tx, texel, 0).r;
+
+  if (depth == 1.0) {
+
+    image_store_fast(&mut srt.out_ao_img, int3(texel, srt.out_ao_img_layer_index), float4(0.0));
+    return;
+  }
+
+  let mut view: ViewMatrices = views.get(0);
+
+  let mut vP: Float3 = view.point_screen_to_view(float3(uv, depth));
+  let mut N: Float3 = image_load(&srt.in_normal_img, int3(texel, srt.in_normal_img_layer_index)).xyz;
+  let mut vN: Float3 = view.normal_world_to_view(N);
+
+  let mut noise: Float4 = util_tx.fetch(float2(texel), UTIL_BLUE_NOISE_LAYER);
+  noise = fract(noise + sampling.rng_3D_get(SAMPLING_AO_U).xyzx);
+
+  let mut result: Float = eval_ao(uni,
+                                             view,
+                                             uni.raytrace_buf.fast_gi_thickness,
+                                             &hiz.hiz_tx,
+                                             &srt.dummy_tx,
+                                             &srt.dummy_tx,
+                                             vP,
+                                             vN,
+                                             noise,
+                                             uni.uniform_buf.ao.pixel_size,
+                                             uni.uniform_buf.ao.distance,
+                                             uni.uniform_buf.ao.angle_bias,
+                                             srt.ao_slice_count,
+                                             srt.ao_step_count,
+                                             false,
+                                             true);
+
+  image_store_fast(
+      srt.out_ao_img, int3(texel, srt.out_ao_img_layer_index), float4(saturate(result)));
+
+}
+pub const PIPELINE_FAST_GI_SETUP: &str = "fast_gi_setup=setup:compute";
+pub const PIPELINE_FAST_GI_SCAN: &str = "fast_gi_scan=scan:compute";
+pub const PIPELINE_FAST_GI_DENOISE: &str = "fast_gi_denoise=denoise:compute";
+pub const PIPELINE_FAST_GI_RESOLVE: &str = "fast_gi_resolve=resolve:compute";
+pub const PIPELINE_AMBIENT_OCCLUSION_PASS: &str = "ambient_occlusion_pass=occlusion_pass:compute";

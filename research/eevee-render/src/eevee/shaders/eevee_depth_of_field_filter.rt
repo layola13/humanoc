@@ -1,0 +1,138 @@
+// SPDX-FileCopyrightText: 2022-2023 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/shaders/eevee_depth_of_field_filter.bsl.hh
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+// All13 enabled source items text-covered; GPU execution unverified.
+use super::gpu_types::*;
+use super::gpu_intrinsics::*;
+use super::shared::*;
+pub struct FilterSample { pub color: Float4, pub weight: Float }
+pub struct Resources {
+ pub color_tx: Sampler2D, // sampler(0)
+ pub weight_tx: Sampler2D, // sampler(1)
+ pub out_color_img: Image2D, // image(0, write, SFLOAT_16_16_16_16)
+ pub out_weight_img: Image2D, // image(1, write, SFLOAT_16)
+ pub color_cache: [[Float4; DOF_FILTER_GROUP_SIZE + 2]; DOF_FILTER_GROUP_SIZE + 2], // shared [y][x]
+ pub weight_cache: [[Float; DOF_FILTER_GROUP_SIZE + 2]; DOF_FILTER_GROUP_SIZE + 2], // shared [y][x]
+}
+impl Resources {
+ pub fn init(&mut self, global_id: Uint3, local_id: Uint3) {
+    /**
+     * Load enough values into LDS to perform the filter.
+     *
+     * ┌──────────────────────────────┐
+     * │                              │  < Border texels that needs to be loaded.
+     * │    x  x  x  x  x  x  x  x    │  ─┐
+     * │    x  x  x  x  x  x  x  x    │   │
+     * │    x  x  x  x  x  x  x  x    │   │
+     * │    x  x  x  x  x  x  x  x    │   │ Thread Group Size 8x8.
+     * │ L  L  L  L  L  x  x  x  x    │   │
+     * │ L  L  L  L  L  x  x  x  x    │   │
+     * │ L  L  L  L  L  x  x  x  x    │   │
+     * │ L  L  L  L  L  x  x  x  x    │  ─┘
+     * │ L  L  L  L  L                │  < Border texels that needs to be loaded.
+     * └──────────────────────────────┘
+     *   └───────────┘
+     *    Load using 5x5 threads.
+     */
+
+    let cache_size = uint(DOF_FILTER_GROUP_SIZE + 2);
+
+    let texel = int2(global_id.xy) - 1;
+    if (all(less_than(local_id.xy, uint2(cache_size / 2)))) {
+      for y in 0..2 {
+        for x in 0..2 {
+          let offset = int2(x, y) * int2(cache_size / 2);
+          let cache_texel = int2(local_id.xy) + offset;
+          let load_texel = clamp(texel + offset, int2(0), texture_size(self.color_tx, 0) - 1);
+
+          self.color_cache[cache_texel.y][cache_texel.x] = texel_fetch(self.color_tx, load_texel, 0);
+          self.weight_cache[cache_texel.y][cache_texel.x] = texel_fetch(self.weight_tx, load_texel, 0).r;
+        }
+      }
+    }
+    barrier();
+ }
+ pub fn fetch_sample(&self, x: Int, y: Int) -> FilterSample {
+  return FilterSample { color: self.color_cache[y][x], weight: self.weight_cache[y][x] };
+ }
+}
+// GPU ABI/constructors/shared aliases/synchronization/lowering/execution equivalence unverified.
+
+// Rust-style arity names preserve the source overloads; componentwise color and scalar weight are independent.
+pub fn filter_min2(a: FilterSample, b: FilterSample) -> FilterSample {
+  return FilterSample { color: min(a.color, weight: b.color), min(a.weight, b.weight) };
+}
+pub fn filter_max2(a: FilterSample, b: FilterSample) -> FilterSample {
+  return FilterSample { color: max(a.color, weight: b.color), max(a.weight, b.weight) };
+}
+pub fn filter_min3(a: FilterSample, b: FilterSample, c: FilterSample) -> FilterSample {
+  return FilterSample { color: min(a.color, weight: min(c.color, b.color)), min(a.weight, min(c.weight, b.weight)) };
+}
+pub fn filter_max3(a: FilterSample, b: FilterSample, c: FilterSample) -> FilterSample {
+  return FilterSample { color: max(a.color, weight: max(c.color, b.color)), max(a.weight, max(c.weight, b.weight)) };
+}
+pub fn filter_median(s1: FilterSample, s2: FilterSample, s3: FilterSample) -> FilterSample {
+  /* From diagram, with nodes numbered from top to bottom. */
+  let l1 = filter_min2(s2, s3);
+  let h1 = filter_max2(s2, s3);
+  let h2 = filter_max2(s1, l1);
+  let l3 = filter_min2(h2, h1);
+  return l3;
+}
+
+pub struct FilterLmhResult { pub low: FilterSample, pub median: FilterSample, pub high: FilterSample }
+pub fn filter_lmh(s1: FilterSample, s2: FilterSample, s3: FilterSample) -> FilterLmhResult {
+  /* From diagram, with nodes numbered from top to bottom. */
+  let mut h1 = filter_max2(s2, s3);
+  let mut l1 = filter_min2(s2, s3);
+
+  let mut h2 = filter_max2(s1, l1);
+  let mut l2 = filter_min2(s1, l1);
+
+  let mut h3 = filter_max2(h2, h1);
+  let mut l3 = filter_min2(h2, h1);
+
+  let mut result: FilterLmhResult = source_uninitialized_filter_lmh_result();
+  result.low = l2;
+  result.median = l3;
+  result.high = h3;
+
+  return result;
+}
+pub fn comp_main(srt: &mut Resources, global_id: Uint3, local_id: Uint3) {
+  /**
+   * NOTE: We can **NOT** optimize by discarding some tiles as the result is sampled using bilinear
+   * filtering in the resolve pass. Not outputting to a tile means that border texels have
+   * undefined value and tile border will be noticeable in the final image.
+   */
+
+  srt.init(global_id, local_id);
+
+  let mut texel = int2(local_id.xy);
+
+  let mut rows: [FilterLmhResult; 3] = source_uninitialized_filter_lmh_rows();
+  for y in 0..3 { /* unroll */
+    rows[y] = filter_lmh(srt.fetch_sample(texel[0] + 0, texel[1] + y),
+                         srt.fetch_sample(texel[0] + 1, texel[1] + y),
+                         srt.fetch_sample(texel[0] + 2, texel[1] + y));
+  }
+  /* Left nodes. */
+  let mut high = filter_max3(rows[0].low, rows[1].low, rows[2].low);
+  /* Right nodes. */
+  let mut low = filter_min3(rows[0].high, rows[1].high, rows[2].high);
+  /* Center nodes. */
+  let mut median = filter_median(rows[0].median, rows[1].median, rows[2].median);
+  /* Last bottom nodes. */
+  median = filter_median(low, median, high);
+
+  let mut out_texel = int2(global_id.xy);
+  image_store(srt.out_color_img, out_texel, median.color);
+  image_store(srt.out_weight_img, out_texel, float4(median.weight));
+}
+// compute local_size(DOF_FILTER_GROUP_SIZE, DOF_FILTER_GROUP_SIZE, 1).
+// srt resource_table; global_id global_invocation_id; local_id local_invocation_id.
+// Source uninitialized result/rows contracts above have no default or fallback implementation.
+// PipelineCompute binds this complete entry, without specialization overrides.
+pub const PIPELINE_ENTRYPOINT: &str = "eevee_depth_of_field_filter=eevee::dof::filter_pass::comp_main:compute";
+// GPU ABI/constructors/shared aliases/synchronization/lowering/execution equivalence unverified.

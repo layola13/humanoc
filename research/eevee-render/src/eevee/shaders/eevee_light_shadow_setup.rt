@@ -1,0 +1,330 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/shaders/eevee_light_shadow_setup.bsl.hh
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+// All enabled source layouts/methods/pipeline text-transcribed; GPU execution unverified.
+use super::gpu_types::*;
+use super::gpu_intrinsics::*;
+use super::shared::*;
+pub struct Resources {
+ pub light_cull_buf: LightCullingData, // storage(0, read), const GPU reference
+ pub light_buf: [LightData], // storage(1, read_write), GPU view
+ pub tilemaps_buf: [ShadowTileMapData], // storage(2, read_write), GPU view
+ pub tilemaps_clip_buf: [ShadowTileMapClip], // storage(3, read_write), GPU view
+ pub uniforms: Uniform, // resource_table
+}
+impl Resources {
+pub fn orthographic_sync(&mut self, tilemap_id: Int, mut object_to_world: Transform,
+ origin_offset: Int2, clipmap_level: Int, projection_type: eShadowProjectionType) {
+
+    /* Do not check translation. */
+    object_to_world.x.w = 0.0;
+    object_to_world.y.w = 0.0;
+    object_to_world.z.w = 0.0;
+
+    let mut clip_index = self.tilemaps_buf[tilemap_id].clip_data_index;
+    /* Avoid qualifier problems on NVidia (see #121968). */
+    let mut object_to_world_history = self.tilemaps_clip_buf[clip_index].object_to_world;
+
+    if (self.tilemaps_buf[tilemap_id].is_dirty ||
+        !transform_equal(object_to_world_history, object_to_world))
+    {
+      /* Set dirty as the light direction changed. */
+      self.tilemaps_buf[tilemap_id].grid_shift = int2(SHADOW_TILEMAP_RES);
+      self.tilemaps_clip_buf[clip_index].object_to_world = object_to_world;
+    }
+    else {
+      /* Same light direction but camera might have moved. Shift tilemap grid. */
+      self.tilemaps_buf[tilemap_id].grid_shift = origin_offset -
+                                            self.tilemaps_clip_buf[clip_index].grid_offset;
+    }
+    self.tilemaps_clip_buf[clip_index].grid_offset = origin_offset;
+    /* TODO(fclem): Remove this duplicate. Only needed because of the base offset packing. */
+    self.tilemaps_buf[tilemap_id].grid_offset = origin_offset;
+
+    let mut level_size = shadow_directional_coverage_get(clipmap_level);
+    let mut half_size = level_size / 2.0;
+    let mut tile_size = level_size / float(SHADOW_TILEMAP_RES);
+    let mut center_offset = float2(origin_offset) * tile_size;
+
+    /* object_mat is a rotation matrix. Reduce imprecision by taking the transpose which is also
+     * the inverse in this particular case. */
+    self.tilemaps_buf[tilemap_id].viewmat[0] = float4(object_to_world.x.xyz, 0.0);
+    self.tilemaps_buf[tilemap_id].viewmat[1] = float4(object_to_world.y.xyz, 0.0);
+    self.tilemaps_buf[tilemap_id].viewmat[2] = float4(object_to_world.z.xyz, 0.0);
+    self.tilemaps_buf[tilemap_id].viewmat[3] = float4(0.0, 0.0, 0.0, 1.0);
+
+    self.tilemaps_buf[tilemap_id].projection_type = projection_type;
+    self.tilemaps_buf[tilemap_id].half_size = half_size;
+    self.tilemaps_buf[tilemap_id].center_offset = center_offset;
+    self.tilemaps_buf[tilemap_id].winmat = projection_orthographic(
+        -half_size + center_offset.x,
+        half_size + center_offset.x,
+        -half_size + center_offset.y,
+        half_size + center_offset.y,
+        /* Near/far is computed on GPU using casters bounds. */
+        -1.0,
+        1.0);
+
+}
+}
+// Helpers/Transform/matrix/reference ABI, constructors, initialization and lowering unverified.
+// Source method has no workgroup, image, barrier, SH sampling or energy clamp; none added.
+
+// shadow_setup_main compute local_size(CULLING_SELECT_GROUP_SIZE); srt/uni/sampling resource_table; global_id global_invocation_id.
+// No source image, internal barrier, specialization override or attachment output.
+// source_uninitialized_float2 marks the source uninitialized clipmap_origin; no invented default/guard.
+impl Resources {
+pub fn cascade_sync(&mut self, light: &mut LightData) {
+    let mut level_min = light.sun.clipmap_lod_min;
+    let mut level_max = light.sun.clipmap_lod_max;
+    let mut level_range = level_max - level_min;
+    let mut level_len = level_range + 1;
+
+    let mut ws_camera_position = self.uniforms.uniform_buf.camera.viewinv[3].xyz;
+    let mut ws_camera_forward = self.uniforms.uniform_buf.camera.viewinv[2].xyz;
+    let mut camera_clip_near = self.uniforms.uniform_buf.camera.clip_near;
+    let mut camera_clip_far = self.uniforms.uniform_buf.camera.clip_far;
+
+    /* All tile-maps use the first level size. */
+    let mut level_size = shadow_directional_coverage_get(level_min);
+    let mut half_size = level_size / 2.0;
+    let mut tile_size = level_size / float(SHADOW_TILEMAP_RES);
+
+    /* Ideally we should only take the intersection with the scene bounds. */
+    let mut ws_far_point = ws_camera_position - ws_camera_forward * camera_clip_far;
+    let mut ws_near_point = ws_camera_position - ws_camera_forward * camera_clip_near;
+
+    let mut ls_far_point = transform_direction_transposed(light.object_to_world, ws_far_point);
+    let mut ls_near_point = transform_direction_transposed(light.object_to_world, ws_near_point);
+
+    let mut local_view_direction = normalize(ls_far_point.xy - ls_near_point.xy);
+    let mut farthest_tilemap_center = local_view_direction * half_size * level_range;
+
+    /* Offset for smooth level transitions. */
+    light.object_to_world.x.w = ls_near_point.x;
+    light.object_to_world.y.w = ls_near_point.y;
+    light.object_to_world.z.w = ls_near_point.z;
+
+    /* Offset in tiles from the scene origin to the center of the first tile-maps. */
+    let mut origin_offset = int2(round(ls_near_point.xy / tile_size));
+    /* Offset in tiles between the first and the last tile-maps. */
+    let mut offset_vector = int2(round(farthest_tilemap_center / tile_size));
+
+    let mut base_offset_pos = (offset_vector * (1 << 16)) / max(level_range, 1);
+
+    /* \note cascade_level_range starts the range at the unique LOD to apply to all tile-maps. */
+    let mut i = -1; loop { i += 1; if i >= level_len { break; }
+      /* Equal spacing between cascades layers since we want uniform shadow density. */
+      let mut level_offset = origin_offset + shadow_cascade_grid_offset(base_offset_pos, i);
+
+      self.orthographic_sync(light.tilemap_index + i,
+                        light.object_to_world,
+                        level_offset,
+                        level_min,
+                        SHADOW_PROJECTION_CASCADE);
+    }
+
+    let mut clipmap_origin = float2(origin_offset) * tile_size;
+
+    let mut sun_data = light.sun;
+    /* Used as origin for the clipmap_base_offset trick. */
+    sun_data.clipmap_origin = clipmap_origin;
+    /* Number of levels is limited to 32 by `clipmap_level_range()` for this reason. */
+    sun_data.clipmap_base_offset_pos = base_offset_pos;
+    sun_data.clipmap_base_offset_neg = int2(0);
+
+    light.sun = sun_data;
+
+}
+}
+impl Resources {
+pub fn clipmap_sync(&mut self, light: &mut LightData) {
+    let mut ws_camera_position = self.uniforms.uniform_buf.camera.viewinv[3].xyz;
+    let mut ls_camera_position = transform_direction_transposed(light.object_to_world,
+                                                               ws_camera_position);
+
+    let mut level_min = light.sun.clipmap_lod_min;
+    let mut level_max = light.sun.clipmap_lod_max;
+    let mut level_len = level_max - level_min + 1;
+
+    let mut clipmap_origin = source_uninitialized_float2();
+    let mut lod = -1; loop { lod += 1; if lod >= level_len { break; }
+      let mut level = level_min + lod;
+      /* Compute full offset from world origin to the smallest clipmap tile centered around the
+       * camera position. The offset is computed in smallest tile unit. */
+      let mut tile_size = shadow_directional_coverage_get(level) / float(SHADOW_TILEMAP_RES);
+      let mut level_offset = int2(round(ls_camera_position.xy / tile_size));
+
+      self.orthographic_sync(light.tilemap_index + lod,
+                        light.object_to_world,
+                        level_offset,
+                        level,
+                        SHADOW_PROJECTION_CLIPMAP);
+
+      clipmap_origin = float2(level_offset) * tile_size;
+    }
+
+    let mut pos_offset = int2(0);
+    let mut neg_offset = int2(0);
+    let mut lod = -1; loop { lod += 1; if lod >= level_len - 1 { break; }
+      /* Since offset can only differ by one tile from the higher level, we can compress that as a
+       * single integer where one bit contains offset between 2 levels. Then a single bit shift in
+       * the shader gives the number of tile to offset in the given tile-map space. However we need
+       * also the sign of the offset for each level offset. To this end, we split the negative
+       * offsets to a separate int. */
+      let mut lvl_offset_next = self.tilemaps_buf[light.tilemap_index + lod + 1].grid_offset;
+      let mut lvl_offset = self.tilemaps_buf[light.tilemap_index + lod].grid_offset;
+      let mut lvl_delta = lvl_offset - (lvl_offset_next * 2);
+      pos_offset |= max(lvl_delta, int2(0)) << lod;
+      neg_offset |= max(-lvl_delta, int2(0)) << lod;
+    }
+
+    /* Used for selecting the clipmap level. */
+    light.object_to_world.x.w = ls_camera_position.x;
+    light.object_to_world.y.w = ls_camera_position.y;
+    light.object_to_world.z.w = ls_camera_position.z;
+
+    let mut sun_data = light.sun;
+    /* Used as origin for the clipmap_base_offset trick. */
+    sun_data.clipmap_origin = clipmap_origin;
+    /* Number of levels is limited to 32 by `clipmap_level_range()` for this reason. */
+    sun_data.clipmap_base_offset_pos = pos_offset;
+    sun_data.clipmap_base_offset_neg = neg_offset;
+
+    light.sun = sun_data;
+
+}
+}
+impl Resources {
+pub fn cubeface_sync(&mut self, tilemap_id: Int, mut object_to_world: Transform, cubeface: eCubeFace, jitter_offset: Float3) {
+    let mut world_jitter_offset = transform_point(object_to_world, jitter_offset);
+    object_to_world.x.w = world_jitter_offset.x;
+    object_to_world.y.w = world_jitter_offset.y;
+    object_to_world.z.w = world_jitter_offset.z;
+
+    let mut clip_index = self.tilemaps_buf[tilemap_id].clip_data_index;
+    /* Avoid qualifier problems on NVidia (see #121968). */
+    let mut object_to_world_history = self.tilemaps_clip_buf[clip_index].object_to_world;
+    if (self.tilemaps_buf[tilemap_id].is_dirty ||
+        !transform_equal(object_to_world_history, object_to_world))
+    {
+      /* Set dirty as the light direction changed. */
+      self.tilemaps_buf[tilemap_id].grid_shift = int2(SHADOW_TILEMAP_RES);
+      self.tilemaps_clip_buf[clip_index].object_to_world = object_to_world;
+    }
+
+    /* Update View Matrix. */
+    /* TODO(fclem): Could avoid numerical inversion since the transform is a unit matrix. */
+    let mut viewmat = invert(transform_to_matrix(object_to_world));
+
+    /* Use switch instead of inline array of float3x3. */
+    match cubeface {
+Z_NEG => { viewmat = to_float4x4(float3x3(+1, +0, +0, +0, +1, +0, +0, +0, +1)) * viewmat; },
+X_POS => { viewmat = to_float4x4(float3x3(+0, +0, -1, -1, +0, +0, +0, +1, +0)) * viewmat; },
+X_NEG => { viewmat = to_float4x4(float3x3(+0, +0, +1, +1, +0, +0, +0, +1, +0)) * viewmat; },
+Y_POS => { viewmat = to_float4x4(float3x3(+1, +0, +0, +0, +0, -1, +0, +1, +0)) * viewmat; },
+Y_NEG => { viewmat = to_float4x4(float3x3(-1, +0, +0, +0, +0, +1, +0, +1, +0)) * viewmat; },
+Z_POS => { viewmat = to_float4x4(float3x3(+1, +0, +0, +0, -1, +0, +0, +0, -1)) * viewmat; },
+}
+
+    self.tilemaps_buf[tilemap_id].viewmat = viewmat;
+
+    /* Update corners. */
+    self.tilemaps_buf[tilemap_id].corners[0].xyz += jitter_offset;
+    self.tilemaps_buf[tilemap_id].corners[1].xyz += jitter_offset;
+    /* Other corners are deltas. They do not change after jitter. */
+
+}
+}
+pub fn shadow_setup_main(srt: &mut Resources, uni: &Uniform, sampling: &Sampling, global_id: Uint3) {
+
+  let mut l_idx = global_id.x;
+  /* We are dispatching (with padding) over the culled light array.
+   * This array is not contiguous. Visible local lights are packed at the beginning
+   * and directional lights at the end. There is a range of uninitialized value in between that
+   * needs to be avoided. */
+  let mut valid_local = (l_idx < srt.light_cull_buf.visible_count);
+  let mut valid_directional = (l_idx >= srt.light_cull_buf.local_lights_len) &&
+                           (l_idx < srt.light_cull_buf.items_count);
+  if (!valid_local && !valid_directional) {
+    return;
+  }
+
+  let mut light = srt.light_buf[l_idx];
+
+  if (light.tilemap_index == LIGHT_NO_SHADOW) {
+    return;
+  }
+
+  let mut use_jitter = (light.flags & LIGHT_USE_SHADOW_JITTER) != 0 &&
+                    uni.uniform_buf.shadow.use_jitter;
+
+  if (is_sun_light(light.type)) {
+    /* Distant lights. */
+
+    if (use_jitter) {
+      /* TODO(fclem): Remove atan here. We only need the cosine of the angle. */
+      let mut shape_angle = atan_fast(light.sun.shape_radius);
+
+      /* Reverse to that first sample is straight up. */
+      let mut rand = 1.0 - sampling.rng_2D_get(SAMPLING_SHADOW_I);
+      let mut shadow_direction = sample_uniform_cone(rand, cos(shape_angle));
+
+      shadow_direction = transform_direction(light.object_to_world, shadow_direction);
+
+      if (light.sun.shadow_angle == 0.0) {
+        /* The shape is a point. There is nothing to jitter.
+         * `shape_radius` is clamped to a minimum for precision reasons, so `shadow_angle` is
+         * set to 0 only when the light radius is also 0 to detect this case. */
+      }
+      else {
+        light.object_to_world = transform_from_matrix(to_float4x4(from_up_axis(shadow_direction)));
+      }
+    }
+
+    if (light.type == LIGHT_SUN_ORTHO) {
+      srt.cascade_sync(&mut light);
+    }
+    else {
+      srt.clipmap_sync(&mut light);
+    }
+  }
+  else {
+    /* Local lights. */
+    let mut position_on_light = float3(0.0);
+
+    if (use_jitter) {
+      let mut rand = sampling.rng_3D_get(SAMPLING_SHADOW_I);
+
+      if (is_area_light(light.type)) {
+        let mut point_on_unit_shape = if light.type == LIGHT_RECT { rand.xy * 2.0 - 1.0 } else { sample_disk(rand.xy) };
+        position_on_light = float3(point_on_unit_shape * light.area.size, 0.0);
+      }
+      else {
+        if (light.local.local.shadow_radius == 0.0) {
+          /* The shape is a point. There is nothing to jitter.
+           * `shape_radius` is clamped to a minimum for precision reasons, so `shadow_radius` is
+           * set to 0 only when the light radius is also 0 to detect this case. */
+        }
+        else {
+          position_on_light = sample_ball(rand) * light.local.local.shape_radius;
+        }
+      }
+    }
+
+    let mut tilemap_count = light.local_tilemap_count();
+    let mut i = -1; loop { i += 1; if i >= tilemap_count { break; }
+      srt.cubeface_sync(
+          light.tilemap_index + i, light.object_to_world, eCubeFace(i), position_on_light);
+    }
+
+    let mut local_data = light.local;
+    local_data.local.shadow_position = position_on_light;
+    light.local = local_data;
+  }
+
+  srt.light_buf[l_idx] = light;
+
+}
+pub const PIPELINE_ENTRYPOINT: &str = "shadow_setup=shadow_setup_main:compute";

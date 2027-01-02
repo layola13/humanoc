@@ -1,0 +1,311 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/shaders/eevee_light_culling.bsl.hh
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+use super::gpu_types::*;
+use super::gpu_intrinsics::*;
+use super::shared::*;
+use super::eevee_light_data::*;
+use super::eevee_light_lib::*;
+use super::eevee_light_iter::*;
+// Storage fields are GPU address-space references/views; shared fields are workgroup allocations.
+pub struct Cull {
+    pub sunlight_buf: [LightData; 2], // uniform(0), read
+    pub light_cull_buf: LightCullingData, // storage(0, read_write)
+    pub in_light_buf: [LightData], // storage(1, read)
+    pub out_light_buf: [LightData], // storage(2, write)
+    pub out_zdist_buf: [Float], // storage(3, write)
+    pub out_key_buf: [Uint], // storage(4, write)
+}
+pub struct Sort {
+    pub zdists_cache: [Float; CULLING_SORT_GROUP_SIZE], // shared
+    pub light_cull_buf: LightCullingData, // storage(0, read)
+    pub in_light_buf: [LightData], // storage(1, read)
+    pub in_zdist_buf: [Float], // storage(2, read)
+    pub in_key_buf: [Uint], // storage(3, read)
+    pub out_light_buf: [LightData], // storage(4, write)
+}
+pub struct ZBinning {
+    pub zbin_max: [Uint; CULLING_ZBIN_COUNT], // shared
+    pub zbin_min: [Uint; CULLING_ZBIN_COUNT], // shared
+    pub light_cull_buf: LightCullingData, // storage(0, read)
+    pub light_buf: [LightData], // storage(1, read)
+    pub out_zbin_buf: [Uint], // storage(2, write)
+}
+// Intrinsics have no default implementation. Atomic targets retain their GPU addresses.
+pub trait CullingInvocation: LightIterInvocation {
+    fn barrier(&self);
+    fn atomic_add_visible_count(&self, srt: &mut Cull, value: Uint) -> Uint;
+    fn atomic_min_zbin(&self, srt: &mut ZBinning, z: Int, value: Uint) -> Uint;
+    fn atomic_max_zbin(&self, srt: &mut ZBinning, z: Int, value: Uint) -> Uint;
+}
+// compute; local_size(CULLING_SELECT_GROUP_SIZE); resource_table Cull/View/ViewCulling.
+pub fn cull_main<G: CullingInvocation>(srt: &mut Cull, views: &View, culling: &ViewCulling, global_id: Uint3, gpu: &G) {
+    let l_idx = global_id.x;
+    if l_idx >= srt.light_cull_buf.items_count { return; }
+    let mut light = srt.in_light_buf[l_idx];
+    if is_sun_light(light.type_) {
+        let is_world_sun_light = light.color.r < 0.0;
+        if is_world_sun_light {
+            light.color = srt.sunlight_buf[l_idx].color;
+            light.object_to_world = srt.sunlight_buf[l_idx].object_to_world;
+            let mut sun_data = light.sun;
+            sun_data.direction = srt.sunlight_buf[l_idx].object_to_world.z_axis();
+            light.sun = sun_data;
+        }
+        srt.out_light_buf[srt.light_cull_buf.local_lights_len + l_idx] = light;
+        return;
+    }
+    if light.local.local.influence_radius_max < 1e-8 { return; }
+    let mut sphere = undefined_sphere();
+    match light.type_ {
+        LIGHT_SPOT_SPHERE | LIGHT_SPOT_DISK => {
+            let spot = light.spot;
+            if spot.spot_tan < 10.0 {
+                let x_axis = light.x_axis(); let y_axis = light.y_axis(); let z_axis = light.z_axis();
+                let pyramid = shape_pyramid_non_oblique(light.position(),
+                    light.position() - z_axis * spot.local.influence_radius_max,
+                    x_axis * spot.local.influence_radius_max * spot.spot_tan / spot.spot_size_inv.x,
+                    y_axis * spot.local.influence_radius_max * spot.spot_tan / spot.spot_size_inv.y);
+                if !culling.intersect_view_pyramid(pyramid, 0) { return; }
+            }
+            // Source fallthrough to sphere setup.
+            sphere.center = light.position(); sphere.radius = light.local.local.influence_radius_max;
+        }
+        LIGHT_RECT | LIGHT_ELLIPSE | LIGHT_OMNI_SPHERE | LIGHT_OMNI_DISK => {
+            sphere.center = light.position(); sphere.radius = light.local.local.influence_radius_max;
+        }
+        LIGHT_SUN | LIGHT_SUN_ORTHO => { gpu_assert(false); }
+        _ => {} // Source switch has no default; sphere remains undef for invalid type.
+    }
+    if culling.intersect_view_sphere(sphere, 0) {
+        let view = views.get(0);
+        let index = gpu.atomic_add_visible_count(srt, 1u); // Returns OLD value.
+        let z_dist = dot(view.forward(), light.position()) - dot(view.forward(), view.position());
+        srt.out_zdist_buf[index] = z_dist;
+        srt.out_key_buf[index] = l_idx;
+    }
+}
+// compute; local_size(CULLING_SORT_GROUP_SIZE); global/local_invocation_id.
+pub fn sort_main<G: CullingInvocation>(srt: &mut Sort, global_id: Uint3, local_id: Uint3, gpu: &G) {
+    if srt.light_cull_buf.visible_count == 0u { return; } // Uniform resource condition.
+    let group_size = CULLING_SORT_GROUP_SIZE;
+    let mut src_index = global_id.x;
+    let mut valid_thread = true;
+    if src_index >= srt.light_cull_buf.visible_count {
+        src_index = srt.light_cull_buf.visible_count - 1u; valid_thread = false;
+    } // Inactive lanes MUST continue through BOTH barriers each iteration.
+    let local_zdist = srt.in_zdist_buf[src_index];
+    let mut prefix_sum: Int = 0;
+    let iter = divide_ceil(srt.light_cull_buf.visible_count, group_size);
+    let mut i = 0u;
+    while i < iter {
+        let mut index = group_size * i + local_id.x;
+        index = min(index, srt.light_cull_buf.visible_count - 1u);
+        srt.zdists_cache[local_id.x] = srt.in_zdist_buf[index];
+        gpu.barrier();
+        let line_end = min(group_size, srt.light_cull_buf.visible_count - group_size * i);
+        let mut j = 0u;
+        while j < line_end {
+            if srt.zdists_cache[j] < local_zdist { prefix_sum += 1; }
+            else if srt.zdists_cache[j] == local_zdist {
+                if group_size * i + j < src_index { prefix_sum += 1; }
+            }
+            j += 1u;
+        }
+        gpu.barrier(); i += 1u;
+    }
+    if valid_thread {
+        let input_index = srt.in_key_buf[src_index];
+        srt.out_light_buf[prefix_sum] = srt.in_light_buf[input_index];
+    }
+}
+// compute; local_size(CULLING_ZBIN_GROUP_SIZE); exactly ONE workgroup dispatched.
+pub fn zbin_main<G: CullingInvocation>(srt: &mut ZBinning, views: &View, local_id: Uint3, gpu: &G) {
+    let zbin_iter = uint_from_int(CULLING_ZBIN_COUNT / CULLING_ZBIN_GROUP_SIZE); // constexpr
+    let zbin_local = local_id.x * zbin_iter;
+    let mut i = 0u; let mut l = zbin_local;
+    while i < zbin_iter {
+        srt.zbin_max[l] = 0x0u; srt.zbin_min[l] = !0x0u;
+        i += 1u; l += 1u;
+    }
+    gpu.barrier();
+    let view = views.get(0);
+    let light_iter = divide_ceil(srt.light_cull_buf.visible_count, uint_from_int(CULLING_ZBIN_GROUP_SIZE));
+    i = 0u;
+    while i < light_iter {
+        let index = i * CULLING_ZBIN_GROUP_SIZE + local_id.x;
+        if index >= srt.light_cull_buf.visible_count { i += 1u; continue; }
+        let light = srt.light_buf[index]; let P = light.position();
+        let radius = light.local.local.influence_radius_max;
+        let z_dist = dot(view.forward(), P) - dot(view.forward(), view.position());
+        let mut z_min = culling_z_to_zbin(srt.light_cull_buf.zbin_scale, srt.light_cull_buf.zbin_bias, z_dist + radius);
+        let mut z_max = culling_z_to_zbin(srt.light_cull_buf.zbin_scale, srt.light_cull_buf.zbin_bias, z_dist - radius);
+        z_min = clamp(z_min, 0, CULLING_ZBIN_COUNT - 1); z_max = clamp(z_max, 0, CULLING_ZBIN_COUNT - 1);
+        let mut z = z_min;
+        while z <= z_max { gpu.atomic_min_zbin(srt, z, index); gpu.atomic_max_zbin(srt, z, index); z += 1; }
+        i += 1u;
+    }
+    gpu.barrier();
+    i = 0u; l = zbin_local;
+    while i < zbin_iter {
+        srt.out_zbin_buf[l] = (srt.zbin_max[l] << 16u) | (srt.zbin_min[l] & 0xFFFFu);
+        i += 1u; l += 1u;
+    }
+}
+pub struct CullingTile { pub frustum: IsectFrustum, pub bounds: Float4 }
+impl CullingTile {
+    pub fn from_corners(is_persp: bool, corners: [Float3; 8]) -> Self {
+        let bounds = if is_persp { Self::tile_bound_cone(corners[0], corners[4], corners[7], corners[3]) }
+            else { Self::tile_bound_cylinder(corners[0], corners[4], corners[7], corners[3]) };
+        Self { bounds, frustum: isect_frustum_setup(shape_frustum(corners)) }
+    }
+    pub fn intersect_sphere(&self, view: ViewMatrices, sphere: Sphere) -> bool {
+        let mut isect = true;
+        if view.is_perspective() { isect = intersect_cone_sphere(shape_cone(self.bounds.xyz, self.bounds.w), sphere); }
+        else { isect = intersect_circle_circle(shape_circle(self.bounds.xy, self.bounds.w), shape_circle(sphere.center.xy, sphere.radius)); }
+        if isect { isect = intersect_frustum_sphere(self.frustum, sphere); }
+        isect
+    }
+    pub fn intersect_box(&self, bbox: Box) -> bool { intersect_frustum_box(self.frustum, bbox) }
+    pub fn intersect_pyramid(&self, pyramid: Pyramid) -> bool { intersect_frustum_pyramid(self.frustum, pyramid) }
+    fn tile_bound_cone(mut v00: Float3, mut v01: Float3, mut v10: Float3, mut v11: Float3) -> Float4 {
+        v00 = normalize(v00); v01 = normalize(v01); v10 = normalize(v10); v11 = normalize(v11);
+        let center = normalize(v00 + v01 + v10 + v11);
+        let mut angle_cosine = dot(center, v00);
+        angle_cosine = min(angle_cosine, dot(center, v01));
+        angle_cosine = min(angle_cosine, dot(center, v10));
+        angle_cosine = min(angle_cosine, dot(center, v11));
+        angle_cosine = uint_bits_to_float(max(float_bits_to_uint(angle_cosine), 1u) - 1u);
+        float4_from_3(center, angle_cosine)
+    }
+    fn tile_bound_cylinder(v00: Float3, v01: Float3, v10: Float3, v11: Float3) -> Float4 {
+        let center = (v00 + v01 + v10 + v11) * 0.25;
+        let mut dist_sqr = distance_squared(center, v00);
+        dist_sqr = max(dist_sqr, distance_squared(center, v01));
+        dist_sqr = max(dist_sqr, distance_squared(center, v10));
+        dist_sqr = max(dist_sqr, distance_squared(center, v11));
+        float4_from_3(center, sqrt(dist_sqr))
+    }
+}
+pub struct Tile {
+    pub light_cull_buf: LightCullingData, // storage(0, read)
+    pub light_buf: [LightData], // storage(1, read)
+    pub out_light_tile_buf: [Uint], // storage(2, write)
+}
+impl Tile {
+    pub fn tile_to_ndc(&self, mut tile_co: Float2, offset: Float2) -> Float2 {
+        let margin = 0.02; // constexpr
+        tile_co += margin * (offset * 2.0 - 1.0);
+        tile_co += offset;
+        tile_co * self.light_cull_buf.tile_to_uv_fac * 2.0 - 1.0
+    }
+    pub fn tile_culling_get(&self, view: ViewMatrices, tile_co: Uint2) -> CullingTile {
+        let ftile = float2_from_uint2(tile_co);
+        let mut corners = [undefined_float3(); 8];
+        corners[0].xy = self.tile_to_ndc(ftile, float2(0.0, 0.0)); corners[1].xy = corners[0].xy;
+        corners[4].xy = self.tile_to_ndc(ftile, float2(1.0, 0.0)); corners[5].xy = corners[4].xy;
+        corners[7].xy = self.tile_to_ndc(ftile, float2(1.0, 1.0)); corners[6].xy = corners[7].xy;
+        corners[3].xy = self.tile_to_ndc(ftile, float2(0.0, 1.0)); corners[2].xy = corners[3].xy;
+        corners[1].z = -1.0; corners[5].z = -1.0; corners[6].z = -1.0; corners[2].z = -1.0;
+        corners[0].z = 1.0; corners[4].z = 1.0; corners[7].z = 1.0; corners[3].z = 1.0;
+        let mut i = 0;
+        while i < 8 { // unroll
+            corners[i] = project_point(view.wininv, corners[i]); i += 1;
+        }
+        CullingTile::from_corners(view.winmat[3][3] == 0.0, corners)
+    }
+}
+// compute; local_size(CULLING_TILE_GROUP_SIZE); resource_table View/Tile.
+pub fn tile_main(views: &View, srt: &mut Tile, global_id: Uint3) {
+    let word_idx = global_id.x % srt.light_cull_buf.tile_word_len;
+    let tile_idx = global_id.x / srt.light_cull_buf.tile_word_len;
+    let tile_co = uint2(tile_idx % srt.light_cull_buf.tile_x_len, tile_idx / srt.light_cull_buf.tile_x_len);
+    if tile_co.y >= srt.light_cull_buf.tile_y_len { return; }
+    let view = views.get(0); let tile = srt.tile_culling_get(view, tile_co);
+    let mut l_idx = word_idx * 32u;
+    let l_end = min(l_idx + 32u, srt.light_cull_buf.visible_count);
+    let mut word = 0u;
+    while l_idx < l_end {
+        let light = srt.light_buf[l_idx];
+        let vP = view.point_world_to_view(light.position());
+        let mut v_right = view.normal_world_to_view(light.x_axis());
+        let v_up = view.normal_world_to_view(light.y_axis()); let v_back = view.normal_world_to_view(light.z_axis());
+        let radius = light.local.local.influence_radius_max;
+        if srt.light_cull_buf.view_is_flipped { v_right = -v_right; }
+        let sphere = shape_sphere(vP, radius);
+        let mut intersect_tile = tile.intersect_sphere(view, sphere);
+        let mut hemispheric = false;
+        match light.type_ {
+            LIGHT_SPOT_SPHERE | LIGHT_SPOT_DISK => {
+                let spot = light.spot;
+                if spot.spot_tan < 10.0 {
+                    let pyramid = shape_pyramid_non_oblique(vP, vP - v_back * radius,
+                        v_right * radius * spot.spot_tan / spot.spot_size_inv.x,
+                        v_up * radius * spot.spot_tan / spot.spot_size_inv.y);
+                    intersect_tile = intersect_tile && tile.intersect_pyramid(pyramid);
+                } else { hemispheric = true; } // Source fallthrough for wide spot.
+            }
+            LIGHT_RECT | LIGHT_ELLIPSE => { hemispheric = true; }
+            LIGHT_SUN | LIGHT_SUN_ORTHO => { gpu_assert(false); }
+            LIGHT_OMNI_DISK | LIGHT_OMNI_SPHERE => {} // Source no extra shape test.
+            _ => {}
+        }
+        if hemispheric {
+            let v000 = vP - v_right * radius - v_up * radius;
+            let v100 = v000 + v_right * (radius * 2.0);
+            let v010 = v000 + v_up * (radius * 2.0);
+            let v001 = v000 - v_back * radius;
+            let bbox = shape_box(v000, v100, v010, v001);
+            intersect_tile = intersect_tile && tile.intersect_box(bbox);
+        }
+        if intersect_tile { word |= 1u << (l_idx % 32u); }
+        l_idx += 1u;
+    }
+    srt.out_light_tile_buf[global_id.x] = word;
+}
+pub struct DebugVertOut { pub screen_uv: Float2 } // smooth
+pub struct DebugFragOut {
+    pub out_debug_color_add: Float4, // frag_color(0), index(0)
+    pub out_debug_color_mul: Float4, // frag_color(0), index(1)
+}
+// vertex; vertex_id; position and out DebugVertOut.
+pub fn debug_vert(vert_id: Int, out_position: &mut Float4, v_out: &mut DebugVertOut) {
+    fullscreen_vertex(vert_id, out_position, &mut v_out.screen_uv);
+}
+pub struct NoCullCtx { pub light_count: Float, pub light_bits: Uint }
+impl LightCallback<LightRenderData> for NoCullCtx {
+    // Source explicitly empty: directional lights intentionally not counted in this diagnostic.
+    fn eval_directional(&mut self, _lrd: &mut LightRenderData, _l_idx: Uint, _light: LightData) {}
+    fn eval_local(&mut self, _lrd: &mut LightRenderData, l_idx: Uint, _light: LightData) {
+        self.light_bits |= 1u << l_idx; self.light_count += 1.0;
+    }
+}
+pub struct WithCullCtx { pub light_bits: Uint, pub P: Float3 }
+impl LightCallback<LightRenderData> for WithCullCtx {
+    // Source explicitly empty, not an unimplemented lighting algorithm.
+    fn eval_directional(&mut self, _lrd: &mut LightRenderData, _l_idx: Uint, _light: LightData) {}
+    fn eval_local(&mut self, _lrd: &mut LightRenderData, l_idx: Uint, light: LightData) {
+        let lv = LightVector::get(light, false, self.P);
+        if light_attenuation_surface(light, false, lv) > LIGHT_ATTENUATION_THRESHOLD { self.light_bits |= 1u << l_idx; }
+    }
+}
+// fragment; resource_table View/LightRenderData/HiZ; frag_coord, in/out.
+pub fn debug_frag<G: CullingInvocation>(views: &View, lrd: &mut LightRenderData, hiz: &HiZ,
+    frag_co: Float4, v_out: &DebugVertOut, frag_out: &mut DebugFragOut, gpu: &G) {
+    let texel = int2_from_float2(frag_co.xy); let view = views.get(0);
+    let depth = texel_fetch(&hiz.hiz_tx, texel, 0).r;
+    let vP_z = view.depth_screen_to_view(depth);
+    let P = view.point_screen_to_world(float3_from_2(v_out.screen_uv, depth));
+    let mut no_cull = NoCullCtx { light_count: 0.0, light_bits: 0u }; // Source {} aggregate init.
+    foreach(lrd, &mut no_cull, lrd); // Same GPU resource-table alias, not a copy.
+    let mut with_cull = WithCullCtx { light_bits: 0u, P };
+    foreach_visible(lrd, frag_co.xy, vP_z, &mut with_cull, lrd, gpu);
+    let mut color = float4_from_3(heatmap_gradient(no_cull.light_count / 4.0), 1.0);
+    if (with_cull.light_bits & no_cull.light_bits) != no_cull.light_bits { color = float4(0.0, 1.0, 0.0, 1.0); }
+    frag_out.out_debug_color_add = float4_from_3(color.rgb, 0.0) * 0.2;
+    frag_out.out_debug_color_mul = color;
+}
+// Descriptive metadata only, no consumer/backend yet. Template instantiations specialize
+// foreach<NoCullCtx,LightRenderData> and foreach_visible<WithCullCtx,LightRenderData> above.
+pub const PIPELINE_ENTRYPOINTS: &str = "cull=cull_main:compute:CULLING_SELECT_GROUP_SIZE; sort=sort_main:compute:CULLING_SORT_GROUP_SIZE; zbin=zbin_main:compute:CULLING_ZBIN_GROUP_SIZE:one_workgroup; tile=tile_main:compute:CULLING_TILE_GROUP_SIZE; debug=debug_vert+debug_frag:graphic:dual_source_location0_index0_index1";

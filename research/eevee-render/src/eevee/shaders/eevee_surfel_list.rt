@@ -1,0 +1,210 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/shaders/eevee_surfel_list.bsl.hh
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+use super::gpu_types::*;
+use super::gpu_intrinsics::*;
+use super::shared::*;
+// All five computes: local_size(SURFEL_GROUP_SIZE), texture_atomic. Reference parameters resource_table; global_id global_invocation_id.
+// SurfelData/link validity/IndexRange constructor adapters unresolved; no fallback bodies.
+pub struct PrepareResources {
+pub list_counter_buf: [Int], // storage(0, read_write)
+pub list_info_buf: SurfelListInfoData, // storage(6, read_write)
+}
+pub struct PrefixSumResources {
+pub list_counter_buf: [Int], // storage(0, read)
+pub list_range_buf: [Int], // storage(2, write)
+pub list_info_buf: SurfelListInfoData, // storage(6, read_write)
+}
+pub struct FlattenResources {
+pub list_counter_buf: [Int], // storage(0, read_write)
+pub list_range_buf: [Int], // storage(1, read)
+pub list_item_distance_buf: [Float], // storage(2, write)
+pub list_item_surfel_id_buf: [Int], // storage(3, write)
+pub list_info_buf: SurfelListInfoData, // storage(6, read)
+}
+pub struct SortResources {
+pub list_range_buf: [Int], // storage(0, read)
+pub list_item_surfel_id_buf: [Int], // storage(1, read)
+pub list_item_distance_buf: [Float], // storage(2, read)
+pub sorted_surfel_id_buf: [Int], // storage(3, write)
+pub list_info_buf: SurfelListInfoData, // storage(6, read)
+}
+pub struct BuildResources {
+pub list_start_buf: [Int], // storage(0, write)
+pub list_range_buf: [Int], // storage(1, read)
+pub sorted_surfel_id_buf: [Int], // storage(3, read)
+pub list_info_buf: SurfelListInfoData, // storage(6, read_write)
+}
+pub fn list_index_get(view: ViewMatrices, ray_grid_size: Int2, P: Float3, r_ray_distance: &mut Float) -> Int {
+  let mut ssP: Float3 = view.point_world_to_screen(P);
+  *r_ray_distance = -ssP.z;
+  let mut ray_coord_on_grid: Int2 = int2(ssP.xy * float2(ray_grid_size));
+  ray_coord_on_grid = clamp(ray_coord_on_grid, int2(0), ray_grid_size - 1);
+
+  let mut list_index: Int = ray_coord_on_grid.y * ray_grid_size.x + ray_coord_on_grid.x;
+  return list_index;
+
+}
+pub fn cluster_index_get(cluster_grid_size: Int3, irradiance_grid_world_to_local: Float4x4, P: Float3) -> Int3 {
+  let mut lP: Float3 = transform_point(irradiance_grid_world_to_local, P) * 0.5 + 0.5;
+  let mut cluster_index: Int3 = int3(lP * float3(cluster_grid_size));
+  cluster_index = clamp(cluster_index, int3(0), cluster_grid_size - 1);
+  return cluster_index;
+
+}
+pub fn prepare_comp(srt: &mut PrepareResources, views: &View, surfels: &mut SurfelData, global_id: uint3) {
+  let mut surfel_id: Int = int(global_id.x);
+  if (surfel_id >= int(surfels.capture_info_buf.surfel_len)) {
+    return;
+  }
+  let mut view: ViewMatrices = views.get(0);
+
+  let mut ray_distance: Float = undefined_float();
+  let mut list_id: Int = list_index_get(
+      view, srt.list_info_buf.ray_grid_size, surfels.surfel_buf[surfel_id].position, &mut ray_distance);
+
+  atomic_add(&mut srt.list_counter_buf[list_id], 1);
+
+  surfels.surfel_buf[surfel_id].ray_distance = ray_distance;
+  surfels.surfel_buf[surfel_id].list_id = list_id;
+
+
+  if (global_id.x == 0u) {
+    srt.list_info_buf.list_prefix_sum = 0;
+  }
+
+}
+pub fn prefix_sum_comp(srt: &mut PrefixSumResources, global_id: uint3) {
+  let mut list_id: Int = int(global_id.x);
+  if (list_id >= srt.list_info_buf.list_max) {
+    return;
+  }
+
+  let mut list_item_count: Int = srt.list_counter_buf[list_id];
+  let mut list_item_start: Int = atomic_add(&mut srt.list_info_buf.list_prefix_sum, list_item_count);
+
+  srt.list_range_buf[list_id * 2 + 0] = list_item_start;
+  srt.list_range_buf[list_id * 2 + 1] = list_item_count;
+
+}
+pub fn flatten_comp(srt: &mut FlattenResources, surfels: &mut SurfelData, global_id: uint3) {
+  let mut surfel_id: Int = int(global_id.x);
+  if (surfel_id >= int(surfels.capture_info_buf.surfel_len)) {
+    return;
+  }
+
+  let mut list_id: Int = surfels.surfel_buf[surfel_id].list_id;
+  let mut item_id: Int = atomic_add(&mut srt.list_counter_buf[list_id], -1) - 1;
+  item_id += srt.list_range_buf[list_id * 2 + 0];
+
+  srt.list_item_distance_buf[item_id] = surfels.surfel_buf[surfel_id].ray_distance;
+  srt.list_item_surfel_id_buf[item_id] = surfel_id;
+
+}
+pub fn sort_comp(srt: &mut SortResources, surfels: &mut SurfelData, global_id: uint3) {
+  let mut item_id: Int = int(global_id.x);
+  if (item_id >= int(surfels.capture_info_buf.surfel_len)) {
+    return;
+  }
+
+  let mut surfel_id: Int = srt.list_item_surfel_id_buf[item_id];
+  let mut list_id: Int = surfels.surfel_buf[surfel_id].list_id;
+  let mut ray_distance: Float = srt.list_item_distance_buf[item_id];
+
+  let list_range = index_range_from_source_fields(srt.list_range_buf[list_id * 2 + 0], srt.list_range_buf[list_id * 2 + 1]);
+  let mut prefix: Int = 0;
+
+  let mut i = list_range.start() - 1; loop { i += 1; if i > list_range.last() { break; }
+    if (srt.list_item_distance_buf[i] > ray_distance) {
+      prefix += 1;
+    }
+    else if (srt.list_item_distance_buf[i] == ray_distance) {
+
+      if (i > item_id) {
+        prefix += 1;
+      }
+    }
+  }
+
+  let mut sorted_id: Int = list_range.start() + prefix;
+  srt.sorted_surfel_id_buf[sorted_id] = surfel_id;
+  surfels.surfel_buf[surfel_id].index_in_sorted_list = sorted_id;
+
+}
+pub fn build_comp(srt: &mut BuildResources, surfels: &mut SurfelData, global_id: uint3) {
+  let mut list_id: Int = int(global_id.x);
+  if (list_id >= srt.list_info_buf.list_max) {
+    return;
+  }
+
+  let list_range = index_range_from_source_fields(srt.list_range_buf[list_id * 2 + 0],
+                              srt.list_range_buf[list_id * 2 + 1]);
+  if (list_range.size() == 0) {
+    srt.list_start_buf[list_id] = -1;
+    return;
+  }
+
+  let mut first_item: Int = list_range.start();
+  let mut last_item: Int = list_range.last();
+
+  let mut sorted_list_first: Int = srt.sorted_surfel_id_buf[first_item];
+  {
+
+    let mut prev: Int = -1;
+    let mut curr: Int = srt.sorted_surfel_id_buf[first_item];
+    let mut i = first_item - 1; loop { i += 1; if i > last_item { break; }
+      let mut next: Int = if i == last_item { -1 } else { srt.sorted_surfel_id_buf[i + 1] };
+      surfels.surfel_buf[curr].next = next;
+      surfels.surfel_buf[curr].prev = prev;
+      prev = curr;
+      curr = next;
+    }
+  }
+
+  srt.list_start_buf[list_id] = sorted_list_first;
+
+
+
+
+  let mut max_search: Int = 2000;
+  let mut search_count: Uint = 0;
+
+
+  let mut i = sorted_list_first; let mut next = -1; while i > -1 {
+    next = surfels.surfel_buf[i].next;
+
+    let mut valid_next: Int = surfels.surfel_buf[i].next;
+    let mut valid_prev: Int = surfels.surfel_buf[i].prev;
+
+
+    while (search_count < max_search) {
+      if (valid_next == -1) {
+        break;
+      }
+      if (surfels.is_valid_surfel_link(i, valid_next)) {
+        break;
+      }
+      valid_next = surfels.surfel_buf[valid_next].next;
+      search_count += 1;
+    }
+    while (search_count < max_search) {
+      if (valid_prev == -1) {
+        break;
+      }
+      if (surfels.is_valid_surfel_link(i, valid_prev)) {
+        break;
+      }
+      valid_prev = surfels.surfel_buf[valid_prev].prev;
+      search_count += 1;
+    }
+
+    surfels.surfel_buf[i].next = valid_next;
+    surfels.surfel_buf[i].prev = valid_prev;
+    i = next;
+  }
+
+// Disabled source debug block.
+
+}
+pub const PIPELINES: &str = "eevee_surfel_list_build=build_comp:compute;eevee_surfel_list_flatten=flatten_comp:compute;eevee_surfel_list_prefix=prefix_sum_comp:compute;eevee_surfel_list_prepare=prepare_comp:compute;eevee_surfel_list_sort=sort_comp:compute";

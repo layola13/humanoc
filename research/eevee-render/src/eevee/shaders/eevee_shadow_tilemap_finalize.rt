@@ -1,0 +1,176 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/shaders/eevee_shadow_tilemap_finalize.bsl.hh
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+use super::gpu::*;
+use super::gpu_types::*;
+use super::gpu_intrinsics::*;
+use super::shared::*;
+use super::eevee_shadow_tilemap_lib::*;
+pub fn viewport_select(rect_size: Int2) -> Int {
+    let max_dim = max(rect_size.x, rect_size.y);
+    let mut power_of_two = find_msb(uint_from_int(max_dim));
+    if (1 << power_of_two) != max_dim { power_of_two += 1; }
+    power_of_two
+}
+pub struct TilemapFinalize {
+    pub tilemaps_buf: [ShadowTileMapData], // storage(0, read)
+    pub tiles_buf: [Uint], // storage(1, read)
+    pub pages_infos_buf: ShadowPagesInfoData, // storage(2, read_write)
+    pub statistics_buf: ShadowStatistics, // storage(3, read_write)
+    pub view_infos_buf: [ViewMatrices; SHADOW_VIEW_MAX], // storage(4, write)
+    pub render_view_buf: [ShadowRenderView; SHADOW_VIEW_MAX], // storage(5, write)
+    pub tilemaps_clip_buf: [ShadowTileMapClip], // storage(6, read)
+    pub tilemaps_img: UintImage2D, // image(0, write, UINT_32)
+    pub use_multi_viewport: bool, // push_constant
+    pub rect_min_x: Int, // shared
+    pub rect_min_y: Int, // shared
+    pub rect_max_x: Int, // shared
+    pub rect_max_y: Int, // shared
+    pub lod_rendered: Uint, // shared
+}
+pub trait FinalizeInvocation: Invocation {
+    fn workgroup_barrier(&mut self);
+    fn atomic_min_int(&mut self, address: &mut Int, value: Int) -> Int;
+    fn atomic_max_int(&mut self, address: &mut Int, value: Int) -> Int;
+    fn atomic_add_int(&mut self, address: &mut Int, value: Int) -> Int;
+    fn atomic_add_uint(&mut self, address: &mut Uint, value: Uint) -> Uint;
+    fn image_store_fast_uint(&mut self, image: &mut UintImage2D, coordinate: Int2, value: Uint4);
+}
+pub fn tilemap_finalize_main<I: FinalizeInvocation + Drop>(gpu: &mut I, srt: &mut TilemapFinalize, global_id: Uint3, local_index: Uint) {
+    let tilemap_index = int_from_uint(global_id.z);
+    let tile_co = int2_from_uint2(global_id.xy);
+    let tilemap_data = srt.tilemaps_buf[tilemap_index];
+    let is_cubemap = tilemap_data.projection_type == SHADOW_PROJECTION_CUBEFACE;
+    let lod_max = if is_cubemap { SHADOW_TILEMAP_LOD } else { 0 };
+    // Source writes this shared value from every lane; do not move to lane zero.
+    srt.lod_rendered = 0u;
+    let mut lod = lod_max;
+    while lod >= 0 {
+        let tile_co_lod = tile_co >> lod;
+        let tile_index = shadow_tile_offset(uint2_from_int2(tile_co_lod), tilemap_data.tiles_index, lod);
+        if local_index == 0u {
+            srt.rect_min_x = SHADOW_TILEMAP_RES;
+            srt.rect_min_y = SHADOW_TILEMAP_RES;
+            srt.rect_max_x = 0;
+            srt.rect_max_y = 0;
+        }
+        gpu.workgroup_barrier();
+        let tile = shadow_tile_unpack(srt.tiles_buf[tile_index]);
+        let lod_valid_thread = all(equal(tile_co, tile_co_lod << lod));
+        let do_page_render = tile.is_used && tile.do_update && lod_valid_thread;
+        if do_page_render {
+            gpu.atomic_min_int(&mut srt.rect_min_x, tile_co_lod.x);
+            gpu.atomic_min_int(&mut srt.rect_min_y, tile_co_lod.y);
+            gpu.atomic_max_int(&mut srt.rect_max_x, tile_co_lod.x + 1);
+            gpu.atomic_max_int(&mut srt.rect_max_y, tile_co_lod.y + 1);
+        }
+        gpu.workgroup_barrier();
+        let rect_min = int2(srt.rect_min_x, srt.rect_min_y);
+        let rect_max = int2(srt.rect_max_x, srt.rect_max_y);
+        let mut viewport_index = viewport_select(rect_max - rect_min);
+        viewport_index = if srt.use_multi_viewport { viewport_index } else { SHADOW_TILEMAP_LOD };
+        let viewport_size = shadow_viewport_size_get(uint_from_int(viewport_index));
+        if local_index == 0u {
+            let lod_has_update = rect_min.x < rect_max.x;
+            if lod_has_update {
+                let view_index = gpu.atomic_add_int(&mut srt.statistics_buf.view_needed_count, 1);
+                if view_index < SHADOW_VIEW_MAX {
+                    srt.lod_rendered |= 1u << lod;
+                    srt.view_infos_buf[view_index].viewmat = tilemap_data.viewmat;
+                    srt.view_infos_buf[view_index].viewinv = inverse(tilemap_data.viewmat);
+                    let lod_res = float_from_int(SHADOW_TILEMAP_RES >> lod);
+                    let mut view_start = (float2_from_int2(rect_min) / lod_res) * 2.0 - 1.0;
+                    let mut view_end = (float2_from_int2(rect_min + viewport_size) / lod_res) * 2.0 - 1.0;
+                    let clip_index = tilemap_data.clip_data_index;
+                    let clip_far = srt.tilemaps_clip_buf[clip_index].clip_far_stored;
+                    let clip_near = srt.tilemaps_clip_buf[clip_index].clip_near_stored;
+                    view_start = view_start * tilemap_data.half_size + tilemap_data.center_offset;
+                    view_end = view_end * tilemap_data.half_size + tilemap_data.center_offset;
+                    let winmat = if tilemap_data.projection_type != SHADOW_PROJECTION_CUBEFACE {
+                        projection_orthographic(view_start.x, view_end.x, view_start.y, view_end.y, clip_near, clip_far)
+                    } else {
+                        projection_perspective(view_start.x, view_end.x, view_start.y, view_end.y, clip_near, clip_far)
+                    };
+                    srt.view_infos_buf[view_index].winmat = winmat;
+                    srt.view_infos_buf[view_index].wininv = inverse(winmat);
+                    srt.render_view_buf[view_index].viewport_index = uint_from_int(viewport_index);
+                    srt.render_view_buf[view_index].is_directional = !is_cubemap;
+                    srt.render_view_buf[view_index].clip_near = clip_near;
+                    srt.render_view_buf[view_index].clip_distance_inv = if is_point_light(tilemap_data.light_type) { M_SQRT1_3 / tilemap_data.clip_near } else { 0.0 };
+                    srt.render_view_buf[view_index].tilemap_tiles_index = tilemap_data.tiles_index;
+                    srt.render_view_buf[view_index].tilemap_lod = lod;
+                    srt.render_view_buf[view_index].rect_min = rect_min;
+                    srt.render_view_buf[view_index].shadow_set_membership = tilemap_data.shadow_set_membership;
+                }
+            }
+        }
+        lod -= 1;
+    }
+    gpu.workgroup_barrier();
+    let mut valid_tile_index = -1;
+    let mut valid_lod = 0u;
+    lod = lod_max;
+    while lod >= 0 {
+        let tile_co_lod = tile_co >> lod;
+        let tile_index = shadow_tile_offset(uint2_from_int2(tile_co_lod), tilemap_data.tiles_index, lod);
+        let tile = shadow_tile_unpack(srt.tiles_buf[tile_index]);
+        let lod_is_rendered = ((srt.lod_rendered >> lod) & 1u) == 1u;
+        if tile.is_used && tile.is_allocated && (!tile.do_update || lod_is_rendered) {
+            valid_tile_index = tile_index;
+            valid_lod = uint_from_int(lod);
+        }
+        lod -= 1;
+    }
+    let tile_packed = if valid_tile_index != -1 { srt.tiles_buf[valid_tile_index] } else { SHADOW_NO_DATA };
+    let tile_data = shadow_tile_unpack(tile_packed);
+    let tile_sampling = shadow_sampling_tile_create(tile_data, valid_lod);
+    let tile_sampling_packed = shadow_sampling_tile_pack(tile_sampling);
+    let atlas_texel = shadow_tile_coord_in_atlas(uint2_from_int2(tile_co), tilemap_index);
+    gpu.image_store_fast_uint(&mut srt.tilemaps_img, int2_from_uint2(atlas_texel), uint4_splat(tile_sampling_packed));
+    if all(equal(global_id, uint3_splat(0u))) {
+        srt.pages_infos_buf.page_free_count = max(srt.pages_infos_buf.page_free_count, 0);
+    }
+}
+pub struct RendermapFinalize {
+    pub statistics_buf: ShadowStatistics, // storage(0, read_write)
+    pub render_view_buf: [ShadowRenderView; SHADOW_VIEW_MAX], // storage(1, read)
+    pub tiles_buf: [Uint], // storage(2, read_write)
+    pub clear_dispatch_buf: DispatchCommand, // storage(3, read_write)
+    pub tile_draw_buf: DrawCommandArray, // storage(4, read_write)
+    pub dst_coord_buf: [Uint; SHADOW_RENDER_MAP_SIZE], // storage(5, write)
+    pub src_coord_buf: [Uint; SHADOW_RENDER_MAP_SIZE], // storage(6, write)
+    pub render_map_buf: [Uint; SHADOW_RENDER_MAP_SIZE], // storage(7, write)
+}
+pub fn rendermap_finalize_main<I: FinalizeInvocation + Drop>(gpu: &mut I, srt: &mut RendermapFinalize, global_id: Uint3) {
+    let view_index = int_from_uint(global_id.z);
+    if view_index >= srt.statistics_buf.view_needed_count { return; }
+    let rect_min = srt.render_view_buf[view_index].rect_min;
+    let tilemap_tiles_index = srt.render_view_buf[view_index].tilemap_tiles_index;
+    let lod = srt.render_view_buf[view_index].tilemap_lod;
+    let viewport_size = shadow_viewport_size_get(srt.render_view_buf[view_index].viewport_index);
+    let tile_co = int2_from_uint2(global_id.xy);
+    let tile_co_lod = tile_co >> lod;
+    let lod_valid_thread = all(equal(tile_co, tile_co_lod << lod));
+    let tile_index = shadow_tile_offset(uint2_from_int2(tile_co_lod), tilemap_tiles_index, lod);
+    if lod_valid_thread {
+        let tile = shadow_tile_unpack(srt.tiles_buf[tile_index]);
+        let viewport_tile_co = tile_co_lod - rect_min;
+        let lod_res = SHADOW_TILEMAP_RES >> lod;
+        let relative_tile_co = (viewport_tile_co + lod_res) % lod_res;
+        if all(less_than(relative_tile_co, viewport_size)) {
+            if tile.is_used && tile.do_update {
+                let page_packed = shadow_page_pack(tile.page);
+                let render_page_index = shadow_render_page_index_get(view_index, relative_tile_co);
+                srt.render_map_buf[render_page_index] = page_packed;
+                let page_index = gpu.atomic_add_uint(&mut srt.clear_dispatch_buf.num_groups_z, 1u);
+                gpu.atomic_add_uint(&mut srt.tile_draw_buf.vertex_len, 6u);
+                srt.dst_coord_buf[page_index] = page_packed;
+                srt.src_coord_buf[page_index] = pack_uvec4x8(uint4(uint_from_int(relative_tile_co.x), uint_from_int(relative_tile_co.y), uint_from_int(view_index), 0u));
+                srt.tiles_buf[tile_index] |= SHADOW_IS_RENDERED;
+                gpu.atomic_add_int(&mut srt.statistics_buf.page_rendered_count, 1);
+            }
+        }
+    }
+}
+pub const PIPELINE_ENTRYPOINTS: &str = "tilemap_finalize: compute tilemap_finalize_main; local_size(SHADOW_TILEMAP_RES, SHADOW_TILEMAP_RES); global_invocation_id global_id; local_invocation_index local_index; tilemap_rendermap: compute rendermap_finalize_main; local_size(SHADOW_TILEMAP_RES, SHADOW_TILEMAP_RES); global_invocation_id global_id";

@@ -1,0 +1,1380 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/eevee_lightprobe_volume.{hh,cc}
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+use super::dependencies::*;
+
+impl IrradianceBake {
+    // cc1241-1260. Last orthographic view; render buffers acquired for shadows.
+    pub fn surfels_lights_eval(&mut self) {
+        self.inst_.render_buffers.acquire(Int2::splat(1));
+        self.inst_.hiz_buffer.set_source(&self.inst_.render_buffers.depth_tx);
+        self.inst_.shadows.set_view(self.view_z_, self.grid_pixel_extent_.xy());
+        self.inst_.uniform_data.data.push_update();
+        self.inst_.lights.set_view(self.view_z_, self.grid_pixel_extent_.xy());
+        self.inst_.shadows.render(self.view_z_, self.grid_pixel_extent_.xy());
+        if GPU_type_matches(GPU_DEVICE_ANY, GPU_OS_MAC, GPU_DRIVER_ANY) {
+            GPU_finish();
+        }
+        self.inst_.render_buffers.release();
+        self.inst_.manager.submit(self.surfel_light_eval_ps_, self.view_z_);
+    }
+    // cc1262-1275. No invented texture-allocation success guard.
+    pub fn clusters_build(&mut self) {
+        if self.max_virtual_offset_ == 0.0 { return; }
+        let usage = GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE | GPU_TEXTURE_USAGE_ATOMIC;
+        self.cluster_list_tx_.ensure_3d(TextureFormat::SINT_32, self.capture_info_buf_.irradiance_grid_size, usage);
+        self.cluster_list_tx_.clear(Int4::splat(-1));
+        self.inst_.manager.submit(self.surfel_cluster_build_ps_, self.view_z_);
+    }
+    // cc1277-1288. Zero offset relies on the earlier cleared texture.
+    pub fn irradiance_offset(&mut self) {
+        if self.max_virtual_offset_ == 0.0 { return; }
+        self.inst_.manager.submit(self.irradiance_offset_ps_, self.view_z_);
+        self.cluster_list_tx_.free();
+    }
+    // cc1290-1362. Preserve projection density, margins, jitter and buffer rounding.
+    pub fn raylists_build(&mut self) {
+        let rand_uv = self.inst_.sampling.rng_2d_get(SAMPLING_LENS_U);
+        let ray_direction = Sampling::sample_sphere(rand_uv);
+        let up = ray_direction;
+        let forward = cross(up, normalize(orthogonal(up)));
+        let viewinv = from_orthonormal_axes(Float3::splat(0.0), forward, up);
+        let viewmat = invert(viewinv);
+        let mut minimum = transform_point(viewmat, self.scene_bound_sphere_.xyz()).xy();
+        let mut maximum = minimum;
+        minimum -= self.scene_bound_sphere_.w;
+        maximum += self.scene_bound_sphere_.w;
+        // Cube-face diagonal spacing plus epsilon prevents missed surface captures.
+        let neighbor_distance_inverse = M_SQRT1_2 - 1e-4;
+        let density = self.surfel_density_ * neighbor_distance_inverse;
+        let pixel_size = 1.0 / density;
+        self.list_info_buf_.ray_grid_size = max(Int2::splat(1), Int2::from(density * (maximum - minimum)));
+        self.list_info_buf_.ray_grid_size += Int2::splat(4);
+        minimum -= pixel_size * 2.0;
+        maximum += pixel_size * 2.0;
+        let aa_rand = self.inst_.sampling.rng_2d_get(SAMPLING_FILTER_U);
+        let aa_offset = (aa_rand - 0.5) * 0.499;
+        minimum += pixel_size * aa_offset;
+        self.list_info_buf_.list_max = self.list_info_buf_.ray_grid_size.x * self.list_info_buf_.ray_grid_size.y;
+        self.list_info_buf_.push_update();
+        let winmat = orthographic(minimum.x, maximum.x, minimum.y, maximum.y, 0.0, 1.0);
+        self.ray_view_.sync(viewmat, winmat);
+        self.dispatch_per_list_.x = divide_ceil_u(self.list_info_buf_.list_max, SURFEL_LIST_GROUP_SIZE);
+        self.list_start_buf_.resize(ceil_to_multiple_u(self.list_info_buf_.list_max, 4));
+        self.list_counter_buf_.resize(ceil_to_multiple_u(self.list_info_buf_.list_max, 4));
+        self.list_range_buf_.resize(ceil_to_multiple_u(self.list_info_buf_.list_max * 2, 4));
+        self.list_item_distance_buf_.resize(ceil_to_multiple_u(max_ii(1, self.capture_info_buf_.surfel_len), 4));
+        self.list_item_surfel_id_buf_.resize(ceil_to_multiple_u(max_ii(1, self.capture_info_buf_.surfel_len), 4));
+        self.sorted_surfel_id_buf_.resize(ceil_to_multiple_u(max_ii(1, self.capture_info_buf_.surfel_len), 4));
+        GPU_storagebuf_clear(self.list_counter_buf_, 0);
+        // Needed even for empty lists/surfels before later irradiance capture.
+        GPU_storagebuf_clear(self.list_start_buf_, -1);
+        self.inst_.manager.submit(self.surfel_ray_build_ps_, self.ray_view_);
+    }
+    // cc1364-1374. Sampling has already stepped; exchange only after submission.
+    pub fn propagate_light(&mut self) {
+        self.capture_info_buf_.sample_index = self.inst_.sampling.sample_index() - 1;
+        self.capture_info_buf_.sample_count = self.inst_.sampling.sample_count();
+        self.capture_info_buf_.push_update();
+        self.inst_.manager.submit(self.surfel_light_propagate_ps_, self.ray_view_);
+        cpp_swap(&mut self.radiance_src_, &mut self.radiance_dst_);
+    }
+}
+pub type CaptureInfoBuf = StorageBuffer<CaptureInfoData>;
+pub type IrradianceBrickBuf = StorageVectorBuffer<IrradianceBrickPacked, 16>;
+pub type SurfelBuf = StorageArrayBuffer<Surfel, 64>;
+pub type SurfelListInfoBuf = StorageBuffer<SurfelListInfoData>;
+pub type VolumeProbeDataBuf = UniformArrayBuffer<VolumeProbeData, IRRADIANCE_GRID_MAX>;
+// IrradianceBake text is below; native ABI/ownership integration remains unresolved.
+pub struct VolumeProbeModule {
+    pub bake: IrradianceBake, inst_: InstancePointer, irradiance_atlas_tx_: Texture,
+    world_brick_index_: i32, grids_infos_buf_: VolumeProbeDataBuf, bricks_infos_buf_: IrradianceBrickBuf,
+    brick_pool_: Vector<IrradianceBrickPacked>, grid_upload_ps_: PassSimple, do_full_update_: bool,
+    irradiance_pool_size_: u32, irradiance_pool_size_alloc_: u32, debug_ps_: PassSimple,
+    debug_surfels_buf_: StorageArrayBuffer<Surfel>, display_grids_enabled_: bool,
+    display_grids_ps_: PassSimple, do_update_world_: bool,
+}
+impl VolumeProbeModule {
+    pub fn construct_in_place(out: PlacementPointer<Self>, inst: InstancePointer) {
+        IrradianceBake::construct_in_place(out.field_pointer("bake"), inst);
+        out.write_field("inst_", inst); out.write_field("irradiance_atlas_tx_", Texture::new("irradiance_atlas_tx_"));
+        out.write_field("world_brick_index_", 0); out.write_field("grids_infos_buf_", VolumeProbeDataBuf::new("grids_infos_buf_"));
+        out.write_field("bricks_infos_buf_", IrradianceBrickBuf::new("bricks_infos_buf_")); out.write_field("brick_pool_", Vector::new());
+        out.write_field("grid_upload_ps_", PassSimple::new("VolumeProbeModule.Upload")); out.write_field("do_full_update_", true);
+        out.write_field("irradiance_pool_size_", 0); out.write_field("irradiance_pool_size_alloc_", 0);
+        out.write_field("debug_ps_", PassSimple::new("VolumeProbeModule.Debug")); out.default_construct_field("debug_surfels_buf_");
+        out.write_field("display_grids_enabled_", false); out.write_field("display_grids_ps_", PassSimple::new("VolumeProbeModule.Display Grids"));
+        out.write_field("do_update_world_", true);
+    }
+    // Source explicitly empty destructor body; actual member Drop unresolved.
+    pub fn destruct_body(&mut self) {}
+    pub fn update_world_irradiance(&mut self) { self.do_update_world_ = true; }
+    pub fn bind_resources<P>(&mut self, pass: &mut P) {
+        pass.bind_ubo(IRRADIANCE_GRID_BUF_SLOT, &self.grids_infos_buf_);
+        pass.bind_ssbo(IRRADIANCE_BRICK_BUF_SLOT, &self.bricks_infos_buf_);
+        pass.bind_texture(VOLUME_PROBE_TEX_SLOT, &self.irradiance_atlas_tx_);
+    }
+    // cc30-123. Preserve device-limit retries and unsuccessful-allocation diagnostics.
+    pub fn init(&mut self) {
+        self.display_grids_enabled_ = self.inst_.draw_overlays;
+        let use_l2 = false; let coefficients = if use_l2 { 9 } else { 4 };
+        BLI_assert(TextureFormat::VOLUME_PROBE_FORMAT == TextureFormat::SFLOAT_16_16_16_16);
+        let texel_bytes = 8; let mut columns: u32 = 0; let mut rows: u32 = 0;
+        if assign_if_different(&mut self.irradiance_pool_size_, self.inst_.scene.eevee.gi_irradiance_pool_size as u32) || !self.irradiance_atlas_tx_.is_valid() {
+            self.irradiance_atlas_tx_.free(); let mut pool = self.irradiance_pool_size_;
+            while pool >= 16 && !self.irradiance_atlas_tx_.is_valid() {
+                let atlas_bytes = (1024u32 * 1024u32 * pool) as i32;
+                let mut candidate: u32 = 16;
+                while candidate <= 16384 && !self.irradiance_atlas_tx_.is_valid() {
+                    let mut extent = Int3::splat(IRRADIANCE_GRID_BRICK_SIZE); extent.z *= coefficients;
+                    extent.z += IRRADIANCE_GRID_BRICK_SIZE / 4; extent.x *= candidate;
+                    let row_bytes = reduce_mul(extent) * texel_bytes; rows = divide_ceil_u(atlas_bytes, row_bytes); extent.y *= rows;
+                    let usage = GPU_TEXTURE_USAGE_SHADER_WRITE | GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_ATTACHMENT;
+                    self.irradiance_atlas_tx_.ensure_3d(TextureFormat::VOLUME_PROBE_FORMAT, extent, usage);
+                    if self.irradiance_atlas_tx_.is_valid() { self.do_full_update_ = true; self.irradiance_pool_size_alloc_ = pool; columns = candidate; }
+                    candidate <<= 1;
+                }
+                pool >>= 1;
+            }
+        }
+        if self.irradiance_pool_size_alloc_ != self.irradiance_pool_size_ { self.inst_.info_append_i18n("Warning: Could not allocate light probes volume pool of {} MB, using {} MB instead.", self.irradiance_pool_size_, self.irradiance_pool_size_alloc_); }
+        if self.do_full_update_ {
+            self.do_full_update_ = false; self.do_update_world_ = true;
+            for grid in self.inst_.light_probes.volume_map_.values_mut() { grid.bricks.clear(); }
+            self.brick_pool_.clear();
+            for i in 0..(rows * columns) {
+                if i == 0 { self.world_brick_index_ = 0; }
+                else { let brick = IrradianceBrick { atlas_coord: UInt2::new(i % columns, i / columns) * IRRADIANCE_GRID_BRICK_SIZE }; self.brick_pool_.append(irradiance_brick_pack(brick)); }
+            }
+            if self.irradiance_atlas_tx_.is_valid() { self.irradiance_atlas_tx_.clear(Float4::splat(0.0)); }
+        }
+        if !self.irradiance_atlas_tx_.is_valid() { self.inst_.info_append_i18n("Irradiance Atlas texture could not be created"); }
+    }
+    // cc125-130. Bake.sync text is below; native integration remains unresolved.
+    pub fn sync(&mut self) { if self.inst_.is_baking() { self.bake.sync(); } }
+    // cc132-145. Exhaustion returns empty without mutating the pool.
+    pub fn bricks_alloc(&mut self, length: i32) -> Vector<IrradianceBrickPacked> {
+        if self.brick_pool_.size() < length { return Vector::new(); }
+        let mut allocated = Vector::with_size(length);
+        allocated.as_mutable_span().copy_from(self.brick_pool_.as_span().take_back(length));
+        self.brick_pool_.resize(self.brick_pool_.size() - length); allocated
+    }
+    // cc147-151.
+    pub fn bricks_free(&mut self, bricks: &mut Vector<IrradianceBrickPacked>) { self.brick_pool_.extend(bricks.as_span()); bricks.clear(); }
+}
+
+impl VolumeProbeModule {
+    // cc495-501. Debug first, display second; neither runs during baking.
+    pub fn viewport_draw(&mut self, view: &mut View, view_fb: GPUFrameBufferPointer) {
+        if !self.inst_.is_baking() { self.debug_pass_draw(view, view_fb); self.display_pass_draw(view, view_fb); }
+    }
+    // cc633-751. Full per-grid temporary textures and data-format branches.
+    fn display_pass_draw(&mut self, view: &mut View, view_fb: GPUFrameBufferPointer) {
+        if !self.display_grids_enabled_ { return; }
+  for grid in self.self.inst_.light_probes.volume_map_.values() {
+    if (!grid.base.viewport_display || grid.base.viewport_display_size == 0.0f || grid.cache.is_none() ||
+        grid.cache.grid_static_cache.is_none())
+    {
+      continue;
+    }
+
+    let cache = grid.cache.grid_static_cache;
+
+
+    let mut irradiance_a_tx = Texture::new("irradiance_a_tx");
+    let mut irradiance_b_tx = Texture::new("irradiance_b_tx");
+    let mut irradiance_c_tx = Texture::new("irradiance_c_tx");
+    let mut irradiance_d_tx = Texture::new("irradiance_d_tx");
+    let mut validity_tx = Texture::new("validity_tx");
+
+    let usage = GPU_TEXTURE_USAGE_SHADER_READ;
+    let grid_size = Int3::from(cache.size);
+    if cache.baking.L0.is_some() {
+      irradiance_a_tx.ensure_3d(TextureFormat::SFLOAT_16_16_16_16,
+                                grid_size,
+                                usage,
+                                reinterpret_const_float_pointer(cache.baking.L0));
+      irradiance_b_tx.ensure_3d(TextureFormat::SFLOAT_16_16_16_16,
+                                grid_size,
+                                usage,
+                                reinterpret_const_float_pointer(cache.baking.L1_a));
+      irradiance_c_tx.ensure_3d(TextureFormat::SFLOAT_16_16_16_16,
+                                grid_size,
+                                usage,
+                                reinterpret_const_float_pointer(cache.baking.L1_b));
+      irradiance_d_tx.ensure_3d(TextureFormat::SFLOAT_16_16_16_16,
+                                grid_size,
+                                usage,
+                                reinterpret_const_float_pointer(cache.baking.L1_c));
+      validity_tx.ensure_3d(TextureFormat::SFLOAT_16,
+                            grid_size,
+                            usage,
+                            const_float_pointer(cache.baking.validity));
+      if (cache.baking.validity.is_none()) {
+
+        validity_tx.clear(Float4::splat(0.0));
+      }
+    }
+    else if cache.irradiance.L0.is_some() {
+      irradiance_a_tx.ensure_3d(TextureFormat::SFLOAT_16_16_16,
+                                grid_size,
+                                usage,
+                                reinterpret_const_float_pointer(cache.irradiance.L0));
+      irradiance_b_tx.ensure_3d(TextureFormat::SFLOAT_16_16_16,
+                                grid_size,
+                                usage,
+                                reinterpret_const_float_pointer(cache.irradiance.L1_a));
+      irradiance_c_tx.ensure_3d(TextureFormat::SFLOAT_16_16_16,
+                                grid_size,
+                                usage,
+                                reinterpret_const_float_pointer(cache.irradiance.L1_b));
+      irradiance_d_tx.ensure_3d(TextureFormat::SFLOAT_16_16_16,
+                                grid_size,
+                                usage,
+                                reinterpret_const_float_pointer(cache.irradiance.L1_c));
+      validity_tx.ensure_3d(TextureFormat::UNORM_8, grid_size, usage);
+      if cache.connectivity.validity.is_some() {
+
+        GPU_texture_update_sub(validity_tx,
+                               GPU_DATA_UBYTE,
+                               cache.connectivity.validity,
+                               0,
+                               0,
+                               0,
+                               grid_size.x, grid_size.y, grid_size.z);
+      }
+      else {
+
+        validity_tx.clear(Float4::splat(0.0));
+      }
+    }
+    else {
+      continue;
+    }
+
+    self.display_grids_ps_.init();
+    self.display_grids_ps_.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_WRITE_DEPTH |
+                                DRW_STATE_CLIP_CONTROL_UNIT_RANGE | self.inst_.film.depth.test_state |
+                                DRW_STATE_CULL_BACK);
+    self.display_grids_ps_.framebuffer_set(&view_fb);
+    self.display_grids_ps_.shader_set(self.inst_.shaders.static_shader_get(DISPLAY_PROBE_VOLUME));
+
+    self.display_grids_ps_.push_constant("sphere_radius", grid.base.viewport_display_size);
+    self.display_grids_ps_.push_constant("grid_resolution", grid_size);
+    self.display_grids_ps_.push_constant("grid_to_world", grid.object_to_world);
+    self.display_grids_ps_.push_constant("world_to_grid", grid.world_to_object);
+
+    self.display_grids_ps_.push_constant("display_validity", false);
+
+    self.display_grids_ps_.bind_texture("irradiance_a_tx", &irradiance_a_tx);
+    self.display_grids_ps_.bind_texture("irradiance_b_tx", &irradiance_b_tx);
+    self.display_grids_ps_.bind_texture("irradiance_c_tx", &irradiance_c_tx);
+    self.display_grids_ps_.bind_texture("irradiance_d_tx", &irradiance_d_tx);
+    self.display_grids_ps_.bind_texture("validity_tx", &validity_tx);
+
+    let sample_count = BKE_lightprobe_grid_cache_frame_sample_count(cache) as i32;
+    let triangle_count = sample_count * 2;
+    self.display_grids_ps_.draw_procedural(GPU_PRIM_TRIS, 1, triangle_count * 3);
+
+    self.inst_.manager.submit(self.display_grids_ps_, view);
+
+    irradiance_a_tx.free();
+    irradiance_b_tx.free();
+    irradiance_c_tx.free();
+    irradiance_d_tx.free();
+  }
+    }
+}
+
+impl VolumeProbeModule {
+    // cc153-493. Complete source branches; GPU/matrix/borrow adapters unresolved.
+    pub fn set_view(&mut self, _view: &mut View) {
+  let mut grid_loaded: Vector<VolumeProbePointer> = Vector::new();
+
+  let mut any_update = false;
+
+  self.bricks_infos_buf_.clear();
+  for grid in self.inst_.light_probes.volume_map_.values_mut() {
+    let mut cache = if grid.cache.is_some() { grid.cache.grid_static_cache } else { None };
+    if cache.is_none() {
+      continue;
+    }
+
+    if (cache.baking.L0.is_none() && cache.irradiance.L0.is_none()) {
+
+      continue;
+    }
+
+    let mut grid_size = Int3::from(cache.size);
+    if (grid_size.x <= 0 || grid_size.y <= 0 || grid_size.z <= 0) {
+      self.inst_.info_append_i18n("Error: Malformed irradiance grid data");
+      continue;
+    }
+
+
+
+
+    if (grid_loaded.size() >= IRRADIANCE_GRID_MAX - 1) {
+      self.inst_.info_append_i18n("Error: Too many irradiance grids in the scene");
+
+
+      continue;
+    }
+
+    let mut grid_size_with_padding = grid_size + 2;
+    if (grid.bricks.is_empty()) {
+      let mut grid_size_in_bricks = divide_ceil(grid_size_with_padding,
+                                                   Int3::splat(IRRADIANCE_GRID_BRICK_SIZE - 1));
+      let mut brick_len = grid_size_in_bricks.x * grid_size_in_bricks.y * grid_size_in_bricks.z;
+      grid.bricks = self.bricks_alloc(brick_len);
+
+      if (grid.bricks.is_empty()) {
+        self.inst_.info_append_i18n("Error: Irradiance grid allocation failed");
+        continue;
+      }
+      grid.do_update = true;
+    }
+
+    if (self.do_update_world_) {
+
+      grid.do_update = true;
+    }
+
+    any_update = any_update || grid.do_update;
+
+    grid.data.brick_offset = self.bricks_infos_buf_.size();
+    self.bricks_infos_buf_.extend(grid.bricks);
+
+    let mut grid_to_world = grid.object_to_world * from_location(Float3::splat(-1.0f)) *
+                             from_scale(
+                                 Float3::splat(2.0f / Float3::from(grid_size_with_padding - 1))) *
+                             from_location(Float3::splat(-0.5f));
+
+    grid.data.world_to_grid_transposed = Float3x4::from(transpose(invert(grid_to_world)));
+    grid.data.grid_size_padded = grid_size_with_padding;
+    grid_loaded.append(pointer_of(grid));
+  }
+
+
+  if (any_update) {
+    for grid in grid_loaded.iter() {
+      grid.do_update = true;
+    }
+  }
+
+
+  let mut world_grid_index = 0;
+  {
+
+    cpp_ranges_sort(&mut grid_loaded, |a: VolumeProbePointer, b: VolumeProbePointer| {
+      let volume_a = determinant(Float3x3::from(a.object_to_world));
+      let volume_b = determinant(Float3x3::from(b.object_to_world));
+      if (volume_a != volume_b) {
+
+        return volume_a < volume_b;
+      }
+
+      let mut _a = a.object_to_world.location();
+      let mut _b = b.object_to_world.location();
+      if (pa.x != pb.x) {
+        return pa.x < pb.x;
+      }
+      if (pa.y != pb.y) {
+        return pa.y < pb.y;
+      }
+      if (pa.z != pb.z) {
+        return pa.z < pb.z;
+      }
+
+      return cpp_pointer_less(a, b);
+    });
+
+
+    let mut grids_len = 0;
+    for grid in grid_loaded.iter() {
+      grid.grid_index = grids_len;
+      self.grids_infos_buf_[grids_len] = grid.data; grids_len += 1;
+    }
+
+
+    world_grid_index = grids_len; grids_len += 1;
+
+    let mut grid = cpp_uninitialized::<VolumeProbeData>();
+    grid.world_to_grid_transposed = Float3x4::identity();
+    grid.grid_size_padded = Int3::splat(1);
+    grid.brick_offset = self.bricks_infos_buf_.size();
+    grid.normal_bias = 0.0f;
+    grid.view_bias = 0.0f;
+    grid.facing_bias = 0.0f;
+    self.grids_infos_buf_[world_grid_index] = grid;
+
+    self.bricks_infos_buf_.append(self.world_brick_index_);
+
+    if (grids_len < IRRADIANCE_GRID_MAX) {
+
+      self.grids_infos_buf_[grids_len].grid_size_padded = Int3::splat(-1);
+    }
+
+    self.bricks_infos_buf_.push_update();
+    self.grids_infos_buf_.push_update();
+  }
+
+
+  if (self.do_update_world_) {
+    self.grid_upload_ps_.init();
+    self.grid_upload_ps_.shader_set(self.inst_.shaders.static_shader_get(LIGHTPROBE_IRRADIANCE_WORLD));
+    self.grid_upload_ps_.bind_resources(self.inst_.uniform_data);
+    self.grid_upload_ps_.bind_ssbo("harmonic_buf", &self.inst_.sphere_probes.spherical_harmonics_buf());
+    self.grid_upload_ps_.bind_ubo("grids_infos_buf", &self.grids_infos_buf_);
+    self.grid_upload_ps_.bind_ssbo("bricks_infos_buf", &self.bricks_infos_buf_);
+    self.grid_upload_ps_.push_constant("grid_index", world_grid_index);
+    self.grid_upload_ps_.bind_image("irradiance_atlas_img", &self.irradiance_atlas_tx_);
+    self.grid_upload_ps_.bind_texture("irradiance_atlas_tx", &self.irradiance_atlas_tx_);
+
+    self.grid_upload_ps_.barrier(GPU_BARRIER_SHADER_STORAGE);
+
+    self.grid_upload_ps_.dispatch(Int3::splat(1));
+
+    self.grid_upload_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH);
+
+    self.inst_.manager.submit(self.grid_upload_ps_);
+  }
+
+
+
+  let mut grid_start_index = grid_loaded.size() + 1;
+  for grid in grid_loaded.iter_rev() {
+    grid_start_index--;
+
+
+    if (!grid.do_update) {
+      continue;
+    }
+
+    grid.do_update = false;
+
+    let mut cache = grid.cache.grid_static_cache;
+
+
+    let mut irradiance_a_tx = Texture::new("irradiance_a_tx");
+    let mut irradiance_b_tx = Texture::new("irradiance_b_tx");
+    let mut irradiance_c_tx = Texture::new("irradiance_c_tx");
+    let mut irradiance_d_tx = Texture::new("irradiance_d_tx");
+    let mut validity_tx = Texture::new("validity_tx");
+
+    let mut usage = GPU_TEXTURE_USAGE_SHADER_READ;
+    let mut grid_size = Int3::from(cache.size);
+    if cache.baking.L0.is_some() {
+      irradiance_a_tx.ensure_3d(TextureFormat::SFLOAT_16_16_16_16,
+                                grid_size,
+                                usage,
+                                reinterpret_const_float_pointer(cache.baking.L0));
+      irradiance_b_tx.ensure_3d(TextureFormat::SFLOAT_16_16_16_16,
+                                grid_size,
+                                usage,
+                                reinterpret_const_float_pointer(cache.baking.L1_a));
+      irradiance_c_tx.ensure_3d(TextureFormat::SFLOAT_16_16_16_16,
+                                grid_size,
+                                usage,
+                                reinterpret_const_float_pointer(cache.baking.L1_b));
+      irradiance_d_tx.ensure_3d(TextureFormat::SFLOAT_16_16_16_16,
+                                grid_size,
+                                usage,
+                                reinterpret_const_float_pointer(cache.baking.L1_c));
+      validity_tx.ensure_3d(
+          TextureFormat::SFLOAT_16, grid_size, usage, cache.baking.validity);
+      if (cache.baking.validity.is_none()) {
+
+        validity_tx.clear(Float4::splat(0.0));
+      }
+    }
+    else if cache.irradiance.L0.is_some() {
+      irradiance_a_tx.ensure_3d(TextureFormat::SFLOAT_16_16_16,
+                                grid_size,
+                                usage,
+                                reinterpret_const_float_pointer(cache.irradiance.L0));
+      irradiance_b_tx.ensure_3d(TextureFormat::SFLOAT_16_16_16,
+                                grid_size,
+                                usage,
+                                reinterpret_const_float_pointer(cache.irradiance.L1_a));
+      irradiance_c_tx.ensure_3d(TextureFormat::SFLOAT_16_16_16,
+                                grid_size,
+                                usage,
+                                reinterpret_const_float_pointer(cache.irradiance.L1_b));
+      irradiance_d_tx.ensure_3d(TextureFormat::SFLOAT_16_16_16,
+                                grid_size,
+                                usage,
+                                reinterpret_const_float_pointer(cache.irradiance.L1_c));
+      validity_tx.ensure_3d(TextureFormat::UNORM_8, grid_size, usage);
+      if cache.connectivity.validity.is_some() {
+
+        GPU_texture_update_sub(validity_tx,
+                               GPU_DATA_UBYTE,
+                               cache.connectivity.validity,
+                               0,
+                               0,
+                               0,
+                               grid_size.x, grid_size.y, grid_size.z);
+      }
+      else {
+
+        validity_tx.clear(Float4::splat(0.0));
+      }
+    }
+    else {
+      continue;
+    }
+
+    if (irradiance_a_tx.is_valid() == false) {
+      self.inst_.info_append_i18n("Error: Could not allocate irradiance staging texture");
+
+      let zero = Float4::splat(0.0);
+      irradiance_a_tx.ensure_3d(TextureFormat::SFLOAT_16_16_16, Int3::splat(1), usage, zero);
+      irradiance_b_tx.ensure_3d(TextureFormat::SFLOAT_16_16_16, Int3::splat(1), usage, zero);
+      irradiance_c_tx.ensure_3d(TextureFormat::SFLOAT_16_16_16, Int3::splat(1), usage, zero);
+      irradiance_d_tx.ensure_3d(TextureFormat::SFLOAT_16_16_16, Int3::splat(1), usage, zero);
+      validity_tx.ensure_3d(TextureFormat::SFLOAT_16, Int3::splat(1), usage, zero);
+    }
+
+    let mut visibility_available = cache.visibility.L0.is_some();
+    let mut is_baking = cache.irradiance.L0.is_none();
+
+    let mut visibility_a_tx = Texture::new("visibility_a_tx");
+    let mut visibility_b_tx = Texture::new("visibility_b_tx");
+    let mut visibility_c_tx = Texture::new("visibility_c_tx");
+    let mut visibility_d_tx = Texture::new("visibility_d_tx");
+    if (visibility_available) {
+      visibility_a_tx.ensure_3d(TextureFormat::SFLOAT_16,
+                                grid_size,
+                                usage,
+                                const_float_pointer(cache.visibility.L0));
+      visibility_b_tx.ensure_3d(TextureFormat::SFLOAT_16,
+                                grid_size,
+                                usage,
+                                const_float_pointer(cache.visibility.L1_a));
+      visibility_c_tx.ensure_3d(TextureFormat::SFLOAT_16,
+                                grid_size,
+                                usage,
+                                const_float_pointer(cache.visibility.L1_b));
+      visibility_d_tx.ensure_3d(TextureFormat::SFLOAT_16,
+                                grid_size,
+                                usage,
+                                const_float_pointer(cache.visibility.L1_c));
+
+      GPU_texture_swizzle_set(visibility_a_tx, "111r");
+      GPU_texture_swizzle_set(visibility_b_tx, "111r");
+      GPU_texture_swizzle_set(visibility_c_tx, "111r");
+      GPU_texture_swizzle_set(visibility_d_tx, "111r");
+    }
+    else if (!is_baking) {
+
+      GPU_texture_swizzle_set(irradiance_a_tx, "rgb1");
+      GPU_texture_swizzle_set(irradiance_b_tx, "rgb0");
+      GPU_texture_swizzle_set(irradiance_c_tx, "rgb0");
+      GPU_texture_swizzle_set(irradiance_d_tx, "rgb0");
+    }
+
+    self.grid_upload_ps_.init();
+    self.grid_upload_ps_.shader_set(self.inst_.shaders.static_shader_get(LIGHTPROBE_IRRADIANCE_LOAD));
+
+    self.grid_upload_ps_.bind_resources(self.inst_.uniform_data);
+    self.grid_upload_ps_.push_constant("validity_threshold", grid.validity_threshold);
+    self.grid_upload_ps_.push_constant("dilation_threshold", grid.dilation_threshold);
+    self.grid_upload_ps_.push_constant("dilation_radius", grid.dilation_radius);
+    self.grid_upload_ps_.push_constant("grid_index", grid.grid_index);
+    self.grid_upload_ps_.push_constant("grid_start_index", grid_start_index);
+    self.grid_upload_ps_.push_constant("grid_local_to_world", grid.object_to_world);
+    self.grid_upload_ps_.push_constant("grid_intensity_factor", grid.intensity);
+    self.grid_upload_ps_.bind_ubo("grids_infos_buf", &self.grids_infos_buf_);
+    self.grid_upload_ps_.bind_ssbo("bricks_infos_buf", &self.bricks_infos_buf_);
+    self.grid_upload_ps_.bind_texture("irradiance_a_tx", &irradiance_a_tx);
+    self.grid_upload_ps_.bind_texture("irradiance_b_tx", &irradiance_b_tx);
+    self.grid_upload_ps_.bind_texture("irradiance_c_tx", &irradiance_c_tx);
+    self.grid_upload_ps_.bind_texture("irradiance_d_tx", &irradiance_d_tx);
+    self.grid_upload_ps_.bind_texture("validity_tx", &validity_tx);
+    self.grid_upload_ps_.bind_image("irradiance_atlas_img", &self.irradiance_atlas_tx_);
+
+    self.grid_upload_ps_.bind_texture("irradiance_atlas_tx", &self.irradiance_atlas_tx_);
+
+    let mut use_vis = visibility_available;
+    self.grid_upload_ps_.bind_texture("visibility_a_tx", if use_vis { &visibility_a_tx } else { &irradiance_a_tx });
+    self.grid_upload_ps_.bind_texture("visibility_b_tx", if use_vis { &visibility_b_tx } else { &irradiance_b_tx });
+    self.grid_upload_ps_.bind_texture("visibility_c_tx", if use_vis { &visibility_c_tx } else { &irradiance_c_tx });
+    self.grid_upload_ps_.bind_texture("visibility_d_tx", if use_vis { &visibility_d_tx } else { &irradiance_d_tx });
+
+
+    let mut grid_size_with_padding = grid_size + 2;
+
+    let mut grid_size_in_bricks = divide_ceil(grid_size_with_padding,
+                                                 Int3::splat(IRRADIANCE_GRID_BRICK_SIZE - 1));
+    self.grid_upload_ps_.dispatch(grid_size_in_bricks);
+
+    self.grid_upload_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH);
+
+    self.inst_.manager.submit(self.grid_upload_ps_);
+
+    irradiance_a_tx.free();
+    irradiance_b_tx.free();
+    irradiance_c_tx.free();
+    irradiance_d_tx.free();
+  }
+
+  self.do_update_world_ = false;
+    }
+    // cc503-631. Full debug dispatch and temporary resource lifetime intent.
+    fn debug_pass_draw(&mut self, view: &mut View, view_fb: GPUFrameBufferPointer) {
+  match self.inst_.debug_mode {
+    DEBUG_IRRADIANCE_CACHE_SURFELS_NORMAL => { self.inst_.info_append("Debug Mode: Surfels Normal"); },
+    DEBUG_IRRADIANCE_CACHE_SURFELS_CLUSTER => { self.inst_.info_append("Debug Mode: Surfels Cluster"); },
+    DEBUG_IRRADIANCE_CACHE_SURFELS_IRRADIANCE => { self.inst_.info_append("Debug Mode: Surfels Irradiance"); },
+    DEBUG_IRRADIANCE_CACHE_SURFELS_VISIBILITY => { self.inst_.info_append("Debug Mode: Surfels Visibility"); },
+    DEBUG_IRRADIANCE_CACHE_VALIDITY => { self.inst_.info_append("Debug Mode: Irradiance Validity"); },
+    DEBUG_IRRADIANCE_CACHE_VIRTUAL_OFFSET => { self.inst_.info_append("Debug Mode: Virtual Offset"); },
+    _ => {
+
+      return;
+    }
+  }
+
+  for grid in self.inst_.light_probes.volume_map_.values() {
+    if (grid.cache.is_none()) {
+      continue;
+    }
+
+    let mut cache = grid.cache.grid_static_cache;
+
+    if cache.is_none() {
+      continue;
+    }
+
+    match self.inst_.debug_mode {
+      DEBUG_IRRADIANCE_CACHE_SURFELS_NORMAL | DEBUG_IRRADIANCE_CACHE_SURFELS_CLUSTER | DEBUG_IRRADIANCE_CACHE_SURFELS_VISIBILITY | DEBUG_IRRADIANCE_CACHE_SURFELS_IRRADIANCE => {
+        if (cache.surfels.is_none() || cache.surfels_len == 0) {
+          continue;
+        }
+        let max_axis_len = reduce_max(to_scale(grid.object_to_world));
+        self.debug_ps_.init();
+        self.debug_ps_.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_WRITE_DEPTH |
+                            DRW_STATE_CLIP_CONTROL_UNIT_RANGE | self.inst_.film.depth.test_state);
+        self.debug_ps_.framebuffer_set(&view_fb);
+        self.debug_ps_.shader_set(self.inst_.shaders.static_shader_get(DEBUG_SURFELS));
+        self.debug_ps_.push_constant("debug_surfel_radius", 0.5 * max_axis_len / grid.surfel_density);
+        self.debug_ps_.push_constant("debug_mode", self.inst_.debug_mode as i32);
+
+        self.debug_surfels_buf_.resize(cache.surfels_len);
+
+        let grid_surfels = Span::<Surfel>::from_raw_parts(reinterpret_surfel_pointer(cache.surfels), cache.surfels_len);
+        MutableSpan::<Surfel>::from_raw_parts(self.debug_surfels_buf_.data(), cache.surfels_len).copy_from(grid_surfels);
+        self.debug_surfels_buf_.push_update();
+
+        self.debug_ps_.bind_ssbo("surfels_buf", self.debug_surfels_buf_);
+        self.debug_ps_.draw_procedural(GPU_PRIM_TRI_STRIP, cache.surfels_len, 4);
+
+        self.inst_.manager.submit(self.debug_ps_, view);
+
+      }
+
+      DEBUG_IRRADIANCE_CACHE_VALIDITY | DEBUG_IRRADIANCE_CACHE_VIRTUAL_OFFSET => {
+        let mut grid_size = Int3::from(cache.size);
+        self.debug_ps_.init();
+        self.debug_ps_.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_WRITE_DEPTH |
+                            DRW_STATE_CLIP_CONTROL_UNIT_RANGE | self.inst_.film.depth.test_state);
+        self.debug_ps_.framebuffer_set(&view_fb);
+        self.debug_ps_.shader_set(self.inst_.shaders.static_shader_get(DEBUG_IRRADIANCE_GRID));
+        self.debug_ps_.push_constant("debug_mode", self.inst_.debug_mode as i32);
+        self.debug_ps_.push_constant("grid_mat", grid.object_to_world);
+
+        let mut usage = GPU_TEXTURE_USAGE_SHADER_READ;
+        let mut debug_data_tx = Texture::new("debug_data_tx");
+
+        if (self.inst_.debug_mode == DEBUG_IRRADIANCE_CACHE_VALIDITY) {
+          let mut data: ConstFloatPointer;
+          if cache.baking.validity.is_some() {
+            data = cache.baking.validity;
+            debug_data_tx.ensure_3d(TextureFormat::SFLOAT_16, grid_size, usage, data);
+          }
+          else if cache.connectivity.validity.is_some() {
+            debug_data_tx.ensure_3d(TextureFormat::UNORM_8, grid_size, usage);
+
+            GPU_texture_update_sub(debug_data_tx,
+                                   GPU_DATA_UBYTE,
+                                   cache.connectivity.validity,
+                                   0,
+                                   0,
+                                   0,
+                                   grid_size.x, grid_size.y, grid_size.z);
+          }
+          else {
+            continue;
+          }
+          self.debug_ps_.push_constant("debug_value", grid.validity_threshold);
+          self.debug_ps_.bind_texture("debug_data_tx", debug_data_tx);
+          self.debug_ps_.draw_procedural(GPU_PRIM_POINTS, 1, grid_size.x * grid_size.y * grid_size.z);
+        }
+        else {
+          if cache.baking.virtual_offset.is_some() {
+            let data = reinterpret_const_float_pointer(cache.baking.virtual_offset);
+            debug_data_tx.ensure_3d(
+                TextureFormat::SFLOAT_16_16_16_16, grid_size, usage, data);
+          }
+          else {
+            continue;
+          }
+          self.debug_ps_.bind_texture("debug_data_tx", debug_data_tx);
+          self.debug_ps_.draw_procedural(
+              GPU_PRIM_LINES, 1, grid_size.x * grid_size.y * grid_size.z * 2);
+        }
+
+        self.inst_.manager.submit(self.debug_ps_, view);
+
+      }
+
+      _ => {
+
+    }
+  }
+    }
+}
+
+pub struct IrradianceBake {
+    inst_: InstancePointer,
+    light_cache_: Option<LightCachePointer>,
+    surfels_buf_: SurfelBuf,
+    capture_info_buf_: CaptureInfoBuf,
+    empty_raster_fb_: Framebuffer,
+    surfel_light_eval_ps_: PassSimple,
+    surfel_ray_build_ps_: PassSimple,
+    surfel_cluster_build_ps_: PassSimple,
+    surfel_light_propagate_ps_: PassSimple,
+    irradiance_capture_ps_: PassSimple,
+    irradiance_offset_ps_: PassSimple,
+    irradiance_bounds_ps_: PassSimple,
+    radiance_src_: i32,
+    radiance_dst_: i32,
+    basis_x_: CartesianBasis,
+    basis_y_: CartesianBasis,
+    basis_z_: CartesianBasis,
+    view_x_: View,
+    view_y_: View,
+    view_z_: View,
+    grid_pixel_extent_: Int3,
+    list_info_buf_: SurfelListInfoBuf,
+    list_start_buf_: StorageArrayBuffer<i32, 16, true>,
+    list_counter_buf_: StorageArrayBuffer<i32, 16, true>,
+    list_range_buf_: StorageArrayBuffer<i32, 16, true>,
+    list_item_distance_buf_: StorageArrayBuffer<f32, 16, true>,
+    list_item_surfel_id_buf_: StorageArrayBuffer<i32, 16, true>,
+    sorted_surfel_id_buf_: StorageArrayBuffer<i32, 16, true>,
+    dispatch_per_surfel_: Int3,
+    dispatch_per_list_: Int3,
+    dispatch_per_grid_sample_: Int3,
+    ray_view_: View,
+    irradiance_L0_tx_: Texture,
+    irradiance_L1_a_tx_: Texture,
+    irradiance_L1_b_tx_: Texture,
+    irradiance_L1_c_tx_: Texture,
+    virtual_offset_tx_: Texture,
+    cluster_list_tx_: Texture,
+    validity_tx_: Texture,
+    scene_bound_sphere_: Float4,
+    surfel_density_: f32,
+    min_distance_to_surface_: f32,
+    max_virtual_offset_: f32,
+    clip_distance_: f32,
+    capture_world_: bool,
+    capture_indirect_: bool,
+    capture_emission_: bool,
+    do_break_: bool,
+}
+impl IrradianceBake {
+    pub fn construct_in_place(out: PlacementPointer<Self>, inst: InstancePointer) {
+        out.write_field("inst_", inst);
+        out.write_field("light_cache_", None);
+        out.default_construct_field("surfels_buf_");
+        out.default_construct_field("capture_info_buf_");
+        out.write_field("empty_raster_fb_", Framebuffer::new("empty_raster_fb_"));
+        out.write_field("surfel_light_eval_ps_", PassSimple::new("LightEval"));
+        out.write_field("surfel_ray_build_ps_", PassSimple::new("RayBuild"));
+        out.write_field("surfel_cluster_build_ps_", PassSimple::new("RayBuild"));
+        out.write_field("surfel_light_propagate_ps_", PassSimple::new("LightPropagate"));
+        out.write_field("irradiance_capture_ps_", PassSimple::new("IrradianceCapture"));
+        out.write_field("irradiance_offset_ps_", PassSimple::new("IrradianceOffset"));
+        out.write_field("irradiance_bounds_ps_", PassSimple::new("IrradianceBounds"));
+        out.write_field("radiance_src_", 0);
+        out.write_field("radiance_dst_", 1);
+        out.write_field("basis_x_", CartesianBasis::new(AxisSigned::Z_POS, AxisSigned::Y_POS, AxisSigned::X_NEG));
+        out.write_field("basis_y_", CartesianBasis::new(AxisSigned::X_POS, AxisSigned::Z_POS, AxisSigned::Y_NEG));
+        out.write_field("basis_z_", CartesianBasis::new(AxisSigned::Y_POS, AxisSigned::X_POS, AxisSigned::Z_NEG));
+        out.write_field("view_x_", View::new("BakingViewX"));
+        out.write_field("view_y_", View::new("BakingViewY"));
+        out.write_field("view_z_", View::new("BakingViewZ"));
+        out.write_field("grid_pixel_extent_", Int3::splat(0));
+        out.write_field("list_info_buf_", SurfelListInfoBuf::new("list_info_buf_"));
+        out.write_field("list_start_buf_", StorageArrayBuffer<i32, 16, true>::new("list_start_buf_"));
+        out.write_field("list_counter_buf_", StorageArrayBuffer<i32, 16, true>::new("list_counter_buf_"));
+        out.write_field("list_range_buf_", StorageArrayBuffer<i32, 16, true>::new("list_range_buf_"));
+        out.write_field("list_item_distance_buf_", StorageArrayBuffer<f32, 16, true>::new("list_item_distance_buf_"));
+        out.write_field("list_item_surfel_id_buf_", StorageArrayBuffer<i32, 16, true>::new("list_item_surfel_id_buf_"));
+        out.write_field("sorted_surfel_id_buf_", StorageArrayBuffer<i32, 16, true>::new("sorted_surfel_id_buf_"));
+        out.write_field("dispatch_per_surfel_", Int3::splat(1));
+        out.write_field("dispatch_per_list_", Int3::splat(1));
+        out.write_field("dispatch_per_grid_sample_", Int3::splat(1));
+        out.write_field("ray_view_", View::new("RayProjectionView"));
+        out.write_field("irradiance_L0_tx_", Texture::new("irradiance_L0_tx_"));
+        out.write_field("irradiance_L1_a_tx_", Texture::new("irradiance_L1_a_tx_"));
+        out.write_field("irradiance_L1_b_tx_", Texture::new("irradiance_L1_b_tx_"));
+        out.write_field("irradiance_L1_c_tx_", Texture::new("irradiance_L1_c_tx_"));
+        out.write_field("virtual_offset_tx_", Texture::new("virtual_offset_tx_"));
+        out.write_field("cluster_list_tx_", Texture::new("cluster_list_tx_"));
+        out.write_field("validity_tx_", Texture::new("validity_tx_"));
+        out.default_construct_field("scene_bound_sphere_");
+        out.write_field("surfel_density_", 1.0);
+        out.write_field("min_distance_to_surface_", 0.05);
+        out.write_field("max_virtual_offset_", 0.1);
+        out.default_construct_field("clip_distance_");
+        out.write_field("capture_world_", false);
+        out.write_field("capture_indirect_", false);
+        out.write_field("capture_emission_", false);
+        out.write_field("do_break_", false);
+    }
+    // No explicit destructor upstream; actual member Drop unresolved.
+    pub fn should_break(&mut self) -> bool { self.do_break_ }
+    // cc759-775. No invented zero-scale guard.
+    pub fn init(&mut self, object: &Object) {
+        let maximum = reduce_max(to_scale(object.object_to_world()));
+        let probe = DRW_object_get_data_for_drawing::<DNALightProbe>(object);
+        self.surfel_density_ = probe.grid_surfel_density / maximum;
+        self.min_distance_to_surface_ = probe.grid_surface_bias; self.max_virtual_offset_ = probe.grid_escape_bias;
+        self.clip_distance_ = probe.clipend;
+        self.capture_world_ = probe.grid_flag & LIGHTPROBE_GRID_CAPTURE_WORLD != 0;
+        self.capture_indirect_ = probe.grid_flag & LIGHTPROBE_GRID_CAPTURE_INDIRECT != 0;
+        self.capture_emission_ = probe.grid_flag & LIGHTPROBE_GRID_CAPTURE_EMISSION != 0;
+        self.surfel_raster_views_sync(&Float3::splat(0.0), &Float3::splat(1.0), &Float4x4::identity());
+    }
+    // cc926-986. All eight corners and ordered X/Y/Z view initialization.
+    pub fn surfel_raster_views_sync(&mut self, scene_min: &Float3, scene_max: &Float3, matrix: &Float4x4) {
+        let mut location = cpp_uninitialized::<Float3>(); let mut rotation = cpp_uninitialized::<Quaternion>(); let mut scale = cpp_uninitialized::<Float3>();
+        to_loc_rot_scale(*matrix, &mut location, &mut rotation, &mut scale);
+        let inverse = from_loc_rot_scale(location, rotation, Float3::splat(1.0)); let viewmat = invert(inverse);
+        let mut minimum = Float3::splat(FLT_MAX); let mut maximum = Float3::splat(-FLT_MAX);
+        for x in [0, 1] { for y in [0, 1] { for z in [0, 1] {
+            let world = *scene_min + ((*scene_max - *scene_min) * Float3::new(x as f32, y as f32, z as f32));
+            let local = transform_point(viewmat, world); minimum = min(minimum, local); maximum = max(maximum, local);
+        } } }
+        let target = scale + self.clip_distance_; minimum = max(minimum, -target); maximum = min(maximum, target);
+        self.grid_pixel_extent_ = max(Int3::splat(1), Int3::from(self.surfel_density_ * (maximum - minimum)));
+        self.grid_pixel_extent_ = min(self.grid_pixel_extent_, Int3::splat(16384));
+        let midpoint = midpoint(minimum, maximum);
+        self.scene_bound_sphere_ = Float4::from_xyz(transform_point(inverse, midpoint), distance(minimum, maximum) / 2.0);
+        let sync_view = |view: &mut View, basis: CartesianBasis| {
+            let capture_inverse = inverse * from_rotation(basis);
+            let capture_min = transform_point(invert(basis), minimum); let capture_max = transform_point(invert(basis), maximum);
+            let window = orthographic(capture_min.x, capture_max.x, capture_min.y, capture_max.y, -capture_min.z, -capture_max.z);
+            view.visibility_test(false); view.sync(invert(capture_inverse), window);
+        };
+        sync_view(&mut self.view_x_, self.basis_x_); sync_view(&mut self.view_y_, self.basis_y_); sync_view(&mut self.view_z_, self.basis_z_);
+    }
+}
+
+impl IrradianceBake {
+    // cc777-924. Full synchronization; retained resource/dispatch references unresolved.
+    pub fn sync(&mut self) {
+  {
+    let pass = &mut self.surfel_light_eval_ps_;
+    pass.init();
+
+    pass.shader_set(self.inst_.shaders.static_shader_get(SURFEL_LIGHT));
+    pass.bind_ssbo(SURFEL_BUF_SLOT, &self.surfels_buf_);
+    pass.bind_ssbo(CAPTURE_BUF_SLOT, &self.capture_info_buf_);
+    pass.bind_texture(RBUFS_UTILITY_TEX_SLOT, self.inst_.pipelines.utility_tx);
+    pass.bind_resources(self.inst_.uniform_data);
+    pass.bind_resources(self.inst_.lights);
+    pass.bind_resources(self.inst_.shadows);
+
+    pass.barrier(GPU_BARRIER_SHADER_STORAGE);
+    pass.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
+    pass.barrier(GPU_BARRIER_TEXTURE_FETCH);
+    pass.dispatch(&self.dispatch_per_surfel_);
+  }
+  {
+    let pass = &mut self.surfel_cluster_build_ps_;
+    pass.init();
+    pass.shader_set(self.inst_.shaders.static_shader_get(SURFEL_CLUSTER_BUILD));
+    pass.bind_ssbo(SURFEL_BUF_SLOT, &self.surfels_buf_);
+    pass.bind_ssbo(CAPTURE_BUF_SLOT, &self.capture_info_buf_);
+    pass.bind_image("cluster_list_img", &self.cluster_list_tx_);
+    pass.barrier(GPU_BARRIER_SHADER_STORAGE);
+    pass.dispatch(&self.dispatch_per_surfel_);
+    pass.barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_TEXTURE_FETCH);
+  }
+  {
+    let pass = &mut self.surfel_ray_build_ps_;
+    pass.init();
+    {
+
+      let sub = pass.sub("ListPrepare");
+      sub.shader_set(self.inst_.shaders.static_shader_get(SURFEL_LIST_PREPARE));
+      sub.bind_ssbo(SURFEL_BUF_SLOT, &self.surfels_buf_);
+      sub.bind_ssbo(CAPTURE_BUF_SLOT, &self.capture_info_buf_);
+      sub.bind_ssbo("list_counter_buf", &self.list_counter_buf_);
+      sub.bind_ssbo("list_info_buf", &self.list_info_buf_);
+      sub.barrier(GPU_BARRIER_SHADER_STORAGE);
+      sub.dispatch(&self.dispatch_per_surfel_);
+    }
+    {
+
+      let sub = pass.sub("ListPrefix");
+      sub.shader_set(self.inst_.shaders.static_shader_get(SURFEL_LIST_PREFIX));
+      sub.bind_ssbo(SURFEL_BUF_SLOT, &self.surfels_buf_);
+      sub.bind_ssbo(CAPTURE_BUF_SLOT, &self.capture_info_buf_);
+      sub.bind_ssbo("list_counter_buf", &self.list_counter_buf_);
+      sub.bind_ssbo("list_range_buf", &self.list_range_buf_);
+      sub.bind_ssbo("list_info_buf", &self.list_info_buf_);
+      sub.barrier(GPU_BARRIER_SHADER_STORAGE);
+      sub.dispatch(&self.dispatch_per_list_);
+    }
+    {
+
+      let sub = pass.sub("ListFlatten");
+      sub.shader_set(self.inst_.shaders.static_shader_get(SURFEL_LIST_FLATTEN));
+      sub.bind_ssbo(SURFEL_BUF_SLOT, &self.surfels_buf_);
+      sub.bind_ssbo(CAPTURE_BUF_SLOT, &self.capture_info_buf_);
+      sub.bind_ssbo("list_counter_buf", &self.list_counter_buf_);
+      sub.bind_ssbo("list_range_buf", &self.list_range_buf_);
+      sub.bind_ssbo("list_item_distance_buf", &self.list_item_distance_buf_);
+      sub.bind_ssbo("list_item_surfel_id_buf", &self.list_item_surfel_id_buf_);
+      sub.bind_ssbo("list_info_buf", &self.list_info_buf_);
+      sub.barrier(GPU_BARRIER_SHADER_STORAGE);
+      sub.dispatch(&self.dispatch_per_surfel_);
+    }
+    {
+
+      let sub = pass.sub("ListSort");
+      sub.shader_set(self.inst_.shaders.static_shader_get(SURFEL_LIST_SORT));
+      sub.bind_ssbo(SURFEL_BUF_SLOT, &self.surfels_buf_);
+      sub.bind_ssbo(CAPTURE_BUF_SLOT, &self.capture_info_buf_);
+      sub.bind_ssbo("list_range_buf", &self.list_range_buf_);
+      sub.bind_ssbo("list_item_surfel_id_buf", &self.list_item_surfel_id_buf_);
+      sub.bind_ssbo("list_item_distance_buf", &self.list_item_distance_buf_);
+      sub.bind_ssbo("sorted_surfel_id_buf", &self.sorted_surfel_id_buf_);
+      sub.bind_ssbo("list_info_buf", &self.list_info_buf_);
+      sub.barrier(GPU_BARRIER_SHADER_STORAGE);
+      sub.dispatch(&self.dispatch_per_surfel_);
+    }
+    {
+
+      let sub = pass.sub("ListBuild");
+      sub.shader_set(self.inst_.shaders.static_shader_get(SURFEL_LIST_BUILD));
+      sub.bind_ssbo(SURFEL_BUF_SLOT, &self.surfels_buf_);
+      sub.bind_ssbo(CAPTURE_BUF_SLOT, &self.capture_info_buf_);
+      sub.bind_ssbo("list_start_buf", &self.list_start_buf_);
+      sub.bind_ssbo("list_range_buf", &self.list_range_buf_);
+      sub.bind_ssbo("sorted_surfel_id_buf", &self.sorted_surfel_id_buf_);
+      sub.bind_ssbo("list_info_buf", &self.list_info_buf_);
+      sub.barrier(GPU_BARRIER_SHADER_STORAGE);
+      sub.dispatch(&self.dispatch_per_list_);
+    }
+  }
+  {
+    let pass = &mut self.surfel_light_propagate_ps_;
+    pass.init();
+    {
+      let sub = pass.sub("RayEval");
+      sub.shader_set(self.inst_.shaders.static_shader_get(SURFEL_RAY));
+      sub.bind_ssbo(SURFEL_BUF_SLOT, &self.surfels_buf_);
+      sub.bind_ssbo(CAPTURE_BUF_SLOT, &self.capture_info_buf_);
+      sub.bind_resources(self.inst_.sphere_probes);
+      sub.push_constant("radiance_src", &self.radiance_src_);
+      sub.push_constant("radiance_dst", &self.radiance_dst_);
+      sub.barrier(GPU_BARRIER_SHADER_STORAGE);
+      sub.dispatch(&self.dispatch_per_surfel_);
+    }
+  }
+  {
+    let pass = &mut self.irradiance_capture_ps_;
+    pass.init();
+    pass.shader_set(self.inst_.shaders.static_shader_get(LIGHTPROBE_IRRADIANCE_RAY));
+    pass.bind_ssbo(SURFEL_BUF_SLOT, &self.surfels_buf_);
+    pass.bind_ssbo(CAPTURE_BUF_SLOT, &self.capture_info_buf_);
+    pass.bind_resources(self.inst_.sphere_probes);
+    pass.bind_ssbo("list_start_buf", &self.list_start_buf_);
+    pass.bind_ssbo("list_info_buf", &self.list_info_buf_);
+    pass.push_constant("radiance_src", &self.radiance_src_);
+    pass.bind_image("irradiance_L0_img", &self.irradiance_L0_tx_);
+    pass.bind_image("irradiance_L1_a_img", &self.irradiance_L1_a_tx_);
+    pass.bind_image("irradiance_L1_b_img", &self.irradiance_L1_b_tx_);
+    pass.bind_image("irradiance_L1_c_img", &self.irradiance_L1_c_tx_);
+    pass.bind_image("validity_img", &self.validity_tx_);
+    pass.bind_image("virtual_offset_img", &self.virtual_offset_tx_);
+    pass.barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_SHADER_IMAGE_ACCESS);
+    pass.dispatch(&self.dispatch_per_grid_sample_);
+  }
+  {
+    let pass = &mut self.irradiance_offset_ps_;
+    pass.init();
+    pass.shader_set(self.inst_.shaders.static_shader_get(LIGHTPROBE_IRRADIANCE_OFFSET));
+    pass.bind_ssbo(SURFEL_BUF_SLOT, &self.surfels_buf_);
+    pass.bind_ssbo(CAPTURE_BUF_SLOT, &self.capture_info_buf_);
+    pass.bind_ssbo("list_start_buf", &self.list_start_buf_);
+    pass.bind_ssbo("list_info_buf", &self.list_info_buf_);
+    pass.bind_image("cluster_list_img", &self.cluster_list_tx_);
+    pass.bind_image("virtual_offset_img", &self.virtual_offset_tx_);
+    pass.barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_SHADER_IMAGE_ACCESS);
+    pass.dispatch(&self.dispatch_per_grid_sample_);
+  }
+    }
+}
+
+impl IrradianceBake {
+    // cc988-1239. Full creation method, including local ordered-int decode.
+    pub fn surfels_create(&mut self, probe_object: &Object) {
+  let lightprobe = DRW_object_get_data_for_drawing::<DNALightProbe>(probe_object);
+
+  let mut grid_resolution = Int3::from_raw_pointer(&lightprobe.grid_resolution_x);
+  let mut grid_local_to_world = invert(probe_object.world_to_object());
+  let mut grid_scale = to_scale(probe_object.object_to_world());
+
+
+  self.capture_info_buf_.capture_world_direct = self.capture_world_;
+  self.capture_info_buf_.capture_world_indirect = self.capture_world_ && self.capture_indirect_;
+  self.capture_info_buf_.capture_visibility_direct = !self.capture_world_;
+  self.capture_info_buf_.capture_visibility_indirect = !(self.capture_world_ && self.capture_indirect_);
+  self.capture_info_buf_.capture_indirect = self.capture_indirect_;
+  self.capture_info_buf_.capture_emission = self.capture_emission_;
+
+  let light_probes = &self.inst_.light_probes;
+  let world_data = &light_probes.world_sphere_.data;
+  self.capture_info_buf_.world_atlas_coord = world_data.atlas_coord;
+
+  self.dispatch_per_grid_sample_ = divide_ceil(grid_resolution, Int3::splat(IRRADIANCE_GRID_GROUP_SIZE));
+  self.capture_info_buf_.irradiance_grid_size = grid_resolution;
+  self.capture_info_buf_.irradiance_grid_local_to_world = grid_local_to_world;
+  self.capture_info_buf_.irradiance_grid_world_to_local = probe_object.world_to_object();
+  self.capture_info_buf_.irradiance_grid_world_to_local_rotation = Float4x4::from(
+      invert(normalize(Float3x3::from(grid_local_to_world))));
+
+  self.capture_info_buf_.min_distance_to_surface = self.min_distance_to_surface_;
+  self.capture_info_buf_.max_virtual_offset = self.max_virtual_offset_;
+  self.capture_info_buf_.surfel_radius = 0.5 / self.surfel_density_;
+
+  let mut min_distance_between_grid_samples = reduce_min(grid_scale / Float3::from(grid_resolution));
+  self.capture_info_buf_.min_distance_to_surface *= min_distance_between_grid_samples;
+  self.capture_info_buf_.max_virtual_offset *= min_distance_between_grid_samples;
+  self.capture_info_buf_.clamp_direct = if lightprobe.grid_clamp_direct > 0.0 { lightprobe.grid_clamp_direct } else { 1e20 };
+  self.capture_info_buf_.clamp_indirect = if lightprobe.grid_clamp_indirect > 0.0 { lightprobe.grid_clamp_indirect } else { 1e20 };
+
+  let mut texture_usage = GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE |
+                                   GPU_TEXTURE_USAGE_HOST_READ;
+
+
+  self.irradiance_L0_tx_.ensure_3d(
+      TextureFormat::SFLOAT_32_32_32_32, grid_resolution, texture_usage);
+  self.irradiance_L1_a_tx_.ensure_3d(
+      TextureFormat::SFLOAT_32_32_32_32, grid_resolution, texture_usage);
+  self.irradiance_L1_b_tx_.ensure_3d(
+      TextureFormat::SFLOAT_32_32_32_32, grid_resolution, texture_usage);
+  self.irradiance_L1_c_tx_.ensure_3d(
+      TextureFormat::SFLOAT_32_32_32_32, grid_resolution, texture_usage);
+  self.validity_tx_.ensure_3d(TextureFormat::SFLOAT_32, grid_resolution, texture_usage);
+  self.virtual_offset_tx_.ensure_3d(
+      TextureFormat::SFLOAT_16_16_16_16, grid_resolution, texture_usage);
+
+  if (!self.irradiance_L0_tx_.is_valid() || !self.irradiance_L1_a_tx_.is_valid() ||
+      !self.irradiance_L1_b_tx_.is_valid() || !self.irradiance_L1_c_tx_.is_valid() ||
+      !self.validity_tx_.is_valid() || !self.virtual_offset_tx_.is_valid())
+  {
+    self.inst_.info_append_i18n("Error: Not enough memory to bake {}.", probe_object.id.name);
+    self.do_break_ = true;
+    return;
+  }
+
+  self.irradiance_L0_tx_.clear(Float4::splat(0.0));
+  self.irradiance_L1_a_tx_.clear(Float4::splat(0.0));
+  self.irradiance_L1_b_tx_.clear(Float4::splat(0.0));
+  self.irradiance_L1_c_tx_.clear(Float4::splat(0.0));
+  self.validity_tx_.clear(Float4::splat(0.0));
+  self.virtual_offset_tx_.clear(Float4::splat(0.0));
+
+  GPU_debug_group_begin("IrradianceBake.SceneBounds");
+
+  {
+    let manager = &self.inst_.manager;
+    let pass = &mut self.irradiance_bounds_ps_;
+    pass.init();
+    pass.shader_set(self.inst_.shaders.static_shader_get(LIGHTPROBE_IRRADIANCE_BOUNDS));
+    pass.bind_ssbo("capture_info_buf", &self.capture_info_buf_);
+    pass.bind_ssbo("bounds_buf", &manager.bounds_buf.current());
+    pass.push_constant("resource_len", manager.resource_handle_count() as i32);
+    pass.dispatch(
+        Int3::new(divide_ceil_u(manager.resource_handle_count(), IRRADIANCE_BOUNDS_GROUP_SIZE), 1, 1));
+  }
+
+
+  self.capture_info_buf_.do_surfel_count = false;
+  self.capture_info_buf_.do_surfel_output = false;
+
+  let mut neg_flt_max = (0xFF7FFFFFu32 ^ 0x7FFFFFFFu32) as i32;
+  let mut pos_flt_max = 0x7F7FFFFF;
+  self.capture_info_buf_.scene_bound_x_min = pos_flt_max;
+  self.capture_info_buf_.scene_bound_y_min = pos_flt_max;
+  self.capture_info_buf_.scene_bound_z_min = pos_flt_max;
+  self.capture_info_buf_.scene_bound_x_max = neg_flt_max;
+  self.capture_info_buf_.scene_bound_y_max = neg_flt_max;
+  self.capture_info_buf_.scene_bound_z_max = neg_flt_max;
+
+  self.capture_info_buf_.push_update();
+
+  self.inst_.manager.submit(self.irradiance_bounds_ps_);
+
+  GPU_memory_barrier(GPU_BARRIER_BUFFER_UPDATE);
+  self.capture_info_buf_.read();
+
+  if (self.capture_info_buf_.scene_bound_x_min == pos_flt_max) {
+
+    self.do_break_ = true;
+    return;
+  }
+
+  let ordered_int_bits_to_float = |value: i32| -> f32 { let bits = if value < 0 { value ^ 0x7FFFFFFF } else { value }; reinterpret_i32_bits_as_f32(bits) };
+
+  let mut scene_min = Float3::new(ordered_int_bits_to_float(self.capture_info_buf_.scene_bound_x_min),
+                            ordered_int_bits_to_float(self.capture_info_buf_.scene_bound_y_min),
+                            ordered_int_bits_to_float(self.capture_info_buf_.scene_bound_z_min));
+  let mut scene_max = Float3::new(ordered_int_bits_to_float(self.capture_info_buf_.scene_bound_x_max),
+                            ordered_int_bits_to_float(self.capture_info_buf_.scene_bound_y_max),
+                            ordered_int_bits_to_float(self.capture_info_buf_.scene_bound_z_max));
+
+  let mut epsilon = 1.0 / self.surfel_density_;
+  scene_min -= epsilon;
+  scene_max += epsilon;
+  self.surfel_raster_views_sync(&scene_min, &scene_max, &probe_object.object_to_world());
+
+  GPU_debug_group_end();
+
+
+  self.inst_.camera.sync();
+
+  self.inst_.shadows.end_sync();
+  self.inst_.lights.end_sync();
+
+  GPU_debug_group_begin("IrradianceBake.SurfelsCount");
+
+
+  self.capture_info_buf_.do_surfel_count = true;
+  self.capture_info_buf_.do_surfel_output = false;
+  self.capture_info_buf_.surfel_len = 0u32;
+  self.capture_info_buf_.push_update();
+
+  self.empty_raster_fb_.ensure(abs(transform_point(invert(self.basis_x_), self.grid_pixel_extent_).xy()));
+  self.inst_.pipelines.capture.render(self.view_x_);
+  self.empty_raster_fb_.ensure(abs(transform_point(invert(self.basis_y_), self.grid_pixel_extent_).xy()));
+  self.inst_.pipelines.capture.render(self.view_y_);
+  self.empty_raster_fb_.ensure(abs(transform_point(invert(self.basis_z_), self.grid_pixel_extent_).xy()));
+  self.inst_.pipelines.capture.render(self.view_z_);
+
+  GPU_debug_group_end();
+
+
+  GPU_memory_barrier(GPU_BARRIER_BUFFER_UPDATE);
+  self.capture_info_buf_.read();
+  if (self.capture_info_buf_.surfel_len == 0) {
+
+    return;
+  }
+
+  if (self.capture_info_buf_.surfel_len > self.surfels_buf_.size()) {
+    CLOG_INFO(
+        &Instance::log, "IrradianceBake: Allocating %u surfels.", self.capture_info_buf_.surfel_len);
+
+    let mut max_size = GPU_max_storage_buffer_size();
+    if (GPU_mem_stats_supported()) {
+      let mut total_mem_kb = cpp_uninitialized::<i32>(); let mut free_mem_kb = cpp_uninitialized::<i32>();
+      GPU_mem_stats_get(&mut total_mem_kb, &mut free_mem_kb);
+
+      let mut max_alloc = ((total_mem_kb as usize) - 128 * 1024) * 1024;
+
+      let mut max_free = ((((free_mem_kb as usize) * 1024) as f32) * 0.95) as usize;
+
+      max_size = min(max_size, min(max_alloc, max_free));
+    }
+
+    let mut required_mem = size_of::<Surfel>() * (self.capture_info_buf_.surfel_len - self.surfels_buf_.size());
+    if (required_mem > max_size) {
+      let mut is_ssbo_bound = (max_size == GPU_max_storage_buffer_size());
+      let mut req_mb = required_mem / (1024 * 1024);
+      let mut max_mb = max_size / (1024 * 1024);
+
+      if (is_ssbo_bound) {
+        self.inst_.info_append_i18n(
+            "Cannot allocate enough video memory to bake \"{}\" ({} / {} MBytes).\n"
+            "Try reducing surfel resolution or capture distance to lower the size of the "
+            "allocation.",
+            probe_object.id.name,
+            req_mb,
+            max_mb);
+      }
+      else {
+        self.inst_.info_append_i18n(
+            "Not enough available video memory to bake \"{}\" ({} / {} MBytes).\n"
+            "Try reducing surfel resolution or capture distance to lower the size of the "
+            "allocation.",
+            probe_object.id.name,
+            req_mb,
+            max_mb);
+      }
+
+      if (G.background) {
+
+        fprintf(stderr, "%s", self.inst_.info_get());
+      }
+
+      self.do_break_ = true;
+      return;
+    }
+  }
+
+  self.surfels_buf_.resize(self.capture_info_buf_.surfel_len);
+  self.surfels_buf_.clear_to_zero();
+
+  self.dispatch_per_surfel_.x = divide_ceil_u(self.surfels_buf_.size(), SURFEL_GROUP_SIZE);
+
+  GPU_debug_group_begin("IrradianceBake.SurfelsCreate");
+
+
+  self.capture_info_buf_.do_surfel_count = true;
+  self.capture_info_buf_.do_surfel_output = true;
+  self.capture_info_buf_.surfel_len = 0u32;
+  self.capture_info_buf_.push_update();
+
+  self.empty_raster_fb_.ensure(abs(transform_point(invert(self.basis_x_), self.grid_pixel_extent_).xy()));
+  self.inst_.pipelines.capture.render(self.view_x_);
+  self.empty_raster_fb_.ensure(abs(transform_point(invert(self.basis_y_), self.grid_pixel_extent_).xy()));
+  self.inst_.pipelines.capture.render(self.view_y_);
+  self.empty_raster_fb_.ensure(abs(transform_point(invert(self.basis_z_), self.grid_pixel_extent_).xy()));
+  self.inst_.pipelines.capture.render(self.view_z_);
+
+
+  GPU_memory_barrier(GPU_BARRIER_SHADER_STORAGE);
+
+  self.capture_info_buf_.read();
+
+  GPU_debug_group_end();
+    }
+}
+
+impl IrradianceBake {
+    // cc1376-1379. Full source method; native allocations/pointer ABI unresolved.
+    pub fn irradiance_capture(&mut self) {
+  self.inst_.manager.submit(self.irradiance_capture_ps_, self.ray_view_);
+    }
+    // cc1381-1403. Full source method; native allocations/pointer ABI unresolved.
+    pub fn read_surfels(&mut self, cache_frame: LightProbeGridCacheFramePointer) {
+  if (!ELEM(self.inst_.debug_mode,
+            DEBUG_IRRADIANCE_CACHE_SURFELS_CLUSTER,
+            DEBUG_IRRADIANCE_CACHE_SURFELS_NORMAL,
+            DEBUG_IRRADIANCE_CACHE_SURFELS_IRRADIANCE,
+            DEBUG_IRRADIANCE_CACHE_SURFELS_VISIBILITY))
+  {
+    return;
+  }
+
+  GPU_memory_barrier(GPU_BARRIER_BUFFER_UPDATE);
+  self.capture_info_buf_.read();
+  self.surfels_buf_.read();
+
+  cache_frame.surfels_len = self.capture_info_buf_.surfel_len;
+  cache_frame.surfels = MEM_new_array_uninitialized::<Surfel>(cache_frame.surfels_len, "read_surfels");
+
+  let surfels_dst = MutableSpan::<Surfel>::from_raw_parts(reinterpret_surfel_pointer(cache_frame.surfels), cache_frame.surfels_len);
+  let surfels_src = Span::<Surfel>::from_raw_parts(self.surfels_buf_.data(), cache_frame.surfels_len);
+  surfels_dst.copy_from(surfels_src);
+    }
+    // cc1405-1415. Full source method; native allocations/pointer ABI unresolved.
+    pub fn read_virtual_offset(&mut self, cache_frame: LightProbeGridCacheFramePointer) {
+  if (!ELEM(self.inst_.debug_mode, DEBUG_IRRADIANCE_CACHE_VIRTUAL_OFFSET)) {
+    return;
+  }
+
+  GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE);
+
+  cache_frame.baking.virtual_offset = reinterpret_float4_array_pointer(self.virtual_offset_tx_.read::<Float4>(GPU_DATA_FLOAT));
+    }
+    // cc1417-1441. Full source method; native allocations/pointer ABI unresolved.
+    pub fn read_result_unpacked(&mut self) -> LightProbeGridCacheFramePointer {
+  let cache_frame = BKE_lightprobe_grid_cache_frame_create();
+
+  self.read_surfels(cache_frame);
+  self.read_virtual_offset(cache_frame);
+
+  cache_frame.size[0] = self.irradiance_L0_tx_.width();
+  cache_frame.size[1] = self.irradiance_L0_tx_.height();
+  cache_frame.size[2] = self.irradiance_L0_tx_.depth();
+
+  GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE);
+
+  cache_frame.baking.L0 = reinterpret_float4_array_pointer(self.irradiance_L0_tx_.read::<Float4>(GPU_DATA_FLOAT));
+  cache_frame.baking.L1_a = reinterpret_float4_array_pointer(self.irradiance_L1_a_tx_.read::<Float4>(GPU_DATA_FLOAT));
+  cache_frame.baking.L1_b = reinterpret_float4_array_pointer(self.irradiance_L1_b_tx_.read::<Float4>(GPU_DATA_FLOAT));
+  cache_frame.baking.L1_c = reinterpret_float4_array_pointer(self.irradiance_L1_c_tx_.read::<Float4>(GPU_DATA_FLOAT));
+  cache_frame.baking.validity = constituent_float_pointer(self.validity_tx_.read::<f32>(GPU_DATA_FLOAT));
+
+  return cache_frame;
+    }
+    // cc1443-1502. Full source method; native allocations/pointer ABI unresolved.
+    pub fn read_result_packed(&mut self) -> LightProbeGridCacheFramePointer {
+  let cache_frame = BKE_lightprobe_grid_cache_frame_create();
+
+  self.read_surfels(cache_frame);
+  self.read_virtual_offset(cache_frame);
+
+  cache_frame.size[0] = self.irradiance_L0_tx_.width();
+  cache_frame.size[1] = self.irradiance_L0_tx_.height();
+  cache_frame.size[2] = self.irradiance_L0_tx_.depth();
+
+  GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE);
+
+  cache_frame.baking.L0 = reinterpret_float4_array_pointer(self.irradiance_L0_tx_.read::<Float4>(GPU_DATA_FLOAT));
+  cache_frame.baking.L1_a = reinterpret_float4_array_pointer(self.irradiance_L1_a_tx_.read::<Float4>(GPU_DATA_FLOAT));
+  cache_frame.baking.L1_b = reinterpret_float4_array_pointer(self.irradiance_L1_b_tx_.read::<Float4>(GPU_DATA_FLOAT));
+  cache_frame.baking.L1_c = reinterpret_float4_array_pointer(self.irradiance_L1_c_tx_.read::<Float4>(GPU_DATA_FLOAT));
+  cache_frame.baking.validity = constituent_float_pointer(self.validity_tx_.read::<f32>(GPU_DATA_FLOAT));
+
+  let sample_count: i64 = (self.irradiance_L0_tx_.width() as i64) * (self.irradiance_L0_tx_.height() as i64) *
+                         (self.irradiance_L0_tx_.depth() as i64);
+  cache_frame.irradiance.L0 = MEM_new_array_uninitialized::<[f32; 3]>(sample_count, "read_result_packed");
+  cache_frame.irradiance.L1_a = MEM_new_array_uninitialized::<[f32; 3]>(sample_count, "read_result_packed");
+  cache_frame.irradiance.L1_b = MEM_new_array_uninitialized::<[f32; 3]>(sample_count, "read_result_packed");
+  cache_frame.irradiance.L1_c = MEM_new_array_uninitialized::<[f32; 3]>(sample_count, "read_result_packed");
+  cache_frame.connectivity.validity = MEM_new_array_uninitialized::<u8>(sample_count,
+                                                                            "read_result_packed");
+
+  cache_frame.visibility.L0 = MEM_new_array_uninitialized::<f32>(sample_count, "read_result_packed");
+  cache_frame.visibility.L1_a = MEM_new_array_uninitialized::<f32>(sample_count, "read_result_packed");
+  cache_frame.visibility.L1_b = MEM_new_array_uninitialized::<f32>(sample_count, "read_result_packed");
+  cache_frame.visibility.L1_c = MEM_new_array_uninitialized::<f32>(sample_count, "read_result_packed");
+
+
+  for i in 0..sample_count {
+    copy_v3_v3(cache_frame.irradiance.L0[i], cache_frame.baking.L0[i]);
+    copy_v3_v3(cache_frame.irradiance.L1_a[i], cache_frame.baking.L1_a[i]);
+    copy_v3_v3(cache_frame.irradiance.L1_b[i], cache_frame.baking.L1_b[i]);
+    copy_v3_v3(cache_frame.irradiance.L1_c[i], cache_frame.baking.L1_c[i]);
+
+    cache_frame.visibility.L0[i] = cache_frame.baking.L0[i][3];
+    cache_frame.visibility.L1_a[i] = cache_frame.baking.L1_a[i][3];
+    cache_frame.visibility.L1_b[i] = cache_frame.baking.L1_b[i][3];
+    cache_frame.visibility.L1_c[i] = cache_frame.baking.L1_c[i][3];
+    cache_frame.connectivity.validity[i] = unit_float_to_uchar_clamp(
+        cache_frame.baking.validity[i]);
+  }
+
+  MEM_SAFE_DELETE(&mut cache_frame.baking.L0);
+  MEM_SAFE_DELETE(&mut cache_frame.baking.L1_a);
+  MEM_SAFE_DELETE(&mut cache_frame.baking.L1_b);
+  MEM_SAFE_DELETE(&mut cache_frame.baking.L1_c);
+  MEM_SAFE_DELETE(&mut cache_frame.baking.validity);
+
+  return cache_frame;
+    }
+}

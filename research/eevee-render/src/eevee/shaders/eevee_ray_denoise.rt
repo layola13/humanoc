@@ -1,0 +1,666 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/shaders/eevee_ray_denoise.bsl.hh
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+// All enabled source items transcribed; GPU integration and execution equivalence unverified.
+use super::gpu_types::*;
+use super::gpu_intrinsics::*;
+use super::shared::*;
+use super::eevee_gbuffer_read::Reader;
+use super::eevee_filter::*;
+pub fn bilinear_weights_from_subpixel_coord(co: Float2) -> Float4 {
+    float4((1.0 - co.x) * co.y, co.x * co.y, co.x * (1.0 - co.y), (1.0 - co.x) * (1.0 - co.y))
+}
+pub struct TileBuffer { pub tiles_coord_buf: [Uint] } // storage(4, read), GPU view
+impl TileBuffer {
+    pub fn tile_coord(&self, tile_id: Uint) -> Uint2 { unpack_uvec2x16(self.tiles_coord_buf[tile_id]) }
+}
+pub struct DenoiseSpatial {
+    pub raytrace_resolution_scale: Int, // specialization_constant(2)
+    pub skip_denoise: bool, // specialization_constant(false)
+    pub closure_index: Int, // specialization_constant(0)
+    pub depth_tx: DepthSampler2D, // sampler(3)
+    pub ray_data_img: UintImage2D, // image(0, read, RAYTRACE_RAYDATA_FORMAT)
+    pub ray_time_img: Image2D, // image(1, read, RAYTRACE_RAYTIME_FORMAT)
+    pub ray_radiance_img: Image2D, // image(2, read, RAYTRACE_RADIANCE_FORMAT)
+    pub out_radiance_img: Image2D, // image(3, write, RAYTRACE_RADIANCE_FORMAT)
+    pub out_variance_img: Image2D, // image(4, write, RAYTRACE_VARIANCE_FORMAT)
+    pub out_hit_depth_img: Image2D, // image(5, write, SFLOAT_32)
+    pub tile_mask_img: UintImage2DArray, // image(6, read, RAYTRACE_TILEMASK_FORMAT)
+    pub tiles: TileBuffer, // resource_table
+}
+impl DenoiseSpatial {
+    pub fn invalid_pixel_write(&mut self, texel: Int2) {
+        image_store_fast(&mut self.out_radiance_img, texel, float4_from_3(FLT_11_11_10_MAX, 0.0));
+        image_store_fast(&mut self.out_variance_img, texel, float4_splat(0.0));
+        image_store_fast(&mut self.out_hit_depth_img, texel, float4_splat(0.0));
+    }
+    pub fn sample_weight_get(&self, reader: &Reader, uni: &Uniform, view: ViewMatrices,
+        center_N: Float3, center_P: Float3, sample_texel: Int2) -> Float {
+        let sample_texel_fullres = sample_texel * uni.raytrace_buf.trace_pixel_scale + uni.raytrace_buf.trace_pixel_offset;
+        let sample_depth = reverse_z_read(texel_fetch(&self.depth_tx, sample_texel_fullres, 0).r);
+        let sample_uv = float2_from_int2(sample_texel_fullres) * uni.raytrace_buf.full_resolution_inv;
+        let sample_N = reader.read_bin(sample_texel_fullres, self.closure_index).N;
+        let sample_P = view.point_screen_to_world(float3_from_2(sample_uv, sample_depth));
+        let depth_weight = planar_weight(center_N, center_P, sample_P, 10000.0);
+        let normal_weight = angle_weight(center_N, sample_N);
+        let epsilon_weight = 1e-4;
+        max(epsilon_weight, depth_weight * normal_weight)
+    }
+}
+
+use super::eevee_bxdf_types::*;
+use super::eevee_sampling_lib::Sampling;
+use super::eevee_ray_data_lib::*;
+use super::eevee_colorspace_lib::*;
+// compute local_size(RAYTRACE_GROUP_SIZE,RAYTRACE_GROUP_SIZE), metal_max_total_threads_per_threadgroup(316).
+// All inputs resource_table; work_group_id and local_invocation_id. Source has no barrier/atomic.
+pub fn spatial_main(srt: &mut DenoiseSpatial, reader: &Reader, uni: &Uniform, views: &View, sampling: &Sampling, util_tx: &UtilityTexture, work_group: Uint3, local_id: Uint3) {
+  let tiles = &srt.tiles;
+  let mut tile_coord: Uint2 = tiles.tile_coord(work_group.x);
+
+  let mut view: ViewMatrices = views.get(0);
+
+  let mut tile_size: Uint = uint(RAYTRACE_GROUP_SIZE);
+  let mut texel_fullres: Int2 = int2(local_id.xy + tile_coord * tile_size);
+
+  let mut texel_shifted: Int2 = max(int2(0), texel_fullres - uni.raytrace_buf.trace_pixel_offset);
+  let mut texel_nearest: Int2 = texel_shifted / srt.raytrace_resolution_scale;
+  let mut bilinear_co: Float2 = fract(float2(texel_shifted) / float2(srt.raytrace_resolution_scale));
+
+  if (srt.skip_denoise) {
+    if (srt.raytrace_resolution_scale == 1) {
+
+      image_store(
+          &mut srt.out_radiance_img, texel_fullres, image_load(&srt.ray_radiance_img, texel_fullres));
+      return;
+    }
+
+    let mut center_depth: Float = reverse_z_read(texel_fetch(&srt.depth_tx, texel_fullres, 0).r);
+    let mut center_uv: Float2 = float2(texel_fullres) * uni.raytrace_buf.full_resolution_inv;
+    let mut center_N: Float3 = reader.read_bin(texel_fullres, srt.closure_index).N;
+    let mut center_P: Float3 = view.point_screen_to_world(float3(center_uv, center_depth));
+
+    let mut bilinear_weights: Float4 = bilinear_weights_from_subpixel_coord(bilinear_co);
+
+    let mut bilateral_weights: Float4 = float4(
+        srt.sample_weight_get(reader, uni, view, center_N, center_P, texel_nearest + int2(0, 1)),
+        srt.sample_weight_get(reader, uni, view, center_N, center_P, texel_nearest + int2(1, 1)),
+        srt.sample_weight_get(reader, uni, view, center_N, center_P, texel_nearest + int2(1, 0)),
+        srt.sample_weight_get(reader, uni, view, center_N, center_P, texel_nearest + int2(0, 0)));
+
+    let mut ray_pdf_inv: Float4 = float4(
+        ray_data_pdf_inv(image_load(&srt.ray_data_img, texel_nearest + int2(0, 1))),
+        ray_data_pdf_inv(image_load(&srt.ray_data_img, texel_nearest + int2(1, 1))),
+        ray_data_pdf_inv(image_load(&srt.ray_data_img, texel_nearest + int2(1, 0))),
+        ray_data_pdf_inv(image_load(&srt.ray_data_img, texel_nearest + int2(0, 0))));
+    let mut ray_validity: Float4 = float4(not(equal(ray_pdf_inv, float4(0.0))));
+
+    let mut ray_radiance0: Float4 = image_load(&srt.ray_radiance_img, texel_nearest + int2(0, 1));
+    let mut ray_radiance1: Float4 = image_load(&srt.ray_radiance_img, texel_nearest + int2(1, 1));
+    let mut ray_radiance2: Float4 = image_load(&srt.ray_radiance_img, texel_nearest + int2(1, 0));
+    let mut ray_radiance3: Float4 = image_load(&srt.ray_radiance_img, texel_nearest + int2(0, 0));
+
+    let mut weights: Float4 = ray_validity * bilinear_weights * bilateral_weights;
+
+    let mut radiance: Float4 = undefined_float2x3();
+    radiance = log_from_scene_linear_4(ray_radiance0) * weights.x;
+    radiance += log_from_scene_linear_4(ray_radiance1) * weights.y;
+    radiance += log_from_scene_linear_4(ray_radiance2) * weights.z;
+    radiance += log_from_scene_linear_4(ray_radiance3) * weights.w;
+    radiance *= safe_rcp(radiance.w);
+    radiance = scene_linear_from_log_4(radiance);
+
+    image_store(&mut srt.out_radiance_img, texel_fullres, radiance);
+    return;
+  }
+
+  let mut x: Int = -1;
+ let mut first_x = true;
+ loop {
+ if !first_x { x += 1; } first_x = false;
+ if !(x <= 1) { break; }
+    let mut y: Int = -1;
+ let mut first_y = true;
+ loop {
+ if !first_y { y += 1; } first_y = false;
+ if !(y <= 1) { break; }
+      if (x == 0 && y == 0) {
+        continue;
+      }
+
+      let mut tile_coord_neighbor: Int2 = int2(tile_coord) + int2(x, y);
+      if (!in_image_range(tile_coord_neighbor, &srt.tile_mask_img)) {
+        continue;
+      }
+
+      let mut sample_tile: Int3 = int3(tile_coord_neighbor, srt.closure_index);
+
+      let mut tile_mask: Uint = image_load_fast(&srt.tile_mask_img, sample_tile).r;
+      let mut tile_is_unused: bool = !flag_test(tile_mask, 1u << 0u);
+      if (tile_is_unused) {
+        let mut texel_fullres_neighbor: Int2 = texel_fullres + int2(x, y) * int(tile_size);
+
+        if (in_texture_range(texel_fullres, reader.gbuf_header_tx)) {
+          srt.invalid_pixel_write(texel_fullres_neighbor);
+        }
+      }
+    }
+  }
+
+  let mut gbuf_header: Header = reader.read_header(texel_fullres);
+
+  let mut closure: BsdfClosure = reader.read_bin(texel_fullres, srt.closure_index);
+
+  if (closure.closure_type == CLOSURE_NONE_ID) {
+    srt.invalid_pixel_write(texel_fullres);
+    return;
+  }
+
+  let mut noise: Float2 = util_tx.fetch(float2(texel_fullres), UTIL_BLUE_NOISE_LAYER).ba;
+  noise = fract(noise + sampling.rng_1D_get(SAMPLING_CLOSURE));
+
+  let mut center_sample_texel: Int2 = texel_nearest;
+  if (srt.raytrace_resolution_scale != 1) {
+
+    center_sample_texel += int2(greater_than(bilinear_co, noise));
+  }
+
+  let mut uv: Float2 = (float2(center_sample_texel) + 0.5) * uni.raytrace_buf.full_resolution_inv *
+              float(srt.raytrace_resolution_scale);
+
+  let mut depth: Float = reverse_z_read(texel_fetch(&srt.depth_tx, texel_fullres, 0).r);
+  let mut vs_P: Float3 = view.point_screen_to_view(float3(uv, depth));
+  let mut scene_z: Float = vs_P.z;
+  let mut P: Float3 = view.point_view_to_world(vs_P);
+  let mut V: Float3 = view.world_incident_vector(P);
+
+  let mut thickness: Thickness = reader.read_thickness(gbuf_header, texel_fullres);
+  closure.context_amend(&mut V, thickness);
+
+  let mut apparent_roughness: Float = closure.perceived_roughness();
+
+  let mut filter_size_factor: Float = saturate(apparent_roughness * 8.0);
+  let mut sample_count: Uint = 1u + uint(floor(15.0 * filter_size_factor + 0.5));
+  let mut filter_radius: Float = 8.0 * sqrt(filter_size_factor);
+
+  let mut max_filter_radius: Float = float(RAYTRACE_GROUP_SIZE - 1);
+  let mut min_filter_radius: Float = 0.0;
+  if (srt.raytrace_resolution_scale > 1) {
+
+    min_filter_radius = 1.5;
+    sample_count = max(sample_count, 5u);
+  }
+
+  let mut rgb_moment: Float3 = float3(0.0);
+  let mut radiance_accum: Float3 = float3(0.0);
+  let mut weight_accum: Float = 0.0;
+  let mut closest_hit_time: Float = 1.0e10;
+
+  let mut vs_N: Float3 = view.normal_world_to_view(closure.N);
+  let mut pixel_uv_size: Float2 = uni.raytrace_buf.full_resolution_inv *
+                         float(srt.raytrace_resolution_scale);
+  let mut vs_Pdx: Float3 = view.point_screen_to_view(float3(uv + float2(pixel_uv_size.x, 0.0), depth));
+  let mut vs_Pdy: Float3 = view.point_screen_to_view(float3(uv + float2(0.0, pixel_uv_size.y), depth));
+  let mut dPdxy: Float2x3 = undefined_float2x3();
+  dPdxy[0] = line_plane_intersect(vs_Pdx, view.view_incident_vector(vs_Pdx), vs_P, vs_N) - vs_P;
+  dPdxy[1] = line_plane_intersect(vs_Pdy, view.view_incident_vector(vs_Pdy), vs_P, vs_N) - vs_P;
+  dPdxy[0] = view.normal_view_to_world(dPdxy[0]);
+  dPdxy[1] = view.normal_view_to_world(dPdxy[1]);
+
+  let mut bias: Float = max(0.2, saturate((0.75 - apparent_roughness) / (0.75 - 0.3)));
+  dPdxy[0] *= bias;
+  dPdxy[1] *= bias;
+
+  let mut filter_up: Float2 = safe_normalize(float2(vs_N.xy));
+  let mut filter_rotation: Float2x2 = float2x2(filter_up, orthogonal(filter_up));
+
+  let mut aspect: Float = 1.0 - 0.5 * saturate(min(apparent_roughness * 12.0,
+                                            2.0 - apparent_roughness * 5.0));
+
+  filter_rotation[0] *= clamp(filter_radius, min_filter_radius, max_filter_radius);
+  filter_rotation[1] *= clamp(filter_radius * aspect, min_filter_radius, max_filter_radius);
+
+  let mut i: Uint = 0u;
+ let mut first_i = true;
+ loop {
+ if !first_i { i += 1; } first_i = false;
+ if !(i < sample_count) { break; }
+    let mut Xi: Float2 = hammersley_2d(i, sample_count);
+
+    Xi.y *= 1.0 - (noise.x / float(sample_count));
+
+    let mut offset_f: Float2 = filter_rotation * sample_disk(Xi);
+    let mut offset: Int2 = int2(floor(offset_f + 0.5));
+
+    let mut sample_texel: Int2 = center_sample_texel + offset;
+
+    let mut ray_data: Uint4 = image_load(&srt.ray_data_img, sample_texel);
+    let mut ray_time: Float = image_load(&srt.ray_time_img, sample_texel).r;
+    let mut ray_radiance: Float4 = image_load(&srt.ray_radiance_img, sample_texel);
+
+    let mut ray_direction: Float3 = ray_data_direction(ray_data);
+    let mut ray_pdf_inv: Float = abs(ray_data_pdf_inv(ray_data));
+
+    if (ray_pdf_inv == 0.0) {
+      continue;
+    }
+
+    closest_hit_time = min(closest_hit_time, ray_time);
+
+    ray_direction = safe_normalize(dPdxy * float2(offset) + ray_direction * ray_time);
+
+    let mut pdf: Float = closure.eval(util_tx, V, ray_direction, thickness).pdf;
+
+    let mut weight: Float = min(1e30, pdf * ray_pdf_inv);
+
+    let mut log_radiance: Float3 = log_from_scene_linear(ray_radiance.rgb);
+
+    radiance_accum += log_radiance * weight;
+    weight_accum += weight;
+
+    rgb_moment += square(log_radiance) * weight;
+  }
+  let mut inv_weight: Float = safe_rcp(weight_accum);
+  radiance_accum *= inv_weight;
+
+  let mut rgb_mean: Float3 = radiance_accum;
+  rgb_moment *= inv_weight;
+
+  let mut rgb_variance: Float3 = abs(rgb_moment - square(rgb_mean)) * safe_rcp(rgb_mean);
+  let mut hit_variance: Float = reduce_max(rgb_variance);
+
+  let mut hit_depth: Float = view.depth_view_to_screen(scene_z - closest_hit_time);
+
+  radiance_accum = scene_linear_from_log(radiance_accum);
+  image_store_fast(&mut srt.out_radiance_img, texel_fullres, float4(radiance_accum, 0.0));
+  image_store_fast(&mut srt.out_variance_img, texel_fullres, float4(hit_variance));
+  image_store_fast(&mut srt.out_hit_depth_img, texel_fullres, float4(hit_depth));
+
+}
+// Source PipelineCompute spatial maps to detached metadata; temporal/bilateral absent.
+pub const SPATIAL_PIPELINE_ENTRYPOINT: &str = "spatial=spatial_main:compute:RAYTRACE_GROUP_SIZExRAYTRACE_GROUP_SIZE:metal_max_total_threads316";
+
+// Temporal resource slots and access qualifiers follow fixed upstream.
+pub struct LocalStatistics {
+  pub mean: Float3,
+  pub moment: Float3,
+  pub variance: Float3,
+  pub deviation: Float3,
+  pub clamp_min: Float3,
+  pub clamp_max: Float3,
+}
+
+pub struct DenoiseTemporal {
+  pub closure_index: Int, // specialization_constant(0)
+
+  pub radiance_history_tx: Sampler2D, // sampler(0)
+  pub variance_history_tx: Sampler2D, // sampler(1)
+
+  pub tilemask_history_tx: UintSampler2DArray, // sampler(2)
+
+  pub depth_tx: DepthSampler2D, // sampler(3)
+
+  pub hit_depth_img: Image2D, // image(0, read, SFLOAT_32)
+
+  pub in_radiance_img: Image2D, // image(1, read, RAYTRACE_RADIANCE_FORMAT)
+  pub in_variance_img: Image2D, // image(3, read, RAYTRACE_VARIANCE_FORMAT)
+
+  pub out_radiance_img: Image2D, // image(2, write, RAYTRACE_RADIANCE_FORMAT)
+  pub out_variance_img: Image2D, // image(4, write, RAYTRACE_VARIANCE_FORMAT)
+
+  pub tile_mask_img: UintImage2DArray, // image(6, read, RAYTRACE_TILEMASK_FORMAT)
+
+  pub tiles: TileBuffer, // resource_table
+
+}
+impl DenoiseTemporal {
+  pub fn local_statistics_get(&self, texel: Int2, center_radiance: Float3) -> LocalStatistics
+  {
+    let mut center_radiance_YCoCg: Float3 = YCoCg_from_scene_linear(center_radiance);
+
+
+    let mut result: LocalStatistics = undefined_local_statistics();
+    result.mean = center_radiance_YCoCg;
+    result.moment = square(center_radiance_YCoCg);
+    let mut weight_accum: Float = 1.0;
+
+    let mut x = -2; loop { x += 1; if !(x <= 1) { break; }
+      let mut y = -2; loop { y += 1; if !(y <= 1) { break; }
+        if (x == 0 && y == 0) {
+          continue;
+        }
+
+        let mut neighbor_texel: Int2 = texel + int2(x, y);
+        if (!in_image_range(neighbor_texel, &self.in_radiance_img)) {
+          continue;
+        }
+        let mut radiance: Float3 = image_load(&self.in_radiance_img, neighbor_texel).rgb;
+
+        if (all(equal(radiance, FLT_11_11_10_MAX))) {
+          continue;
+        }
+
+
+
+
+
+        let mut radiance_YCoCg: Float3 = YCoCg_from_scene_linear(radiance.rgb);
+        result.mean += radiance_YCoCg;
+        result.moment += square(radiance_YCoCg);
+        weight_accum += 1.0;
+      }
+    }
+    let mut inv_weight: Float = safe_rcp(weight_accum);
+    result.mean *= inv_weight;
+    result.moment *= inv_weight;
+    result.variance = abs(result.moment - square(result.mean));
+    result.deviation = max(float3(1e-4), sqrt(result.variance));
+    result.clamp_min = result.mean - result.deviation;
+    result.clamp_max = result.mean + result.deviation;
+    return result;
+  }
+
+  pub fn history_validate(&self, texel: Int2, bilinear_weight: Float, history_radiance: Float3) -> Float4
+  {
+
+    if (!in_texture_range(texel, &self.radiance_history_tx)) {
+      return float4(0.0);
+    }
+
+    let mut history_tile: Int3 = int3(texel / RAYTRACE_GROUP_SIZE, self.closure_index);
+
+    let mut is_valid_history: bool = texel_fetch(&self.tilemask_history_tx, history_tile, 0).r != 0;
+
+    if (!is_valid_history) {
+      return float4(0.0);
+    }
+
+    if (all(equal(history_radiance, FLT_11_11_10_MAX))) {
+      return float4(0.0);
+    }
+    return float4(history_radiance * bilinear_weight, bilinear_weight);
+  }
+
+  pub fn radiance_history_sample(&self, uni: &Uniform, P: Float3, local: LocalStatistics) -> Float4
+  {
+    let mut uv: Float2 = project_point(uni.raytrace_buf.denoise_history_persmat, P).xy * 0.5 + 0.5;
+
+    let mut tex_size: Float2 = float2(texture_size(&self.radiance_history_tx, 0).xy);
+    let mut texel_co: Float2 = uv * tex_size - 0.5;
+    let mut round_co: Float2 = floor(texel_co);
+    let mut fract_co: Float2 = texel_co - round_co;
+    let mut bilinear_weights: Float4 = bilinear_weights_from_subpixel_coord(fract_co);
+    let mut texel: Int2 = int2(round_co);
+
+
+    let mut safe_uv: Float2 = (round_co + 0.5) / tex_size;
+
+    let mut r_samples: Float4 = texture_gather(&self.radiance_history_tx, safe_uv, 0);
+    let mut g_samples: Float4 = texture_gather(&self.radiance_history_tx, safe_uv, 1);
+    let mut b_samples: Float4 = texture_gather(&self.radiance_history_tx, safe_uv, 2);
+    let mut gather4: Float4x3 = transpose(float3x4(r_samples, g_samples, b_samples));
+
+    let mut history_radiance: Float4 = undefined_float4();
+    history_radiance = self.history_validate(texel + int2(0, 1), bilinear_weights.x, gather4[0]);
+    history_radiance += self.history_validate(texel + int2(1, 1), bilinear_weights.y, gather4[1]);
+    history_radiance += self.history_validate(texel + int2(1, 0), bilinear_weights.z, gather4[2]);
+    history_radiance += self.history_validate(texel + int2(0, 0), bilinear_weights.w, gather4[3]);
+
+
+    let mut history_radiance_YCoCg: Float4 = undefined_float4();
+    history_radiance_YCoCg.rgb = YCoCg_from_scene_linear(history_radiance.rgb);
+    history_radiance_YCoCg.a = history_radiance.a;
+
+
+    let mut dist: Float3 = abs(history_radiance_YCoCg.rgb - local.mean) / local.deviation;
+    let mut weight: Float = exp2(-4.0 * dot(dist, float3(1.0)));
+
+    return history_radiance_YCoCg * weight;
+  }
+
+  pub fn variance_history_sample(&self, uni: &Uniform, P: Float3) -> Float2
+  {
+    let mut uv: Float2 = project_point(uni.raytrace_buf.denoise_history_persmat, P).xy * 0.5 + 0.5;
+
+    if (!in_range_exclusive(uv, float2(0.0), float2(1.0))) {
+
+      return float2(0.0);
+    }
+
+
+    let mut history_variance: Float = texture(&self.variance_history_tx, uv).r;
+
+    let mut history_texel: Int2 = int2(floor(uv * float2(texture_size(&self.variance_history_tx, 0).xy)));
+    let mut history_tile: Int3 = int3(history_texel / RAYTRACE_GROUP_SIZE, self.closure_index);
+
+    let mut is_valid_history: bool = texel_fetch(&self.tilemask_history_tx, history_tile, 0).r != 0;
+
+    if (is_valid_history) {
+      return float2(history_variance, 1.0);
+    }
+    return float2(0.0);
+  }
+}
+
+
+
+pub fn temporal_main(srt: &mut DenoiseTemporal, views: &View, uni: &Uniform, work_group: Uint3, local_id: Uint3)
+{
+  let tiles = &srt.tiles;
+  let mut tile_coord: Uint2 = tiles.tile_coord(work_group.x);
+
+  let mut view: ViewMatrices = views.get(0);
+
+  let mut tile_size: Uint = uint(RAYTRACE_GROUP_SIZE);
+  let mut texel_fullres: Int2 = int2(local_id.xy + tile_coord * tile_size);
+  let mut uv: Float2 = (float2(texel_fullres) + 0.5) * uni.raytrace_buf.full_resolution_inv;
+
+
+
+  let mut x = -2; loop { x += 1; if !(x <= 1) { break; }
+    let mut y = -2; loop { y += 1; if !(y <= 1) { break; }
+      if (x == 0 && y == 0) {
+        continue;
+      }
+
+      let mut tile_coord_neighbor: Int2 = int2(tile_coord) + int2(x, y);
+      if (!in_image_range(tile_coord_neighbor, &srt.tile_mask_img)) {
+        continue;
+      }
+
+      let mut sample_tile: Int3 = int3(tile_coord_neighbor, srt.closure_index);
+
+      let mut tile_mask: Uint = image_load_fast(&srt.tile_mask_img, sample_tile).r;
+      let mut tile_is_unused: bool = !flag_test(tile_mask, 1u << 0u);
+      if (tile_is_unused) {
+        let mut texel_fullres_neighbor: Int2 = texel_fullres + int2(x, y) * int(tile_size);
+        image_store(&mut srt.out_variance_img, texel_fullres_neighbor, float4(0.0));
+      }
+    }
+  }
+
+
+  if (any(greater_than_equal(texel_fullres, image_size(&srt.in_radiance_img).xy))) {
+    return;
+  }
+
+  let mut in_variance: Float = image_load_fast(&srt.in_variance_img, texel_fullres).r;
+  let mut in_radiance: Float3 = image_load_fast(&srt.in_radiance_img, texel_fullres).rgb;
+
+  if (all(equal(in_radiance, FLT_11_11_10_MAX))) {
+
+    image_store_fast(&mut srt.out_radiance_img, texel_fullres, float4(FLT_11_11_10_MAX, 0.0));
+    image_store_fast(&mut srt.out_variance_img, texel_fullres, float4(0.0));
+    return;
+  }
+
+  let mut local: LocalStatistics = srt.local_statistics_get(texel_fullres, in_radiance);
+
+
+
+
+
+  let mut scene_depth: Float = reverse_z_read(texel_fetch(&srt.depth_tx, texel_fullres, 0).r);
+  let mut P: Float3 = view.point_screen_to_world(float3(uv, scene_depth));
+  let mut history_radiance: Float4 = srt.radiance_history_sample(uni, P, local);
+
+  let mut hit_depth: Float = image_load_fast(&srt.hit_depth_img, texel_fullres).r;
+  let mut P_hit: Float3 = view.point_screen_to_world(float3(uv, hit_depth));
+  history_radiance += srt.radiance_history_sample(uni, P_hit, local);
+
+  history_radiance *= safe_rcp(history_radiance.w);
+
+  history_radiance.rgb = clamp(history_radiance.rgb, local.clamp_min, local.clamp_max);
+
+  history_radiance.rgb = scene_linear_from_YCoCg(history_radiance.rgb);
+
+  let mut mix_fac: Float = if history_radiance.w > 1e-3 { 0.97 } else { 0.0 };
+
+  mix_fac *= mix(0.75, 1.0, saturate(in_variance * 20.0));
+  let mut out_radiance: Float3 = mix(
+      safe_color(in_radiance), safe_color(history_radiance.rgb), mix_fac);
+
+  image_store_fast(&mut srt.out_radiance_img, texel_fullres, float4(out_radiance, 0.0));
+
+
+
+
+  let mut history_variance: Float2 = srt.variance_history_sample(uni, P_hit);
+
+  let mut mix_variance_fac: Float = if history_variance.y == 0.0 { 0.0 } else { 0.85 };
+
+  history_variance.x = clamp(history_variance.x, 0.0, 100.0);
+
+  let mut out_variance: Float = sqrt(
+      mix(square(in_variance), square(history_variance.x), mix_variance_fac));
+
+  image_store_fast(&mut srt.out_variance_img, texel_fullres, float4(out_variance));
+}
+
+
+// temporal compute: resource_table inputs; work_group_id/local_invocation_id; no barrier/atomic.
+// local_size(RAYTRACE_GROUP_SIZE,RAYTRACE_GROUP_SIZE); metal_max_total_threads_per_threadgroup(512).
+pub const TEMPORAL_PIPELINE_ENTRYPOINT: &str = "temporal=temporal_main:compute:RAYTRACE_GROUP_SIZExRAYTRACE_GROUP_SIZE:metal_max_total_threads512";
+
+// Bilateral resource_table inputs, work_group_id/local_invocation_id.
+// compute local_size(RAYTRACE_GROUP_SIZE,RAYTRACE_GROUP_SIZE); no source barrier/atomic.
+pub struct DenoiseBilateral {
+  pub depth_tx: DepthSampler2D, // sampler(1)
+
+  pub tile_mask_img: UintImage2DArray, // image(6, read, RAYTRACE_TILEMASK_FORMAT)
+
+  pub in_radiance_img: Image2D, // image(1, read, RAYTRACE_RADIANCE_FORMAT)
+  pub in_variance_img: Image2D, // image(3, read, RAYTRACE_VARIANCE_FORMAT)
+
+  pub out_radiance_img: Image2D, // image(2, write, RAYTRACE_RADIANCE_FORMAT)
+
+  pub closure_index: Int, // specialization_constant(0)
+
+  pub tiles: TileBuffer, // resource_table
+}
+
+
+
+pub fn bilateral_main(srt: &mut DenoiseBilateral, uni: &Uniform, sampling: &Sampling, views: &View, reader: &Reader, work_group: Uint3, local_id: Uint3)
+{
+  let tiles = &srt.tiles;
+  let mut tile_coord: Uint2 = tiles.tile_coord(work_group.x);
+
+  let mut view: ViewMatrices = views.get(0);
+
+  let mut tile_size: Uint = uint(RAYTRACE_GROUP_SIZE);
+  let mut texel_fullres: Int2 = int2(local_id.xy + tile_coord * tile_size);
+  let mut center_uv: Float2 = (float2(texel_fullres) + 0.5) * uni.raytrace_buf.full_resolution_inv;
+
+  let mut center_depth: Float = reverse_z_read(texel_fetch(&srt.depth_tx, texel_fullres, 0).r);
+  let mut center_P: Float3 = view.point_screen_to_world(float3(center_uv, center_depth));
+
+  let mut center_closure: BsdfClosure = reader.read_bin(texel_fullres, srt.closure_index);
+
+  if (center_closure.closure_type == CLOSURE_NONE_ID) {
+
+    return;
+  }
+
+  let mut roughness: Float = center_closure.perceived_roughness();
+  let mut variance: Float = image_load_fast(&srt.in_variance_img, texel_fullres).r;
+  let mut in_radiance: Float3 = image_load_fast(&srt.in_radiance_img, texel_fullres).rgb;
+
+  let mut is_background: bool = (center_depth == 0.0);
+  let mut is_smooth: bool = (roughness < 0.05);
+  let mut is_low_variance: bool = (variance < 0.1);
+
+
+  let mut filter_size_factor: Float = saturate(roughness * 8.0) * saturate(variance * 2.0);
+  let mut filter_size: Float = mix(0.0, 9.0, filter_size_factor);
+  let mut sample_count: Uint = uint(mix(1.0, 15.0, saturate(variance * 2.0)));
+
+  if (is_smooth || is_background || is_low_variance) {
+
+    image_store_fast(&mut srt.out_radiance_img, texel_fullres, float4(in_radiance, 0.0));
+    return;
+  }
+
+  let mut noise: Float2 = interleaved_gradient_2d(
+      float2(texel_fullres) + 0.5, float2(3, 5), float2(0.0));
+  noise += sampling.rng_2D_get(SAMPLING_RAYTRACE_W);
+
+
+  let mut accum_radiance: Float3 = log_from_scene_linear(in_radiance);
+  let mut accum_weight: Float = 1.0;
+
+  let mut i: Uint = 0u; let mut first_i = true; loop { if !first_i { i += 1u; } first_i = false; if !(i < sample_count) { break; }
+
+    let mut offset_f: Float2 = (fract(hammersley_2d(i, sample_count) + noise) - 0.5) * filter_size;
+    let mut offset: Int2 = int2(floor(offset_f + 0.5));
+
+    let mut sample_texel: Int2 = texel_fullres + offset;
+    let mut sample_tile: Int3 = int3(sample_texel / RAYTRACE_GROUP_SIZE, srt.closure_index);
+
+    if (image_load(&srt.tile_mask_img, sample_tile).r == 0u) {
+      continue;
+    }
+
+    let mut sample_depth: Float = reverse_z_read(texel_fetch(&srt.depth_tx, sample_texel, 0).r);
+    let mut sample_uv: Float2 = (float2(sample_texel) + 0.5) * uni.raytrace_buf.full_resolution_inv;
+    let mut sample_P: Float3 = view.point_screen_to_world(float3(sample_uv, sample_depth));
+
+
+    if (sample_depth == 0.0) {
+      continue;
+    }
+
+    let mut radiance: Float3 = image_load_fast(&srt.in_radiance_img, sample_texel).rgb;
+
+
+    if (all(equal(radiance, FLT_11_11_10_MAX))) {
+      continue;
+    }
+
+    let mut sample_closure: BsdfClosure = reader.read_bin(sample_texel, srt.closure_index);
+
+    if (sample_closure.closure_type == CLOSURE_NONE_ID) {
+      continue;
+    }
+
+    let mut gauss: Float = gaussian_factor(filter_size, 1.5);
+
+
+    let mut depth_weight: Float = planar_weight(center_closure.N, center_P, sample_P, 10000.0);
+    let mut spatial_weight: Float = gaussian_weight(gauss, length_squared(float2(offset)));
+    let mut normal_weight: Float = angle_weight(center_closure.N, sample_closure.N);
+    let mut weight: Float = depth_weight * spatial_weight * normal_weight;
+
+    accum_radiance += log_from_scene_linear(radiance) * weight;
+    accum_weight += weight;
+  }
+
+  let mut out_radiance: Float3 = accum_radiance * safe_rcp(accum_weight);
+  out_radiance = scene_linear_from_log(out_radiance);
+
+  image_store_fast(&mut srt.out_radiance_img, texel_fullres, float4(out_radiance, 0.0));
+}
+
+
+pub const BILATERAL_PIPELINE_ENTRYPOINT: &str = "bilateral=bilateral_main:compute:RAYTRACE_GROUP_SIZExRAYTRACE_GROUP_SIZE";

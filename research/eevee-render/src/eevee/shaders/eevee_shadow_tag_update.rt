@@ -1,0 +1,71 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/shaders/eevee_shadow_tag_update.bsl.hh
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+use super::gpu::*;
+use super::gpu_types::*;
+use super::gpu_intrinsics::*;
+use super::shared::*;
+use super::eevee_shadow_page_ops::{Tiles, TileMaps};
+use super::eevee_shadow_tilemap_lib::shadow_tile_offset;
+pub struct TagUpdate {
+    pub tilemap_count: Int, // push_constant
+    pub bounds_buf: [ObjectBounds], // storage(5, read)
+    pub resource_ids_buf: [Uint], // storage(6, read)
+}
+pub struct VertIn { pub pos: Float3 } // attribute(0)
+pub struct VertOut { pub tilemap_index: Uint } // flat
+pub trait TagUpdateInvocation: Invocation {
+    fn atomic_or_uint(&mut self, address: &mut Uint, value: Uint) -> Uint;
+}
+pub fn tag_update_vert(srt: &TagUpdate, tilemaps: &TileMaps, inst_per_tilemap_id: Int, v_in: &VertIn, v_out: &mut VertOut, out_position: &mut Float4) {
+    v_out.tilemap_index = uint_from_int(inst_per_tilemap_id) % uint_from_int(srt.tilemap_count);
+    let inst_id = uint_from_int(inst_per_tilemap_id) / uint_from_int(srt.tilemap_count);
+    let resource_id = srt.resource_ids_buf[inst_id] & 0x7FFFFFFFu;
+    let bounds = srt.bounds_buf[resource_id];
+    if !drw_bounds_are_valid(bounds) { *out_position = float4_splat(NAN_FLT); return; }
+    let tilemap = tilemaps.tilemaps_buf[v_out.tilemap_index];
+    if is_local_light(tilemap.light_type) {
+        let vs_center_z = transform_point(tilemap.viewmat, bounds.bounding_sphere.xyz).z;
+        if vs_center_z + bounds.bounding_sphere.w < -tilemap.clip_far { *out_position = float4_splat(NAN_FLT); return; }
+    }
+    let ls_N = v_in.pos;
+    let ls_P = max(float3_splat(0.0), v_in.pos);
+    let P = ls_P.x * bounds.bounding_corners[1].xyz + ls_P.y * bounds.bounding_corners[2].xyz + ls_P.z * bounds.bounding_corners[3].xyz + bounds.bounding_corners[0].xyz;
+    let N = ls_N.x * normalize(bounds.bounding_corners[1].xyz) + ls_N.y * normalize(bounds.bounding_corners[2].xyz) + ls_N.z * normalize(bounds.bounding_corners[3].xyz);
+    let vs_P = transform_point(tilemap.viewmat, P);
+    let vs_N = transform_direction(tilemap.viewmat, N);
+    let expand_dir = vs_N.xy;
+    *out_position = tilemap.winmat * float4_from_3(vs_P, 1.0);
+    let ndc_pixel_size = 2.0 / float_from_int(SHADOW_TILEMAP_RES);
+    out_position.xy += sign(expand_dir) * (ndc_pixel_size * out_position.w);
+    out_position.z *= 1e-5;
+}
+pub fn tag_update_frag<I: TagUpdateInvocation + Drop>(gpu: &mut I, tiles: &mut Tiles, tilemaps: &TileMaps, frag_coord: Float4, v_out: &VertOut) {
+    let tilemap = tilemaps.tilemaps_buf[v_out.tilemap_index];
+    let texel = uint2_from_float2(frag_coord.xy);
+    let tile_index = shadow_tile_offset(texel, tilemap.tiles_index, 0);
+    gpu.atomic_or_uint(&mut tiles.tiles_buf[tile_index], SHADOW_TAG_UPDATE);
+}
+pub fn tag_propagate<I: TagUpdateInvocation + Drop>(gpu: &mut I, tiles: &mut Tiles, tilemaps: &TileMaps, global_id: Uint3) {
+    let tilemap = tilemaps.tilemaps_buf[global_id.z];
+    let texel = global_id.xy;
+    let tile_index_lod0 = shadow_tile_offset(texel, tilemap.tiles_index, 0);
+    let mut tile_data = tiles.tiles_buf[tile_index_lod0];
+    let do_update = (tile_data & SHADOW_TAG_UPDATE) != 0u;
+    if do_update {
+        tile_data &= !SHADOW_TAG_UPDATE;
+        tile_data |= SHADOW_DO_UPDATE;
+        tiles.tiles_buf[tile_index_lod0] = tile_data;
+    }
+    if do_update {
+        let mut lod = 1;
+        while lod <= SHADOW_TILEMAP_LOD {
+            let tile_index = shadow_tile_offset(texel >> lod, tilemap.tiles_index, lod);
+            gpu.atomic_or_uint(&mut tiles.tiles_buf[tile_index], SHADOW_DO_UPDATE);
+            lod += 1;
+        }
+    }
+}
+// No source barriers. Stage inputs/outputs and storage-address atomics require lowering.
+pub const PIPELINE_ENTRYPOINTS: &str = "tag_update: graphic tag_update_vert/tag_update_frag; instance_index inst_per_tilemap_id; attribute(0) pos; flat tilemap_index; position out_position; frag_coord frag_coord; tag_update_propagate: compute tag_propagate; local_size(SHADOW_TILEMAP_RES, SHADOW_TILEMAP_RES); global_invocation_id global_id";

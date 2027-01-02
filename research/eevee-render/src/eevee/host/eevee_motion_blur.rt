@@ -1,0 +1,262 @@
+// SPDX-FileCopyrightText: 2021-2022 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/eevee_motion_blur.{hh,cc}
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+use super::dependencies::*;
+
+impl MotionBlurModule {
+    // cc190-267. Full source method; native pointer/pool adapters unresolved.
+    pub fn render(&mut self, view: &mut View, input_tx: GPUTexturePointerPointer, output_tx: GPUTexturePointerPointer) {
+        if !self.motion_blur_fx_enabled_ { return; }
+        let depth_tx = &self.inst_.render_buffers.depth_tx;
+        let extent = Int2::new(depth_tx.width(), depth_tx.height());
+        let tiles_extent = divide_ceil(extent, Int2::splat(MOTION_BLUR_TILE_SIZE));
+        if self.inst_.is_viewport() {
+            let delta = fabsf(self.inst_.velocity.step_time_delta_get(STEP_PREVIOUS, STEP_CURRENT));
+            if delta > 0.0 && !self.inst_.is_navigating {
+                self.data_.motion_scale = Float2::new(0.5, 0.5) * Float2::splat(self.shutter_time_ / delta);
+            } else {
+                self.data_.motion_scale = Float2::new(1.0, 0.0);
+                if self.was_navigating_ != self.inst_.is_navigating {
+                    self.was_navigating_ = self.inst_.is_navigating;
+                    return;
+                }
+            }
+            self.was_navigating_ = self.inst_.is_navigating;
+        } else {
+            self.data_.motion_scale = Float2::splat(1.0);
+        }
+        self.data_.motion_scale.y = -self.data_.motion_scale.y;
+        self.data_.target_size_inv = 1.0 / Float2::from(extent);
+        if self.inst_.camera.is_panoramic() {
+            let overscan = self.inst_.camera.data_get().panoramic_view_overscan;
+            let safety_factor = 0.7;
+            self.data_.motion_max_offset_px = (1.0 - 1.0 / overscan) * 0.5 * extent.x as f32 * safety_factor;
+        } else {
+            self.data_.motion_max_offset_px = length(Float2::from(extent));
+        }
+        self.data_.push_update();
+        self.input_color_tx_ = dereference_texture_pointer(Some(input_tx));
+        self.output_color_tx_ = dereference_texture_pointer(Some(output_tx));
+        self.dispatch_flatten_size_ = Int3::from_xy_z(tiles_extent, 1);
+        self.dispatch_dilate_size_ = Int3::from_xy_z(divide_ceil(tiles_extent, Int2::splat(MOTION_BLUR_GROUP_SIZE)), 1);
+        self.dispatch_gather_size_ = Int3::from_xy_z(divide_ceil(extent, Int2::splat(MOTION_BLUR_GROUP_SIZE)), 1);
+        GPU_debug_group_begin("Motion Blur");
+        self.tiles_tx_.acquire_2d(tiles_extent, TextureFormat::SFLOAT_16_16_16_16);
+        self.tile_indirection_buf_.clear_to_zero();
+        self.inst_.manager.submit(self.motion_blur_ps_, view);
+        self.tiles_tx_.release();
+        GPU_debug_group_end();
+        write_texture_pointer(input_tx, self.output_color_tx_);
+        write_texture_pointer(output_tx, self.input_color_tx_);
+    }
+}
+pub type MotionBlurDataBuf = UniformBuffer<MotionBlurData>;
+pub type MotionBlurTileIndirectionBuf = StorageBuffer<MotionBlurTileIndirection, true>;
+pub struct MotionBlurModule {
+    inst_: InstancePointer,
+    time_steps_: Vector<f32>,
+    initial_frame_: i32,
+    initial_subframe_: f32,
+    frame_time_: f32,
+    shutter_position_: i32,
+    shutter_time_: f32,
+    enabled_: bool,
+    motion_blur_fx_enabled_: bool,
+    was_navigating_: bool,
+    step_id_: i32,
+    tiles_tx_: TextureFromPool,
+    input_color_tx_: Option<GPUTexturePointer>,
+    output_color_tx_: Option<GPUTexturePointer>,
+    motion_blur_ps_: PassSimple,
+    tile_indirection_buf_: MotionBlurTileIndirectionBuf,
+    data_: MotionBlurDataBuf,
+    dispatch_flatten_size_: Int3,
+    dispatch_dilate_size_: Int3,
+    dispatch_gather_size_: Int3,
+    motion_blur_fx_enabled_: return,
+}
+impl MotionBlurModule {
+    pub fn construct_in_place(out: PlacementPointer<Self>, inst: InstancePointer) {
+        out.write_field("inst_", inst);
+        out.default_construct_field("time_steps_");
+        out.default_construct_field("initial_frame_");
+        out.default_construct_field("initial_subframe_");
+        out.default_construct_field("frame_time_");
+        out.default_construct_field("shutter_position_");
+        out.default_construct_field("shutter_time_");
+        out.write_field("enabled_", false);
+        out.write_field("motion_blur_fx_enabled_", false);
+        out.write_field("was_navigating_", false);
+        out.write_field("step_id_", 0);
+        out.default_construct_field("tiles_tx_");
+        out.write_field("input_color_tx_", None);
+        out.write_field("output_color_tx_", None);
+        out.write_field("motion_blur_ps_", PassSimple::new("MotionBlur"));
+        out.default_construct_field("tile_indirection_buf_");
+        out.default_construct_field("data_");
+        out.write_field("dispatch_flatten_size_", Int3::splat(0));
+        out.write_field("dispatch_dilate_size_", Int3::splat(0));
+        out.write_field("dispatch_gather_size_", Int3::splat(0));
+        out.default_construct_field("motion_blur_fx_enabled_");
+    }
+    // Explicitly empty source destructor body; actual member Drop unresolved.
+    pub fn destruct_body(&mut self) {}
+    pub fn postfx_enabled(&self) -> bool { self.motion_blur_fx_enabled_ }
+    // cc25-83. Complete method; native adapters unresolved.
+    pub fn init(&mut self) {
+  let scene = self.inst_.scene;
+  let view_layer = self.inst_.view_layer;
+
+  
+  self.enabled_ = (scene.r.mode & R_MBLUR) != 0 && (self.inst_.is_image_render || self.inst_.is_playback);
+  if (self.enabled_) {
+    self.enabled_ = (view_layer.layflag & SCE_LAY_MOTION_BLUR) != 0;
+  }
+
+  if (!self.enabled_) {
+    self.motion_blur_fx_enabled_ = false;
+    return;
+  }
+
+  
+  let steps_count = max_ii(1, scene.eevee.motion_blur_steps) * 2 + 1;
+
+  self.time_steps_.resize(steps_count);
+
+  self.initial_frame_ = scene.r.cfra;
+  self.initial_subframe_ = scene.r.subframe;
+  self.frame_time_ = self.initial_frame_ + self.initial_subframe_;
+  self.shutter_position_ = scene.r.motion_blur_position;
+  self.shutter_time_ = scene.r.motion_blur_shutter;
+
+  self.data_.depth_scale = scene.eevee.motion_blur_depth_scale;
+  self.motion_blur_fx_enabled_ = true; 
+
+  
+  if (self.inst_.is_viewport()) {
+    self.enabled_ = false;
+    return;
+  }
+
+  
+  BKE_curvemapping_changed(reinterpret_mut_curve_mapping_pointer(&scene.r.mblur_shutter_curve), false);
+
+  let mut cdf = Vector::<f32>::with_size(CM_TABLE);
+  Sampling::cdf_from_curvemapping(scene.r.mblur_shutter_curve, cdf);
+  Sampling::cdf_invert(cdf, self.time_steps_);
+
+  for time in self.time_steps_.iter_mut() {
+    *time = self.shutter_time_to_scene_time(*time);
+  }
+
+  self.step_id_ = 1;
+
+  if (self.motion_blur_fx_enabled_) {
+    
+    self.inst_.velocity.step_sync(STEP_PREVIOUS, self.time_steps_[0]);
+    self.inst_.velocity.step_sync(STEP_NEXT, self.time_steps_[2]);
+    
+  }
+  self.inst_.set_time(self.time_steps_[1]);
+    }
+    // cc85-106. Complete method; native adapters unresolved.
+    pub fn step(&mut self) {
+  if (!self.enabled_) {
+    return;
+  }
+
+  if (self.inst_.sampling.finished()) {
+    
+    RE_engine_frame_set(self.inst_.render, self.initial_frame_, self.initial_subframe_);
+  }
+  else if (self.inst_.sampling.do_render_sync()) {
+    
+    BLI_assert(self.time_steps_.size() > self.step_id_ + 2);
+    self.step_id_ += 2;
+
+    if (self.motion_blur_fx_enabled_) {
+      self.inst_.velocity.step_swap();
+      self.inst_.velocity.step_sync(STEP_NEXT, self.time_steps_[self.step_id_ + 1]);
+    }
+    self.inst_.set_time(self.time_steps_[self.step_id_]);
+  }
+    }
+    // cc108-127. Complete method; native adapters unresolved.
+    pub fn shutter_time_to_scene_time(&mut self, mut time: f32) -> f32 {
+  match self.shutter_position_ {
+    SCE_MB_START => {
+      
+      },
+    SCE_MB_CENTER => {
+      time -= 0.5;
+      },
+    SCE_MB_END => {
+      time -= 1.0;
+      },
+    _ => {
+      BLI_assert_msg(false, "Invalid motion blur position enum!");
+      },
+  }
+  time *= self.shutter_time_;
+  time += self.frame_time_;
+  return time;
+    }
+    // cc129-188. Complete method; native adapters unresolved.
+    pub fn sync(&mut self) {
+  
+  if (self.inst_.velocity.camera_changed_projection() ||
+      (self.inst_.is_viewport() && (self.inst_.camera.overscan_changed() || self.inst_.camera.camera_changed())))
+  {
+    self.motion_blur_fx_enabled_ = false;
+  }
+
+  if (!self.motion_blur_fx_enabled_) {
+    return;
+  }
+
+  let no_filter = GPUSamplerState::default_sampler();
+  let render_buffers = &self.inst_.render_buffers;
+
+  self.motion_blur_ps_.init();
+  self.motion_blur_ps_.bind_resources(self.inst_.velocity);
+  self.motion_blur_ps_.bind_resources(self.inst_.sampling);
+  {
+    
+    let sub = self.motion_blur_ps_.sub("TilesFlatten");
+    let vector_tx_format = self.inst_.render_buffers.vector_tx_format();
+    let shader = if vector_tx_format == TextureFormat::SFLOAT_16_16 { MOTION_BLUR_TILE_FLATTEN_RG } else { MOTION_BLUR_TILE_FLATTEN_RGBA };
+    sub.shader_set(self.inst_.shaders.static_shader_get(shader));
+    sub.bind_ubo("motion_blur_buf", self.data_);
+    sub.bind_texture("depth_tx", &render_buffers.depth_tx);
+    sub.bind_image("velocity_img", &render_buffers.vector_tx);
+    sub.bind_image("out_tiles_img", &self.tiles_tx_);
+    sub.dispatch(&self.dispatch_flatten_size_);
+    sub.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
+  }
+  {
+    
+    let sub = self.motion_blur_ps_.sub("TilesDilate");
+    sub.shader_set(self.inst_.shaders.static_shader_get(MOTION_BLUR_TILE_DILATE));
+    sub.bind_ssbo("tile_indirection_buf", self.tile_indirection_buf_);
+    sub.bind_image("in_tiles_img", &self.tiles_tx_);
+    sub.dispatch(&self.dispatch_dilate_size_);
+    sub.barrier(GPU_BARRIER_SHADER_STORAGE);
+  }
+  {
+    
+    let sub = self.motion_blur_ps_.sub("ConvolveGather");
+    sub.shader_set(self.inst_.shaders.static_shader_get(MOTION_BLUR_GATHER));
+    sub.bind_ubo("motion_blur_buf", self.data_);
+    sub.bind_ssbo("tile_indirection_buf", self.tile_indirection_buf_);
+    sub.bind_texture("depth_tx", &render_buffers.depth_tx, no_filter);
+    sub.bind_texture("velocity_tx", &render_buffers.vector_tx, no_filter);
+    sub.bind_texture("in_color_tx", &self.input_color_tx_, no_filter);
+    sub.bind_image("in_tiles_img", &self.tiles_tx_);
+    sub.bind_image("out_color_img", &self.output_color_tx_);
+
+    sub.dispatch(&self.dispatch_gather_size_);
+    sub.barrier(GPU_BARRIER_TEXTURE_FETCH);
+  }
+    }
+}

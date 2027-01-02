@@ -1,0 +1,247 @@
+// SPDX-FileCopyrightText: 2022-2023 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/shaders/eevee_depth_of_field_resolve.bsl.hh
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+// All6 enabled source items text-covered; GPU execution unverified.
+use super::gpu_types::*;
+use super::gpu_intrinsics::*;
+use super::shared::*;
+pub struct Resources {
+ pub accumulator: Accumulator, // resource_table
+ pub views: View, // resource_table
+ pub do_debug_color: bool, // specialization_constant(false), const
+ pub depth_tx: Sampler2DDepth, // sampler(0)
+ pub color_tx: Sampler2D, // sampler(1)
+ pub color_bg_tx: Sampler2D, // sampler(2)
+ pub color_fg_tx: Sampler2D, // sampler(3)
+ pub color_hole_fill_tx: Sampler2D, // sampler(4)
+ pub weight_bg_tx: Sampler2D, // sampler(7)
+ pub weight_fg_tx: Sampler2D, // sampler(8)
+ pub weight_hole_fill_tx: Sampler2D, // sampler(9)
+ pub stable_color_tx: Sampler2D, // sampler(10)
+ pub out_color_img: Image2D, // image(2, write, SFLOAT_16_16_16_16)
+ pub shared_max_slight_focus_abs_coc: Uint, // shared
+}
+impl Resources {
+pub fn slight_focus_coc_tile_get(&mut self, frag_coord: Float2, local_index: Uint) -> Float {
+    let mut local_abs_max = 0.0;
+    /* Sample in a cross (X) pattern. This covers all pixels over the whole tile, as long as
+     * dof_max_slight_focus_radius is less than the group size. */
+    for i in 0..4 {
+      let mut sample_uv = (frag_coord + quad_offsets[i] * 2.0 * dof_max_slight_focus_radius) /
+                         float2(texture_size(self.color_tx, 0));
+      let mut depth = reverse_z::read(texture_lod(self.depth_tx, sample_uv, 0.0).r);
+      let mut coc = dof_coc_from_depth(self.views, self.accumulator.dof_buf, sample_uv, depth);
+      coc = clamp(coc, -self.accumulator.dof_buf.coc_abs_max, self.accumulator.dof_buf.coc_abs_max);
+      if (abs(coc) < dof_max_slight_focus_radius) {
+        local_abs_max = max(local_abs_max, abs(coc));
+      }
+    }
+
+    if (local_index == 0) {
+      self.shared_max_slight_focus_abs_coc = floatBitsToUint(0.0);
+    }
+    barrier();
+    /* Use atomic reduce operation. */
+    atomic_max(&mut self.shared_max_slight_focus_abs_coc, floatBitsToUint(local_abs_max));
+    /* "Broadcast" result across all threads. */
+    barrier();
+
+    return uintBitsToFloat(self.shared_max_slight_focus_abs_coc);
+}
+}
+// GPU ABI/constructors/shared atomic/bitcast/sampler boundaries/synchronization/lowering/execution equivalence unverified.
+
+impl Resources {
+pub fn dof_neighborhood_clamp(&self, frag_coord: Float2, mut color: Float3, center_coc: Float, weight: Float) -> Float3 {
+    /* Stabilize color by clamping with the stable half res neighborhood. */
+    let mut neighbor_min: Float3 = source_uninitialized_float3(); let mut neighbor_max: Float3 = source_uninitialized_float3();
+    let corners = [float2(-1, -1), float2(1, -1), float2(-1, 1), float2(1, 1)];
+    for i in 0..4 {
+      /**
+       * Visit the 4 half-res texels around (and containing) the full-resolution texel.
+       * Here a diagram of a full-screen texel (f) in the bottom left corner of a half res texel.
+       * We sample the stable half-resolution texture at the 4 location denoted by (h).
+       * ┌───────┬───────┐
+       * │     h │     h │
+       * │       │       │
+       * │       │ f     │
+       * ├───────┼───────┤
+       * │     h │     h │
+       * │       │       │
+       * │       │       │
+       * └───────┴───────┘
+       */
+      let mut uv_sample = ((frag_coord + corners[i]) * 0.5) /
+                         float2(texture_size(self.stable_color_tx, 0));
+      /* Reminder: The content of this buffer is YCoCg + CoC. */
+      let mut ycocg_sample = texture_lod(self.stable_color_tx, uv_sample, 0.0).rgb;
+      neighbor_min = if i == 0 { ycocg_sample } else { min(neighbor_min, ycocg_sample) };
+      neighbor_max = if i == 0 { ycocg_sample } else { max(neighbor_max, ycocg_sample) };
+    }
+    /* Pad the bounds in the near in focus region to get back a bit of detail. */
+    let mut padding = 0.125 * saturate(1.0 - square(center_coc) / square(8.0));
+    neighbor_max += abs(neighbor_min) * padding;
+    neighbor_min -= abs(neighbor_min) * padding;
+    /* Progressively apply the clamp to avoid harsh transition. Also mask by weight. */
+    let mut fac = saturate(square(max(0.0, abs(center_coc) - 0.5)) * 4.0) * weight;
+    /* Clamp in YCoCg space to avoid too much color drift. */
+    color = colorspace::YCoCg_from_scene_linear(color);
+    color = mix(color, clamp(color, neighbor_min, neighbor_max), fac);
+    color = colorspace::scene_linear_from_YCoCg(color);
+    return color;
+}
+}
+
+pub fn comp_main(srt: &mut Resources, views: &View, tiles: &mut Tiles, global_id: Uint3, local_index: Uint) {
+  // Source accum aliases srt.accumulator; direct table access below.
+
+  let mut frag_coord = float2(global_id.xy) + 0.5;
+  let mut tile_co = int2(frag_coord / float(DOF_TILES_SIZE * 2));
+
+  let mut coc_tile = dof_coc_tile_load(tiles.in_tiles_fg_img, tiles.in_tiles_bg_img, tile_co);
+  let mut prediction = dof_coc_tile_prediction_get(coc_tile, true);
+
+  let mut uv = frag_coord / float2(texture_size(srt.color_tx, 0));
+  let mut uv_halfres = (frag_coord * 0.5) / float2(texture_size(srt.color_bg_tx, 0));
+
+  let mut slight_focus_max_coc = 0.0;
+  if (prediction.do_slight_focus) {
+    slight_focus_max_coc = srt.slight_focus_coc_tile_get(frag_coord, local_index);
+    prediction.do_slight_focus = slight_focus_max_coc >= 0.5;
+    if (prediction.do_slight_focus) {
+      prediction.do_focus = false;
+    }
+  }
+
+  if (prediction.do_focus) {
+    let mut depth = reverse_z::read(texture_lod(srt.depth_tx, uv, 0.0).r);
+    let mut center_coc = dof_coc_from_depth(views, srt.accumulator.dof_buf, uv, depth);
+    prediction.do_focus = abs(center_coc) <= 0.5;
+  }
+
+  let mut out_color = float4(0.0);
+  let mut weight = 0.0;
+
+  let mut layer_color: Float4 = source_uninitialized_float4();
+  let mut layer_weight: Float = source_uninitialized_float();
+
+  let mut hole_fill_color = float3(0.2, 0.1, 1.0);
+  let mut background_color = float3(0.1, 0.2, 1.0);
+  let mut slight_focus_color = float3(1.0, 0.2, 0.1);
+  let mut focus_color = float3(1.0, 1.0, 0.1);
+  let mut foreground_color = float3(0.2, 1.0, 0.1);
+
+  if (!no_hole_fill_pass && prediction.do_hole_fill) {
+    layer_color = texture_lod(srt.color_hole_fill_tx, uv_halfres, 0.0);
+    layer_weight = texture_lod(srt.weight_hole_fill_tx, uv_halfres, 0.0).r;
+    if (srt.do_debug_color) {
+      layer_color.rgb *= hole_fill_color;
+    }
+    out_color = layer_color * safe_rcp(layer_weight);
+    weight = float(layer_weight > 0.0);
+  }
+
+  if (!no_background_pass && prediction.do_background) {
+    layer_color = texture_lod(srt.color_bg_tx, uv_halfres, 0.0);
+    layer_weight = texture_lod(srt.weight_bg_tx, uv_halfres, 0.0).r;
+    if (srt.do_debug_color) {
+      layer_color.rgb *= background_color;
+    }
+    /* Always prefer background to hole_fill pass. */
+    layer_color *= safe_rcp(layer_weight);
+    layer_weight = float(layer_weight > 0.0);
+    /* Composite background. */
+    out_color = out_color * (1.0 - layer_weight) + layer_color;
+    weight = weight * (1.0 - layer_weight) + layer_weight;
+    /* Fill holes with the composited background. */
+    out_color *= safe_rcp(weight);
+    weight = float(weight > 0.0);
+  }
+
+  if (!no_slight_focus_pass && prediction.do_slight_focus) {
+    let mut center_coc: Float = source_uninitialized_float();
+    if (srt.accumulator.consts.use_lut) /* static_branch */ {
+      srt.accumulator.dof_slight_focus_gather(float2(global_id.xy) + 0.5,
+                                    srt.depth_tx,
+                                    srt.color_tx,
+                                    srt.accumulator.bokeh_lut_tx,
+                                    slight_focus_max_coc,
+                                    layer_color,
+                                    layer_weight,
+                                    center_coc);
+    }
+    else {
+      srt.accumulator.dof_slight_focus_gather(float2(global_id.xy) + 0.5,
+                                    srt.depth_tx,
+                                    srt.color_tx,
+                                    srt.color_tx, /* Dummy. */
+                                    slight_focus_max_coc,
+                                    layer_color,
+                                    layer_weight,
+                                    center_coc);
+    }
+
+    if (srt.do_debug_color) {
+      layer_color.rgb *= slight_focus_color;
+    }
+
+    /* Composite slight defocus. */
+    out_color = out_color * (1.0 - layer_weight) + layer_color;
+    weight = weight * (1.0 - layer_weight) + layer_weight;
+
+    // out_color.rgb = dof_neighborhood_clamp(frag_coord, out_color.rgb, center_coc, layer_weight);
+  }
+
+  if (!no_focus_pass && prediction.do_focus) {
+    layer_color = colorspace::safe_color(texture_lod(srt.color_tx, uv, 0.0));
+    layer_weight = 1.0;
+    if (srt.do_debug_color) {
+      layer_color.rgb *= focus_color;
+    }
+    /* Composite in focus. */
+    out_color = out_color * (1.0 - layer_weight) + layer_color;
+    weight = weight * (1.0 - layer_weight) + layer_weight;
+  }
+
+  if (!no_foreground_pass && prediction.do_foreground) {
+    layer_color = texture_lod(srt.color_fg_tx, uv_halfres, 0.0);
+    layer_weight = texture_lod(srt.weight_fg_tx, uv_halfres, 0.0).r;
+    if (srt.do_debug_color) {
+      layer_color.rgb *= foreground_color;
+    }
+    /* Composite foreground. */
+    out_color = out_color * (1.0 - layer_weight) + layer_color;
+  }
+
+  /* Fix float precision issue in alpha compositing. */
+  if (out_color.a > 0.99) {
+    out_color.a = 1.0;
+  }
+
+  if (debug_resolve_perf && prediction.do_slight_focus) {
+    out_color.rgb *= float3(1.0, 0.1, 0.1);
+  }
+
+  image_store(srt.out_color_img, int2(global_id.xy), out_color);
+}
+// comp_main compute local_size(DOF_RESOLVE_GROUP_SIZE, DOF_RESOLVE_GROUP_SIZE).
+// srt/views/tiles resource_table; global_id global_invocation_id; local_index local_invocation_index.
+// Explicit uninitialized contracts have no fallback bodies; accumulator table alias/lowering unverified.
+pub const SOURCE_PIPELINES: &str = r#"PipelineCompute eevee_depth_of_field_resolve_lut(eevee::dof::resolve::comp_main,
+                                                 eevee::dof::AccumulatorConstants{
+                                                     .is_hole_fill = false,
+                                                     .is_resolve = true,
+                                                     .is_foreground = false,
+                                                     .use_lut = true,
+                                                 });
+PipelineCompute eevee_depth_of_field_resolve_no_lut(eevee::dof::resolve::comp_main,
+                                                    eevee::dof::AccumulatorConstants{
+                                                        .is_hole_fill = false,
+                                                        .is_resolve = true,
+                                                        .is_foreground = false,
+                                                        .use_lut = false,
+                                                    });
+"#;
+// Both pipelines bind comp_main; AccumulatorConstants false/true/false and use_lut true/false preserved.
+// do_debug_color specialization remains false. GPU ABI/constructors/synchronization/lowering/execution equivalence unverified.

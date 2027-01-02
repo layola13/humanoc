@@ -1,0 +1,365 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/shaders/eevee_volume.bsl.hh
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+use super::gpu_types::*;
+use super::gpu_intrinsics::*;
+use super::shared::*;
+use super::eevee_volume_lib::*;
+use super::eevee_light_lib::*;
+use super::eevee_colorspace_lib::*;
+// Light/probe/shadow/SH/foreach bindings unresolved; no fallback implementations.
+pub const VOLUMETRIC_SHADOW_MAX_STEP: Float = 128.0;
+// scatter_main compute local_size(VOLUME_GROUP_SIZE,VOLUME_GROUP_SIZE,VOLUME_GROUP_SIZE).
+// integration_main compute local_size(VOLUME_INTEGRATION_GROUP_SIZE,VOLUME_INTEGRATION_GROUP_SIZE,1).
+// All entry reference parameters are resource_table except global_id global_invocation_id.
+// resolve_vert vertex_id + position; resolve_frag fragment frag_co frag_coord/out_frag out.
+// FragOut dual-source attachment0: radiance index0/transmittance index1.
+pub struct ScatterConstants {
+pub use_volume_light: bool, // compilation_constant
+}
+pub struct Scatter {
+pub constants: ScatterConstants, // resource_table
+pub uniforms: Uniform, // resource_table
+pub views_: View, // resource_table
+pub light_data: LightRenderData, // resource_table
+pub shadow_data: ShadowRenderData, // resource_table
+pub lightprobe_volume_data: LightprobeVolumeRenderData, // resource_table
+pub scattering_history_tx: Sampler3D, // sampler(0)
+pub extinction_history_tx: Sampler3D, // sampler(1)
+pub extinction_tx: Sampler3D, // sampler(9), condition(use_volume_light)
+pub out_scattering_img: Image3D, // image(5, write, UFLOAT_11_11_10)
+pub out_extinction_img: Image3D, // image(6, write, UFLOAT_11_11_10)
+}
+pub struct LightEvalCtx {
+pub radiance: Float3, // context field
+pub P: Float3, // context field
+pub V: Float3, // context field
+pub anisotropy: Float, // context field
+}
+pub struct Integrate {
+pub in_scattering_tx: Sampler3D, // sampler(0)
+pub in_extinction_tx: Sampler3D, // sampler(1)
+pub out_scattering_img: Image3D, // image(0, write, UFLOAT_11_11_10)
+pub out_transmittance_img: Image3D, // image(1, write, UFLOAT_11_11_10)
+}
+pub struct FragOut {
+pub radiance: Float4, // frag_color(0), index(0)
+pub transmittance: Float4, // frag_color(0), index(1)
+}
+pub fn volume_light(light: LightData, is_directional: bool, lv: LightVector) -> Float3 {
+  let mut power: Float = 1.0;
+  if (!is_directional) {
+    let mut light_radius: Float = light.local.local.shape_radius;
+
+    let mut d: Float = lv.dist;
+    let mut d_sqr: Float = square(d);
+    let mut r_sqr: Float = square(light_radius);
+
+
+    power = 2.0 / (d_sqr + r_sqr + d * sqrt(d_sqr + r_sqr));
+
+    if (light.type_ == LIGHT_RECT || light.type_ == LIGHT_ELLIPSE) {
+
+      power *= saturate(dot(light.z_axis(), lv.L));
+    }
+  }
+  return light.color * power_get(light, LIGHT_VOLUME) * power;
+
+}
+pub fn volume_shadow(uni: &Uniform, view: &ViewMatrices, unused: LightData, is_directional: bool, P: Float3, lv: LightVector, extinction_tx: &Sampler3D) -> Float3 {
+  if (uni.uniform_buf.volumes.shadow_steps == 0.0) {
+    return float3(1.0);
+  }
+
+
+  let mut dd: Float = lv.dist / uni.uniform_buf.volumes.shadow_steps;
+  let mut L: Float3 = lv.L * lv.dist / uni.uniform_buf.volumes.shadow_steps;
+
+  if (is_directional) {
+    if (is_panoramic(uni.uniform_buf.camera.type_)) {
+
+      let mut L_world: Float3 = lv.L * distance(P, view.position());
+      L = L_world / uni.uniform_buf.volumes.shadow_steps;
+      dd = length(L);
+    }
+    else {
+
+      let mut ndcP: Float3 = view.point_world_to_ndc(P);
+      let mut ndcL: Float3 = view.point_world_to_ndc(P + lv.L * lv.dist) - ndcP;
+
+      let mut ndc_frustum_isect: Float3 = ndcP + ndcL * line_unit_box_intersect_dist_safe(ndcP, ndcL);
+
+      L = view.point_ndc_to_world(ndc_frustum_isect) - P;
+      L /= uni.uniform_buf.volumes.shadow_steps;
+      dd = length(L);
+    }
+  }
+
+
+  let mut shadow: Float3 = float3(1.0);
+  let mut t: Float = 1.0; loop { if !(t < VOLUMETRIC_SHADOW_MAX_STEP && t <= uni.uniform_buf.volumes.shadow_steps) { break; }
+    let mut w_pos: Float3 = P + L * t;
+
+    let mut v_pos: Float3 = view.point_world_to_view(w_pos);
+    let mut volume_co: Float3 = volume_view_to_jitter(uni, view, v_pos);
+
+    let mut s_extinction: Float3 = texture(extinction_tx, volume_co).rgb;
+
+    shadow *= exp(-s_extinction * dd);
+    t += 1.0;
+  }
+  return shadow;
+
+}
+impl Scatter {
+pub fn volume_lightprobe_eval(&mut self, sampling: &Sampling, P: Float3, V: Float3, s_anisotropy: Float) -> Float3 {
+    let volume_data = &lightprobe_volume_data;
+    let uni = &uniforms;
+
+    let mut phase_sh: SphericalHarmonicL1Float4 = volume_phase_function_as_sh_L1(V, s_anisotropy);
+    let mut volume_radiance_sh: SphericalHarmonicL1Float4 = volume_data.sample_probe_no_bias(sampling, P);
+
+    let mut clamp_indirect: Float = uni.uniform_buf.clamp.volume_indirect;
+    volume_radiance_sh = clamp_energy(volume_radiance_sh, clamp_indirect);
+
+    return sh_dot(volume_radiance_sh, phase_sh).xyz;
+
+}
+}
+impl LightEvalCtx {
+pub fn light_eval_single(&mut self, srt: &mut Scatter, light: LightData, is_directional: bool) -> Float3 {
+    let srd = &mut srt.shadow_data;
+    let uni = &srt.uniforms;
+    let views = &srt.views_;
+
+
+    if (power_get(light, LIGHT_VOLUME) == 0.0) {
+      return float3(0);
+    }
+
+    let mut lv: LightVector = LightVector::get_shape_closest(light, is_directional, self.P);
+
+    let mut attenuation: Float = light_attenuation_volume(light, is_directional, lv);
+    if (attenuation < LIGHT_ATTENUATION_THRESHOLD) {
+      return float3(0);
+    }
+
+    let mut visibility: Float = attenuation;
+    if (light.tilemap_index != LIGHT_NO_SHADOW) {
+      let mut delta: Float = srd.shadow_sample(is_directional, light, self.P);
+      if (delta > 0.0) {
+        return float3(0);
+      }
+    }
+    visibility *= volume_phase_function(-self.V, lv.L, self.anisotropy);
+    if (visibility < LIGHT_ATTENUATION_THRESHOLD) {
+      return float3(0);
+    }
+
+    let mut Li: Float3 = volume_light(light, is_directional, lv) * visibility;
+
+    if (srt.constants.use_volume_light) /* GPU static_branch contract */ {
+      if (light.tilemap_index != LIGHT_NO_SHADOW) {
+        Li *= volume_shadow(uni, &views.get(0), light, is_directional, self.P, lv, &srt.extinction_tx);
+      }
+    }
+
+    return Li;
+
+}
+}
+impl LightEvalCtx {
+pub fn eval_directional(&mut self, srd: &mut Scatter, unused: Uint, light: LightData) {
+    self.radiance += self.light_eval_single(srd, light, true);
+
+}
+}
+impl LightEvalCtx {
+pub fn eval_local(&mut self, srd: &mut Scatter, unused: Uint, light: LightData) {
+    self.radiance += self.light_eval_single(srd, light, false);
+
+}
+}
+pub fn scatter_main(srt: &mut Scatter, uni: &Uniform, views: &View, sampling: &Sampling, props: &mut UnifiedVolumeProperties, global_id: Uint3) {
+  let mut froxel: Int3 = int3(global_id);
+
+  if (any(greater_than_equal(froxel, uni.uniform_buf.volumes.tex_size))) {
+    return;
+  }
+
+  let mut view: ViewMatrices = views.get(0);
+
+
+  let mut scattering: Float3 = image_load_fast(&props.in_emission_img, froxel).rgb;
+  let mut extinction: Float3 = image_load_fast(&props.in_extinction_img, froxel).rgb;
+
+  let mut s_scattering: Float3 = image_load_fast(&props.in_scattering_img, froxel).rgb;
+
+  let mut offset: Float = sampling.rng_1D_get(SAMPLING_VOLUME_W);
+  let mut jitter: Float = volume_froxel_jitter(froxel.xy, offset);
+  let mut uvw: Float3 = (float3(froxel) + float3(0.5, 0.5, 0.5 - jitter)) *
+               uni.uniform_buf.volumes.inv_tex_size;
+  let mut vP: Float3 = volume_jitter_to_view(uni, view, uvw);
+
+  let mut P: Float3 = view.point_view_to_world(vP);
+  let mut V: Float3 = view.world_incident_vector(P);
+
+  let mut phase: Float = image_load_fast(&props.in_phase_img, froxel).r;
+  let mut phase_weight: Float = image_load_fast(&props.in_phase_weight_img, froxel).r;
+
+  let mut s_anisotropy: Float = phase / max(1.0, phase_weight);
+
+  let mut direct_radiance: Float3 = float3(0.0);
+
+  if (srt.constants.use_volume_light) /* GPU static_branch contract */ {
+    if (reduce_max(s_scattering) > 0.0) {
+      let mut ctx = LightEvalCtx {
+          radiance: float3(0.0),
+          P: P,
+          V: V,
+          anisotropy: s_anisotropy,
+      };
+
+      let mut pixel: Float2 = ((float2(froxel.xy) + 0.5) * uni.uniform_buf.volumes.inv_tex_size.xy) *
+                     uni.uniform_buf.volumes.main_view_extent;
+
+      light_foreach_visible_volume(&srt.light_data, pixel, vP.z, &mut ctx, srt);
+      direct_radiance = ctx.radiance;
+    }
+  }
+
+  let mut indirect_radiance: Float3 = srt.volume_lightprobe_eval(sampling, P, V, s_anisotropy).xyz;
+
+  direct_radiance *= s_scattering;
+  indirect_radiance *= s_scattering;
+
+  let mut clamp_direct: Float = uni.uniform_buf.clamp.volume_direct;
+  let mut clamp_indirect: Float = uni.uniform_buf.clamp.volume_indirect;
+  direct_radiance = brightness_clamp_max(direct_radiance, clamp_direct);
+  indirect_radiance = brightness_clamp_max(indirect_radiance, clamp_indirect);
+
+  direct_radiance *= uni.uniform_buf.clamp.direct_scale;
+  indirect_radiance *= uni.uniform_buf.clamp.indirect_scale;
+
+  scattering += direct_radiance + indirect_radiance;
+
+  if (uni.uniform_buf.volumes.history_opacity > 0.0) {
+
+    let mut uvw_history: Float3 = volume_history_uvw_get(uni, view, froxel);
+    if (uvw_history.x != -1.0) {
+      let mut scattering_history: Float3 = texture(&srt.scattering_history_tx, uvw_history).rgb;
+      let mut extinction_history: Float3 = texture(&srt.extinction_history_tx, uvw_history).rgb;
+      scattering = mix(scattering, scattering_history, uni.uniform_buf.volumes.history_opacity);
+      extinction = mix(extinction, extinction_history, uni.uniform_buf.volumes.history_opacity);
+    }
+  }
+
+
+  if (any(isnan(scattering)) || any(isnan(extinction))) {
+    scattering = float3(0.0);
+    extinction = float3(0.0);
+  }
+
+  image_store_fast(&mut srt.out_scattering_img, froxel, float4(scattering, 1.0));
+  image_store_fast(&mut srt.out_extinction_img, froxel, float4(extinction, 1.0));
+
+}
+pub fn integration_main(srt: &mut Integrate, views: &View, uni: &Uniform, global_id: Uint3) {
+  let mut texel: Int2 = int2(global_id.xy);
+
+  if (any(greater_than_equal(texel, uni.uniform_buf.volumes.tex_size.xy))) {
+    return;
+  }
+
+  let mut view: ViewMatrices = views.get(0);
+
+
+  let mut scattering: Float3 = float3(0.0);
+  let mut transmittance: Float3 = float3(1.0);
+
+
+  let mut uvw: Float3 = (float3(float2(texel), 0.0) + float3(0.5, 0.5, 0.0)) *
+               uni.uniform_buf.volumes.inv_tex_size;
+  let mut view_cell: Float3 = volume_jitter_to_view(uni, view, uvw);
+
+  let mut uses_radial_depth: bool = volume_uses_radial_depth(uni);
+
+  let mut prev_ray_len: Float = undefined_float();
+  let mut orig_ray_len: Float = 1.0;
+  if (uses_radial_depth) {
+
+    prev_ray_len = -volume_z_to_view_z(uni, view, 0.0);
+  }
+  else if (view.is_perspective()) {
+    prev_ray_len = length(view_cell);
+    orig_ray_len = prev_ray_len / view_cell.z;
+  }
+  else {
+    prev_ray_len = view_cell.z;
+  }
+
+  let mut i = 0; while i <= uni.uniform_buf.volumes.tex_size.z {
+    let mut froxel: Int3 = int3(texel, i);
+
+    let mut froxel_scattering: Float3 = texel_fetch(&srt.in_scattering_tx, froxel, 0).rgb;
+    let mut extinction: Float3 = texel_fetch(&srt.in_extinction_tx, froxel, 0).rgb;
+
+    let mut step_len: Float = undefined_float();
+    if (uses_radial_depth) {
+      let mut ray_len: Float = -volume_z_to_view_z(
+          uni, view, (float(i) + 1.0) * uni.uniform_buf.volumes.inv_tex_size.z);
+      step_len = abs(ray_len - prev_ray_len);
+      prev_ray_len = ray_len;
+    }
+    else {
+      let mut cell_depth: Float = volume_z_to_view_z(
+          uni, view, (float(i) + 1.0) * uni.uniform_buf.volumes.inv_tex_size.z);
+      let mut ray_len: Float = orig_ray_len * cell_depth;
+
+
+      step_len = abs(ray_len - prev_ray_len);
+      prev_ray_len = ray_len;
+    }
+    let mut froxel_transmittance: Float3 = exp(-extinction * step_len);
+
+    let mut froxel_opacity: Float3 = 1.0 - froxel_transmittance;
+    let mut froxel_step_opacity: Float3 = froxel_opacity * safe_rcp(extinction);
+
+
+    let mut is_invalid_extinction: Bool3 = equal(extinction, float3(0.0));
+    froxel_step_opacity = mix(froxel_step_opacity, float3(step_len), is_invalid_extinction);
+
+
+    froxel_scattering = froxel_scattering * froxel_step_opacity;
+
+
+    scattering += transmittance * froxel_scattering;
+    transmittance *= froxel_transmittance;
+
+    image_store_fast(&mut srt.out_scattering_img, froxel, float4(scattering, 1.0));
+    image_store_fast(&mut srt.out_transmittance_img, froxel, float4(transmittance, 1.0));
+    i += 1;
+  }
+
+}
+pub fn resolve_vert(vert_id: Int, out_position: &mut Float4) {
+  fullscreen_vertex(vert_id, out_position);
+
+}
+pub fn resolve_frag(uni: &Uniform, volumes: &UnifiedVolumeData, render_passes: &mut RenderPassOutput, hiz: &HiZ, frag_co: Float4, out_frag: &mut FragOut) {
+  let mut uvs: Float2 = frag_co.xy * uni.uniform_buf.volumes.main_view_extent_inv;
+  let mut scene_depth: Float = texel_fetch(&hiz.hiz_tx, int2(frag_co.xy), 0).r;
+
+  let mut vol: VolumeResolveSample = volumes.resolve(float3(uvs, scene_depth));
+
+  out_frag.radiance = float4(vol.scattering, 0.0);
+  out_frag.transmittance = float4(vol.transmittance, saturate(average(vol.transmittance)));
+
+  render_passes.store_color(
+      int2(frag_co.xy), uni.uniform_buf.render_pass.volume_light_id, float4(vol.scattering, 1.0));
+
+}
+// Explicit source foreach_visible<volume::LightEvalCtx,volume::Scatter> instance; adapter unresolved.
+pub const FOREACH_INSTANCE: &str = "light::foreach_visible<LightEvalCtx,Scatter>";
+pub const PIPELINES: &str = "scatter=scatter_main:use_volume_light=false;scatter_with_lights=scatter_main:use_volume_light=true;integration=integration_main;resolve=resolve_vert+resolve_frag;all:light_closure_count_reflect=1,light_closure_count_transmit=1";

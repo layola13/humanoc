@@ -1,0 +1,141 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/shaders/eevee_shadow_page_ops.bsl.hh
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+use super::gpu::*;
+use super::gpu_types::{Uint, Uint2, Int};
+use super::gpu_intrinsics::{splat_uint3, splat_uint2, uint2, int_from_uint, gpu_assert};
+use super::shared::{ShadowTileData, ShadowTileMapData, ShadowStatistics, ShadowPagesInfoData, SHADOW_MAX_PAGE};
+use super::shared::{shadow_page_pack, shadow_page_unpack, shadow_tile_pack, shadow_tile_unpack};
+pub const MAX_PAGE: Uint = SHADOW_MAX_PAGE;
+// Unsized arrays below are GPU storage views, NOT owned host allocations.
+#[derive(Drop)]
+pub struct TileMaps { pub tilemaps_buf: [ShadowTileMapData] } // storage(8,read_write)
+#[derive(Drop)]
+pub struct Tiles { pub tiles_buf: [Uint] } // storage(9,read_write)
+#[derive(Drop)]
+pub struct Statistics { pub statistics_buf: ShadowStatistics } // storage(7,read_write)
+pub trait PageOpsInvocation: Invocation {
+    // Return old value. References MUST lower to the actual storage-buffer address.
+    fn atomic_add_int(&mut self, target: &mut Int, value: Int) -> Int;
+    fn atomic_add_uint(&mut self, target: &mut Uint, value: Uint) -> Uint;
+}
+#[derive(Drop)]
+pub struct PageAllocator {
+    pub pages_infos_buf: ShadowPagesInfoData, // storage(2,read_write)
+    pub tiles_buf: [Uint], // storage(1,read_write)
+    pub pages_free_buf: [Uint], // storage(3,read_write)
+    pub pages_cached_buf: [Uint2], // storage(4,read_write), ring buffer
+}
+impl PageAllocator {
+    pub fn page_free<I: PageOpsInvocation + Drop>(&mut self, gpu: &mut I, tile: &mut ShadowTileData) {
+        gpu_assert(tile.is_allocated);
+        let index = gpu.atomic_add_int(&mut self.pages_infos_buf.page_free_count, 1);
+        gpu_assert(index < int_from_uint(MAX_PAGE));
+        self.pages_free_buf[index] = shadow_page_pack(tile.page);
+        tile.page = splat_uint3(~0u);
+        tile.is_cached = false;
+        tile.is_allocated = false;
+    }
+    pub fn page_alloc<I: PageOpsInvocation + Drop>(&mut self, gpu: &mut I, tile: &mut ShadowTileData) {
+        gpu_assert(!tile.is_allocated);
+        let index = gpu.atomic_add_int(&mut self.pages_infos_buf.page_free_count, -1) - 1;
+        if index < 0 { return; }
+        tile.page = shadow_page_unpack(self.pages_free_buf[index]);
+        tile.is_allocated = true;
+        tile.do_update = true;
+        self.pages_free_buf[index] = ~0u;
+    }
+    pub fn page_cache_append<I: PageOpsInvocation + Drop>(&mut self, gpu: &mut I, tile: &mut ShadowTileData, tile_index: Uint) {
+        gpu_assert(tile.is_allocated);
+        let index = gpu.atomic_add_uint(&mut self.pages_infos_buf.page_cached_next, 1u) % MAX_PAGE;
+        self.pages_cached_buf[index] = uint2(shadow_page_pack(tile.page), tile_index);
+        tile.page = splat_uint3(~0u);
+        tile.cache_index = index;
+        tile.is_cached = true;
+        tile.is_allocated = false;
+    }
+    pub fn page_cache_remove(&mut self, tile: &mut ShadowTileData) {
+        gpu_assert(!tile.is_allocated);
+        gpu_assert(tile.is_cached);
+        let index = tile.cache_index;
+        tile.page = shadow_page_unpack(self.pages_cached_buf[index].x);
+        tile.cache_index = ~0u;
+        tile.is_cached = false;
+        tile.is_allocated = true;
+        self.pages_cached_buf[index] = splat_uint2(~0u);
+    }
+    pub fn page_cache_update_page_ref(&mut self, page_index: Uint, new_page_index: Uint) {
+        let tile_index = self.pages_cached_buf[page_index].y;
+        let mut tile = shadow_tile_unpack(self.tiles_buf[tile_index]);
+        tile.cache_index = new_page_index;
+        self.tiles_buf[tile_index] = shadow_tile_pack(tile);
+    }
+    fn page_cache_update_tile_ref(&mut self, page_index: Uint, new_tile_index: Uint) {
+        self.pages_cached_buf[page_index].y = new_tile_index;
+    }
+    fn find_first_valid(&self, src: &mut Uint, dst: Uint) {
+        let mut i = *src;
+        while i < dst {
+            if self.pages_cached_buf[i % MAX_PAGE].x != ~0u { *src = i; return; }
+            i += 1u;
+        }
+        *src = dst;
+    }
+    fn free_cached_page<I: PageOpsInvocation + Drop>(&mut self, gpu: &mut I, page_index: Uint) {
+        let tile_index = self.pages_cached_buf[page_index].y;
+        let mut tile = shadow_tile_unpack(self.tiles_buf[tile_index]);
+        self.page_cache_remove(&mut tile);
+        self.page_free(gpu, &mut tile);
+        self.tiles_buf[tile_index] = shadow_tile_pack(tile);
+    }
+    fn check_heap_integrity(&self, start: Int, size: Int, invalid_val: Uint) -> bool {
+        let mut result = true;
+        let mut i = 0;
+        while i < int_from_uint(MAX_PAGE) {
+            if i >= start && i < start + size { result = result && self.pages_free_buf[i] != invalid_val; }
+            else { result = result && self.pages_free_buf[i] == invalid_val; }
+            i += 1;
+        }
+        result
+    }
+    pub fn defrag<I: PageOpsInvocation + Drop>(&mut self, gpu: &mut I) {
+        let mut additional_pages = self.pages_infos_buf.page_alloc_count - self.pages_infos_buf.page_free_count;
+        let mut src = self.pages_infos_buf.page_cached_start;
+        let mut end = self.pages_infos_buf.page_cached_end;
+        self.find_first_valid(&mut src, end);
+        // Source #if 0 integrity printf blocks intentionally inactive.
+        while additional_pages > 0 && src < end {
+            self.free_cached_page(gpu, src % MAX_PAGE);
+            self.find_first_valid(&mut src, end);
+            additional_pages -= 1;
+        }
+        let is_empty = src == end;
+        if !is_empty {
+            let mut dst = end - 1u;
+            while dst > src {
+                if self.pages_cached_buf[dst % MAX_PAGE].x != ~0u { dst -= 1u; continue; }
+                self.page_cache_update_page_ref(src % MAX_PAGE, dst % MAX_PAGE);
+                self.pages_cached_buf[dst % MAX_PAGE] = self.pages_cached_buf[src % MAX_PAGE];
+                self.pages_cached_buf[src % MAX_PAGE] = splat_uint2(~0u);
+                self.find_first_valid(&mut src, dst);
+                dst -= 1u;
+            }
+        }
+        end = self.pages_infos_buf.page_cached_next;
+        while additional_pages > 0 && src < end {
+            self.free_cached_page(gpu, src % MAX_PAGE);
+            additional_pages -= 1;
+            src += 1u;
+        }
+        self.pages_infos_buf.page_cached_start = src;
+        self.pages_infos_buf.page_cached_end = end;
+        self.pages_infos_buf.page_alloc_count = 0;
+        // Strict >, not >=; do not modulo cursors (full ring must not become empty).
+        if self.pages_infos_buf.page_cached_start > MAX_PAGE {
+            self.pages_infos_buf.page_cached_next -= MAX_PAGE;
+            self.pages_infos_buf.page_cached_start -= MAX_PAGE;
+            self.pages_infos_buf.page_cached_end -= MAX_PAGE;
+        }
+    }
+}

@@ -1,0 +1,256 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/shaders/eevee_bxdf_microfacet.bsl.hh
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+// All active source items transcribed; GPU dependencies remain unresolved.
+use super::gpu::*;
+use super::gpu_intrinsics::{M_PI, BSDF_ROUGHNESS_THRESHOLD, reflect, refract, float3,
+    float3_xy_z, float3_yz_z, normalize_and_get_length, length, length_squared,
+    mix, max, safe_normalize, safe_rcp, is_equal, bool_to_float};
+use super::eevee_bxdf_types::{BsdfSample, BsdfEval};
+use super::eevee_thickness_lib::Thickness;
+use super::eevee_bxdf_types::{BsdfClosure, BsdfInterface, LightProbeRay, LightEvalContext};
+use super::shared::{UtilityTexture, LtcData, Ray, LIGHT_SPECULAR, LIGHT_TRANSMISSION,
+    CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID};
+use super::gpu_intrinsics::{splat3, float4, sqrt_fast, inversesqrt};
+#[derive(Drop)]
+pub struct GGX {}
+impl GGX {
+    pub fn D(NH: Float, a2: Float) -> Float {
+        let NH2 = square(NH);
+        a2 / (M_PI * square((1.0 - NH2) + a2 * NH2))
+    }
+    pub fn smith_G1(NX: Float, a2: Float) -> Float {
+        2.0 / (1.0 + sqrt(1.0 + a2 * (1.0 / square(NX) - 1.0)))
+    }
+    pub fn sample_reflection(rand: Float3, Vt: Float3, alpha: Float, do_clamp: bool) -> BsdfSample {
+        if do_clamp && alpha < square(BSDF_ROUGHNESS_THRESHOLD) {
+            return BsdfSample { pdf: 1e6, direction: reflect(-Vt, float3(0.0, 0.0, 1.0)) };
+        }
+        let Vt_alpha = alpha * Vt.xy();
+        let (Vh, Vh_norm) = normalize_and_get_length(float3_xy_z(Vt_alpha, Vt.z));
+        let a2 = square(alpha);
+        let s2 = square(1.0 + length(Vt.xy()));
+        let k = (1.0 - a2) * s2 / (s2 + a2 * square(Vt.z));
+        let cos_theta = mix(-Vh.z * k, 1.0, rand.x);
+        let sin_theta = sqrt(saturate(1.0 - square(cos_theta)));
+        let Lh = float3_yz_z(sin_theta * rand.yz(), cos_theta);
+        let Hh = Vh + Lh;
+        let Ht = normalize(float3_xy_z(alpha * Hh.xy(), max(0.0, Hh.z)));
+        let D = Self::D(saturate(Ht.z), a2);
+        let pdf = if Vt.z >= 0.0 { D / (2.0 * (k * Vt.z + Vh_norm)) } else {
+            let len_Vt_alpha_sqr = length_squared(Vt_alpha);
+            let t = sqrt(len_Vt_alpha_sqr + square(Vt.z));
+            D * (t - Vt.z) / (2.0 * len_Vt_alpha_sqr)
+        };
+        BsdfSample { direction: reflect(-Vt, Ht), pdf }
+    }
+    pub fn eval_reflection(N: Float3, L: Float3, V: Float3, mut alpha: Float, do_clamp: bool) -> BsdfEval {
+        let NV = dot(N, V);
+        // Upstream NV <= 0 early return is inside #if 0 and deliberately NOT active.
+        let H = safe_normalize(L + V);
+        if do_clamp { alpha = max(1e-3, alpha); }
+        let a2 = square(alpha);
+        let NV2 = square(NV);
+        let one_minus_NV2 = saturate(1.0 - NV2);
+        let s2 = square(1.0 + sqrt(one_minus_NV2));
+        let len_ai_sqr = a2 * one_minus_NV2;
+        let t = sqrt(len_ai_sqr + NV2);
+        let mut pdf = if NV >= 0.0 {
+            let k = (1.0 - a2) * s2 / (s2 + a2 * NV2);
+            1.0 / (2.0 * (k * NV + t))
+        } else { (t - NV) / (2.0 * len_ai_sqr) };
+        let mut NH = dot(N, H);
+        let mut NL = dot(N, L);
+        if do_clamp { NH = max(NH, 1e-8); NL = max(NL, 1e-8); }
+        let D = Self::D(NH, a2);
+        let G_V = Self::smith_G1(NV, a2);
+        let G_L = Self::smith_G1(NL, a2);
+        let mut throughput = (0.25 * G_V * G_L) / NV;
+        let weight = throughput / pdf;
+        // D multiplication order is part of upstream numerical-stability semantics.
+        throughput *= D;
+        pdf *= D;
+        BsdfEval { throughput, pdf, weight }
+    }
+    // Source out G_V is returned together with Ht, not discarded.
+    pub fn sample_vndf(rand: Float3, Vt: Float3, alpha: Float) -> (Float3, Float) {
+        let Vh = normalize(float3_xy_z(alpha * Vt.xy(), Vt.z));
+        let G_V = 2.0 * Vh.z / (1.0 + Vh.z);
+        let cos_theta = mix(-Vh.z, 1.0, rand.x);
+        let sin_theta = sqrt(saturate(1.0 - square(cos_theta)));
+        let Lh = float3_yz_z(sin_theta * rand.yz(), cos_theta);
+        let Hh = Vh + Lh;
+        (normalize(float3_xy_z(alpha * Hh.xy(), max(0.0, Hh.z))), G_V)
+    }
+    pub fn sample_refraction(rand: Float3, Vt: Float3, alpha: Float, mut ior: Float,
+        thickness: Thickness, do_clamp: bool) -> BsdfSample {
+        if thickness.value() != 0.0 { ior = 1.0 / ior; }
+        if do_clamp && alpha < square(BSDF_ROUGHNESS_THRESHOLD) {
+            return BsdfSample { pdf: 1e6, direction: refract(-Vt, float3(0.0, 0.0, 1.0), 1.0 / ior) };
+        }
+        let (Ht, G_V) = Self::sample_vndf(rand, Vt, alpha);
+        let Lt = refract(-Vt, Ht, 1.0 / ior);
+        let D = Self::D(saturate(Ht.z), square(alpha));
+        let VH = dot(Vt, Ht);
+        let LH = dot(Lt, Ht);
+        let Ht2 = square(ior * LH + VH);
+        let pdf = D * G_V * abs(VH * LH) * square(ior) / (Vt.z * Ht2);
+        BsdfSample { direction: Lt, pdf }
+    }
+    pub fn eval_refraction(N: Float3, L: Float3, V: Float3, mut alpha: Float,
+        mut ior: Float, thickness: Thickness, do_clamp: bool) -> BsdfEval {
+        if thickness.value() != 0.0 { ior = 1.0 / ior; }
+        let LV = dot(L, V);
+        if do_clamp && is_equal(ior, 1.0, 1e-4) {
+            let throughput = bool_to_float(is_equal(LV, -1.0, 1e-3));
+            return BsdfEval { throughput, pdf: 1e6, weight: throughput };
+        }
+        let valid = if ior < 1.0 { LV < -ior } else { LV * ior < -1.0 };
+        if !valid { return BsdfEval { throughput: 0.0, pdf: 0.0, weight: 0.0 }; }
+        let mut H = ior * L + V;
+        H = if ior < 1.0 { H } else { -H };
+        let inv_len_H = safe_rcp(length(H));
+        H *= inv_len_H;
+        let mut NL = dot(N, -L);
+        let mut NH = dot(N, H);
+        let NV = dot(N, V);
+        if do_clamp { NL = max(NL, 1e-8); NH = max(NH, 1e-8); alpha = max(1e-3, alpha); }
+        let a2 = square(alpha);
+        let G_V = Self::smith_G1(NV, a2);
+        let G_L = Self::smith_G1(NL, a2);
+        let D = Self::D(NH, a2);
+        let VH = saturate(dot(V, H));
+        let LH = saturate(dot(-L, H));
+        let pdf = (D * G_V * VH * LH * square(ior * inv_len_H)) / NV;
+        BsdfEval { pdf, throughput: pdf * G_L, weight: G_L }
+    }
+}
+#[derive(Drop)]
+pub struct BsdfMicrofacetReflect { pub color: Float3, pub N: Float3, pub roughness: Float }
+impl BsdfMicrofacetReflect {
+    pub fn unpack(cl: BsdfClosure) -> Self { Self { color: cl.color, N: cl.N, roughness: cl.data.x } }
+    pub fn dominant_direction(N: Float3, V: Float3, roughness: Float) -> Float3 {
+        let m = square(roughness);
+        let R = -reflect(V, N);
+        let smoothness = 1.0 - m;
+        let fac = smoothness * (sqrt(smoothness) + m);
+        normalize(mix(N, R, fac))
+    }
+}
+impl BsdfInterface for BsdfMicrofacetReflect {
+    fn sample(&self, rand: Float3, Vt: Float3, _thickness: Thickness) -> BsdfSample {
+        GGX::sample_reflection(rand, Vt, square(self.roughness), true)
+    }
+    fn eval(&self, V: Float3, L: Float3, _thickness: Thickness) -> BsdfEval {
+        GGX::eval_reflection(self.N, L, V, square(self.roughness), true)
+    }
+    fn lightprobe_ray(&self, V: Float3, _thickness: Thickness) -> LightProbeRay {
+        LightProbeRay { perceptual_roughness: self.roughness,
+            dominant_direction: Self::dominant_direction(self.N, V, self.roughness) }
+    }
+    fn light_eval_context(&self, util_tx: &UtilityTexture, V: Float3, _thickness: Thickness) -> LightEvalContext {
+        let cos_theta = dot(self.N, V);
+        LightEvalContext { N: self.N, lighting_type: LIGHT_SPECULAR,
+            ltc_data_packed: LtcData::sample_ggx_lut(util_tx, self.N, V, cos_theta, self.roughness).pack(),
+            light_shadowed: splat3(0.0), light_unshadowed: splat3(0.0) }
+    }
+    fn perceived_roughness(&self) -> Float { self.roughness }
+}
+#[derive(Drop)]
+pub struct BsdfMicrofacetRefract { pub color: Float3, pub N: Float3, pub roughness: Float, pub ior: Float }
+impl BsdfMicrofacetRefract {
+    pub fn unpack(cl: BsdfClosure) -> Self {
+        Self { color: cl.color, N: cl.N, roughness: cl.data.x, ior: cl.data.y }
+    }
+    pub fn pack(&self) -> BsdfClosure {
+        BsdfClosure { color: self.color, N: self.N,
+            closure_type: CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID,
+            data: float4(self.roughness, self.ior, 0.0, 0.0) }
+    }
+    pub fn context_amend(&mut self, V: &mut Float3, thickness: Thickness) {
+        if thickness.value() != 0.0 {
+            let L = self.dominant_direction(self.N, *V, 1.0 / self.ior, self.perceived_roughness());
+            self.N = -thickness.shape_intersect(self.N, L).hit_N;
+            *V = -L;
+        }
+    }
+    pub fn ray_amend(&self, V: Float3, mut ray: Ray, thickness: Thickness) -> Ray {
+        if thickness.value() != 0.0 {
+            let L = self.dominant_direction(self.N, V, 1.0 / self.ior, self.perceived_roughness());
+            ray.origin += thickness.shape_intersect(self.N, L).hit_P;
+        }
+        ray
+    }
+    fn dominant_direction(&self, N: Float3, V: Float3, eta: Float, perceptual_roughness: Float) -> Float3 {
+        let m = square(perceptual_roughness);
+        let R = refract(-V, N, eta);
+        let smoothness = 1.0 - m;
+        let fac = smoothness * (sqrt(smoothness) + m);
+        let D = mix(-N, R, fac);
+        let D_len_sqr = dot(D, D);
+        if D_len_sqr > 0.0 { D * inversesqrt(D_len_sqr) } else { splat3(0.0) }
+    }
+    fn eta(&self, thickness: Thickness) -> Float {
+        if thickness.value() != 0.0 { self.ior } else { 1.0 / self.ior }
+    }
+}
+impl BsdfInterface for BsdfMicrofacetRefract {
+    fn sample(&self, rand: Float3, Vt: Float3, thickness: Thickness) -> BsdfSample {
+        GGX::sample_refraction(rand, Vt, square(self.roughness), self.ior, thickness, true)
+    }
+    fn eval(&self, V: Float3, L: Float3, thickness: Thickness) -> BsdfEval {
+        GGX::eval_refraction(self.N, L, V, square(self.roughness), self.ior, thickness, true)
+    }
+    fn lightprobe_ray(&self, V: Float3, thickness: Thickness) -> LightProbeRay {
+        let perceptual_roughness = self.perceived_roughness();
+        LightProbeRay { perceptual_roughness,
+            dominant_direction: self.dominant_direction(self.N, V, self.eta(thickness), perceptual_roughness) }
+    }
+    fn light_eval_context(&self, util_tx: &UtilityTexture, mut V: Float3, thickness: Thickness) -> LightEvalContext {
+        let perceptual_roughness = self.perceived_roughness();
+        let mut N_tmp = self.N;
+        if thickness.value() != 0.0 {
+            let L = self.dominant_direction(self.N, V, 1.0 / self.ior, perceptual_roughness);
+            N_tmp = -thickness.shape_intersect(self.N, L).hit_N;
+            V = -L;
+        }
+        let R = refract(-V, N_tmp, self.eta(thickness));
+        let cos_theta = dot(-N_tmp, R);
+        LightEvalContext { N: -N_tmp, lighting_type: LIGHT_TRANSMISSION,
+            ltc_data_packed: LtcData::sample_ggx_lut(util_tx, -N_tmp, V, cos_theta, perceptual_roughness).pack(),
+            light_shadowed: splat3(0.0), light_unshadowed: splat3(0.0) }
+    }
+    fn perceived_roughness(&self) -> Float {
+        self.roughness * sqrt_fast(if self.ior > 1.0 { 1.0 - 1.0 / self.ior }
+            else { saturate(1.0 - self.ior) * 0.64 })
+    }
+}
+#[derive(Drop)]
+pub struct BsdfThinGlassTransmission { pub color: Float3, pub N: Float3, pub roughness: Float }
+impl BsdfThinGlassTransmission {
+    pub fn unpack(cl: BsdfClosure) -> Self { Self { color: cl.color, N: cl.N, roughness: cl.data.x } }
+}
+impl BsdfInterface for BsdfThinGlassTransmission {
+    fn sample(&self, rand: Float3, Vt: Float3, _thickness: Thickness) -> BsdfSample {
+        let mut samp = GGX::sample_reflection(rand, Vt, square(self.roughness), true);
+        samp.direction.z = -samp.direction.z;
+        samp
+    }
+    fn eval(&self, V: Float3, L: Float3, _thickness: Thickness) -> BsdfEval {
+        let V_flipped = reflect(V, self.N);
+        GGX::eval_reflection(-self.N, L, V_flipped, square(self.roughness), true)
+    }
+    fn lightprobe_ray(&self, V: Float3, _thickness: Thickness) -> LightProbeRay {
+        let V_flipped = reflect(V, self.N);
+        LightProbeRay { perceptual_roughness: self.roughness,
+            dominant_direction: BsdfMicrofacetReflect::dominant_direction(-self.N, V_flipped, self.roughness) }
+    }
+    fn light_eval_context(&self, util_tx: &UtilityTexture, V: Float3, _thickness: Thickness) -> LightEvalContext {
+        let cos_theta = dot(self.N, V);
+        LightEvalContext { N: -self.N, lighting_type: LIGHT_TRANSMISSION,
+            ltc_data_packed: LtcData::sample_ggx_lut(util_tx, -self.N, V, cos_theta, self.roughness).pack(),
+            light_shadowed: splat3(0.0), light_unshadowed: splat3(0.0) }
+    }
+    fn perceived_roughness(&self) -> Float { self.roughness }
+}

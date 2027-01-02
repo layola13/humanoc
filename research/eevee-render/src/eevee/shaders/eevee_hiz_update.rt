@@ -1,0 +1,199 @@
+// SPDX-FileCopyrightText: 2022-2023 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/shaders/eevee_hiz_update.bsl.hh
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+// All7 enabled source items text-covered; GPU execution unverified.
+use super::gpu_types::*;
+use super::gpu_intrinsics::*;
+use super::shared::*;
+pub struct Update {
+ pub update_mip_0: bool, // specialization_constant(true)
+ pub use_layer: bool, // compilation_constant
+ pub depth_tx: Sampler2DDepth, // sampler(0), condition(!use_layer)
+ pub depth_layered_tx: Sampler2DArrayDepth, // sampler(0), condition(use_layer)
+ pub layer_id: Int, // push_constant, condition(use_layer)
+ pub finished_tile_counter: Uint, // storage(0, read_write), GPU reference
+ pub out_mip_0: Image2D, // image(0, write, SFLOAT_32)
+ pub out_mip_1: Image2D, // image(1, write, SFLOAT_32)
+ pub out_mip_2: Image2D, // image(2, write, SFLOAT_32)
+ pub out_mip_3: Image2D, // image(3, write, SFLOAT_32)
+ pub out_mip_4: Image2D, // image(4, write, SFLOAT_32)
+ pub out_mip_5: Image2D, // image(5, read_write_coherent, SFLOAT_32)
+ pub out_mip_6: Image2D, // image(6, write, SFLOAT_32)
+ pub local_depths: [[Float; HIZ_GROUP_SIZE]; HIZ_GROUP_SIZE], // shared, [y][x]
+ pub local_elect: bool, // shared
+}
+impl Update {
+pub fn load_local_depths(&self, mut pixel: Int2) -> Float4 {
+    pixel *= 2;
+    return float4(self.local_depths[pixel.y + 1][pixel.x + 0],
+                  self.local_depths[pixel.y + 1][pixel.x + 1],
+                  self.local_depths[pixel.y + 0][pixel.x + 1],
+                  self.local_depths[pixel.y + 0][pixel.x + 0]);
+
+}
+}
+impl Update {
+pub fn store_local_depth(&mut self, pixel: Int2, depth: Float) {
+    self.local_depths[pixel.y][pixel.x] = depth;
+
+}
+}
+impl Update {
+pub fn elect_tile(&mut self, local_id: Uint2, num_groups: Uint2) -> bool {
+    self.local_elect = false;
+    barrier();
+
+    let last_block_counter_value = num_groups.x * num_groups.y - 1;
+    let thread_id = local_id.y * HIZ_GROUP_SIZE + local_id.x;
+
+    if (thread_id == 0) {
+      let block_counter = atomic_add(&mut self.finished_tile_counter, 1);
+      let block_elect = block_counter >= last_block_counter_value;
+      self.local_elect = block_elect;
+    }
+
+    barrier();
+    return self.local_elect;
+
+}
+}
+// Shared/storage/image views require GPU lowering: ordinary host fields are not an ABI implementation.
+// No substitute stage, default constructor or bounds guard; helper barrier order is exact.
+// GPU ABI/constructors/shared aliasing/atomics/barrier scheduling/lowering/execution equivalence unverified.
+
+// compute local_size(HIZ_GROUP_SIZE,HIZ_GROUP_SIZE); srt resource_table.
+// local_id local_invocation_id; group_id work_group_id; num_groups num_work_groups.
+// static_branch is compile-time use_layer; uninitialized Float4 contract has no default body.
+pub fn update_main(srt: &mut Update, local_id: Uint3, group_id: Uint3, num_groups: Uint3) {
+  let mut local_px = int2(local_id.xy);
+  /* Bottom left corner of the kernel. */
+  let mut kernel_origin = int2(HIZ_GROUP_SIZE * group_id.xy);
+
+  /* Copy level 0. */
+  let mut src_px = int2(kernel_origin + local_px) * 2;
+  let mut samp: Float4 = source_uninitialized_float4();
+
+  if (srt.use_layer) /* static_branch */ {
+    let mut samp_co = float2(src_px + 1) / float2(texture_size(srt.depth_layered_tx, 0).xy);
+    samp = texture_gather(srt.depth_layered_tx, float3(samp_co, float(srt.layer_id)));
+  }
+  else {
+    let mut samp_co = float2(src_px + 1) / float2(texture_size(srt.depth_tx, 0));
+    samp = texture_gather(srt.depth_tx, samp_co);
+  }
+
+  samp = reverse_z::read(samp);
+
+  if (srt.update_mip_0) {
+    image_store_fast(srt.out_mip_0, src_px + int2(0, 1), samp.xxxx);
+    image_store_fast(srt.out_mip_0, src_px + int2(1, 1), samp.yyyy);
+    image_store_fast(srt.out_mip_0, src_px + int2(1, 0), samp.zzzz);
+    image_store_fast(srt.out_mip_0, src_px + int2(0, 0), samp.wwww);
+  }
+
+  /* Level 1. (No load) */
+  let mut max_depth = reduce_max(samp);
+  let mut dst_px = int2(kernel_origin + local_px);
+  image_store_fast(srt.out_mip_1, dst_px, float4(max_depth));
+  srt.store_local_depth(local_px, max_depth);
+
+  /* Level 2. */
+  {
+    barrier(); /* Wait for previous writes to finish. */
+    let mut active_thread = all(less_than(uint2(local_px), uint2(HIZ_GROUP_SIZE) >> uint(1)));
+    if (active_thread) {
+      max_depth = reduce_max(srt.load_local_depths(local_px));
+      dst_px = int2((kernel_origin >> 1) + local_px);
+      image_store_fast(srt.out_mip_2, dst_px, float4(max_depth));
+    }
+    barrier(); /* Wait for previous reads to finish. */
+    if (active_thread) {
+      srt.store_local_depth(local_px, max_depth);
+    }
+  }
+  /* Level 3. */
+  {
+    barrier(); /* Wait for previous writes to finish. */
+    let mut active_thread = all(less_than(uint2(local_px), uint2(HIZ_GROUP_SIZE) >> uint(2)));
+    if (active_thread) {
+      max_depth = reduce_max(srt.load_local_depths(local_px));
+      dst_px = int2((kernel_origin >> 2) + local_px);
+      image_store_fast(srt.out_mip_3, dst_px, float4(max_depth));
+    }
+    barrier(); /* Wait for previous reads to finish. */
+    if (active_thread) {
+      srt.store_local_depth(local_px, max_depth);
+    }
+  }
+  /* Level 4. */
+  {
+    barrier(); /* Wait for previous writes to finish. */
+    let mut active_thread = all(less_than(uint2(local_px), uint2(HIZ_GROUP_SIZE) >> uint(3)));
+    if (active_thread) {
+      max_depth = reduce_max(srt.load_local_depths(local_px));
+      dst_px = int2((kernel_origin >> 3) + local_px);
+      image_store_fast(srt.out_mip_4, dst_px, float4(max_depth));
+    }
+    barrier(); /* Wait for previous reads to finish. */
+    if (active_thread) {
+      srt.store_local_depth(local_px, max_depth);
+    }
+  }
+  /* Level 5. */
+  {
+    barrier(); /* Wait for previous writes to finish. */
+    let mut active_thread = all(less_than(uint2(local_px), uint2(HIZ_GROUP_SIZE) >> uint(4)));
+    if (active_thread) {
+      max_depth = reduce_max(srt.load_local_depths(local_px));
+      dst_px = int2((kernel_origin >> 4) + local_px);
+      image_store_fast(srt.out_mip_5, dst_px, float4(max_depth));
+    }
+    barrier(); /* Wait for previous reads to finish. */
+    if (active_thread) {
+      srt.store_local_depth(local_px, max_depth);
+    }
+  }
+
+  /* Elect a single tile to handle the remaining LOD. */
+  if (!srt.elect_tile(local_id.xy, num_groups.xy)) {
+    return;
+  }
+  /* Reset for next dispatch. */
+  srt.finished_tile_counter = 0;
+
+  /* Wait on the completion of all memory accesses to out_mip_5. */
+  memory_barrier();
+  barrier();
+
+  let mut iter = divide_ceil(image_size(srt.out_mip_5), int2(HIZ_GROUP_SIZE * 2));
+  let mut image_border = image_size(srt.out_mip_5) - 1;
+  for y in 0..iter.y {
+    for x in 0..iter.x {
+      /* Load result of the other work groups. */
+      kernel_origin = int2(HIZ_GROUP_SIZE) * int2(x, y);
+      src_px = int2(kernel_origin + local_px) * 2;
+      let mut samp: Float4 = source_uninitialized_float4();
+      samp.x = image_load_fast(srt.out_mip_5, min(src_px + int2(0, 1), image_border)).x;
+      samp.y = image_load_fast(srt.out_mip_5, min(src_px + int2(1, 1), image_border)).x;
+      samp.z = image_load_fast(srt.out_mip_5, min(src_px + int2(1, 0), image_border)).x;
+      samp.w = image_load_fast(srt.out_mip_5, min(src_px + int2(0, 0), image_border)).x;
+      /* Level 6. */
+      let mut max_depth = reduce_max(samp);
+      let mut dst_px = int2(kernel_origin + local_px);
+      image_store_fast(srt.out_mip_6, dst_px, float4(max_depth));
+      srt.store_local_depth(local_px, max_depth);
+
+      /* Level 7 requires barriers inside a non-uniform control flow. */
+      // downsample_level(out_mip_7, 1);
+
+      /* Limited by OpenGL maximum of 8 image slot. */
+      // downsample_level(out_mip_8, 2);
+      // downsample_level(out_mip_9, 3);
+      // downsample_level(out_mip_10, 4);
+    }
+  }
+}
+// PipelineCompute outside GLSL_CPP_STUBS, same stage; specialization update_mip_0 defaults true.
+pub const PIPELINES: &str = "eevee_hiz_update=eevee::hiz::update_main:compute,use_layer=false;eevee_hiz_update_layer=eevee::hiz::update_main:compute,use_layer=true";
+// GPU ABI/constructors/shared aliases/synchronization/lowering/execution equivalence unverified.

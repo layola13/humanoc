@@ -1,0 +1,117 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/shaders/eevee_gbuffer_read.bsl.hh
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+use super::gpu::*;
+use super::gpu_types::{Uint, Int3, Uint4, UintSampler2DArray, Sampler2DArray};
+use super::gpu_intrinsics::{int3_xy_z, uint_to_int, min, splat3,
+    undefined_float4};
+use super::eevee_gbuffer_types::*;
+use super::eevee_bxdf_types::BsdfClosure;
+use super::eevee_thickness_lib::Thickness;
+use super::shared::CLOSURE_NONE_ID;
+// undefined_float4 must lower to source uninitialized/undefined GPU data, never zeros.
+pub fn unpack_closure(cl_in: ClosurePacking) -> BsdfClosure {
+    let mut cl = BsdfClosure { closure_type: mode_to_closure_type(cl_in.mode),
+        color: closure_color_unpack(cl_in.data0), N: cl_in.N, data: undefined_float4() };
+    match cl_in.mode {
+        GBUF_REFLECTION => Reflection::unpack_additional(&mut cl, cl_in.data1),
+        GBUF_REFLECTION_COLORLESS => ReflectionColorless::unpack_additional(&mut cl, cl_in.data0),
+        GBUF_REFRACTION => Refraction::unpack_additional(&mut cl, cl_in.data1),
+        GBUF_REFRACTION_COLORLESS => RefractionColorless::unpack_additional(&mut cl, cl_in.data0),
+        GBUF_THIN_REFRACTION => ThinRefraction::unpack_additional(&mut cl, cl_in.data1),
+        GBUF_THIN_REFRACTION_COLORLESS => ThinRefractionColorless::unpack_additional(&mut cl, cl_in.data0),
+        GBUF_SUBSURFACE => Subsurface::unpack_additional(&mut cl, cl_in.data1),
+        GBUF_OREN_NAYAR => OrenNayar::unpack_additional(&mut cl, cl_in.data1),
+        GBUF_SHEEN => Sheen::unpack_additional(&mut cl, cl_in.data1),
+        _ => {}, // Source switch has no work for diffuse/unlit/translucent/none.
+    }
+    cl
+}
+#[derive(Drop)]
+pub struct Layers { pub layer: [BsdfClosure; 3], pub header: Header }
+impl Layers {
+    pub fn surface_N(&self) -> Float3 { self.layer[0].N }
+    pub fn has_any_closure(&self) -> bool { self.layer[0].closure_type != CLOSURE_NONE_ID }
+    pub fn has_no_closure(&self) -> bool { self.layer[0].closure_type == CLOSURE_NONE_ID }
+}
+pub trait ReaderInvocation: Invocation {
+    fn texel_fetch_array(&mut self, sampler: &Sampler2DArray, texel: Int3, lod: i32) -> Float4;
+    fn texel_fetch_uint_array(&mut self, sampler: &UintSampler2DArray, texel: Int3, lod: i32) -> Uint4;
+    fn texture_size_array(&mut self, sampler: &Sampler2DArray, lod: i32) -> Int3;
+    // Specialization condition GPU_NVIDIA && GPU_OPENGL, not a host fallback.
+    fn nvidia_opengl_workaround(&self) -> bool;
+}
+#[derive(Drop)]
+pub struct Reader {
+    // sampler(GBUF_HEADER_TEX_SLOT), sampler(GBUF_CLOSURE_TEX_SLOT), sampler(GBUF_NORMAL_TEX_SLOT).
+    pub gbuf_header_tx: UintSampler2DArray,
+    pub gbuf_closure_tx: Sampler2DArray,
+    pub gbuf_normal_tx: Sampler2DArray,
+}
+impl Reader {
+    pub fn fetch_object_id<I: ReaderInvocation + Drop>(&self, gpu: &mut I, texel: Int2) -> Uint {
+        gpu.texel_fetch_uint_array(&self.gbuf_header_tx, int3_xy_z(texel, 1), 0).x
+    }
+    pub fn fetch_data<I: ReaderInvocation + Drop>(&self, gpu: &mut I, texel: Int2, mut layer: Uint) -> Float4 {
+        if gpu.nvidia_opengl_workaround() { layer = min(layer, 9999); }
+        gpu.texel_fetch_array(&self.gbuf_closure_tx, int3_xy_z(texel, uint_to_int(layer)), 0)
+    }
+    pub fn fetch_normal<I: ReaderInvocation + Drop>(&self, gpu: &mut I, texel: Int2, mut layer: Uint) -> Float4 {
+        if gpu.nvidia_opengl_workaround() { layer = min(layer, 9999); }
+        gpu.texel_fetch_array(&self.gbuf_normal_tx, int3_xy_z(texel, uint_to_int(layer)), 0)
+    }
+    pub fn fetch_additional_data<I: ReaderInvocation + Drop>(&self, gpu: &mut I, texel: Int2) -> Float4 {
+        let layer = gpu.texture_size_array(&self.gbuf_normal_tx, 0).z - 1;
+        gpu.texel_fetch_array(&self.gbuf_normal_tx, int3_xy_z(texel, layer), 0)
+    }
+    pub fn read_layer<I: ReaderInvocation + Drop>(&self, gpu: &mut I, normal_id: Uint,
+        closure_len: Uint, bin_mode: GBufferMode, texel: Int2, layer_id: Uint) -> BsdfClosure {
+        if bin_mode == GBUF_NONE {
+            // Source designated aggregate initializes omitted members to zero here ONLY.
+            return BsdfClosure { closure_type: CLOSURE_NONE_ID, color: splat3(0.0), N: splat3(0.0), data: splat4(0.0) };
+        }
+        let packed_N = self.fetch_normal(gpu, texel, normal_id).xy();
+        let mut cl_in = ClosurePacking { mode: bin_mode, N: normal_unpack(packed_N),
+            data0: self.fetch_data(gpu, texel, layer_id), data1: undefined_float4() };
+        if cl_in.use_data1() { cl_in.data1 = self.fetch_data(gpu, texel, layer_id + closure_len); }
+        unpack_closure(cl_in)
+    }
+    pub fn read_header<I: ReaderInvocation + Drop>(&self, gpu: &mut I, texel: Int2) -> Header {
+        Header::from_data(gpu.texel_fetch_uint_array(&self.gbuf_header_tx, int3_xy_z(texel, 0), 0).x)
+    }
+    pub fn read_layers<I: ReaderInvocation + Drop>(&self, gpu: &mut I, texel: Int2) -> Layers {
+        let header = self.read_header(gpu, texel);
+        let layer_types = header.bin_types_per_layer();
+        let closure_count = header.closure_len();
+        // Source unroll loop i=0..3 expanded, preserving fetch order.
+        let layer0 = self.read_layer(gpu, header.tangent_space_id(0), closure_count, layer_types.x, texel, 0);
+        let layer1 = self.read_layer(gpu, header.tangent_space_id(1), closure_count, layer_types.y, texel, 1);
+        let layer2 = self.read_layer(gpu, header.tangent_space_id(2), closure_count, layer_types.z, texel, 2);
+        Layers { header, layer: [layer0, layer1, layer2] }
+    }
+    // Source read_bin(Header,int2,uchar) overload.
+    pub fn read_bin_with_header<I: ReaderInvocation + Drop>(&self, gpu: &mut I, header: Header,
+        texel: Int2, bin_index: Uint) -> BsdfClosure {
+        let bin_mode = header.bin_type(bin_index);
+        let layer_id = header.bin_to_layer(bin_index);
+        let normal_id = header.tangent_space_id(layer_id);
+        let closure_count = header.closure_len();
+        self.read_layer(gpu, normal_id, closure_count, bin_mode, texel, layer_id)
+    }
+    pub fn read_bin<I: ReaderInvocation + Drop>(&self, gpu: &mut I, texel: Int2, bin_index: Uint) -> BsdfClosure {
+        let header = self.read_header(gpu, texel);
+        self.read_bin_with_header(gpu, header, texel, bin_index)
+    }
+    pub fn read_thickness<I: ReaderInvocation + Drop>(&self, gpu: &mut I, header: Header, texel: Int2) -> Thickness {
+        if !header.has_additional_data() { return Thickness::zero(); }
+        let data_packed = self.fetch_additional_data(gpu, texel).xy();
+        AdditionalInfo::unpack(data_packed).thickness
+    }
+    pub fn read_normal<I: ReaderInvocation + Drop>(&self, gpu: &mut I, texel: Int2) -> Float3 {
+        normal_unpack(self.fetch_normal(gpu, texel, 0).xy())
+    }
+    pub fn read_object_id<I: ReaderInvocation + Drop>(&self, gpu: &mut I, texel: Int2) -> Uint {
+        self.fetch_object_id(gpu, texel)
+    }
+}

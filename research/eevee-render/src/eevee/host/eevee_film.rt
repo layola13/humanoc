@@ -1,0 +1,626 @@
+// SPDX-FileCopyrightText: 2021 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/eevee_film.{hh,cc}
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+// Partial behavior transcription; shared layouts and GPU interfaces unresolved.
+use super::dependencies::*;
+
+// cc:1053-1088. Fallbacks are explicit upstream returns, not runtime success shims.
+fn get_write_pass_shader_type(pass: eViewLayerEEVEEPassType) -> eShaderType {
+    match pass {
+        EEVEE_RENDER_PASS_COMBINED => { return FILM_PASS_CONVERT_COMBINED; }
+        EEVEE_RENDER_PASS_DEPTH => { return FILM_PASS_CONVERT_DEPTH; }
+        _ => {},
+    }
+    match Film::pass_storage_type(pass) {
+        PASS_STORAGE_VALUE | PASS_STORAGE_DENOISING_DEPTH => { return FILM_PASS_CONVERT_VALUE; }
+        PASS_STORAGE_COLOR => { return FILM_PASS_CONVERT_COLOR; }
+        PASS_STORAGE_CRYPTOMATTE => { return FILM_PASS_CONVERT_CRYPTOMATTE; }
+        _ => {},
+    }
+    FILM_PASS_CONVERT_VALUE
+}
+fn get_aov_write_pass_shader_type(aov: ViewLayerAOVPointer) -> eShaderType {
+    match aov.type_ {
+        AOV_TYPE_VALUE => { return FILM_PASS_CONVERT_VALUE; }
+        AOV_TYPE_COLOR => { return FILM_PASS_CONVERT_COLOR; }
+        _ => {},
+    }
+    FILM_PASS_CONVERT_VALUE
+}
+impl Film {
+    // cc:1008-1025. Caller owns GPU_texture_read allocation; no free/resize here.
+    // Preserve null input propagation and in-place float4->float3 forward compaction.
+    pub fn read_pass(&mut self, pass: eViewLayerEEVEEPassType, layer_offset: i32) -> FloatPointer {
+        let tx = self.get_pass_texture(pass, layer_offset);
+        GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE);
+        let result = static_float_pointer(GPU_texture_read(tx, GPU_DATA_FLOAT, 0));
+        if Self::pass_is_float3(pass) {
+            for px in 0..(GPU_texture_width(tx) * GPU_texture_height(tx)) {
+                let tmp = reinterpret_float3_pointer(result.offset(px * 4)).read();
+                reinterpret_float3_pointer(result).offset(px).write(tmp);
+            }
+        }
+        result
+    }
+    // cc:1027-1049. No additional layer bounds checks upstream.
+    pub fn get_pass_texture(&mut self, pass: eViewLayerEEVEEPassType, layer_offset: i32) -> Option<GPUTexturePointer> {
+        let storage = Self::pass_storage_type(pass); let value = storage == PASS_STORAGE_VALUE;
+        let crypto = storage == PASS_STORAGE_CRYPTOMATTE;
+        let accum = if pass == EEVEE_RENDER_PASS_COMBINED { self.combined_tx_.current() }
+            else if pass == EEVEE_RENDER_PASS_DEPTH { &mut self.depth_tx_ }
+            else if pass == EEVEE_RENDER_PASS_DENOISING_DEPTH { &mut self.denoising_depth_tx_ }
+            else if crypto { &mut self.cryptomatte_tx_ }
+            else if value { &mut self.value_accum_tx_ } else { &mut self.color_accum_tx_ };
+        let index = self.pass_id_get(pass); if index == -1 { return None; }
+        accum.ensure_layer_views(); Some(accum.layer_view(index + layer_offset))
+    }
+    // cc:1090-1160. Temporary passes submitted inside the critical section.
+    pub fn write_viewport_compositor_passes(&mut self) {
+        self.cryptomatte_sort(); DRW_submission_start();
+        for i in 0..(EEVEE_RENDER_PASS_MAX_BIT + 1) {
+            let pass = (self.viewport_compositor_enabled_passes_ & (1 << i)) as eViewLayerEEVEEPassType;
+            if pass == 0 { continue; }
+            let names = Self::pass_to_render_pass_names(pass, self.inst_.view_layer);
+            for offset in 0..names.size() {
+                let tx = self.get_pass_texture(pass, offset as i32); if tx.is_none() { continue; }
+                let name = names[offset].c_str(); let output = DRW_viewport_pass_texture_get(name);
+                output.acquire_2d(self.display_extent, GPU_texture_format(tx), GPU_TEXTURE_USAGE_GENERAL, 1);
+                let mut write = PassSimple::new("Film.WriteViewportCompositorPass");
+                let shader = get_write_pass_shader_type(pass); write.shader_set(self.inst_.shaders.static_shader_get(shader));
+                write.push_constant("offset", self.data_.offset); write.bind_texture("input_tx", tx); write.bind_image("output_img", output);
+                write.barrier(GPU_BARRIER_TEXTURE_FETCH); write.dispatch(divide_ceil(self.display_extent, Int2::splat(FILM_GROUP_SIZE)));
+                self.inst_.manager.submit(write);
+            }
+        }
+        for aov in self.inst_.view_layer.aovs.iter() {
+            if aov.flag & AOV_CONFLICT != 0 { continue; }
+            let tx = self.get_aov_texture(pointer_of(aov)); if tx.is_none() { continue; }
+            let output = DRW_viewport_pass_texture_get(aov.name);
+            output.acquire_2d(self.display_extent, GPU_texture_format(tx), GPU_TEXTURE_USAGE_GENERAL, 1);
+            let mut write = PassSimple::new("Film.WriteViewportCompositorPass");
+            let shader = get_aov_write_pass_shader_type(pointer_of(aov)); write.shader_set(self.inst_.shaders.static_shader_get(shader));
+            write.push_constant("offset", self.data_.offset); write.bind_texture("input_tx", tx); write.bind_image("output_img", output);
+            write.barrier(GPU_BARRIER_TEXTURE_FETCH); write.dispatch(divide_ceil(self.display_extent, Int2::splat(FILM_GROUP_SIZE)));
+            self.inst_.manager.submit(write);
+        }
+        DRW_submission_end();
+    }
+}
+
+impl Film {
+    // cc:761-801. Mixed integer promotion remains a binding dependency.
+    pub fn pixel_jitter_get(&self) -> Float2 {
+        let mut jitter = self.inst_.sampling.rng_2d_get(SAMPLING_FILTER_U);
+        if !Self::use_box_filter && self.data_.filter_radius < M_SQRT1_2 && !self.inst_.camera.is_panoramic() && !self.inst_.sampling.use_custom_pixel_jitter_sample() {
+            jitter = Sampling::sample_disk(jitter) * 0.5 * self.data_.filter_radius;
+        } else { jitter -= 0.5; }
+        if self.data_.scaling_factor > 1 {
+            let scale = self.data_.scaling_factor; let count = square_i(scale); let prime = count / 2 - 1;
+            let index: u64 = (self.inst_.sampling.sample_index() * prime) % count;
+            let co = Int2::new((index % scale) as i32, (index / scale) as i32);
+            jitter /= scale as f32; jitter += ((Float2::from(co) + 0.5) / scale as f32) - 0.5;
+        }
+        jitter
+    }
+    // cc:803-810
+    pub fn enabled_passes_get(&self) -> eViewLayerEEVEEPassType {
+        if self.inst_.is_viewport() && self.use_reprojection_ { return self.enabled_passes_ | EEVEE_RENDER_PASS_VECTOR; }
+        self.enabled_passes_
+    }
+    // cc:812-819
+    pub fn cryptomatte_layer_len_get(&self) -> i32 {
+        let mut result = 0;
+        result += if self.data_.cryptomatte_object_id == -1 { 0 } else { 1 };
+        result += if self.data_.cryptomatte_asset_id == -1 { 0 } else { 1 };
+        result += if self.data_.cryptomatte_material_id == -1 { 0 } else { 1 }; result
+    }
+    // cc:821-945. Panoramic deliberately leaves total weight unchanged.
+    fn update_sample_table(&mut self) {
+        self.data_.subpixel_offset = self.pixel_jitter_get();
+        let radius = ceilf(self.data_.filter_radius) as i32; let radius_sqr = square_f(self.data_.filter_radius);
+        for sample in self.data_.samples.iter_mut() { sample.texel = Int2::new(0, 0); sample.weight = 0.0; }
+        self.data_.samples_len = 0;
+        if self.inst_.camera.is_panoramic() { self.data_.samples_len = FILM_PANORAMIC_SAMPLE_LEN; }
+        else if self.data_.scaling_factor > 1 {
+            for y in 0..=1 { for x in 0..=1 {
+                let sample = &mut self.data_.samples[self.data_.samples_len]; sample.texel = Int2::new(x, y); sample.weight = -1.0; self.data_.samples_len += 1;
+            }}
+            self.data_.samples_weight_total = -1.0;
+        } else if Self::use_box_filter || self.data_.filter_radius < 0.01 {
+            self.data_.samples[0].texel = Int2::new(0, 0); self.data_.samples[0].weight = 1.0;
+            self.data_.samples_weight_total = 1.0; self.data_.samples_len = 1;
+        } else if self.data_.filter_radius < 2.20 {
+            let mut closest = 0; let mut distance = FLT_MAX; self.data_.samples_weight_total = 0.0;
+            for y in -radius..=radius { for x in -radius..=radius {
+                let offset = Float2::new(x as f32, y as f32) - self.data_.subpixel_offset; let d = length_squared(offset);
+                if d < radius_sqr {
+                    if self.data_.samples_len >= FILM_PRECOMP_SAMPLE_MAX { BLI_assert_msg(0, "Precomputed sample table is too small."); break; }
+                    let sample = &mut self.data_.samples[self.data_.samples_len]; sample.texel = Int2::new(x, y);
+                    sample.weight = film_filter_weight(self.data_.filter_radius, d); self.data_.samples_weight_total += sample.weight;
+                    if d < distance { distance = d; closest = self.data_.samples_len; } self.data_.samples_len += 1;
+                }
+            }}
+            if closest != 0 { swap_indexed(&mut self.data_.samples, closest, 0); }
+            if self.data_.samples_len <= 9 { self.data_.samples_len = 9; }
+        } else {
+            let table = MutableSpan::from_array_prefix(&mut self.data_.samples, FILM_PRECOMP_SAMPLE_MAX);
+            self.data_.samples_len = table.size(); self.data_.samples_weight_total = 0.0; let mut i = 0;
+            for sample in table.iter_mut() {
+                let mut random = self.inst_.sampling.rng_2d_get(SAMPLING_SSS_U); random.x = (random.x + i as f32) / FILM_PRECOMP_SAMPLE_MAX as f32;
+                let offset = floor(Sampling::sample_spiral(random) * self.data_.filter_radius); sample.texel = Int2::from(offset);
+                let d = length_squared(offset - self.data_.subpixel_offset); sample.weight = film_filter_weight(self.data_.filter_radius, d);
+                self.data_.samples_weight_total += sample.weight; i += 1;
+            }
+        }
+        if self.data_.samples_len == 1 { self.data_.samples_len = 1; }
+        else if self.data_.samples_len <= 4 { self.data_.samples_len = 4; }
+        else if self.data_.samples_len <= 9 { self.data_.samples_len = 9; }
+        else if self.data_.samples_len <= 16 { self.data_.samples_len = 16; }
+        else { BLI_assert_unreachable(); }
+    }
+    // cc:947-975. Copy after both swaps; history after submission.
+    pub fn accumulate(&mut self, view: &mut View, combined: GPUTexturePointer) {
+        if self.inst_.is_viewport() {
+            let fb = self.inst_.draw_ctx.viewport_framebuffer_list_get(); let tx = self.inst_.draw_ctx.viewport_texture_list_get();
+            GPU_framebuffer_bind(fb.default_fb);
+            if self.data_.extent != Int2::new(GPU_texture_width(tx.color), GPU_texture_height(tx.color)) { GPU_framebuffer_clear_color(fb.default_fb, Double4::splat(0.0)); }
+            GPU_framebuffer_viewport_set(fb.default_fb, self.data_.offset.x, self.data_.offset.y, self.data_.extent.x, self.data_.extent.y);
+        }
+        self.combined_final_tx_ = Some(combined); self.display_only_ = bool32(false); self.inst_.manager.submit(self.accumulate_ps_, view);
+        self.combined_tx_.swap(); self.weight_tx_.swap(); self.inst_.manager.submit(self.copy_ps_, view);
+        if self.data_.use_history == 0 { self.data_.use_history = bool32(true); }
+    }
+    // cc:977-998. Deliberately no swap/history change.
+    pub fn display(&mut self) {
+        BLI_assert(self.inst_.is_viewport()); self.inst_.render_buffers.acquire_default(Int2::splat(1));
+        let fb = self.inst_.draw_ctx.viewport_framebuffer_list_get(); GPU_framebuffer_bind(fb.default_fb);
+        GPU_framebuffer_viewport_set(fb.default_fb, self.data_.offset.x, self.data_.offset.y, self.data_.extent.x, self.data_.extent.y);
+        self.combined_final_tx_ = Some(texture_pointer(self.inst_.render_buffers.combined_tx));
+        let view = View::default_get(); self.display_only_ = bool32(true);
+        DRW_manager_get().submit(if self.use_compute_ { self.copy_ps_ } else { self.accumulate_ps_ }, view);
+        self.inst_.render_buffers.release();
+    }
+    // cc:1000-1006. Ordered submission critical section.
+    pub fn cryptomatte_sort(&mut self) { DRW_submission_start(); DRW_manager_get().submit(self.cryptomatte_post_ps_); DRW_submission_end(); }
+}
+
+// cc:212-261. Legacy flags overwrite corresponding bits, including repeated ENVIRONMENT.
+fn enabled_passes(layer: ViewLayerPointer) -> eViewLayerEEVEEPassType {
+    let mut result = layer.eevee.render_passes as eViewLayerEEVEEPassType; result |= EEVEE_RENDER_PASS_COMBINED;
+    set_flag_from_test(&mut result, layer.passflag & SCE_PASS_DEPTH != 0, EEVEE_RENDER_PASS_DEPTH);
+    set_flag_from_test(&mut result, layer.passflag & SCE_PASS_MIST != 0, EEVEE_RENDER_PASS_MIST);
+    set_flag_from_test(&mut result, layer.passflag & SCE_PASS_NORMAL != 0, EEVEE_RENDER_PASS_NORMAL);
+    set_flag_from_test(&mut result, layer.passflag & SCE_PASS_POSITION != 0, EEVEE_RENDER_PASS_POSITION);
+    set_flag_from_test(&mut result, layer.passflag & SCE_PASS_SHADOW != 0, EEVEE_RENDER_PASS_SHADOW);
+    set_flag_from_test(&mut result, layer.passflag & SCE_PASS_AO != 0, EEVEE_RENDER_PASS_AO);
+    set_flag_from_test(&mut result, layer.passflag & SCE_PASS_EMIT != 0, EEVEE_RENDER_PASS_EMIT);
+    set_flag_from_test(&mut result, layer.passflag & SCE_PASS_ENVIRONMENT != 0, EEVEE_RENDER_PASS_ENVIRONMENT);
+    set_flag_from_test(&mut result, layer.passflag & SCE_PASS_DIFFUSE_COLOR != 0, EEVEE_RENDER_PASS_DIFFUSE_COLOR);
+    set_flag_from_test(&mut result, layer.passflag & SCE_PASS_GLOSSY_COLOR != 0, EEVEE_RENDER_PASS_SPECULAR_COLOR);
+    set_flag_from_test(&mut result, layer.passflag & SCE_PASS_DIFFUSE_DIRECT != 0, EEVEE_RENDER_PASS_DIFFUSE_LIGHT);
+    set_flag_from_test(&mut result, layer.passflag & SCE_PASS_GLOSSY_DIRECT != 0, EEVEE_RENDER_PASS_SPECULAR_LIGHT);
+    set_flag_from_test(&mut result, layer.passflag & SCE_PASS_TRANSM_DIRECT != 0, EEVEE_RENDER_PASS_TRANSMISSION_LIGHT);
+    set_flag_from_test(&mut result, layer.passflag & SCE_PASS_TRANSM_COLOR != 0, EEVEE_RENDER_PASS_TRANSMISSION_COLOR);
+    set_flag_from_test(&mut result, layer.passflag & SCE_PASS_ENVIRONMENT != 0, EEVEE_RENDER_PASS_ENVIRONMENT);
+    set_flag_from_test(&mut result, layer.passflag & SCE_PASS_VECTOR != 0, EEVEE_RENDER_PASS_VECTOR);
+    set_flag_from_test(&mut result, layer.cryptomatte_flag & VIEW_LAYER_CRYPTOMATTE_OBJECT != 0, EEVEE_RENDER_PASS_CRYPTOMATTE_OBJECT);
+    set_flag_from_test(&mut result, layer.cryptomatte_flag & VIEW_LAYER_CRYPTOMATTE_ASSET != 0, EEVEE_RENDER_PASS_CRYPTOMATTE_ASSET);
+    set_flag_from_test(&mut result, layer.cryptomatte_flag & VIEW_LAYER_CRYPTOMATTE_MATERIAL != 0, EEVEE_RENDER_PASS_CRYPTOMATTE_MATERIAL);
+    set_flag_from_test(&mut result, layer.eevee.denoising_pass_flags & EEVEE_DENOISING_PASS_STORE != 0,
+        EEVEE_RENDER_PASS_DENOISING_DEPTH | EEVEE_RENDER_PASS_DENOISING_NORMAL | EEVEE_RENDER_PASS_DENOISING_ROUGHNESS |
+        EEVEE_RENDER_PASS_DENOISING_DIFFUSE_ALBEDO | EEVEE_RENDER_PASS_DENOISING_SPECULAR_ALBEDO);
+    result
+}
+// cc:264-288. pass_to_render_pass_names is still an explicitly missing Film method.
+fn get_viewport_compositor_enabled_passes(needed: &Set<String>, layer: ViewLayerPointer) -> eViewLayerEEVEEPassType {
+    let scene = enabled_passes(layer); let mut result = 0 as eViewLayerEEVEEPassType;
+    for i in 0..(EEVEE_RENDER_PASS_MAX_BIT + 1) {
+        let pass = (scene & (1 << i)) as eViewLayerEEVEEPassType; if pass == 0 { continue; }
+        for name in Film::pass_to_render_pass_names(pass, layer).iter() { if needed.contains(name) { result |= pass; } }
+    }
+    result
+}
+// cc:292-304
+fn with_light_pass_color_dependencies(mut passes: eViewLayerEEVEEPassType) -> eViewLayerEEVEEPassType {
+    if passes & EEVEE_RENDER_PASS_DIFFUSE_LIGHT != 0 { passes |= EEVEE_RENDER_PASS_DIFFUSE_COLOR; }
+    if passes & EEVEE_RENDER_PASS_SPECULAR_LIGHT != 0 { passes |= EEVEE_RENDER_PASS_SPECULAR_COLOR; }
+    if passes & EEVEE_RENDER_PASS_TRANSMISSION_LIGHT != 0 { passes |= EEVEE_RENDER_PASS_TRANSMISSION_COLOR; }
+    passes
+}
+impl Film {
+    // cc:306-627. Complete method; no accumulation or sampling-table implementation substituted.
+    pub fn init(&mut self, extent: &Int2, mut output: RctiPointer) {
+        let sampling = &self.inst_.sampling; let scene = pointer_reference(self.inst_.scene);
+        if self.inst_.is_viewport() {
+            let shading = &self.inst_.v3d.shading; let mut update = 0;
+            update += assign_if_different(&mut self.ui_render_pass_, shading.render_pass as eViewLayerEEVEEPassType) as i32;
+            update += assign_if_different(&mut self.ui_aov_name_, String::from(shading.aov_name)) as i32;
+            if update != 0 { self.inst_.sampling.reset(); }
+        }
+        self.depth = FilmDepthState { clear_value: 0.0, test_state: DRW_STATE_DEPTH_GREATER_EQUAL };
+        let mut used = Set::<String>::new();
+        if self.inst_.is_viewport_compositor_used {
+            used = compositor_get_used_passes(scene, self.inst_.view_layer, CompositorExecutionMode::Preview);
+            self.viewport_compositor_enabled_passes_ = get_viewport_compositor_enabled_passes(&used, self.inst_.view_layer);
+        } else { self.viewport_compositor_enabled_passes_ = 0 as eViewLayerEEVEEPassType; }
+        self.enabled_categories_ = 0 as PassCategory; self.init_aovs(&used);
+        {
+            if self.inst_.is_viewport() {
+                let mut passes = self.inst_.v3d.shading.render_pass as eViewLayerEEVEEPassType | self.viewport_compositor_enabled_passes_;
+                if self.inst_.overlays_enabled() || self.inst_.gpencil_engine_enabled() { passes |= EEVEE_RENDER_PASS_DEPTH; }
+                passes = with_light_pass_color_dependencies(passes);
+                if assign_if_different(&mut self.enabled_passes_, passes) { self.inst_.sampling.reset(); }
+            } else { self.enabled_passes_ = enabled_passes(self.inst_.view_layer); }
+            self.enabled_passes_ = with_light_pass_color_dependencies(self.enabled_passes_);
+            self.enabled_passes_ &= !(EEVEE_RENDER_PASS_UNUSED_8 | EEVEE_RENDER_PASS_UNUSED_14);
+            if scene.r.mode & R_MBLUR != 0 { self.enabled_passes_ &= !EEVEE_RENDER_PASS_VECTOR; }
+        }
+        {
+            self.data_.scaling_factor = 1;
+            if self.inst_.is_viewport() { self.data_.scaling_factor = BKE_render_preview_pixel_size(&self.inst_.scene.r); }
+            self.data_.texture_lod_bias = 1.0 / (self.data_.scaling_factor as f32 * 1.5);
+        }
+        {
+            let mut fallback = cpp_uninitialized::<Rcti>();
+            if BLI_rcti_is_empty(output) { BLI_rcti_init(&mut fallback, 0, extent[0], 0, extent[1]); output = pointer_of(&fallback); }
+            self.display_extent = *extent;
+            self.data_.extent = Int2::new(BLI_rcti_size_x(output), BLI_rcti_size_y(output)); self.data_.offset = Int2::new(output.xmin, output.ymin);
+            self.data_.extent_inv = 1.0 / Float2::from(self.data_.extent);
+            self.data_.render_extent = divide_ceil(self.data_.extent, Int2::splat(self.data_.scaling_factor));
+            self.data_.overscan = if self.inst_.camera.is_panoramic() { 0 } else { Self::overscan_pixels_get(self.inst_.camera.overscan(), self.data_.render_extent) };
+            self.data_.render_extent += self.data_.overscan * 2;
+            if self.inst_.camera.is_panoramic() {
+                let pixels = self.data_.render_extent.x as i64 * self.data_.render_extent.y as i64;
+                let scale = (1.05 + self.inst_.camera.overscan()) / 1.05;
+                self.render_extent_shading_view_ = Int2::splat(ceilf(sqrtf(pixels as f32) * scale) as i32);
+            } else { self.render_extent_shading_view_ = self.data_.render_extent; }
+            let max_extent = max(self.data_.render_extent, self.render_extent_shading_view_);
+            self.is_valid_render_extent_ = reduce_max(max_extent) <= GPU_max_texture_size();
+            if !self.is_valid_render_extent_ {
+                self.inst_.info_append_i18n("Required render size ({}px) is larger than reported texture size limit ({}px).", reduce_max(max_extent), GPU_max_texture_size());
+                self.data_.extent = Int2::new(4, 4); self.data_.render_extent = Int2::new(4, 4);
+                self.data_.extent_inv = 1.0 / Float2::from(self.data_.extent); self.data_.offset = Int2::new(0, 0); self.data_.overscan = 0;
+                self.render_extent_shading_view_ = Int2::new(4, 4);
+            }
+            self.data_.filter_radius = clamp_f(scene.r.gauss, 0.0, 100.0);
+            if sampling.sample_count() == 1 { self.data_.filter_radius = 0.0; }
+            if self.data_.scaling_factor > 1 { self.data_.filter_radius = max(self.data_.filter_radius, 0.0001); }
+            if self.inst_.camera.is_panoramic() { self.data_.filter_radius = max(self.data_.filter_radius, 0.0001); }
+            self.data_.cryptomatte_samples_len = self.inst_.view_layer.cryptomatte_levels;
+            self.data_.background_opacity = if scene.r.alphamode == R_ALPHAPREMUL { 0.0 } else { 1.0 };
+            if self.inst_.is_viewport() && false { self.data_.background_opacity = self.inst_.v3d.shading.studiolight_background; }
+            let data_passes = EEVEE_RENDER_PASS_DEPTH | EEVEE_RENDER_PASS_NORMAL | EEVEE_RENDER_PASS_POSITION | EEVEE_RENDER_PASS_VECTOR;
+            let colors1 = EEVEE_RENDER_PASS_DIFFUSE_LIGHT | EEVEE_RENDER_PASS_DIFFUSE_COLOR | EEVEE_RENDER_PASS_SPECULAR_LIGHT | EEVEE_RENDER_PASS_SPECULAR_COLOR | EEVEE_RENDER_PASS_TRANSMISSION_LIGHT | EEVEE_RENDER_PASS_TRANSMISSION_COLOR;
+            let colors2 = EEVEE_RENDER_PASS_VOLUME_LIGHT | EEVEE_RENDER_PASS_EMIT | EEVEE_RENDER_PASS_ENVIRONMENT | EEVEE_RENDER_PASS_MIST | EEVEE_RENDER_PASS_SHADOW | EEVEE_RENDER_PASS_AO;
+            let colors3 = EEVEE_RENDER_PASS_TRANSPARENT;
+            let denoise = EEVEE_RENDER_PASS_DENOISING_DEPTH | EEVEE_RENDER_PASS_DENOISING_NORMAL | EEVEE_RENDER_PASS_DENOISING_ROUGHNESS | EEVEE_RENDER_PASS_DENOISING_DIFFUSE_ALBEDO | EEVEE_RENDER_PASS_DENOISING_SPECULAR_ALBEDO;
+            let crypto = EEVEE_RENDER_PASS_CRYPTOMATTE_ASSET | EEVEE_RENDER_PASS_CRYPTOMATTE_MATERIAL | EEVEE_RENDER_PASS_CRYPTOMATTE_OBJECT;
+            self.data_.exposure_scale = pow2f(scene.view_settings.exposure);
+            if self.enabled_passes_ & data_passes != 0 { self.enabled_categories_ |= PASS_CATEGORY_DATA; }
+            if self.enabled_passes_ & colors1 != 0 { self.enabled_categories_ |= PASS_CATEGORY_COLOR_1; }
+            if self.enabled_passes_ & colors2 != 0 { self.enabled_categories_ |= PASS_CATEGORY_COLOR_2; }
+            if self.enabled_passes_ & colors3 != 0 { self.enabled_categories_ |= PASS_CATEGORY_COLOR_3; }
+            if self.enabled_passes_ & crypto != 0 { self.enabled_categories_ |= PASS_CATEGORY_CRYPTOMATTE; }
+            if self.enabled_passes_ & denoise != 0 { self.enabled_categories_ |= PASS_CATEGORY_DENOISE; }
+        }
+        {
+            self.data_.display_id = self.aovs_info.display_id;
+            self.data_.display_storage_type = if self.aovs_info.display_is_value { PASS_STORAGE_VALUE } else { PASS_STORAGE_COLOR };
+            self.data_.combined_id = if self.enabled_passes_ & EEVEE_RENDER_PASS_COMBINED != 0 { 0 } else { -1 };
+            self.data_.depth_id = if self.enabled_passes_ & EEVEE_RENDER_PASS_DEPTH != 0 { 0 } else { -1 };
+            self.data_.color_len = 0; self.data_.value_len = 0; let mut crypto_id = 0;
+            let mut index = |pass: eViewLayerEEVEEPassType| -> i32 {
+                let storage = Self::pass_storage_type(pass); let mut result = -1;
+                if self.enabled_passes_ & pass != 0 {
+                    if storage == PASS_STORAGE_COLOR { result = self.data_.color_len; self.data_.color_len += 1; }
+                    else if storage == PASS_STORAGE_VALUE { result = self.data_.value_len; self.data_.value_len += 1; }
+                    else if storage == PASS_STORAGE_CRYPTOMATTE { result = crypto_id; crypto_id += divide_ceil_u(self.data_.cryptomatte_samples_len, 2u32); }
+                    else if storage == PASS_STORAGE_DENOISING_DEPTH { result = 0; }
+                    if self.inst_.is_viewport() && self.inst_.v3d.shading.render_pass == pass { self.data_.display_id = result; self.data_.display_storage_type = storage; }
+                }
+                result
+            };
+            self.data_.mist_id = index(EEVEE_RENDER_PASS_MIST); self.data_.normal_id = index(EEVEE_RENDER_PASS_NORMAL);
+            self.data_.position_id = index(EEVEE_RENDER_PASS_POSITION); self.data_.vector_id = index(EEVEE_RENDER_PASS_VECTOR);
+            self.data_.diffuse_light_id = index(EEVEE_RENDER_PASS_DIFFUSE_LIGHT); self.data_.diffuse_color_id = index(EEVEE_RENDER_PASS_DIFFUSE_COLOR);
+            self.data_.specular_light_id = index(EEVEE_RENDER_PASS_SPECULAR_LIGHT); self.data_.specular_color_id = index(EEVEE_RENDER_PASS_SPECULAR_COLOR);
+            self.data_.transmission_light_id = index(EEVEE_RENDER_PASS_TRANSMISSION_LIGHT); self.data_.transmission_color_id = index(EEVEE_RENDER_PASS_TRANSMISSION_COLOR);
+            self.data_.volume_light_id = index(EEVEE_RENDER_PASS_VOLUME_LIGHT); self.data_.emission_id = index(EEVEE_RENDER_PASS_EMIT);
+            self.data_.environment_id = index(EEVEE_RENDER_PASS_ENVIRONMENT); self.data_.shadow_id = index(EEVEE_RENDER_PASS_SHADOW);
+            self.data_.ambient_occlusion_id = index(EEVEE_RENDER_PASS_AO); self.data_.transparent_id = index(EEVEE_RENDER_PASS_TRANSPARENT);
+            self.data_.denoising_depth_id = index(EEVEE_RENDER_PASS_DENOISING_DEPTH); self.data_.denoising_normal_id = index(EEVEE_RENDER_PASS_DENOISING_NORMAL);
+            self.data_.denoising_roughness_id = index(EEVEE_RENDER_PASS_DENOISING_ROUGHNESS); self.data_.denoising_diffuse_albedo_id = index(EEVEE_RENDER_PASS_DENOISING_DIFFUSE_ALBEDO);
+            self.data_.denoising_specular_albedo_id = index(EEVEE_RENDER_PASS_DENOISING_SPECULAR_ALBEDO);
+            self.data_.aov_color_id = self.data_.color_len; self.data_.aov_value_id = self.data_.value_len;
+            self.data_.aov_color_len = self.aovs_info.color_len; self.data_.aov_value_len = self.aovs_info.value_len;
+            self.data_.color_len += self.data_.aov_color_len; self.data_.value_len += self.data_.aov_value_len;
+            self.data_.cryptomatte_object_id = index(EEVEE_RENDER_PASS_CRYPTOMATTE_OBJECT);
+            self.data_.cryptomatte_asset_id = index(EEVEE_RENDER_PASS_CRYPTOMATTE_ASSET);
+            self.data_.cryptomatte_material_id = index(EEVEE_RENDER_PASS_CRYPTOMATTE_MATERIAL);
+        }
+        {
+            let weight_extent = if self.inst_.camera.is_panoramic() || self.data_.scaling_factor > 1 { self.data_.extent } else { Int2::splat(1) };
+            let color = TextureFormat::SFLOAT_16_16_16_16; let scalar = TextureFormat::SFLOAT_16;
+            let weight = TextureFormat::SFLOAT_32; let depth = TextureFormat::SFLOAT_32; let crypto = TextureFormat::SFLOAT_32_32_32_32;
+            let mut reset = 0;
+            reset += self.depth_tx_.ensure_2d(depth, self.data_.extent) as i32;
+            reset += self.combined_tx_.current().ensure_2d(color, self.data_.extent) as i32;
+            reset += self.combined_tx_.next().ensure_2d(color, self.data_.extent) as i32;
+            reset += self.weight_tx_.current().ensure_2d_array(weight, weight_extent, 2) as i32;
+            reset += self.weight_tx_.next().ensure_2d_array(weight, weight_extent, 2) as i32;
+            reset += self.color_accum_tx_.ensure_2d_array(color, if self.data_.color_len > 0 { self.data_.extent } else { Int2::splat(1) }, if self.data_.color_len > 0 { self.data_.color_len } else { 1 }) as i32;
+            reset += self.value_accum_tx_.ensure_2d_array(scalar, if self.data_.value_len > 0 { self.data_.extent } else { Int2::splat(1) }, if self.data_.value_len > 0 { self.data_.value_len } else { 1 }) as i32;
+            let crypto_len = self.cryptomatte_layer_len_get() * divide_ceil_u(self.data_.cryptomatte_samples_len, 2u32);
+            reset += self.cryptomatte_tx_.ensure_2d_array(crypto, if crypto_len > 0 { self.data_.extent } else { Int2::splat(1) }, if crypto_len > 0 { crypto_len } else { 1 }) as i32;
+            reset += self.denoising_depth_tx_.ensure_2d(depth, if self.enabled_passes_ & EEVEE_RENDER_PASS_DENOISING_DEPTH != 0 { self.data_.extent } else { Int2::splat(1) }) as i32;
+            if reset > 0 {
+                self.data_.use_history = bool32(false); self.use_reprojection_ = false;
+                self.color_accum_tx_.clear(Float4::splat(0.0)); self.value_accum_tx_.clear(Float4::splat(0.0));
+                self.combined_tx_.current().clear(Float4::splat(0.0)); self.weight_tx_.current().clear(Float4::splat(0.0));
+                self.depth_tx_.clear(Float4::splat(0.0)); self.cryptomatte_tx_.clear(Float4::splat(0.0)); self.denoising_depth_tx_.clear(Float4::splat(0.0));
+            }
+        }
+    }
+    // cc:629-690
+    pub fn sync(&mut self) {
+        self.use_compute_ = !self.inst_.is_viewport() || self.inst_.camera.is_panoramic() ||
+            GPU_type_matches(GPU_DEVICE_INTEL, GPU_OS_MAC, GPU_DRIVER_ANY) ||
+            GPU_type_matches_ex(GPU_DEVICE_QUALCOMM, GPU_OS_WIN, GPU_DRIVER_ANY, GPU_BACKEND_VULKAN);
+        let shader = if self.inst_.camera.is_panoramic() { FILM_COMP_PANORAMIC } else if self.use_compute_ { FILM_COMP } else { FILM_FRAG };
+        let sh = self.inst_.shaders.static_shader_get(shader); self.accumulate_ps_.init();
+        self.init_pass(&mut self.accumulate_ps_, sh); self.accumulate_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
+        if self.use_compute_ { self.accumulate_ps_.dispatch(Int3::from_xy(divide_ceil(self.data_.extent, Int2::splat(FILM_GROUP_SIZE)), 1)); }
+        else { self.accumulate_ps_.push_constant("display_only", &self.display_only_); self.accumulate_ps_.draw_procedural(GPU_PRIM_TRIS, 1, 3); }
+        self.copy_ps_.init();
+        if self.use_compute_ && self.inst_.is_viewport() {
+            self.init_pass(&mut self.copy_ps_, self.inst_.shaders.static_shader_get(FILM_COPY));
+            self.copy_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS); self.copy_ps_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+        }
+        let count = self.cryptomatte_layer_len_get(); let enabled = count > 0;
+        let sorting = !self.inst_.is_viewport() || self.inst_.is_viewport_compositor_used; self.cryptomatte_post_ps_.init();
+        if enabled && sorting {
+            self.cryptomatte_post_ps_.state_set(DRW_STATE_NO_DRAW); self.cryptomatte_post_ps_.shader_set(self.inst_.shaders.static_shader_get(FILM_CRYPTOMATTE_POST));
+            self.cryptomatte_post_ps_.bind_image("cryptomatte_img", &self.cryptomatte_tx_); self.cryptomatte_post_ps_.bind_resources(self.inst_.uniform_data);
+            self.cryptomatte_post_ps_.push_constant("cryptomatte_layer_len", count);
+            self.cryptomatte_post_ps_.push_constant("cryptomatte_samples_per_layer", self.inst_.view_layer.cryptomatte_levels);
+            let size = divide_ceil(Int2::from(self.cryptomatte_tx_.size()), Int2::splat(FILM_GROUP_SIZE));
+            self.cryptomatte_post_ps_.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS); self.cryptomatte_post_ps_.dispatch(Int3::new(size.x, size.y, 1));
+        }
+    }
+    // cc:692-735
+    fn init_pass(&mut self, pass: &mut PassSimple, sh: ShaderPointer) {
+        let filter = GPUSamplerState::from_flags(GPU_SAMPLER_FILTERING_LINEAR);
+        let rb = &self.inst_.render_buffers; let velocity = &self.inst_.velocity;
+        pass.specialize_constant(sh, "enabled_categories", self.enabled_categories_ as u32);
+        pass.specialize_constant(sh, "samples_len", &self.data_.samples_len); pass.specialize_constant(sh, "use_reprojection", &self.use_reprojection_);
+        pass.specialize_constant(sh, "scaling_factor", self.data_.scaling_factor); pass.specialize_constant(sh, "combined_id", &self.data_.combined_id);
+        pass.specialize_constant(sh, "display_id", &self.data_.display_id); pass.specialize_constant(sh, "normal_id", &self.data_.normal_id);
+        pass.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_WRITE_DEPTH | DRW_STATE_DEPTH_ALWAYS); pass.shader_set(sh);
+        let next = if self.inst_.is_viewport() { STEP_PREVIOUS } else { STEP_NEXT };
+        pass.bind_resources(self.inst_.uniform_data); pass.bind_ubo("camera_prev", pointer_reference(velocity.camera_steps[STEP_PREVIOUS]));
+        pass.bind_ubo("camera_curr", pointer_reference(velocity.camera_steps[STEP_CURRENT])); pass.bind_ubo("camera_next", pointer_reference(velocity.camera_steps[next]));
+        pass.bind_texture("depth_tx", &rb.depth_tx); pass.bind_texture("combined_tx", &self.combined_final_tx_, filter);
+        pass.bind_texture("vector_tx", &rb.vector_tx); pass.bind_texture("rp_color_tx", &rb.rp_color_tx); pass.bind_texture("rp_value_tx", &rb.rp_value_tx); pass.bind_texture("cryptomatte_tx", &rb.cryptomatte_tx);
+        pass.bind_image("in_weight_img", &self.weight_tx_.current()); pass.bind_image("out_weight_img", &self.weight_tx_.next());
+        pass.bind_texture("in_combined_tx", &self.combined_tx_.current(), filter); pass.bind_image("out_combined_img", &self.combined_tx_.next());
+        pass.bind_image("depth_img", &self.depth_tx_); pass.bind_image("color_accum_img", &self.color_accum_tx_); pass.bind_image("value_accum_img", &self.value_accum_tx_);
+        pass.bind_image("cryptomatte_img", &self.cryptomatte_tx_); pass.bind_image("denoising_depth_img", &self.denoising_depth_tx_);
+        pass.bind_resources(self.inst_.uniform_data); pass.bind_resources(self.inst_.sampling);
+    }
+    // cc:737-759. update_sample_table remains missing, not an empty substitute.
+    pub fn end_sync(&mut self) {
+        self.use_reprojection_ = self.inst_.sampling.interactive_mode() && !self.inst_.camera.is_panoramic();
+        if self.inst_.is_viewport() && !self.use_reprojection_ && self.inst_.sampling.is_reset() { self.use_reprojection_ = false; self.data_.use_history = bool32(false); }
+        self.aovs_info.push_update(); self.sync_mist(); self.update_sample_table();
+        self.inst_.manager.warm_shader_specialization(self.accumulate_ps_); self.inst_.manager.warm_shader_specialization(self.copy_ps_);
+        self.inst_.manager.warm_shader_specialization(self.cryptomatte_post_ps_);
+    }
+}
+
+// hh:63-71
+pub struct FilmDepthState { pub clear_value: f32, pub test_state: DRWState }
+impl FilmDepthState { pub fn new() -> Self { Self { clear_value: 1.0, test_state: DRW_STATE_DEPTH_LESS_EQUAL } } }
+// hh:56-123. Complete layout in declaration order; FilmData is borrowed.
+#[derive(Drop)]
+pub struct Film {
+    pub aovs_info: StorageBuffer<AOVsInfoData>, pub depth: FilmDepthState,
+    inst_: InstancePointer, combined_final_tx_: Option<GPUTexturePointer>, use_compute_: bool,
+    ui_render_pass_: eViewLayerEEVEEPassType, ui_aov_name_: String,
+    color_accum_tx_: Texture, value_accum_tx_: Texture, depth_tx_: Texture, cryptomatte_tx_: Texture,
+    combined_tx_: SwapChain<Texture, 2>, weight_tx_: SwapChain<Texture, 2>, denoising_depth_tx_: Texture,
+    accumulate_ps_: PassSimple, copy_ps_: PassSimple, cryptomatte_post_ps_: PassSimple,
+    data_: FilmDataPointer, display_only_: Bool32, display_extent: Int2,
+    enabled_passes_: eViewLayerEEVEEPassType, viewport_compositor_enabled_passes_: eViewLayerEEVEEPassType,
+    enabled_categories_: PassCategory, use_reprojection_: bool, is_valid_render_extent_: bool, render_extent_shading_view_: Int2,
+}
+impl Film {
+    pub const use_box_filter: bool = false;
+    // hh:122. display_only_ is not initialized by source; do not substitute false.
+    pub fn construct_in_place(out: PlacementPointer<Self>, inst: InstancePointer, data: FilmDataPointer) {
+        out.write_field("aovs_info", StorageBuffer::<AOVsInfoData>::new()); out.write_field("depth", FilmDepthState::new());
+        out.write_field("inst_", inst); out.write_field("combined_final_tx_", None); out.write_field("use_compute_", false);
+        out.write_field("ui_render_pass_", 0 as eViewLayerEEVEEPassType); out.write_field("ui_aov_name_", String::new());
+        out.write_field("color_accum_tx_", Texture::new()); out.write_field("value_accum_tx_", Texture::new());
+        out.write_field("depth_tx_", Texture::new()); out.write_field("cryptomatte_tx_", Texture::new());
+        out.write_field("combined_tx_", SwapChain::<Texture, 2>::new()); out.write_field("weight_tx_", SwapChain::<Texture, 2>::new());
+        out.write_field("denoising_depth_tx_", Texture::new());
+        out.write_field("accumulate_ps_", PassSimple::new("Film.Accumulate")); out.write_field("copy_ps_", PassSimple::new("Film.Copy"));
+        out.write_field("cryptomatte_post_ps_", PassSimple::new("Film.Cryptomatte.Post")); out.write_field("data_", data);
+        out.write_field("display_extent", Int2::splat(-1)); out.write_field("enabled_passes_", 0 as eViewLayerEEVEEPassType);
+        out.write_field("viewport_compositor_enabled_passes_", 0 as eViewLayerEEVEEPassType); out.write_field("enabled_categories_", 0 as PassCategory);
+        out.write_field("use_reprojection_", false); out.write_field("is_valid_render_extent_", true); out.write_field("render_extent_shading_view_", Int2::splat(-1));
+    }
+    // cc:39-111. Color hash pass then value hash pass, no unused-hash initialization.
+    fn init_aovs(&mut self, used: &Set<String>) {
+        let mut aovs = Vector::<ViewLayerAOVPointer>::new();
+        self.aovs_info.display_id = -1; self.aovs_info.display_is_value = bool32(false);
+        self.aovs_info.color_len = 0; self.aovs_info.value_len = 0;
+        if self.inst_.is_viewport() {
+            if self.inst_.v3d.shading.render_pass == EEVEE_RENDER_PASS_AOV {
+                let aov = static_view_layer_aov_pointer(BLI_findstring(&self.inst_.view_layer.aovs, self.inst_.v3d.shading.aov_name, offsetof_view_layer_aov_name()));
+                if aov.is_some() {
+                    aovs.append(aov); self.aovs_info.display_id = 0; self.aovs_info.display_is_value = bool32(aov.type_ == AOV_TYPE_VALUE);
+                }
+            }
+            if self.inst_.is_viewport_compositor_used {
+                for aov in self.inst_.view_layer.aovs.iter() {
+                    if !aovs.is_empty() && aovs.last() == pointer_of(aov) { continue; }
+                    if used.contains(aov.name) { aovs.append(pointer_of(aov)); }
+                }
+            }
+        } else { for aov in self.inst_.view_layer.aovs.iter() { aovs.append(pointer_of(aov)); } }
+        if aovs.size() > AOV_MAX { self.inst_.info_append_i18n("Error: Too many AOVs"); return; }
+        for aov in aovs.iter() {
+            if aov.type_ == AOV_TYPE_VALUE { continue; }
+            let index = self.aovs_info.color_len;
+            self.aovs_info.hash[index / 4][index % 4] = BLI_hash_string(aov.name); self.aovs_info.color_len += 1;
+        }
+        for aov in aovs.iter() {
+            if aov.type_ == AOV_TYPE_COLOR { continue; }
+            let index = self.aovs_info.value_len; let combined = self.aovs_info.color_len + index;
+            self.aovs_info.hash[combined / 4][combined % 4] = BLI_hash_string(aov.name); self.aovs_info.value_len += 1;
+        }
+        if !aovs.is_empty() { self.enabled_categories_ |= PASS_CATEGORY_AOV; }
+    }
+    // cc:113-124
+    pub fn read_aov(&mut self, aov: ViewLayerAOVPointer) -> Option<FloatPointer> {
+        let texture = self.get_aov_texture(aov); if texture.is_none() { return None; }
+        GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE);
+        Some(static_float_pointer(GPU_texture_read(texture, GPU_DATA_FLOAT, 0)))
+    }
+    // cc:126-155
+    pub fn get_aov_texture(&mut self, aov: ViewLayerAOVPointer) -> Option<GPUTexturePointer> {
+        let value = aov.type_ == AOV_TYPE_VALUE; let accum = if value { &mut self.value_accum_tx_ } else { &mut self.color_accum_tx_ };
+        let hash = BLI_hash_string(aov.name); let mut index = -1;
+        let colors = IndexRange::new(0, self.aovs_info.color_len); let values = IndexRange::new(self.aovs_info.color_len, self.aovs_info.value_len);
+        for i in if value { values } else { colors } {
+            let candidate = self.aovs_info.hash[i / 4][i % 4];
+            if candidate == hash { index = i - if value { self.aovs_info.color_len } else { 0 }; break; }
+        }
+        if index == -1 { return None; }
+        accum.ensure_layer_views(); let layer = index + if value { self.data_.aov_value_id } else { self.data_.aov_color_id };
+        Some(accum.layer_view(layer))
+    }
+    // cc:163-185. No default exponent on unknown mist type; zero distance not guarded upstream.
+    fn sync_mist(&mut self) {
+        let cam = self.inst_.camera.data_get(); let world = self.inst_.scene.world;
+        let start = if world.is_some() { world.miststa } else { cam.clip_near };
+        let distance = if world.is_some() { world.mistdist } else { fabsf(cam.clip_far - cam.clip_near) };
+        let kind = if world.is_some() { world.mistype as i32 } else { WO_MIST_LINEAR as i32 };
+        match kind {
+            WO_MIST_QUADRATIC => { self.data_.mist_exponent = 2.0; }
+            WO_MIST_LINEAR => { self.data_.mist_exponent = 1.0; }
+            WO_MIST_INVERSE_QUADRATIC => { self.data_.mist_exponent = 0.5; }
+            _ => {},
+        }
+        self.data_.mist_scale = 1.0 / distance; self.data_.mist_bias = -start / distance;
+    }
+    // hh small inline getters; pass mapping and render-name methods remain missing.
+    pub fn get_data(&self) -> &FilmData { pointer_reference(self.data_) }
+    pub fn render_extent_get(&self) -> Int2 { self.render_extent_shading_view_ }
+    pub fn render_extent_original_get(&self) -> Int2 { self.data_.render_extent }
+    pub fn is_valid_render_extent(&self) -> bool { self.is_valid_render_extent_ }
+    pub fn film_extent_get(&self) -> Int2 { self.data_.extent }
+    pub fn film_offset_get(&self) -> Int2 { self.data_.offset }
+    pub fn display_extent_get(&self) -> Int2 { self.display_extent }
+    pub fn render_overscan_get(&self) -> i32 { self.data_.overscan }
+    pub fn overscan_pixels_get(overscan: f32, extent: Int2) -> i32 { ceil(max_ff(0.0, overscan) * reduce_max(extent)) as i32 }
+    pub fn scaling_factor_get(&self) -> i32 { self.data_.scaling_factor }
+    pub fn background_opacity_get(&self) -> f32 { self.data_.background_opacity }
+}
+// cc:193-204. Only the seven original comparisons; do not compare padding/history.
+pub fn film_data_equal(a: &FilmData, b: &FilmData) -> bool {
+    a.extent == b.extent && a.offset == b.offset && a.render_extent == b.render_extent && a.overscan == b.overscan &&
+        a.filter_radius == b.filter_radius && a.scaling_factor == b.scaling_factor && a.background_opacity == b.background_opacity
+}
+pub fn film_data_not_equal(a: &FilmData, b: &FilmData) -> bool { !film_data_equal(a, b) }
+
+// hh:217-303. Full storage/channel mapping; AO and Shadow differ from RenderBuffers.
+impl Film {
+    pub fn pass_storage_type(pass: eViewLayerEEVEEPassType) -> ePassStorageType {
+        match pass {
+            EEVEE_RENDER_PASS_DEPTH | EEVEE_RENDER_PASS_MIST | EEVEE_RENDER_PASS_DENOISING_ROUGHNESS => PASS_STORAGE_VALUE,
+            EEVEE_RENDER_PASS_CRYPTOMATTE_OBJECT | EEVEE_RENDER_PASS_CRYPTOMATTE_ASSET | EEVEE_RENDER_PASS_CRYPTOMATTE_MATERIAL => PASS_STORAGE_CRYPTOMATTE,
+            EEVEE_RENDER_PASS_DENOISING_DEPTH => PASS_STORAGE_DENOISING_DEPTH,
+            _ => PASS_STORAGE_COLOR,
+        }
+    }
+    pub fn pass_is_float3(pass: eViewLayerEEVEEPassType) -> bool {
+        Self::pass_storage_type(pass) == PASS_STORAGE_COLOR && !ELEM(pass, EEVEE_RENDER_PASS_COMBINED, EEVEE_RENDER_PASS_VECTOR, EEVEE_RENDER_PASS_TRANSPARENT)
+    }
+    pub fn pass_id_get(&self, pass: eViewLayerEEVEEPassType) -> i32 {
+        match pass {
+            EEVEE_RENDER_PASS_COMBINED => self.data_.combined_id,
+            EEVEE_RENDER_PASS_DEPTH => self.data_.depth_id,
+            EEVEE_RENDER_PASS_MIST => self.data_.mist_id,
+            EEVEE_RENDER_PASS_NORMAL => self.data_.normal_id,
+            EEVEE_RENDER_PASS_POSITION => self.data_.position_id,
+            EEVEE_RENDER_PASS_VECTOR => self.data_.vector_id,
+            EEVEE_RENDER_PASS_DIFFUSE_LIGHT => self.data_.diffuse_light_id,
+            EEVEE_RENDER_PASS_DIFFUSE_COLOR => self.data_.diffuse_color_id,
+            EEVEE_RENDER_PASS_SPECULAR_LIGHT => self.data_.specular_light_id,
+            EEVEE_RENDER_PASS_SPECULAR_COLOR => self.data_.specular_color_id,
+            EEVEE_RENDER_PASS_TRANSMISSION_LIGHT => self.data_.transmission_light_id,
+            EEVEE_RENDER_PASS_TRANSMISSION_COLOR => self.data_.transmission_color_id,
+            EEVEE_RENDER_PASS_VOLUME_LIGHT => self.data_.volume_light_id,
+            EEVEE_RENDER_PASS_EMIT => self.data_.emission_id,
+            EEVEE_RENDER_PASS_ENVIRONMENT => self.data_.environment_id,
+            EEVEE_RENDER_PASS_SHADOW => self.data_.shadow_id,
+            EEVEE_RENDER_PASS_AO => self.data_.ambient_occlusion_id,
+            EEVEE_RENDER_PASS_TRANSPARENT => self.data_.transparent_id,
+            EEVEE_RENDER_PASS_CRYPTOMATTE_OBJECT => self.data_.cryptomatte_object_id,
+            EEVEE_RENDER_PASS_CRYPTOMATTE_ASSET => self.data_.cryptomatte_asset_id,
+            EEVEE_RENDER_PASS_CRYPTOMATTE_MATERIAL => self.data_.cryptomatte_material_id,
+            EEVEE_RENDER_PASS_DENOISING_DEPTH => self.data_.denoising_depth_id,
+            EEVEE_RENDER_PASS_DENOISING_NORMAL => self.data_.denoising_normal_id,
+            EEVEE_RENDER_PASS_DENOISING_ROUGHNESS => self.data_.denoising_roughness_id,
+            EEVEE_RENDER_PASS_DENOISING_DIFFUSE_ALBEDO => self.data_.denoising_diffuse_albedo_id,
+            EEVEE_RENDER_PASS_DENOISING_SPECULAR_ALBEDO => self.data_.denoising_specular_albedo_id,
+            _ => -1,
+        }
+    }
+}
+
+// hh:305-406. Stream fill/width semantics retained, including numbers wider than two digits.
+impl Film {
+    pub fn pass_to_render_pass_names(pass: eViewLayerEEVEEPassType, layer: ViewLayerPointer) -> Vector<String> {
+        let mut result = Vector::<String>::new();
+        let mut build_cryptomatte_passes = |name: CStringPointer| {
+            let count = (layer.cryptomatte_levels + 1) / 2;
+            for pass in 0..count {
+                let mut ss = CppStringStream::new(); ss.fill('0'); ss.insert(name); ss.width(2); ss.insert(pass); result.append(ss.str());
+            }
+        };
+        match pass {
+            EEVEE_RENDER_PASS_COMBINED => { result.append(String::from(RE_PASSNAME_COMBINED)); }
+            EEVEE_RENDER_PASS_DEPTH => { result.append(String::from(RE_PASSNAME_DEPTH)); }
+            EEVEE_RENDER_PASS_MIST => { result.append(String::from(RE_PASSNAME_MIST)); }
+            EEVEE_RENDER_PASS_NORMAL => { result.append(String::from(RE_PASSNAME_NORMAL)); }
+            EEVEE_RENDER_PASS_POSITION => { result.append(String::from(RE_PASSNAME_POSITION)); }
+            EEVEE_RENDER_PASS_VECTOR => { result.append(String::from(RE_PASSNAME_VECTOR)); }
+            EEVEE_RENDER_PASS_DIFFUSE_LIGHT => { result.append(String::from(RE_PASSNAME_DIFFUSE_DIRECT)); }
+            EEVEE_RENDER_PASS_DIFFUSE_COLOR => { result.append(String::from(RE_PASSNAME_DIFFUSE_COLOR)); }
+            EEVEE_RENDER_PASS_SPECULAR_LIGHT => { result.append(String::from(RE_PASSNAME_GLOSSY_DIRECT)); }
+            EEVEE_RENDER_PASS_SPECULAR_COLOR => { result.append(String::from(RE_PASSNAME_GLOSSY_COLOR)); }
+            EEVEE_RENDER_PASS_TRANSMISSION_LIGHT => { result.append(String::from(RE_PASSNAME_TRANSM_DIRECT)); }
+            EEVEE_RENDER_PASS_TRANSMISSION_COLOR => { result.append(String::from(RE_PASSNAME_TRANSM_COLOR)); }
+            EEVEE_RENDER_PASS_VOLUME_LIGHT => { result.append(String::from(RE_PASSNAME_VOLUME_LIGHT)); }
+            EEVEE_RENDER_PASS_EMIT => { result.append(String::from(RE_PASSNAME_EMIT)); }
+            EEVEE_RENDER_PASS_ENVIRONMENT => { result.append(String::from(RE_PASSNAME_ENVIRONMENT)); }
+            EEVEE_RENDER_PASS_SHADOW => { result.append(String::from(RE_PASSNAME_SHADOW)); }
+            EEVEE_RENDER_PASS_AO => { result.append(String::from(RE_PASSNAME_AO)); }
+            EEVEE_RENDER_PASS_TRANSPARENT => { result.append(String::from(RE_PASSNAME_TRANSPARENT)); }
+            EEVEE_RENDER_PASS_CRYPTOMATTE_OBJECT => { build_cryptomatte_passes(RE_PASSNAME_CRYPTOMATTE_OBJECT); }
+            EEVEE_RENDER_PASS_CRYPTOMATTE_ASSET => { build_cryptomatte_passes(RE_PASSNAME_CRYPTOMATTE_ASSET); }
+            EEVEE_RENDER_PASS_CRYPTOMATTE_MATERIAL => { build_cryptomatte_passes(RE_PASSNAME_CRYPTOMATTE_MATERIAL); }
+            EEVEE_RENDER_PASS_DENOISING_DEPTH => { result.append(String::from(RE_PASSNAME_DENOISING_DEPTH)); }
+            EEVEE_RENDER_PASS_DENOISING_NORMAL => { result.append(String::from(RE_PASSNAME_DENOISING_NORMAL)); }
+            EEVEE_RENDER_PASS_DENOISING_ROUGHNESS => { result.append(String::from(RE_PASSNAME_DENOISING_ROUGHNESS)); }
+            EEVEE_RENDER_PASS_DENOISING_DIFFUSE_ALBEDO => { result.append(String::from(RE_PASSNAME_DENOISING_DIFFUSE_ALBEDO)); }
+            EEVEE_RENDER_PASS_DENOISING_SPECULAR_ALBEDO => { result.append(String::from(RE_PASSNAME_DENOISING_SPECULAR_ALBEDO)); }
+            _ => { BLI_assert(0); }
+        }
+        result
+    }
+}

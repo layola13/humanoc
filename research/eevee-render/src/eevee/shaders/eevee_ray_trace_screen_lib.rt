@@ -1,0 +1,337 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/shaders/eevee_ray_trace_screen_lib.bsl.hh
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+use super::gpu_types::*;
+use super::gpu_intrinsics::*;
+use super::shared::*;
+use super::eevee_ray_types_lib::*;
+// reverse_z_read generic overload adapter and GPU undef aggregates remain unresolved.
+
+pub fn raytrace_clip_ray_to_near_plane(view: ViewMatrices, ray: &mut Ray) {
+  let mut near_dist: Float = view.near();
+  if ((ray.origin.z + ray.direction.z * ray.max_time) > near_dist) {
+    ray.max_time = abs((near_dist - ray.origin.z) / ray.direction.z);
+  }
+}
+
+pub struct ScreenTraceHitData {
+  
+  pub ss_hit_P: Float3,
+  
+  pub v_hit_P: Float3,
+  
+  pub time: Float,
+  
+  pub valid: bool,
+  
+  pub hit_backface: bool,
+}
+
+pub fn raytrace_screen(view: ViewMatrices, rt_data: RayTraceData, hiz_data: HiZData, hiz_tx: &Sampler2D, stride_rand: Float, roughness: Float, allow_self_intersection: bool, mut ray: Ray) -> ScreenTraceHitData {
+  
+  if (view.winmat[3][3] == 0.0) {
+    raytrace_clip_ray_to_near_plane(view, &mut ray);
+  }
+
+  let mut ssray: ScreenSpaceRay = ScreenSpaceRay::create(view, ray, 2.0 * rt_data.full_resolution_inv);
+
+  if (!allow_self_intersection && ssray.max_time < 1.1) {
+    
+    let mut hit_ssP: Float3 = ssray.origin.xyz + ssray.direction.xyz * ssray.max_time;
+    let mut hit_P: Float3 = view.point_screen_to_world(float3(hit_ssP.xy, saturate(hit_ssP.z)));
+    ray.direction = hit_P - ray.origin;
+
+    let mut no_hit: ScreenTraceHitData = undefined_screen_trace_hit_data();
+    no_hit.time = 0.0;
+    no_hit.valid = false;
+    return no_hit;
+  }
+
+  ssray.max_time = max(1.1, ssray.max_time);
+
+  let mut prev_delta: Float = 0.0; let mut prev_time: Float = 0.0;
+  let mut depth_sample: Float = view.depth_view_to_screen(ray.origin.z);
+  let mut delta: Float = depth_sample - ssray.origin.z;
+
+  let mut lod_fac: Float = saturate(sqrt_fast(roughness) * 2.0 - 0.4);
+
+  let mut thickness_estimator: ScreenThicknessEstimator = ScreenThicknessEstimator::init(depth_sample);
+  let mut prev_ray_z: Float = ssray.origin.z;
+
+  let mut t: Float = 1.001; let mut time: Float = 1.001;
+  let mut hit: bool = false;
+  let mut max_steps: Int = 255;
+  let mut iter = 0;
+  loop {
+    iter += 1;
+    if !(!hit && (time < ssray.max_time) && (iter < max_steps)) { break; }
+    let mut stride: Float = 1.0 + float(iter) * rt_data.quality;
+    let mut lod: Float = log2(stride) * lod_fac;
+
+    prev_time = time;
+    prev_delta = delta;
+
+    time = min(t + stride * stride_rand, ssray.max_time);
+    t += stride;
+
+    let mut ss_ray_P: Float3 = ssray.screen_position_at(time);
+    depth_sample = texture_lod(hiz_tx, ss_ray_P.xy * hiz_data.uv_scale, floor(lod)).r;
+
+    let mut sample_view_Z: Float = view.depth_screen_to_view(depth_sample);
+    let mut sample_ndc_min_thickness: Float = rt_data.ray_thickness.pixel_depth_thickness_at(sample_view_Z);
+
+    delta = depth_sample - ss_ray_P.z;
+    hit = thickness_estimator.intersect(
+        depth_sample, time, sample_ndc_min_thickness, ss_ray_P.z, prev_ray_z);
+    prev_ray_z = ss_ray_P.z;
+  }
+  
+  hit = hit && (depth_sample != 1.0);
+  
+  time = mix(prev_time, time, saturate(prev_delta / (prev_delta - delta)));
+
+  let mut result: ScreenTraceHitData = undefined_screen_trace_hit_data();
+  
+  let mut backface_epsilon: Float = -1e-7;
+  result.hit_backface = prev_delta < backface_epsilon;
+  result.ss_hit_P = ssray.origin.xyz + ssray.direction.xyz * time;
+  result.v_hit_P = view.point_screen_to_view(result.ss_hit_P);
+  
+  result.time = length(result.v_hit_P - ray.origin) / length(ray.direction);
+  
+  result.valid = hit &&
+                 (texture_lod(hiz_tx, result.ss_hit_P.xy * hiz_data.uv_scale, 0.0).r != 1.0);
+
+  return result;
+}
+
+pub fn raytrace_planar(view: ViewMatrices, rt_data: RayTraceData, planar_depth_tx: &Sampler2DArrayDepth, planar: PlanarProbeData, stride_rand: Float, mut ray: Ray) -> ScreenTraceHitData {
+  
+  if (view.winmat[3][3] == 0.0) {
+    raytrace_clip_ray_to_near_plane(view, &mut ray);
+  }
+
+  let mut inv_texture_size: Float2 = 1.0 / float2(texture_size(planar_depth_tx, 0).xy);
+  
+  let mut ssray: ScreenSpaceRay = ScreenSpaceRay::create_with_winmat(ray, planar.winmat, 2.0 * inv_texture_size);
+
+  let mut prev_delta: Float = 0.0; let mut prev_time: Float = 0.0;
+  let mut depth_sample: Float = reverse_z_read(
+      texture(planar_depth_tx, float3(ssray.origin.xy, planar.layer_id)).r);
+  let mut delta: Float = depth_sample - ssray.origin.z;
+
+  let mut t: Float = 0.0; let mut time: Float = 0.0;
+  let mut hit: bool = false;
+  let mut max_steps: Int = 32;
+  let mut iter = 0;
+  loop {
+    iter += 1;
+    if !(!hit && (time < ssray.max_time) && (iter < max_steps)) { break; }
+    let mut stride: Float = 1.0 + float(iter) * rt_data.quality;
+
+    prev_time = time;
+    prev_delta = delta;
+
+    time = min(t + stride * stride_rand, ssray.max_time);
+    t += stride;
+
+    let mut ss_ray: Float4 = ssray.origin + ssray.direction * time;
+
+    depth_sample = reverse_z_read(texture(planar_depth_tx, float3(ss_ray.xy, planar.layer_id)).r);
+
+    delta = depth_sample - ss_ray.z;
+    
+    hit = (delta < 0.0);
+  }
+  
+  hit = hit && (depth_sample != 1.0);
+  
+  time = mix(prev_time, time, saturate(prev_delta / (prev_delta - delta)));
+
+  let mut result: ScreenTraceHitData = undefined_screen_trace_hit_data();
+  result.ss_hit_P = ssray.origin.xyz + ssray.direction.xyz * time;
+  
+  result.valid =
+      hit &&
+      texture_lod(planar_depth_tx, float3(result.ss_hit_P.xy, planar.layer_id), 0.0).r != 0.0;
+
+  result.v_hit_P = project_point(planar.wininv, view.screen_to_ndc(result.ss_hit_P));
+  
+  result.time = length(result.v_hit_P - ray.origin) / length(ray.direction);
+  return result;
+}
+
+pub fn clip_ray(start: &mut Float3, end: &mut Float3, direction: Float3, max_distance: Float, frustum_planes: [Float4; 6]) -> bool {
+  let mut min_t: Float = 0.0;
+  let mut max_t: Float = max_distance;
+
+  let mut i = -1;
+  loop {
+    i += 1;
+    if !(i < 6) { break; }
+    
+    let mut plane_normal: Float3 = -frustum_planes[i].xyz;
+    let mut plane_distance: Float = frustum_planes[i].w;
+
+    let mut NoR: Float = dot(plane_normal, direction);
+    let mut NoS: Float = dot(plane_normal, *start);
+
+    if (abs(NoR) < 1e-6) {
+      
+      if (NoS > plane_distance) {
+        
+        return false;
+      }
+      continue;
+    }
+
+    let mut plane_t: Float = (plane_distance - NoS) / NoR;
+
+    if (NoR > 0.0) {
+      
+      max_t = min(max_t, plane_t);
+    }
+    else {
+      
+      min_t = max(min_t, plane_t);
+    }
+  }
+
+  *end = *start + direction * max_t;
+  *start = *start + direction * min_t;
+
+  return max_t > min_t;
+}
+
+pub fn raytrace_screen_2(view: ViewMatrices, vs_origin: Float3, vs_end: Float3, vs_direction: Float3, depth_tx: &Sampler2D, rt_data: RayTraceData, max_steps: Int, jitter: Float, ob_id_tx: &UintSampler2D, object_id: Uint, r_hit_uv: &mut Float2) -> Float {
+  
+  let mut start = undefined_float3(); let mut end = undefined_float3();
+  start.xyz = view.point_view_to_screen(vs_origin);
+  end.xyz = view.point_view_to_screen(vs_end);
+
+  let mut extent: Float2 = float2(texture_size(ob_id_tx, 0).xy);
+  let mut texel_to_uv: Float2 = (float2(1.0) / extent);
+
+  let mut total_pixel_delta: Float2 = abs(start.xy - end.xy) * extent;
+  
+  let mut steps: Int = int(max(total_pixel_delta.x, total_pixel_delta.y)) + 1;
+  
+  steps = min(steps, max_steps);
+
+  let mut delta: Float3 = (end - start) / float(steps);
+
+  let mut max_t: Float = max(steps - 1, 1);
+  let mut previous_step_z: Float = start.z;
+
+  let mut thickness_estimator: ScreenThicknessEstimator = ScreenThicknessEstimator::init(start.z);
+
+  let mut i = 0;
+  loop {
+    i += 1;
+    if !(i < steps || i == 1) { break; }
+    
+    let mut step_t: Float = min(float(i) + jitter, max_t);
+    let mut step: Float3 = start + delta * step_t;
+
+    let mut texel: Float2 = step.xy * extent;
+    if (object_id != 0 && object_id != texel_fetch(ob_id_tx, int2(texel), 0).r) {
+      thickness_estimator.thickness(1.0, step_t, 0.0);
+      previous_step_z = step.z;
+      continue;
+    }
+
+    let mut gather_uv: Float2 = round(texel) * texel_to_uv;
+    let mut bilinear_coords: Float2 = fract(texel - 0.5);
+    let mut depth4: Float4 = reverse_z_read(texture_gather(depth_tx, gather_uv));
+    let mut hit_depth_point: Float = mix(mix(depth4.w, depth4.z, bilinear_coords.x > 0.5),
+                                      mix(depth4.x, depth4.y, bilinear_coords.x > 0.5),
+                                      bilinear_coords.y > 0.5);
+    let mut hit_depth_linear: Float = mix(mix(depth4.w, depth4.z, bilinear_coords.x),
+                                       mix(depth4.x, depth4.y, bilinear_coords.x),
+                                       bilinear_coords.y);
+    let mut hit_min_z: Float = min(hit_depth_point, hit_depth_linear);
+    let mut hit_max_z: Float = max(hit_depth_point, hit_depth_linear);
+
+    let mut sample_view_Z: Float = view.depth_screen_to_view(hit_depth_point);
+    let mut sample_ndc_min_thickness: Float = rt_data.ray_thickness.pixel_depth_thickness_at(
+        sample_view_Z);
+
+    let mut sample_thickness: Float = thickness_estimator.thickness(
+        hit_depth_point, step_t, sample_ndc_min_thickness);
+    
+    sample_thickness += abs(step.z - previous_step_z);
+
+    let mut sample_min: Float = hit_max_z;
+    let mut sample_max: Float = hit_min_z + sample_thickness;
+    let mut hit: bool = step.z >= sample_min && step.z <= sample_max;
+
+    previous_step_z = step.z;
+
+    if (hit) {
+      *r_hit_uv = step.xy;
+      
+      let mut vs_hit_point: Float3 = view.point_screen_to_view(float3(step.xy, hit_depth_point));
+      
+      return dot(vs_hit_point - vs_origin, vs_direction);
+    }
+  }
+
+  return -1.0;
+}
+
+pub fn raytrace_sample_screen(view: ViewMatrices, radiance_tx: &Sampler2D, raytrace: RayTraceData, hit: ScreenTraceHitData, roughness: Float, ss_hit_P: Float2) -> Float3 {
+  
+  let mut shading_cone_tangent: Float = saturate(roughness * 0.05);
+  let mut vs_footprint: Float = shading_cone_tangent * hit.time;
+  
+  let mut hs_hit_P: Float4 = view.winmat * float4(hit.v_hit_P, 1.0);
+  let mut ndc_footprint: Float = (vs_footprint * view.winmat[0][0]) / hs_hit_P.w;
+  let mut pixel_footprint: Float = ndc_footprint * raytrace.full_resolution.x;
+
+  let mut radiance: Float3 = undefined_float3();
+  
+  if (pixel_footprint < 1.0) {
+    radiance = texture_lod(radiance_tx, ss_hit_P, 0.0).rgb;
+  }
+  else {
+    let mut kernel_radius: Float = saturate(pixel_footprint - 1.0);
+    let mut ofs: Float4 = float2(kernel_radius, -kernel_radius).xxyy * raytrace.full_resolution_inv.xyxy;
+    
+    radiance = log2(1.0 + texture_lod(radiance_tx, ss_hit_P + ofs.xy, 0.0).rgb);
+    radiance += log2(1.0 + texture_lod(radiance_tx, ss_hit_P + ofs.xw, 0.0).rgb);
+    radiance += log2(1.0 + texture_lod(radiance_tx, ss_hit_P + ofs.zy, 0.0).rgb);
+    radiance += log2(1.0 + texture_lod(radiance_tx, ss_hit_P + ofs.zw, 0.0).rgb);
+    radiance *= 0.25;
+    radiance = exp2(radiance) - 1.0;
+  }
+  return radiance;
+}
+
+pub fn raytrace_sample_screen_array(view: ViewMatrices, radiance_tx: &Sampler2DArray, raytrace: RayTraceData, hit: ScreenTraceHitData, roughness: Float, ss_hit_P: Float2, layer: Int) -> Float3 {
+  
+  let mut shading_cone_tangent: Float = saturate(roughness * 0.05);
+  let mut vs_footprint: Float = shading_cone_tangent * hit.time;
+  
+  let mut hs_hit_P: Float4 = view.winmat * float4(hit.v_hit_P, 1.0);
+  let mut ndc_footprint: Float = (vs_footprint * view.winmat[0][0]) / hs_hit_P.w;
+  let mut pixel_footprint: Float = ndc_footprint * raytrace.full_resolution.x;
+
+  let mut radiance: Float3 = undefined_float3();
+  
+  if (pixel_footprint < 1.0) {
+    radiance = texture_lod(radiance_tx, float3(ss_hit_P, layer), 0.0).rgb;
+  }
+  else {
+    let mut kernel_radius: Float = saturate(pixel_footprint - 1.0);
+    let mut ofs: Float4 = float2(kernel_radius, -kernel_radius).xxyy * raytrace.full_resolution_inv.xyxy;
+    
+    radiance = log2(1.0 + texture_lod(radiance_tx, float3(ss_hit_P + ofs.xy, layer), 0.0).rgb);
+    radiance += log2(1.0 + texture_lod(radiance_tx, float3(ss_hit_P + ofs.xw, layer), 0.0).rgb);
+    radiance += log2(1.0 + texture_lod(radiance_tx, float3(ss_hit_P + ofs.zy, layer), 0.0).rgb);
+    radiance += log2(1.0 + texture_lod(radiance_tx, float3(ss_hit_P + ofs.zw, layer), 0.0).rgb);
+    radiance *= 0.25;
+    radiance = exp2(radiance) - 1.0;
+  }
+  return radiance;
+}

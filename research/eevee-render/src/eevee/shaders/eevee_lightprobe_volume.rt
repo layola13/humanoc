@@ -1,0 +1,160 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/shaders/eevee_lightprobe_volume.bsl.hh
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+use super::gpu_types::*;
+use super::gpu_intrinsics::*;
+use super::shared::*;
+use super::eevee_sampling_lib::Sampling;
+// eevee::lightprobe::volume namespace flattened into this module.
+pub fn grid_sample_position(grid_local_to_world_mat: Float4x4, grid_res: Int3, cell_coord: Int3) -> Float3 {
+    let mut ls_cell_pos = float3_from_int3(cell_coord + 1) / float3_from_int3(grid_res + 1);
+    ls_cell_pos = ls_cell_pos * 2.0 - 1.0;
+    (grid_local_to_world_mat * float4_from_3(ls_cell_pos, 1.0)).xyz
+}
+pub fn grid_local_coord(grid_data: VolumeProbeData, P: Float3, r_lP: &mut Float3) -> bool {
+    let lP = (float4_from_3(P, 1.0) * grid_data.world_to_grid_transposed).xyz;
+    *r_lP = clamp(lP, float3_splat(0.5), float3_from_int3(grid_data.grid_size_padded) - 0.5);
+    all(equal(lP, *r_lP))
+}
+pub fn grid_brick_index_get(grid_data: VolumeProbeData, brick_coord: Int3) -> Int {
+    let grid_size_in_bricks = divide_ceil(grid_data.grid_size_padded, int3_splat(IRRADIANCE_GRID_BRICK_SIZE - 1));
+    let mut brick_index = grid_data.brick_offset;
+    brick_index += brick_coord.x;
+    brick_index += brick_coord.y * grid_size_in_bricks.x;
+    brick_index += brick_coord.z * grid_size_in_bricks.x * grid_size_in_bricks.y;
+    brick_index
+}
+pub fn grid_cell_corner(cell_corner_id: Int) -> Int3 {
+    (int3_splat(cell_corner_id) >> int3(0, 1, 2)) & 1
+}
+pub fn grid_brick_coord(lP: Float3) -> Int3 {
+    let brick_coord = int3_from_float3((lP - 0.5) / float_from_int(IRRADIANCE_GRID_BRICK_SIZE - 1));
+    max(brick_coord, int3_splat(0))
+}
+pub fn grid_brick_local_coord(mut lP: Float3, brick_coord: Int3) -> Float3 {
+    lP = max(lP, float3_splat(0.5));
+    let brick_lP = lP - float3_from_int3(brick_coord) * float_from_int(IRRADIANCE_GRID_BRICK_SIZE - 1);
+    brick_lP
+}
+pub fn grid_bias_sample_coord(atlas_tx: &Sampler3D, grid_data: VolumeProbeData, brick_atlas_coord: Uint2, brick_lP: Float3, lNg: Float3) -> Float3 {
+    let cell_lP = brick_lP - 0.5;
+    let cell_start = floor(cell_lP);
+    let cell_fract = cell_lP - cell_start;
+    let vis_comp = uint_from_float(cell_start.z) % 4u; // Unsigned modulo deliberate.
+    let mut vis_coord = int3_from_2(int2_from_uint2(brick_atlas_coord), IRRADIANCE_GRID_BRICK_SIZE * 4) + int3_from_float3(cell_start);
+    vis_coord.z -= int_from_uint(vis_comp);
+    let cell_visibility = texel_fetch(atlas_tx, vis_coord, 0)[vis_comp];
+    let cell_visibility_bits = int_from_float(cell_visibility); // Numeric conversion, NOT bitcast.
+    let mut trilinear_weights = [undefined_float(); 8];
+    let mut total_weight = 0.0;
+    let mut i = 0;
+    while i < 8 {
+        let sample_position = grid_cell_corner(i);
+        let trilinear = select(1.0 - cell_fract, cell_fract, greater_than(sample_position, int3_splat(0)));
+        let mut positional_weight = trilinear.x * trilinear.y * trilinear.z;
+        let corner_vec = float3_from_int3(sample_position) - cell_fract;
+        let (corner_dir, len) = normalize_and_get_length(corner_vec);
+        let cos_theta = if len > 1e-8 { dot(lNg, corner_dir) } else { 1.0 };
+        let mut geometry_weight = saturate(cos_theta * 0.5 + 0.5);
+        let validity_weight = float_from_int((cell_visibility_bits >> i) & 1);
+        positional_weight += 0.001;
+        geometry_weight = square(geometry_weight) + 0.2 + grid_data.facing_bias;
+        trilinear_weights[i] = saturate(positional_weight * geometry_weight * validity_weight);
+        total_weight += trilinear_weights[i];
+        i += 1;
+    }
+    let total_weight_inv = safe_rcp(total_weight);
+    let mut trilinear_coord = float3_splat(0.0);
+    i = 0;
+    while i < 8 {
+        let sample_position = float3_from_int3((int3_splat(i) >> int3(0, 1, 2)) & 1);
+        trilinear_coord += sample_position * trilinear_weights[i] * total_weight_inv;
+        i += 1;
+    }
+    0.5 + cell_start + trilinear_coord
+}
+pub struct LightprobeVolumeRenderData {
+    pub bricks_infos_buf: [Uint], // storage(IRRADIANCE_BRICK_BUF_SLOT, read), const GPU view; Metal exact uint
+    pub grids_infos_buf: [VolumeProbeData; IRRADIANCE_GRID_MAX], // uniform(IRRADIANCE_GRID_BUF_SLOT), GPU reference
+    pub irradiance_atlas_tx: Sampler3D, // sampler(VOLUME_PROBE_TEX_SLOT)
+}
+impl LightprobeVolumeRenderData {
+    pub fn sample_atlas(&self, atlas_coord: Float3) -> SphericalHarmonicL1Float4 {
+        let mut texture_coord = float4_from_3(atlas_coord, float_from_int(IRRADIANCE_GRID_BRICK_SIZE)) /
+            float3_from_int3(texture_size(&self.irradiance_atlas_tx, 0)).xyzz;
+        let L0_M0 = texture_lod(&self.irradiance_atlas_tx, texture_coord.xyz, 0.0);
+        texture_coord.z += texture_coord.w;
+        let L1_Mn1 = texture_lod(&self.irradiance_atlas_tx, texture_coord.xyz, 0.0);
+        texture_coord.z += texture_coord.w;
+        let L1_M0 = texture_lod(&self.irradiance_atlas_tx, texture_coord.xyz, 0.0);
+        texture_coord.z += texture_coord.w;
+        let L1_Mp1 = texture_lod(&self.irradiance_atlas_tx, texture_coord.xyz, 0.0);
+        SphericalHarmonicL1Float4 { L0: SphericalHarmonicBandL0Float4 { M0: L0_M0 },
+            L1: SphericalHarmonicBandL1Float4 { Mn1: L1_Mn1, M0: L1_M0, Mp1: L1_Mp1 } }
+    }
+    pub fn world(&self) -> SphericalHarmonicL1Float4 { self.sample_atlas(float3_splat(0.5001)) }
+    pub fn sample_probe_no_dithered_no_biases(&self, P: Float3, grid_index_start: Int) -> SphericalHarmonicL1Float4 {
+        // Source default grid_index_start=0; explicit caller argument in Rattle.
+        let mut lP = undefined_float3();
+        let index = self.select_volume(P, grid_index_start, &mut lP);
+        let grid_data = self.grids_infos_buf[index];
+        self.sample_probe_grid(grid_data, lP, float3_splat(0.0))
+    }
+    pub fn sample_probe_no_bias(&self, sampling: &Sampling, P: Float3) -> SphericalHarmonicL1Float4 {
+        let mut lP = undefined_float3();
+        let index = self.select_volume_dithered(sampling, P, 0, &mut lP);
+        let grid_data = self.grids_infos_buf[index];
+        self.sample_probe_grid(grid_data, lP, float3_splat(0.0))
+    }
+    pub fn sample_probe(&self, sampling: &Sampling, P: Float3, V: Float3, Ng: Float3) -> SphericalHarmonicL1Float4 {
+        let mut lP = undefined_float3();
+        let index = self.select_volume_dithered(sampling, P, 0, &mut lP);
+        let grid_data = self.grids_infos_buf[index];
+        self.sample_probe_with_bias(grid_data, lP, Ng, V)
+    }
+    fn select_volume(&self, P: Float3, grid_index_start: Int, lP: &mut Float3) -> Int {
+        let mut index = -1;
+        let mut i = grid_index_start;
+        while i < IRRADIANCE_GRID_MAX { // GPU_METAL: clang loop unroll_count(16), not full unroll.
+            if self.grids_infos_buf[i].grid_size_padded.x == -1 { index = i - 1; break; }
+            if grid_local_coord(self.grids_infos_buf[i], P, lP) { index = i; break; }
+            i += 1;
+        }
+        index
+    }
+    fn select_volume_dithered(&self, sampling: &Sampling, P: Float3, grid_index_start: Int, lP: &mut Float3) -> Int {
+        let mut index = -1;
+        let random = square(pcg_4d(float4_from_3(P, sampling.rng_1D_get(SAMPLING_LIGHTPROBE))).x) * 0.75;
+        let mut i = grid_index_start;
+        while i < IRRADIANCE_GRID_MAX { // GPU_METAL: clang loop unroll_count(16).
+            if self.grids_infos_buf[i].grid_size_padded.x == -1 { index = i - 1; break; }
+            if grid_local_coord(self.grids_infos_buf[i], P, lP) {
+                index = i;
+                let distance_to_border = reduce_min(min(*lP, float3_from_int3(self.grids_infos_buf[i].grid_size_padded) - *lP));
+                if distance_to_border < 0.5 + random { i += 1; continue; }
+                break;
+            }
+            i += 1;
+        }
+        index // Preserve last candidate and final lP, including mismatched/clamped final state.
+    }
+    fn sample_probe_with_bias(&self, grid_data: VolumeProbeData, mut lP: Float3, Ng: Float3, V: Float3) -> SphericalHarmonicL1Float4 {
+        let world_to_grid_transposed = to_float3x3(grid_data.world_to_grid_transposed);
+        let lNg = safe_normalize(Ng * world_to_grid_transposed);
+        let lV = safe_normalize(V * world_to_grid_transposed);
+        lP += lNg * grid_data.normal_bias;
+        lP += lV * grid_data.view_bias;
+        self.sample_probe_grid(grid_data, lP, lNg)
+    }
+    // Source private sample_probe(VolumeProbeData,float3,float3=0) overload.
+    fn sample_probe_grid(&self, grid_data: VolumeProbeData, lP: Float3, lNg: Float3) -> SphericalHarmonicL1Float4 {
+        let brick_coord = grid_brick_coord(lP);
+        let brick_index = grid_brick_index_get(grid_data, brick_coord);
+        let brick = irradiance_brick_unpack(self.bricks_infos_buf[brick_index]);
+        let mut brick_lP = grid_brick_local_coord(lP, brick_coord);
+        brick_lP = grid_bias_sample_coord(&self.irradiance_atlas_tx, grid_data, brick.atlas_coord, brick_lP, lNg);
+        let atlas_coord = float3_from_2(float2_from_uint2(brick.atlas_coord), 0.0) + brick_lP;
+        self.sample_atlas(atlas_coord)
+    }
+}

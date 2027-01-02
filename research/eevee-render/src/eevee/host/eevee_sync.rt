@@ -1,0 +1,228 @@
+// SPDX-FileCopyrightText: 2021 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/eevee_sync.{cc,hh}
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+// Partial item transcription; dependencies/closure ownership explicitly unresolved.
+use super::dependencies::*;
+#[derive(Drop)]
+pub struct BaseHandle { pub recalc: u32 }
+impl BaseHandle { pub fn new() -> Self { Self { recalc: 0 } } }
+#[derive(Drop)]
+pub struct ObjectHandle { pub object_ref: ObjectRef, pub base: BaseHandle, pub res_handle: ResourceHandleRange }
+impl ObjectHandle {
+    pub fn new(ob_ref: &ObjectRef, res_handle: &ResourceHandleRange, recalc: u32, sub_key: u32) -> Self {
+        Self { object_ref: ObjectRef::with_sub_key(ob_ref, sub_key), base: BaseHandle { recalc }, res_handle: *res_handle }
+    }
+    // ObjectRef inherited access (object/instances_count/object_to_world) is unresolved.
+}
+#[derive(Drop)]
+pub struct WorldHandle { pub base: BaseHandle }
+#[derive(Drop)]
+pub struct HairParticleInfo<'a> { pub md: &'a mut ModifierData, pub psys: &'a mut ParticleSystem, pub recalc_flags: u32, pub sub_key: u32 }
+pub fn geometry_call(sub_pass: Option<&mut PassMainSub>, geom: BatchPointer, resource_handle: ResourceHandleRange) {
+    if let Some(pass) = sub_pass { pass.draw(geom, resource_handle); }
+}
+pub fn geometry_volume_call(pass: Option<&mut PassMainSub>, gpumat: GPUMaterialPointer,
+    scene: ScenePointer, ob: ObjectPointer, geom: BatchPointer, res_handle: ResourceHandle) {
+    assert!(ob.type_ != OB_VOLUME);
+    if let Some(pass) = pass {
+        if let Some(object_pass) = volume_sub_pass(pass, scene, ob, gpumat) {
+            object_pass.draw(geom, ResourceHandleRange::from_resource_id(ResourceID::new(res_handle)));
+        }
+    }
+}
+#[derive(Drop)]
+pub struct SyncModule<'a> { inst_: &'a mut Instance }
+impl<'a> SyncModule<'a> {
+    pub fn new(inst: &'a mut Instance) -> Self { Self { inst_: inst } }
+    pub fn sync_object(&self, ob_ref: &ObjectRef, res_handle: &ResourceHandleRange, sub_key: u32) -> ObjectHandle {
+        ObjectHandle::new(ob_ref, res_handle, self.inst_.get_recalc_flags(ob_ref), sub_key)
+    }
+    fn sync_common_passes<F: FnMut(&MaterialPass)>(&self, material: &Material, mut sync_cb: F) {
+        sync_cb(&material.shadow); sync_cb(&material.shading); sync_cb(&material.prepass);
+        sync_cb(&material.capture); sync_cb(&material.lightprobe_sphere_prepass);
+        sync_cb(&material.lightprobe_sphere_shading); sync_cb(&material.planar_probe_prepass); sync_cb(&material.planar_probe_shading);
+    }
+    fn sync_volume_passes<F: FnMut(&MaterialPass, i32)>(&mut self, ob_handle: &ObjectHandle, material: &Material, mut sync_cb: F) {
+        if material.volume_occupancy.gpumat.is_none() || material.volume_material.gpumat.is_none() { return; }
+        let blender_mat = GPU_material_get_material(material.volume_material.gpumat);
+        for instance in 0..ob_handle.instances_count() {
+            if let Some(layer) = self.inst_.pipelines.volume.register_and_get_layer(VolumeObjectBounds::new(&self.inst_.camera, ob_handle, instance)) {
+                sync_cb(&MaterialPass { gpumat: material.volume_occupancy.gpumat,
+                    sub_pass: layer.occupancy_add(ob_handle.object, blender_mat, material.volume_occupancy.gpumat) }, instance);
+                sync_cb(&MaterialPass { gpumat: material.volume_material.gpumat,
+                    sub_pass: layer.material_add(ob_handle.object, blender_mat, material.volume_material.gpumat) }, instance);
+            }
+        }
+    }
+    fn sync_alpha_blended_passes<F: FnMut(&MaterialPass, i32)>(&mut self, ob_handle: &ObjectHandle, material: &Material, mut sync_cb: F) {
+        let hide_on_camera = ob_handle.object.visibility_flag & OB_HIDE_CAMERA != 0;
+        if hide_on_camera || !material.is_alpha_blend_transparent { return; }
+        let blender_mat = GPU_material_get_material(material.shading.gpumat);
+        for instance in 0..ob_handle.instances_count() {
+            let mut prepass = None; let mut matpass = None;
+            self.inst_.pipelines.forward.transparent_add(ob_handle.object, ob_handle.object_to_world(instance).location(),
+                blender_mat, material.shading.gpumat, &mut prepass, &mut matpass);
+            sync_cb(&MaterialPass { gpumat: material.overlap_masking.gpumat, sub_pass: prepass }, instance);
+            sync_cb(&MaterialPass { gpumat: material.shading.gpumat, sub_pass: matpass }, instance);
+        }
+    }
+    fn sync_common(&mut self, ob_handle: &ObjectHandle, materials: Span<MaterialPointer>, gpu_materials: Span<GPUMaterialPointer>) {
+        let mut has_volume = false; let mut is_alpha_blend = false; let mut has_transparent_shadows = false;
+        let mut has_time_dependent_shadows = false; let mut has_shadow_offset = false; let mut inflate_bounds = 0.0;
+        for material in materials {
+            has_volume |= material.has_volume;
+            if material.has_volume && !material.has_surface { continue; }
+            let gpu_material = material.shading.gpumat;
+            let bl_material = GPU_material_get_material(gpu_material);
+            let has_displacement = GPU_material_has_displacement_output(gpu_material) && bl_material.displacement_method != MA_DISPLACEMENT_BUMP;
+            let has_time_node = GPU_material_flag_get(gpu_material, GPU_MATFLAG_SCENE_TIME);
+            let mat_has_shadow_offset = GPU_material_flag_get(gpu_material, GPU_MATFLAG_SHADOW_OFFSET);
+            is_alpha_blend |= material.is_alpha_blend_transparent;
+            has_transparent_shadows |= material.has_transparent_shadows; has_shadow_offset |= mat_has_shadow_offset;
+            has_time_dependent_shadows |= has_time_node && (material.has_transparent_shadows || has_displacement || mat_has_shadow_offset);
+            if has_displacement || mat_has_shadow_offset { inflate_bounds = math_max(inflate_bounds, bl_material.inflate_bounds); }
+            self.inst_.cryptomatte.sync_material(bl_material);
+        }
+        self.inst_.cryptomatte.sync_object(ob_handle);
+        self.inst_.shadows.sync_object(ob_handle, is_alpha_blend, has_transparent_shadows, has_time_dependent_shadows, has_shadow_offset);
+        if has_volume { self.inst_.volume.object_sync(ob_handle); }
+        if inflate_bounds != 0.0 { self.inst_.manager.update_handle_bounds(ob_handle.res_handle, ob_handle, inflate_bounds); }
+        self.inst_.manager.extract_object_attributes(ob_handle.res_handle, ob_handle, gpu_materials);
+    }
+    pub fn sync_sculpt(&mut self, ob_ref: &ObjectRef) -> bool {
+        if !self.inst_.use_surfaces { return false; }
+        let pbvh_draw = BKE_sculptsession_use_pbvh_draw(ob_ref.object, self.inst_.rv3d) && !self.inst_.is_image_render;
+        if !pbvh_draw { return false; }
+        let ob_handle = self.sync_object(ob_ref, &self.inst_.manager.unique_handle_for_sculpt(ob_ref), 0);
+        let has_motion = false;
+        let material_array = self.inst_.materials.material_array_get(&ob_handle, has_motion);
+        let mut synced_materials = Vector::<MaterialPointer, 8>::new();
+        for batch in sculpt_batches_per_material_get(ob_ref.object, material_array.gpu_materials) {
+            if batch.batch.is_none() { continue; }
+            let geom = batch.batch.unwrap(); let material = &material_array.materials[batch.material_slot];
+            synced_materials.append(material);
+            if material.has_volume {
+                self.sync_volume_passes(&ob_handle, material, |pass, instance| {
+                    geometry_volume_call(pass.sub_pass, pass.gpumat, self.inst_.scene, ob_handle.object, geom, ob_handle.res_handle.sub_handle(instance));
+                });
+                if !material.has_surface { continue; }
+            }
+            self.sync_common_passes(material, |pass| { geometry_call(pass.sub_pass, geom, ob_handle.res_handle); });
+            self.sync_alpha_blended_passes(&ob_handle, material, |pass, instance| {
+                geometry_call(pass.sub_pass, geom, ob_handle.res_handle.sub_handle(instance));
+            });
+        }
+        self.sync_common(&ob_handle, synced_materials.as_span(), material_array.gpu_materials);
+        true
+    }
+    pub fn sync_pointcloud(&mut self, ob_ref: &ObjectRef) {
+        let material_slot = POINTCLOUD_MATERIAL_NR;
+        let ob_handle = self.sync_object(ob_ref, &self.inst_.manager.unique_handle(ob_ref), 0);
+        let has_motion = self.inst_.velocity.step_object_sync(&ob_handle);
+        let mat_geom_type = to_pointcloud_material_geometry(ob_ref.object);
+        let material = self.inst_.materials.material_get(&ob_handle, has_motion, material_slot - 1, mat_geom_type);
+        let mut drawcall_add = |matpass: &MaterialPass, dual_sided: bool| {
+            if matpass.sub_pass.is_none() { return; }
+            let object_pass = matpass.sub_pass.unwrap().sub("Point Cloud Sub Pass");
+            let geometry = pointcloud_sub_pass_setup(object_pass, ob_ref, ob_handle.res_handle, matpass.gpumat);
+            if dual_sided {
+                object_pass.push_constant("ptcloud_backface", false); object_pass.draw(geometry, ob_handle.res_handle);
+                object_pass.push_constant("ptcloud_backface", true); object_pass.draw(geometry, ob_handle.res_handle);
+            } else {
+                object_pass.push_constant("ptcloud_backface", false); object_pass.draw(geometry, ob_handle.res_handle);
+            }
+        };
+        if material.has_volume && !material.has_surface { return; }
+        self.sync_common_passes(&material, |pass| { drawcall_add(pass, false); });
+        self.sync_alpha_blended_passes(&ob_handle, &material, |pass, _instance| { drawcall_add(pass, false); });
+        self.sync_common(&ob_handle, Span::from_array([&material]), Span::from_array([material.shading.gpumat]));
+    }
+    pub fn sync_volume(&mut self, ob_ref: &ObjectRef) {
+        if !self.inst_.use_volumes { return; }
+        let ob_handle = self.sync_object(ob_ref, &self.inst_.manager.unique_handle(ob_ref), 0);
+        let material_slot = VOLUME_MATERIAL_NR;
+        let has_motion = false;
+        let material = self.inst_.materials.material_get(&ob_handle, has_motion, material_slot - 1, MAT_GEOM_VOLUME);
+        if !material.has_volume { return; }
+        let attr_list = GPU_material_attributes(material.volume_material.gpumat);
+        if attr_list.is_empty() { return; }
+        let geom = self.inst_.volume.unit_cube_batch_get(); let mut is_rendered = false;
+        self.sync_volume_passes(&ob_handle, &material, |pass, _instance| {
+            if pass.sub_pass.is_none() { return; }
+            assert!(!ob_handle.is_range(), "volume_object_grids_init pass setup is object/instance specific.");
+            if let Some(object_pass) = volume_sub_pass(pass.sub_pass.unwrap(), self.inst_.scene, ob_handle.object, pass.gpumat) {
+                object_pass.draw(geom, ob_handle.res_handle); is_rendered = true;
+            }
+        });
+        if !is_rendered { return; }
+        self.inst_.volume.object_sync(&ob_handle);
+        self.inst_.manager.extract_object_attributes(ob_handle.res_handle, &ob_handle, material.volume_material.gpumat);
+    }
+    pub fn sync_curves(&mut self, ob_ref: &ObjectRef, hair_particle: Option<&HairParticleInfo>) {
+        if !self.inst_.use_curves { return; }
+        let mut mat_nr = CURVES_MATERIAL_NR;
+        if let Some(hair) = hair_particle { mat_nr = hair.psys.part.omat; }
+        let ob_handle = if let Some(hair) = hair_particle {
+            ObjectHandle::new(ob_ref, &self.inst_.manager.resource_handle_for_psys(ob_ref, ob_ref.object_to_world()), hair.recalc_flags, hair.sub_key)
+        } else { self.sync_object(ob_ref, &self.inst_.manager.unique_handle(ob_ref), 0) };
+        let has_motion = self.inst_.velocity.step_object_sync_with_hair(&ob_handle, hair_particle);
+        let material = self.inst_.materials.material_get(&ob_handle, has_motion, mat_nr - 1, MAT_GEOM_CURVES);
+        let mut drawcall_add = |matpass: &MaterialPass| {
+            if matpass.sub_pass.is_none() { return; }
+            if let Some(hair) = hair_particle {
+                let sub_pass = matpass.sub_pass.unwrap().sub("Hair SubPass");
+                let geometry = hair_sub_pass_setup(sub_pass, self.inst_.scene, ob_ref, &hair.psys, &hair.md, matpass.gpumat);
+                sub_pass.draw(geometry, ob_handle.res_handle);
+            } else {
+                let sub_pass = matpass.sub_pass.unwrap().sub("Curves SubPass"); let mut error = None;
+                let geometry = curves_sub_pass_setup(sub_pass, self.inst_.scene, ob_ref.object, &mut error, matpass.gpumat);
+                if let Some(error) = error { self.inst_.info_append(error, FormatArguments::empty()); }
+                sub_pass.draw(geometry, ob_handle.res_handle);
+            }
+        };
+        if material.has_volume && !material.has_surface { return; }
+        self.sync_common_passes(&material, |pass| { drawcall_add(pass); });
+        self.sync_alpha_blended_passes(&ob_handle, &material, |pass, _instance| { drawcall_add(pass); });
+        self.sync_common(&ob_handle, Span::from_array([&material]), Span::from_array([material.shading.gpumat]));
+    }
+    pub fn sync_mesh(&mut self, ob_ref: &ObjectRef) {
+        if !self.inst_.use_surfaces { return; }
+        if ob_ref.object.dt < OB_SOLID && self.inst_.is_viewport() && self.inst_.v3d.unwrap().shading.type_ != OB_RENDER { return; }
+        let ob_handle = self.sync_object(ob_ref, &self.inst_.manager.unique_handle(ob_ref), 0);
+        let has_motion = self.inst_.velocity.step_object_sync(&ob_handle);
+        let material_array = self.inst_.materials.material_array_get(&ob_handle, has_motion);
+        let mat_geom = DRW_cache_object_surface_material_get(ob_handle.object, material_array.gpu_materials);
+        if mat_geom.is_empty() { return; }
+        let mut synced_materials = Vector::<MaterialPointer, 8>::new();
+        for i in material_array.gpu_materials.index_range() {
+            if mat_geom[i].is_none() { continue; }
+            let geom = mat_geom[i].unwrap(); let material = &material_array.materials[i];
+            synced_materials.append(material);
+            if material.has_volume {
+                self.sync_volume_passes(&ob_handle, material, |pass, instance| {
+                    geometry_volume_call(pass.sub_pass, pass.gpumat, self.inst_.scene, ob_handle.object, geom, ob_handle.res_handle.sub_handle(instance));
+                });
+                if !material.has_surface { continue; }
+            }
+            self.sync_common_passes(material, |pass| { geometry_call(pass.sub_pass, geom, ob_handle.res_handle); });
+            self.sync_alpha_blended_passes(&ob_handle, material, |pass, instance| {
+                geometry_call(pass.sub_pass, geom, ob_handle.res_handle.sub_handle(instance));
+            });
+        }
+        self.sync_common(&ob_handle, synced_materials.as_span(), material_array.gpu_materials);
+    }
+}
+pub fn foreach_hair_particle<F: FnMut(HairParticleInfo)>(inst: &Instance, ob_ref: &mut ObjectRef, mut callback: F) {
+    let mut sub_key: u32 = 1;
+    for md in ob_ref.object.modifiers.iter_mut() {
+        if md.type_ == eModifierType_ParticleSystem {
+            let particle_sys = md.reinterpret_particle_system_modifier().psys;
+            let part_settings = particle_sys.part;
+            let draw_as = if part_settings.draw_as == PART_DRAW_REND || !inst.is_viewport() { part_settings.ren_as } else { part_settings.draw_as };
+            if draw_as != PART_DRAW_PATH || !DRW_object_is_visible_psys_in_active_context(ob_ref.object, particle_sys) { continue; }
+            let callback_key = sub_key; sub_key += 1;
+            callback(HairParticleInfo { md, psys: particle_sys, recalc_flags: particle_sys.recalc as u32, sub_key: callback_key });
+        }
+    }
+}

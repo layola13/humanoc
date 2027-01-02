@@ -1,0 +1,238 @@
+// SPDX-FileCopyrightText: 2022 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// source/blender/draw/intern/draw_manager.cc:34-91,161-222,239-424
+// draw_manager.hh:308-348
+// SHA 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+use super::gpu::{BufferID, BARRIER_SHADER_STORAGE};
+use std::sync::atomic::{AtomicU32, Ordering};
+static GLOBAL_SYNC_COUNTER: AtomicU32 = AtomicU32::new(1);
+#[derive(Clone, Copy)]
+pub struct TextureID { pub raw: u64 }
+#[derive(Clone, Copy)]
+pub struct ShaderID { pub raw: u64 }
+#[derive(Clone, Copy)]
+pub struct ObjectID { pub raw: u64 }
+// These operations require real GPU/context/BKE/resource implementations.
+// They are not default methods and do not report fictitious success.
+pub trait ManagerDriver: Drop {
+    type RecordingState;
+    fn release_texture_reference(&mut self, texture: TextureID);
+    fn swap_matrix_chain(&mut self);
+    fn swap_bounds_chain(&mut self);
+    fn swap_infos_chain(&mut self);
+    fn trim_matrix(&mut self, required: u32);
+    fn trim_bounds(&mut self, required: u32);
+    fn trim_infos(&mut self, required: u32);
+    fn trim_attributes(&mut self, required: u32);
+    fn clear_deferred_textures(&mut self);
+    fn clear_layer_attributes(&mut self);
+    // Match memset byte 0xF0 and the upstream matrix-size length for ALL three buffers.
+    fn poison_sync_buffers(&mut self);
+    // Identity matrix resource, no associated bounds/info; increments resource count once.
+    fn initialize_identity_resource(&mut self, resource_len: &mut u32);
+    fn load_deferred_textures(&mut self, acquired: &mut Vec<TextureID>);
+    fn sync_layer_attributes(&mut self);
+    fn push_matrix(&mut self);
+    fn push_bounds(&mut self);
+    fn push_infos(&mut self);
+    fn push_attributes(&mut self);
+    fn push_layer_attributes(&mut self);
+    fn debug_group_begin(&mut self, name: &str);
+    fn debug_group_end(&mut self);
+    fn submission_start(&mut self);
+    fn submission_end(&mut self);
+    fn finalize_shader(&mut self) -> ShaderID;
+    fn shader_bind(&mut self, shader: ShaderID);
+    fn uniform_resource_len(&mut self, shader: ShaderID, resource_len: u32);
+    fn bind_finalize_matrix(&mut self, shader: ShaderID);
+    fn bind_finalize_bounds(&mut self, shader: ShaderID);
+    fn bind_finalize_infos(&mut self, shader: ShaderID);
+    fn compute_dispatch(&mut self, shader: ShaderID, x: u32, y: u32, z: u32);
+    fn memory_barrier(&mut self, future_access: u32);
+    fn debug_buffer(&mut self) -> Option<BufferID>;
+    fn bind_debug_buffer(&mut self, buffer: BufferID);
+    fn bind_resource_matrix(&mut self);
+    fn bind_resource_infos(&mut self);
+    fn bind_resource_attributes(&mut self);
+    fn bind_layer_attributes_uniform(&mut self);
+    fn recording_state(&mut self) -> Self::RecordingState;
+    fn set_inverted_view(&mut self, state: &mut Self::RecordingState, inverted: bool);
+    fn cleanup_recording_state(&mut self, state: &mut Self::RecordingState);
+}
+pub trait ManagerView<D: ManagerDriver + Drop> {
+    fn manager_fingerprint(&self) -> u64;
+    fn set_manager_fingerprint(&mut self, fingerprint: u64);
+    fn fingerprint(&self) -> u64;
+    fn is_inverted(&self) -> bool;
+    fn bind(&mut self, driver: &mut D);
+    fn compute_visibility(&mut self, driver: &mut D, resources: u32, freeze: bool);
+}
+pub trait ManagerPass<D: ManagerDriver + Drop> {
+    fn is_empty(&self) -> bool;
+    fn manager_fingerprint(&self) -> u64;
+    fn view_fingerprint(&self) -> u64;
+    fn set_manager_fingerprint(&mut self, fingerprint: u64);
+    fn set_view_fingerprint(&mut self, fingerprint: u64);
+    // Exact DrawMultiBuf generation inputs must be forwarded by the adapter:
+    // headers, commands, visibility buffer, words/draw, view_len, use_custom_ids.
+    fn generate_main<V: ManagerView<D>>(&mut self, driver: &mut D, view: &V);
+    // Exact DrawCommandBuf inputs: headers, commands, shared sub-pass arena.
+    fn generate_simple(&mut self, driver: &mut D);
+    fn sort(&mut self);
+    fn bind_draw_buffer(&mut self, driver: &mut D, state: &mut D::RecordingState);
+    fn submit(&mut self, driver: &mut D, state: &mut D::RecordingState);
+    fn warm_shader_specialization(&mut self, driver: &mut D, state: &mut D::RecordingState);
+}
+pub struct Manager<D: ManagerDriver + Drop> {
+    driver: D, sync_counter: u32, pub resource_len: u32, pub attribute_len: u32,
+    pub object_active: Option<ObjectID>, acquired_textures: Vec<TextureID>,
+    // Upstream preprocessor conditions, supplied explicitly by eventual integration.
+    debug_asserts: bool, arm64_msvc: bool, disable_debug_print_barrier: bool,
+    finalize_group_size: u32,
+}
+impl<D: ManagerDriver + Drop> Manager<D> {
+    pub fn new(driver: D, debug_asserts: bool, arm64_msvc: bool,
+        disable_debug_print_barrier: bool, finalize_group_size: u32) -> Self {
+        assert!(finalize_group_size > 0);
+        Self { driver, sync_counter: 1, resource_len: 0, attribute_len: 0,
+            object_active: None, acquired_textures: Vec::new(), debug_asserts,
+            arm64_msvc, disable_debug_print_barrier, finalize_group_size }
+    }
+    pub fn hold_texture(&mut self, texture: Option<TextureID>) {
+        // No extra ref increment: caller hands over an already acquired reference.
+        if let Some(texture) = texture { self.acquired_textures.push(texture); }
+    }
+    fn release_acquired(&mut self) {
+        for texture in &self.acquired_textures { self.driver.release_texture_reference(*texture); }
+        self.acquired_textures.clear();
+    }
+    pub fn resource_handle_count(&self) -> u32 { self.resource_len }
+    pub fn fingerprint_get(&self) -> u64 { self.sync_counter as u64 | ((self.resource_len as u64) << 32) }
+    pub fn begin_sync(&mut self, object_active: Option<ObjectID>) {
+        self.sync_counter = GLOBAL_SYNC_COUNTER.fetch_add(2, Ordering::SeqCst).wrapping_add(2);
+        self.driver.swap_matrix_chain();
+        self.driver.swap_bounds_chain();
+        self.driver.swap_infos_chain();
+        self.driver.trim_matrix(self.resource_len);
+        self.driver.trim_bounds(self.resource_len);
+        self.driver.trim_infos(self.resource_len);
+        self.driver.trim_attributes(self.attribute_len);
+        self.release_acquired();
+        self.driver.clear_deferred_textures();
+        self.driver.clear_layer_attributes();
+        if self.debug_asserts && !self.arm64_msvc { self.driver.poison_sync_buffers(); }
+        self.resource_len = 0;
+        self.attribute_len = 0;
+        self.object_active = object_active;
+        self.driver.initialize_identity_resource(&mut self.resource_len);
+    }
+    pub fn end_sync(&mut self) {
+        self.driver.debug_group_begin("Manager.end_sync");
+        self.driver.load_deferred_textures(&mut self.acquired_textures);
+        self.driver.sync_layer_attributes();
+        self.driver.push_matrix(); self.driver.push_bounds(); self.driver.push_infos();
+        self.driver.push_attributes(); self.driver.push_layer_attributes();
+        self.driver.submission_start();
+        let groups = self.resource_len / self.finalize_group_size +
+            if self.resource_len % self.finalize_group_size != 0 { 1 } else { 0 };
+        let shader = self.driver.finalize_shader();
+        self.driver.shader_bind(shader);
+        self.driver.uniform_resource_len(shader, self.resource_len);
+        self.driver.bind_finalize_matrix(shader);
+        self.driver.bind_finalize_bounds(shader);
+        self.driver.bind_finalize_infos(shader);
+        self.driver.compute_dispatch(shader, groups, 1, 1);
+        self.driver.memory_barrier(BARRIER_SHADER_STORAGE);
+        self.driver.submission_end();
+        self.driver.debug_group_end();
+    }
+    pub fn debug_bind(&mut self) {
+        if let Some(buffer) = self.driver.debug_buffer() {
+            self.driver.bind_debug_buffer(buffer);
+            if !self.disable_debug_print_barrier { self.driver.memory_barrier(BARRIER_SHADER_STORAGE); }
+        }
+    }
+    pub fn resource_bind(&mut self) {
+        self.driver.bind_resource_matrix(); self.driver.bind_resource_infos();
+        self.driver.bind_resource_attributes(); self.driver.bind_layer_attributes_uniform();
+    }
+    pub fn compute_visibility<V: ManagerView<D>>(&mut self, view: &mut V, freeze_culling: bool) {
+        assert!(view.manager_fingerprint() != self.fingerprint_get());
+        view.set_manager_fingerprint(self.fingerprint_get());
+        view.bind(&mut self.driver);
+        view.compute_visibility(&mut self.driver, self.resource_len, freeze_culling);
+    }
+    pub fn ensure_visibility<V: ManagerView<D>>(&mut self, view: &mut V, freeze_culling: bool) {
+        if view.manager_fingerprint() != self.fingerprint_get() { self.compute_visibility(view, freeze_culling); }
+    }
+    pub fn generate_commands<P: ManagerPass<D>, V: ManagerView<D>>(&mut self, pass: &mut P, view: &V) {
+        if pass.is_empty() { return; }
+        let fingerprint = self.fingerprint_get();
+        assert!(pass.manager_fingerprint() != fingerprint || pass.view_fingerprint() != view.fingerprint());
+        assert!(view.manager_fingerprint() == fingerprint && view.fingerprint() != 0);
+        pass.set_manager_fingerprint(fingerprint);
+        pass.set_view_fingerprint(view.fingerprint());
+        pass.generate_main(&mut self.driver, view);
+    }
+    pub fn generate_sortable<P: ManagerPass<D>, V: ManagerView<D>>(&mut self, pass: &mut P, view: &V) {
+        if pass.is_empty() { return; }
+        pass.sort(); self.generate_commands(pass, view);
+    }
+    pub fn generate_simple<P: ManagerPass<D>>(&mut self, pass: &mut P) {
+        if pass.is_empty() { return; }
+        assert!(pass.manager_fingerprint() != self.fingerprint_get());
+        pass.set_manager_fingerprint(self.fingerprint_get());
+        pass.generate_simple(&mut self.driver);
+    }
+    pub fn warm_shader_specialization<P: ManagerPass<D>>(&mut self, pass: &mut P) {
+        if pass.is_empty() { return; }
+        let mut state = self.driver.recording_state();
+        pass.warm_shader_specialization(&mut self.driver, &mut state);
+    }
+    pub fn submit_only<P: ManagerPass<D>, V: ManagerView<D>>(&mut self, pass: &mut P, view: &mut V) {
+        if pass.is_empty() { return; }
+        let fingerprint = self.fingerprint_get();
+        assert!(view.manager_fingerprint() != 0 && view.manager_fingerprint() == fingerprint);
+        assert!(pass.manager_fingerprint() != 0 && pass.manager_fingerprint() == fingerprint);
+        assert!(pass.view_fingerprint() == view.fingerprint());
+        self.debug_bind();
+        let mut state = self.driver.recording_state();
+        self.driver.set_inverted_view(&mut state, view.is_inverted());
+        view.bind(&mut self.driver);
+        pass.bind_draw_buffer(&mut self.driver, &mut state);
+        self.resource_bind();
+        pass.submit(&mut self.driver, &mut state);
+        self.driver.cleanup_recording_state(&mut state);
+    }
+    pub fn submit<P: ManagerPass<D>, V: ManagerView<D>>(&mut self, pass: &mut P, view: &mut V, freeze_culling: bool) {
+        if pass.is_empty() { return; }
+        self.ensure_visibility(view, freeze_culling);
+        if pass.manager_fingerprint() != self.fingerprint_get() || pass.view_fingerprint() != view.fingerprint() {
+            self.generate_commands(pass, view);
+        }
+        self.submit_only(pass, view);
+    }
+    pub fn submit_sortable<P: ManagerPass<D>, V: ManagerView<D>>(&mut self, pass: &mut P, view: &mut V, freeze_culling: bool) {
+        if pass.is_empty() { return; }
+        pass.sort(); self.submit(pass, view, freeze_culling);
+    }
+    pub fn submit_simple<P: ManagerPass<D>>(&mut self, pass: &mut P, inverted_view: bool) {
+        if pass.is_empty() { return; }
+        if pass.manager_fingerprint() == 0 { self.generate_simple(pass); }
+        self.debug_bind();
+        let mut state = self.driver.recording_state();
+        self.driver.set_inverted_view(&mut state, inverted_view);
+        pass.bind_draw_buffer(&mut self.driver, &mut state);
+        self.resource_bind();
+        pass.submit(&mut self.driver, &mut state);
+        self.driver.cleanup_recording_state(&mut state);
+    }
+    pub fn submit_simple_view<P: ManagerPass<D>, V: ManagerView<D>>(&mut self, pass: &mut P, view: &mut V) {
+        if pass.is_empty() { return; }
+        self.debug_bind(); view.bind(&mut self.driver);
+        self.submit_simple(pass, view.is_inverted());
+    }
+}
+impl<D: ManagerDriver + Drop> Drop for Manager<D> {
+    fn drop(&mut self) { self.release_acquired(); }
+}

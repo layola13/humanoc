@@ -1,0 +1,195 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Source: source/blender/draw/engines/eevee/eevee_lightcache.{hh,cc}
+// Blender SHA: 0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a
+use super::dependencies::*;
+
+// Source namespace blender job entrypoints; native callback ABI remains unresolved.
+// cc298-334. Exact render gate and job-owned data handoff; no allocation-success guard.
+pub fn EEVEE_lightbake_job_create(wm: WMWindowManagerPointer, win: WMWindowPointer,
+    bmain: MainPointer, view_layer: ViewLayerPointer, scene: ScenePointer,
+    original_probes: Vector<ObjectPointer>, report: NativeStringReference, delay_ms: i32, frame: i32) -> WMJobPointer {
+    if WM_jobs_has_running(wm, scene, WM_JOB_TYPE_RENDER) { return null_wmjob_pointer(); }
+    WM_jobs_stop_type(wm, null_void_pointer(), WM_JOB_TYPE_LIGHT_BAKE);
+    let wm_job = WM_jobs_get(wm, win, scene, "Baking lighting...",
+        WM_JOB_EXCL_RENDER | WM_JOB_PRIORITY | WM_JOB_PROGRESS, WM_JOB_TYPE_LIGHT_BAKE);
+    let bake = cpp_new_light_bake(bmain, view_layer, scene, native_std_move(original_probes), true, report, frame, delay_ms);
+    WM_jobs_customdata_set(wm_job, bake, EEVEE_lightbake_job_data_free);
+    WM_jobs_timer(wm_job, 0.4, NC_SCENE | NA_EDITED, 0);
+    WM_jobs_callbacks(wm_job, EEVEE_lightbake_job, null_job_callback(), EEVEE_lightbake_update, EEVEE_lightbake_update);
+    G.is_break = false;
+    return wm_job;
+}
+// cc336-347. Source constructor default delay_ms=0. Opaque return preserves legacy interface.
+pub fn EEVEE_lightbake_job_data_alloc(bmain: MainPointer, view_layer: ViewLayerPointer,
+    scene: ScenePointer, original_probes: Vector<ObjectPointer>, report: NativeStringReference, frame: i32) -> VoidPointer {
+    let bake = cpp_new_light_bake(bmain, view_layer, scene, native_std_move(original_probes), false, report, frame, 0);
+    return reinterpret_light_bake_as_void(bake);
+}
+// cc349-352. Deletes job description, not worker GPU contexts; source destructor owns graph.
+pub fn EEVEE_lightbake_job_data_free(job_data: VoidPointer) {
+    cpp_delete(static_cast_light_bake_pointer(job_data));
+}
+// cc354-357. Main-thread cache handoff via the existing complete update method.
+pub fn EEVEE_lightbake_update(job_data: VoidPointer) {
+    static_cast_light_bake_pointer(job_data).update();
+}
+// cc359-363. Exact worker status field addresses, no null-status or cancellation precheck.
+pub fn EEVEE_lightbake_job(job_data: VoidPointer, worker_status: WMJobWorkerStatusPointer) {
+    static_cast_light_bake_pointer(job_data).run(native_const_bool_field_pointer(worker_status, "stop"),
+        native_bool_field_pointer(worker_status, "do_update"), native_float_field_pointer(worker_status, "progress"));
+}
+
+impl LightBake {
+    // cc148-201. Source optional pointer defaults are null at callers; worker-thread method.
+    // Native callback borrowing/lock lifetimes remain unresolved, not executable equivalence.
+    pub fn run(&mut self, stop: ConstBoolPointer, do_update: BoolPointer, progress: FloatPointer) {
+        DEG_graph_relations_update(self.depsgraph_);
+        DEG_evaluate_on_framechange(self.depsgraph_, self.frame_);
+        if self.delay_ms_ > 0 { BLI_time_sleep_ms(self.delay_ms_); }
+        self.context_enable(true);
+        self.manager_ = cpp_new::<Manager>();
+        self.instance_ = cpp_new::<Instance>();
+        self.instance_.init_light_bake(self.depsgraph_, self.manager_);
+        self.context_disable();
+        for i in self.original_probes_.index_range() {
+            let eval_ob = DEG_get_evaluated(self.depsgraph_, self.original_probes_[i]);
+            self.instance_.light_bake_irradiance(
+                deref_object(eval_ob),
+                || { self.context_enable(true); },
+                || { self.context_disable(); },
+                || { return G.is_break == true || if !pointer_is_null(stop) { read_bool_pointer(stop) } else { false }; },
+                |cache_frame: LightProbeGridCacheFramePointer, grid_progress: f32| {
+                    {
+                        let _lock = NativeScopedLock::new(&self.result_mutex_);
+                        if !pointer_is_null(self.bake_result_[i]) {
+                            BKE_lightprobe_grid_cache_frame_free(self.bake_result_[i]);
+                        }
+                        self.bake_result_[i] = cache_frame;
+                    }
+                    if !pointer_is_null(do_update) { write_bool_pointer(do_update, true); }
+                    if !pointer_is_null(progress) {
+                        write_float_pointer(progress, (i as f32 + grid_progress) / self.original_probes_.size() as f32);
+                    }
+                });
+            if StringRefNull::from(self.instance_.info_get()) != "" {
+                assign_native_string_reference(self.report_, self.instance_.info_get());
+            }
+            if G.is_break == true || (!pointer_is_null(stop) && read_bool_pointer(stop) == true) { break; }
+        }
+        self.delete_resources();
+        // Source leaves freed instance/context pointers unchanged; no invented reset/guard.
+    }
+}
+
+impl LightBake {
+    // cc204-229. Source default render_begin=true at callers. No context failure guard.
+    fn context_enable(&mut self, render_begin: bool) {
+        if GPU_use_main_context_workaround() && !BLI_thread_is_main() {
+            GPU_context_main_lock();
+            DRW_gpu_context_enable();
+        } else if pointer_is_null(self.gl_context_) {
+            DRW_gpu_context_enable();
+        } else {
+            DRW_system_gpu_render_context_enable(self.gl_context_);
+            if pointer_is_null(self.gpu_context_) {
+                self.gpu_context_ = GPU_context_create(null_window_pointer(), self.gl_context_);
+            }
+            DRW_blender_gpu_render_context_enable(self.gpu_context_);
+        }
+        if render_begin { GPU_render_begin(); }
+    }
+    // cc231-250. Exact disable/end/unlock order per source branch.
+    fn context_disable(&mut self) {
+        if GPU_use_main_context_workaround() && !BLI_thread_is_main() {
+            DRW_gpu_context_disable();
+            GPU_render_end();
+            GPU_context_main_unlock();
+        } else if pointer_is_null(self.gl_context_) {
+            DRW_gpu_context_disable();
+            GPU_render_end();
+        } else {
+            DRW_blender_gpu_render_context_disable(self.gpu_context_);
+            GPU_render_end();
+            DRW_system_gpu_render_context_disable(self.gl_context_);
+        }
+    }
+    // cc258-285. Worker-thread cleanup with correct context bound; no pointer reset upstream.
+    fn delete_resources(&mut self) {
+        self.context_enable(false);
+        cpp_delete(self.instance_);
+        cpp_delete(self.manager_);
+        if GPU_use_main_context_workaround() && !BLI_thread_is_main() {
+            DRW_gpu_context_disable();
+            GPU_context_main_unlock();
+        } else if pointer_is_null(self.gl_context_) {
+            DRW_gpu_context_disable();
+        } else {
+            if !pointer_is_null(self.gpu_context_) { GPU_context_discard(self.gpu_context_); }
+            DRW_system_gpu_render_context_disable(self.gl_context_);
+            WM_system_gpu_context_dispose(self.gl_context_);
+        }
+    }
+}
+// Source blender::eevee::LightBake; job wrappers live in namespace blender.
+pub struct LightBake {
+    depsgraph_: DepsgraphPointer,
+    frame_: i32,
+    delay_ms_: i32,
+    report_: NativeStringReference,
+    gl_context_: GHOSTContextPointer,
+    gpu_context_: GPUContextPointer,
+    instance_: InstancePointer,
+    manager_: ManagerPointer,
+    original_probes_: Vector<ObjectPointer>,
+    bake_result_: Vector<LightProbeGridCacheFramePointer>,
+    result_mutex_: Mutex,
+}
+impl LightBake {
+    // cc81-104. Source delay_ms default 0 at callers; main-thread context creation.
+    pub fn construct_in_place(out: PlacementPointer<Self>, bmain: MainPointer, view_layer: ViewLayerPointer,
+        scene: ScenePointer, probes: Span<ObjectPointer>, run_as_job: bool, report: NativeStringReference,
+        frame: i32, delay_ms: i32) {
+        out.write_field("depsgraph_", DEG_graph_new(bmain, scene, view_layer, DAG_EVAL_RENDER));
+        out.write_field("frame_", frame); out.write_field("delay_ms_", delay_ms);
+        out.write_field("report_", report);
+        out.write_field("gl_context_", null_ghost_context_pointer());
+        out.write_field("gpu_context_", null_gpu_context_pointer());
+        out.write_field("instance_", null_instance_pointer());
+        out.write_field("manager_", null_manager_pointer());
+        out.write_field("original_probes_", Vector::from_span(probes));
+        out.default_construct_field("bake_result_"); out.default_construct_field("result_mutex_");
+        BLI_assert(BLI_thread_is_main());
+        out.field_mut("bake_result_").resize(probes.size());
+        out.field_mut("bake_result_").fill(null_lightprobe_cache_frame_pointer());
+        if run_as_job && !GPU_use_main_context_workaround() {
+            out.write_field("gl_context_", WM_system_gpu_context_create());
+            wm_window_reset_drawable();
+        }
+    }
+    // cc106-110. Source does not free contexts here; worker delete_resources owns that task.
+    pub fn destruct_body(&mut self) {
+        BLI_assert(BLI_thread_is_main());
+        DEG_graph_free(self.depsgraph_);
+        // Automatic mutex/vectors teardown after body remains a native Drop gap.
+    }
+    // cc118-143. Full main-thread update with scoped locking and ownership handoff.
+    pub fn update(&mut self) {
+        BLI_assert(BLI_thread_is_main());
+        for i in self.bake_result_.index_range() {
+            if pointer_is_null(self.bake_result_[i]) { continue; }
+            let orig_ob = self.original_probes_[i];
+            {
+                let _lock = NativeScopedLock::new(&self.result_mutex_);
+                let cache = orig_ob.lightprobe_cache;
+                if !pointer_is_null(cache.grid_static_cache) {
+                    BKE_lightprobe_grid_cache_frame_free(cache.grid_static_cache);
+                }
+                cache.grid_static_cache = self.bake_result_[i];
+                self.bake_result_[i] = null_lightprobe_cache_frame_pointer();
+                // Source scoped lock releases before dependency graph tagging.
+            }
+            DEG_id_tag_update(&orig_ob.id, ID_RECALC_SYNC_TO_EVAL | ID_RECALC_SHADING);
+        }
+    }
+}
