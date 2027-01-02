@@ -6,7 +6,7 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 ## PlayCanvas (322)
 
 ### animation (10)
-- [inflight] animation/blend-trees-1d
+- [done] animation/blend-trees-1d
 - [todo] animation/blend-trees-2d-cartesian
 - [todo] animation/blend-trees-2d-directional
 - [todo] animation/component-properties
@@ -251,7 +251,7 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 - [todo] particles/mesh
 - [todo] particles/random-sprites
 - [todo] particles/snow
-- [inflight] particles/spark
+- [done] particles/spark
 
 ### physics (8)
 - [todo] physics/compound-collision
@@ -379,8 +379,8 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 
 ## Bevy (310)
 
-- [inflight] bevy/3d_scene
-- [inflight] bevy/3d_shapes
+- [done] bevy/3d_scene
+- [done] bevy/3d_shapes
 - [todo] bevy/3d_viewport_to_world
 - [todo] bevy/animated_material
 - [todo] bevy/animated_mesh

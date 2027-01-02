@@ -33,6 +33,7 @@ const pc = {
   Quat: class { setFromEulerAngles() { return this; } },
   VertexBuffer: class { constructor() {} },
   VertexFormat: { getDefaultInstancingFormat: () => ({}) },
+  Curve: class { constructor() {} }, CurveSet: class { constructor() {} },
 };
 const arg = process.argv[2] || 'welcome';
 const logic = await import('../examples/' + (arg.includes('/') ? arg : 'demos/' + arg) + '/logic.mjs');
