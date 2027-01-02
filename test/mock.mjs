@@ -15,7 +15,7 @@ class Ent {
   findByName() { return new Ent(); }
 }
 class App {
-  constructor() { this.root = new Ent(); this.scene = { lighting: {}, fog: { color: new Color() }, ambientLight: new Color() }; this.assets = { add() {}, load() {} }; this.handlers = {}; }
+  constructor() { this.root = new Ent(); this.scene = { lighting: {}, fog: { color: new Color() }, ambientLight: new Color() }; this.assets = { add() {}, load() {}, loadFromUrl() {} }; this.handlers = {}; }
   setCanvasFillMode() {} setCanvasResolution() {} setAreaLightLuts() {}
   on(ev, fn) { this.handlers[ev] = fn; } start() {}
 }
@@ -24,7 +24,7 @@ const pc = {
   WasmModule: { setConfig() {} },
   FILLMODE_FILL_WINDOW: 0, RESOLUTION_AUTO: 0,
   LIGHTFALLOFF_INVERSESQUARED: 1, LIGHTSHAPE_RECT: 2,
-  CameraFrame: class { constructor() { this.rendering = {}; this.bloom = {}; this.vignette = {}; this.volumetricFog = {}; this.ssao = {}; this.dof = {}; this.taa = {}; this.colorLUT = {}; } update() {} },
+  CameraFrame: class { constructor() { this.rendering = {}; this.bloom = {}; this.vignette = {}; this.volumetricFog = { tint: new Color() }; this.ssao = {}; this.dof = {}; this.taa = {}; this.colorLUT = {}; } update() {} },
   Asset: class { constructor() {} ready() {} on() {} },
   Geometry: class {}, Mesh: class { static fromGeometry() { return {}; } },
   MeshInstance: class { constructor() { this.material = new Mat(); } },

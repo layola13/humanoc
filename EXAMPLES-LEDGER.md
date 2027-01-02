@@ -21,7 +21,7 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 - [todo] camera/first-person
 - [todo] camera/fly
 - [todo] camera/multi
-- [inflight] camera/orbit
+- [done] camera/orbit
 
 ### camera-frame (14)
 - [todo] camera-frame/ambient-occlusion
@@ -30,14 +30,14 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 - [todo] camera-frame/custom-compose-shader
 - [todo] camera-frame/depth-of-field
 - [todo] camera-frame/dynamic-sky
-- [inflight] camera-frame/hdr
+- [done] camera-frame/hdr
 - [todo] camera-frame/ink-outline
 - [todo] camera-frame/lens-flare
 - [todo] camera-frame/post-processing
 - [todo] camera-frame/taa
-- [todo] camera-frame/volumetric-fog-local-lights
-- [todo] camera-frame/volumetric-fog-shafts
-- [inflight] camera-frame/volumetric-fog
+- [done] camera-frame/volumetric-fog-local-lights
+- [done] camera-frame/volumetric-fog-shafts
+- [done] camera-frame/volumetric-fog
 
 ### compute (8)
 - [todo] compute/edge-detect
@@ -208,9 +208,9 @@ PlayCanvas total 322 (25 categories), bevy total 310 (humanoc examples/*/main.rt
 ### loaders (6)
 - [todo] loaders/bundle
 - [todo] loaders/compressed-meshes
-- [inflight] loaders/glb
+- [done] loaders/glb
 - [todo] loaders/gltf-export
-- [inflight] loaders/obj
+- [done] loaders/obj
 - [todo] loaders/usdz-export
 
 ### materials (18)
