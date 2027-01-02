@@ -1662,6 +1662,78 @@ refine + GLSL dual 死代码删除
 divergence；GPU 每 pass 管线 JIT 慢；
 真 GPU 未验。
 
+## 26. LTC 高粗糙 centred+offset 审计，dual 权重 1→2（s41）
+
+基线复现 s40：CPU mean 0.2761 bright 0.1491
+dark 0.1657 bottom 0.1396/0.6479 tl 0.4761
+（bob traced 0.2761/0.1505/0.1698/0.1272/
+0.6060），selftest 56，bloom added 0.0187，
+culling/welcome/lightbuf leaks 全 0，
+shape audit dual 臂 RMS 0.1346 max 1.5285
+min 0.5701。
+
+**诊断**：新 `ltc_high_audit.rt`（centred +
+offset ±0.25/±0.5 rad，粗糙 0.5–1.0，
+ndv 0.1–0.95，3 rect 尺寸，525 例，
+band qs>0.01 共 269 例，96×96 rect
+quadrature 真值）。ship dual1：band RMS
+**0.7947**、centred 0.1919、offset
+**0.9148**、max ratio **10.4963**（粗糙
+0.5/ndv 0.2/offset +0.25，rect 中心低于
+接收地平的 horizon-straddle 例）、min
+0.1048（0.8/0.1/−0.5）。居中残余
+（max 1.53）掩盖了 offset 域：LTC 密度
+在地平有限、GGX g(w) 经 Smith G_l 在
+ndl→0 时趋零，跨地平 rect 系统性过读；
+反侧 offset −0.5 则峰位/宽度不足欠读。
+
+**臂审计（24 臂）**：dual 权重单调交易
+centred↔offset——dual2 band 0.7099 /
+centred 0.1983 / offset 0.8151 / band2
+(qs>0.1, 32 例) 0.9373→0.8965 / min
+0.1394；dual3 0.6434/0.2124/0.7357；
+dual4 0.5928/0.2351/0.6735；dual6
+0.5473/0.3090/0.6082。tail 0/0.1、
+d×0.5–3、a,c×0.7/1.4 全劣于 dual 路线
+（a,c×1.4 offset 0.7293 但 centred
+0.4899 灾难）。Smith G_l horizon fade
+（8×8 strata 加权 h(ndl)/h(ndv) cap 1）
+把 max 10.50→2.06（dual2+fade 1.88）
+但 band RMS 反劣（0.7947→0.8021，
+centred 0.1919→0.2026）；仅中心低于
+地平时 fade：max→4.72（dual2 4.31）、
+centred 不变、RMS 0.7099→0.7146 微劣。
+fade 不 ship（RMS 判据 + GPU GLSL 镜像
+成本），臂与机制登记保留。
+
+**Ship**：calibrated `ltc_dual_f0` 1→2
+（保守前沿点：band −10.7%、offset
+−10.9%、centred +3.3% 如实登记）。
+factorial s41 四臂（base/dual2/3/4）
+帧统计打印精度全同（mean 0.2761
+bright 0.1491 dark 0.1657 bottom
+0.1396/0.6479 bloom added 0.0187
+src_px 25932 未削；主接收面粗糙
+≤0.3 在 dual gate 下，eye 0.5/cheek
+0.6 小贴花在 gate 上但帧面不可见）。
+selftest 56（high audit pin：525/269、
+dual2 band/offset 胜、centred 劣登记、
+fade-if-below max 砍半、calibrated=2）。
+GPL/BSL 一行未抄，无 gain 凑数；
+SwiftShader 软件 Vulkan 非真 GPU，
+GPU dual 块 s40 已删（帧粗糙死代码）
+divergence 登记不变；eevee 帧只落
+build/，bob traced 唯一验收。
+
+残余：bottom-dark +4.19pp / bottom mean
++0.0124（planar/envAtlas 其他线）；
+dark −0.41pp；specular band 0.2086/
+wMAE 0.0179；LTC 高粗糙 offset RMS
+0.8151、horizon-straddle max 10.36
+（fade 机制已定位未 ship）、centred
+0.1983；GPU grid 1×2 vs CPU 2×8 +
+GPU 无 joint vis/refine；真 GPU 未验。
+
 ## Blocked（如实登记，不假修）
 
 - GPU compute 四相 dispatch：见 §4（lowering + sys extern
