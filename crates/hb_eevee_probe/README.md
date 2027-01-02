@@ -1262,6 +1262,71 @@ across silhouettes, envAtlas floor face flat
 diffuse in cubemap capture, surfel/sunlight
 blocked, real GPU unverified; frames build/
 only, bob traced sole acceptance.
+
+Floor direct-spec A/B round (line 4): diagnosis
+first -- baseline exact selftest 167, welcome
+35, reflect+bloom zone 39.42 vs bob traced
+39.59, bands y>=300 x0-150 +8.1 / x150-300
++7.2 / centre x300-450 -14.7 / x450-600 -2.6 /
+right +0.6 byte lum. Cell map: bob teal column
+x275-325 peak byte ~169 (floor bright>150 px
+7055, centroid x338) where eevee reads ~24
+(bright px 1, streak peak ~115 at the geometric
+mirror point px197); body bbox identical both
+frames (orange x322-575), bob panel column
+x~280 vs parsed panel projection px177, so the
+centre column is panel scene skew plus specular
+radiance the planar capture cannot carry
+(capture panel emissive 3 vs parsed area-light
+intensity 70). Offline direct-lobe simulation
+(direct_spec form, floor rough 0.07, panel taps):
+factor 0.85 at the mirror floor point, 0.057 at
+the centre-column point, 0.038 left foreground
+-- centre tail real, left tail smaller, peak at
+the parsed panel (no panel/camera move). Landed
+the lobe as a factorial A/B arm only:
+welcome_shaders floor_spec_on (directSpecSum,
+direct_spec single source, same form/gain as
+body; default off emits nothing, composite /
+planar-off / bloom md5 bit-identical to
+baseline), welcome-main-floor-spec variant,
+run_floor_spec delta gate, floor-spec byte cell
+in welcome_probe.ml, CPU floor-lobe ordering
+selftest. Measured (SwiftShader software
+Vulkan, not real GPU, 854x480): delta mean
++0.030521 abs mean 0.030521 px 159072 (pure
+brightening), zone 38.54 -> 60.94 vs bob 39.59
+(+22.40), bands vs bob left +39.9 / streak
++65.0 / centre -7.3 / x450-600 -1.7 / right
++15.2, p999 143.7 -> 182.2 (bob 207.1),
+reflection plainly visible, planar-off none,
+bloom glow 0.02800 halo 53566 nonzero
+unchanged. Decision: centre closes half its
+gap (-14.7 -> -7.3) but the lobe stacks over
+the planar panel estimator on left/streak/
+right and zone overshoots +21.4, so floor
+direct-spec does NOT ship default; the arm
+stays as the measured partition evidence. A
+ship form needs a true partition between the
+direct lobe and the planar panel estimator
+(not a gain trim), registered residual.
+Selftest 167 -> 168, welcome checks 35 -> 36,
+gpu_probe 7 green. Three welcome attempts
+segfaulted in SwiftShader at the blur-rough
+draw under 8-line memory pressure (available
+<1G, shader unchanged there), green on retry
+twice with identical numbers, registered.
+Negative probes: floor-lobe threshold mutation
+trips selftest (direct spec floor lobe shape,
+exit 1, restored); bad ICD BLOCKED exit 3
+frame mtime unchanged.
+Residual: centre -14.7 panel scene skew +
+direct/planar specular partition, left +8.1,
+zone -0.17, mip-chain colour bleeding across
+silhouettes, envAtlas floor face flat diffuse
+in cubemap capture, surfel/sunlight blocked,
+real GPU unverified; frames build/ only, bob
+traced sole acceptance.
 ## Loud blocked / residuals
 
 - GPU execution still blocked:

@@ -257,6 +257,9 @@ let floor_zone_report bob =
   let halo_legacy =
     cell "halo-legacy"
       "build/eevee-probe-welcome-halo-legacy.ppm" in
+  let floor_spec =
+    cell "floor-spec"
+      "build/eevee-probe-welcome-floor-spec.ppm" in
   (* Bob traced cell: decode the acceptance PNG to a
      build/ PPM via ffmpeg; missing bob/ffmpeg is a
      loud note and the eevee cells still gate. *)
@@ -286,7 +289,8 @@ let floor_zone_report bob =
   in
   let cells =
     [ on; planar_off; env_off; both_off; bloom;
-      bloom_planar_off; projective_off; halo_legacy ]
+      bloom_planar_off; projective_off; halo_legacy;
+      floor_spec ]
     @ (match bob_cell with Some c -> [ c ] | None -> [])
   in
   let lines =
@@ -312,13 +316,14 @@ let floor_zone_report bob =
       "floor_zone_byte contrib planar=%+.2f env=%+.2f \
        interaction=%+.2f bloom_floor=%+.2f \
        bloom_planar=%+.2f projective=%+.2f halo=%+.2f \
-       p999_on_minus_planar_off=%+.1f \
+       floor_spec=%+.2f p999_on_minus_planar_off=%+.1f \
        (zone y>=300, SwiftShader byte frame; bob traced \
        sole acceptance, eevee mean above bob is the \
        registered capture-brightness/tonemap residual)"
       planar env interaction bloom_floor bloom_planar
       ((snd on).zmean -. (snd projective_off).zmean)
       ((snd on).zmean -. (snd halo_legacy).zmean)
+      ((snd floor_spec).zmean -. (snd on).zmean)
       ((snd on).zp999 -. (snd planar_off).zp999)
   in
   List.iter
