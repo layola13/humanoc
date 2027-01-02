@@ -1304,3 +1304,68 @@ planar projective pass/捕获几何非 Extract、
 shadow atlas/tilemap/VSM、BSL body 134/134
 loud blocked；bob traced 唯一验收。pc 青光
 缺失待 eevee 正确后回修，保留登记。
+
+## coat 直接光 Blinn→GGX（2027-01-02，blocked #12 再出清一项）
+
+语义面（与执行面分开，语义抄入仍 0、未抄 0 ≠
+抄完）：诊断先行——同树基线复现通道五带
+17.5/26.2/31.5/16.2/33.2（delta env
++8.7/planar +14.0/shadow -1.3/all +15.7）、
+env/all words 6994/24041、frame body 带 mean
+rgb 66.7/76.8/75.8 lum 10..255、bloom halo
+5.11/255。机制缺陷在登记残余「coat 直接仍
+Blinn 非 GGX」：env coat 是 GGX F0=0.04 +
+height-correlated Smith、方向 albedo E 入
+lobeLut G，直接 coat 却仍
+pow(ndh, mix(256,16,roughness))、峰值恒 1，
+与 env 不是同一 lobe。离线 OCaml L 半球求积
+量化 Blinn 积分 albedo 对 coat E：r1/mu0.5
+0.388 vs 0.021（过 18×）、r0.25/mu0.1
+0.0024 vs 0.404（欠 168×）、r0.1/mu1
+0.106 vs 0.040——校准点外能量全错。本轮新
+语义模块 `coatdirect` 自有重实现（Eevee
+GPL/BSL body 一行不抄）：f = F_schlick(VoH,
+0.04)·D_ggx(NoH)·G_smith(NoL,NoV)/(4·NoL·NoV)，
+alpha/Smith 直接共享 lobelut 同源函数（pub
+化，无复制漂移），CPU coat_direct_brdf +
+GLSL coat_direct_glsl 单源镜像，接通 emit
+channel 发射与 frame 双 spot，权重
+clamp(coatWeight)、ndl/shadow/atten 同乘
+与旧 Blinn 项同位。r0.1 正入射镜面峰
+f=31.8（Blinn 峰 1）如实执行、不做增益
+校准——窄而亮是登记 lobe 本身。拒绝登记：
+base 直接 specular 同步 GGX 化（base lobe
+口径与 split-sum env 项耦合、属另一小节，
+登记保留）；coat 峰值软钳制（会使方向
+albedo 偏离 E、双面漂移，不做）。
+
+执行面（SwiftShader 软件 Vulkan 非真显卡，
+854×480，帧只落 build/）：selftest 112→113
+（L 半球求积 256×256 对 coat_e_quadrature
+三点 (0.5,0.25)/(0.2,0.5)/(0.5,1) 容差
+0.005、镜面峰 31.83、负向探针背光/背视
+精确 0、GLSL pin GGX D/F0 0.04/权重 clamp
+且无 coatShininess 残留）。probe+bloom_probe
+双 exit 0（bloom halo 5.11/255、core_px
+10952、mae 0.001B 不变）；welcome body words
+874/192→1423/314、frame body 1895/404→
+2969/642（双 spot GGX 真展开，成本如实，
+pin 同步重数），env/all words 6994/24041
+不变，SwiftShader module/pipeline 全 0、
+真 draw 通道五带逐数不变
+17.5/26.2/31.5/16.2/33.2——floor 行 coat
+权重 0；frame body 带 coat 0.6/r0.1 真执行，
+mean rgb 66.7/76.8/75.8→67.6/77.7/76.7
+（+0.9/通道，lum 10..255 不变），是本轮
+真实画面量、非权重 0 空转。负向探针：
+HB_ENV_MAX_LOD=0 env 26.2→26.0/delta +8.5、
+planar/shadow 真隔离不变；coat 回退 Blinn
+由 selftest 求积/峰值/pin 当场抓。残余
+blocked #12：base 直接 specular 仍 Blinn、
+transmission 厚度衰减/多散射回收、sheen env
+核形仍质心向 GGX 预滤波、split-sum V=N、
+planar projective pass/捕获几何非 Extract、
+shadow atlas/tilemap/VSM、BSL body 134/134
+loud blocked（语义抄入 0、未抄 0 ≠ 抄完）；
+bob traced 唯一验收。pc 青光缺失待 eevee
+正确后回修，保留登记。

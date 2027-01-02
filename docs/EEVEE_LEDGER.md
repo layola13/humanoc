@@ -217,7 +217,26 @@
   E/2.25、嵌套保留通量 E；selftest 111→112、
   env/all words 4841/21888→6994/24041，五带
   逐数不变 transmission 权重 0，见
-  EEVEE_SHADER_EXEC 末节）。
+  EEVEE_SHADER_EXEC 末节前节）。
+  本轮：coat 直接光 Blinn→GGX（env coat 是
+  GGX F0=0.04+Smith、E 入 lobeLut G，直接 coat
+  却仍 pow(ndh,mix(256,16,r)) 峰值恒 1，积分
+  albedo 离线求积 r1/mu0.5 为 0.388 vs E 0.021
+  过 18×、r0.25/mu0.1 为 0.0024 vs E 0.404
+  欠 168×；新 crate::coatdirect 自有重实现
+  f=F·D_ggx·G/(4NoLNoV)，alpha/Smith 与
+  lobelut 同源共享，接通 emit/frame 双直接
+  路径，L 半球求积对 coat E 三点差 ≤0.005、
+  r0.1 正入射镜面峰 f=31.8 如实不做增益校准；
+  selftest 112→113、welcome body words
+  874/192→1423/314、frame body 1895/404→
+  2969/642，通道五带逐数不变（floor coat
+  权重 0），frame body 带真执行 coat 0.6/r0.1
+  mean rgb 66.7/76.8/75.8→67.6/77.7/76.7，
+  见 EEVEE_SHADER_EXEC 末节）。BSL body
+  134/134 loud blocked 如实（语义抄入 0、
+  未抄 0 ≠ 抄完）；pc 青光缺失保留登记待
+  eevee 正确后回修。
   台账快照刷新：
   诊断时点 eevee HEAD `ec27e20c`（线5
   exact partial-slice froxel density，
@@ -477,7 +496,9 @@ crate 名为 2027-01-01 工作树实测的各线 crate（他线未提交文件
     分配口径，见 EEVEE_SHADER_EXEC 末节；线2 表
     `d003226`/`41dd607` 语义消费、表值不抄；
     multi-scatter 补偿已真执行，常数环境积分
-    极限、split-sum V=N 登记）、
+    极限、split-sum V=N 登记；sheen/transmission/
+    coat 三 lobe 直接光均已与 env 同 lobe 真
+    执行，base 直接 specular 仍 Blinn 登记）、
     projective mirrored-camera planar pass（oblique
     clipping、GGX 卷积预滤波 mip；正交接收面
     planar pass 已真渲染、RGBA16F HDR mip 链

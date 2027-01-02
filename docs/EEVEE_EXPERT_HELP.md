@@ -408,12 +408,35 @@ probe+bloom_probe 双 exit 0、坏 ICD exit 3。
 V=N、planar projective/shadow atlas、BSL
 body 134/134；pc 青光缺失保留登记待 eevee
 正确后回修。细节见 EEVEE_SHADER_EXEC 末节。
+本轮补 **coat 直接光 Blinn→GGX**：env coat
+GGX F0=0.04+Smith、E 入 lobeLut，直接 coat
+仍 Blinn 峰值恒 1，积分 albedo r1/mu0.5
+0.388 vs E 0.021 过 18×、r0.25/mu0.1
+0.0024 vs E 0.404 欠 168×（离线求积）——
+新 crate::coatdirect f=F·D_ggx·G/(4NoLNoV)，
+alpha/Smith 与 lobelut 同源，接通 emit/frame
+双直接路径，L 半球求积对 coat E 三点差
+≤0.005、r0.1 镜面峰 f=31.8 不做增益校准；
+selftest 112→113、welcome body words
+874→1423、frame body 1895→2969，通道五带
+逐数不变（floor coat 0），frame body 带
+coat 0.6/r0.1 真执行 mean rgb
+66.7/76.8/75.8→67.6/77.7/76.7，
+probe+bloom_probe 双 exit 0（SwiftShader
+软件 Vulkan）。三 lobe 直接光至此均与 env
+同 lobe；残余：base 直接 specular 仍
+Blinn、transmission 厚度/多散射、sheen
+核形 GGX 近似、split-sum V=N、planar
+projective/shadow atlas、BSL body
+134/134 loud blocked（语义抄入 0、未抄 0
+≠ 抄完）；pc 青光缺失保留登记待 eevee
+正确后回修。细节见 EEVEE_SHADER_EXEC 末节。
 
 ### 2.5 各线 selftest（他线为 HEAD `e810abc` 时点自报未复测，线8 本轮更新）
 
 core 224 / light 53 / deferred 66 / material
 main 125 / probe 124 / volume 223 /
-post 243 / shader 112（本轮），各线 commit
+post 243 / shader 113（本轮），各线 commit
 自报全绿，GPU/CPU exact 100%、
 max_byte_diff 1（线1轮）。各线独立计数，
 不求和。已真执行清单（各线最新轮）：
