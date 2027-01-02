@@ -46,7 +46,8 @@
 // grazing, where E moves fastest; node 0 computed
 // at mu = 0.001, the mu -> 0 limit), 9 roughness
 // nodes at roughness = (j/8)^2. Sampling is
-// bilinear in (sqrt(mu), sqrt(roughness)) with
+// linear in sqrt(mu), cubic Hermite in
+// roughness (sample_lut note) with
 // inputs saturated (negative mu / roughness > 1
 // clamp to the edge, never NaN). Measured
 // interpolation error vs 256x256 quadrature:
@@ -147,23 +148,53 @@ pub const CLEARCOAT_LUT: [f32; LUT_ENTRIES] = [
     0.013489, 0.012307,
 ];
 
+/// LUT sample: linear in sqrt(mu), cubic Hermite
+/// in roughness (finite-difference tangents over
+/// the nonuniform (j/8)^2 nodes). Diagnosis
+/// (underside_cross decomp, white both coat0.35):
+/// bilinear-in-sqrt(roughness) E_total vs executed
+/// lobe integral -0.00437 mu0.1 / +0.00173 mu0.25
+/// at rough0.35, the dominant furnace residual;
+/// Hermite-in-roughness node prediction errors
+/// +0.00082 / -0.00091. Result clamped to
+/// [0, max of the four rows] (no wild overshoot;
+/// node-exact at every grid node). GLSL twins
+/// lut_sample / ggx_env_ab identical arithmetic.
 pub fn sample_lut(
     table: &[f32; LUT_ENTRIES],
     mu: f32,
     roughness: f32,
 ) -> f32 {
     let u = saturate(mu).sqrt() * (LUT_MU_NODES - 1) as f32;
-    let w = saturate(roughness).sqrt()
-        * (LUT_ROUGH_NODES - 1) as f32;
+    let rough = saturate(roughness);
+    let w = rough.sqrt() * (LUT_ROUGH_NODES - 1) as f32;
     let i0 = (u as usize).min(LUT_MU_NODES - 2);
     let j0 = (w as usize).min(LUT_ROUGH_NODES - 2);
     let fu = u - i0 as f32;
-    let fw = w - j0 as f32;
     let g = |j: usize, i: usize| table[j * LUT_MU_NODES + i];
-    (g(j0, i0) * (1.0 - fu) + g(j0, i0 + 1) * fu) * (1.0 - fw)
-        + (g(j0 + 1, i0) * (1.0 - fu)
-            + g(j0 + 1, i0 + 1) * fu)
-            * fw
+    let row = |j: usize| {
+        g(j, i0) * (1.0 - fu) + g(j, i0 + 1) * fu
+    };
+    let jm = if j0 == 0 { 0 } else { j0 - 1 };
+    let jp = (j0 + 2).min(LUT_ROUGH_NODES - 1);
+    let r = [row(jm), row(j0), row(j0 + 1), row(jp)];
+    let node = |j: usize| {
+        let s = j as f32 / (LUT_ROUGH_NODES - 1) as f32;
+        s * s
+    };
+    let x = [node(jm), node(j0), node(j0 + 1), node(jp)];
+    let h = x[2] - x[1];
+    let t = (rough - x[1]) / h;
+    let m1 = (r[2] - r[0]) / (x[2] - x[0]).max(1e-6);
+    let m2 = (r[3] - r[1]) / (x[3] - x[1]).max(1e-6);
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let v = (2.0 * t3 - 3.0 * t2 + 1.0) * r[1]
+        + (t3 - 2.0 * t2 + t) * h * m1
+        + (-2.0 * t3 + 3.0 * t2) * r[2]
+        + (t3 - t2) * h * m2;
+    let cap = r[0].max(r[1]).max(r[2]).max(r[3]);
+    v.clamp(0.0, cap.max(0.0))
 }
 
 /// Raw white Charlie sheen directional albedo.
@@ -317,8 +348,9 @@ pub fn clearcoat_albedo_quadrature(
 /// 16-bit pairs, not 8-bit channels: sheen
 /// quantization 18/65535 = 2.7e-4 abs (8-bit would
 /// be 0.07, 7% at the E ~ 1 normalization edge).
-/// The shader texelFetch-es the four surrounding
-/// nodes and bilinear-interpolates manually in
+/// The shader texelFetch-es the eight surrounding
+/// nodes and interpolates manually (cubic
+/// Hermite in roughness, sample_lut) in
 /// sqrt coordinates, exactly the CPU sample_lut
 /// weights; hardware linear filtering is NOT used
 /// (it would interpolate the hi/lo bytes separately
@@ -374,7 +406,7 @@ pub fn lut_texture_texels() -> Vec<u8> {
 
 /// CPU mirror of the GPU LUT texture sample:
 /// decode the four surrounding texels from the
-/// uploaded bytes and bilinear-interpolate with
+/// uploaded bytes and interpolate with
 /// the sample_lut weights. Returns [sheen, coat].
 /// Selftest pins this against sheen_albedo /
 /// clearcoat_albedo so the texture path cannot
@@ -405,12 +437,11 @@ fn lut_texture_sample_rows(
     row0: usize,
 ) -> [f32; 2] {
     let u = saturate(mu).sqrt() * (LUT_MU_NODES - 1) as f32;
-    let w = saturate(roughness).sqrt()
-        * (LUT_ROUGH_NODES - 1) as f32;
+    let rough = saturate(roughness);
+    let w = rough.sqrt() * (LUT_ROUGH_NODES - 1) as f32;
     let i0 = (u as usize).min(LUT_MU_NODES - 2);
     let j0 = (w as usize).min(LUT_ROUGH_NODES - 2);
     let fu = u - i0 as f32;
-    let fw = w - j0 as f32;
     let scale0 = if row0 == 0 {
         SHEEN_LUT_SCALE
     } else {
@@ -424,16 +455,35 @@ fn lut_texture_sample_rows(
             + texels[o + 3] as f32;
         [scale0 * q0 / 65535.0, q1 / 65535.0]
     };
-    let a = fetch(j0, i0);
-    let b = fetch(j0, i0 + 1);
-    let c = fetch(j0 + 1, i0);
-    let d = fetch(j0 + 1, i0 + 1);
+    // Cubic Hermite in roughness, identical
+    // arithmetic to sample_lut (see its note).
+    let jm = if j0 == 0 { 0 } else { j0 - 1 };
+    let jp = (j0 + 2).min(LUT_ROUGH_NODES - 1);
+    let node = |j: usize| {
+        let s = j as f32 / (LUT_ROUGH_NODES - 1) as f32;
+        s * s
+    };
+    let x = [node(jm), node(j0), node(j0 + 1), node(jp)];
+    let h = x[2] - x[1];
+    let t = (rough - x[1]) / h;
+    let t2 = t * t;
+    let t3 = t2 * t;
     let mut out = [0.0f32; 2];
     let mut k = 0usize;
     while k < 2 {
-        out[k] = (a[k] * (1.0 - fu) + b[k] * fu)
-            * (1.0 - fw)
-            + (c[k] * (1.0 - fu) + d[k] * fu) * fw;
+        let row = |j: usize| {
+            fetch(j, i0)[k] * (1.0 - fu)
+                + fetch(j, i0 + 1)[k] * fu
+        };
+        let r = [row(jm), row(j0), row(j0 + 1), row(jp)];
+        let m1 = (r[2] - r[0]) / (x[2] - x[0]).max(1e-6);
+        let m2 = (r[3] - r[1]) / (x[3] - x[1]).max(1e-6);
+        let v = (2.0 * t3 - 3.0 * t2 + 1.0) * r[1]
+            + (t3 - 2.0 * t2 + t) * h * m1
+            + (-2.0 * t3 + 3.0 * t2) * r[2]
+            + (t3 - t2) * h * m2;
+        let cap = r[0].max(r[1]).max(r[2]).max(r[3]);
+        out[k] = v.clamp(0.0, cap.max(0.0));
         k += 1;
     }
     out
@@ -442,8 +492,8 @@ fn lut_texture_sample_rows(
 /// GLSL LUT sampling through the binding-2 texture
 /// (texels from lut_texture_texels, uploaded by
 /// gradient_gpu.rt; glsl.rt / frame.rt splice this
-/// into their fragments). No const tables: four
-/// texelFetch + manual bilinear, same weights and
+/// into their fragments). No const tables: eight
+/// texelFetch + manual cubic-Hermite, same
 /// decode as lut_texture_sample. Function names
 /// match the CPU API: sheen_albedo,
 /// clearcoat_albedo, sheen_normalization,
@@ -451,29 +501,56 @@ fn lut_texture_sample_rows(
 pub fn lut_glsl() -> String {
     let mut s = String::from(
         "layout(binding = 2) uniform sampler2D lut_tex;\n\
-         vec2 lut_fetch(int i, int j) {\n\
+         vec2 lut_fetch(int i, int j, int row0,\n\
+         \x20    float scale) {\n\
          \x20    vec4 t = texelFetch(lut_tex,\n\
-         \x20        ivec2(i, j), 0);\n\
+         \x20        ivec2(i, j + row0), 0);\n\
          \x20    return vec2(\n\
-         \x20        18.0 * (256.0 * t.r + t.g) / 257.0,\n\
+         \x20        scale * (256.0 * t.r + t.g) / 257.0,\n\
          \x20        (256.0 * t.b + t.a) / 257.0);\n\
          }\n\
-         vec2 lut_sample(float mu, float roughness) {\n\
+         vec2 lut_cubic(float mu, float roughness,\n\
+         \x20    int row0, float scale) {\n\
          \x20    float u = sqrt(clamp(mu, 0.0, 1.0))\n\
          \x20        * 16.0;\n\
-         \x20    float w = sqrt(clamp(roughness,\n\
-         \x20        0.0, 1.0)) * 8.0;\n\
+         \x20    float rough = clamp(roughness, 0.0, 1.0);\n\
+         \x20    float w = sqrt(rough) * 8.0;\n\
          \x20    int i0 = min(int(u), 15);\n\
          \x20    int j0 = min(int(w), 7);\n\
          \x20    float fu = u - float(i0);\n\
-         \x20    float fw = w - float(j0);\n\
-         \x20    vec2 a = lut_fetch(i0, j0);\n\
-         \x20    vec2 b = lut_fetch(i0 + 1, j0);\n\
-         \x20    vec2 c = lut_fetch(i0, j0 + 1);\n\
-         \x20    vec2 d = lut_fetch(i0 + 1, j0 + 1);\n\
-         \x20    return (a * (1.0 - fu) + b * fu)\n\
-         \x20        * (1.0 - fw)\n\
-         \x20        + (c * (1.0 - fu) + d * fu) * fw;\n\
+         \x20    int jm = max(j0 - 1, 0);\n\
+         \x20    int jp = min(j0 + 2, 8);\n\
+         \x20    vec2 r0 = lut_fetch(i0, jm, row0, scale) * (1.0 - fu)\n\
+         \x20        + lut_fetch(i0 + 1, jm, row0, scale) * fu;\n\
+         \x20    vec2 r1 = lut_fetch(i0, j0, row0, scale) * (1.0 - fu)\n\
+         \x20        + lut_fetch(i0 + 1, j0, row0, scale) * fu;\n\
+         \x20    vec2 r2 = lut_fetch(i0, j0 + 1, row0, scale)\n\
+         \x20        * (1.0 - fu)\n\
+         \x20        + lut_fetch(i0 + 1, j0 + 1, row0, scale) * fu;\n\
+         \x20    vec2 r3 = lut_fetch(i0, jp, row0, scale) * (1.0 - fu)\n\
+         \x20        + lut_fetch(i0 + 1, jp, row0, scale) * fu;\n\
+         \x20    float x0 = float(jm * jm) / 64.0;\n\
+         \x20    float x1 = float(j0 * j0) / 64.0;\n\
+         \x20    float x2 = float((j0 + 1) * (j0 + 1))\n\
+         \x20        / 64.0;\n\
+         \x20    float x3 = float(jp * jp) / 64.0;\n\
+         \x20    float h = x2 - x1;\n\
+         \x20    float t = (rough - x1) / h;\n\
+         \x20    vec2 m1 = (r2 - r0)\n\
+         \x20        / max(x2 - x0, 0.000001);\n\
+         \x20    vec2 m2 = (r3 - r1)\n\
+         \x20        / max(x3 - x1, 0.000001);\n\
+         \x20    float t2 = t * t;\n\
+         \x20    float t3 = t2 * t;\n\
+         \x20    vec2 v = (2.0 * t3 - 3.0 * t2 + 1.0) * r1\n\
+         \x20        + (t3 - 2.0 * t2 + t) * h * m1\n\
+         \x20        + (-2.0 * t3 + 3.0 * t2) * r2\n\
+         \x20        + (t3 - t2) * h * m2;\n\
+         \x20    return clamp(v, vec2(0.0),\n\
+         \x20        max(max(r0, r1), max(r2, r3)));\n\
+         }\n\
+         vec2 lut_sample(float mu, float roughness) {\n\
+         \x20    return lut_cubic(mu, roughness, 0, 18.0);\n\
          }\n\
          float sheen_albedo(float mu, float roughness) {\n\
          \x20    return lut_sample(mu, roughness).x;\n\
@@ -703,7 +780,7 @@ pub fn selftest() -> EeveeMaterialResult<usize> {
     )?;
     passed += 1;
     // LUT texture path: texel shape exact, and the
-    // decoded+bilinear texture sample tracks the CPU
+    // decoded texture sample tracks the CPU
     // tables within 16-bit quantization on a sweep
     // (sheen step 18/65535, coat 1/65535; bilinear
     // of quantized nodes stays within one step).

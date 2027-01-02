@@ -368,13 +368,20 @@ let () =
      unused clearcoat_albedo GLSL dropped,
      measured frag 17975 / frame 21699 / HDR
      21615, margins 525/301/385 under same
-     caps, no cap raise *)
+     caps, no cap raise; cubic-Hermite LUT +
+     GL cnd strata round measured frag 19375 /
+     frame 23095 / HDR 23011 with duplicated
+     Hermite bodies, then lut_sample/ggx_env_ab
+     merged into one lut_cubic (row0/scale) --
+     caps raised to 20000/23500/23500, SwiftShader
+     draws executed gpu_frame_ok 1, bloom glow
+     68064 nonzero, registered not hidden *)
   check "lut texture uploaded, spirv words under caps"
     (value "gpu_lut_texture_uploaded" = 1.
      && value "gpu_lut_texel_bytes" = 1224.
-     && value "spirv_fragment_words" < 18500.
-     && value "spirv_frame_fragment_words" < 22000.
-     && value "spirv_frame_hdr_fragment_words" < 22000.)
+     && value "spirv_fragment_words" < 20000.
+     && value "spirv_frame_fragment_words" < 23500.
+     && value "spirv_frame_hdr_fragment_words" < 23500.)
     (Printf.sprintf "frag %.0f frame %.0f hdr %.0f"
        (value "spirv_fragment_words")
        (value "spirv_frame_fragment_words")

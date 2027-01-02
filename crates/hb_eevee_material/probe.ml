@@ -238,13 +238,16 @@ let () =
      1.0704/1.0288/0.9767 mu0.1/0.25/head, lobe
      form near 1; entry-factor/Jacobi/true-series
      fixes: coat035 mu0.1 1.0046->0.9972, head
-     0.9839->1.0014 (smooth grazing quadrature-
+     0.9839->1.0014; cubic-Hermite LUT + GL strata
+     round: mu0.1 0.9985 mu0.25 0.9978 (64x128 grid;
+     fine-grid decomp 0.9985/0.9991) head 0.9999
+     (smooth grazing quadrature-
      contaminated, coat-only 0.4799 not pinned) *)
   check "cnd_sheen lobe coat035 furnace"
     (value "underside_both_coat035_mu01" > 0.99
      && value "underside_both_coat035_mu01" <= 1.005
-     && value "underside_both_coat035_mu025" > 0.99
-     && value "underside_both_coat035_mu025" <= 1.01
+     && value "underside_both_coat035_mu025" > 0.995
+     && value "underside_both_coat035_mu025" <= 1.002
      && value "underside_both_coat035_head" > 0.99
      && value "underside_both_coat035_head" <= 1.01
      && value "underside_both_smoothcoat_head" > 0.985
