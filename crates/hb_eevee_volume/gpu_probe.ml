@@ -882,6 +882,11 @@ let () =
      && tv "cpu_temporal_max_source_delta" > 0.
      && tv "cpu_temporal_delta_mean_g" <> 0.
      && tv "gpu_stage_temporal_groups" = 3600.
+     && tv "gpu_stage_history_store_groups" = 3600.
+     && tv "history_store_copy_max_diff" = 0.
+     && tv "history_store_sentinel_left" = 0.
+     && tv "history_store_cpu_grid_max_diff" >= 0.
+     && tv "history_store_cpu_grid_max_diff" < 0.01
      && tv "gpu_sentinel_left" = 0.
      && near (tv "gpu_mean_r") (tv "cpu_mean_r") 0.001
      && near (tv "gpu_mean_g") (tv "cpu_mean_g") 0.001
@@ -897,6 +902,54 @@ let () =
        (tv "cpu_temporal_max_source_delta")
        (tv "cpu_temporal_delta_mean_g")
        (tv "gpu_mean_g") (tv "cpu_mean_g"));
+  (* Resident history: 3 frames, one device, ping-pong
+     history never CPU-uploaded (sentinel-init only),
+     opacity 0 -> 1/2 -> 2/3, GPU = CPU chain, final
+     history exact scatter copy + CPU grid, bloom > 0. *)
+  let r_ppm = "build/eevee-volume-welcome-temporal-resident-gpu.ppm" in
+  let r_report = "build/eevee-volume-welcome-temporal-resident-gpu.txt" in
+  let r_txt = Filename.temp_file "hb_eevee_volume_resident" ".txt" in
+  let r_cmd = Printf.sprintf
+      "VK_ICD_FILENAMES=%s %s --scene welcome_temporal_resident \
+       --frame preview --out %s --report %s > %s 2>&1"
+      (Filename.quote icd) (Filename.quote out_bin)
+      (Filename.quote r_ppm) (Filename.quote r_report)
+      (Filename.quote r_txt) in
+  Printf.printf "+ %s\n%!" r_cmd;
+  let r_code = Sys.command r_cmd in
+  let r_output = read_file r_txt in
+  print_string r_output;
+  if r_code <> 0 then begin
+    Printf.eprintf "gpu_probe: resident gpu failed (%d)\n%!" r_code;
+    exit 1
+  end;
+  let rv = value_in r_output in
+  check "welcome_temporal_resident ping-pong history gpu=cpu"
+    (rv "resident_frames" = 3. && rv "resident_history_cpu_uploads" = 0.
+     && rv "resident_opacity0" = 0. && rv "resident_opacity1" = 0.5
+     && near (rv "resident_opacity2") (2. /. 3.) 1e-6
+     && rv "resident_cpu_f1_valid_froxels" > 0.
+     && rv "resident_cpu_f2_valid_froxels" > 0.
+     && rv "resident_cpu_f2_valid_froxels" < rv "resident_cpu_f2_total_froxels"
+     && rv "resident_cpu_f2_max_source_delta" > 0.
+     && rv "resident_cpu_f2_delta_mean_g" <> 0.
+     && near (rv "resident_gpu_f1_mean_g") (rv "resident_cpu_f1_mean_g") 0.001
+     && near (rv "resident_gpu_f2_mean_r") (rv "resident_cpu_f2_mean_r") 0.001
+     && near (rv "resident_gpu_f2_mean_g") (rv "resident_cpu_f2_mean_g") 0.001
+     && rv "resident_history_copy_max_diff" = 0.
+     && rv "resident_history_cpu_grid_max_diff" < 0.01
+     && rv "resident_history_sentinel_left" = 0.
+     && rv "resident_pixel_sentinel_left" = 0.
+     && rv "resident_gpu_bloom_bright_px" > 0.
+     && rv "resident_gpu_bloom_mean_halo_g" > 0.
+     && rv "gpu_stage_history_store_groups" = 3600.)
+    (Printf.sprintf
+       "opacity %.3f/%.3f valid2 %.0f/%.0f gpu/cpu f2 mean_g %.6f/%.6f histdiff %.8f bloom %.0f"
+       (rv "resident_opacity1") (rv "resident_opacity2")
+       (rv "resident_cpu_f2_valid_froxels") (rv "resident_cpu_f2_total_froxels")
+       (rv "resident_gpu_f2_mean_g") (rv "resident_cpu_f2_mean_g")
+       (rv "resident_history_cpu_grid_max_diff")
+       (rv "resident_gpu_bloom_bright_px"));
   (* Negative probe: unknown scene fails loudly (exit 1),
      never a silent substitute scene. *)
   let bad_code =
@@ -920,7 +973,8 @@ let () =
       "src/selftest_bloom.rt"; "src/gpu_sss.rt";
       "src/gpu_shadow.rt";
       "src/selftest_sss_reject.rt";
-      "src/sss_frame.rt"; "src/selftest_sss_frame.rt"; "src/selftest_sss_split.rt"; "src/scene_desc.rt"; "src/temporal.rt"; "src/gpu_temporal.rt"; "src/selftest_temporal.rt"; "src/gpu_main.rt"; "gpu_probe.ml" ]
+      "src/sss_frame.rt"; "src/selftest_sss_frame.rt"; "src/selftest_sss_split.rt"; "src/scene_desc.rt"; "src/temporal.rt"; "src/gpu_temporal.rt"; "src/selftest_temporal.rt";
+      "src/gpu_resident.rt"; "src/gpu_main.rt"; "gpu_probe.ml" ]
   in
   List.iter
     (fun f ->

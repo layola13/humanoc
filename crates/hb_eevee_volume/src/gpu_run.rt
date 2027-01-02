@@ -1,5 +1,5 @@
 // GPU execution runner (eevee line 5): Vulkan bring-up,
-// SSBOs, eight pipelines, readback vs CPU. No ICD/device
+// SSBOs, nine pipelines, readback vs CPU. No ICD/device
 // is Blocked loud. build/ only; bob traced sole truth.
 
 use crate::composite::{frame_by_name, preview_frame, FrameDesc};
@@ -93,6 +93,7 @@ unsafe fn run_inner(
     // under basis+shift, grid reprojected into this frame);
     // else SSS-convolve frame entry (GPU sss_resolve twin).
     let mut history_values: Vec<f32> = Vec::new();
+    let mut grid_values: Vec<f32> = Vec::new();
     let mut temporal_audit = [0.0f32; 6];
     let cpu = if desc.name == "welcome_temporal" {
         let blend = crate::temporal::welcome_temporal_blend();
@@ -101,6 +102,7 @@ unsafe fn run_inner(
         history_values = prev.2.values.clone();
         let cur = match crate::sss_frame::render_scene_sss_frame_temporal(desc, frame, 1.0, 1.0, Some((&prev.2, blend))) { Ok(v) => v, Err(e) => return GpuOutcome::Failed(format!("cpu temporal: {}", e)) };
         let twin = match crate::sss_frame::render_scene_sss_frame(desc, frame, 1.0, 1.0) { Ok(v) => v.0, Err(e) => return GpuOutcome::Failed(format!("cpu temporal twin: {}", e)) };
+        grid_values = cur.2.values.clone();
         temporal_audit = [blend.opacity, cur.3.valid_froxels as f32, cur.3.total_froxels as f32, cur.3.max_source_delta, cur.0.stats.mean_rgb[1] - twin.stats.mean_rgb[1], cur.0.stats.shaft_mean - twin.stats.shaft_mean];
         cur.0
     } else if desc.name == "synthetic" && frame == preview_frame() {
@@ -181,6 +183,7 @@ unsafe fn run_inner(
         &params,
         &modules,
         &history_values,
+        &grid_values,
         temporal_audit,
         ppm_path,
         report_path,
@@ -203,8 +206,9 @@ unsafe fn run_on_device(
     sss_d: f32,
     samples: &Vec<sss_kernel::DiskSample>,
     params: &[f32; GPU_PARAM_FLOATS],
-    modules: &[Vec<u32>; 8],
+    modules: &[Vec<u32>; 9],
     history_values: &Vec<f32>,
+    grid_values: &Vec<f32>,
     temporal_audit: [f32; 6],
     ppm_path: &str,
     report_path: &str,
@@ -218,7 +222,8 @@ unsafe fn run_on_device(
     // 4 pixels, 5 sss samples, 6 sss out, 7 shadow atlas,
     // 8 scatter image (bloom feed), 9 bloom halo,
     // 10 gbuffer stride8, 11 probe indices, 12 sss delta,
-    // 13 temporal history grid stride6 (zeros if invalid).
+    // 13 history-in stride6 (zeros if invalid), 14
+    // history-out ping-pong partner (store stage 8).
     // Materialise the scene id/depth field (gbuffer.rt)
     // the SSS probe gather rejects over.
     let gb = match crate::gbuffer::materialize(desc, frame) {
@@ -231,7 +236,7 @@ unsafe fn run_on_device(
         Ok(v) => v,
         Err(e) => return GpuOutcome::Failed(format!("gb probes: {}", e)),
     };
-    let sizes: [usize; 14] = [
+    let sizes: [usize; 15] = [
         GPU_PARAM_FLOATS, frame.froxels() as usize,
         frame.froxels() as usize * GPU_SCATTER_STRIDE as usize,
         frame.froxels() as usize * GPU_INTEGRATED_STRIDE as usize,
@@ -240,6 +245,7 @@ unsafe fn run_on_device(
         frame.pixels() as usize * 3, frame.pixels() as usize * 3,
         frame.pixels() as usize * 8, GPU_SSS_GBUFFER_PROBES as usize,
         frame.pixels() as usize * 3, frame.froxels() as usize * 6,
+        frame.froxels() as usize * 6,
     ];
     let mut buffers: Vec<GpuBuffer> = Vec::new();
     let mut i = 0usize;
@@ -279,22 +285,23 @@ unsafe fn run_on_device(
     upload(&buffers[8], &sentinel_pix[..]);
     upload(&buffers[9], &sentinel_pix[..]);
     upload(&buffers[12], &sentinel_pix[..]);
+    upload(&buffers[14], &vec![-777.0f32; sizes[14]][..]);
 
-    let pool_size = DescriptorPoolSize { descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptor_count: 40 };
-    let pool_info = DescriptorPoolCreateInfo { s_type: ST_DESCRIPTOR_POOL_CREATE_INFO, p_next: std::ptr::null(), flags: 0, max_sets: 8, pool_size_count: 1, p_pool_sizes: &pool_size };
+    let pool_size = DescriptorPoolSize { descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptor_count: 44 };
+    let pool_info = DescriptorPoolCreateInfo { s_type: ST_DESCRIPTOR_POOL_CREATE_INFO, p_next: std::ptr::null(), flags: 0, max_sets: 9, pool_size_count: 1, p_pool_sizes: &pool_size };
     let mut pool: VkHandle = 0;
     let r = vkCreateDescriptorPool(dev.device, &pool_info, std::ptr::null(), &mut pool);
     if r != VK_SUCCESS { return err_at("vkCreateDescriptorPool", r); }
     // Resolve binding 5 = shadow atlas buffer 7 (SSS
     // entry shadow coupling; scatter reads it at 3).
-    let binding_map: [[usize; 6]; 8] = [
+    let binding_map: [[usize; 6]; 9] = [
         [0, 1, 0, 0, 0, 0], [0, 1, 2, 7, 0, 0], [0, 2, 3, 0, 0, 0],
         [0, 5, 12, 10, 0, 0], [0, 3, 4, 8, 12, 7], [0, 5, 6, 10, 11, 0],
-        [0, 8, 9, 0, 0, 0], [0, 2, 13, 0, 0, 0],
+        [0, 8, 9, 0, 0, 0], [0, 2, 13, 0, 0, 0], [0, 2, 14, 0, 0, 0],
     ];
     let mut pipelines: Vec<StagePipeline> = Vec::new();
     let mut s = 0usize;
-    while s < 8 {
+    while s < 9 {
         let n = stages[s].bindings as usize;
         match create_pipeline(
             dev,
@@ -322,11 +329,11 @@ unsafe fn run_on_device(
     if r != VK_SUCCESS {
         return err_at("vkBeginCommandBuffer", r);
     }
-    // Dispatch order: temporal (id 7) between scatter
-    // and integrate; other ids keep their pinned order.
-    let order = [0usize, 1, 7, 2, 3, 4, 5, 6];
+    // Dispatch order: temporal (7) + history_store (8)
+    // between scatter and integrate; ids pinned else.
+    let order = [0usize, 1, 7, 8, 2, 3, 4, 5, 6];
     let mut s2 = 0usize;
-    while s2 < 8 {
+    while s2 < 9 {
         let st = order[s2];
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[st].pipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[st].layout, 0, 1, &pipelines[st].set, 0, std::ptr::null());
@@ -348,7 +355,7 @@ unsafe fn run_on_device(
     if r != VK_SUCCESS {
         return err_at("vkQueueSubmit", r);
     }
-    let r = vkWaitForFences(dev.device, 1, &fence, 1, 60_000_000_000);
+    let r = vkWaitForFences(dev.device, 1, &fence, 1, 600_000_000_000);
     if r != VK_SUCCESS {
         return err_at("vkWaitForFences", r);
     }
@@ -360,6 +367,32 @@ unsafe fn run_on_device(
     let scat_img = readback(&buffers[8]);
     let halo = readback(&buffers[9]);
     let sss_delta = readback(&buffers[12]);
+    // History-store audit: buffer 14 must be the exact
+    // copy of scatter channels 0..6 (sentinel-filled
+    // before dispatch) and, for welcome_temporal, the
+    // CPU blended grid within GPU/CPU scatter tolerance.
+    let scatter_buf = readback(&buffers[2]);
+    let hist_out = readback(&buffers[14]);
+    let mut hist_copy_max_diff = 0.0f32;
+    let mut hist_sentinel: u64 = 0;
+    let mut hist_cpu_max_diff = -1.0f32;
+    let mut hk = 0usize;
+    while hk < hist_out.len() {
+        let froxel = hk / 6;
+        let d = (hist_out[hk] - scatter_buf[froxel * 7 + hk % 6]).abs();
+        if d > hist_copy_max_diff { hist_copy_max_diff = d; }
+        if hist_out[hk] < -100.0 { hist_sentinel += 1; }
+        hk += 1;
+    }
+    if grid_values.len() == hist_out.len() {
+        hist_cpu_max_diff = 0.0;
+        let mut hg = 0usize;
+        while hg < hist_out.len() {
+            let d = (hist_out[hg] - grid_values[hg]).abs();
+            if d > hist_cpu_max_diff { hist_cpu_max_diff = d; }
+            hg += 1;
+        }
+    }
     // Froxel-glow bloom vs CPU: halo gathered on GPU
     // from the resolve scatter image; CPU halo from the
     // CPU frame's scatter (identical descriptor/frame).
@@ -669,12 +702,13 @@ unsafe fn run_on_device(
     lines.push(format!("gpu_bloom_mean_byte_g={:.4}", bloom_byte[1]));
     lines.push(format!("gpu_bloom_mean_byte_b={:.4}", bloom_byte[2]));
     lines.push(format!("gpu_bloom_byte_delta_mean={:.4}", bloom_delta)); lines.push(format!("gpu_bloom_changed_px={}", bloom_changed));
+    lines.push(format!("history_store_copy_max_diff={:.8}", hist_copy_max_diff)); lines.push(format!("history_store_sentinel_left={}", hist_sentinel)); lines.push(format!("history_store_cpu_grid_max_diff={:.8}", hist_cpu_max_diff));
     lines.push(format!(
         "gpu_sentinel_left={}",
         sentinel_left + pix_sentinel + halo_sentinel
     ));
     let mut s3 = 0usize;
-    while s3 < 8 {
+    while s3 < 9 {
         lines.push(format!(
             "gpu_stage_{}_groups={}",
             stages[s3].name, stages[s3].groups
@@ -697,6 +731,12 @@ unsafe fn run_on_device(
     }
     if sentinel_left + pix_sentinel + halo_sentinel != 0 {
         fail.push_str("sentinel values survived dispatch; ");
+    }
+    if hist_copy_max_diff != 0.0 || hist_sentinel != 0
+        || (desc.name == "welcome_temporal"
+            && !(hist_cpu_max_diff >= 0.0 && hist_cpu_max_diff < 0.01))
+    {
+        fail.push_str("history store not exact resident copy; ");
     }
     // Bloom: halo present, GPU halo matches CPU halo
     // (same taps/formula; scatter input already pinned

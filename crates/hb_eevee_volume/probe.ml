@@ -712,7 +712,14 @@ let () =
      && abs_float
           (value "temporal_mean_transmittance"
            -. value "temporal_twin_mean_transmittance")
-        < 0.01)
+        < 0.01
+     && near (value "temporal_resident_opacity2")
+          (2. /. 3.) 1e-6
+     && value "temporal_resident_valid_froxels" > 0.
+     && value "temporal_resident_valid_froxels"
+        < value "temporal_total_froxels"
+     && value "temporal_resident_max_source_delta" > 0.
+     && value "temporal_resident_delta_mean_g" <> 0.)
     (Printf.sprintf
        "linear mae %.8f valid %.0f/%.0f maxdelta %.8f \
         dmean_g %.8f"
@@ -741,6 +748,7 @@ let () =
       "src/gbuffer.rt"; "src/selftest_gbuffer.rt";
       "src/sss_rgb.rt"; "src/selftest_sss_rgb.rt"; "src/sss_frame.rt"; "src/selftest_sss_frame.rt"; "src/selftest_sss_split.rt"; "src/selftest_sss_shadow.rt"; "src/scene_desc.rt";
       "src/temporal.rt"; "src/gpu_temporal.rt";
+      "src/gpu_resident.rt";
       "src/selftest_temporal.rt";
       "src/gpu_main.rt"; "probe.ml"; "gpu_probe.ml" ]
   in

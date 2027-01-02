@@ -156,7 +156,16 @@ translation-only twin; CPU scene loop + GPU stage
 between scatter and integrate, params 2152..2165
 opacity/shift/basis; welcome_temporal two-frame
 variant nonzero with 0.01 rad yaw, registered scenes
-opacity 0 identity basis),
+opacity 0 identity basis; history is GPU-resident:
+stage 8 `history_store` copies the blended scatter
+grid into a ping-pong history-out buffer every frame
+(exact copy, sentinel-audited, registered opacity-0
+frames bit-identical), and `welcome_temporal_resident`
+runs three frames on one device (previous/current/
+next descriptor, opacity 0 -> 1/2 -> 2/3) reading
+only the previous frame's stored buffer -- history
+never CPU-uploaded between frames, GPU frames and
+final history grid vs the CPU chain),
 and the GPU
 compute face: `gpu_plan` (own GLSL for occupancy /
 scatter / integrate / sss_resolve / resolve /
@@ -171,7 +180,9 @@ compute/SSBO), `gpu_kernels` (four kernel bodies) +
 `gpu_sss` (SSS gather incl. rejection taps) +
 `gpu_bloom` (bloom halo gather + centre core kernel,
 taps unrolled from bloom.rt constants) +
-`gpu_temporal` (reprojection blend kernel + GLSL).
+`gpu_temporal` (reprojection blend + history-store
+kernels + GLSL), `gpu_resident` (three-frame
+ping-pong sequence runner, gpu_main only).
 The Vulkan runner (`gpu_sys`/`gpu_device`/`gpu_run`)
 is reachable only from the `gpu_main` binary root, so
 the library and hb_cli never link libvulkan.
@@ -182,7 +193,7 @@ Verify (repo root, precompiled std `.rti`, `--unproved`):
     ocaml -I tools crates/hb_eevee_volume/gpu_probe.ml
 
 The GPU probe builds via the hb_gpu imports/image/link
-chain and dispatches all eight kernels on SwiftShader
+chain and dispatches all nine kernels on SwiftShader
 Vulkan (synthetic preview, welcome preview/full, car
 full 854x480 — same modules, frame + SSS channel via
 params chain), asserting readback vs CPU (occupied
@@ -247,9 +258,9 @@ deferred/GLB G-buffer merge not wired -- body is still
 the analytic cube proxy; temporal basis rotation now
 executes (previous_desc box is the mapped-corner AABB,
 floor/cube axis-aligned forms exact only for yaw /
-small angles, registered), but history is still a
-CPU-uploaded grid not a persistent GPU texture
-ping-pong), 3D-texture froxel
+small angles, registered; history is GPU-resident
+SSBO ping-pong across frames, not yet a 3D-texture
+image with hardware trilinear), 3D-texture froxel
 layout and real-GPU frame rate are not wired/verified
 (analytic spot/occluder shadow, SSBO form, SwiftShader
 software Vulkan only).

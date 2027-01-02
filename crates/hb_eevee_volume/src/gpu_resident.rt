@@ -1,0 +1,663 @@
+// GPU-resident temporal history sequence (eevee
+// line 5): three frames on one Vulkan device with
+// ping-pong history buffers that never leave the
+// GPU between frames. Frame 0 renders the previous
+// descriptor at opacity 0 and the history_store
+// stage (id 8) writes its blended scatter grid into
+// history buffer B; frame 1 (current descriptor,
+// opacity 1/2) reads B and stores into A; frame 2
+// (next descriptor, opacity 2/3) reads A and stores
+// into B. Only scene inputs (params / shadow atlas /
+// G-buffer) are re-uploaded per frame; history is
+// sentinel-filled once at start and read back only
+// after the last frame, so a CPU-uploaded history
+// cannot fake the chain. CPU oracle is the same
+// three-frame chain through temporal.rt. Registered
+// welcome/car single-frame path is untouched
+// (gpu_run, opacity exactly 0). SwiftShader software
+// Vulkan; bob traced sole acceptance; build/ only.
+
+use crate::composite::preview_frame;
+use crate::gpu_device::*;
+use crate::gpu_kernels::gpu_modules;
+use crate::gpu_plan::{
+    gpu_params_frame, gpu_stages_frame, GPU_INTEGRATED_STRIDE,
+    GPU_PARAM_FLOATS, GPU_SCATTER_STRIDE, GPU_SSS_GBUFFER_PROBES,
+    GPU_SSS_OUT, GPU_SSS_PAIRS, PARAM_TEMPORAL, PARAM_TEMPORAL_BASIS,
+};
+use crate::gpu_spirv::spirv_sane;
+use crate::gpu_sys::*;
+use crate::scene::{bake_scene_shadow, welcome_temporal_scene};
+use crate::shadow_map::SHADOW_ATLAS_FLOATS;
+use crate::sss_kernel;
+use crate::temporal::{
+    next_desc, previous_desc, welcome_temporal_blend_frame,
+    TemporalBlend,
+};
+
+fn tonemap_byte(c: f32) -> u8 {
+    let x = c.max(0.0);
+    let y = (x / (x + 0.55)).sqrt();
+    (y.max(0.0).min(1.0) * 255.0 + 0.5) as u8
+}
+
+fn mean_rgb(pixels: &Vec<f32>) -> [f32; 3] {
+    let mut sum = [0.0f64; 3];
+    let mut i = 0usize;
+    while i + 2 < pixels.len() {
+        sum[0] += pixels[i] as f64;
+        sum[1] += pixels[i + 1] as f64;
+        sum[2] += pixels[i + 2] as f64;
+        i += 3;
+    }
+    let n = (pixels.len() / 3).max(1) as f64;
+    [
+        (sum[0] / n) as f32,
+        (sum[1] / n) as f32,
+        (sum[2] / n) as f32,
+    ]
+}
+
+/// Three-frame resident sequence at the preview
+/// frame; PPM = frame 2 tonemap(pixels + bloom halo).
+pub fn run_gpu_resident(
+    ppm_path: &str,
+    report_path: &str,
+) -> GpuOutcome {
+    let frame = preview_frame();
+    let desc = welcome_temporal_scene();
+    let blend1 = welcome_temporal_blend_frame(1);
+    let blend2 = welcome_temporal_blend_frame(2);
+    let descs = [
+        previous_desc(&desc, blend1.shift, blend1.basis),
+        desc,
+        next_desc(&desc, blend1.shift, blend1.basis),
+    ];
+    let blends = [
+        TemporalBlend {
+            opacity: 0.0,
+            shift: blend1.shift,
+            basis: blend1.basis,
+        },
+        blend1,
+        blend2,
+    ];
+    // CPU oracle: identical chain, history grid handed
+    // frame to frame on CPU (the GPU side must match
+    // without ever receiving it).
+    let cpu0 = match crate::sss_frame::render_scene_sss_frame_temporal(
+        &descs[0], frame, 1.0, 1.0, None,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            return GpuOutcome::Failed(format!("cpu resident f0: {}", e))
+        }
+    };
+    let cpu1 = match crate::sss_frame::render_scene_sss_frame_temporal(
+        &descs[1], frame, 1.0, 1.0, Some((&cpu0.2, blends[1])),
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            return GpuOutcome::Failed(format!("cpu resident f1: {}", e))
+        }
+    };
+    let cpu2 = match crate::sss_frame::render_scene_sss_frame_temporal(
+        &descs[2], frame, 1.0, 1.0, Some((&cpu1.2, blends[2])),
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            return GpuOutcome::Failed(format!("cpu resident f2: {}", e))
+        }
+    };
+    let twin2 = match crate::sss_frame::render_scene_sss_frame_temporal(
+        &descs[2], frame, 1.0, 1.0, None,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            return GpuOutcome::Failed(format!("cpu resident twin: {}", e))
+        }
+    };
+    let sss_d = match sss_kernel::burley_d(1.0, 1.0) {
+        Ok(v) => v,
+        Err(e) => return GpuOutcome::Failed(format!("sss d: {}", e)),
+    };
+    let samples = match sss_kernel::disk_samples(GPU_SSS_PAIRS) {
+        Ok(v) => v,
+        Err(e) => {
+            return GpuOutcome::Failed(format!("sss samples: {}", e))
+        }
+    };
+    let modules = gpu_modules();
+    let stages = gpu_stages_frame(frame);
+    let mut s = 0usize;
+    while s < modules.len() {
+        if !spirv_sane(&modules[s]) {
+            return GpuOutcome::Failed(format!(
+                "spirv module {} structurally insane",
+                stages[s].name
+            ));
+        }
+        s += 1;
+    }
+    let dev = match unsafe { bring_up() } {
+        Ok(v) => v,
+        Err(outcome) => return outcome,
+    };
+    let outcome = unsafe {
+        run_resident_on_device(
+            &dev, frame, &descs, &blends, &cpu1, &cpu2, &twin2,
+            sss_d, &samples, &modules, ppm_path, report_path,
+        )
+    };
+    unsafe {
+        let _ = vkDeviceWaitIdle(dev.device);
+        vkDestroyDevice(dev.device, std::ptr::null());
+        vkDestroyInstance(dev.instance, std::ptr::null());
+    }
+    outcome
+}
+
+type CpuFrame = (
+    crate::exec::ExecFrame,
+    crate::sss_frame::SssFrameStats,
+    crate::temporal::HistoryGrid,
+    crate::temporal::TemporalStats,
+);
+
+unsafe fn run_resident_on_device(
+    dev: &Device,
+    frame: crate::composite::FrameDesc,
+    descs: &[crate::scene_desc::SceneDesc; 3],
+    blends: &[TemporalBlend; 3],
+    cpu1: &CpuFrame,
+    cpu2: &CpuFrame,
+    twin2: &CpuFrame,
+    sss_d: f32,
+    samples: &Vec<sss_kernel::DiskSample>,
+    modules: &[Vec<u32>; 9],
+    ppm_path: &str,
+    report_path: &str,
+) -> GpuOutcome {
+    let stages = gpu_stages_frame(frame);
+    // Same buffer layout as gpu_run: 13/14 are the
+    // ping-pong history pair (stride 6).
+    let sizes: [usize; 15] = [
+        GPU_PARAM_FLOATS, frame.froxels() as usize,
+        frame.froxels() as usize * GPU_SCATTER_STRIDE as usize,
+        frame.froxels() as usize * GPU_INTEGRATED_STRIDE as usize,
+        frame.pixels() as usize * 3, samples.len() * 3,
+        GPU_SSS_OUT as usize, SHADOW_ATLAS_FLOATS,
+        frame.pixels() as usize * 3, frame.pixels() as usize * 3,
+        frame.pixels() as usize * 8, GPU_SSS_GBUFFER_PROBES as usize,
+        frame.pixels() as usize * 3, frame.froxels() as usize * 6,
+        frame.froxels() as usize * 6,
+    ];
+    let mut buffers: Vec<GpuBuffer> = Vec::new();
+    let mut i = 0usize;
+    while i < sizes.len() {
+        match create_buffer(dev, sizes[i]) {
+            Ok(buf) => buffers.push(buf),
+            Err(outcome) => return outcome,
+        }
+        i += 1;
+    }
+    let mut sample_data: Vec<f32> = Vec::new();
+    let mut j = 0usize;
+    while j < samples.len() {
+        sample_data.push(samples[j].dx);
+        sample_data.push(samples[j].dy);
+        sample_data.push(samples[j].weight);
+        j += 1;
+    }
+    upload(&buffers[5], &sample_data[..]);
+    // History pair sentinel-filled ONCE: every value
+    // the temporal stage ever reads was written by a
+    // previous frame's history_store dispatch.
+    upload(&buffers[13], &vec![-777.0f32; sizes[13]][..]);
+    upload(&buffers[14], &vec![-777.0f32; sizes[14]][..]);
+
+    let pool_size = DescriptorPoolSize {
+        descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        descriptor_count: 48,
+    };
+    let pool_info = DescriptorPoolCreateInfo {
+        s_type: ST_DESCRIPTOR_POOL_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        max_sets: 11,
+        pool_size_count: 1,
+        p_pool_sizes: &pool_size,
+    };
+    let mut pool: VkHandle = 0;
+    let r = vkCreateDescriptorPool(
+        dev.device, &pool_info, std::ptr::null(), &mut pool,
+    );
+    if r != VK_SUCCESS {
+        return err_at("vkCreateDescriptorPool", r);
+    }
+    // Pipelines 0..9 = stages (temporal reads 13,
+    // store writes 14); 9 = temporal reading 14,
+    // 10 = store writing 13 (ping-pong alternates).
+    let binding_map: [[usize; 6]; 9] = [
+        [0, 1, 0, 0, 0, 0], [0, 1, 2, 7, 0, 0], [0, 2, 3, 0, 0, 0],
+        [0, 5, 12, 10, 0, 0], [0, 3, 4, 8, 12, 7], [0, 5, 6, 10, 11, 0],
+        [0, 8, 9, 0, 0, 0], [0, 2, 13, 0, 0, 0], [0, 2, 14, 0, 0, 0],
+    ];
+    let mut pipelines: Vec<StagePipeline> = Vec::new();
+    let mut s = 0usize;
+    while s < 9 {
+        let n = stages[s].bindings as usize;
+        match create_pipeline(
+            dev, &modules[s], &buffers, &binding_map[s][..n], pool,
+        ) {
+            Ok(p) => pipelines.push(p),
+            Err(outcome) => return outcome,
+        }
+        s += 1;
+    }
+    match create_pipeline(
+        dev, &modules[7], &buffers, &[0usize, 2, 14][..], pool,
+    ) {
+        Ok(p) => pipelines.push(p),
+        Err(outcome) => return outcome,
+    }
+    match create_pipeline(
+        dev, &modules[8], &buffers, &[0usize, 2, 13][..], pool,
+    ) {
+        Ok(p) => pipelines.push(p),
+        Err(outcome) => return outcome,
+    }
+    let cmd_pool_info = CommandPoolCreateInfo {
+        s_type: ST_COMMAND_POOL_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        queue_family_index: dev.family,
+    };
+    let mut cmd_pool: VkHandle = 0;
+    let r = vkCreateCommandPool(
+        dev.device, &cmd_pool_info, std::ptr::null(), &mut cmd_pool,
+    );
+    if r != VK_SUCCESS {
+        return err_at("vkCreateCommandPool", r);
+    }
+
+    let mut gpu_means = [[0.0f32; 3]; 3];
+    let mut pixels: Vec<f32> = Vec::new();
+    let mut halo: Vec<f32> = Vec::new();
+    let mut fi = 0usize;
+    while fi < 3 {
+        let desc = &descs[fi];
+        let mut params = match gpu_params_frame(
+            desc, frame, sss_d, 0.7, desc.sss_channel,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                return GpuOutcome::Failed(format!("params: {}", e))
+            }
+        };
+        params[PARAM_TEMPORAL] = blends[fi].opacity;
+        params[PARAM_TEMPORAL + 1] = blends[fi].shift[0];
+        params[PARAM_TEMPORAL + 2] = blends[fi].shift[1];
+        params[PARAM_TEMPORAL + 3] = blends[fi].shift[2];
+        let mut bi = 0usize;
+        while bi < 9 {
+            params[PARAM_TEMPORAL_BASIS + bi] = blends[fi].basis[bi];
+            bi += 1;
+        }
+        upload(&buffers[0], &params[..]);
+        let atlas = bake_scene_shadow(desc);
+        upload(&buffers[7], &atlas.depth[..]);
+        let gb = match crate::gbuffer::materialize(desc, frame) {
+            Ok(v) => v,
+            Err(e) => {
+                return GpuOutcome::Failed(format!("gbuffer: {}", e))
+            }
+        };
+        let gb_probes = match crate::gbuffer::select_probes(
+            &gb, GPU_SSS_GBUFFER_PROBES as usize,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                return GpuOutcome::Failed(format!("gb probes: {}", e))
+            }
+        };
+        upload(&buffers[10], &gb.upload_data()[..]);
+        let mut probe_data: Vec<f32> = Vec::new();
+        let mut pj = 0usize;
+        while pj < gb_probes.len() {
+            probe_data.push(gb_probes[pj] as f32);
+            pj += 1;
+        }
+        upload(&buffers[11], &probe_data[..]);
+        // Sentinel outputs per frame (history untouched).
+        upload(&buffers[1], &vec![-777.0f32; sizes[1]][..]);
+        upload(&buffers[4], &vec![-777.0f32; sizes[4]][..]);
+        upload(&buffers[6], &vec![-777.0f32; sizes[6]][..]);
+        upload(&buffers[8], &vec![-777.0f32; sizes[8]][..]);
+        upload(&buffers[9], &vec![-777.0f32; sizes[9]][..]);
+        upload(&buffers[12], &vec![-777.0f32; sizes[12]][..]);
+
+        let cmd_alloc = CommandBufferAllocateInfo {
+            s_type: ST_COMMAND_BUFFER_ALLOCATE_INFO,
+            p_next: std::ptr::null(),
+            command_pool: cmd_pool,
+            level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            command_buffer_count: 1,
+        };
+        let mut cmd: VkHandle = 0;
+        let r = vkAllocateCommandBuffers(
+            dev.device, &cmd_alloc, &mut cmd,
+        );
+        if r != VK_SUCCESS {
+            return err_at("vkAllocateCommandBuffers", r);
+        }
+        let begin_info = CommandBufferBeginInfo {
+            s_type: ST_COMMAND_BUFFER_BEGIN_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            p_inheritance_info: std::ptr::null(),
+        };
+        let r = vkBeginCommandBuffer(cmd, &begin_info);
+        if r != VK_SUCCESS {
+            return err_at("vkBeginCommandBuffer", r);
+        }
+        // Ping-pong parity: even frames read 13 / store
+        // 14 (pipelines 7/8), odd frame reads 14 / stores
+        // 13 (pipelines 9/10).
+        let temporal_pipe = if fi % 2 == 0 { 7 } else { 9 };
+        let store_pipe = if fi % 2 == 0 { 8 } else { 10 };
+        let order = [
+            0usize, 1, temporal_pipe, store_pipe, 2, 3, 4, 5, 6,
+        ];
+        let order_stage = [0usize, 1, 7, 8, 2, 3, 4, 5, 6];
+        let mut s2 = 0usize;
+        while s2 < 9 {
+            let pipe = order[s2];
+            vkCmdBindPipeline(
+                cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                pipelines[pipe].pipeline,
+            );
+            vkCmdBindDescriptorSets(
+                cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                pipelines[pipe].layout, 0, 1,
+                &pipelines[pipe].set, 0, std::ptr::null(),
+            );
+            vkCmdDispatch(
+                cmd, stages[order_stage[s2]].groups, 1, 1,
+            );
+            let barrier = MemoryBarrier {
+                s_type: ST_MEMORY_BARRIER,
+                p_next: std::ptr::null(),
+                src_access_mask: VK_ACCESS_SHADER_WRITE,
+                dst_access_mask: VK_ACCESS_SHADER_READ
+                    | VK_ACCESS_SHADER_WRITE
+                    | VK_ACCESS_HOST_READ,
+            };
+            vkCmdPipelineBarrier(
+                cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER
+                    | VK_PIPELINE_STAGE_HOST,
+                0, 1, &barrier, 0, std::ptr::null(), 0,
+                std::ptr::null(),
+            );
+            s2 += 1;
+        }
+        let r = vkEndCommandBuffer(cmd);
+        if r != VK_SUCCESS {
+            return err_at("vkEndCommandBuffer", r);
+        }
+        let fence_info = FenceCreateInfo {
+            s_type: ST_FENCE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+        };
+        let mut fence: VkHandle = 0;
+        let r = vkCreateFence(
+            dev.device, &fence_info, std::ptr::null(), &mut fence,
+        );
+        if r != VK_SUCCESS {
+            return err_at("vkCreateFence", r);
+        }
+        let submit = SubmitInfo {
+            s_type: ST_SUBMIT_INFO,
+            p_next: std::ptr::null(),
+            wait_semaphore_count: 0,
+            p_wait_semaphores: std::ptr::null(),
+            p_wait_dst_stage_mask: std::ptr::null(),
+            command_buffer_count: 1,
+            p_command_buffers: &cmd,
+            signal_semaphore_count: 0,
+            p_signal_semaphores: std::ptr::null(),
+        };
+        let r = vkQueueSubmit(dev.queue, 1, &submit, fence);
+        if r != VK_SUCCESS {
+            return err_at("vkQueueSubmit", r);
+        }
+        let r = vkWaitForFences(
+            dev.device, 1, &fence, 1, 600_000_000_000,
+        );
+        if r != VK_SUCCESS {
+            return err_at("vkWaitForFences", r);
+        }
+        vkDestroyFence(dev.device, fence, std::ptr::null());
+        pixels = readback(&buffers[4]);
+        gpu_means[fi] = mean_rgb(&pixels);
+        if fi == 2 {
+            halo = readback(&buffers[9]);
+        }
+        fi += 1;
+    }
+
+    // Final history (buffer 14) vs CPU frame-2 grid +
+    // exact scatter-copy + sentinel census; bloom
+    // nonzero on the resident frame.
+    let hist_out = readback(&buffers[14]);
+    let scatter_buf = readback(&buffers[2]);
+    let mut hist_copy_max_diff = 0.0f32;
+    let mut hist_cpu_max_diff = 0.0f32;
+    let mut hist_sentinel: u64 = 0;
+    let mut hk = 0usize;
+    while hk < hist_out.len() {
+        let d = (hist_out[hk]
+            - scatter_buf[(hk / 6) * 7 + hk % 6])
+            .abs();
+        if d > hist_copy_max_diff {
+            hist_copy_max_diff = d;
+        }
+        let dc = (hist_out[hk] - cpu2.2.values[hk]).abs();
+        if dc > hist_cpu_max_diff {
+            hist_cpu_max_diff = dc;
+        }
+        if hist_out[hk] < -100.0 {
+            hist_sentinel += 1;
+        }
+        hk += 1;
+    }
+    let bloom_p = crate::bloom::BloomParams::defaults();
+    let scat_img = readback(&buffers[8]);
+    let gpu_bloom =
+        crate::bloom::bloom_stats(&scat_img, &halo, bloom_p);
+    let mut pix_sentinel: u64 = 0;
+    let mut pi = 0usize;
+    while pi < pixels.len() {
+        if pixels[pi] < -100.0 || halo[pi] < -100.0 {
+            pix_sentinel += 1;
+        }
+        pi += 1;
+    }
+    let cpu_delta_g =
+        cpu2.0.stats.mean_rgb[1] - twin2.0.stats.mean_rgb[1];
+
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(String::from("scene=welcome_temporal_resident"));
+    lines.push(format!("frame={}", frame.name));
+    lines.push(format!("gpu_device={}", dev.name));
+    lines.push(format!("gpu_device_type={}", dev.device_type));
+    lines.push(String::from("resident_frames=3"));
+    lines.push(String::from("resident_history_cpu_uploads=0"));
+    lines.push(format!(
+        "resident_opacity0={:.6}", blends[0].opacity
+    ));
+    lines.push(format!(
+        "resident_opacity1={:.6}", blends[1].opacity
+    ));
+    lines.push(format!(
+        "resident_opacity2={:.6}", blends[2].opacity
+    ));
+    lines.push(format!(
+        "resident_cpu_f1_valid_froxels={}",
+        cpu1.3.valid_froxels
+    ));
+    lines.push(format!(
+        "resident_cpu_f2_valid_froxels={}",
+        cpu2.3.valid_froxels
+    ));
+    lines.push(format!(
+        "resident_cpu_f2_total_froxels={}",
+        cpu2.3.total_froxels
+    ));
+    lines.push(format!(
+        "resident_cpu_f2_max_source_delta={:.8}",
+        cpu2.3.max_source_delta
+    ));
+    lines.push(format!(
+        "resident_cpu_f2_delta_mean_g={:.8}", cpu_delta_g
+    ));
+    lines.push(format!(
+        "resident_gpu_f1_mean_g={:.6}", gpu_means[1][1]
+    ));
+    lines.push(format!(
+        "resident_cpu_f1_mean_g={:.6}", cpu1.0.stats.mean_rgb[1]
+    ));
+    lines.push(format!(
+        "resident_gpu_f2_mean_r={:.6}", gpu_means[2][0]
+    ));
+    lines.push(format!(
+        "resident_cpu_f2_mean_r={:.6}", cpu2.0.stats.mean_rgb[0]
+    ));
+    lines.push(format!(
+        "resident_gpu_f2_mean_g={:.6}", gpu_means[2][1]
+    ));
+    lines.push(format!(
+        "resident_cpu_f2_mean_g={:.6}", cpu2.0.stats.mean_rgb[1]
+    ));
+    lines.push(format!(
+        "resident_history_copy_max_diff={:.8}",
+        hist_copy_max_diff
+    ));
+    lines.push(format!(
+        "resident_history_cpu_grid_max_diff={:.8}",
+        hist_cpu_max_diff
+    ));
+    lines.push(format!(
+        "resident_history_sentinel_left={}", hist_sentinel
+    ));
+    lines.push(format!(
+        "resident_pixel_sentinel_left={}", pix_sentinel
+    ));
+    lines.push(format!(
+        "resident_gpu_bloom_bright_px={}", gpu_bloom.bright_px
+    ));
+    lines.push(format!(
+        "resident_gpu_bloom_mean_halo_g={:.6}",
+        gpu_bloom.mean_halo[1]
+    ));
+    let mut s3 = 0usize;
+    while s3 < 9 {
+        lines.push(format!(
+            "gpu_stage_{}_groups={}",
+            stages[s3].name, stages[s3].groups
+        ));
+        s3 += 1;
+    }
+
+    let mut fail = String::new();
+    if blends[0].opacity != 0.0
+        || blends[1].opacity != 0.5
+        || (blends[2].opacity - 2.0 / 3.0).abs() > 1.0e-7
+    {
+        fail.push_str("resident opacity sequence; ");
+    }
+    if cpu1.3.valid_froxels == 0
+        || cpu2.3.valid_froxels == 0
+        || cpu2.3.valid_froxels >= cpu2.3.total_froxels
+        || !(cpu2.3.max_source_delta > 0.0)
+        || cpu_delta_g == 0.0
+    {
+        fail.push_str("resident cpu blend not live; ");
+    }
+    if (gpu_means[1][1] - cpu1.0.stats.mean_rgb[1]).abs() > 0.001
+        || (gpu_means[2][0] - cpu2.0.stats.mean_rgb[0]).abs() > 0.001
+        || (gpu_means[2][1] - cpu2.0.stats.mean_rgb[1]).abs() > 0.001
+    {
+        fail.push_str("resident gpu frame off cpu chain; ");
+    }
+    if hist_copy_max_diff != 0.0
+        || hist_sentinel != 0
+        || pix_sentinel != 0
+        || !(hist_cpu_max_diff < 0.01)
+    {
+        fail.push_str("resident history not exact ping-pong; ");
+    }
+    if gpu_bloom.bright_px == 0
+        || !(gpu_bloom.mean_halo[1] > 0.0)
+    {
+        fail.push_str("resident bloom absent; ");
+    }
+    if !fail.is_empty() {
+        return GpuOutcome::Failed(format!(
+            "gpu resident assertions: {}",
+            fail
+        ));
+    }
+    let mut ppm: Vec<u8> = Vec::new();
+    let header =
+        format!("P6\n{} {}\n255\n", frame.width, frame.height);
+    ppm.extend_from_slice(header.as_bytes());
+    let mut p = 0usize;
+    while p < pixels.len() {
+        ppm.push(tonemap_byte(pixels[p] + halo[p]));
+        p += 1;
+    }
+    if let Err(e) = std::fs::write(ppm_path, &ppm[..]) {
+        return GpuOutcome::Failed(format!("write ppm: {}", e));
+    }
+    let mut report = String::new();
+    let mut li = 0usize;
+    while li < lines.len() {
+        report.push_str(lines[li].as_str());
+        report.push('\n');
+        li += 1;
+    }
+    if let Err(e) = std::fs::write(report_path, report.as_bytes()) {
+        return GpuOutcome::Failed(format!("write report: {}", e));
+    }
+    vkDestroyCommandPool(dev.device, cmd_pool, std::ptr::null());
+    let mut s4 = 0usize;
+    while s4 < pipelines.len() {
+        vkDestroyPipeline(
+            dev.device, pipelines[s4].pipeline, std::ptr::null(),
+        );
+        vkDestroyPipelineLayout(
+            dev.device, pipelines[s4].layout, std::ptr::null(),
+        );
+        vkDestroyDescriptorSetLayout(
+            dev.device, pipelines[s4].set_layout, std::ptr::null(),
+        );
+        vkDestroyShaderModule(
+            dev.device, pipelines[s4].module, std::ptr::null(),
+        );
+        s4 += 1;
+    }
+    vkDestroyDescriptorPool(dev.device, pool, std::ptr::null());
+    let mut b = 0usize;
+    while b < buffers.len() {
+        vkUnmapMemory(dev.device, buffers[b].memory);
+        vkDestroyBuffer(
+            dev.device, buffers[b].handle, std::ptr::null(),
+        );
+        vkFreeMemory(dev.device, buffers[b].memory, std::ptr::null());
+        b += 1;
+    }
+    GpuOutcome::Ok(lines)
+}
