@@ -372,10 +372,13 @@ let () =
      GL cnd strata round measured frag 19375 /
      frame 23095 / HDR 23011 with duplicated
      Hermite bodies, then lut_sample/ggx_env_ab
-     merged into one lut_cubic (row0/scale) --
-     caps raised to 20000/23500/23500, SwiftShader
-     draws executed gpu_frame_ok 1, bloom glow
-     68064 nonzero, registered not hidden *)
+     merged into one lut_cubic (row0/scale),
+     slimmed measured frag 18430 / frame 22150 /
+     HDR 22066 -- caps raised to
+     20000/23500/23500, SwiftShader draws
+     executed gpu_frame_ok 1 gpu_material_ok 1
+     bad_pixels 0, bloom glow 68064 nonzero,
+     registered not hidden *)
   check "lut texture uploaded, spirv words under caps"
     (value "gpu_lut_texture_uploaded" = 1.
      && value "gpu_lut_texel_bytes" = 1224.
