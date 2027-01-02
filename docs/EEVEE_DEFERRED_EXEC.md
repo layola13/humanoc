@@ -1529,3 +1529,63 @@ planar、TR/顶 B、面板位置跨线、coat 粗糙度
 firefly-Karis/anamorphic loud blocked、真 GPU
 未验（SwiftShader 软件 Vulkan），帧只进 build/
 不进 preview/台账，bob traced 唯一验收。
+
+## shadow 交集遮挡体轮（线 7）
+
+诊断先行（同树 SwiftShader 软件 Vulkan 非真 GPU
+854×480，基线复现 all 68.38 vs bob traced 70.41
+（-2.9%），mean_rgb [67.1,69.4,61.8] B +1.7，MAE
+[24.84,25.04,24.97] 均值 24.95，三槽 byte
+reflection +3.20/env +1.59/bloom +1.23、线性
++0.0025/+0.0009/+0.0168 双口径全 >0）：空间格
+r1c1 [-58,-61,-56] 面板位置跨线 skew 占均值缺口
+大半（非能量问题，gain 供资前轮已拒）；地板阴影
+区 r4c1/r5c1/r5c2 [-20,-26,-27]/[-13,-13,-8]/
+[-18,-9,-2] 过暗而侧地板 r3c0/r4c3 过亮，选
+shadow 形状一项真执行。椭圆柱单形先测拒：
+escale=1.088（对角顶点凸出，含全部顶点的椭圆
+中角比棱柱更胖），all 68.38→68.37、MAE 24.95
+平——影形不是缺口杠杆，如实登记。
+
+本轮落地：遮挡体 = box ∩ 八角棱柱对角切 ∩
+椭圆柱交集（`rect_light::segment_blocked_elliptic`
+box 区间 + 对角平面 clip + 椭圆二次式，
+`inside_elliptic` 同式；半径 = 带半幅 × 最大归一
+真顶点半径、diag = 最大对角 extent，场景烘焙
+双测、part report 登记 e1.088；CPU/GLSL
+（segBlockedElliptic）同式，mirror 同 xy）。
+两者都含全部 boned 真顶点，交集是各自子集，
+影子只收缩不增长。GPL/BSL 一行不抄。
+
+ship 实测：all **68.39 vs bob traced 70.41
+（-2.9%，band 内）**，mean_rgb [67.2,69.4,61.8]
+（B +1.7 不变），MAE [24.84,25.05,24.98] 均值
+24.95→**24.96（+0.01 回退登记）**，none
+62.56→62.57，三槽 byte reflection **+3.20**/env
+**+1.59**/bloom **+1.23**、线性
++0.0025/+0.0009/+0.0168 双口径全 >0 未修没，
+阴影格 r5c2 [-17.9,-8.7,-2.0] 微向 bob、
+r4c1 不变，nonbg12 0.8329/nonbg24 0.6744、
+corner [49,68,72] 不变，vol_ratio 上界 0.850
+（min(棱柱,椭圆∩box) 面积上界，非精确）。
+结论登记：遮挡体已收紧到双测交集，中心地板
+缺口主项是 bounce/反射分布而非影形，不拿
++0.01 冒充收敛。
+
+selftest 69（交集断言折入 slab 检查：角/中角
+椭圆逃逸、对角侧逃逸 (0.44,0.44) radii0.65
+diag0.85、中心仍挡、inside、求积子集单调），
+320×180 CPU exec 绿（coverage 0.897、combine
+mean 0.1524 不变）。负向探针：未知槽 ssao
+exit 1、坏 ICD exit 3 BLOCKED 且 welcome 帧
+mtime 不变无假帧。
+
+残余（loud/简化登记）：真 mesh shadow/shadow
+atlas/VSM/volumetric shadow 未做、交集内仍高估、
+中心地板 bounce/反射分布、mirrored panel 漫反射、
+hemi spec reflector 未抑制、侧地板 planar、TR/顶
+B、面板位置跨线、coat 粗糙度 0.1 命名默认、
+TAA/jitter/envAtlas 资产/firefly-Karis/
+anamorphic loud blocked、真 GPU 未验（SwiftShader
+软件 Vulkan），帧只进 build/ 不进 preview/台账，
+bob traced 唯一验收。
