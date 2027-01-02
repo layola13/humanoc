@@ -90,6 +90,26 @@
 // (gpu_dof_shader u.c.z), so tile-on stays exact.
 // hole_fill=false is the legacy control arm.
 //
+// Near-hole blend (line6): exact-hole-only fill left
+// a discontinuity at bg_w = 0 -- a foreground center
+// whose kernel holds one barely-covering bg tap
+// (0 < bg_w << 1) normalized that single tap to the
+// whole bg layer, while its neighbor at bg_w == 0
+// got the cone extrapolation over every visible bg
+// texel. A fg center (coc < -0.5) with bg_w below
+// one full-coverage tap (DOF_NEAR_HOLE_WEIGHT = 1)
+// now blends gather and fill with confidence
+// t = bg_w / DOF_NEAR_HOLE_WEIGHT: t = 0 is the
+// exact-hole fill, t = 1 is bit-exact legacy gather,
+// constant bg is exact at every t. Bg/sharp centers
+// are never blended (their center texel anchors the
+// bg layer at weight >= 0.5; blending would blur
+// sharp interiors, whose bg_w is exactly 0.5).
+// hole_fill=false keeps every arm bit-exact legacy;
+// near holes are counted in both arms, blended only
+// when fill is on and a fill exists. GPU twin:
+// gpu_dof_shader u.c.z branch, same gate/threshold.
+//
 // Tile flatten/dilate (line6): per-tile max |coc|
 // (flatten), dilated over the tile ring the gather
 // kernel can reach, gives a per-pixel bound B on every
@@ -138,7 +158,9 @@ pub struct DofExecParams {
     /// gather. Exact pruning either way (file header).
     pub tile_size: u32,
     /// Background hole fill (file header): exact
-    /// bg_w == 0 holes extrapolate visible bg;
+    /// bg_w == 0 holes extrapolate visible bg and
+    /// fg-center near holes (bg_w below
+    /// DOF_NEAR_HOLE_WEIGHT) blend toward it;
     /// false = legacy center-color fallback.
     pub hole_fill: bool,
 }
@@ -222,7 +244,21 @@ pub struct DofExecStats {
     /// kept; alpha = 1 solid-fg interior by
     /// construction when the kernel holds no bg).
     pub hole_filled_pixels: u64,
+    /// Fg-center pixels with 0 < bg_w below
+    /// DOF_NEAR_HOLE_WEIGHT (near holes, file
+    /// header), counted in both hole_fill arms.
+    pub near_hole_pixels: u64,
+    /// Near holes actually blended toward the cone
+    /// fill (hole_fill on and fill weight > 0;
+    /// legacy arm reads exactly 0).
+    pub near_hole_blended_pixels: u64,
 }
+
+/// Bg-layer weight of one full-coverage tap: below
+/// this a fg center's bg estimate rests on less
+/// than one texel-equivalent and blends toward the
+/// hole-fill extrapolation (file header).
+pub const DOF_NEAR_HOLE_WEIGHT: f64 = 1.0;
 
 /// Dilated per-tile |coc| bound field (flatten +
 /// dilate). bounds[ty*tiles_w+tx] bounds |coc| of
@@ -788,6 +824,8 @@ pub fn execute_dof_cpu(
         tile_fallback_pixels: 0,
         hole_pixels: 0,
         hole_filled_pixels: 0,
+        near_hole_pixels: 0,
+        near_hole_blended_pixels: 0,
     };
     let mut y = 0u32;
     while y < img.height {
@@ -820,10 +858,20 @@ pub fn execute_dof_cpu(
             // 0. Hole fill extrapolates visible bg
             // (file header); unfilled / legacy keeps
             // the center color (pure fg via alpha = 1
-            // in solid fg interior).
-            let bg_col = if bg_w > 0.0 {
-                bg
-            } else {
+            // in solid fg interior). Near hole: fg
+            // center with 0 < bg_w below one full tap
+            // blends gather toward the same fill with
+            // confidence t = bg_w / threshold, so the
+            // bg layer is continuous across bg_w = 0
+            // and bit-exact legacy at/above threshold
+            // or with hole_fill off.
+            let near_hole = c < -0.5
+                && bg_w > 0.0
+                && bg_w < DOF_NEAR_HOLE_WEIGHT;
+            if near_hole {
+                stats.near_hole_pixels += 1;
+            }
+            let bg_col = if bg_w == 0.0 {
                 stats.hole_pixels += 1;
                 if p.hole_fill {
                     let (fill, fill_w) = hole_fill_bg(
@@ -837,6 +885,22 @@ pub fn execute_dof_cpu(
                 } else {
                     gather_color(img.get(x, y), c, p)
                 }
+            } else if near_hole && p.hole_fill {
+                let (fill, fill_w) = hole_fill_bg(
+                    img, coc, x, y, &offsets, p);
+                if fill_w > 0.0 {
+                    stats.near_hole_blended_pixels += 1;
+                    let t = bg_w / DOF_NEAR_HOLE_WEIGHT;
+                    [
+                        bg[0] * t + fill[0] * (1.0 - t),
+                        bg[1] * t + fill[1] * (1.0 - t),
+                        bg[2] * t + fill[2] * (1.0 - t),
+                    ]
+                } else {
+                    bg
+                }
+            } else {
+                bg
             };
             let alpha = if fg_w > 0.0 && max_fg > 0.0 {
                 let denom =
