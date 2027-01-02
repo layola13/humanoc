@@ -1185,3 +1185,63 @@ V=N、planar projective pass/捕获几何非
 Extract、shadow atlas/tilemap/VSM、直接光
 sheen/transmission 项；bob traced 唯一验收。
 pc 青光缺失待 eevee 正确后回修，保留登记。
+
+## sheen 直接光 Charlie BRDF（2027-01-02，blocked #12 再出清一项）
+
+语义面（与执行面分开，语义抄入仍 0、未抄 0 ≠
+抄完）：诊断先行——同树基线复现 selftest 110、
+五带 17.5/26.2/31.5/16.2/33.2（delta env
++8.7/planar +14.0/shadow -1.3/all +15.7）、
+env/all words 4189/21244、bloom halo 5.11/255。
+机制缺陷在登记残余「直接光 sheen 项缺失」：
+sheen 只有 env 项，方向 albedo E 在 mu 0.1/
+粗糙度 0.25 为 0.854、mu 0.2/0.5 为 0.489
+（离线 L 半球求积），直接光贡献恒 0——sheen
+闭包在双 spot 下全黑，只剩环境反射。本轮
+`lobelut` 自有重实现（Eevee GPL/BSL body 一行
+不抄）：直接 BRDF f = D_charlie(NoH)·V_vis
+(NoL,NoV)/max(1.02E(NoV),1)，D_charlie =
+(2+1/alpha)·sin^(1/alpha)(theta_h)/(2pi)，
+alpha=max(r,0.02)^2，V_vis 与 LUT 求积同式，
+归一因子取 lobeLut R 通道 raw E（同 texel
+vec4 fetch，新增 lobeSheenNorm）；方向 albedo
+恰为归一 env albedo E/max(1.02E,1)，一 lobe
+双面不漂移。CPU sheen_direct_brdf + GLSL
+sheen_direct_glsl 单源镜像，接通两条直接光
+路径：emit channel 发射（shadow 因子同乘）与
+frame 双 spot（atten 含 shadow spot0），tint
+sheenColor、权重 clamp(lobeParams.x)。拒绝
+登记：planar 因子改 split-sum（channelF→
+F0*A+B 会使 planar delta 塌缩、须重标
+PLANAR_STRENGTH 属增益校准，不做）；coat 直接
+Blinn→GGX（峰值 32x、atten 按 Blinn 峰值 1
+校准，登记保留）；env 捕获加 body 球（捕获点
+在 body 球内，加之错误）。
+
+执行面（SwiftShader 软件 Vulkan 非真显卡，
+854×480，帧只落 build/）：selftest 110→111
+（直接 BRDF 半球求积 128×128 对归一 env
+albedo 四点 (0.5,0.5)/(0.2,0.5)/(0.1,0.25)/
+(0.5,1) 容差 0.03、逆反射峰 mu0.1/r0.25
+f≈3.48、正入射 f<0.001、GLSL pin Charlie D/
+vis/norm/权重 clamp；channels prelude pin 同步
+新 fetch 形）。probe+bloom_probe 双 exit 0
+（bloom halo 5.11/255、core_px 10952、mae
+0.001B 不变）；env/all words 4189/21244→
+4841/21888（+652/+644 直接项真展开，成本
+如实），SwiftShader module/pipeline 全 0、
+真 draw 五带逐数不变 17.5/26.2/31.5/16.2/33.2
+——welcome 行 sheen 权重 0，如实登记非画面
+收益，收益为 sheen 闭包直接光真值（运行时
+权重非零即执行）。负向探针：HB_ENV_MAX_LOD=0
+env 26.2→26.0/delta +8.5、planar/shadow 真
+隔离不变；坏 ICD harness exit 3 BLOCKED
+vkCreateInstance、channel 帧 mtime 不变无
+假帧；直接项回退由 selftest 求积/pin 当场抓。
+残余 blocked #12：coat 直接仍 Blinn 非 GGX、
+transmission 直接项缺失、sheen env 核形仍
+质心向 GGX 预滤波、transmission eta²/厚度/
+多散射、split-sum V=N、planar projective
+pass/捕获几何非 Extract、shadow atlas/
+tilemap/VSM；bob traced 唯一验收。pc 青光
+缺失待 eevee 正确后回修，保留登记。
