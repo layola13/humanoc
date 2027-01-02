@@ -24,7 +24,7 @@ use crate::welcome::{
 /// cone varies mostly along v -- each cell's
 /// LTC diffuse/specular (ltc.rt, knobs =
 /// [tail, amp_corr, shape_ext, horizon_clip,
-/// shear_soft, c_narrow, dual_f0]) gated by
+/// shear_soft, c_narrow, dual_f0, low_widen]) gated by
 /// that cell's own cone, averaged over a 2x2
 /// sub-grid inside the cell. Visibility is NOT
 /// in the cell gate: attribution against
@@ -51,7 +51,7 @@ pub const LTC_CONE_GATE_SUB: usize = 2;
 pub fn cone_subdiv_terms(
     point: [f64; 3], normal: [f64; 3], view: [f64; 3],
     roughness: f64, rect: &RectLight, axis: [f64; 3],
-    cos_inner: f64, cos_outer: f64, knobs: [f64; 7],
+    cos_inner: f64, cos_outer: f64, knobs: [f64; 8],
 ) -> Result<(f64, f64), &'static str> {
     gated_subdiv_terms(point, normal, view, roughness, rect,
         axis, cos_inner, cos_outer, knobs,
@@ -89,7 +89,7 @@ pub fn cone_at(point: [f64; 3], sample: [f64; 3], axis: [f64; 3],
 pub fn cone_vis_subdiv_terms(
     point: [f64; 3], normal: [f64; 3], view: [f64; 3],
     roughness: f64, rect: &RectLight, axis: [f64; 3],
-    cos_inner: f64, cos_outer: f64, knobs: [f64; 7],
+    cos_inner: f64, cos_outer: f64, knobs: [f64; 8],
     gate_sub: usize,
 ) -> Result<(f64, f64), &'static str> {
     gated_subdiv_terms(point, normal, view, roughness, rect,
@@ -201,12 +201,32 @@ pub fn cone_vis_subdiv_terms(
 /// (weighted average of a constant), zero
 /// weight sum falls back to the mean gate
 /// (integrand zero there anyway).
+/// Partial-cell split (s40): finer gate
+/// strata only refine the gate mean; the
+/// residual specular band is the within-
+/// cell covariance between gate and the
+/// LTC integrand, which a mean gate times
+/// a whole-cell term cannot price at any
+/// strata count (density weighting priced
+/// it noisily and was rejected twice).
+/// Mode 14/15/16 split each partial cell
+/// into subcells (2x2 / 1x4 along v /
+/// 2x2) that each carry their own LTC
+/// term and gate (diffuse integrand-
+/// weighted, specular mean, 6x6 strata
+/// per subcell; mode 16 uses 12x12),
+/// so covariance is resolved by cell
+/// geometry, not estimator weights.
+/// Mode 14 spends the same 144 gate
+/// samples per partial cell as mode 9's
+/// 12x12 strata. Full/empty cells keep
+/// exact 1/0 and the whole-rect term.
 /// Loud Err on degenerate cone / grids /
 /// weight mode.
 pub fn gated_subdiv_terms(
     point: [f64; 3], normal: [f64; 3], view: [f64; 3],
     roughness: f64, rect: &RectLight, axis: [f64; 3],
-    cos_inner: f64, cos_outer: f64, knobs: [f64; 7],
+    cos_inner: f64, cos_outer: f64, knobs: [f64; 8],
     gate_sub: usize, joint_vis: bool,
     cells_u: usize, cells_v: usize, refine_gate: usize,
     weight_mode: usize,
@@ -215,7 +235,7 @@ pub fn gated_subdiv_terms(
         return Err("cone subdiv cone degenerate");
     }
     if gate_sub == 0 || gate_sub > 16
-        || refine_gate > 16 || weight_mode > 13 {
+        || refine_gate > 16 || weight_mode > 16 {
         return Err("cone subdiv gate grid range");
     }
     if cells_u == 0 || cells_v == 0
@@ -252,7 +272,8 @@ pub fn gated_subdiv_terms(
     };
     let t2 = cross(normal, t1);
     let lp = ltc_params(roughness, ndv_raw, knobs[1],
-        knobs[2], knobs[3], knobs[4], knobs[5]);
+        knobs[2], knobs[3], knobs[4], knobs[5],
+        knobs[7]);
     let fp = ltc_f0_params(roughness, ndv_raw, lp.d);
     let tail_amp = knobs[0];
     let widen = LTC_TAIL_WIDEN + 0.25 * knobs[6]
@@ -300,7 +321,12 @@ pub fn gated_subdiv_terms(
             let mut gate_s = 0.0f64;
             let mut pass = 0usize;
             while pass < 2 {
-                let grid = if pass == 0 {
+                let grid = if pass == 0 || weight_mode >= 14 {
+                    // s40 split modes: partial
+                    // detection on the coarse
+                    // gate (same as mode 9),
+                    // resolution spent on
+                    // subcells in the sum below.
                     gate_sub
                 } else if weight_mode == 11 {
                     10
@@ -465,17 +491,105 @@ pub fn gated_subdiv_terms(
         return Ok(crate::ltc::ltc_terms(
             point, normal, view, roughness, rect,
             knobs[0], knobs[1], knobs[2], knobs[3],
-            knobs[4], knobs[5], knobs[6]));
+            knobs[4], knobs[5], knobs[6], knobs[7]));
     }
     let mut diffuse = 0.0f64;
     let mut specular = 0.0f64;
     let mut k = 0usize;
     while k < gu * gv {
-        if gates_d[k] > 0.0 || gates_s[k] > 0.0 {
+        if weight_mode >= 14
+            && gates[k] > 0.0 && gates[k] < 1.0
+        {
+            // s40 partial-cell split: subcells
+            // each carry their own LTC term.
+            let (su, sv, sgrid) = if weight_mode == 15 {
+                (1usize, 4usize, 6usize)
+            } else if weight_mode == 16 {
+                (2usize, 2usize, 12usize)
+            } else {
+                (2usize, 2usize, 6usize)
+            };
+            let cell = cells[k];
+            let mut iu = 0usize;
+            while iu < su {
+                let mut iv = 0usize;
+                while iv < sv {
+                    let fu = (2.0 * iu as f64 + 1.0)
+                        / su as f64 - 1.0;
+                    let fv = (2.0 * iv as f64 + 1.0)
+                        / sv as f64 - 1.0;
+                    let mut center = cell.center;
+                    let mut a = 0usize;
+                    while a < 3 {
+                        center[a] += fu * cell.half[0]
+                            * cell.axis_u[a]
+                            + fv * cell.half[1]
+                                * cell.axis_v[a];
+                        a += 1;
+                    }
+                    let subcell = RectLight {
+                        center,
+                        axis_u: cell.axis_u,
+                        axis_v: cell.axis_v,
+                        half: [cell.half[0] / su as f64,
+                               cell.half[1] / sv as f64],
+                        power: cell.power
+                            / (su * sv) as f64,
+                    };
+                    let mut gate = 0.0f64;
+                    let mut sum_wd = 0.0f64;
+                    let mut sum_gwd = 0.0f64;
+                    let mut si = 0usize;
+                    while si < sgrid {
+                        let mut sj = 0usize;
+                        while sj < sgrid {
+                            let sample = emitter_sample(
+                                &subcell, sgrid, si, sj, 1.0);
+                            let g = if !joint_vis
+                                || !segment_blocked(
+                                    lifted, sample) {
+                                cone_at(point, sample,
+                                    axis, cos_inner,
+                                    cos_outer)
+                            } else { 0.0 };
+                            gate += g;
+                            let rel = sub(sample, point);
+                            let dist = dot(rel, rel)
+                                .sqrt().max(1.0e-9);
+                            let ndl = dot(normal, rel) / dist;
+                            let cos_e = -dot(ne, rel) / dist;
+                            if ndl > 0.0 && cos_e > 0.0 {
+                                let wd = ndl * cos_e
+                                    / (dist * dist);
+                                sum_wd += wd;
+                                sum_gwd += g * wd;
+                            }
+                            sj += 1;
+                        }
+                        si += 1;
+                    }
+                    gate /= (sgrid * sgrid) as f64;
+                    let gate_d = if sum_wd > 0.0 {
+                        (sum_gwd / sum_wd).max(0.0).min(1.0)
+                    } else { gate };
+                    if gate_d > 0.0 || gate > 0.0 {
+                        let (d, s) = crate::ltc::ltc_terms(
+                            point, normal, view, roughness,
+                            &subcell, knobs[0], knobs[1],
+                            knobs[2], knobs[3], knobs[4],
+                            knobs[5], knobs[6], knobs[7]);
+                        diffuse += d * gate_d;
+                        specular += s * gate;
+                    }
+                    iv += 1;
+                }
+                iu += 1;
+            }
+        } else if gates_d[k] > 0.0 || gates_s[k] > 0.0 {
             let (d, s) = crate::ltc::ltc_terms(
                 point, normal, view, roughness, &cells[k],
                 knobs[0], knobs[1], knobs[2], knobs[3],
-                knobs[4], knobs[5], knobs[6]);
+                knobs[4], knobs[5], knobs[6], knobs[7]);
             diffuse += d * gates_d[k];
             specular += s * gates_s[k];
         }

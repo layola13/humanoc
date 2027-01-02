@@ -1571,6 +1571,97 @@ blocked）；dark −0.41pp；specular band
 vs CPU 2×8 + GPU 无 joint vis/refine；
 GPU segfault 点未解；真 GPU 未验。
 
+## 25. partial-cell split + LTC 低粗糙展宽双拒；GPU segfault 点定位并解除（s40）
+
+基线复现 s39：CPU mean 0.2761 bright 0.1491
+dark 0.1657 bottom 0.1396/0.6479 tl 0.4761
+（bob traced 0.2761/0.1505/0.1698/0.1272/
+0.6060），selftest 55，conevis wdiff12
+diffuse RMS 0.0129 specular wMAE 0.0179
+band 0.2086，bloom added 0.0187。
+
+**机制一（拒绝）partial-cell split**：
+假设 specular band 残余是 partial cell 内
+gate×integrand 协方差（细 strata 只修
+gate 均值）。`gated_ltc.rt` mode 14/15/16：
+partial cell 拆 2×2/1×4 子 cell、各子
+cell 自有 LTC 项、子 cell gate 6×6/12×12
+strata（同 144 样本预算）；full/empty
+cell 保持精确 1/0 与整 rect 项，mode>16
+大声 Err。审计 336 例：split specular
+wMAE **0.0196** band **0.2252**（wdiff12
+0.0179/0.2086）、splitv 0.0179/0.2119、
+split12 0.0196/0.2251，diffuse RMS
+0.0129 同。结论：按 LTC 密度计价（加权
+或拆 cell）都放大误差，残余在 LTC lobe
+形状/峰位本身、整 cell mean gate 偶然
+抵消；split 不 ship（审计臂 + selftest
+cone-full 精确 pin 保留）。
+
+**机制二（拒绝）LTC 低粗糙展宽**：新
+`ltc_low_audit.rt`（centred+offset rect，
+r 0.07–0.25，360 例 band 176 例 15 臂）：
+ship band RMS 0.7358 bias −0.2075，
+offset RMS 0.9044 centred 0.2127；
+a,c×0.7 臂 RMS 0.6038、offset 0.7327、
+centred 0.2363。`ltc_low_widen` knob
+真穿线（a,c×(1−0.3·widen·gate(r))，
+r≥0.5 不动）后 factorial：widen1
+mean 0.2779 bottom 0.1436 dark 0.1610
+bottom_dark 0.6293（向 bob 靠但 mean/
+bottom/dark 变差）；conevis 审计 widen1
+specular wMAE **0.0575** band **0.7869**
+——低审计几何不代表帧几何，拒绝 ship，
+calibrated 0.0，knob/臂/审计保留登记。
+帧统计逐项回 s39，bloom added 0.0187
+未削，帧 build/ only，bob traced 唯一
+验收。selftest 56（split cone-full 精确、
+mode 17 大声、widen r0.07 缩放 0.7/
+r0.5 精确 1）。
+
+**GPU segfault 解除**：逐级 stage 标记
+（gpu_main/gpu_culling/gpu_welcome/
+gpu_vsm）定位崩点为 welcome 第一帧
+pass（diffuse_buf，frame shader 25770
+words），非 gpu_shadow 本身。根因候选
+机制：dual-F0 块在帧接收面粗糙度
+（floor 0.07/body 0.25/clearcoat 0.1）
+下权重 gate clamp((r−0.35)/0.3) 恒 0，
+是死代码却内联进每个 ltcCell 调用点；
+从 GLSL 删除 dual 块、widen 简化 0.35
+（帧粗糙度下原式恒 0.35），frame words
+25770→24917，CPU ltc_terms 保留 dual，
+divergence 登记、帧等价（panel r=1.0
+specScale 0）。删除后 SwiftShader 直跑
+全链 exit 0、gpu_light_ok=1（culling→
+welcome→soft），帧 mean 0.2760 bright
+0.1494 dark 0.1667（CPU 0.2761/0.1491/
+0.1657），bloom added 0.0183。s39 GPU
+gate 改动（diffuse integrand 加权 8
+strata + specular mean 4×4）本轮首次真
+执行验证。每 pass 重建管线 JIT 24917
+words 在 8 线争用下极慢（300s 超时于
+tag2、600s 跑完），loop 界改数据依赖
+实验 words 反增已回退；管线缓存需
+hb_gpu 接口或状态穿线，登记残余。
+SwiftShader 软件 Vulkan 非真 GPU，
+真 GPU 未验。完整 probe 103 ok 0 FAIL
+exit 0（s39 为 55 ok + GPU segfault
+1 FAIL）；bad-ICD BLOCKED exit 3、
+welcome 帧 mtime 不变、无 CPU 回退。
+
+残余：bottom-dark +4.19pp / bottom mean
++0.0124（planar/envAtlas 其他线 loud
+blocked）；dark −0.41pp；specular band
+0.2086/wMAE 0.0179（密度加权、拆 cell、
+低粗糙展宽三拒，残余定价为 LTC lobe
+形状）；LTC 高粗糙居中 max ratio 1.53、
+r≤0.35 掠射居中 ratio ~1.3；GPU grid
+1×2 vs CPU 2×8 + GPU 无 joint vis/
+refine + GLSL dual 死代码删除
+divergence；GPU 每 pass 管线 JIT 慢；
+真 GPU 未验。
+
 ## Blocked（如实登记，不假修）
 
 - GPU compute 四相 dispatch：见 §4（lowering + sys extern

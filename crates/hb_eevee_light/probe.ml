@@ -617,7 +617,7 @@ let () =
        && value "conevis_diff_wmae_adapt_refine" < value "conevis_diff_wmae_joint4"
        && value "conevis_diff_rms_adapt_refine" < value "conevis_diff_rms_adapt" && value "conevis_diff_rms_adapt_refine" <= 0.05
        && value "conevis_spec_wmae_adapt_refine" < value "conevis_spec_wmae_adapt" && value "conevis_spec_wmae_adapt16" > value "conevis_spec_wmae_adapt_refine"
-       && value "conevis_diff_rms_wdiff" < value "conevis_diff_rms_adapt_refine" && value "conevis_diff_rms_wdiff" <= 0.035 && value "conevis_diff_wmae_weighted" < value "conevis_diff_wmae_adapt_refine" && value "conevis_diff_zero_weighted" = 0. && value "conevis_spec_wmae_wdiff" <= value "conevis_spec_wmae_adapt_refine" && value "conevis_spec_wmae_wspec" > value "conevis_spec_wmae_adapt_refine" && value "conevis_spec_wmae_wltc" > value "conevis_spec_wmae_wdiff" && value "conevis_spec_band_wltc16" > value "conevis_spec_band_adapt_refine" && value "conevis_diff_rms_wdiff12" < value "conevis_diff_rms_wdiff" && value "conevis_diff_rms_wdiff12" <= 0.02 && value "conevis_spec_wmae_wdiff12" < value "conevis_spec_wmae_wdiff" && value "conevis_spec_band_wdiff12" < 0.2092)
+       && value "conevis_diff_rms_wdiff" < value "conevis_diff_rms_adapt_refine" && value "conevis_diff_rms_wdiff" <= 0.035 && value "conevis_diff_wmae_weighted" < value "conevis_diff_wmae_adapt_refine" && value "conevis_diff_zero_weighted" = 0. && value "conevis_spec_wmae_wdiff" <= value "conevis_spec_wmae_adapt_refine" && value "conevis_spec_wmae_wspec" > value "conevis_spec_wmae_adapt_refine" && value "conevis_spec_wmae_wltc" > value "conevis_spec_wmae_wdiff" && value "conevis_spec_band_wltc16" > value "conevis_spec_band_adapt_refine" && value "conevis_diff_rms_wdiff12" < value "conevis_diff_rms_wdiff" && value "conevis_diff_rms_wdiff12" <= 0.02 && value "conevis_spec_wmae_wdiff12" < value "conevis_spec_wmae_wdiff" && value "conevis_spec_band_wdiff12" < 0.2092 && value "conevis_spec_wmae_split" > value "conevis_spec_wmae_wdiff12" && value "conevis_spec_band_split" > value "conevis_spec_band_wdiff12" && value "ltc_low_offset12" < value "ltc_low_offset0" && value "ltc_low_centred12" > value "ltc_low_centred0" && value "ltc_low_rms12" < value "ltc_low_rms0")
       (Printf.sprintf "diff_rms adapt %.4f->refine %.4f->wdiff %.4f wmae %.4f->%.4f spec %.4f->%.4f wspec %.4f zero %.0f->%.0f"
          (value "conevis_diff_rms_adapt") (value "conevis_diff_rms_adapt_refine") (value "conevis_diff_rms_wdiff") (value "conevis_diff_wmae_adapt_refine") (value "conevis_diff_wmae_weighted")
          (value "conevis_spec_wmae_adapt") (value "conevis_spec_wmae_wdiff") (value "conevis_spec_wmae_wspec")
@@ -986,7 +986,7 @@ ebottom bbottom ebdark bbdark)
       "src/welcome.rt"; "src/lighting_buffer.rt"; "src/ltc.rt"; "src/gpu_welcome.rt"; "src/gpu_welcome_stats.rt"; "src/gpu_welcome_shaders.rt";
       "src/gpu_welcome_atlas.rt"; "src/vsm.rt"; "src/bloom_feed.rt"; "src/bright_core.rt"; "src/gpu_bloom.rt"; "src/gpu_bloom_shaders.rt";
       "src/gpu_vsm.rt"; "src/gpu_vsm_shaders.rt"; "src/gpu_vsm_incremental.rt"; "src/soft_shadow.rt"; "src/gpu_soft_shadow.rt"; "src/mirror_reflect.rt";
-      "src/factorial_stage9.rt"; "src/vsm_lod.rt"; "src/factorial_bottom.rt"; "src/env_diffuse.rt"; "src/factorial_amp.rt"; "src/cone_vis_audit.rt"; "probe.ml" ]
+      "src/factorial_stage9.rt"; "src/vsm_lod.rt"; "src/factorial_bottom.rt"; "src/env_diffuse.rt"; "src/factorial_amp.rt"; "src/cone_vis_audit.rt"; "src/gated_ltc.rt"; "src/ltc_low_audit.rt"; "probe.ml" ]
   in
   List.iter
     (fun f ->
