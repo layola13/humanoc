@@ -789,6 +789,32 @@ let () =
        (value "slice_cov_delta_mean_r")
        (value "slice_cov_delta_mean_b")
        (value "welcome_slicecov_bloom_bright_px"));
+  check "slice exp integration vs mode-2 average twin"
+    (near (value "slice_exp_ramp_exact")
+       ((1. -. exp (-2.) *. 3.) /. 4.) 1e-6
+     && value "slice_exp_ramp_err" < 1e-6
+     && value "slice_exp_ramp_avg_err" > 0.06
+     && value "slice_exp_grow_err"
+        < value "slice_exp_grow_avg_err" /. 4.
+     && value "slice_exp_const_err" < 1e-7
+     && value "slice_exp_delta_mean_r" <> 0.
+     && value "slice_exp_delta_mean_g" <> 0.
+     && value "slice_exp_delta_mean_b" <> 0.
+     && near (value "slice_exp_mean_transmittance")
+          (value "slice_exp_twin_mean_transmittance") 1e-9
+     && value "slice_exp_occupied" = value "slice_exp_twin_occupied"
+     && value "car_sliceexp_bloom_bright_px" > 0.
+     && value "car_sliceexp_bloom_halo_max_lum" > 0.)
+    (Printf.sprintf
+       "ramp err %.8f avg %.6f grow err %.6f avg %.6f \
+        dmean_b %.8f dshaft %.8f bloom %.0f"
+       (value "slice_exp_ramp_err")
+       (value "slice_exp_ramp_avg_err")
+       (value "slice_exp_grow_err")
+       (value "slice_exp_grow_avg_err")
+       (value "slice_exp_delta_mean_b")
+       (value "slice_exp_delta_shaft")
+       (value "car_sliceexp_bloom_bright_px"));
   (* House rules inside the new crate *)
   let files =
     [ "src/lib.rt"; "src/main.rt"; "src/grid.rt"; "src/depth.rt";

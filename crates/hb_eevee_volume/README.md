@@ -185,7 +185,8 @@ averaged over each slice's ray segment at nodes
 mid +- span/(2*sqrt(3)), exact for cubics, props/
 extinction stay the segment average so transmittance
 is untouched; mode exactly 0 centre / 1 quadrature /
-2 node-density-weighted quadrature, partial loud;
+2 node-density-weighted quadrature / 3 mode 2 +
+exponential slice integration, partial loud;
 registered scenes 0 bit-identical, `car_slicequad`
 variant 1 live CPU + GLSL + SPIR-V scatter
 emission-select, audit cubic Gauss err 9.5e-7 vs
@@ -207,7 +208,24 @@ twin mean_r +8.5e-7 / mean_b -4.9e-7 (floor
 boundary slices; shaft segment unchanged),
 occupied 174640 and meanT 0.924576 exact both,
 bloom bright 6062 nonzero; extinction/occupancy
-untouched, mode-1 emission word-identical),
+untouched, mode-1 emission word-identical; mode 3
+`car_sliceexp` reconstructs the source linearly
+through the mode-2 nodes and integrates it exactly
+against in-slice extinction -- the plain average
+handed to the constant-source step S*(1-T)/sigma
+charges the far half at full strength; effective
+source avg + (S1-S0)*sqrt(3)*(phi(x)-1/2),
+phi = 1/x - 1/(exp(x)-1), x = sigma*h per channel,
+constant source and x -> 0 exact; audit at x = 2:
+ramp exact vs average err 0.0677 (46% of exact),
+growing exp(u) source err 0.0025 vs average 0.1106;
+car preview delta vs mode-2 twin mean_r +7e-8 /
+shaft +3.8e-7 (per-slice x = sigma*h is small at
+sigma 0.04, so the correction is honest-small),
+occupied 138780 and meanT 0.547146 exact both,
+bloom bright 148 nonzero; CPU + GLSL + SPIR-V
+emission-select, registered and mode-1/2 emissions
+unchanged),
 `gpu_spirv` (own SPIR-V 1.0 compute
 emitter; hb_pc_spirv's GLSL frontend loud-blocks
 compute/SSBO), `gpu_kernels` (four kernel bodies) +
@@ -251,11 +269,14 @@ centre-sampled in registered scenes; slice_quad mode
 1 (car_slicequad variant) integrates the source over
 the segment by two-point Gauss quadrature instead
 (source variation across thick far slices averaged,
-extinction unchanged), and mode 2 (welcome_slicecov)
+extinction unchanged), mode 2 (welcome_slicecov)
 weights each node by its point density so the
 averaged source is avg(sigma_s*L), covariance
 included (boundary slices: a node outside the
-medium contributes exactly 0).
+medium contributes exactly 0), and mode 3
+(car_sliceexp) integrates the linear source
+reconstruction exactly against in-slice extinction
+instead of pricing the plain average as constant.
 
 Volumetric light transmittance T_light =
 exp(-avg_density * (albedo+absorption) * dist) now
@@ -306,9 +327,10 @@ SSBO ping-pong across frames, not yet a 3D-texture
 image with hardware trilinear), 3D-texture froxel
 layout and real-GPU frame rate are not wired/verified
 (analytic spot/occluder shadow, SSBO form, SwiftShader
-software Vulkan only); slice quadrature/covariance
-is live only on the car_slicequad/welcome_slicequad/
-welcome_slicecov variants (welcome ambient/probe
+software Vulkan only); slice quadrature/covariance/
+exp integration is live only on the car_slicequad/
+welcome_slicequad/welcome_slicecov/car_sliceexp
+variants (welcome ambient/probe
 source makes the covariance delta measurable at the
 floor boundary; car ambient 0/cone-only does not) --
 enabling it in a registered scene
@@ -316,7 +338,8 @@ changes that frame and needs its own bob-side
 calibration call, the synthetic exec oracle stays
 centre-form, two-point Gauss does not integrate
 shadow/cone discontinuities inside a slice exactly
-(smooth variation only), and node point density
+(smooth variation only; mode 3's linear
+reconstruction inherits that limit), and node point density
 inherits the field's wisp form (wisp_amp > 0.5 would
 make the field itself negative in troughs, as the
 segment average already does; registered/variant

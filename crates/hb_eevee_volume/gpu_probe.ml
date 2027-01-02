@@ -963,7 +963,8 @@ let () =
            (qv "slice_quad") (qv "gpu_mean_b") (qv "cpu_mean_b")
            (qv "gpu_mean_transmittance") (qv "cpu_mean_transmittance")
            (qv "gpu_bloom_bright_px")))
-    [ ("car_slicequad", 1.); ("welcome_slicecov", 2.) ];
+    [ ("car_slicequad", 1.); ("welcome_slicecov", 2.);
+      ("car_sliceexp", 3.) ];
   (* Negative probe: unknown scene fails loudly (exit 1),
      never a silent substitute scene. *)
   let bad_code =
