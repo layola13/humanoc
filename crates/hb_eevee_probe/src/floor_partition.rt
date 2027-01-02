@@ -1,0 +1,225 @@
+// Floor specular source partition + env-atlas
+// floor bake (eevee line 4, partition round).
+//
+// Diagnosis first (baseline exact: selftest 168,
+// reflect+bloom zone 39.42 vs bob traced 39.59,
+// bands y>=300 left +8.1 / streak +7.2 / centre
+// -14.7 / x450-600 -2.6 / right +0.6 byte lum;
+// floor-spec stacked arm zone 60.94, bands left
+// +39.9 / streak +65.0 / centre -7.3 / right
+// +15.2). The stacked arm double-counts one
+// physical source: the softbox panels enter the
+// floor specular integral twice, once as emissive
+// geometry in the planar capture (emission 3) and
+// once as the analytic direct GGX lobe
+// (direct_spec). Offline band audit of the arm:
+// direct delta left +32.1 / streak +61.9 / centre
+// +7.4 / right +14.6 byte, planar delta left
+// +7.2 / streak +44.6 / centre +11.6 / right
+// +5.3 -- the lobe is a broad tail (emitter
+// angular-size broadening, alpha_eff ~0.16 teal)
+// centred at the parsed panel mirror px197,
+// while bob's centre streak sits at x~300 (panel
+// scene-version skew, registered, panel/camera
+// never moved to fit). No coverage/share weight
+// fixes both bands: left/centre puv sit inside
+// the capture (0.09/0.35) so coverage partition
+// gives the tail to the left, and a blurLum
+// panel-share weight is ~0.03 in the foreground
+// (capture background radiance ~0.04 vs panel
+// emissive ~2.46), so the tail stays full there
+// too. Sharpening the lobe (sub-tap broadening)
+// concentrates it into the already-over streak
+// and kills the centre tail (offline sim mode2:
+// streak linear 0.44 -> 0.79, centre 0.015 ->
+// 0.002). The only partition that counts each
+// source once is by source domain:
+//
+//   panel emissive radiance -> direct lobe only
+//     (planar capture renders panel geometry
+//     non-emissive: albedo lit by direct/env,
+//     emissive term exactly excluded)
+//   scene geometry + background -> planar only
+//   uncovered lobe fraction -> env atlas only
+//     (tapCoverage partition, planar_blur)
+//
+// Landed as a measured A/B arm (welcome
+// floor-partition variant: panel-emissive-off
+// capture + floor direct lobe). Measured
+// (SwiftShader byte, zone y>=300): on 38.62 /
+// reflect+bloom 39.50 vs bob traced 39.59,
+// stacked floor-spec 61.01, partition 59.83;
+// bands left<170/streak170-260/centre260-450/
+// x450-600/right: on 27.13/82.16/41.65/49.14/
+// 22.40, partition 64.80/136.11/57.02/50.68/
+// 36.96, bob 18.90/57.33/63.56/52.23/21.75.
+// Partition removes only the streak double
+// count (-10.2 vs stacked), centre identical
+// to stacked (planar panel ~0 there), left
+// still +45.9 over bob: the direct lobe
+// allocation/shape over-reads the foreground,
+// so the shipped default stays planar-panel +
+// no floor direct; centre -21.9 (on) remains
+// panel scene-version skew, never fitted.
+// Extra capture/module segfaulted SwiftShader
+// at composite, then parallax-off, then the
+// partition draw under 8-line pressure; fixed
+// by lazy partition capture + module-cache
+// eviction at phase boundaries (welcome_exec/
+// welcome_chain), welcome 37 checks exit 0. CPU
+// reference here: per-source shares sum to
+// exactly 1 across estimators, panel emissive
+// share in planar is exactly 0 in the partition
+// form and exactly 1 in the legacy form.
+//
+// Env-atlas floor bake (same round, shipped):
+// cubemap/volume captures shade the floor kind
+// as flat albedo x 0.28 (registered residual
+// "envAtlas floor face flat diffuse"), so the
+// atlas downward face and the volume SH never
+// carried the floor's direct diffuse, panel
+// specular streak or env reflection. The capture
+// floor now shades the true floor form (direct
+// diffuse x FLOOR_DIRECT_GAIN + SH diffuse,
+// direct specular lobe, env specular from the
+// previous bounce atlas; bounce 1 env term off
+// exactly as before), so bounce 2 of the
+// env-atlas bake gathers real floor radiance.
+// Own formulation, Eevee GPL/BSL nothing copied.
+// Bob traced sole acceptance; frames build/ only.
+
+/// Specular estimator shares for one source
+/// class: (planar, direct, env). A partition of
+/// unity: every source counted exactly once.
+#[derive(Drop, Clone, Copy, Debug)]
+pub struct SourceShares {
+    pub planar: f64,
+    pub direct: f64,
+    pub env: f64,
+}
+
+impl SourceShares {
+    pub fn total(&self) -> f64 {
+        self.planar + self.direct + self.env
+    }
+}
+
+/// Panel emissive radiance shares. Legacy form:
+/// planar capture carries the emissive panels
+/// (share 1), direct lobe off (0) -- stacking
+/// the lobe on this form is the measured
+/// double-count. Partition form: planar share
+/// exactly 0 (capture emissive excluded),
+/// direct lobe owns the panels (1).
+pub fn panel_shares(partition_on: bool) -> SourceShares {
+    if partition_on {
+        SourceShares {
+            planar: 0.0,
+            direct: 1.0,
+            env: 0.0,
+        }
+    } else {
+        SourceShares {
+            planar: 1.0,
+            direct: 0.0,
+            env: 0.0,
+        }
+    }
+}
+
+/// Scene geometry / background shares: planar
+/// capture owns reflected geometry; the direct
+/// lobe never represents geometry.
+pub fn geometry_shares() -> SourceShares {
+    SourceShares {
+        planar: 1.0,
+        direct: 0.0,
+        env: 0.0,
+    }
+}
+
+/// Uncovered-lobe shares at tap coverage `cov`
+/// (planar_blur tapCoverage): planar carries
+/// the covered fraction, env atlas fills the
+/// exact complement; direct lobe is not part of
+/// the coverage partition (its source is the
+/// panels, partitioned above). Loud clamp is
+/// the caller's coverage form; here cov outside
+/// [0, 1] is rejected as None.
+pub fn coverage_shares(cov: f64) -> Option<SourceShares> {
+    if !cov.is_finite() || cov < 0.0 || cov > 1.0 {
+        return None;
+    }
+    Some(SourceShares {
+        planar: cov,
+        direct: 0.0,
+        env: 1.0 - cov,
+    })
+}
+
+/// GLSL panel-emissive exclusion for the
+/// partition capture raster fragment: kind 3
+/// (softbox panel) emissive scaled to exactly 0,
+/// every other kind exact 1 so logo/sparkle
+/// emissive never partitions away. Injected
+/// only in the partition capture; panel-on
+/// shaders stay byte-identical to legacy (the
+/// composite draw segfaulted in SwiftShader
+/// with the always-on weight form at 27228
+/// words vs baseline 26958, registered).
+pub const PANEL_EMIT_GLSL: &str =
+    "vec3 emissive = vEmissive * ((vMisc.y > 2.5\n\
+         && vMisc.y < 3.5) ? 0.0 : 1.0);\n";
+
+/// CPU selftest: shares are a partition of
+/// unity in both forms, panel planar share is
+/// exactly 0/1 across forms (a stacked form
+/// would read total 2 and trip here), coverage
+/// complement exact, bad coverage loud.
+pub fn selftest_floor_partition() -> Result<usize, &'static str> {
+    let mut n = 0usize;
+    let legacy = panel_shares(false);
+    let part = panel_shares(true);
+    if legacy.total() != 1.0
+        || part.total() != 1.0
+        || legacy.planar != 1.0
+        || legacy.direct != 0.0
+        || part.planar != 0.0
+        || part.direct != 1.0
+        || geometry_shares().total() != 1.0
+    {
+        return Err("floor partition source shares");
+    }
+    n += 1;
+    // Stacked form (legacy planar + direct lobe)
+    // double-counts the panels: total 2, the
+    // measured floor-spec overshoot mechanism.
+    let stacked = legacy.planar + part.direct;
+    if stacked != 2.0 {
+        return Err("floor partition stacked count");
+    }
+    n += 1;
+    let mut i = 0usize;
+    while i <= 10 {
+        let cov = i as f64 / 10.0;
+        match coverage_shares(cov) {
+            Some(s) => {
+                if (s.total() - 1.0).abs() > 1e-12
+                    || s.direct != 0.0
+                {
+                    return Err("floor partition coverage");
+                }
+            }
+            None => return Err("floor partition coverage"),
+        }
+        i += 1;
+    }
+    if coverage_shares(-0.1).is_some()
+        || coverage_shares(1.1).is_some()
+        || coverage_shares(f64::NAN).is_some()
+    {
+        return Err("floor partition coverage loud");
+    }
+    n += 1;
+    Ok(n)
+}
