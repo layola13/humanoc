@@ -1,0 +1,275 @@
+// Direct BTDF absorption series (eevee branch,
+// material line), split from multiscatter.rt
+// for the 1000-line cap. Diagnosis/mechanism
+// in multiscatter.rt header: the shade
+// multiplied single-scatter + recovery lobe by
+// tau once; the recovered share must pay the
+// per-attempt series the env weights execute
+// (rough 1, mu_v 0.25, tau 0.5: recovered
+// 0.1524 once-form vs 0.1346 series, direct
+// total 0.4767 vs env 0.4589). Lobe factor
+// tau*(1-D_avg)/(1-tau*D_avg), single-scatter
+// tau once; tau = 1 exact legacy, tau = 0
+// exact 0. Wired CPU + GLSL in the
+// transmission back-light shade; closure face
+// still tau = 1 (no volume params), registered.
+// bob traced sole acceptance; frames build/.
+
+use crate::bxdf::{dot, ggx_btdf, saturate, PI, Rgb, Vec3};
+use crate::error::{expect, EeveeMaterialResult};
+use crate::multiscatter::{
+    btdf_ms_integral, btdf_ms_lobe, ggx_btdf_ms,
+    transmission_ms_glsl, transmission_rt_ms_split,
+    transmission_rt_ms_split_absorbing,
+};
+use crate::transmission_lut::transmission_rt_average;
+
+/// Absorption factor on the recovery lobe:
+/// series rec_T / plain D*st =
+/// tau*(1-D_avg)/(1-tau*D_avg), D_avg the
+/// hemisphere-average masked share. Exactly 1
+/// at tau >= 1, exactly 0 at tau <= 0, below
+/// tau for 0 < tau < 1 when D_avg > 0.
+pub fn btdf_ms_absorption_factor(
+    roughness: f32,
+    ior: f32,
+    tau: f32,
+) -> f32 {
+    let t = saturate(tau);
+    if t >= 1.0 {
+        return 1.0;
+    }
+    if t <= 0.0 {
+        return 0.0;
+    }
+    let avg = transmission_rt_average(roughness, ior);
+    let d_avg = (1.0 - avg[0] - avg[1]).max(0.0);
+    t * (1.0 - d_avg) / (1.0 - t * d_avg).max(1e-6)
+}
+
+/// Direct multiscatter BTDF lobe under volume
+/// absorption tau (per channel at call sites):
+/// plain lobe times the series factor, so its
+/// hemisphere integral is rec_T of
+/// transmission_rt_ms_split_absorbing.
+pub fn btdf_ms_lobe_absorbing(
+    mu_l: f32,
+    mu_v: f32,
+    roughness: f32,
+    ior: f32,
+    tau: f32,
+) -> f32 {
+    btdf_ms_lobe(mu_l, mu_v, roughness, ior)
+        * btdf_ms_absorption_factor(roughness, ior, tau)
+}
+
+/// Hemisphere integral of the absorbing lobe
+/// over L, Simpson in u = sqrt(mu_l) (audit:
+/// lands on rec_T, tau = 1 on D(mu_v)*st).
+pub fn btdf_ms_integral_absorbing(
+    mu_v: f32,
+    roughness: f32,
+    ior: f32,
+    tau: f32,
+) -> f32 {
+    let mut acc = 0.0f32;
+    let mut i = 0usize;
+    while i <= 64 {
+        let u = i as f32 / 64.0;
+        let wgt = if i == 0 || i == 64 {
+            1.0
+        } else if i % 2 == 1 {
+            4.0
+        } else {
+            2.0
+        } / 3.0;
+        acc += wgt / 64.0 * 4.0 * PI * u * u * u
+            * btdf_ms_lobe_absorbing(
+                u * u, mu_v, roughness, ior, tau,
+            );
+        i += 1;
+    }
+    acc
+}
+
+/// GGX refraction BTDF under per-channel volume
+/// transmittance tau: single-scatter pays tau
+/// once, recovery lobe pays the series factor.
+/// tau = [1,1,1] exactly ggx_btdf_ms, tau =
+/// [0,0,0] exactly 0, wrong hemisphere 0.
+/// Integral per channel: tau*T_ss + rec_T.
+pub fn ggx_btdf_ms_absorbing(
+    tint: Rgb,
+    roughness: f32,
+    ior: f32,
+    n: Vec3,
+    l: Vec3,
+    v: Vec3,
+    tau: Rgb,
+) -> Rgb {
+    let ss = ggx_btdf(tint, roughness, ior, n, l, v);
+    let no_l = dot(n, l);
+    let no_v = dot(n, v);
+    if no_l >= 0.0 || no_v <= 0.0 || ior <= 0.0 {
+        return ss;
+    }
+    let mut out = [0.0f32; 3];
+    let mut c = 0usize;
+    while c < 3 {
+        out[c] = ss[c] * saturate(tau[c])
+            + tint[c]
+                * btdf_ms_lobe_absorbing(
+                    -no_l, no_v, roughness, ior, tau[c],
+                );
+        c += 1;
+    }
+    out
+}
+
+fn close(a: f32, b: f32, tol: f32) -> bool {
+    (a - b).abs() < tol
+}
+
+fn contains(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + n.len() <= h.len() {
+        let mut same = true;
+        let mut j = 0usize;
+        while j < n.len() {
+            if h[i + j] != n[j] {
+                same = false;
+            }
+            j += 1;
+        }
+        if same {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub fn selftest() -> EeveeMaterialResult<usize> {
+    // Furnace: integral lands on rec_T across
+    // mu/roughness/tau, direct total
+    // tau*T_ss + integral = env w_body_att,
+    // passive; tau 1 exact plain, tau 0 exact
+    // 0, factor below tau, smooth/ior-1 zero,
+    // tau clamps. Pins rough 1 mu 0.25 tau 0.5:
+    // factor ~0.441, integral ~0.1346 vs once
+    // 0.1524, total ~0.4589 vs once 0.4767.
+    let mut ok = true;
+    let mut worst = 0.0f32;
+    for rough in [0.25f32, 0.5, 1.0] {
+        for mu in [0.0625f32, 0.25, 1.0] {
+            for tau in [0.25f32, 0.5, 0.8] {
+                let sa =
+                    transmission_rt_ms_split_absorbing(
+                        mu, rough, 1.5, tau,
+                    );
+                let integ = btdf_ms_integral_absorbing(
+                    mu, rough, 1.5, tau,
+                );
+                worst = worst.max((integ - sa[3]).abs());
+                ok = ok
+                    && tau * sa[1] + integ <= 1.01
+                    && integ >= 0.0;
+            }
+        }
+    }
+    let plain = transmission_rt_ms_split(0.25, 1.0, 1.5);
+    let integ_h =
+        btdf_ms_integral_absorbing(0.25, 1.0, 1.5, 0.5);
+    let total_h = 0.5 * plain[1] + integ_h;
+    let n = [0.0, 0.0, 1.0];
+    let behind = crate::bxdf::normalize([0.3, 0.2, -0.93]);
+    let rough_ms =
+        ggx_btdf_ms([1.0, 1.0, 1.0], 1.0, 1.5, n, behind, n);
+    let behind_abs = ggx_btdf_ms_absorbing(
+        [1.0, 1.0, 1.0],
+        1.0,
+        1.5,
+        n,
+        behind,
+        n,
+        [1.0, 0.5, 0.0],
+    );
+    expect(
+        ok && worst < 0.01
+            && close(
+                btdf_ms_absorption_factor(1.0, 1.5, 0.5),
+                0.441,
+                0.01,
+            )
+            && btdf_ms_absorption_factor(1.0, 1.5, 0.5)
+                < 0.5
+            && btdf_ms_absorption_factor(1.0, 1.5, 1.0)
+                == 1.0
+            && btdf_ms_absorption_factor(1.0, 1.5, 2.0)
+                == 1.0
+            && btdf_ms_absorption_factor(1.0, 1.5, 0.0)
+                == 0.0
+            && btdf_ms_absorption_factor(1.0, 1.5, -1.0)
+                == 0.0
+            && close(integ_h, 0.1346, 0.01)
+            && integ_h
+                < 0.5 * btdf_ms_integral(0.25, 1.0, 1.5)
+                    - 0.01
+            && close(total_h, 0.4589, 0.01)
+            && total_h
+                < 0.5 * (plain[1] + plain[3]) - 0.01
+            && btdf_ms_lobe_absorbing(
+                0.5, 0.25, 1.0, 1.5, 1.0,
+            ) == btdf_ms_lobe(0.5, 0.25, 1.0, 1.5)
+            && btdf_ms_lobe_absorbing(
+                0.5, 0.25, 1.0, 1.5, 0.0,
+            ) == 0.0
+            && btdf_ms_lobe_absorbing(
+                0.5, 0.5, 0.0, 1.5, 0.5,
+            ) == 0.0
+            && btdf_ms_lobe_absorbing(
+                0.5, 0.5, 1.0, 1.0, 0.5,
+            ) == 0.0
+            && ggx_btdf_ms_absorbing(
+                [1.0, 1.0, 1.0],
+                1.0,
+                1.5,
+                n,
+                behind,
+                n,
+                [1.0, 1.0, 1.0],
+            ) == rough_ms
+            && ggx_btdf_ms_absorbing(
+                [1.0, 1.0, 1.0],
+                1.0,
+                1.5,
+                n,
+                behind,
+                n,
+                [0.0, 0.0, 0.0],
+            ) == [0.0, 0.0, 0.0]
+            && behind_abs[0] > behind_abs[1]
+            && behind_abs[1] > 0.0
+            && behind_abs[2] == 0.0
+            && ggx_btdf_ms_absorbing(
+                [1.0, 1.0, 1.0],
+                1.0,
+                1.5,
+                n,
+                n,
+                n,
+                [0.5, 0.5, 0.5],
+            ) == [0.0, 0.0, 0.0]
+            && contains(
+                &transmission_ms_glsl(),
+                "btdf_ms_lobe_absorbing",
+            ),
+        "direct btdf absorption series furnace/gates",
+    )?;
+    Ok(1)
+}

@@ -669,6 +669,7 @@ let () =
       "src/env.rt"; "src/env_glsl.rt";
       "src/transmission_glsl.rt";
       "src/transmission_lut.rt"; "src/multiscatter.rt";
+      "src/btdf_absorbing.rt"; "src/main.rt";
       "src/coat.rt"; "src/sheen.rt"; "src/nesting.rt";
       "src/underside.rt"; "src/underside_glsl.rt";
       "src/underside_cross.rt";
